@@ -211,6 +211,41 @@ let defaultBody = (n: int) =>
     )
   }
 
+// The same heads at the top level of the unit, and literals that break over
+// lines inside a call printed as an index target.
+type pair = {a: int, b: int}
+let pairs: pair => array<int> = %raw(`p => [p.a, p.b]`)
+let ints: array<int> => array<int> = %raw(`xs => xs`)
+
+for _i in 0 to xs->Array.findIndex(x => {
+  eff()
+  x > 1
+}) {
+  eff()
+}
+
+for _i in xs->Array.findIndex(x => {
+  eff()
+  x > 1
+}) downto 0 {
+  eff()
+}
+
+for _i in 0 to pairs({a: 1, b: 2})->Array.getUnsafe(0) {
+  eff()
+}
+
+for _i in 0 to ints([1, 2])->Array.getUnsafe(0) {
+  eff()
+}
+
+let objectInHead = () =>
+  for _i in 0 to pairs({a: 1, b: 2})->Array.getUnsafe(0) {
+    eff()
+  }
+
+let topEffects = effects.contents
+
 open Mocha
 open Test_utils
 
@@ -229,6 +264,10 @@ describe(__MODULE__, () => {
     eq(__LOC__, 4, count(rangeDownto))
     eq(__LOC__, 5, count(rangeBoth))
     eq(__LOC__, 4, count(rangeHeld))
+  })
+  test("top level", () => {
+    // 4 + 4 + 2 + 2.
+    eq(__LOC__, 12, topEffects)
   })
   test("other heads", () => {
     eq(__LOC__, 3, count(ifHead))

@@ -226,6 +226,49 @@ function defaultBody(n) {
   }
 }
 
+let pairs = (p => [p.a, p.b]);
+
+let ints = (xs => xs);
+
+for (let _i = 0, _i_finish = xs.findIndex(x => {
+    eff();
+    return x > 1;
+  }); _i <= _i_finish; ++_i) {
+  eff();
+}
+
+for (let _i$1 = xs.findIndex(x => {
+    eff();
+    return x > 1;
+  }); _i$1 >= 0; --_i$1) {
+  eff();
+}
+
+for (let _i$2 = 0, _i_finish$1 = pairs({
+      a: 1,
+      b: 2
+    })[0]; _i$2 <= _i_finish$1; ++_i$2) {
+  eff();
+}
+
+for (let _i$3 = 0, _i_finish$2 = ints([
+      1,
+      2
+    ])[0]; _i$3 <= _i_finish$2; ++_i$3) {
+  eff();
+}
+
+function objectInHead() {
+  for (let _i = 0, _i_finish = pairs({
+        a: 1,
+        b: 2
+      })[0]; _i <= _i_finish; ++_i) {
+    eff();
+  }
+}
+
+let topEffects = effects.contents;
+
 function count(run) {
   effects.contents = 0;
   run();
@@ -234,17 +277,18 @@ function count(run) {
 
 Mocha.describe("Loop_head_function_indentation_test", () => {
   Mocha.test("range loop heads", () => {
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 226, characters 7-14", 4, count(rangeEnd));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 227, characters 7-14", 5, count(rangeStart));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 228, characters 7-14", 4, count(rangeCallStart));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 229, characters 7-14", 4, count(rangeDownto));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 230, characters 7-14", 5, count(rangeBoth));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 231, characters 7-14", 4, count(rangeHeld));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 261, characters 7-14", 4, count(rangeEnd));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 262, characters 7-14", 5, count(rangeStart));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 263, characters 7-14", 4, count(rangeCallStart));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 264, characters 7-14", 4, count(rangeDownto));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 265, characters 7-14", 5, count(rangeBoth));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 266, characters 7-14", 4, count(rangeHeld));
   });
+  Mocha.test("top level", () => Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 270, characters 7-14", 12, topEffects));
   Mocha.test("other heads", () => {
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 234, characters 7-14", 3, count(ifHead));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 235, characters 7-14", 3, count(whileHead));
-    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 236, characters 7-14", 5, count(forOfHead));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 273, characters 7-14", 3, count(ifHead));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 274, characters 7-14", 3, count(whileHead));
+    Test_utils.eq("File \"loop_head_function_indentation_test.res\", line 275, characters 7-14", 5, count(forOfHead));
   });
 });
 
@@ -277,6 +321,10 @@ export {
   rawCallStatement,
   caseBody,
   defaultBody,
+  pairs,
+  ints,
+  objectInHead,
+  topEffects,
   count,
 }
 /* asyncs Not a pure module */
