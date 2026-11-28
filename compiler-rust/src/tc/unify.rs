@@ -90,8 +90,10 @@ pub enum FrameKind {
     /// compiler/ml/ctype.ml:2509-2513). Popped: nothing to undo. (R3e)
     Fields,
     /// One common field of two rows: `left` and `right` are the two field
-    /// nodes, `extra` bit 0 is `open1` and bit 1 `open2`
-    /// ([`Checker::unify_field`]). (R3e)
+    /// nodes, `extra` bit 0 is `open1` and bit 1 `open2`; when tracing
+    /// was on in [`Checker::unify_fields`] the bits above hold the handle
+    /// of the row variable plus one, a node handle being below `1 << 30`
+    /// ([`Checker::unify_field`]). (R3e; 8.6, decision 131)
     Field,
     /// Below the frames of a common field's types, `Mode::Explain` only:
     /// `left` and `right` are the two field nodes, whose pair goes into the
@@ -726,8 +728,7 @@ impl Checker {
         };
         if let Some((var, before, ty, target)) = bound {
             if self.binds_leaf(target) {
-                self.bind_leaf(var, before, ty);
-                return Ok(());
+                return self.bind_leaf(var, before, ty);
             }
             let route = target.tag() == CONSTR;
             return self.bind_routed(var, ty, route.then_some([left, right]));
@@ -859,8 +860,7 @@ impl Checker {
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
         if self.binds_leaf(target) {
-            self.bind_leaf(var, before, ty);
-            return Ok(());
+            return self.bind_leaf(var, before, ty);
         }
         // Decision 6 of "R3 as designed": in `Mode::Explain`, outside a
         // speculation whose owner restores, a failed binding must leave the
@@ -916,11 +916,27 @@ impl Checker {
     /// alone. Always inline (out of line, saving registers costs more than
     /// the body): one link, one node load, one compare and at most one
     /// write.
+    ///
+    /// The one refusal (CHECKER_REWRITE 8.6, decision 132): `update_level`
+    /// asks `Env.gadt_instance_level env ty` before it looks at the node
+    /// (compiler/ml/ctype.ml:587-589), and a VARIABLE can be a member of
+    /// a set (the expansion of an abbreviation to its parameter joins at
+    /// 1227; `add_gadt_instance_chain` of unify2 adds one at 2297-2298).
+    /// So where `ty` is above the variable and the unit has a member, the
+    /// lowering is [`Checker::bind_member_leaf`]'s: one load of
+    /// [`Checker::gadt`] and one branch more, inside the branch that
+    /// writes the level, and nothing where no level is written. With a
+    /// member every lowering is the scoped one (`push_instance` counts a
+    /// scoped type), so [`Checker::binds_leaf`] sends only variables
+    /// here then.
     #[inline(always)]
-    fn bind_leaf(&mut self, var: Ty, before: Node, ty: Ty) {
+    fn bind_leaf(&mut self, var: Ty, before: Node, ty: Ty) -> Result<(), Clash> {
         self.g.link(var, ty);
         let target = self.g.nodes[ty.0 as usize];
         if target.level > before.level {
+            if self.gadt & GADT_MEMBER != 0 {
+                return self.bind_member_leaf(var, before, ty);
+            }
             self.g.write(
                 ty,
                 Node {
@@ -929,6 +945,27 @@ impl Checker {
                 },
             );
         }
+        Ok(())
+    }
+
+    /// `try update_level env t1.level t2 with Unify _ as e -> t1.desc <-
+    /// d1; raise e` (compiler/ml/ctype.ml:2222-2225) for the variable
+    /// `ty` that `var` was just linked to, in a unit that has a member of
+    /// an instance set: [`Checker::lower`], which refuses a member of a
+    /// set above the variable's level (587-589; in `Mode::Explain` the
+    /// pair of the refusal goes on the trace) and otherwise writes the
+    /// one level; on a refusal `var` has its descriptor again. The
+    /// membership is asked AFTER the link, as in OCaml: a set that holds
+    /// `var` holds `ty` by then. Cold: O(1) plus one
+    /// [`Checker::instance_level`]. (decision 132)
+    #[cold]
+    #[inline(never)]
+    fn bind_member_leaf(&mut self, var: Ty, before: Node, ty: Ty) -> Result<(), Clash> {
+        let lowered = self.lower(ty, before.level);
+        if lowered.is_err() {
+            self.g.write(var, before);
+        }
+        lowered
     }
 
     /// O(1): whether a binding tests occurrence in a walk of its own before

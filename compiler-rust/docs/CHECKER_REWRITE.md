@@ -6857,6 +6857,119 @@ programs were put to a `bsc` built from this tree with `dune build`
        mismatch on `#B`, `#B` is met FIRST and nothing of `#A` is
        walked. The test has both orders.
 
+131. **The two lowerings under tracing are built** (item 6 of the ninth
+     turn's list, first place). While GADT instances are traced OCaml
+     lowers, before the walk that would otherwise expand it higher up:
+     in `unify_fields` the left type of each common field to the level
+     of the row variable both lists end in (`if !(trace_gadt_instances
+     ()) then update_level !env va.level f1.f_typ`, 2486), and in
+     `set_more` the whole row that is about to gain tags to the level
+     of its own row variable (`update_level !env rm.level (newgenty
+     (Tvariant row))`, 2606-2607). The kernel did neither and ACCEPTED
+     the kernel's forms of `{"f": y} === o` with `o: {.."f": int}` and
+     of `#A(y) === v` with `v: [> #A(int)]` (fixtures
+     `gadt_instance_row_object_open_left` and
+     `gadt_instance_row_variant_open_left`; CHECKER_DEPARTURES A1,
+     "Third part", p01 and p02, which cites the two lines by their
+     numbers before the renumbering, 2490 and 2611).
+     - *`unify_fields`.* `va.level` is read when the field is reached,
+       after the two rests were unified (2480-2481), and off the node
+       `va` itself, which may be a link by then: `link_type` leaves the
+       level (`Graph::link` keeps it too). So the frame of a common
+       field carries `va`: `extra` holds the two `open` bits and, under
+       tracing, the handle plus one above them (a handle is below `1 <<
+       30`, `Graph::push`). The frames are pushed before `make_rowvar`
+       runs, so under tracing one pass writes the `common` frames;
+       `unify_field` compares the `extra` it has loaded with 3 and
+       calls `lower_traced_field`, cold. Whether tracing is on is read
+       ONCE, in `unify_fields`: OCaml reads the flag at each field, and
+       between the call and a field only a NESTED `unify` can turn it
+       on, which puts it back when it returns (`reset_trace_gadt_instances`,
+       2271), in the kernel a `FrameKind::Untrace` frame above the next
+       field's frame.
+     - *The clash of that lowering* is raised inside the `try` of the
+       field (2485-2487) and outside the `unify` of the two types: it
+       has the pair of the two fields and no pair of the two types
+       (`Err([NONE, NONE])` above the `FieldEnd` frame).
+     - *`set_more`.* The lowering goes through a NEW generic node of
+       the same row, so the row's own node keeps its level and its
+       name (`update_level` writes the node it is handed, 615-623). In
+       the kernel that node is the descriptor of the row's outermost
+       node pushed again at the generic level: it shares the descriptor
+       row and the slots, and `lower_row_name` writes only the node it
+       is given. `set_more` gets that descriptor as a new parameter
+       `top` (signature changed).
+     - *The other four level updates of the table of "Third part"*
+       (2614, 2699, 2710, 2717 today) are not conditional on tracing
+       and were already `Checker::lower`, which asks the sets once a
+       member exists.
+     - *Cost for a unit without a local constraint:* one load of the
+       byte `Checker::gadt` and one branch a call of `unify_fields` and
+       a call of `set_more` (two a pair of rows), and one compare of a
+       loaded word a common field. Under tracing: one store a common
+       field, 16 bytes a `set_more`, and the lowerings.
+     - Tests: `a_field_is_lowered_to_the_row_variable_under_tracing`,
+       `a_row_is_lowered_to_its_row_variable_under_tracing` (each seen
+       to be ACCEPTED with its lowering taken out) and the step test
+       `the_lowerings_under_tracing_at_ten_thousand` (seen to fail
+       with the pass of `unify_fields` taken out).
+
+132. **`bind_leaf` asks the sets before it lowers a variable** (item 6
+     of the ninth turn's list, second place). `unify1_var` (2216-2225)
+     links and then runs `update_level env t1.level t2`, whose first
+     test is the set of `t2` (587-589), whatever `t2` is; a variable is
+     a member when it is the expansion of a member (`Env.add_gadt_instances
+     env lv [ty; ty']`, 1227, for an abbreviation of its parameter) or
+     was added by unify2 (2297-2298). `bind_leaf` wrote the level
+     without asking. Now, inside the branch that writes (the target is
+     above the variable), one load of `Checker::gadt` and one branch:
+     with a member the lowering is `bind_member_leaf`, cold, which is
+     `Checker::lower` and the variable's descriptor put back on a
+     refusal (`t1.desc <- d1`, 2224). `bind_leaf` returns a `Result`
+     (signature changed; its two call sites return it). Nothing is
+     paid where no level is written, and with no member one load and
+     one not-taken branch where one is.
+     - The membership is asked after the link, as OCaml does: a set
+       that holds the bound variable holds the target by then.
+     - Which side is bound decides: `v` (a member, above) against `w`
+       binds `v` and lowers nothing; OCaml accepts and so does the
+       kernel, with a member whose representative is below its set's
+       level afterwards. My first form of the test expected a refusal
+       in both orders; 2242-2243 say otherwise.
+     - Test: `a_member_that_is_a_variable_is_not_lowered_below_its_set`,
+       seen to be ACCEPTED with the test of `gadt` taken out. No source
+       program: none was looked for in this turn.
+
+133. **The copy with `partial` does not exist in the kernel; it is a
+     slice of its own, still owed** (item 6 of the ninth turn's list,
+     third place). Read in the file: `instance ?partial env sch`
+     (879-887) is called twice, both in `type_cases` (typecore.ml:4065
+     and 4848, with `Some false` when the patterns have a polymorphic
+     variant to erase and `None` otherwise), and passes `Some
+     (compute_univars sch, keep)` to `copy`. With it (744-767, 832-869):
+     - a node that is NOT generic and has no free universal variable
+       is not copied: it becomes a NEW VARIABLE, at its own level when
+       `keep` and at the current level otherwise (754-763);
+     - a node that is not generic and HAS a free universal variable is
+       copied like a generic one, and its copy joins the set of the
+       source when the environment has a local constraint (770-774):
+       the "copied member joining" of the item;
+     - a closed row that is not fixed, has no free universal variable
+       and has an `Reither` tag is OPENED: its `Reither` tags dropped,
+       a new row variable, no name (832-864), for `Some (_, false)`
+       only;
+     - an object is copied through its field list (`Tobject ty1 when
+       partial <> None -> Tobject (copy ty1)`, 869), not through
+       `copy_type_desc`.
+     The kernel has `copy`, `copy_in` and `instance_poly` and nothing
+     that takes `partial`; no body ACCEPTS wrongly today because no
+     body does this at all. It needs: the freeness of universal
+     variables a node (R3q has it for `instance_poly`: the holders),
+     the three arms above, the join. That is a design with a skeleton,
+     which this turn may not make; it must exist before R5b types a
+     `switch` (the two call sites are the scrutinee's type). `State:`
+     owed to the next design turn, with these lines as its start.
+
 
 ### 8.7 The hot paths of unification (K2)
 
@@ -8804,8 +8917,16 @@ designed differs from OCaml, where one is known.
    are not generic too, each copied member joining. None may be open
    when the new checker is first allowed to accept a unit with a
    local constraint (the gate of R5c).
-   State: still owed, to the next design turn; the tenth turn ended
-   in R3i (decision 118) and did not look at it.
+   State: the first two places are closed in the twelfth turn: the
+   lowerings under tracing are built (decision 131; tests
+   `a_field_is_lowered_to_the_row_variable_under_tracing`,
+   `a_row_is_lowered_to_its_row_variable_under_tracing`,
+   `the_lowerings_under_tracing_at_ten_thousand`) and `bind_leaf`
+   asks the sets (decision 132; test
+   `a_member_that_is_a_variable_is_not_lowered_below_its_set`). The
+   third is STILL OWED: the kernel has no copy with `partial` at all
+   (decision 133 says what OCaml's does, from the file); it is a
+   design with a skeleton, due before R5b types a `switch`.
 7. OWED, decision 109, the chain through a parent with arguments:
    the kernel makes a node where OCaml links, and `has_own_expansion`
    reads false where `has_cached_expansion` reads through `Mlink`

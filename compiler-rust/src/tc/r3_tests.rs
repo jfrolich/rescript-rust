@@ -10368,3 +10368,253 @@ fn an_enlarged_row_takes_the_results_of_its_typed_tags() {
     assert_eq!(shape(&mut c, e.1.first), "[closed F?c0 | ']");
     assert!(c.enlarging.is_empty() && c.enlarged.is_empty());
 }
+
+/// A common field's type is lowered to the level of the row variable
+/// before the two types are unified, while GADT instances are traced
+/// (compiler/ml/ctype.ml:2483-2487; CHECKER_REWRITE 8.6, decision 131;
+/// item 6 of the ninth turn's list):
+///
+/// ```text
+///       (fun (f1, f2) ->
+///         unify_mutability ~open1 ~open2 f1 f2;
+///         try
+///           if !(trace_gadt_instances ()) then update_level !env va.level f1.f_typ;
+///           unify env f1.f_typ f2.f_typ
+/// ```
+///
+/// The kernel's form of `{"f": y} === o` with `o: {.."f": int}` inside
+/// `switch x { | Int => ... }`, which OCaml refuses (fixture
+/// `gadt_instance_row_object_open_left`; CHECKER_DEPARTURES A1, "Third
+/// part", p01: the field's type at 2007 is lowered to the row
+/// variable's 1004 with `a` in it, and the unification of the two
+/// fields then expands `a` below the level of its equation,
+/// `expand_abbrev_gen`, ctype.ml:1220-1226).
+///
+/// Witnesses, in a case at [`CASE`] with `n0 := int`:
+/// - `{.."f": n0}` whose field is at `CASE + 1` and whose row variable
+///   is at `CASE - 1`, against `{"f": int}` at `CASE + 1`: REFUSED. The
+///   row variable both lists end in is the left one's (`make_rowvar`
+///   with `use1`); `n0` is lowered to `CASE - 1` and may not expand
+///   there (`subst_traced`): no member is made. In `Mode::Explain`
+///   the trace ends in the pair of the refusal: the node `n0` and a new
+///   variable at `CASE - 1`.
+/// - the same with the row variable at `CASE + 1`: accepted (nothing is
+///   lowered), and `n0` is a member of the set afterwards.
+///
+/// Seen to be ACCEPTED before the change (the first witness, with the
+/// lowering of `unify_field` taken out).
+#[test]
+fn a_field_is_lowered_to_the_row_variable_under_tracing() {
+    for mode in [Mode::Success, Mode::Explain] {
+        for (rest_level, accepted) in [(CASE - 1, false), (CASE + 1, true)] {
+            let mut c = case_checker(mode);
+            let (y, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
+            let rest = var_at(&mut c, rest_level);
+            let (left, _) = obj(&mut c, &[("f", false, y)], rest);
+            let nil = nil_at(&mut c, CASE + 1);
+            let (right, _) = obj(&mut c, &[("f", false, int)], nil);
+            assert_eq!(c.unify(left, right).is_ok(), accepted, "{mode:?}, the row variable at {rest_level}");
+            assert!(c.frames.is_empty() && c.saved.is_empty());
+            assert_eq!(c.gadt & GADT_TRACING, 0);
+            if accepted {
+                let member = c.g.repr(y);
+                assert_eq!(c.instance_level(member), CASE);
+            } else {
+                assert_eq!(c.gadt & GADT_MEMBER, 0, "`n0` was refused its expansion, it joined no set");
+                if mode == Mode::Explain {
+                    let &[node, variable] = c.trace.last().expect("the pair of the refusal");
+                    let variable = c.g.nodes[variable.0 as usize];
+                    assert_eq!((node, variable.tag(), variable.level), (y, VAR, CASE - 1));
+                }
+            }
+        }
+    }
+}
+
+/// The row a `set_more` extends is lowered to the level of its own row
+/// variable while GADT instances are traced (compiler/ml/ctype.ml:
+/// 2604-2607; CHECKER_REWRITE 8.6, decision 131):
+///
+/// ```text
+///       let rm = row_more row in
+///       (*if !(trace_gadt_instances ()) && rm.desc = Tnil then () else*)
+///       if !(trace_gadt_instances ()) then
+///         update_level !env rm.level (newgenty (Tvariant row));
+/// ```
+///
+/// The kernel's form of `#A(y) === v` with `v: [> #A(int)]`, which
+/// OCaml refuses (fixture `gadt_instance_row_variant_open_left`;
+/// CHECKER_DEPARTURES A1, "Third part", p02: the lowering of `v`'s row
+/// takes its payload `int` to 1004; the payloads' unification expands
+/// `a` at 2007 and unify2 then lowers `a` to 1004, which refuses the
+/// member, ctype.ml:2284-2285 and 587-588).
+///
+/// Witnesses, in a case at [`CASE`] with `n0 := int`:
+/// - `[> #A(int)]` whose payload is at `CASE + 1` and whose row
+///   variable is at `CASE - 1`, against `[> #A(n0)]` at `CASE + 1`:
+///   REFUSED, in both orders of the two rows.
+/// - the same with the row variable at `CASE + 1`: accepted.
+/// - the row's own node keeps its level: the lowering goes through a
+///   new node (`newgenty`).
+///
+/// Seen to be ACCEPTED before the change (the first witness, with the
+/// lowering of `set_more` taken out).
+#[test]
+fn a_row_is_lowered_to_its_row_variable_under_tracing() {
+    for mode in [Mode::Success, Mode::Explain] {
+        for reversed in [false, true] {
+            for (more_level, accepted) in [(CASE - 1, false), (CASE + 1, true)] {
+                let mut c = case_checker(mode);
+                let (y, int) = (constr(&mut c, N0, &[]), constr(&mut c, INT, &[]));
+                let (m1, m2) = (var_at(&mut c, more_level), var_at(&mut c, CASE + 1));
+                let v = variant_at(&mut c, CASE + 1, &[("A", Tag::Present(Some(int)))], m1, false, NONE);
+                let literal = variant_at(&mut c, CASE + 1, &[("A", Tag::Present(Some(y)))], m2, false, NONE);
+                let result = if reversed { c.unify(literal, v) } else { c.unify(v, literal) };
+                assert_eq!(result.is_ok(), accepted, "{mode:?}, reversed: {reversed}, the row variable at {more_level}");
+                assert!(c.frames.is_empty() && c.saved.is_empty());
+                assert_eq!(c.gadt & GADT_TRACING, 0);
+                if !accepted {
+                    assert_eq!(c.g.nodes[v.0 as usize].level, CASE + 1, "the row's own node is not lowered");
+                }
+            }
+        }
+    }
+}
+
+/// A member of an instance set that is a VARIABLE is not lowered below
+/// its set's level by the binding of another variable to it
+/// (compiler/ml/ctype.ml:2216-2225 and 584-589; CHECKER_REWRITE 8.6,
+/// decision 132; item 6 of the ninth turn's list):
+///
+/// ```text
+/// let unify1_var env t1 t2 =
+///   assert (is_Tvar t1);
+///   occur env t1 t2;
+///   occur_univar env t2;
+///   let d1 = t1.desc in
+///   link_type t1 t2;
+///   try update_level env t1.level t2
+///   with Unify _ as e ->
+///     t1.desc <- d1;
+///     raise e
+/// ...
+/// let rec update_level env level expand ty =
+///   let ty = repr ty in
+///   if ty.level > level then (
+///     (match Env.gadt_instance_level env ty with
+///     | Some lv -> if level < lv then raise (Unify [(ty, newvar2 level)])
+///     | None -> ());
+/// ```
+///
+/// A variable joins a set as the expansion of a member that is an
+/// abbreviation of its parameter (`Env.add_gadt_instances env lv [ty;
+/// ty']`, 1227) or through `add_gadt_instance_chain` of unify2
+/// (2297-2298); here it is added by hand.
+///
+/// Witnesses, in a case at [`CASE`], `v` a variable at `CASE + 1` that
+/// is a member of the case's set:
+/// - `w` at `CASE - 1` against `v` (`w` is bound: `Tvar _, _ ->
+///   unify1_var !env t1 t2`, 2242): REFUSED; `w` is a variable again,
+///   `v` keeps its level; in `Mode::Explain` the trace ends in `v` and
+///   a new variable at `CASE - 1`.
+/// - `v` against `w`: `v` is the one bound, and `w` is not above it:
+///   accepted, nothing is lowered and nothing asked (the member's
+///   representative is then `w`, below the set's level, as in OCaml).
+/// - `w` at `CASE` against `v`: accepted, `v` is at `CASE`.
+/// - a variable that is no member comes down to `CASE - 1`.
+///
+/// Seen to be ACCEPTED before the change (the first witness, with
+/// `bind_leaf` writing the level whatever the byte `gadt` says).
+#[test]
+fn a_member_that_is_a_variable_is_not_lowered_below_its_set() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let mut c = case_checker(mode);
+        let (v, w) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
+        c.add_instances(CASE, &[v]);
+        assert_ne!(c.gadt & GADT_MEMBER, 0);
+        assert!(c.unify(w, v).is_err(), "{mode:?}");
+        assert_eq!((c.g.repr(w), c.g.repr(v)), (w, v));
+        assert_eq!((c.g.nodes[w.0 as usize].tag(), c.g.nodes[v.0 as usize].level), (VAR, CASE + 1));
+        if mode == Mode::Explain {
+            let &[node, variable] = c.trace.last().expect("the pair of the refusal");
+            let variable = c.g.nodes[variable.0 as usize];
+            assert_eq!((node, variable.tag(), variable.level), (v, VAR, CASE - 1));
+        }
+        let inside = var_at(&mut c, CASE);
+        assert!(c.unify(inside, v).is_ok());
+        let lowered = c.g.repr(v);
+        assert_eq!(c.g.nodes[lowered.0 as usize].level, CASE);
+        let (free, low) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
+        assert!(c.unify(low, free).is_ok());
+        let free = c.g.repr(free);
+        assert_eq!(c.g.nodes[free.0 as usize].level, CASE - 1);
+
+        let mut c = case_checker(mode);
+        let (v, w) = (var_at(&mut c, CASE + 1), var_at(&mut c, CASE - 1));
+        c.add_instances(CASE, &[v]);
+        assert!(c.unify(v, w).is_ok(), "{mode:?}");
+        assert_eq!((c.g.repr(v), c.g.nodes[w.0 as usize].level), (w, CASE - 1));
+    }
+}
+
+/// The two lowerings under tracing at 10,000 (CHECKER_REWRITE 8.6,
+/// decision 131): the pass of `unify_fields` that gives each common
+/// field's frame the row variable, the lowering of each field's type
+/// (`lower_traced_field`), and the lowering of a row of n tags
+/// (`lower_traced_row`). Shapes, in a case at [`CASE`]:
+/// - two objects of n common fields, each field's type a node `int` of
+///   its own at `CASE + 1`, the left object ending in a variable at
+///   `CASE`: each of the n left types is lowered (asserted on the first
+///   and the last);
+/// - two open rows of n common tags, the payloads nodes `int` of their
+///   own at `CASE + 1`, the left row variable at `CASE`: each left
+///   payload is lowered.
+///
+/// For each: at most 11 times the steps from 1,000 to 10,000, and at
+/// least n steps more than the same unification outside the case (no
+/// tracing), which is what the loops add. Seen to fail with the pass of
+/// `unify_fields` taken out (the first shape lowers nothing).
+#[test]
+fn the_lowerings_under_tracing_at_ten_thousand() {
+    let objects = |n: u32, traced: bool| {
+        let mut c = if traced { case_checker(Mode::Success) } else { pattern_checker(Mode::Success).0 };
+        c.g.level = CASE + 1;
+        let labels: Vec<String> = (0..n).map(|at| format!("f{at:05}")).collect();
+        let side = |c: &mut Checker| -> Vec<(&str, bool, Ty)> {
+            labels.iter().map(|label| (label.as_str(), false, constr(c, INT, &[]))).collect()
+        };
+        let (f1, f2) = (side(&mut c), side(&mut c));
+        let (rest, nil) = (var_at(&mut c, CASE), nil_at(&mut c, CASE + 1));
+        let (left, _) = obj(&mut c, &f1, rest);
+        let (right, _) = obj(&mut c, &f2, nil);
+        let count = steps::scope(|| c.unify(left, right).unwrap());
+        for at in [0, n as usize - 1] {
+            let lowered = c.g.nodes[f1[at].2.0 as usize].level;
+            assert_eq!(lowered, if traced { CASE } else { CASE + 1 }, "field {at}, traced: {traced}");
+        }
+        count
+    };
+    let rows = |n: u32, traced: bool| {
+        let mut c = if traced { case_checker(Mode::Success) } else { pattern_checker(Mode::Success).0 };
+        c.g.level = CASE + 1;
+        let labels: Vec<String> = (0..n).map(|at| format!("T{at:05}")).collect();
+        let side = |c: &mut Checker| -> Vec<(&str, Tag)> {
+            labels.iter().map(|label| (label.as_str(), Tag::Present(Some(constr(c, INT, &[]))))).collect()
+        };
+        let (t1, t2) = (side(&mut c), side(&mut c));
+        let (m1, m2) = (var_at(&mut c, CASE), var_at(&mut c, CASE + 1));
+        let left = variant_at(&mut c, CASE + 1, &t1, m1, false, NONE);
+        let right = variant_at(&mut c, CASE + 1, &t2, m2, false, NONE);
+        let count = steps::scope(|| c.unify(left, right).unwrap());
+        let Tag::Present(Some(first)) = t1[0].1 else { unreachable!() };
+        let first = c.g.repr(first);
+        assert_eq!(c.g.nodes[first.0 as usize].level <= CASE, traced, "traced: {traced}");
+        count
+    };
+    for (name, shape) in [("objects", &objects as &dyn Fn(u32, bool) -> u64), ("rows", &rows)] {
+        let (small, large) = (shape(1_000, true), shape(10_000, true));
+        assert!(large <= 11 * small, "{name}: {small} {large}");
+        let plain = shape(10_000, false);
+        assert!(large >= plain + 10_000, "{name}: {large} traced, {plain} plain");
+    }
+}

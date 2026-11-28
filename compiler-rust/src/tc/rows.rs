@@ -772,7 +772,9 @@ impl Checker {
     ///    ([`Checker::build_field`]), a field only on the right on the one
     ///    built at `l2`, and a name on both sides pushes a
     ///    [`FrameKind::Field`] frame (`left`, `right` the two field nodes,
-    ///    `extra` bit 0 `open1`, bit 1 `open2`). Walking backwards builds
+    ///    `extra` bit 0 `open1`, bit 1 `open2`; under tracing, after step
+    ///    3, the bits above hold `va`'s handle plus one, for the lowering
+    ///    of ctype.ml:2486: decision 131). Walking backwards builds
     ///    each list in name order (`List.fold_right`, ctype.ml:325-328) and
     ///    leaves the common fields to be popped in name order.
     /// 5. Push the pair `(rest1, built at l2)`, then the pair `(built at
@@ -783,7 +785,9 @@ impl Checker {
     /// Cost: the two flattenings, one step per merge step, one node and
     /// two list slots per field a side lacks, one 16-byte frame per common
     /// field, two pair frames; no descriptor row is made or written
-    /// (CHECKER_REWRITE 8.6, decision 27). `extras.fields` is cleared
+    /// (CHECKER_REWRITE 8.6, decision 27). One load of `Checker::gadt` a
+    /// call; under tracing one more step and one store a common field
+    /// (decision 131). `extras.fields` is cleared
     /// before it returns. (R3e)
     pub fn unify_fields(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
         // 1. Flatten, left first; the scratch is taken so that
@@ -854,6 +858,19 @@ impl Checker {
         let miss1 = n1 - common;
         let miss2 = fields.len() - n1 - common;
         let va = self.make_rowvar(l1.min(l2), miss2 == 0, rest1, miss1 == 0, rest2);
+        // `if !(trace_gadt_instances ()) then update_level !env va.level
+        // f1.f_typ` (ctype.ml:2486): under tracing each common field's
+        // frame carries `va`, whose level is read when the field is
+        // popped. One load of `gadt` a call; the frames are the last
+        // `common` pushed. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            let first = self.frames.len() - common;
+            for frame in &mut self.frames[first..] {
+                #[cfg(test)]
+                super::steps::tick();
+                frame.extra |= (va.0 + 1) << 2;
+            }
+        }
         // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478), after
         // `make_rowvar` may have named the right rest.
         if self.g.mode == Mode::Explain {
@@ -949,7 +966,11 @@ impl Checker {
     /// the two field nodes with the frame's `open1`, `open2`; its clash has
     /// no pair (`Err([NONE, NONE])`: `raise (Unify [])` outside the `try`).
     /// Then, in `Mode::Explain`, a [`FrameKind::FieldEnd`] frame with the
-    /// two field nodes, which stays below whatever the types push; then
+    /// two field nodes, which stays below whatever the types push; then,
+    /// when the frame carries the row variable (`extra` above 3: tracing
+    /// was on in [`Checker::unify_fields`]), the left type is lowered to
+    /// that variable's level (`Checker::lower_traced_field`,
+    /// ctype.ml:2486; one compare of `extra` otherwise); then
     /// the two types (slot 0 of each node), as `run_frames` treats a pair:
     /// their representatives, nothing when they are one node, else
     /// [`Checker::unify_pair`], whose clash is `Err([left, right])`.
@@ -968,10 +989,15 @@ impl Checker {
                 ..frame
             });
         }
+        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
+        // Under tracing the frame carries the row variable (bits 2 and
+        // up, plus one): one compare of the `extra` already loaded.
+        if frame.extra > 3 {
+            self.lower_traced_field(Ty((frame.extra >> 2) - 1), self.g.lists[n1.b as usize])?;
+        }
         // The pair of the two types goes on the stack and `run_frames` pops
         // it next: the representatives, nothing when they are one node,
         // else `unify_pair`, whose one call site stays in `run_frames`.
-        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
         self.frames.push(Frame {
             left: self.g.lists[n1.b as usize],
             right: self.g.lists[n2.b as usize],
@@ -979,6 +1005,31 @@ impl Checker {
             extra: 0,
         });
         Ok(())
+    }
+
+    /// `if !(trace_gadt_instances ()) then update_level !env va.level
+    /// f1.f_typ` (compiler/ml/ctype.ml:2486), inside the `try` of the
+    /// field: the left field's type `ty` is lowered to the level the
+    /// node `va` has NOW (`va.level` is read off the node itself, link
+    /// or not, after the two rests were unified: a link keeps the level
+    /// it had). A clash has no pair of the two types (it is not raised
+    /// by their `unify`): in `Mode::Explain` the trace holds the
+    /// escaping node and a variable ([`Checker::lower`]) and the
+    /// `FieldEnd` frame below gives the pair of the two fields. Reached
+    /// only under tracing. O(1) plus [`Checker::lower`]. Cold.
+    /// (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_field(&mut self, va: Ty, ty: Ty) -> Result<(), [Ty; 2]> {
+        let level = self.g.nodes[va.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let root = self.g.repr(ty);
+        if self.g.nodes[root.0 as usize].level <= level {
+            return Ok(());
+        }
+        self.lower(root, level).map_err(|Clash| [Ty(NONE), Ty(NONE)])
     }
 
     /// `unify_mutability ~open1 ~open2 f1 f2` (compiler/ml/ctype.ml:
@@ -1599,9 +1650,9 @@ impl Checker {
                 self.frames.push(Frame { left: rm1, right: rm2, kind: FrameKind::Fields, extra });
             }
             // 8. `set_more row2 r1; set_more row1 r2`.
-            self.set_more(row2, rm2, fixed2, r1, more, closed, name, false)
+            self.set_more(row2, right, rm2, fixed2, r1, more, closed, name, false)
                 .and_then(|pair2| {
-                    let pair1 = self.set_more(row1, rm1, fixed1, r2, more, closed, name, true)?;
+                    let pair1 = self.set_more(row1, left, rm1, fixed1, r2, more, closed, name, true)?;
                     Ok(pair2.or(pair1))
                 })
         };
@@ -1935,7 +1986,9 @@ impl Checker {
 
     /// `set_more row rest` (compiler/ml/ctype.ml:2593-2615). `rest` is
     /// `extras.row_scratch[rest]`, the fields the other row has and `row`
-    /// lacks; `row` is the `VariantRow` of the row that gains them, `rm`
+    /// lacks; `row` is the `VariantRow` of the row that gains them, `top`
+    /// the descriptor of its outermost node (for the lowering under
+    /// tracing between steps 2 and 3, `Checker::lower_traced_row`), `rm`
     /// its `more`, `fixed` its [`Checker::row_is_fixed`]; `more`, `closed`
     /// and `name` (a `VariantRow` whose `name` and `name_arguments` are
     /// the chosen row's, with `home` the list index those arguments are
@@ -1978,11 +2031,13 @@ impl Checker {
     /// row (12 bytes), one `VariantRow` (28), one `RowFieldRow` (20) per
     /// field left, and one slot per present type, per `Either` field, for
     /// `more` and per argument of the name. Nothing for a fixed row. One
-    /// step a field of `rest`. (R3f)
+    /// step a field of `rest`. One load of `Checker::gadt` a call; under
+    /// tracing one more node and the lowering (decision 131). (R3f)
     #[allow(clippy::too_many_arguments)]
     pub fn set_more(
         &mut self,
         row: VariantRow,
+        top: Node,
         rm: Ty,
         fixed: bool,
         rest: std::ops::Range<usize>,
@@ -2023,7 +2078,13 @@ impl Checker {
             }
             return Err(Clash);
         }
-        // 3. A fixed row (ctype.ml:2605-2608).
+        // `if !(trace_gadt_instances ()) then update_level !env rm.level
+        // (newgenty (Tvariant row))` (ctype.ml:2606-2607): one load of
+        // `gadt` a call. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            self.lower_traced_row(top, rm)?;
+        }
+        // 3. A fixed row (ctype.ml:2608-2611).
         if fixed {
             if more == rm {
                 return Ok(None);
@@ -2043,6 +2104,31 @@ impl Checker {
         }
         self.g.link(rm, ty);
         Ok(None)
+    }
+
+    /// `if !(trace_gadt_instances ()) then update_level !env rm.level
+    /// (newgenty (Tvariant row))` (compiler/ml/ctype.ml:2606-2607): the
+    /// whole row a `set_more` is about to extend is lowered to the level
+    /// of its own row variable `rm`, through a NEW node at the generic
+    /// level, so the row's own node keeps its level and its name
+    /// (`update_level` writes the node it is given: `set_level`, and
+    /// `ty.desc <- Tvariant {row with row_name = None}`, ctype.ml:
+    /// 615-623). The new node is `top`, the descriptor of the row's
+    /// outermost node, at the generic level: it shares the descriptor
+    /// row and the slots, so its children are the row's (the types of
+    /// its tags as their references read now, the arguments of its name,
+    /// `rm`), and nothing holds it afterwards. A clash is
+    /// [`Checker::lower`]'s. Reached only under tracing. One node of 16
+    /// bytes plus the walk. Cold. (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_row(&mut self, top: Node, rm: Ty) -> Result<(), Clash> {
+        let level = self.g.nodes[rm.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let ty = self.g.push(Node { level: GENERIC, ..top });
+        self.lower(ty, level)
     }
 
     /// `set_row_field e v` (compiler/ml/btype.ml:742-744) for a `v` that is
