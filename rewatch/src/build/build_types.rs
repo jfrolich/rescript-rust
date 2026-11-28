@@ -451,9 +451,6 @@ pub struct BuildCommandState {
     // of the build that compiled it. Identical output is not rewritten, so the
     // file's own modification time can be older (see `incremental`).
     pub js_confirmed_at: AHashMap<String, std::time::SystemTime>,
-    // Each source file's modification time (`Module:impl` / `Module:intf`),
-    // read before it is parsed; recorded with its dependencies.
-    pub source_mtimes: AHashMap<String, i64>,
     /// The incremental build's file facts, kept from the no-op check for the
     /// plan (see `incremental::module_times`).
     pub module_times: Option<AHashMap<String, super::incremental::ModuleTimes>>,
@@ -587,7 +584,6 @@ impl BuildCommandState {
             build_run: BuildRun::NotStarted,
             parse_warnings: Mutex::new(AHashMap::new()),
             js_confirmed_at: AHashMap::new(),
-            source_mtimes: AHashMap::new(),
             module_times: None,
         }
     }

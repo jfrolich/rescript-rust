@@ -601,7 +601,6 @@ pub fn release_compile_state(build_state: &mut BuildCommandState) {
     build_state.written_modules.clear();
     build_state.incremental_plan = false;
     build_state.js_confirmed_at.clear();
-    build_state.source_mtimes.clear();
     build_state.module_times = None;
 }
 
@@ -768,9 +767,6 @@ pub fn incremental_build_without_lock(
                 CompilationOutcome::Clean
             },
         );
-    }
-    if fresh_in_process {
-        incremental::collect_source_mtimes(build_state);
     }
     if incremental {
         incremental::seed_recorded_deps(build_state);
