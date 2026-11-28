@@ -7028,13 +7028,13 @@ mod tests {
     /// Seeds of the subtyping plans with objects and variants and with
     /// universal variables on which the NEW side differs from OCaml by
     /// design (decision 124: what R3j leaves to R6e is refused): a
-    /// coercion of a closed variant whose tags are all constant to a
-    /// nullary constructor that is `string` (or `int`, for numeric
-    /// tags). OCaml accepts it, through the hook the compiler installs
-    /// (`Tvariant v, _ when !variant_is_subtype env (row_repr v) t2 ->
-    /// cstrs`, compiler/ml/ctype.ml:4062; the hook is
-    /// `variant_is_subtype`, compiler/core/matching_polyfill.ml:51-70,
-    /// set at bs_conditional_initial.ml:33), and so does today's checker
+    /// coercion of a closed variant whose tags are all constant
+    /// (`Rabsent` or `Rpresent None`) to a type whose base is `string`
+    /// (or `int`, for numeric tags). OCaml accepts it, through the hook
+    /// the compiler installs (`Tvariant v, _ when !variant_is_subtype
+    /// env (row_repr v) t2 -> cstrs`, compiler/ml/ctype.ml:4062; the
+    /// hook is `variant_is_subtype`, compiler/core/matching_polyfill.ml:
+    /// 29-49, installed at bs_conditional_initial.ml:34), and so does today's checker
     /// (types/ctype.rs `variant_row_is_subtype_of_primitive`); the new
     /// side has no such arm, makes the constraint of the two types
     /// (step 13 of `subtype_pair`) and its forcing clashes. None of the
