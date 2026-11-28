@@ -2060,8 +2060,21 @@ impl Env {
         id: Ident,
         variance: Vec<super::variance::Variance>,
     ) -> Option<Arc<TypeDeclaration>> {
+        self.update_type_decl(id, |decl| decl.type_variance = variance)
+    }
+
+    /// Rebind the type `id` with its declaration changed by `update`, which
+    /// must leave its kind as it is: the labels and their array are kept.
+    /// Returns the new declaration, or `None` when `id` is not bound.
+    ///
+    /// Cost: one lookup, one copy of the declaration and one binding.
+    pub fn update_type_decl(
+        &mut self,
+        id: Ident,
+        update: impl FnOnce(&mut TypeDeclaration),
+    ) -> Option<Arc<TypeDeclaration>> {
         let mut decl = self.find_type_arc_by_ident(&id)?.as_ref().clone();
-        decl.type_variance = variance;
+        update(&mut decl);
         let decl = Arc::new(decl);
         self.bump_scope();
         #[cfg(debug_assertions)]
