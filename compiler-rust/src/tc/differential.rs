@@ -219,7 +219,7 @@ pub(crate) const RELATIONS: u16 = 1 << 11;
 /// coerce ([`subtyping_values`]). The operations get [`Op::Subtype`]
 /// and [`Op::Enlarge`], and the two sequences the typer runs for a
 /// coercion without a source (`Pexp_coerce`, compiler/ml/typecore.ml:
-/// 3565-3611): the target enlarged and the source unified with the
+/// 3565-3613): the target enlarged and the source unified with the
 /// enlargement, and the coercion of the source to the target; and an
 /// operand enlarged, then coerced to what it was enlarged from. The
 /// answers are lines of the form ahead of the operands, as a relation's
@@ -346,7 +346,7 @@ pub(crate) enum Op {
     /// constraints of `left :> right` are collected and, when that does
     /// not clash, forced at once, as the typer does for `(e : t1 :> t2)`
     /// and for `(e :> t)` when the trial of the enlarged target failed
-    /// (typecore.ml:3605-3611; types/typecore.rs `type_coerce`). What
+    /// (typecore.ml:3594-3613; types/typecore.rs `type_coerce`). What
     /// the forcing links stays. The answer line: `i: subtype = clash`
     /// when collecting clashed, otherwise the number of constraints,
     /// each constraint's two types in the order they are forced (left
@@ -434,6 +434,17 @@ impl Outcome {
             form: String::new(),
             unchanged: 0,
             changed: 0,
+        }
+    }
+
+    /// O(1): [`Outcome::ended`]; under [`SUBTYPING`] the form keeps the
+    /// answer lines of the operations before the failed one, so that a
+    /// coercion's answer is compared also in a case a later
+    /// unification ends. The other plans keep the empty form they had.
+    fn ended_with(index: usize, plan: Plan, answers: String) -> Outcome {
+        Outcome {
+            form: if plan.has(SUBTYPING) { answers } else { String::new() },
+            ..Outcome::ended(index)
         }
     }
 }
@@ -728,7 +739,7 @@ const PATTERN_ROWS: &str = "external q4: ([#A(n0) | #B], [#A(int) | #B], [#A(int
 /// (3705-3706) and `build_subtype` does not expand (`generic_abbrev` is
 /// false for a private abstract type, compiler/ml/ctype.ml:1317-1321);
 /// and a variant whose parameter is phantom, so neither `co` nor `cn`:
-/// `build_subtype` replaces its argument with a new variable (3496),
+/// `build_subtype` replaces its argument with a new variable (3494),
 /// the one change it makes outside an object or a variant row (a
 /// program without them never uses the budget up), and `subtype_rec`
 /// takes two of one path by variance (3679-3704) before any arm that
@@ -1563,7 +1574,7 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
         }
         if let Some(trace) = failure {
             if !explain {
-                return Outcome::ended(index);
+                return Outcome::ended_with(index, plan, relations);
             }
             let after = old_forms(&old, plan, &operands, &trace);
             record_failure(&mut outcome, index, &before, after);
@@ -2855,7 +2866,7 @@ pub(crate) fn run_new(program: &Program, plan: impl Into<Plan>, ops: &[Op], faul
                 return Outcome { failed: Some(index), form: new.relations, unchanged: 0, changed: 0 };
             }
             if !explain {
-                return Outcome::ended(index);
+                return Outcome::ended_with(index, plan, new.relations);
             }
             // A failed lowering has no trace on either side (`run_old`).
             let mut trace = match op {
@@ -5957,6 +5968,12 @@ mod tests {
         /// accepts a weak variable against a free universal variable and
         /// links it, where OCaml refuses.
         FreeUnivar,
+        /// [`SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS`] (decision 124):
+        /// the NEW side collects, for a closed variant of constant tags
+        /// against a nullary constructor, the constraint of the two
+        /// types, where OCaml and today's checker accept the pair
+        /// (`variant_is_subtype`, compiler/ml/ctype.ml:4062).
+        VariantToPrimitive,
     }
 
     /// O(line): the operation index, the relation and the answer of an
@@ -6042,6 +6059,60 @@ mod tests {
         out
     }
 
+    /// O(line): the index, the constraints (each `left :> right`, as
+    /// printed) and the end (`forced`, `force clash`) of an answer line
+    /// of [`Op::Subtype`] that collected; `None` for any other line.
+    fn subtype_line(line: &str) -> Option<(usize, Vec<&str>, &str)> {
+        let (index, rest) = line.split_once(": subtype = ")?;
+        let (rest, end) = rest.rsplit_once(", ")?;
+        let at = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let count: usize = rest[..at].parse().ok()?;
+        let mut constraints = Vec::new();
+        let (mut depth, mut start) = (0usize, 0usize);
+        for (offset, c) in rest[at..].char_indices() {
+            let offset = at + offset;
+            match c {
+                '[' if depth == 0 => {
+                    start = offset + 1;
+                    depth = 1;
+                }
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        constraints.push(&rest[start..offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (constraints.len() == count).then_some((index.parse().ok()?, constraints, end))
+    }
+
+    /// O(text): whether a constraint as printed is a closed variant of
+    /// constant tags against a nullary constructor:
+    /// `&0[l][closed #A #B | &1[l]nil] :> &2[l]name`.
+    fn variant_against_a_nullary_constructor(constraint: &str) -> bool {
+        let Some((left, right)) = constraint.split_once(" :> ") else {
+            return false;
+        };
+        let mark = |text: &str| -> Option<usize> {
+            let text = text.strip_prefix('&')?;
+            let close = text.find(']')?;
+            (text[..close].split_once('[')?.0.chars().all(|c| c.is_ascii_digit())).then_some(close + 2)
+        };
+        let row = mark(left).and_then(|at| left[at..].strip_prefix("[closed ")).and_then(|rest| rest.split_once(" | "));
+        let constant = row.is_some_and(|(tags, end)| {
+            tags.split(' ').all(|tag| tag.strip_prefix('#').is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())))
+                && mark(end).is_some_and(|at| &end[at..] == "nil]")
+        });
+        let nullary = mark(right).is_some_and(|at| {
+            let name = &right[at..];
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        constant && nullary
+    }
+
     /// O(text): `Ok` when the two outcomes of a listed seed differ and
     /// differ as `class` says; otherwise the reason, with the first line
     /// that does not fit, old beside new.
@@ -6104,6 +6175,42 @@ mod tests {
                         n.get(first).copied(),
                     ),
                 }
+            }
+            SeedClass::VariantToPrimitive => {
+                // The first line that differs is the answer of one
+                // coercion on both sides: the new side's constraints are
+                // the old side's with one or more of a closed variant of
+                // constant tags against a nullary constructor among them,
+                // in order, and its forcing clashed there, which ended
+                // the case. What the old side did after it is not read:
+                // the new side has stopped.
+                let Some(first) = first else {
+                    return refuse("no line differs", None, None);
+                };
+                let (left, right) = (o.get(first).copied(), n.get(first).copied());
+                let (Some((at_old, old_constraints, _)), Some((at_new, new_constraints, end))) =
+                    (left.and_then(subtype_line), right.and_then(subtype_line))
+                else {
+                    return refuse("the first line that differs is not the answer of a coercion on both sides", left, right);
+                };
+                if at_old != at_new || new.failed != Some(at_new) || end != "force clash" {
+                    return refuse("the new side's forcing of this coercion did not clash and end the case", left, right);
+                }
+                let mut rest = old_constraints.iter().peekable();
+                let mut extra = 0;
+                for constraint in new_constraints {
+                    if rest.peek() == Some(&&constraint) {
+                        rest.next();
+                    } else if variant_against_a_nullary_constructor(constraint) {
+                        extra += 1;
+                    } else {
+                        return refuse("a constraint of the new side is neither the old side's nor a variant against a nullary constructor", left, right);
+                    }
+                }
+                if rest.next().is_some() || extra == 0 {
+                    return refuse("the new side's constraints are not the old side's and a variant against a nullary constructor", left, right);
+                }
+                Ok(())
             }
             SeedClass::Nil => {
                 if !same_rest {
@@ -6344,24 +6451,24 @@ mod tests {
         "two nullary constructors of one path (3672)",
         "an abbreviation expanded on the left (3673-3675)",
         "an abbreviation expanded on the right (3676-3678)",
-        "by variance: a covariant argument (3692)",
-        "by variance: a contravariant argument (3693)",
-        "by variance: an invariant argument (3684-3691)",
-        "by variance: an invariant argument that leaves a constraint (3686-3691)",
-        "by variance: an argument of neither (3694)",
-        "by variance: no declaration (3696-3697)",
-        "a private abbreviation on the left (3698-3699)",
+        "by variance: a covariant argument (3699)",
+        "by variance: a contravariant argument (3700)",
+        "by variance: an invariant argument (3686-3691)",
+        "by variance: an invariant argument that leaves a constraint (3692-3698)",
+        "by variance: an argument of neither (3701)",
+        "by variance: no declaration (3703-3704)",
+        "a private abbreviation on the left (3705-3706)",
         "two nullary constructors of two paths (3721-4027; decision 124)",
         "a closed variant against a nullary constructor (4039-4062; decision 124)",
         "two objects that both end in a variable (4030-4033)",
         "two objects (subtype_fields, 4034)",
-        "subtype_fields: a field missing on the left (4126-4134)",
+        "subtype_fields: a field missing on the left (4127-4134)",
         "subtype_fields: a field missing on the right (4116-4124)",
-        "subtype_fields: two fields of different mutability (4136-4172)",
-        "subtype_fields: a mutable field on the right (4146-4172)",
+        "subtype_fields: two fields of different mutability (4140-4172)",
+        "subtype_fields: a mutable field on the right (4144-4172)",
         "subtype_row: one constructor at both ends (4180-4181)",
-        "subtype_row: a closed left row without a tag of its own (4182-4195)",
-        "subtype_row: two universal variables (4196-4209)",
+        "subtype_row: a closed left row without a tag of its own (4182-4194)",
+        "subtype_row: two universal variables (4195-4209)",
         "subtype_row: Exit, the constraint of the two rows (4037-4038, 4210)",
         "two polymorphic types without variables (4063)",
         "a polymorphic type with variables on the left only (4064-4066)",
@@ -6386,7 +6493,7 @@ mod tests {
         "Tnil (3576-3582)",
         "a polymorphic type (3584-3586)",
         "the path found again (memq_warn, 3409-3413)",
-        "the depth used up: an abbreviation not expanded at level 0 (3481-3484)",
+        "the depth used up: an abbreviation not expanded at level 0 (3483-3484)",
     ];
 
     /// O(1): whether `ty` is a constructor the old side's `expand_head`
@@ -6840,8 +6947,8 @@ mod tests {
     /// forcing clashes, an enlargement changes the type and one leaves
     /// it. The counts are printed; each floor is at most a third of
     /// what was seen and never below 2 (seen, in the order of
-    /// `subtyping_answers`: `[19, 865, 257, 147, 100, 653]`, `[8, 854,
-    /// 268, 191, 350, 379]`, `[5, 614, 216, 147, 295, 271]`). The
+    /// `subtyping_answers`: `[19, 973, 274, 147, 119, 824]`, `[8, 962,
+    /// 284, 191, 438, 487]`, `[5, 681, 223, 147, 355, 338]`). The
     /// answer lines are read from every case, also one that a clash
     /// ended (its lines are kept). The arms the operations reach
     /// ([`count_arms`]) are printed too.
@@ -6892,7 +6999,7 @@ mod tests {
     /// a constraint before it forces, and an enlargement that returns
     /// its operand are each reported: the harness compares the answer
     /// lines and what the forcing linked. `co<'a> :> co<int>` collects
-    /// `'a :> int` (the covariant argument, compiler/ml/ctype.ml:3692),
+    /// `'a :> int` (the covariant argument, compiler/ml/ctype.ml:3699),
     /// which the forcing links; `ph<int>` enlarges to `ph<'_>` (3494).
     ///
     /// Reaches: R3j.
@@ -6917,5 +7024,160 @@ mod tests {
         let outcome = compare(0, &program, plan, &enlarge, Fault::None).unwrap();
         assert!(outcome.form.starts_with("2: enlarge = false, new\n"), "{}", outcome.form);
         assert!(compare(0, &program, plan, &enlarge, Fault::EnlargeUnchanged).is_err());
+    }
+
+    /// Seeds of the subtyping plans with objects and variants and with
+    /// universal variables on which the NEW side differs from OCaml by
+    /// design (decision 124: what R3j leaves to R6e is refused): a
+    /// coercion of a closed variant whose tags are all constant to a
+    /// nullary constructor that is `string` (or `int`, for numeric
+    /// tags). OCaml accepts it, through the hook the compiler installs
+    /// (`Tvariant v, _ when !variant_is_subtype env (row_repr v) t2 ->
+    /// cstrs`, compiler/ml/ctype.ml:4062; the hook is
+    /// `variant_is_subtype`, compiler/core/matching_polyfill.ml:51-70,
+    /// set at bs_conditional_initial.ml:33), and so does today's checker
+    /// (types/ctype.rs `variant_row_is_subtype_of_primitive`); the new
+    /// side has no such arm, makes the constraint of the two types
+    /// (step 13 of `subtype_pair`) and its forcing clashes. None of the
+    /// 15,000 cases of the two plans the test runs differs: the list is
+    /// empty, and [`VARIANT_TO_PRIMITIVE_SEEDS`] holds the seeds of the
+    /// class found outside them, which `a_listed_seed_of_subtyping_must_fit_its_class`
+    /// runs.
+    const SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS: [u64; 0] = [];
+
+    /// Seeds of [`SeedClass::VariantToPrimitive`] found outside the
+    /// cases of `subtyping_plan_agrees_on_generated_cases`, with their
+    /// plans: program 423 of the plan with objects and variants
+    /// (`[#A | #B] :> a0<a3>`, `a0<'a> = string`), and programs 41 and
+    /// 383 of that plan with [`CELLS`] and [`BUILD`] (`[#A] :> a1`,
+    /// `a1 = string`; `[#A | #C] :> string` beside two constraints both
+    /// sides collect).
+    const VARIANT_TO_PRIMITIVE_SEEDS: [(u16, u64); 3] = [
+        (SUBTYPING | OBJECTS | VARIANTS, 423_001_306),
+        (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 41_000_167),
+        (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 383_001_184),
+    ];
+
+    /// The arms of [`SUBTYPE_ARMS`] that no operation of the generated
+    /// cases reaches, each with the reason: by variance with no
+    /// declaration (every constructor of a case is declared in the unit
+    /// or predefined, and the old side's environment has them all); the
+    /// arm of a row that ends in one constructor on both sides (a row
+    /// ends in a constructor only as the expansion of a private row
+    /// type, which no program declares, and no operation expands a
+    /// private type: [`Op::Expand`] is `expand_head`); two packages (no
+    /// program has a package type: that needs a module type in the
+    /// unit, and on the new side a supplier of declarations,
+    /// `Checker::packages`, which `New::convert` does not install; the
+    /// harness's one supplier is [`FreshNames`], of pattern mode). Every
+    /// arm of [`ENLARGE_ARMS`] is reached.
+    const UNREACHED_SUBTYPE_ARMS: [usize; 3] = [12, 22, 30];
+
+    /// The acceptance test of R3j against today's checker: 10,000 cases
+    /// of every operation, coercions and enlargements on plain programs,
+    /// 10,000 on programs with objects and variants and 5,000 with
+    /// universal variables (the sizes of the R3i test). Each case
+    /// compares the answer line of every coercion (the clash of the
+    /// collection, the constraints in order, the clash of the forcing)
+    /// and of every enlargement, and the form of every operand after
+    /// them: what a forcing linked, and the enlarged types. The seeds
+    /// that differ must be exactly the listed ones (none), and each
+    /// listed seed must differ as its class says (`fits`). The arms of
+    /// `subtype_rec` and `build_subtype` the cases reach are counted
+    /// ([`count_arms`]) and printed: every arm is reached but those of
+    /// [`UNREACHED_SUBTYPE_ARMS`], which none is.
+    ///
+    /// Reaches: R3j.
+    #[test]
+    fn subtyping_plan_agrees_on_generated_cases() {
+        let mut subtype = [0usize; SUBTYPE_ARMS.len()];
+        let mut enlarge = [0usize; ENLARGE_ARMS.len()];
+        for (at, programs) in [(0, 100), (1, 100), (2, 50)] {
+            let with = SUBTYPING_PLANS[at];
+            let plan = Plan::new(Tier::Full, with);
+            let (coverage, differing) = run_plan(plan, 1, programs, 100);
+            let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
+            let lists: &[(&str, &[u64], SeedClass)] = match at {
+                0 => &[],
+                _ => &[(
+                    "SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS",
+                    &SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS,
+                    SeedClass::VariantToPrimitive,
+                )],
+            };
+            let mut known: Vec<u64> = lists.iter().flat_map(|(_, seeds, _)| seeds.iter().copied()).collect();
+            known.sort_unstable();
+            let unknown = differing.iter().find(|(seed, _)| !known.contains(seed));
+            assert!(seeds == known, "plan {with:#x}: {seeds:?}\n{}", unknown.map_or("", |(_, report)| report.as_str()));
+            assert_eq!(coverage.cases + known.len(), programs as usize * 100);
+            assert!(coverage.failures * 20 > coverage.cases, "{coverage:?}");
+            let mut refused = Vec::new();
+            for &(list, seeds, class) in lists {
+                for &seed in seeds {
+                    let (program, ops) = case(plan, seed);
+                    let old = run_old(&program, plan, &ops);
+                    let new = run_new(&program, plan, &ops, Fault::None);
+                    if let Err(reason) = fits(class, &old, &new) {
+                        refused.push(format!(
+                            "plan {with:#x}, seed {seed}, {list}: {reason}\n--- operations\n{ops:?}\n--- old: failed {:?}\n{}--- new: failed {:?}\n{}",
+                            old.failed, old.form, new.failed, new.form
+                        ));
+                    }
+                }
+            }
+            assert!(refused.is_empty(), "{} listed seeds do not fit their class\n{}", refused.len(), refused.join("\n"));
+            // The arms, on the cases `run_plan` drew.
+            let (mut plan_subtype, mut plan_enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
+            for seed in 1..=programs {
+                let program = compile(program_source(&mut Rng(seed), plan));
+                for sequence in 0..100 {
+                    let ops = operations(&mut Rng(seed * 1_000_003 + sequence), plan, program.values.len());
+                    count_arms(&program, plan, &ops, &mut plan_subtype, &mut plan_enlarge);
+                }
+            }
+            print_arms(with, &plan_subtype, &plan_enlarge);
+            subtype.iter_mut().zip(plan_subtype).for_each(|(sum, count)| *sum += count);
+            enlarge.iter_mut().zip(plan_enlarge).for_each(|(sum, count)| *sum += count);
+        }
+        for (arm, (name, count)) in SUBTYPE_ARMS.iter().zip(subtype).enumerate() {
+            let unreached = UNREACHED_SUBTYPE_ARMS.contains(&arm);
+            assert!((count == 0) == unreached, "subtype_rec arm {arm}, {name}: reached {count} times");
+        }
+        for (name, count) in ENLARGE_ARMS.iter().zip(enlarge) {
+            assert!(count > 0, "build_subtype arm {name}: not reached");
+        }
+    }
+
+    /// The class of the subtyping plans takes its real seeds and refuses
+    /// what it does not describe: each seed of
+    /// [`VARIANT_TO_PRIMITIVE_SEEDS`] is made again, its two sides
+    /// differ, and they fit [`SeedClass::VariantToPrimitive`]; the same
+    /// outcome on both sides, the two sides the other way round, and a
+    /// new side whose extra constraint is of another shape are refused.
+    ///
+    /// Reaches: R3j.
+    #[test]
+    fn a_listed_seed_of_subtyping_must_fit_its_class() {
+        for (with, seed) in VARIANT_TO_PRIMITIVE_SEEDS {
+            let plan = Plan::new(Tier::Full, with);
+            let (program, ops) = case(plan, seed);
+            let old = run_old(&program, plan, &ops);
+            let new = run_new(&program, plan, &ops, Fault::None);
+            assert_ne!(old, new, "seed {seed} of plan {with:#x} does not differ");
+            fits(SeedClass::VariantToPrimitive, &old, &new)
+                .unwrap_or_else(|reason| panic!("seed {seed} of plan {with:#x}: {reason}\n{}--\n{}", old.form, new.form));
+            assert!(fits(SeedClass::VariantToPrimitive, &old, &old).is_err());
+            assert!(fits(SeedClass::VariantToPrimitive, &new, &old).is_err());
+        }
+        let outcome = |failed: Option<usize>, form: &str| Outcome { failed, form: form.to_string(), unchanged: 0, changed: 0 };
+        let old = outcome(None, "3: subtype = 0, forced\n0 = &0[0][closed #A | &1[0]nil]\n");
+        let new = outcome(Some(3), "3: subtype = 1 [&0[0][closed #A | &1[0]nil] :> &2[0]string], force clash\n");
+        assert_eq!(fits(SeedClass::VariantToPrimitive, &old, &new), Ok(()));
+        let other = outcome(Some(3), "3: subtype = 1 [&0[0][closed #A(&1[0]int) | &2[0]nil] :> &3[0]string], force clash\n");
+        assert!(fits(SeedClass::VariantToPrimitive, &old, &other).unwrap_err().contains("neither the old side's"));
+        let open = outcome(Some(3), "3: subtype = 1 [&0[0][#A | &1[0]'] :> &2[0]string], force clash\n");
+        assert!(fits(SeedClass::VariantToPrimitive, &old, &open).is_err());
+        let forced = outcome(None, "3: subtype = 1 [&0[0][closed #A | &1[0]nil] :> &2[0]string], forced\n");
+        assert!(fits(SeedClass::VariantToPrimitive, &old, &forced).is_err());
     }
 }
