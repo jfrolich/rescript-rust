@@ -496,6 +496,41 @@ fn next_file_events(
     }
 }
 
+/// Which file of a module a source path is.
+enum SourceRole {
+    Implementation,
+    Interface,
+}
+
+/// The modules' source files by absolute path, for marking the module a
+/// content edit changed without searching every module for it.
+struct SourceIndex(ahash::AHashMap<PathBuf, (String, SourceRole)>);
+
+impl SourceIndex {
+    fn of(build_state: &BuildCommandState) -> Self {
+        let mut paths = ahash::AHashMap::with_capacity(build_state.modules.len());
+        for (module_name, module) in build_state.modules.iter() {
+            let SourceType::SourceFile(source_file) = &module.source_type else {
+                continue;
+            };
+            let package = build_state
+                .get_package(&module.package_name)
+                .expect("Package not found");
+            paths.insert(
+                package.path.join(&source_file.implementation.path),
+                (module_name.clone(), SourceRole::Implementation),
+            );
+            if let Some(interface) = &source_file.interface {
+                paths.insert(
+                    package.path.join(&interface.path),
+                    (module_name.clone(), SourceRole::Interface),
+                );
+            }
+        }
+        SourceIndex(paths)
+    }
+}
+
 /// What the module registry holds between builds. Each build leaves it
 /// empty (`build::record_and_release`), and the next build starts from the
 /// build record; editor tooling fills it from the record when it is first
@@ -561,6 +596,9 @@ fn watch_loop(
     let mut reported_contents = ReportedContents::default();
     let mut registry = IdleRegistry::Empty;
     let mut tooling_requests = Vec::new();
+    // Built on the first content edit, dropped when a full build replaces
+    // the build state.
+    let mut source_index: Option<SourceIndex> = None;
     loop {
         for request in tooling_requests.drain(..) {
             serve_tooling_request(&mut build_state, &mut registry, request);
@@ -656,39 +694,29 @@ fn watch_loop(
                                 log::debug!("{path:?} is unchanged since its previous event");
                                 continue;
                             }
-                            let build::build_types::BuildState {
-                                modules, packages, ..
-                            } = &mut build_state.build_state;
-                            for module in modules.values_mut() {
-                                let package = packages.get(&module.package_name).expect("Package not found");
-                                let SourceType::SourceFile(ref mut source_file) = module.source_type else {
-                                    continue;
+                            let index = source_index.get_or_insert_with(|| SourceIndex::of(&build_state));
+                            if let Some((module_name, role)) = index.0.get(&canonicalized_path_buf)
+                                && let Some(module) = build_state.build_state.modules.get_mut(module_name)
+                                && let SourceType::SourceFile(source_file) = &mut module.source_type
+                            {
+                                let file = match role {
+                                    SourceRole::Implementation => Some((
+                                        &mut source_file.implementation.last_modified,
+                                        &mut source_file.implementation.parse_dirty,
+                                    )),
+                                    SourceRole::Interface => {
+                                        source_file.interface.as_mut().map(|interface| {
+                                            (&mut interface.last_modified, &mut interface.parse_dirty)
+                                        })
+                                    }
                                 };
-
-                                let canonicalized_implementation_file =
-                                    package.path.join(&source_file.implementation.path);
-                                if canonicalized_path_buf == canonicalized_implementation_file {
+                                if let Some((last_modified, parse_dirty)) = file {
                                     if let Ok(modified) =
                                         canonicalized_path_buf.metadata().and_then(|x| x.modified())
                                     {
-                                        source_file.implementation.last_modified = modified;
-                                    };
-                                    source_file.implementation.parse_dirty = true;
-                                    break;
-                                }
-
-                                // mark the interface file dirty
-                                if let Some(ref mut interface) = source_file.interface {
-                                    let canonicalized_interface_file = package.path.join(&interface.path);
-                                    if canonicalized_path_buf == canonicalized_interface_file {
-                                        if let Ok(modified) =
-                                            canonicalized_path_buf.metadata().and_then(|x| x.modified())
-                                        {
-                                            interface.last_modified = modified;
-                                        }
-                                        interface.parse_dirty = true;
-                                        break;
+                                        *last_modified = modified;
                                     }
+                                    *parse_dirty = true;
                                 }
                             }
                             needs_compile_type = CompileType::Incremental;
@@ -848,6 +876,7 @@ fn watch_loop(
                     build::record_and_release(&mut build_state);
                 }
                 needs_compile_type = CompileType::None;
+                source_index = None;
 
                 // The removal event of watch.lock can be lost while watches are re-registered
                 // (some backends restart their event stream), so check the file itself.
