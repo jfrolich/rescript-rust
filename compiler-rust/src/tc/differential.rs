@@ -399,6 +399,16 @@ pub(crate) enum Fault {
     ExpressionMode,
     /// A relation answers the opposite. [`RELATIONS`].
     WrongAnswer,
+    /// [`Op::Subtype`]'s collection answers the opposite: a clash where
+    /// it collected, and where it clashed no constraint and a forcing
+    /// that succeeds. [`SUBTYPING`].
+    WrongCollect,
+    /// [`Op::Subtype`] drops the last constraint it collected before it
+    /// forces them (its answer line still lists it). [`SUBTYPING`].
+    DroppedConstraint,
+    /// [`Op::Enlarge`] returns its operand unchanged, with the flag the
+    /// enlargement returned. [`SUBTYPING`].
+    EnlargeUnchanged,
 }
 
 /// What one side reports for one case.
@@ -2440,6 +2450,10 @@ impl New {
                 let mut line = format!("{}: subtype = ", self.applied);
                 let mut coercion = super::relate::Coercion::default();
                 let collected = self.checker.subtype(left, right, &mut coercion).is_ok();
+                let collected = collected != (fault == Fault::WrongCollect);
+                if fault == Fault::WrongCollect {
+                    coercion.constraints.clear();
+                }
                 if !collected {
                     line.push_str("clash\n");
                     self.relations.push_str(&line);
@@ -2458,6 +2472,9 @@ impl New {
                     self.node_form(constraint.right, &mut seen, &mut count, &mut line);
                     line.push(']');
                 }
+                if fault == Fault::DroppedConstraint {
+                    coercion.constraints.pop();
+                }
                 let forced = self.checker.force_subtype(&coercion).is_ok();
                 line.push_str(if forced { ", forced\n" } else { ", force clash\n" });
                 self.relations.push_str(&line);
@@ -2467,7 +2484,10 @@ impl New {
             }
             Op::Enlarge(operand) => {
                 let ty = self.operands[operand as usize];
-                let (enlarged, warn) = self.checker.enlarge_type(ty);
+                let (mut enlarged, warn) = self.checker.enlarge_type(ty);
+                if fault == Fault::EnlargeUnchanged {
+                    enlarged = ty;
+                }
                 let same = if self.checker.g.repr(enlarged) == self.checker.g.repr(ty) { "same" } else { "new" };
                 let _ = writeln!(self.relations, "{}: enlarge = {warn}, {same}", self.applied);
                 self.operands.push(enlarged);
@@ -6854,5 +6874,48 @@ mod tests {
                 assert!(*count >= floor, "plan {with:#x}: {counts:?} against the floors {:?}", FLOORS[at]);
             }
         }
+    }
+
+    /// O(the program): the fixed program of the subtyping self-tests: the
+    /// declarations of [`SUBTYPING_TYPES`] and the values of
+    /// [`subtyping_values`] of the plan.
+    fn subtyping_program(plan: Plan) -> Program {
+        let mut source = String::from("type t0\ntype t1<'a>\n");
+        source.push_str(SUBTYPING_TYPES);
+        for value in subtyping_values(plan) {
+            source.push_str(value);
+        }
+        compile(source)
+    }
+
+    /// A coercion whose collection answers the opposite, one that drops
+    /// a constraint before it forces, and an enlargement that returns
+    /// its operand are each reported: the harness compares the answer
+    /// lines and what the forcing linked. `co<'a> :> co<int>` collects
+    /// `'a :> int` (the covariant argument, compiler/ml/ctype.ml:3692),
+    /// which the forcing links; `ph<int>` enlarges to `ph<'_>` (3494).
+    ///
+    /// Reaches: R3j.
+    #[test]
+    fn a_wrong_coercion_is_reported() {
+        let plan = Plan::new(Tier::Full, SUBTYPING);
+        let program = subtyping_program(plan);
+        let coerce = [Op::Instance(0), Op::Child(0, 0), Op::Child(0, 1), Op::Subtype(1, 2)];
+        let outcome = compare(0, &program, plan, &coerce, Fault::None).unwrap();
+        assert!(outcome.form.starts_with("3: subtype = 1 [&0[0]' :> &1[0]int], forced\n"), "{}", outcome.form);
+        // The forcing linked `'a` to the `int` of `co<int>`.
+        assert!(outcome.form.contains("0 = &0[0]fn(&1[0]co<&2[0]int>, &3[0]co<@2>,"), "{}", outcome.form);
+        assert!(compare(0, &program, plan, &coerce, Fault::WrongCollect).is_err());
+        let dropped = compare(0, &program, plan, &coerce, Fault::DroppedConstraint).unwrap_err();
+        assert!(dropped.contains("0 = &0[0]fn(&1[0]co<&2[0]'>, &3[0]co<&4[0]int>,"), "{dropped}");
+        // A clash taken for a collection: two tuples of two lengths.
+        let clash = [Op::Instance(1), Op::Child(0, 0), Op::Child(0, 1), Op::Subtype(1, 2)];
+        let outcome = compare(0, &program, plan, &clash, Fault::None).unwrap();
+        assert_eq!((outcome.failed, outcome.form.as_str()), (Some(3), "3: subtype = clash\n"));
+        assert!(compare(0, &program, plan, &clash, Fault::WrongCollect).is_err());
+        let enlarge = [Op::Instance(2), Op::Child(0, 0), Op::Enlarge(1)];
+        let outcome = compare(0, &program, plan, &enlarge, Fault::None).unwrap();
+        assert!(outcome.form.starts_with("2: enlarge = false, new\n"), "{}", outcome.form);
+        assert!(compare(0, &program, plan, &enlarge, Fault::EnlargeUnchanged).is_err());
     }
 }
