@@ -5652,15 +5652,31 @@ fn variant_runtime_representation_issues(
         .iter()
         .filter_map(|constructor| {
             let constructor_name = constructor.cd_id.name().to_string();
+            // variant_coercion.ml:59 `Cstr_tuple [{desc = Tconstr (p, [], _)}]
+            // when unboxed`: one payload that is a constructor without
+            // arguments, read as the declaration holds it. Any other payload
+            // falls to `Cstr_tuple _` (line 109).
+            let unboxed_payload = match &constructor.cd_args {
+                crate::types::decl::ConstructorArguments::CstrTuple(args) if unboxed => {
+                    match args.as_slice() {
+                        [arg] => match &*ctx.get_desc(*arg) {
+                            TypeDesc::Tconstr { path, args, .. } if args.is_empty() => Some(*path),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             match &constructor.cd_args {
-                crate::types::decl::ConstructorArguments::CstrTuple(args)
-                    if args.len() == 1 && unboxed =>
+                crate::types::decl::ConstructorArguments::CstrTuple(_)
+                    if let Some(payload_path) = unboxed_payload =>
                 {
                     let matches_unboxed_payload = (target_path
                         .same(&crate::types::predef::path_string())
                         || target_path.same(&crate::types::predef::path_float())
                         || target_path.same(&crate::types::predef::path_bigint()))
-                        && type_expr_path_same(ctx, args[0], target_path);
+                        && payload_path.same(target_path);
                     if matches_unboxed_payload {
                         None
                     } else {
