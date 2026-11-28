@@ -15669,21 +15669,31 @@ fn nondep_type_rec(
                 .row_fields
                 .iter()
                 .map(|(label, field)| {
-                    let repr_field = super::btype::row_field_repr(ctx, field);
+                    // OCaml copies the row with `copy_row … true row true`
+                    // (ctype.ml:4459, btype.ml:366-379): a field resolved to
+                    // `Rpresent None` or `Rabsent` is kept as the row held
+                    // it, and a conjunction keeps its reference.
+                    let repr_field = match field {
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => {
+                            return Some((label.clone(), field.clone()));
+                        }
+                        super::type_expr::RowField::Rpresent(Some(_)) => field.clone(),
+                        super::type_expr::RowField::Reither { .. } => {
+                            super::btype::row_field_repr(ctx, field)
+                        }
+                    };
                     let new_field = match repr_field {
                         super::type_expr::RowField::Rpresent(Some(ty)) => {
                             super::type_expr::RowField::Rpresent(Some(nondep_type_rec(
                                 ctx, env, mid, ty, cache,
                             )?))
                         }
-                        super::type_expr::RowField::Rpresent(None) => {
-                            super::type_expr::RowField::Rpresent(None)
-                        }
                         super::type_expr::RowField::Reither {
                             constant,
                             types,
                             matched,
-                            ..
+                            link,
                         } => {
                             let new_types: Option<Vec<_>> = types
                                 .iter()
@@ -15692,11 +15702,12 @@ fn nondep_type_rec(
                             super::type_expr::RowField::Reither {
                                 constant,
                                 types: new_types?,
-                                matched,
-                                link: super::type_expr::RowFieldRef::null(),
+                                matched: row.row_fixed || matched,
+                                link,
                             }
                         }
-                        super::type_expr::RowField::Rabsent => super::type_expr::RowField::Rabsent,
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => field.clone(),
                     };
                     Some((label.clone(), new_field))
                 })
