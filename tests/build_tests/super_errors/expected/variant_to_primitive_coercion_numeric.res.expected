@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variant_to_primitive_coercion_numeric.res[0m:[2m9:4-11[0m
+
+   7 [2m│[0m   let _ = [x, #1]
+   8 [2m│[0m   let _ = [x, #2]
+   [1;31m9[0m [2m│[0m   ([1;31mx :> int[0m)
+  10 [2m│[0m }
+  11 [2m│[0m 
+
+  Type [#1 | #2] is not a subtype of int

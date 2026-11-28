@@ -6677,12 +6677,14 @@ mod tests {
         let Some((first, _)) = row.row_fields.iter().next() else {
             return false;
         };
-        // Each field through `row_field_repr`, as today's checker reads it
+        // Each field as the row holds it, not through `row_field_repr`
+        // (matching_polyfill.ml:35-46): a conjunction resolved to present
+        // does not coerce, as today's checker reads it
         // (`variant_row_is_subtype_of_primitive`, types/ctype.rs).
         let constant = row
             .row_fields
             .iter()
-            .all(|(_, field)| matches!(crate::types::btype::row_field_repr(ctx, field), RowField::Rabsent | RowField::Rpresent(None)));
+            .all(|(_, field)| matches!(field, RowField::Rabsent | RowField::Rpresent(None)));
         let wanted = numeric(first.as_str());
         let same_kind = row.row_fields.iter().all(|(name, _)| numeric(name.as_str()) == wanted);
         let base = if wanted { crate::types::predef::path_int() } else { crate::types::predef::path_string() };
@@ -6844,12 +6846,13 @@ mod tests {
                     made
                 }
                 (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => self.row(row1, row2, depth),
-                // 4039-4061: a closed row against a nullary constructor whose
+                // 4039-4061: a row closed as the type holds it (no
+                // `row_repr`) against a nullary constructor whose
                 // declaration (after expansion) is a variant other than
                 // `bool` and `unit` (`can_try_coerce_polyvariant_to_variant`).
                 (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
                     if args.is_empty()
-                        && crate::types::btype::row_repr(ctx, &ctx.row_desc(row)).row_closed
+                        && ctx.row_desc(row).row_closed
                         && ctype::extract_concrete_typedecl(ctx, self.env, t2).is_some_and(|(_, path, decl)| {
                             matches!(decl.type_kind, crate::types::TypeKind::TypeVariant(..)) && !ctype::is_bool_or_unit(&path)
                         }) =>
@@ -7277,16 +7280,18 @@ mod tests {
 
     /// Seeds of [`SeedClass::VariantToPrimitive`] found outside the
     /// cases of `subtyping_plan_agrees_on_generated_cases`, with their
-    /// plans: program 423 of the plan with objects and variants
-    /// (`[#A | #B] :> a0<a3>`, `a0<'a> = string`), programs 41 and 383
-    /// of that plan with [`CELLS`] and [`BUILD`] (`[#A] :> a1`, `a1 =
-    /// string`; `[#A | #C] :> string` beside two constraints both sides
-    /// collect), and programs 301 and 797 of that plan with [`REFS`]
-    /// (`[#A | #C] :> string`, `[#A] :> string`). They are all the seeds
-    /// of the class in the sweep of CHECKER_REWRITE's paragraph "The
-    /// harness of subtyping as built" (775,000 further cases).
-    const VARIANT_TO_PRIMITIVE_SEEDS: [(u16, u64); 5] = [
-        (SUBTYPING | OBJECTS | VARIANTS, 423_001_306),
+    /// plans: programs 41 and 383 of the plan with objects, variants,
+    /// [`CELLS`] and [`BUILD`] (`[#A] :> a1`, `a1 = string`; `[#A | #C]
+    /// :> string` beside two constraints both sides collect), and
+    /// programs 301 and 797 of the plan with objects, variants and
+    /// [`REFS`] (`[#A | #C] :> string`, `[#A] :> string`). They are the
+    /// seeds of the class in the sweep of CHECKER_REWRITE's paragraph
+    /// "The harness of subtyping as built" (775,000 further cases) that
+    /// still differ; program 423 of the plan with objects and variants
+    /// (`[#A | #B] :> a0<a3>`) agrees since today's checker reads a
+    /// row's fields as the row holds them, as OCaml's
+    /// `variant_is_subtype` does.
+    const VARIANT_TO_PRIMITIVE_SEEDS: [(u16, u64); 4] = [
         (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 41_000_167),
         (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 383_001_184),
         (SUBTYPING | OBJECTS | VARIANTS | REFS, 301_000_939),
