@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_recursive_module_open_override_in_signature.res[0m:[2m2:9[0m
+
+  1 [2m│[0m module rec A: {
+  [1;31m2[0m [2m│[0m   open! [1;31mC[0m
+  3 [2m│[0m   let y: int
+  4 [2m│[0m } = {
+
+  Illegal recursive module reference
