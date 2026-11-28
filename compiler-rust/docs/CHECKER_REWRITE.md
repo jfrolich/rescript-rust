@@ -9584,8 +9584,11 @@ and item 8 below). In `src/tc/differential.rs`:
   cases a plan, six counts at floors) and
   `subtyping_plan_agrees_on_generated_cases`: 10,000, 10,000 and 5,000
   cases of the bit alone, with objects and variants and with the plan
-  of universal variables. All 25,000 agree; it adds about 25 seconds to
-  the filter in a debug build. Of the 8,098 pairs `Enlarge(a)` then
+  of universal variables. All 25,000 agree; it adds about 20 seconds to
+  the filter in a debug build. Each program is compiled once: every
+  compilation publishes into the process's pool, which the whole test
+  binary shares, and a first form that compiled a program a case
+  (4,100 compilations) filled it in CI. Of the 8,098 pairs `Enlarge(a)` then
   `Subtype(new, a)` the cases reach, one clashes, on both sides (seed
   19,000,072 of the plan with universal variables): `a` is a bare list
   of fields (an `Op::Inside` of an object, a type no expression has),
@@ -9613,24 +9616,24 @@ and item 8 below). In `src/tc/differential.rs`:
 | two nullary constructors of one path (3672) | 386 | 922 | 325 | 1633 |
 | an abbreviation expanded on the left (3673-3675) | 209 | 259 | 63 | 531 |
 | an abbreviation expanded on the right (3676-3678) | 216 | 358 | 116 | 690 |
-| by variance: a covariant argument (3692) | 238 | 498 | 155 | 891 |
-| by variance: a contravariant argument (3693) | 231 | 266 | 86 | 583 |
-| by variance: an invariant argument (3684-3691) | 378 | 184 | 64 | 626 |
-| by variance: an invariant argument that leaves a constraint (3686-3691) | 337 | 158 | 60 | 555 |
-| by variance: an argument of neither (3694) | 565 | 227 | 76 | 868 |
-| by variance: no declaration (3696-3697) | 0 | 0 | 0 | 0 |
-| a private abbreviation on the left (3698-3699) | 191 | 93 | 31 | 315 |
+| by variance: a covariant argument (3699) | 238 | 498 | 155 | 891 |
+| by variance: a contravariant argument (3700) | 231 | 266 | 86 | 583 |
+| by variance: an invariant argument (3686-3691) | 378 | 184 | 64 | 626 |
+| by variance: an invariant argument that leaves a constraint (3692-3698) | 337 | 158 | 60 | 555 |
+| by variance: an argument of neither (3701) | 565 | 227 | 76 | 868 |
+| by variance: no declaration (3703-3704) | 0 | 0 | 0 | 0 |
+| a private abbreviation on the left (3705-3706) | 191 | 93 | 31 | 315 |
 | two nullary constructors of two paths (3721-4027; decision 124) | 7 | 0 | 0 | 7 |
 | a closed variant against a nullary constructor (4039-4062; decision 124) | 0 | 1 | 1 | 2 |
 | two objects that both end in a variable (4030-4033) | 0 | 2 | 3 | 5 |
 | two objects (subtype_fields, 4034) | 0 | 1311 | 736 | 2047 |
-| subtype_fields: a field missing on the left (4126-4134) | 0 | 208 | 98 | 306 |
+| subtype_fields: a field missing on the left (4127-4134) | 0 | 208 | 98 | 306 |
 | subtype_fields: a field missing on the right (4116-4124) | 0 | 186 | 99 | 285 |
-| subtype_fields: two fields of different mutability (4136-4172) | 0 | 91 | 29 | 120 |
-| subtype_fields: a mutable field on the right (4146-4172) | 0 | 241 | 72 | 313 |
+| subtype_fields: two fields of different mutability (4140-4172) | 0 | 91 | 29 | 120 |
+| subtype_fields: a mutable field on the right (4144-4172) | 0 | 241 | 72 | 313 |
 | subtype_row: one constructor at both ends (4180-4181) | 0 | 0 | 0 | 0 |
-| subtype_row: a closed left row without a tag of its own (4182-4195) | 0 | 986 | 332 | 1318 |
-| subtype_row: two universal variables (4196-4209) | 0 | 0 | 12 | 12 |
+| subtype_row: a closed left row without a tag of its own (4182-4194) | 0 | 986 | 332 | 1318 |
+| subtype_row: two universal variables (4195-4209) | 0 | 0 | 12 | 12 |
 | subtype_row: Exit, the constraint of the two rows (4037-4038, 4210) | 0 | 277 | 105 | 382 |
 | two polymorphic types without variables (4063) | 0 | 616 | 267 | 883 |
 | a polymorphic type with variables on the left only (4064-4066) | 0 | 0 | 24 | 24 |
@@ -9653,7 +9656,7 @@ and item 8 below). In `src/tc/differential.rs`:
 | Tnil (3576-3582) | 0 | 2536 | 1224 | 3760 |
 | a polymorphic type (3584-3586) | 0 | 2536 | 1227 | 3763 |
 | the path found again (memq_warn, 3409-3413) | 0 | 608 | 223 | 831 |
-| the depth used up: an abbreviation not expanded at level 0 (3481-3484) | 0 | 31 | 4 | 35 |
+| the depth used up: an abbreviation not expanded at level 0 (3483-3484) | 0 | 31 | 4 | 35 |
 
 - *The classes.* One, `SeedClass::VariantToPrimitive`, named for
   decision 124 and for the NEW side, which departs from OCaml there by
