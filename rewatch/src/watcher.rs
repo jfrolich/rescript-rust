@@ -13,7 +13,7 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -468,18 +468,7 @@ fn next_file_events(
     match inputs.recv_timeout(IDLE_WAIT) {
         Ok(WatchInput::File(event)) => {
             let mut events = vec![event];
-            let limit = Instant::now() + SETTLE_LIMIT;
-            loop {
-                let wait = SETTLE_QUIET.min(limit.saturating_duration_since(Instant::now()));
-                if wait.is_zero() {
-                    break;
-                }
-                match inputs.recv_timeout(wait) {
-                    Ok(WatchInput::File(event)) => events.push(event),
-                    Ok(WatchInput::Tooling(request)) => deferred.push(request),
-                    Err(_) => break,
-                }
-            }
+            settle(inputs, &mut events, deferred);
             events
         }
         Ok(WatchInput::Tooling(request)) => {
@@ -492,6 +481,33 @@ fn next_file_events(
         Err(RecvTimeoutError::Disconnected) => {
             std::thread::sleep(IDLE_WAIT);
             Vec::new()
+        }
+    }
+}
+
+/// Collect the file events that follow a first one (see `SETTLE_QUIET`).
+///
+/// The window is polled, not slept: a timed wait on macOS sleeps about 5 ms
+/// past a 10 ms timeout, and a core that stays busy through the window is
+/// clocked up when the build starts on it. On Tella a one-module edit
+/// finished 13 ms sooner this way (median of 18, 121 to 108 ms); the poll
+/// costs one core for the 10 ms.
+fn settle(
+    inputs: &Receiver<WatchInput>,
+    events: &mut Vec<notify::Result<Event>>,
+    deferred: &mut Vec<crate::tooling_server::ToolingRequest>,
+) {
+    let limit = Instant::now() + SETTLE_LIMIT;
+    let mut quiet_until = Instant::now() + SETTLE_QUIET;
+    while Instant::now() < quiet_until.min(limit) {
+        match inputs.try_recv() {
+            Ok(WatchInput::File(event)) => {
+                events.push(event);
+                quiet_until = Instant::now() + SETTLE_QUIET;
+            }
+            Ok(WatchInput::Tooling(request)) => deferred.push(request),
+            Err(TryRecvError::Empty) => std::hint::spin_loop(),
+            Err(TryRecvError::Disconnected) => break,
         }
     }
 }
