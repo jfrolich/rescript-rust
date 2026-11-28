@@ -12567,9 +12567,16 @@ fn compute_variance_rec(
                 // same lazy persistent signature components that later stamps
                 // depend on. Use Rust's path-aware helper instead of the
                 // name fallback-only env lookup.
-                let variances = lookup_type_decl_for_path(ctx, env, &path)
-                    .map(|d| d.type_variance.clone())
-                    .unwrap_or_else(|| vec![Variance::MAY_INV; args.len()]);
+                let Some(variances) =
+                    lookup_type_decl_for_path(ctx, env, &path).map(|d| d.type_variance.clone())
+                else {
+                    // typedecl.ml:1125: a type not found propagates `may_inv`
+                    // to each argument.
+                    for arg in ctx.type_list(args).iter() {
+                        compute_variance_rec(ctx, env, visited, Variance::MAY_INV, arg);
+                    }
+                    return;
+                };
                 for (i, arg) in ctx.type_list(args).iter().enumerate() {
                     let var = variances.get(i).copied().unwrap_or(Variance::MAY_INV);
                     let cv = |f: VarianceFlag| var.mem(f);
