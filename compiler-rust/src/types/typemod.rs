@@ -21628,6 +21628,9 @@ module M3: {
             type_arity: 1,
             type_manifest: Some(manifest),
             type_variance: vec![TypesVariance::full()],
+            // What the translation computes against the group's placeholders:
+            // `'a` and the placeholder of the next link may be pointers.
+            type_immediate: false,
             ..env.find_type("int").expect("predef int").clone()
         }
     }
