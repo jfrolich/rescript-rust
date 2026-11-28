@@ -1,0 +1,22 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/signature_mismatch_26_modules_deep.res[0m:[2m55:5-109:1[0m
+
+   53 [2m│[0m   }
+   54 [2m│[0m }
+   [1;31m55[0m [2m│[0m } = [1;31m{[0m
+   [1;31m56[0m [2m│[0m [1;31mmodule A0 = {[0m
+    [2m.[0m [2m│[0m [2m...[0m
+  [1;31m108[0m [2m│[0m [1;31m}[0m
+  [1;31m109[0m [2m│[0m [1;31m}[0m
+  110 [2m│[0m 
+
+  Signature mismatch:
+  
+  In module A0.A1.A2.A3.A4.A5.A6.A7.A8.A9.A10.A11.A12.A13.A14.A15.A16.A17.A18.A19.A20.A21.A22.A23.A24.A25:
+  
+  Actual declaration ([36m/.../fixtures/signature_mismatch_26_modules_deep.res[0m:[2m82:57[0m):
+    let x: string
+  
+  Expected declaration ([36m/.../fixtures/signature_mismatch_26_modules_deep.res[0m:[2m28:53-62[0m):
+    let x: int

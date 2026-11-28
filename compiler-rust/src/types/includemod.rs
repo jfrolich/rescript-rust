@@ -8,7 +8,6 @@
 //! a subtype of another.
 
 use crate::types::path::PathView;
-use std::cell::Cell;
 
 use crate::diagnostics::Warning;
 use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
@@ -1136,10 +1135,6 @@ fn strip_pos_hints(path: &Path) -> Path {
 // Module Type Inclusion
 // ============================================================================
 
-thread_local! {
-    static MODTYPES_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
 /// Which Env table a path names: `Mty_alias` paths are modules
 /// (`Env.find_module`), `Mty_ident` paths are module types
 /// (`Env.find_modtype_expansion`, compiler/ml/env.ml:970-973).
@@ -1258,25 +1253,12 @@ fn modtypes_inner(
     sig_access_path: Option<&Path>,
     warnings: &mut Vec<Warning>,
 ) -> IncludeModResult<ModuleCoercion> {
-    // Guard against infinite recursion in module type expansion
-    let depth = MODTYPES_DEPTH.with(|d| {
-        let v = d.get();
-        d.set(v + 1);
-        v
-    });
-    struct DepthGuard;
-    impl Drop for DepthGuard {
-        fn drop(&mut self) {
-            MODTYPES_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
-    }
-    let _guard = DepthGuard;
     // Match compiler/ml/includemod.ml:194-267: OCaml dispatches by module-type
     // shape and does not skip structurally equal signatures. Descending here
     // preserves the same lazy signature forcing and bound-ident freshening.
-    if depth > 50 {
-        return Ok(ModuleCoercion::Tcoerce_none);
-    }
+    // Like OCaml it descends to the end: each call enters a strictly smaller
+    // part of the two module types, or expands a module type name or alias,
+    // which a well-formed environment resolves in finitely many steps.
 
     fn expand_module_type_in_env(
         type_ctx: &TypeContext,
