@@ -298,7 +298,7 @@ pub(crate) enum Op {
     /// 49), and no generated case is to meet that. [`UNIVARS`].
     Inside(u16, u8),
     /// Unify two operands in pattern mode at the current level as the
-    /// newtype level (`unify_gadt`, compiler/ml/ctype.ml:2739-2750;
+    /// newtype level (`unify_gadt`, compiler/ml/ctype.ml:2735-2746;
     /// `Checker::unify_pattern`): bit 0 of the third field is
     /// `generate_equations`, bit 1 `assume_injective` (`unify_gadt`
     /// itself is 3; unify3 installs 1 and 0 for the arguments of a
@@ -312,17 +312,17 @@ pub(crate) enum Op {
     /// equations at the level of a set that exists. [`INSTANCES`].
     Scope,
     /// `moregeneral env inst_nongen pattern subject`
-    /// (compiler/ml/ctype.ml:3104-3124; `Checker::moregeneral`): the
+    /// (compiler/ml/ctype.ml:3100-3120; `Checker::moregeneral`): the
     /// first operand as the pattern scheme, the second as the subject,
     /// the flag `inst_nongen`. What it links stays. [`RELATIONS`].
     Moregeneral(u16, u16, bool),
     /// `equal env rename [left] [right]` (compiler/ml/ctype.ml:
-    /// 3372-3376; `Checker::equal`), the flag `rename`. Both sides then
+    /// 3368-3372; `Checker::equal`), the flag `rename`. Both sides then
     /// forget every memorized expansion, as [`Op::Cleanup`] does
     /// (decision 115: what the memos hold after it is not compared).
     /// [`RELATIONS`].
     Equal(u16, u16, bool),
-    /// `matches env ty pattern` (compiler/ml/ctype.ml:3167-3179;
+    /// `matches env ty pattern` (compiler/ml/ctype.ml:3163-3175;
     /// `Checker::matches`); then the cleanup of [`Op::Equal`].
     /// [`RELATIONS`].
     Matches(u16, u16),
@@ -3042,7 +3042,7 @@ mod tests {
         assert_eq!(coverage.cases, 9_999);
         // Observed: 2,223 failing cases, 317 traces of more than one pair,
         // 2,215 failures that leave the graph as it was and 503 that do not
-        // (a binding made before the clash stays, compiler/ml/ctype.ml:2732).
+        // (a binding made before the clash stays, compiler/ml/ctype.ml:2728).
         assert!(coverage.failures >= 2_000, "{coverage:?}");
         assert!(coverage.deep_traces >= 300, "{coverage:?}");
         assert!(coverage.unchanged >= 2_000 && coverage.changed >= 400, "{coverage:?}");
@@ -3365,10 +3365,10 @@ mod tests {
     /// `dup_mutability` when `row_terminator_generic`, compiler/ml/btype.ml:
     /// 462-506, 527-530); the instances of a closed row share the scheme's
     /// (`^4 ^5` twice). An immutable field of an open row unified with a
-    /// mutable one is promoted (`x!`, compiler/ml/ctype.ml:2530-2532) in
+    /// mutable one is promoted (`x!`, compiler/ml/ctype.ml:2526-2528) in
     /// either order, and the scheme is untouched (the later instance has
     /// `x^3`, immutable). A closed immutable field against a mutable one is
-    /// a clash (ctype.ml:2532, 2535), also when the row was closed by an
+    /// a clash (ctype.ml:2528, 2531), also when the row was closed by an
     /// earlier unification. A copy of a generalized open row duplicates
     /// once per copy, and the two names of one object in a copy are one
     /// node.
@@ -3575,14 +3575,14 @@ mod tests {
     /// A resolution is seen by every holder of the reference (observed).
     /// One copy of the annotation's type is unified with `[> #A(int)]`:
     /// `Reither (false, tl, _, e1), Rpresent (Some t2)` sets `e1`
-    /// (compiler/ml/ctype.ml:2711-2713), and the type itself and its other
+    /// (compiler/ml/ctype.ml:2707-2709), and the type itself and its other
     /// copy have `#A` present too, each with its *own* argument
     /// (`Rpresent (Some (List.hd tl))`, btype.ml:117: nodes 2, 7 and 11).
     /// With copies of a generalized type only the copy that was unified
     /// changes. Unified with the closed `[#B]`, `#A` is absent for every
     /// holder (`filter_row_fields`, ctype.ml:388-397), `#B` is present
-    /// (ctype.ml:2726-2727) and the row variable all three share is `Tnil`
-    /// (the static row, ctype.ml:2634-2636). A copy taken after the
+    /// (ctype.ml:2722-2723) and the row variable all three share is `Tnil`
+    /// (the static row, ctype.ml:2630-2632). A copy taken after the
     /// resolution has the resolved field and shares what is left (`^0`).
     #[test]
     fn old_checker_resolves_a_shared_reference_for_every_holder() {
@@ -3950,7 +3950,7 @@ mod tests {
     /// node is not generic and a copy shares the cells
     /// (`row_terminator_generic`, compiler/ml/btype.ml:478-506; `^0 ^1`
     /// three times). One copy unified with a row whose `x` is mutable
-    /// promotes the one class (compiler/ml/ctype.ml:2530-2532): the
+    /// promotes the one class (compiler/ml/ctype.ml:2526-2528): the
     /// annotation and the other copy have `x!` too. Both sides agree
     /// today, in both modes.
     #[test]
@@ -4123,7 +4123,7 @@ mod tests {
     /// side, a fixed row with a `Reither` field that is not matched; so no
     /// copy of such a case can change a field's `m`. A row is fixed with
     /// such a field only after `reify` (compiler/ml/ctype.ml:1841-1855,
-    /// R3h) or `rigidify` (ctype.ml:3139-3147, R3i), or when `instance_poly
+    /// R3h) or `rigidify` (ctype.ml:3135-3143, R3i), or when `instance_poly
     /// ~fixed:false` copies it (ctype.ml:1061-1069). The scanner is
     /// checked on the hand-built row of the test above. Observed: 546 of
     /// the 4,000 cases print a fixed row.
@@ -4713,7 +4713,7 @@ mod tests {
     /// other's two types; the tuples hold a universal variable and are
     /// unified instead, which makes `x` and `x'` one node; the lists the
     /// fields gain were computed BEFORE that unification
-    /// (compiler/ml/ctype.ml:2685-2706):
+    /// (compiler/ml/ctype.ml:2681-2702):
     ///
     /// ```text
     /// let tl2' = remq tl2 tl1 and tl1' = remq tl1 tl2 in
@@ -4773,8 +4773,8 @@ mod tests {
     /// that is no longer the name of the innermost row (section 8.6,
     /// decision 60; observed). `[> #B]` is unified with `[> #A] as p<y>`:
     /// the named row gains `#B` through a new variant node its row
-    /// variable is linked to (`set_more`, compiler/ml/ctype.ml:2597-2619)
-    /// and the merged row has no name (ctype.ml:2574-2586), so `p<y>` is
+    /// variable is linked to (`set_more`, compiler/ml/ctype.ml:2593-2615)
+    /// and the merged row has no name (ctype.ml:2570-2582), so `p<y>` is
     /// the name of a row whose `more` is a variant. `iter_row` visits a
     /// name's arguments only for the row a chain ends in
     /// (compiler/ml/btype.ml:229-241), so `y`, which is in no field, is
@@ -5308,7 +5308,7 @@ mod tests {
     /// two seeds it is the NEW side that differs from OCaml. After a
     /// unification that failed, OCaml's `unify` expands the types of
     /// the trace with tracing off (`raise (Unify (expand_trace !env
-    /// trace))`, compiler/ml/ctype.ml:2732-2737; `expand_trace`,
+    /// trace))`, compiler/ml/ctype.ml:2728-2733; `expand_trace`,
     /// 1697-1701), so the expansion of `n1` is in the memo all `n1`
     /// nodes share (200-202) and a later instance links to the node.
     /// The old side does the same (`ctype::record_trace_expansions`).
@@ -5591,7 +5591,7 @@ mod tests {
     /// for two rows of which the right one was extended by a
     /// unification (its `row_more` is a variant node). OCaml's
     /// `eqtype_row` expands `row_more row2`, the FUNCTION, which follows
-    /// the chain to the row variable (compiler/ml/ctype.ml:3327,
+    /// the chain to the row variable (compiler/ml/ctype.ml:3323,
     /// btype.ml `row_more`); types/ctype.rs `equal_rows_without_renaming`
     /// expands the FIELD `right.row_more`, finds the inner row and
     /// compares the left row with that row alone. On each of these seeds
@@ -5624,7 +5624,7 @@ mod tests {
     /// Seeds on which TODAY'S CHECKER differs from OCaml in
     /// `moregen_occur`: `moregeneral` with `inst_nongen` of a weak
     /// variable against a FREE universal variable. OCaml refuses it
-    /// (`occur_univar env ty`, compiler/ml/ctype.ml:2917-2918, called
+    /// (`occur_univar env ty`, compiler/ml/ctype.ml:2913-2914, called
     /// unconditionally; with no binder entered a `Tunivar` raises,
     /// 1584-1585: `if not (Type_set.mem ty bound) then raise (Unify
     /// [(ty, newgenvar ())])`); types/ctype.rs `moregen_occur` runs
@@ -5969,7 +5969,7 @@ mod tests {
     ///   77 and 78);
     /// - 17,000,064 and 20,000,132: the NEW side differs. After a
     ///   unification that failed, OCaml's `unify` expands the types of
-    ///   the trace with tracing off (compiler/ml/ctype.ml:2732-2737,
+    ///   the trace with tracing off (compiler/ml/ctype.ml:2728-2733,
     ///   1697-1701), so the expansion of `n1` is in the memo all `n1`
     ///   nodes share (200-202) and a later instance links to the node,
     ///   as on the old side (`ctype::record_trace_expansions`,

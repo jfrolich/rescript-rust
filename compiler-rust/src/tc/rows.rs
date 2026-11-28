@@ -211,7 +211,7 @@ pub const ROW_FIXED1: u32 = 1;
 pub const ROW_FIXED2: u32 = 2;
 /// In the `b` of a record: the types of two `Reither` fields were unified
 /// first; [`Checker::row_field_end`] decides whether the pair is unified
-/// again (`redo`, compiler/ml/ctype.ml:2663-2675).
+/// again (`redo`, compiler/ml/ctype.ml:2659-2671).
 pub const ROW_AGAIN: u32 = 4;
 /// In the `b` of a record: a reference was resolved to a present field
 /// and its holders are settled once the types are unified.
@@ -219,7 +219,7 @@ pub const ROW_SETTLE: u32 = 8;
 
 /// In the `b` of a record: [`Checker::split_univars`] pushed the pairs of
 /// the types that hold a universal variable (PR#6744,
-/// compiler/ml/ctype.ml:2696-2699); [`Checker::row_field_end`] runs
+/// compiler/ml/ctype.ml:2692-2695); [`Checker::row_field_end`] runs
 /// [`Checker::join_either`] again when they are unified, and that second
 /// run does not split. (R3g)
 pub const ROW_UNIVARS: u32 = 16;
@@ -737,7 +737,7 @@ impl Checker {
         }
     }
 
-    /// `unify_fields env ty1 ty2` (compiler/ml/ctype.ml:2467-2518) for two
+    /// `unify_fields env ty1 ty2` (compiler/ml/ctype.ml:2467-2514) for two
     /// field lists (the slot 0 of two objects, or two field nodes). It
     /// links nothing itself and never fails itself: it makes nodes and
     /// pushes frames, in this order of work:
@@ -749,14 +749,14 @@ impl Checker {
     /// 2. In `Mode::Explain` push a [`FrameKind::Fields`] frame below the
     ///    frames of steps 4 and 5: `left`, `right` the two rests, `extra`
     ///    the index in `saved` of their two descriptors as they are AFTER
-    ///    step 3: `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2482)
+    ///    step 3: `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478)
     ///    follows `make_rowvar`, whose `set_name` may have named the right
     ///    rest, and that named descriptor is the one a failure puts back
-    ///    (`rest1.desc <- d1; rest2.desc <- d2`, ctype.ml:2513-2517).
+    ///    (`rest1.desc <- d1; rest2.desc <- d2`, ctype.ml:2509-2513).
     /// 3. `va` = [`Checker::make_rowvar`] at `min(l1, l2)` with `use1` =
     ///    the left list lacks nothing of the right (`miss2 = []`), `use2` =
     ///    the right lacks nothing of the left (`miss1 = []`),
-    ///    ctype.ml:2477-2481.
+    ///    ctype.ml:2477-2477.
     /// 4. One merge of the two sorted lists from their last names to their
     ///    first (`associate_fields`, ctype.ml:330-342): a field only on the
     ///    left goes on top of the list being built at `l1` from `va`
@@ -769,7 +769,7 @@ impl Checker {
     /// 5. Push the pair `(rest1, built at l2)`, then the pair `(built at
     ///    l1, rest2)`, so that the second is popped first: `unify env
     ///    (build_fields l1 miss1 va) rest2; unify env rest1 (build_fields l2
-    ///    miss2 va)` (ctype.ml:2485-2486), then the common fields.
+    ///    miss2 va)` (ctype.ml:2481-2482), then the common fields.
     ///
     /// Cost: the two flattenings, one step per merge step, one node and
     /// two list slots per field a side lacks, one 16-byte frame per common
@@ -845,7 +845,7 @@ impl Checker {
         let miss1 = n1 - common;
         let miss2 = fields.len() - n1 - common;
         let va = self.make_rowvar(l1.min(l2), miss2 == 0, rest1, miss1 == 0, rest2);
-        // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2482), after
+        // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478), after
         // `make_rowvar` may have named the right rest.
         if self.g.mode == Mode::Explain {
             self.saved[saved] = self.g.nodes[rest1.0 as usize];
@@ -863,7 +863,7 @@ impl Checker {
         fields.clear();
         self.extras.fields = fields;
         // 5. Popped first: `unify (build_fields l1 miss1 va) rest2`, then
-        //    `unify rest1 (build_fields l2 miss2 va)` (ctype.ml:2485-2486).
+        //    `unify rest1 (build_fields l2 miss2 va)` (ctype.ml:2481-2482).
         self.frames.push(Frame {
             left: rest1,
             right: built[1],
@@ -936,7 +936,7 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::Field`] frame: one common field
-    /// (compiler/ml/ctype.ml:2487-2511). [`Checker::unify_mutability`] of
+    /// (compiler/ml/ctype.ml:2483-2507). [`Checker::unify_mutability`] of
     /// the two field nodes with the frame's `open1`, `open2`; its clash has
     /// no pair (`Err([NONE, NONE])`: `raise (Unify [])` outside the `try`).
     /// Then, in `Mode::Explain`, a [`FrameKind::FieldEnd`] frame with the
@@ -973,7 +973,7 @@ impl Checker {
     }
 
     /// `unify_mutability ~open1 ~open2 f1 f2` (compiler/ml/ctype.ml:
-    /// 2520-2539) for two field nodes. `r1`, `r2` the representatives of
+    /// 2516-2535) for two field nodes. `r1`, `r2` the representatives of
     /// their cells ([`cell_repr`]); nothing when they are one cell.
     /// Otherwise by the two values: equal, nothing; `r1` immutable and
     /// `r2` mutable, `r1` becomes mutable when `open1`, else a clash;
@@ -1017,7 +1017,7 @@ impl Checker {
     }
 
     /// The trace pair of a common field whose types clashed
-    /// (compiler/ml/ctype.ml:2493-2510): for each of the two field nodes a
+    /// (compiler/ml/ctype.ml:2489-2506): for each of the two field nodes a
     /// new field node at the current level with its name and cell (the
     /// same descriptor index), its type, and a new `Tnil` node as rest
     /// (one `Nil` descriptor row appended per call). Failure path of
@@ -1431,7 +1431,7 @@ impl Checker {
         pairs
     }
 
-    /// `unify_row env row1 row2` (compiler/ml/ctype.ml:2541-2641), for the
+    /// `unify_row env row1 row2` (compiler/ml/ctype.ml:2537-2637), for the
     /// two variant nodes of a pair that `unify3` has opened and linked:
     /// `t1x` is a link to the right node by now, `left` and `right` are
     /// the two opened descriptors. Like [`Checker::push_children`] it
@@ -1446,23 +1446,23 @@ impl Checker {
     /// 3. [`Checker::merge_rows`].
     /// 4. `fixed1`, `fixed2` ([`Checker::row_is_fixed`]). `more` is `rm1`
     ///    when `fixed1`, else `rm2` when `fixed2`, else a new variable with
-    ///    no name at the lower of the two levels (ctype.ml:2548-2552).
+    ///    no name at the lower of the two levels (ctype.ml:2544-2548).
     ///    `closed = row1.closed || row2.closed`.
-    /// 5. The empty type (ctype.ml:2564-2573): when `closed && (empty r1
+    /// 5. The empty type (ctype.ml:2560-2569): when `closed && (empty r1
     ///    || row2.closed) && (empty r2 || row1.closed)` and every pair has
     ///    an absent side, a clash whose pair is two new empty closed rows
     ///    ([`Checker::trace_row`] twice with no field). `empty` is "every
     ///    field is `Rabsent`" ([`field_repr`]).
-    /// 6. The name (ctype.ml:2574-2586): `row1`'s when it has one, `row1`
+    /// 6. The name (ctype.ml:2570-2582): `row1`'s when it has one, `row1`
     ///    is closed or `r2` is empty, and `row2` is open or (`keep` and
     ///    `r1` is empty); else `row2`'s by the mirrored test; else none.
     ///    `keep` for row 1 is "in every pair the left field is absent or
     ///    the right one is not", mirrored for row 2.
     /// 7. In `Mode::Explain` a [`FrameKind::Fields`] frame with `rm1`,
     ///    `rm2` and, in `saved`, their two descriptors (`rm1.desc <- md1;
-    ///    rm2.desc <- md2`, ctype.ml:2637-2641).
+    ///    rm2.desc <- md2`, ctype.ml:2633-2637).
     /// 8. [`Checker::set_more`] for row 2 with `r1`, then for row 1 with
-    ///    `r2` (ctype.ml:2618-2619).
+    ///    `r2` (ctype.ml:2614-2615).
     /// 9. When `closed`, a [`FrameKind::RowEnd`] frame (`left` the right
     ///    node `t2x`): `static_row row1` reads row 1 again after both
     ///    `set_more` (`row_repr`, btype.ml:162-170), and that row is closed
@@ -1523,7 +1523,7 @@ impl Checker {
         let r1 = base..base + n1 - pairs;
         let r2 = r1.end..r1.end + n2 - pairs;
         let paired = r2.end..r2.end + 2 * pairs;
-        // 4. `more`, `fixed`, `closed` (ctype.ml:2547-2553).
+        // 4. `more`, `fixed`, `closed` (ctype.ml:2543-2549).
         let fixed1 = self.row_is_fixed(row1, rm1);
         let fixed2 = self.row_is_fixed(row2, rm2);
         let more = if fixed1 {
@@ -1537,7 +1537,7 @@ impl Checker {
         let closed = row1.closed || row2.closed;
         let explain = self.g.mode == Mode::Explain;
         let (frames, saved) = (self.frames.len(), self.saved.len());
-        // 5. The empty type (ctype.ml:2564-2573).
+        // 5. The empty type (ctype.ml:2560-2569).
         let empty1 = self.all_absent(r1.clone());
         let empty2 = self.all_absent(r2.clone());
         let a_side_absent = (0..pairs).all(|k| {
@@ -1552,7 +1552,7 @@ impl Checker {
             }
             Err(Clash)
         } else {
-            // 6. The name (ctype.ml:2574-2586); `keep` for row 1, then for
+            // 6. The name (ctype.ml:2570-2582); `keep` for row 1, then for
             //    row 2.
             let keep = |c: &Checker, first: usize| {
                 (0..pairs).all(|k| {
@@ -1600,7 +1600,7 @@ impl Checker {
             Ok(pair) => pair,
             Err(clash) => {
                 if explain && self.frames.len() > frames {
-                    // `rm1.desc <- md1; rm2.desc <- md2` (ctype.ml:2637-2641):
+                    // `rm1.desc <- md1; rm2.desc <- md2` (ctype.ml:2633-2637):
                     // the descriptor, at the level the rest has now.
                     for (rest, slot) in [(rm1, saved), (rm2, saved + 1)] {
                         let level = self.g.nodes[rest.0 as usize].level;
@@ -1614,7 +1614,7 @@ impl Checker {
             }
         };
         // A row that is not fixed has a variant node as its `more` now
-        // (`link_type rm ty`, ctype.ml:2619), so its name's arguments are
+        // (`link_type rm ty`, ctype.ml:2615), so its name's arguments are
         // children no longer (`iter_row`, btype.ml:229-241).
         // The home of row 1 is the left node itself when `last1` is none.
         // In expression mode `unify3` has linked that node away and it
@@ -1679,7 +1679,7 @@ impl Checker {
     /// [`FrameKind::Fields`] frame puts the node's descriptor back when
     /// the unification fails, as it puts back the two rests, whose links
     /// are what made the name stale (`rm1.desc <- md1`, ctype.ml:
-    /// 2637-2641). Called by [`Checker::unify_row`] for a row that has a
+    /// 2633-2637). Called by [`Checker::unify_row`] for a row that has a
     /// name with arguments and is not fixed: O(slots of the node), one
     /// list of that length; a row without a name with arguments costs the
     /// two compares of the caller. (CHECKER_REWRITE 8.6, decision 60)
@@ -1739,7 +1739,7 @@ impl Checker {
         self.field_now_at(at).kind == RowFieldKind::Absent
     }
 
-    /// `empty fields` (compiler/ml/ctype.ml:2563) of a range of the
+    /// `empty fields` (compiler/ml/ctype.ml:2559) of a range of the
     /// scratch. O(fields + chains), no write.
     fn all_absent(&self, fields: std::ops::Range<usize>) -> bool {
         fields.into_iter().all(|at| self.absent_now(at))
@@ -1924,7 +1924,7 @@ impl Checker {
                 && matches!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Univar(_)))
     }
 
-    /// `set_more row rest` (compiler/ml/ctype.ml:2597-2619). `rest` is
+    /// `set_more row rest` (compiler/ml/ctype.ml:2593-2615). `rest` is
     /// `extras.row_scratch[rest]`, the fields the other row has and `row`
     /// lacks; `row` is the `VariantRow` of the row that gains them, `rm`
     /// its `more`, `fixed` its [`Checker::row_is_fixed`]; `more`, `closed`
@@ -1963,7 +1963,7 @@ impl Checker {
     ///    reference slot** (the two homes then hold one chain, as two rows
     ///    hold one `row_field` in OCaml). Read through the chain it is
     ///    what the source reads now, and it follows a later restore of the
-    ///    chain as the source does (`e1 := None`, ctype.ml:2716).
+    ///    chain as the source does (`e1 := None`, ctype.ml:2712).
     ///
     /// Allocates, for a row that is not fixed: one node, one descriptor
     /// row (12 bytes), one `VariantRow` (28), one `RowFieldRow` (20) per
@@ -2005,7 +2005,7 @@ impl Checker {
             }
         }
         let rest = kept..rest.end;
-        // 2. A row that may not gain a tag (ctype.ml:2600-2604).
+        // 2. A row that may not gain a tag (ctype.ml:2596-2600).
         if (!rest.is_empty() && (row.closed || fixed)) || (closed && fixed && !row.closed) {
             if self.g.mode == Mode::Explain {
                 let t1 = self.trace_row(rest.start..rest.start, true);
@@ -2014,7 +2014,7 @@ impl Checker {
             }
             return Err(Clash);
         }
-        // 3. A fixed row (ctype.ml:2609-2612).
+        // 3. A fixed row (ctype.ml:2605-2608).
         if fixed {
             if more == rm {
                 return Ok(None);
@@ -2092,7 +2092,7 @@ impl Checker {
     }
 
     /// `set_row_field e (Reither (c, tl, m, e'))` (compiler/ml/ctype.ml:
-    /// 2659-2660, 2707-2708): `Graph::write` of the unresolved reference
+    /// 2655-2656, 2703-2704): `Graph::write` of the unresolved reference
     /// `e` with a [`RES_EITHER`] node at `e`'s level whose flags are
     /// `flags` ([`RES_CONSTANT`], [`RES_MATCHED`]), whose slots are a new
     /// list of `extras.row_scratch[types]` (the `ty` of each) and then
@@ -2132,7 +2132,7 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::RowField`] frame: `unify_row_field env
-    /// fixed1 fixed2 more l f1 f2` (compiler/ml/ctype.ml:2643-2730) for the
+    /// fixed1 fixed2 more l f1 f2` (compiler/ml/ctype.ml:2639-2726) for the
     /// pair the frame's record describes. `Err([NONE, NONE])` is a clash
     /// with no pair of its own (`raise (Unify [])`); a clash of a lowering
     /// is `Err([NONE, NONE])` too, with the pair the lowering pushed.
@@ -2140,7 +2140,7 @@ impl Checker {
     /// First a [`FrameKind::RowFieldEnd`] frame with the same `left`,
     /// `right` and `extra`: it stays below whatever this pushes, puts the
     /// pair of the two fields into the trace when a frame above it fails
-    /// (ctype.ml:2622-2628), and is where the record leaves `saved`. Then
+    /// (ctype.ml:2618-2624), and is where the record leaves `saved`. Then
     /// `f1`, `f2` are the two fields read now ([`field_repr`]; the homes
     /// are opened, so the arity passed is `u32::MAX`), and by the pair of
     /// kinds, in OCaml's order of arms:
@@ -2151,12 +2151,12 @@ impl Checker {
     ///   nothing.
     /// - `Reither (c1, tl1, m1, e1), Reither (c2, tl2, m2, e2)`, a row
     ///   fixed, neither constant, `tl1` and `tl2` of one length (PR#7496,
-    ///   ctype.ml:2652-2661): a new unresolved reference `e` at the level
+    ///   ctype.ml:2648-2657): a new unresolved reference `e` at the level
     ///   of `more`'s representative; [`Checker::resolve_either`] of `e1`
     ///   and of `e2` with `c1 || c2`, `m1 || m2`, no type and `e`; then
     ///   the pairs of `tl1` and `tl2` position by position, the first
     ///   popped first.
-    /// - Any other two `Reither` (ctype.ml:2662-2708). When the row is not
+    /// - Any other two `Reither` (ctype.ml:2658-2704). When the row is not
     ///   passive and (`m1 || m2 || fixed1 || fixed2`, or rigid and one
     ///   list has one type) and `tl1 @ tl2` is not empty: a clash when `c1
     ///   || c2`; otherwise [`ROW_AGAIN`] is set in the record, the two
@@ -2169,7 +2169,7 @@ impl Checker {
     ///   [`Checker::settle`]; the mirrored arm for `e2`.
     /// - `Rabsent, Rabsent`: nothing.
     /// - `Reither (false, tl, _, e1), Rpresent (Some t2)` when row 1 is not
-    ///   fixed (ctype.ml:2711-2717): [`Checker::resolve`] of `e1` to
+    ///   fixed (ctype.ml:2707-2713): [`Checker::resolve`] of `e1` to
     ///   [`RES_PRESENT`] with `t2`; [`Checker::lower`] of `t2` to the
     ///   level of `more`'s representative; [`ROW_SETTLE`] is set in the
     ///   record, with the holder list in `a` of a `saved` entry right
@@ -2189,7 +2189,7 @@ impl Checker {
     /// current length ([`field_types`], the `ty` of a [`FieldRef`]) and
     /// taken off before the function returns. O(types of the two fields)
     /// plus the callees. PR#6744's split of the types that hold a
-    /// universal variable (ctype.ml:2685-2699) is
+    /// universal variable (ctype.ml:2681-2695) is
     /// [`Checker::split_univars`], called by [`Checker::join_either`].
     /// (R3f)
     #[inline(never)]
@@ -2224,7 +2224,7 @@ impl Checker {
                 if f1.end == f2.end {
                     Ok(())
                 } else if (fixed1 || fixed2) && !(c1 || c2) && f1.types == f2.types {
-                    // PR#7496 (ctype.ml:2652-2661): one `Reither (c, [], m,
+                    // PR#7496 (ctype.ml:2648-2657): one `Reither (c, [], m,
                     // ref None)` for both, then the types pairwise.
                     let level = self.more_level(record);
                     let e = self.g.push(ref_node(level, NONE));
@@ -2244,7 +2244,7 @@ impl Checker {
                         || (self.extras.rigid_variants && (f1.types == 1 || f2.types == 1)))
                     && f1.types + f2.types != 0
                 {
-                    // `redo` (ctype.ml:2663-2675): the first type of `tl1 @
+                    // `redo` (ctype.ml:2659-2671): the first type of `tl1 @
                     // tl2` with each of the others; `row_field_end` reads
                     // the references afterwards.
                     if c1 || c2 {
@@ -2307,7 +2307,7 @@ impl Checker {
     }
 
     /// `Reither (false, tl, _, e), Rpresent (Some t)` and its mirror
-    /// (compiler/ml/ctype.ml:2711-2724): `e` resolved to present with `t`,
+    /// (compiler/ml/ctype.ml:2707-2720): `e` resolved to present with `t`,
     /// `t` lowered to the level of `more`'s representative, the holders
     /// kept for [`Checker::row_field_end`] in a `saved` entry after the
     /// record, in `Mode::Explain` a `Fields` frame that puts `e` back
@@ -2377,7 +2377,7 @@ impl Checker {
     }
 
     /// The end of two `Reither` fields that stay `Reither`
-    /// (compiler/ml/ctype.ml:2676-2708), for the record at `saved[record]`
+    /// (compiler/ml/ctype.ml:2672-2704), for the record at `saved[record]`
     /// and its two fields read again: `tl1'` is each type of `tl2` whose
     /// representative is not the representative of a type of `tl1`
     /// (`remq tl1 tl2`), `tl2'` the mirror; [`Checker::lower`] of each of
@@ -2424,7 +2424,7 @@ impl Checker {
         // The second run, after the types that hold a universal variable
         // were unified: `tl1'` and `tl2'` are the lists the first run kept
         // (`let tl1', tlu1 = split_univars tl1'`, computed BEFORE `List.iter
-        // (unify env tu1) (tlu1 @ tlu2)`, ctype.ml:2685-2697), read back
+        // (unify env tu1) (tlu1 @ tlu2)`, ctype.ml:2681-2693), read back
         // from `saved` after the record ([`Checker::split_univars`]), not
         // the two lists compared again: a type those unifications made
         // the same node as one the side already has is still gained
@@ -2448,7 +2448,7 @@ impl Checker {
             missing(self, base..middle, middle..end);
             (gained1.clone(), gained1.end..self.extras.row_scratch.len())
         };
-        // PR#6744 (ctype.ml:2685-2699), on one load when the graph has no
+        // PR#6744 (ctype.ml:2681-2695), on one load when the graph has no
         // universal variable; not on the second run.
         let (gained1, gained2) = if self.extras.univars != 0 && record.b & ROW_UNIVARS == 0 {
             match self.split_univars(frame, [gained1, gained2]) {
@@ -2491,7 +2491,7 @@ impl Checker {
     /// The pop of a [`FrameKind::RowFieldEnd`] frame: everything the pair
     /// pushed has been unified. With [`ROW_AGAIN`] in the record: when
     /// one of the two fields' references is resolved by now (`!e1 <> None
-    /// || !e2 <> None`, ctype.ml:2674: the field read again is not
+    /// || !e2 <> None`, ctype.ml:2670: the field read again is not
     /// `Either`, or ends in another reference) the pair is unified again
     /// from the start (a new [`FrameKind::RowField`] frame with the record
     /// and the bit cleared); otherwise [`Checker::join_either`]. With
@@ -2504,7 +2504,7 @@ impl Checker {
         let extra = frame.extra as usize;
         let record = self.saved[extra];
         if record.b & ROW_AGAIN != 0 {
-            // `!e1 <> None || !e2 <> None` (ctype.ml:2674): the ends the
+            // `!e1 <> None || !e2 <> None` (ctype.ml:2670): the ends the
             // arm saw, after the record.
             let ends = self.saved[extra + 1];
             let still = |c: &Checker, home: Ty, field: u32, end: u32| {
@@ -2539,7 +2539,7 @@ impl Checker {
 
     /// The pop of a [`FrameKind::RowEnd`] frame, pushed when the merged
     /// row is closed (`if static_row row1 then ... link_type rm (newty2
-    /// rm.level Tnil)`, compiler/ml/ctype.ml:2630-2636), after every
+    /// rm.level Tnil)`, compiler/ml/ctype.ml:2626-2632), after every
     /// common tag. Row 1 read again has the tags of the right node's row
     /// (its own, and through its `more` those it gained); a tag only one
     /// of the two lists is one that was absent or was made absent, so
@@ -2594,7 +2594,7 @@ impl Checker {
 
     /// The trace pair of a common tag whose fields clashed
     /// (`(mkvariant [(l, f1)] true, mkvariant [(l, f2)] true) :: trace`,
-    /// compiler/ml/ctype.ml:2624-2628), from a [`FrameKind::RowFieldEnd`]
+    /// compiler/ml/ctype.ml:2620-2624), from a [`FrameKind::RowFieldEnd`]
     /// frame: two [`Checker::trace_row`] of one field each, closed.
     /// Failure path of `Mode::Explain` only. (R3f)
     pub fn row_trace_pair(&mut self, frame: Frame) -> [Ty; 2] {
@@ -3535,7 +3535,7 @@ impl Checker {
         Err(Clash)
     }
 
-    /// PR#6744 (compiler/ml/ctype.ml:2685-2699), called by
+    /// PR#6744 (compiler/ml/ctype.ml:2681-2695), called by
     /// [`Checker::join_either`] when the graph has a universal variable:
     /// `gained[0]` and `gained[1]` are the ranges of `extras.row_scratch`
     /// that hold `tl1'` and `tl2'` (what row 1 and row 2 gain,
@@ -3562,7 +3562,7 @@ impl Checker {
     ///   entry a type). `Ok(None)`: the join is run again when the
     ///   holders are unified, and gains exactly those kept types, as
     ///   OCaml's `tl1'` and `tl2'` are computed before `unify env tu1`
-    ///   (ctype.ml:2685-2706; CHECKER_REWRITE 8.6, decision 58).
+    ///   (ctype.ml:2681-2702; CHECKER_REWRITE 8.6, decision 58).
     /// - One empty (`occur_univar !env tu`): [`Checker::occur_univar`] of
     ///   the first type of the other, which fails and pushes its pair in
     ///   `Mode::Explain`: `Err([NONE, NONE])`.
@@ -3587,7 +3587,7 @@ impl Checker {
             (false, false) => {
                 self.saved[frame.extra as usize].b |= ROW_UNIVARS;
                 // What the two fields gain is decided now, before the
-                // holders are unified (ctype.ml:2685-2706): the kept types
+                // holders are unified (ctype.ml:2681-2702): the kept types
                 // go after the record, first an entry with the two
                 // counts (`head`, `level`), then one entry a type
                 // (`head`). Only this arm writes them: O(types kept),
@@ -3634,7 +3634,7 @@ impl Checker {
     }
 
     /// `List.partition` of [`Checker::split_univars`] (compiler/ml/
-    /// ctype.ml:2685-2690) over `extras.row_scratch[range]`: the types in
+    /// ctype.ml:2681-2686) over `extras.row_scratch[range]`: the types in
     /// which [`Checker::free_univar`] finds no variable are compacted in
     /// place, in order, to the start of the range; those in which it finds
     /// one are appended, in order, at the end of the scratch. Returns the

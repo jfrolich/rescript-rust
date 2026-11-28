@@ -87,7 +87,7 @@ pub enum FrameKind {
     /// `Mode::Explain` only: `left` and `right` are the two rests and
     /// `extra` indexes [`Checker::saved`]: their two descriptors, put back
     /// when a frame above fails (`rest1.desc <- d1; rest2.desc <- d2`,
-    /// compiler/ml/ctype.ml:2513-2517). Popped: nothing to undo. (R3e)
+    /// compiler/ml/ctype.ml:2509-2513). Popped: nothing to undo. (R3e)
     Fields,
     /// One common field of two rows: `left` and `right` are the two field
     /// nodes, `extra` bit 0 is `open1` and bit 1 `open2`
@@ -95,7 +95,7 @@ pub enum FrameKind {
     Field,
     /// Below the frames of a common field's types, `Mode::Explain` only:
     /// `left` and `right` are the two field nodes, whose pair goes into the
-    /// trace when a frame above fails (compiler/ml/ctype.ml:2493-2510).
+    /// trace when a frame above fails (compiler/ml/ctype.ml:2489-2506).
     /// Popped: nothing. (R3e)
     FieldEnd,
     /// One common tag of two variant rows: `left` and `right` are the list
@@ -106,7 +106,7 @@ pub enum FrameKind {
     /// Below the frames of a common tag, in every mode: popped,
     /// [`Checker::row_field_end`]; when a frame above fails in
     /// `Mode::Explain`, the pair of the two fields goes into the trace
-    /// (compiler/ml/ctype.ml:2622-2628). (R3f)
+    /// (compiler/ml/ctype.ml:2618-2624). (R3f)
     RowFieldEnd,
     /// Below the common tags of a closed row 1: `left` is the right node
     /// of the pair. Popped: [`Checker::row_end`]. (R3f)
@@ -376,11 +376,11 @@ pub struct Checker {
     /// The pool of members; a scope's list starts at its head node. (R3s)
     pub instance_members: Vec<InstanceMember>,
     /// The pairs a relation of `relate.rs` has visited (`type_pairs` of
-    /// `moregen`, `eqtype` and `subtype_rec`, compiler/ml/ctype.ml:2925,
-    /// 3200, 3647): ordered pairs, the left node in the high half of the
+    /// `moregen`, `eqtype` and `subtype_rec`, compiler/ml/ctype.ml:2921,
+    /// 3196, 3643): ordered pairs, the left node in the high half of the
     /// key. A hash set because no dense index of pairs exists. Cleared
     /// at the entry of each relation (`Type_pairs.create`,
-    /// ctype.ml:3119, 3374; `TypePairs.clear subtypes`, 4217); not
+    /// ctype.ml:3115, 3370; `TypePairs.clear subtypes`, 4213); not
     /// `pairs` or `compatible`, which pattern mode owns. (R3i, R3j)
     pub related: PairSet,
     /// How many relations are running: 0 outside
@@ -396,18 +396,18 @@ pub struct Checker {
     /// as many as relations were ever nested.
     pub related_spare: Vec<super::relate::Shelved>,
     /// The renaming of `equal` with `rename` (`subst`, compiler/ml/
-    /// ctype.ml:3200-3215): one row a node, live by
+    /// ctype.ml:3196-3211): one row a node, live by
     /// `renaming_generation`. Empty until a unit calls `equal` with
     /// `rename`; then it grows to the graph's length. (R3i)
     pub renaming: Vec<super::relate::Renamed>,
     pub renaming_generation: u32,
     /// The pairs of the renaming in the order they were added, for
-    /// `normalize_subst` (ctype.ml:3191-3198), and the length of the
+    /// `normalize_subst` (ctype.ml:3187-3194), and the length of the
     /// trail when they were last normalized. (R3i)
     pub renamed: Vec<[Ty; 2]>,
     pub renaming_trail: usize,
     /// Scratch of `matches`: the variables `rigidify` collected
-    /// (`vars`, ctype.ml:3150-3154). Empty between calls. (R3i)
+    /// (`vars`, ctype.ml:3146-3150). Empty between calls. (R3i)
     pub rigid_vars: Vec<Ty>,
     /// The explicit stack of `subtype_rec` (compiler/ml/ctype.ml:
     /// 3643-4101): not `frames`, whose kinds are unification's. Empty
@@ -516,7 +516,7 @@ impl Checker {
         self.unify_distinct(left, right)
     }
 
-    /// The outer `unify` (compiler/ml/ctype.ml:2732-2737) and the loop over
+    /// The outer `unify` (compiler/ml/ctype.ml:2728-2733) and the loop over
     /// the explicit stack. At depth 0 in `Mode::Explain` it opens a
     /// speculation and, on failure, [`Checker::undo_compress`]es it; in
     /// `Mode::Success` it opens none and, on failure outside a speculation,
@@ -656,7 +656,7 @@ impl Checker {
 
     /// `wrap_trace_gadt_instances env f x` (compiler/ml/ctype.ml:188-192)
     /// for the walk: `expand_head_trace` is `c.traced(|c|
-    /// c.expand_head(ty, ExpandMode::Unif))` (ctype.ml:2781-2785). One
+    /// c.expand_head(ty, ExpandMode::Unif))` (ctype.ml:2777-2781). One
     /// load of [`Checker::gadt`] and one branch when no local constraint
     /// exists. (R3s; CHECKER_REWRITE 8.11, decision 101)
     #[inline]
@@ -2152,7 +2152,7 @@ impl Checker {
         copied
     }
 
-    /// `unify_var` (compiler/ml/ctype.ml:2752-2771): unify a variable that
+    /// `unify_var` (compiler/ml/ctype.ml:2748-2767): unify a variable that
     /// must stay a variable-free binding of expansion, with the trace of
     /// `Mode::Explain`. O(1) plus [`Checker::bind`] or [`Checker::unify`].
     /// (R3c)
@@ -2169,9 +2169,9 @@ impl Checker {
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
         // `Tvar _, Tconstr _ when deep_occur t1 t2 -> unify (ref env) t1
-        // t2` comes before the arm that traces (ctype.ml:2757): with a
+        // t2` comes before the arm that traces (ctype.ml:2753): with a
         // local constraint the test is made here, ahead of
-        // `check_trace_gadt_instances` (ctype.ml:2759). One load of
+        // `check_trace_gadt_instances` (ctype.ml:2755). One load of
         // `gadt` and one branch a call. (R3s)
         let mut turned_on = false;
         if self.gadt & GADT_LOCAL != 0 {
@@ -2190,7 +2190,7 @@ impl Checker {
         if target.tag() != VAR && !childless(target) {
             match self.binding_occurrence(var, ty, occur_first, target.tag() == CONSTR) {
                 // `Tvar _, Tconstr _ when deep_occur t1 t2 -> unify (ref env)
-                // t1 t2` (ctype.ml:2755).
+                // t1 t2` (ctype.ml:2751).
                 Ok(true) => {
                     self.trace_off(turned_on);
                     return self.unify(var, ty);
@@ -2209,7 +2209,7 @@ impl Checker {
             self.g.link(var, ty);
             return Ok(());
         }
-        // `raise (Unify ((t1, t2) :: trace))` (ctype.ml:2766-2768): the
+        // `raise (Unify ((t1, t2) :: trace))` (ctype.ml:2762-2764): the
         // failure of a unification that is not nested in another.
         if self.depth == 0 {
             if self.g.mode == Mode::Explain {
@@ -2222,7 +2222,7 @@ impl Checker {
         result
     }
 
-    /// `unify_gadt` (compiler/ml/ctype.ml:2739-2750): one unification in
+    /// `unify_gadt` (compiler/ml/ctype.ml:2735-2746): one unification in
     /// pattern mode with equations and injectivity assumed, at
     /// `newtype_level`: [`Checker::unify_pattern`]. (R3h)
     pub fn unify_gadt(&mut self, newtype_level: u32, left: Ty, right: Ty) -> Result<(), Clash> {
@@ -2230,7 +2230,7 @@ impl Checker {
     }
 
     /// One top-level unification in pattern mode (`unify_gadt`,
-    /// compiler/ml/ctype.ml:2739-2750, with the two flags of
+    /// compiler/ml/ctype.ml:2735-2746, with the two flags of
     /// `set_mode_pattern`, ctype.ml:256-273, as arguments so that a test
     /// can ask for each mode `unify3` installs, ctype.ml:2352, 2368):
     /// 1. [`Checker::empty_scopes`] (`current_univar_pairs () := []`,
@@ -2725,13 +2725,13 @@ impl Checker {
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
                 swapped ^= frame.extra & SWAPPED != 0;
             } else if frame.kind == FrameKind::FieldEnd {
-                // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2493-2510).
+                // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2489-2506).
                 let entry = self.field_trace_pair(frame.left, frame.right);
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
             } else if frame.kind == FrameKind::RowFieldEnd {
                 // `(mkvariant [(l, f1)] true, mkvariant [(l, f2)] true) ::
-                // trace` (ctype.ml:2624-2628).
+                // trace` (ctype.ml:2620-2624).
                 let entry = self.row_trace_pair(frame);
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
@@ -2760,7 +2760,7 @@ impl Checker {
                 let target = Ty(self.saved[slot + 1].a);
                 self.g.write(target, descriptor);
             } else if frame.kind == FrameKind::Fields {
-                // `rest1.desc <- d1; rest2.desc <- d2` (ctype.ml:2513-2517):
+                // `rest1.desc <- d1; rest2.desc <- d2` (ctype.ml:2509-2513):
                 // the descriptor only. A rest lowered before the clash (by
                 // unify2's `update_level`, ctype.ml:2283-2285) keeps its level.
                 let slot = frame.extra as usize;

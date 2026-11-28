@@ -701,7 +701,7 @@ pub enum ExpandMode {
     Safe,
     /// `expand_head_opt` (compiler/ml/ctype.ml:1323): private ones too.
     Opt,
-    /// `expand_head_rigid` (compiler/ml/ctype.ml:3184-3189): `expand_head`
+    /// `expand_head_rigid` (compiler/ml/ctype.ml:3180-3185): `expand_head`
     /// with `rigid_variants` set for the call, so public abbreviations
     /// only, a clash of a step stops the expansion there, and the chain
     /// of GADT instances is added as in `Safe`. Read by `eqtype` (R3i).
@@ -1191,7 +1191,7 @@ impl Checker {
     ///   memo it wrote stays), and the clash is
     ///   [`Checker::instance_clash`]; in the other modes OCaml's handler
     ///   backtracks to before the expansion (`try_expand_safe`, ctype.ml:
-    ///   1251-1256; `expand_head_opt`, 1330-1335), which leaves nothing
+    ///   1259-1264; `expand_head_opt`, 1323-1329), which leaves nothing
     ///   but a cleanup of the memos: [`Checker::cleanup_abbrev`], then
     ///   `Ok(NONE)` in `Safe` and the clash otherwise, with no node made.
     ///
@@ -1366,10 +1366,10 @@ impl Checker {
             let next = match self.expand_once(head, mode) {
                 Ok(next) => next,
                 // `try_expand_safe` turns a clash into `Cannot_expand`
-                // (compiler/ml/ctype.ml:1251-1256).
+                // (compiler/ml/ctype.ml:1259-1264).
                 Err(Clash) if mode == ExpandMode::Safe => break,
                 // `expand_head_opt` backtracks and returns the type it was
-                // given (compiler/ml/ctype.ml:1330-1335): `Opt`. (`Rigid`
+                // given (compiler/ml/ctype.ml:1323-1329): `Opt`. (`Rigid`
                 // went to `expand_head_rigid` above.)
                 Err(Clash) => return Ok(original),
             };
@@ -1393,7 +1393,7 @@ impl Checker {
         Ok(head)
     }
 
-    /// `expand_head_rigid` (compiler/ml/ctype.ml:3184-3189):
+    /// `expand_head_rigid` (compiler/ml/ctype.ml:3180-3185):
     ///
     /// ```text
     /// let expand_head_rigid env ty =

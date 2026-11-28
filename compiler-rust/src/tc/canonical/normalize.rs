@@ -96,7 +96,7 @@ impl Pairs {
 
 impl<'s> Graph<'s> {
     /// O(fields log fields): `Ctype.flatten_fields`: the chain from `ty`, accumulated in
-    /// reverse and stably sorted by name (ctype.rs:9383), and its rest.
+    /// reverse and stably sorted by name (ctype.rs:9379), and its rest.
     pub(super) fn flatten_fields(&self, ty: N, out: &mut Vec<ObjectField>) -> N {
         out.clear();
         let mut current = ty;
@@ -161,7 +161,7 @@ impl<'s> Graph<'s> {
             let tm = self.row_of_type(ty);
             let is_constr = matches!(self.desc(ty), Desc::Constr { .. });
             if !is_constr && self.is_constr_row(tm) {
-                // ctype.ml:4058-4065: name the private row type by its declaration.
+                // ctype.ml:4054-4061: name the private row type by its declaration.
                 self.set_renamed(ty, tm);
             } else {
                 match self.desc(ty) {
@@ -248,7 +248,7 @@ impl<'s> Graph<'s> {
         }
     }
 
-    /// O(fields · log fields + conjunct comparisons): ctype.ml:4069-4092. Drop
+    /// O(fields · log fields + conjunct comparisons): ctype.ml:4065-4088. Drop
     /// conjuncts `equal` to an earlier one, drop absent fields, sort by label.
     fn normalize_row(&mut self, ty: N) {
         let row = self.row(ty);
@@ -439,7 +439,7 @@ impl<'s> Graph<'s> {
     }
 
     /// O(left fields + right fields + field types) after normalization:
-    /// ctype.ml:3147-3180 / `equal_rows_without_renaming` merges label runs.
+    /// ctype.ml:3143-3176 / `equal_rows_without_renaming` merges label runs.
     /// Before normalization only the temporary sorting above is non-linear.
     /// Unequal-length Reither conjunctions retain ctype's first-against-rest
     /// rule below; that rule also queues only a linear number of pairs.
