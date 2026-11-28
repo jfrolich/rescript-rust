@@ -839,7 +839,8 @@ impl<'r> JsPrinter<'r> {
                 let info = a.int_switch(info);
                 self.write("switch ");
                 self.write_char('(');
-                self.print_expression(expr, 0);
+                // `P.paren_group f 1` (js_dump.ml:1505, 1523).
+                self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
 
@@ -865,7 +866,8 @@ impl<'r> JsPrinter<'r> {
                 let info = a.string_switch(info);
                 self.write("switch ");
                 self.write_char('(');
-                self.print_expression(expr, 0);
+                // `P.paren_group f 1` (js_dump.ml:1505, 1523).
+                self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
 
@@ -7140,6 +7142,39 @@ mod tests {
             rendered,
             "switch (tag) {\n  case 0 :\n    return 1;\n  case 1 :\n  default:\n    return 2;\n}"
         );
+    }
+
+    /// `(() => { let b = 9; return 0; })()`: a scrutinee that breaks over lines.
+    fn multiline_scrutinee(j: &mut JsArena) -> Expr {
+        let value = JE::number(Number::int(9), j);
+        let declare = JS::variable(
+            VarDecl {
+                ident: Ident::create_local("b"),
+                value: Some(value),
+                property: crate::lambda::lam_compat::LetKind::Strict,
+                ident_info: Default::default(),
+            },
+            j,
+        );
+        let zero = JE::number(Number::int(0), j);
+        let ret = JS::return_(zero, j);
+        let fun = test_fun(false, &[], &[declare, ret], false, false, None, j);
+        JE::call(fun, &[], CallInfo::default(), j)
+    }
+
+    #[test]
+    fn test_print_switch_multiline_head_keeps_hanging_indent_like_ocaml() {
+        // js_dump.ml:1505 and 1523 print the head inside `P.paren_group f 1`.
+        let mut j = JsArena::new();
+        let test = multiline_scrutinee(&mut j);
+        let default = Some(JS::list(&[JS::break_(None, &mut j)], &mut j));
+        let int = JS::int_switch(test, vec![], default, &mut j);
+        let test = multiline_scrutinee(&mut j);
+        let default = Some(JS::list(&[JS::break_(None, &mut j)], &mut j));
+        let string = JS::string_switch(test, vec![], default, &mut j);
+        let head = "switch ((() => {\n    let b = 9;\n    return 0;\n  })()) {\n  default:\n    break;\n}";
+        assert_eq!(print_stmts(&j, &[int]), head);
+        assert_eq!(print_stmts(&j, &[string]), head);
     }
 
     #[test]
