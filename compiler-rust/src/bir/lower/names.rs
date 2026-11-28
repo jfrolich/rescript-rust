@@ -799,10 +799,11 @@ impl Replayed {
 ///
 /// Then the program, in the pass's order: the imports (`Tables::add_module`),
 /// the reservations, the statements of `root`, the exports. A statement, by
-/// its kind (naming.rs `stmt`): the binders it names (a declaration's rest
-/// fields, then its variable; a loop variable; `Tables::synthetic` for the
-/// cached bound of a range loop whose bound is neither a number nor a
-/// reference), then its function literals, then its child lists in print
+/// its kind (naming.rs `stmt`): the binders it names (a declaration's
+/// variable; a loop variable; `Tables::synthetic` for the cached bound of a
+/// range loop whose bound is neither a number nor a reference; no unit of
+/// the lowering has a rest declaration, THREE_TREES 11.4, "T6r", decision
+/// 12), then its function literals, then its child lists in print
 /// order, the catch variable of a `try` between its body and its handler.
 /// A function literal (naming.rs `function`): the reservation is its free
 /// list with the binder of its declaration merged in, in `Ident`'s order;
@@ -816,10 +817,9 @@ impl Replayed {
 /// reserved entry, one per ancestor between a literal and its statement (a
 /// node is read at most twice), plus the cost of each `Tables` call. `marks`
 /// is cleared once per unit (four bytes a node). Then one load per variable
-/// of the unit (its use count, for `unnamed_references`), and for a
-/// referenced variable left unnamed its subject and `eta_parameter`, both
-/// constant. Nothing is allocated once `scratch`, `tables` and `printed`
-/// have held a unit of this size.
+/// of the unit (its use count, for `unnamed_references`), and one read per
+/// row and per parameter of a row with `ETA`. Nothing is allocated once
+/// `scratch`, `tables` and `printed` have held a unit of this size.
 pub(crate) fn replay(
     bir: &Bir,
     root: NodeId,
@@ -857,16 +857,32 @@ pub(crate) fn replay(
     // A use names nothing here: a variable that is referenced and has no
     // name is one the pass would have named at the use, unless it is a
     // parameter of a function the printer eta-reduces, which no side names.
+    let mut unnamed = 0;
     for var in 0..variables {
         let referenced = scope.uses.get(var).is_some_and(|uses| uses.remaining > 0);
-        if referenced
-            && replay.printed.names[var].is_none()
-            && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0)
-            && !replay.eta_parameter(VarId(var as u32))
-        {
-            replay.done.unnamed_references += 1;
+        if referenced && replay.printed.names[var].is_none() && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0) {
+            unnamed += 1;
         }
     }
+    // The parameters of the functions the printer eta-reduces, read from
+    // the rows: one read per row and per such parameter, no node.
+    for (row, info) in log.rows.iter().enumerate().skip(1) {
+        if info.flags & ScopeRow::CLOSED == 0
+            || log.scope(info.function) != Some(ScopeId(row as u32))
+            || bir.func_owners.get(info.function.index()).copied().flatten().is_none()
+            || !replay.eta(*info)
+        {
+            continue;
+        }
+        for i in 0..bir.function(info.function).params.len() {
+            let param = bir.function_parameter(info.function, i);
+            let referenced = scope.uses.get(param.index()).is_some_and(|uses| uses.remaining > 0);
+            if referenced && replay.printed.names[param.index()].is_none() && replay.subject(param).is_some_and(|s| s.stamp != 0) {
+                unnamed -= 1;
+            }
+        }
+    }
+    replay.done.unnamed_references = unnamed;
     replay.done
 }
 
@@ -1002,8 +1018,7 @@ impl Replay<'_, '_> {
 
     /// Reach `statement`: name its binders and open its frame, which reads
     /// its function literals, then its child lists. Cost: one `Tables::add`
-    /// per binder (one per field of a rest declaration), `finish` for a
-    /// range loop, one push.
+    /// per binder, `finish` for a range loop, one push.
     fn statement(&mut self, statement: NodeId) {
         use crate::bir::View;
         let bir = self.bir;
@@ -1019,20 +1034,6 @@ impl Replay<'_, '_> {
                     if !value.is_some_and(|value| self.closed_literal(value)) {
                         self.name(var);
                     }
-                }
-            },
-            View::SRest { var, info, .. } => match self.declaration(statement, true) {
-                Declaration::Omit => return,
-                Declaration::Effect => {}
-                Declaration::Binding => {
-                    if let crate::bir::JsPayload::Rest(fields) = bir.javascript(info) {
-                        for field in bir.rest_fields(*fields) {
-                            if let Some(binding) = field.binding {
-                                self.name(binding);
-                            }
-                        }
-                    }
-                    self.name(var);
                 }
             },
             View::SForRange { var, parts, .. } => {
@@ -1072,20 +1073,6 @@ impl Replay<'_, '_> {
         } else {
             Declaration::Binding
         }
-    }
-
-    /// Whether `var` is a parameter of a function literal whose row has
-    /// `ETA`: the printer eta-reduces it, and the pass names none of its
-    /// parameters (naming.rs `function`, `FunctionForm::Eta`). A copy's
-    /// parameters are read through the copy's literal. Cost: O(1): the
-    /// binder's op and header, one `Log::scope` read and `eta`.
-    fn eta_parameter(&self, var: VarId) -> bool {
-        let Some(binder) = self.bir.vars.binder(var) else { return false };
-        if self.bir.nodes[binder.index()].op() != Op::JFun {
-            return false;
-        }
-        let crate::bir::View::JFun { header, .. } = self.bir.view(binder) else { return false };
-        self.log.scope(header).is_some_and(|scope| self.eta(self.log.rows[scope.0 as usize]))
     }
 
     /// Whether the printer eta-reduces the function of `row`: it had the
@@ -1610,24 +1597,6 @@ mod tests {
             (name(&names, first), name(&names, caught), name(&names, second), name(&names, third)),
             (Some("e"), Some("e$1"), Some("e$2"), Some("e$3"))
         );
-    }
-
-    #[test]
-    fn the_replay_names_the_fields_of_a_rest_declaration_before_its_variable() {
-        // `let source = []; let {a: rest, ...rest$1} = source`: the binders
-        // of the removed fields are named before the rest variable
-        // (`walk::rest_declaration`).
-        let mut u = Unit::new();
-        let (source, field, rest) = (u.local("source"), u.local("rest"), u.local("rest"));
-        let declare_source = u.declare_read(source, &[]);
-        let label = u.b.intern_text("a");
-        let info = u.b.rest_info([crate::bir::RestField { name: label, binding: Some(field) }]);
-        let read = u.b.new_node(View::Var { var: source }, 0);
-        let value = u.b.new_node(View::JRecordRest { value: read, info }, 0);
-        let used = (crate::js_ir::op::UsedStats::Used as u16) << 2;
-        let declare_rest = u.b.new_node(View::SRest { var: rest, value, info }, (1 << 15) | used | LetKind::Strict as u16);
-        let (names, _) = u.agrees(&[declare_source, declare_rest], &[], &[], &[field, rest]);
-        assert_eq!((name(&names, field), name(&names, rest)), (Some("rest"), Some("rest$1")));
     }
 
     #[test]

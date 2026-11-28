@@ -1,0 +1,1 @@
+- The naming replay of the backend lowering names no field of a rest declaration and counts the parameters of eta-reduced functions from the rows of the naming log instead of the binder node.
