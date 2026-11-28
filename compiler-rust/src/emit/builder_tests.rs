@@ -1836,7 +1836,7 @@ mod walks {
 /// What the naming replay reads of a statement and takes out of it
 /// (THREE_TREES 11.4, "T6r: the naming replay behind the interface", slice
 /// T6r-c).
-mod replay {
+pub(crate) mod replay {
     use super::*;
     use crate::lambda::lam_compat::LetKind;
 
@@ -2681,5 +2681,65 @@ mod replay {
         assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 1));
         // The walk's path and depths are left empty.
         assert!(b.path.is_empty() && b.depths.is_empty());
+    }
+
+    /// What [`found`] gives as (is a literal, header or variable): the
+    /// form the tests of `bir::j` compare the two implementations in
+    /// (`rows_stmt_tests.rs`, `replay::both`).
+    pub(crate) fn found_here<'a>(b: &mut Builder<'a>, statement: &S<'a>, want: u16, qualify: &[u32]) -> Vec<(bool, u32)> {
+        let (found, _) = found(b, statement, want, qualify);
+        found
+            .into_iter()
+            .map(|below| match below {
+                Below::Function(header) => (true, header),
+                Below::Global(variable) => (false, variable),
+            })
+            .collect()
+    }
+
+    /// The variables `Builder::references` gives for `e`, sorted, one
+    /// each: the caller of the lowering builds a set.
+    pub(crate) fn referenced<'a>(b: &mut Builder<'a>, e: &J<'a>) -> Vec<u32> {
+        let mut found = Vec::new();
+        b.references(e, |_, reference| {
+            if let Reference::Var { variable, .. } = reference {
+                found.push(variable);
+            }
+        });
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// `g8 = g9 + v1;`: the variable an assignment writes is a reference.
+    /// The builder makes it the assignment's target, which is no operand
+    /// of the node; the descent and the walk of references read it by its
+    /// row all the same, before the value, and the descent marks it
+    /// (`bir::j`, `replay::both`, compares the finds with those of rows).
+    #[test]
+    fn the_variable_an_assignment_writes_is_read_by_its_row() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let target = b.reference(8, var::GLOBAL);
+        let target_id = target.expr.node_id().index();
+        let (left, right) = (b.reference(9, var::GLOBAL), b.reference(1, 0));
+        let sum = b.bin(BinOp::Plus, left, right).unwrap();
+        let assignment = b.bin(BinOp::Eq, target, sum).unwrap();
+        assert!(assignment.row.has(flag::HAS_GLOBAL));
+        assert_eq!(referenced(&mut b, &assignment), [1, 8, 9]);
+        // The assignment, its target, the sum and its two operands.
+        assert_eq!(b.references(&assignment, |_, _| {}), 5);
+        let statement = b.exp(assignment);
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(9)], 5));
+        assert_eq!(b.rows[target_id].aux, var::GLOBAL | var::QUALIFIED);
+        // Asked for literals alone, nothing of the statement is read.
+        assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
+        // A local variable written: a reference for the log, no global.
+        let (target, value) = (b.reference(2, var::ASSIGNED), b.reference(8, var::GLOBAL));
+        let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+        assert_eq!(referenced(&mut b, &assignment), [2, 8]);
+        let statement = b.exp(assignment);
+        // The assignment, its target's row and the value.
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
     }
 }

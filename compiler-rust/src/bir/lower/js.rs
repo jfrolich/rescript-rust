@@ -377,7 +377,10 @@ pub trait Js {
     /// ([`Js::owner`], [`Js::kind_of`], [`Js::jsx_head`]), and with the
     /// pools: a reference to a variable, a
     /// reference to an imported module, the header of a function literal.
-    /// A function literal is not entered. `e` is the caller's and is not
+    /// A function literal is not entered. The variable an assignment
+    /// writes is a reference like any other, on every implementation (on
+    /// one that owns its nodes it is no operand of the assignment, and
+    /// the walk reads it by its row). `e` is the caller's and is not
     /// changed. `visit` holds the implementation and the pools by shared
     /// reference: it reads, and it can replace no node, release none and
     /// start no walk while the walk has nodes pending (what it writes is

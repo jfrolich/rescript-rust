@@ -1569,6 +1569,8 @@ impl<'a> Builder<'a> {
     /// Every reference and every function literal at or below `e`, each
     /// given to `visit` once with the builder, to read a row by id (the
     /// lowering's `Js::references`); a function literal is not entered. `e` is the caller's and is not changed.
+    /// The identifier an assignment writes is a reference like any other,
+    /// given before what the assigned value holds ([`Builder::assigned`]).
     /// Returns the number of nodes read. One read per node at or below `e`
     /// outside function literals, a node of a printed form without a row
     /// of its own (the operand of a negative literal) counted: O(nodes);
@@ -1587,7 +1589,15 @@ impl<'a> Builder<'a> {
                 Kind::Var => visit(self, Reference::Var { variable: row.payload, id }),
                 Kind::Named => visit(self, Reference::Named { id }),
                 Kind::Fun => visit(self, Reference::Function(row.payload)),
-                _ => Self::operands_into(expr, &mut work),
+                _ => {
+                    // The identifier an assignment writes is no operand
+                    // of the node: it is read here, before the value.
+                    if let Some(target) = self.assigned(expr, row) {
+                        read += 1;
+                        visit(self, Reference::Var { variable: self.rows[target as usize].payload, id: target });
+                    }
+                    Self::operands_into(expr, &mut work);
+                }
             }
         }
         self.spare = recycle(work);
@@ -1642,6 +1652,24 @@ impl<'a> Builder<'a> {
         }
         self.spare = recycle(work);
         read
+    }
+
+    /// The id of the reference an assignment writes, when the node `expr`
+    /// of row `row` is an assignment to an identifier: [`Builder::bin`]
+    /// turns the reference it is given into the assignment's target,
+    /// which keeps its `node_id` and its row but is no expression, so
+    /// [`Builder::operands_into`] cannot give it. The walks that find
+    /// references ([`Builder::references`], [`Builder::below`]) read it by
+    /// this id, before the assigned value, as rows read the `Var` child of
+    /// the assignment. O(1): two comparisons for a node that is no
+    /// assignment, the node and its target for one that is.
+    fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
+        if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
+            return None;
+        }
+        let Expression::AssignmentExpression(node) = expr else { return None };
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
+        Some(target.node_id.get().index() as u32)
     }
 
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
@@ -1898,7 +1926,10 @@ impl<'a> Builder<'a> {
     /// header). For a global reference `visit` returns whether it prints
     /// as `globalThis.name`, which is then written into the reference's
     /// row (`var::QUALIFIED`); what it returns for a function literal is
-    /// not read. `visit` is given no builder: it can start no walk.
+    /// not read. `visit` is given no builder: it can start no walk. The
+    /// identifier an assignment writes is read by its row, before the
+    /// assigned value ([`Builder::assigned`]): a global there is found as
+    /// rows find the `Var` child of the assignment.
     /// Returns the number of rows read.
     ///
     /// Pruned by the flags: a statement whose row has none of the flags
@@ -1938,6 +1969,16 @@ impl<'a> Builder<'a> {
                     }
                 }
                 _ => {
+                    // The identifier an assignment writes is no operand
+                    // of the node: its row is read here, before the
+                    // value's, and it is a `Var` when it has the flag.
+                    if let Some(target) = self.assigned(expr, row) {
+                        read += 1;
+                        let reference = self.rows[target as usize];
+                        if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                            self.rows[target as usize].aux |= var::QUALIFIED;
+                        }
+                    }
                     // The last operand is popped first: turn the run
                     // around so that the operands are read in order.
                     let from = work.len();
@@ -1953,4 +1994,4 @@ impl<'a> Builder<'a> {
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
-mod tests;
+pub(crate) mod tests;
