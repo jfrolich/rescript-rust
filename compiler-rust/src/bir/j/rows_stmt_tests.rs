@@ -1356,6 +1356,35 @@ mod replay {
         assert!(u.b.global_qualified(NodeId(target_id)));
     }
 
+    /// `x === null || x === undefined` on a global `g`.
+    fn nullish(r: &mut Rows, u: &mut Unit, var: VarId) -> E {
+        use crate::js_ir::BinOp;
+        let (x, null) = (r.var(&mut u.b, var), r.null(&mut u.b));
+        let left = r.bin_plain(&mut u.b, BinOp::EqEqEq, x, null);
+        let (x, undefined) = (r.var(&mut u.b, var), r.undefined(&mut u.b, false));
+        let right = r.bin_plain(&mut u.b, BinOp::EqEqEq, x, undefined);
+        r.bin_plain(&mut u.b, BinOp::Or, left, right)
+    }
+
+    /// `g === null || g === undefined`: two references on rows, each
+    /// found and each marked (the printer writes `g == null` from them;
+    /// the builder keeps one node and gives it twice: `emit::builder`,
+    /// `a_global_tested_for_null_and_undefined_is_two_references_of_the_descent`).
+    #[test]
+    fn a_global_tested_for_null_and_undefined_is_two_references() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let g = global(&mut u);
+        let test = nullish(&mut r, &mut u, g);
+        let mut statement = r.exp(&mut u.b, test);
+        let both = flag::HAS_FUN | flag::HAS_GLOBAL;
+        // The `||`, two `===`, two references, `null` and `undefined`.
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(g)], 7));
+        let sites = &u.b.js_scope.as_ref().unwrap().sites;
+        let marked = sites.iter().filter(|site| site.node != NodeId(u32::MAX) && u.b.global_qualified(site.node)).count();
+        assert_eq!(marked, 2);
+    }
+
     /// The two implementations of the lowering's interface, given the
     /// same statement, find the same things: each test builds one form on
     /// rows and through the builder (`emit::builder`) and compares what
@@ -1437,6 +1466,25 @@ mod replay {
             let assignment = b.bin(crate::js_ir::BinOp::Eq, target, sum).unwrap();
             assert_eq!(referenced(&mut b, &assignment), rows_referenced);
             let statement = b.exp(assignment);
+            assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
+        }
+
+        /// `g4 === null || g4 === undefined`: two references in the
+        /// lowering, one node on the builder, two finds on both.
+        #[test]
+        fn a_global_tested_for_null_and_undefined() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let test = nullish(&mut r, &mut u, VarId(4));
+            let rows_referenced = referenced_on_rows(&mut r, &u, &test);
+            let mut statement = r.exp(&mut u.b, test);
+            let rows_found = found_on_rows(&mut r, &mut u, &mut statement, BOTH, &[4]);
+            assert_eq!((&rows_found[..], &rows_referenced[..]), (&[(false, 4), (false, 4)][..], &[4][..]));
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let test = crate::emit::builder::tests::replay::nullish(&mut b, 4, var::GLOBAL);
+            assert_eq!(referenced(&mut b, &test), rows_referenced);
+            let statement = b.exp(test);
             assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
         }
     }

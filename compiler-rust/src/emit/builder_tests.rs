@@ -2742,4 +2742,47 @@ pub(crate) mod replay {
         // The assignment, its target's row and the value.
         assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
     }
+
+    /// `g8 === null || g8 === undefined`, on a reference of row `known`.
+    pub(crate) fn nullish<'a>(b: &mut Builder<'a>, variable: u32, known: u8) -> J<'a> {
+        let (x, null) = (b.reference(variable, known), b.null());
+        let left = b.bin(BinOp::EqEqEq, x, null).unwrap();
+        let (x, undefined) = (b.reference(variable, known), b.undefined(false));
+        let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
+        b.bin(BinOp::Or, left, right).unwrap()
+    }
+
+    /// `x === null || x === undefined` on one variable is one test of
+    /// `x` on the builder and two references in the lowering: the node
+    /// has the flag of the global it tests, the descent gives the global
+    /// twice (the count the replay takes is of the references built) and
+    /// marks the one reference the node kept; the walk of references,
+    /// whose caller builds a set, gives it once.
+    #[test]
+    fn a_global_tested_for_null_and_undefined_is_two_references_of_the_descent() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let test = nullish(&mut b, 8, var::GLOBAL);
+        assert!(matches!(&test.expr, Expression::BinaryExpression(node) if node.operator == BinaryOperator::Equality));
+        assert!(test.row.has(flag::HAS_GLOBAL));
+        let Expression::BinaryExpression(node) = &test.expr else { unreachable!() };
+        let kept = node.left.node_id().index();
+        assert_eq!(referenced(&mut b, &test), [8]);
+        // The test, the reference and the `null` of the printed form.
+        assert_eq!(b.references(&test, |_, _| {}), 3);
+        let statement = b.exp(test);
+        // The test, the reference twice and the `null`.
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 4));
+        assert_eq!(b.rows[kept].aux, var::GLOBAL | var::QUALIFIED);
+        // A local variable tested: no flag, nothing read.
+        let test = nullish(&mut b, 1, 0);
+        assert!(!test.row.has(flag::HAS_GLOBAL));
+        let statement = b.exp(test);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![], 0));
+        // A `||` that is no such pair is entered as any node: once each.
+        let (left, right) = (b.reference(8, var::GLOBAL), b.reference(9, var::GLOBAL));
+        let either = b.bin(BinOp::Or, left, right).unwrap();
+        let statement = b.exp(either);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8), Below::Global(9)], 3));
+    }
 }

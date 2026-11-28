@@ -1672,6 +1672,24 @@ impl<'a> Builder<'a> {
         Some(target.node_id.get().index() as u32)
     }
 
+    /// What `x === null || x === undefined` on one variable tests, when
+    /// the node `expr` of row `row` is the one test [`Builder::bin`]
+    /// writes for it (`x == null`): the lowering built two references to
+    /// `x`, of which the node keeps one, and counts two (the arena's use
+    /// counts, the sites of the naming log, the marks of the
+    /// external-shadow decision). [`Builder::below`] gives the reference
+    /// twice, as rows give the two `Var` nodes; [`Builder::references`]
+    /// gives it once, because its caller builds a set. O(1): two
+    /// comparisons for a node that is no `||`, and the node's form (a
+    /// `||` that is no such pair is a logical expression).
+    fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
+        if row.kind != Kind::Bin || row.aux != BinOp::Or as u8 {
+            return None;
+        }
+        let Expression::BinaryExpression(node) = expr else { return None };
+        Some(&node.left)
+    }
+
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
     /// variable. O(1): the node's `node_id` and its row.
     fn is_reference(&self, expr: &Expression<'a>, variable: u32) -> bool {
@@ -1929,7 +1947,10 @@ impl<'a> Builder<'a> {
     /// not read. `visit` is given no builder: it can start no walk. The
     /// identifier an assignment writes is read by its row, before the
     /// assigned value ([`Builder::assigned`]): a global there is found as
-    /// rows find the `Var` child of the assignment.
+    /// rows find the `Var` child of the assignment. A global tested
+    /// by `x === null || x === undefined`, which is one node here, is
+    /// given twice ([`Builder::nullish_pair`]): the finds are the
+    /// references the lowering built, on both implementations.
     /// Returns the number of rows read.
     ///
     /// Pruned by the flags: a statement whose row has none of the flags
@@ -1978,6 +1999,12 @@ impl<'a> Builder<'a> {
                         if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }
+                    }
+                    // `x === null || x === undefined` on one variable is
+                    // one test of `x` here and two references where the
+                    // lowering built them: the variable is given twice.
+                    if let Some(tested) = Self::nullish_pair(expr, row) {
+                        work.push(tested);
                     }
                     // The last operand is popped first: turn the run
                     // around so that the operands are read in order.
