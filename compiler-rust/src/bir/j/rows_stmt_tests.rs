@@ -1356,6 +1356,28 @@ mod replay {
         assert!(u.b.global_qualified(NodeId(target_id)));
     }
 
+    /// A range loop over a variable declared before it holds a reference
+    /// to that variable, which is one of the statement's own expressions:
+    /// the descent reads it before the bound (the trait's doc comment of
+    /// `below` lists it; the builder has no range loop before T6d, whose
+    /// constructor adds the same read to `Builder::own`).
+    #[test]
+    fn the_variable_of_a_loop_over_an_existing_variable_is_one_of_its_expressions() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (g, h) = (global(&mut u), global(&mut u));
+        let (variable, end) = (u.b.new_node(View::Var { var: g }, 0), u.b.new_node(View::Var { var: h }, 0));
+        let list = body(&mut r, &mut u);
+        let block = Rows::stmt_node(r.block_of(&mut u.b, list));
+        let mut statement =
+            Rows::stmt_from_node(u.b.new_node(View::SForRangeExisting { variable, parts: &[end, block], label: None }, 0));
+        assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Var)));
+        let both = flag::HAS_FUN | flag::HAS_GLOBAL;
+        // The variable and the bound; the body is the caller's to walk.
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 2));
+        assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
+    }
+
     /// `x === null || x === undefined` on a global `g`.
     fn nullish(r: &mut Rows, u: &mut Unit, var: VarId) -> E {
         use crate::js_ir::BinOp;

@@ -1971,7 +1971,10 @@ impl<'a> Builder<'a> {
     /// `return`, a `throw` and a declaration that has one; the test of an
     /// `if` and of a `while`, labelled or not. O(1). Panics on a statement
     /// no constructor of the builder makes: the slice that adds a
-    /// constructor adds its arm (a range loop has two).
+    /// constructor adds its arm (a range loop has two expressions, its
+    /// bounds, and a loop over a variable declared before it a third,
+    /// the reference to that variable, read first: rows read it, and the
+    /// lowering's `JsStmt::below` lists it).
     fn own<'s>(stmt: &'s Statement<'a>) -> Option<&'s Expression<'a>> {
         let mut stmt = stmt;
         if let Statement::LabeledStatement(node) = stmt {

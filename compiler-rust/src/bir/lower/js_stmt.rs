@@ -526,8 +526,15 @@ pub trait JsStmt: Js {
     /// is `flag::HAS_FUN`, `flag::HAS_GLOBAL` (`emit::row::flag`) or both,
     /// and `visit` is given what is wanted, in operand order (the order of
     /// print). The expressions are the statement's own: its value, its
-    /// test, its scrutinee, the bounds of a range loop, the iterable of a
-    /// loop. The statements of its lists are not read (the caller walks
+    /// test, its scrutinee, the bounds of a range loop, the variable of a
+    /// range loop over a variable declared before it (a
+    /// `ForRangeExisting`, whose variable is a reference and no binder:
+    /// [`JsStmt::range_of`]), the iterable of a loop. Within an
+    /// expression the variable an assignment writes is a reference like
+    /// any other, and both references of `x === null || x === undefined`
+    /// are given, also where an implementation keeps one node for the
+    /// two: the finds are the references the lowering built. The
+    /// statements of its lists are not read (the caller walks
     /// them: [`JsStmt::body`]), and a function literal is given by its
     /// header and not entered (the caller walks its body:
     /// [`JsStmt::literal_body`]).
