@@ -1,0 +1,1 @@
+- Probe T6u (not to merge): the flatten rules written once over the lowering's interface in the naming replay's walk, with per-rule counts in check mode.

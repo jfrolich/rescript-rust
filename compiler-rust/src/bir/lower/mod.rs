@@ -330,6 +330,10 @@ pub(crate) struct SwitchStats {
     /// when the pass does not support the unit.
     pub names_compared: usize,
     pub names_uncompared: usize,
+    /// PROBE-COUNT (T6u probe): what the legacy flatten pass rewrote on
+    /// the new side, per arm; zero until check mode runs it.
+    #[serde(flatten)]
+    pub flatten: crate::lambda::js_pass_flatten_and_mark_dead::FlattenCounts,
 }
 
 /// The decisions of step A (`close::decide`) compared with those of the
@@ -869,6 +873,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 name_replay_steps: replayed.steps(),
                 names_compared: 0,
                 names_uncompared: 0,
+                flatten: Default::default(),
             },
             printed,
             name_imports,

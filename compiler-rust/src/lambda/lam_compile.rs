@@ -924,7 +924,7 @@ impl LambdaCompiler {
                     crate::bir::bridge_j::qualify(&mut shadowed, &qualified);
                     let flattened = {
                         let _phase = info_span!("compiler.js_pass_flatten").entered();
-                        apply_js_flatten_pass(shadowed)
+                        crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass_counted(shadowed, &mut stats.flatten)
                     };
                     // "T4c design": the lowering's step A against the
                     // tail-call pass on the program that pass receives.
