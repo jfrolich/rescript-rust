@@ -2266,7 +2266,13 @@ mod tests {
         let mut compiler = LambdaCompiler::new();
         let before = compiler.bir_export_oracle(&mut a, root);
         let text = print(&before);
-        assert_eq!(print(&new_before), text, "before the passes");
+        // PROBE (T6u): the seal flattens the lowering's statements in the
+        // replay's walk; both programs are compared after the legacy
+        // flatten pass, as check mode's `before`.
+        let flatten = |deps: &crate::js_ir::arena::JsDepsProgram| {
+            crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(deps.clone())
+        };
+        assert_eq!(print(&flatten(&new_before)), print(&flatten(&before)), "before the passes");
         let after = compiler.bir_passes_oracle(before);
         let new_after = compiler.bir_passes_oracle(new_before);
         assert_eq!(print(&new_after), print(&after), "after the passes");

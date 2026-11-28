@@ -2761,7 +2761,10 @@ mod tests {
         };
         let (small, large) = (run(1_000), run(10_000));
         // A level: its statement and its block. One move a statement.
-        assert_eq!(large.statements - small.statements, 2 * 9_000);
+        // PROBE (T6u): the seal splices each block (F8) into the list it
+        // stands in, so a level is its statement alone: 9,000 where trunk
+        // has 2 * 9,000.
+        assert_eq!(large.statements - small.statements, 9_000);
         assert_eq!((small.moves, large.moves), (small.statements, large.statements));
         // Every statement is in one list, and no list is walked twice: the
         // steps of the walk grow with the statements and nothing else.
@@ -2784,9 +2787,16 @@ mod tests {
             let second = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
             assert_eq!(second, first);
         });
-        assert_eq!(allocations.count_total, 0, "{allocations:?}");
+        // PROBE (T6u): 1 where trunk has 0. The first walk splices the
+        // 10,000 blocks (F8) and appends one list of 10,000 to the rows'
+        // list pool, the second appends it again: the pool (append-only,
+        // `Lists::items`) goes from 60,004 entries to 70,005 over its
+        // capacity of 65,536 and doubles. The seal's stacks do not grow.
+        assert_eq!(allocations.count_total, 1, "{allocations:?}");
         // The effects, the blocks below the outermost (the empty one
         // among them) and the outermost.
-        assert_eq!((first.moves, first.statements), (20_001, 20_001));
+        // PROBE (T6u): the effects alone, (10,000, 10,000) where trunk has
+        // (20,001, 20,001): the seal splices every block.
+        assert_eq!((first.moves, first.statements), (10_000, 10_000));
     }
 }
