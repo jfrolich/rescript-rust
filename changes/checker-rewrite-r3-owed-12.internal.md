@@ -1,0 +1,1 @@
+- Checker rewrite R3: the twelfth turn closes what the reviews of the kernel's slices left owed (no build runs the new checker yet).

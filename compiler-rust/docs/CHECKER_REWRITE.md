@@ -6740,6 +6740,89 @@ its bodies are made; the prototype is posted again against the
 corrected skeleton; fourteen tests of R3j are ignored and all passed
 against it.
 
+**The twelfth turn** (trunk `2f33ac3d1`) designs no slice: it closes
+what the reviews of the kernel's slices left owed, in the lists at the
+end of 8.9, 8.11, 8.12 and 8.13. Its decisions are numbered on from
+129; each names the list item it closes. The line numbers were read
+from `compiler/ml/ctype.ml` with `sed` when they were written. Source
+programs were put to a `bsc` built from this tree with `dune build`
+(`_build/default/compiler/bsc/rescript_compiler_main.exe -nostdlib
+-nopervasives -bs-no-builtin-ppx -color never`).
+
+129. **The supplier of package declarations is shared, not taken
+     out** (item 3 of the eleventh turn's list). OCaml's
+     `!package_subtype` is one global reference (2115); every
+     `unify_package` reads it, the one an inclusion check reaches
+     too, and two packages of one path never ask it
+     (`eq_package_path`, 2110-2112, the first operand of the `||` at
+     2177). The kernel took its `Box<dyn PackageDecls>` out of
+     `Checker::packages` to hand the supplier `&mut Checker`, so a
+     walk the supplier started found `None` and refused every pair of
+     packages.
+     - *The form.* `Checker::packages` is `Option<Rc<dyn
+       PackageDecls>>` and the three methods that are handed the
+       checker (`complete`, `compatible`, `subtype`) take `&self`. A
+       call clones the handle (one non-atomic increment and one
+       decrement a pair of PACKAGES, in the three cold functions
+       `unify_package`, `package_end`, `subtype_package`), calls, and
+       drops it; nothing is taken out and nothing is put back, so
+       there is no state between "out" and "back" for an inner walk
+       to see. A supplier that keeps state of its own (a cache of
+       normalized paths) holds it behind a `Cell` or `RefCell` that
+       it does not hold across a call into the checker; the two
+       suppliers of the tests record their calls that way.
+     - *Rejected:* a shelf like `related_shelf` (the supplier is one
+       object, there is nothing to shelve); a raw pointer (no new
+       `unsafe`); passing the supplier down every walk as a parameter
+       (a word in every frame loop of unification for a structure
+       only a pair of packages reads).
+     - *What a unification that meets no package pays:* nothing. The
+       field is the same 16 bytes (`Option<Box<dyn _>>` and
+       `Option<Rc<dyn _>>` are both a fat pointer with a niche), it is
+       read only in the three cold functions, and `Checker` was not
+       `Send` before (the trait has no such bound).
+     - *What bounds the nesting.* Nothing in the kernel, as nothing
+       in `ctype.ml`: a check of `(p1, p2)` that unifies two packages
+       of the different paths `(q1, q2)` asks the supplier about
+       them, inside. The depth is the supplier's: `Includemod.modtypes`
+       walks two signatures, and a signature can name a package of
+       another module type only when that one is in scope, which a
+       plain `module type` is not in its own body (program `rec0`:
+       "Unbound module type S"). Program `nest` (two levels) is
+       accepted. Through RECURSIVE MODULES two module types can name
+       each other, and there OCaml does not end: program `rec1` ran
+       60 seconds and 1.8 GB without an answer (the declarations
+       alone, `rec2`, and one of the two package types alone, `rec3`,
+       compile at once). So the kernel adds no bound of its own and
+       the tests' chain ends because the supplier's plan does; what
+       R5's supplier does for `rec1` (follow OCaml into the loop, or
+       refuse at a depth) is R5's decision and an open question of
+       this turn: a depth limit refuses a program OCaml never
+       answers, which no accepted program can tell.
+     - Each level of nesting holds, in the kernel: the frames of its
+       walk above the length it found, and one clone of the handle.
+     - Tests: `a_walk_the_supplier_starts_finds_the_supplier` (the
+       test of 8.13: by `unify`, `equal` and `moregeneral`, two
+       packages of one path and of two) and
+       `nested_inclusion_checks_end_with_the_supplier` (a chain of
+       four checks, and the trial of `subtype`). Both seen to fail
+       with the supplier taken out for the three calls.
+
+     ```text
+     rec0   module type S = { let x: module(S) }
+            Unbound module type S                               (exit 2)
+     nest   module type A = { type t  let v: t }   module type B = the same
+            module type S = { let x: module(A) }   module type T = { let x: module(B) }
+            let f = (a: module(S)): module(T) => a
+            accepted                                            (exit 0)
+     rec1   module rec M: { module type S = { let x: module(N.S) } } = M
+            and N: { module type S = { let x: module(M.S) } } = N
+            let f = (a: module(M.S)): module(N.S) => a
+            no answer in 60 s; 1.8 GB resident when stopped     (timeout)
+     rec2   rec1 without its last line          accepted        (exit 0)
+     rec3   rec1 with  let f = (a: module(M.S)) => a   accepted (exit 0)
+     ```
+
 
 ### 8.7 The hot paths of unification (K2)
 
@@ -9372,7 +9455,7 @@ through an expansion, `unify` on the checker it is handed.
 | `Checker::related` | an outer relation: its pairs | cleared and filled at the entry of a relation | corrected: `enter_relation` shelves the outer table (decision 128); `a_relation_inside_a_relation_has_a_table_of_its_own` |
 | `Checker::subtyped` | `subtype_frames` | nothing: no relation and no unification reads it | corrected (it was `related`); `the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it` |
 | the renaming of `equal`: `renaming`, `renaming_generation`, `renamed`, `renaming_trail` | an outer `equal` with renaming | an inner `equal` with renaming takes a new generation, clears `renamed` and moves the trail | corrected: the list and the trail are shelved with the table, and the outer rows are written again under a new generation (decision 128); `an_inclusion_check_that_runs_a_relation_empties_the_scopes` (`Includecore` calls `Ctype.equal env true`, includecore.ml:92-157) |
-| `Checker::packages` | taken OUT for each of the three calls, so that the supplier can be handed the checker | an inner walk that meets two packages finds no supplier and refuses the pair (`unify_package`: `Err`), also a pair of one path, where OCaml accepts equal paths (2177) and recurses for the others | **OWED**, in built code of R3g (`unify_package`, `package_end`). The test: a check that runs `c.unify` of two packages of two module types answers `Err` with a supplier that says they are compatible |
+| `Checker::packages` | a clone of the handle, for each of the three calls; the field is not touched | an inner walk that meets two packages clones the handle too and asks the same supplier, as OCaml reads the one `!package_subtype` (2178-2179); two packages of one path ask nothing (2177) | corrected in the twelfth turn (decision 129): it was taken OUT for the call and an inner walk refused every pair of packages; `a_walk_the_supplier_starts_finds_the_supplier`, `nested_inclusion_checks_end_with_the_supplier` |
 | `Checker::rigid_vars` | `matches`, across its unification | nothing: only `matches` and `subtype_poly` use it, and no inclusion check calls either | holds |
 | `Checker::frames` | every walk, below the length an inner call finds | pushed and cut above that length | holds |
 | `Checker::saved`, `Checker::trace` | a unification: the pairs for its links, the trace it is building | cut back to the length the inner call found | holds |
@@ -9574,6 +9657,13 @@ as the fourteen programs of "The scopes after an inclusion check").
    refuses every pair of packages, equal paths included (decision
    128). A form in which an inner walk finds the supplier, with the
    test of 8.13 and one for two packages of one path.
+   `State:` closed in the twelfth turn (decision 129): the supplier
+   is a shared handle (`Rc`) whose methods take `&self`; tests
+   `a_walk_the_supplier_starts_finds_the_supplier` and
+   `nested_inclusion_checks_end_with_the_supplier`. The nesting is
+   bounded by the supplier, as OCaml's is by `Includemod`; OCaml does
+   not end on two module types of recursive modules that name each
+   other (program `rec1` of decision 129), which R5 decides.
 4. OWED, tests, each seen to fail without what it guards: a second
    polymorphic type entered INSIDE an emptied body that holds a known
    variable (`enter_poly` and `univars_escape` read from the floor);

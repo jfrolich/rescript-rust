@@ -4054,7 +4054,7 @@ impl PackageDecls for Supplier {
     fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
         self.names[left as usize].cmp(self.names[right as usize])
     }
-    fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion {
+    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion {
         let text = self.names[name as usize];
         self.calls.borrow_mut().push((path, text, level));
         let answer = self
@@ -4068,7 +4068,7 @@ impl PackageDecls for Supplier {
             Answer::Other => Completion::Other,
         }
     }
-    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool {
         let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
             _ => panic!("not a package"),
@@ -4082,7 +4082,7 @@ impl PackageDecls for Supplier {
         self.calls.borrow_mut().push((left, "same_path", right));
         false
     }
-    fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool {
+    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool {
         let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
             _ => panic!("not a package"),
@@ -4115,7 +4115,7 @@ fn with_supplier(
 ) -> (Checker, Calls) {
     let mut c = checker(mode);
     let calls = Rc::new(RefCell::new(Vec::new()));
-    c.packages = Some(Box::new(Supplier {
+    c.packages = Some(Rc::new(Supplier {
         names: names.to_vec(),
         answers: answers.to_vec(),
         compatible,
@@ -4171,7 +4171,7 @@ fn packages_of_one_module_type_unify_name_by_name() {
         (right, string, int)
     );
     assert!(c.frames.is_empty() && c.saved.is_empty() && calls.borrow().is_empty());
-    assert!(c.packages.is_some(), "the supplier is put back");
+    assert!(c.packages.is_some(), "the supplier stays");
 
     let (mut c, _) = with_supplier(Mode::Explain, &names, &[], false);
     let ints = [constr(&mut c, INT, &[]), constr(&mut c, INT, &[])];
@@ -9266,16 +9266,16 @@ impl PackageDecls for Relating {
     fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
         left.cmp(&right)
     }
-    fn complete(&mut self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
         Completion::Missing
     }
-    fn compatible(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn compatible(&self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.run(c)
     }
     fn same_path(&self, _: u32, _: u32) -> bool {
         false
     }
-    fn subtype(&mut self, c: &mut Checker, _: Node, _: Node) -> bool {
+    fn subtype(&self, c: &mut Checker, _: Node, _: Node) -> bool {
         self.run(c)
     }
 }
@@ -9283,7 +9283,7 @@ impl PackageDecls for Relating {
 /// A checker at level 2 whose declarations are a [`Relating`].
 fn relating(mode: Mode, runs: Runs) -> Checker {
     let mut c = checker(mode);
-    c.packages = Some(Box::new(Relating { runs }));
+    c.packages = Some(Rc::new(Relating { runs }));
     c
 }
 
@@ -9489,7 +9489,7 @@ fn a_trial_of_two_packages_empties_the_scopes_of_the_body_it_is_in() {
 fn the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it() {
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Box::new(Relating { runs: Runs::Table(x, y) }));
+    c.packages = Some(Rc::new(Relating { runs: Runs::Table(x, y) }));
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
     let mut out = Coercion::default();
@@ -9546,7 +9546,7 @@ fn an_inclusion_check_that_runs_a_relation_empties_the_scopes() {
 
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Box::new(Relating { runs: Runs::EqualPair(x, y) }));
+    c.packages = Some(Rc::new(Relating { runs: Runs::EqualPair(x, y) }));
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
     assert!(!c.equal(false, &[left], &[right]));
@@ -9576,7 +9576,7 @@ fn an_inclusion_check_that_runs_a_relation_empties_the_scopes() {
         let mut c = checker(Mode::Success);
         let [a, b, d, p, q] = [(); 5].map(|()| var(&mut c));
         let runs = if inner_renames_a { Runs::EqualRenaming(a, q) } else { Runs::EqualRenaming(p, q) };
-        c.packages = Some(Box::new(Relating { runs }));
+        c.packages = Some(Rc::new(Relating { runs }));
         let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
         let left = tuple(&mut c, &[a, p1, a]);
         let (same, other) = (tuple(&mut c, &[b, p2, b]), tuple(&mut c, &[b, p2, d]));
@@ -9614,10 +9614,176 @@ fn a_coercion_whose_inclusion_check_runs_a_relation() {
 
     let mut c = checker(Mode::Success);
     let (x, y) = (var(&mut c), var(&mut c));
-    c.packages = Some(Box::new(Relating { runs: Runs::EqualPair(x, y) }));
+    c.packages = Some(Rc::new(Relating { runs: Runs::EqualPair(x, y) }));
     let (p1, p2) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
     let (left, right) = (tuple(&mut c, &[p1, x]), tuple(&mut c, &[p2, y]));
     c.subtype(left, right, &mut out).unwrap();
     assert_subtype_left(&c, &out);
     assert_eq!(pairs(&mut c, &out), [[x, y]]);
+}
+
+// ---------------------------------------------------------------------------
+// The twelfth turn: what the reviews of the kernel left owed
+// (CHECKER_REWRITE 8.6, decisions 129 and later).
+// ---------------------------------------------------------------------------
+
+/// A walk an inclusion check starts on the checker it is handed.
+#[derive(Clone, Copy, Debug)]
+enum Walk {
+    Unify,
+    Equal,
+    Moregeneral,
+}
+
+/// A supplier whose inclusion check runs the kernel's own walks over
+/// PACKAGES, as `Includemod.modtypes` does when an item of the two
+/// signatures has a package in its type (`!package_subtype`,
+/// compiler/ml/ctype.ml:2178-2179; typemod.ml:1224-1238). Each call of
+/// `compatible` or `subtype` records the two paths in `asked` and takes
+/// the next entry of `plan`: the walk, its two types and the answer it
+/// must give. A check that finds the plan empty runs nothing. Every
+/// check answers `true`. Names are positions.
+struct Nesting {
+    plan: RefCell<Vec<(Walk, Ty, Ty, bool)>>,
+    asked: Rc<RefCell<Vec<(u32, u32)>>>,
+}
+
+impl Nesting {
+    fn check(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+        let path = |c: &Checker, node: Node| match c.extras.descriptors[node.a as usize] {
+            ExtraDescriptor::Package(row) => c.extras.packages[row as usize].path,
+            _ => panic!("not a package"),
+        };
+        self.asked.borrow_mut().push((path(c, left), path(c, right)));
+        let next = {
+            let mut plan = self.plan.borrow_mut();
+            if plan.is_empty() { None } else { Some(plan.remove(0)) }
+        };
+        if let Some((walk, l, r, expected)) = next {
+            let answer = match walk {
+                Walk::Unify => c.unify(l, r).is_ok(),
+                Walk::Equal => c.equal(false, &[l], &[r]),
+                Walk::Moregeneral => c.moregeneral(false, l, r),
+            };
+            assert_eq!(answer, expected, "{walk:?} inside the check");
+        }
+        true
+    }
+}
+
+impl PackageDecls for Nesting {
+    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+        left.cmp(&right)
+    }
+    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+        Completion::Missing
+    }
+    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+        self.check(c, left, right)
+    }
+    fn same_path(&self, _: u32, _: u32) -> bool {
+        false
+    }
+    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool {
+        self.check(c, left, right)
+    }
+}
+
+/// A walk the supplier of package declarations starts finds the
+/// supplier (CHECKER_REWRITE 8.6, decision 129; item 3 of the eleventh
+/// turn's list). OCaml's `!package_subtype` is one global reference
+/// that every `unify_package` reads, the one inside an inclusion check
+/// too:
+///
+/// ```text
+/// let eq_package_path env p1 p2 =
+///   Path.same p1 p2
+///   || Path.same (normalize_package_path env p1) (normalize_package_path env p2)
+/// ...
+///   unify_list (List.map snd ntl1) (List.map snd ntl2);
+///   if
+///     eq_package_path env p1 p2
+///     || !package_subtype env p1 n1 tl1 p2 n2 tl2
+///        && !package_subtype env p2 n2 tl2 p1 n1 tl1
+///   then ()
+///   else raise Not_found
+/// ```
+///
+/// (compiler/ml/ctype.ml:2110-2112, 2175-2181.)
+///
+/// Witnesses, the outer walk always `unify` of `module(7)` and
+/// `module(8)`, whose check is asked once and runs, by each of `unify`,
+/// `equal` and `moregeneral`:
+/// - two packages of ONE path, `module(9 with 0 = int)` twice:
+///   accepted, and the supplier is not asked about them (`Path.same`);
+/// - two packages of the paths 9 and 10: accepted, and the supplier is
+///   asked about `(9, 10)` INSIDE the check of `(7, 8)`.
+///
+/// Seen to fail with `unify_package` and `package_end` taking the
+/// supplier out of `Checker::packages` for their calls (the form before
+/// this turn): every inner walk answers `false`.
+#[test]
+fn a_walk_the_supplier_starts_finds_the_supplier() {
+    for walk in [Walk::Unify, Walk::Equal, Walk::Moregeneral] {
+        for other in [9, 10] {
+            let mut c = checker(Mode::Success);
+            let ints = [constr(&mut c, INT, &[]), constr(&mut c, INT, &[])];
+            let inner = [package_at(&mut c, 2, 9, 0, &ints[..1]), package_at(&mut c, 2, other, 0, &ints[1..])];
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            c.packages = Some(Rc::new(Nesting {
+                plan: RefCell::new(vec![(walk, inner[0], inner[1], true)]),
+                asked: asked.clone(),
+            }));
+            let (left, right) = (package_at(&mut c, 2, 7, 0, &[]), package_at(&mut c, 2, 8, 0, &[]));
+            assert!(c.unify(left, right).is_ok(), "{walk:?}, the inner paths 9 and {other}");
+            let expected: &[(u32, u32)] = if other == 9 { &[(7, 8)] } else { &[(7, 8), (9, 10)] };
+            assert_eq!(*asked.borrow(), expected, "{walk:?}, the inner paths 9 and {other}");
+            assert!(c.frames.is_empty() && c.saved.is_empty() && c.relating == 0);
+            assert!(c.packages.is_some());
+        }
+    }
+}
+
+/// The nesting of inclusion checks ends where the supplier's does
+/// (CHECKER_REWRITE 8.6, decision 129): the kernel adds no bound and
+/// holds nothing a level of nesting, beyond the frames of each walk.
+/// Witness: a chain `(7, 8)` -> `(9, 10)` -> `(11, 12)` -> `(13, 14)`,
+/// each check unifying the next pair of packages and the last running
+/// nothing; then the same from `subtype`, whose trial asks ONE
+/// direction (`!package_subtype env p1 nl1 tl1 p2 nl2 tl2`,
+/// compiler/ml/ctype.ml:4089) and whose check unifies `(9, 10)`.
+/// `asked` is the order of the calls, outermost first. Seen to fail
+/// with the supplier taken out for its calls (the first inner
+/// unification is refused).
+#[test]
+fn nested_inclusion_checks_end_with_the_supplier() {
+    let mut c = checker(Mode::Success);
+    let package = |c: &mut Checker, path: u32| package_at(c, 2, path, 0, &[]);
+    let chain: Vec<Ty> = (7..15).map(|path| package(&mut c, path)).collect();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    c.packages = Some(Rc::new(Nesting {
+        plan: RefCell::new(vec![
+            (Walk::Unify, chain[2], chain[3], true),
+            (Walk::Unify, chain[4], chain[5], true),
+            (Walk::Unify, chain[6], chain[7], true),
+        ]),
+        asked: asked.clone(),
+    }));
+    assert!(c.unify(chain[0], chain[1]).is_ok());
+    assert_eq!(*asked.borrow(), [(7, 8), (9, 10), (11, 12), (13, 14)]);
+    assert!(c.frames.is_empty() && c.saved.is_empty());
+
+    let mut c = checker(Mode::Success);
+    let chain: Vec<Ty> = (7..11).map(|path| package(&mut c, path)).collect();
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    c.packages = Some(Rc::new(Nesting {
+        plan: RefCell::new(vec![(Walk::Unify, chain[2], chain[3], true)]),
+        asked: asked.clone(),
+    }));
+    let mut out = Coercion::default();
+    c.subtype(chain[0], chain[1], &mut out).unwrap();
+    assert_eq!(*asked.borrow(), [(7, 8), (9, 10)]);
+    assert!(out.constraints.is_empty() && c.subtyping.is_empty());
+    // The trial was restored: the inner link is gone.
+    assert_ne!(c.g.repr(chain[2]), c.g.repr(chain[3]));
 }

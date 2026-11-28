@@ -347,8 +347,13 @@ pub struct Checker {
     /// 8.6, decision 127)
     pub scope_floor: u32,
     /// What [`Checker::unify_package`] asks about module types; `None`
-    /// until a caller that has declarations sets it (R5a). (R3p)
-    pub packages: Option<Box<dyn super::rows::PackageDecls>>,
+    /// until a caller that has declarations sets it (R5a). A shared
+    /// handle that is cloned for a call and never taken out, so that a
+    /// walk the supplier starts on this checker finds it (OCaml's
+    /// `!package_subtype` is one global, compiler/ml/ctype.ml:2115);
+    /// read only where two packages meet. (R3p; CHECKER_REWRITE 8.6,
+    /// decision 129)
+    pub packages: Option<std::rc::Rc<dyn super::rows::PackageDecls>>,
     /// `current_newtype_level` (compiler/ml/ctype.ml:1802-1808): the level
     /// of the pattern being typed, or 0 outside
     /// [`Checker::unify_pattern`] (`None`; no node is at level 0). (R3h)

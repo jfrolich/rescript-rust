@@ -292,6 +292,15 @@ pub enum Completion {
 /// it over its module types; the tests of R3p supply one built by hand.
 /// Three questions and no state the kernel reads: the names of a package
 /// are ordered by `Longident.cmp`, which is on the declarations' side.
+///
+/// Every method takes `&self`: the supplier is one shared handle
+/// ([`Checker::packages`]) and a walk it starts on the checker it is
+/// handed asks the SAME supplier about the packages it meets, as every
+/// `unify_package` of OCaml reads the one `!package_subtype`
+/// (compiler/ml/ctype.ml:2115, 2178-2179). State of its own goes behind
+/// a `Cell` or `RefCell` that is not held across a call into the
+/// checker. The nesting of such calls is bounded by the supplier alone
+/// (CHECKER_REWRITE 8.6, decision 129).
 pub trait PackageDecls {
     /// `Longident.cmp` (compiler/ml/longident.ml:17-28) of two names of
     /// package rows. A name is a POSITION in the pool that
@@ -303,14 +312,14 @@ pub trait PackageDecls {
     /// type name `name`, as [`Completion`]; an instance is made in `c` at
     /// `level`. Called once per name one package lists and the other
     /// does not.
-    fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
+    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
     /// For two packages of different paths, after their completed lists
     /// are unified: `eq_package_path env p1 p2 || (!package_subtype env p1
     /// n1 tl1 p2 n2 tl2 && !package_subtype env p2 n2 tl2 p1 n1 tl1)`
     /// (ctype.ml:2175-2180), without the `Path.same` the kernel has
     /// already tested. `left` and `right` are the two descriptors; the
     /// arguments are their slots.
-    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool;
+    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool;
     /// `eq_package_path env p1 p2` (compiler/ml/ctype.ml:2110-2112) for
     /// two `PackageRow::path` that are not one index: whether the two
     /// module type paths are one after `normalize_package_path`.
@@ -323,7 +332,7 @@ pub trait PackageDecls {
     /// in that ONE direction, after the completed lists were unified
     /// under a speculation the caller restores. `left` and `right` are
     /// the two descriptors. (R3j)
-    fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool;
+    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool;
 }
 
 /// One equation of pattern mode in force (`Env.add_local_constraint`,
@@ -3679,8 +3688,10 @@ impl Checker {
     /// reversed in place, so that they are popped in name order
     /// (`unify_list`, ctype.ml:2175). A clash during the merge cuts
     /// `frames` and `saved` back to where they were: nothing stays
-    /// pushed. The supplier is taken out of [`Checker::packages`] for the
-    /// calls and put back, also on a clash. Pattern mode (`List.iter
+    /// pushed. The supplier is a clone of the handle in
+    /// [`Checker::packages`] (one non-atomic increment a call), which
+    /// stays in place: a walk the supplier starts finds it (decision
+    /// 129). Pattern mode (`List.iter
     /// (reify env) (tl1 @ tl2)`) is R3h's. O(names of both), one step a
     /// name; no allocation beyond the frames. Cold and not inlined, as its
     /// `todo!` was: packages are rare, and inlined it moves the code of
@@ -3693,7 +3704,7 @@ impl Checker {
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let (base, saved_base) = (self.frames.len(), self.saved.len());
@@ -3704,8 +3715,7 @@ impl Checker {
             kind: FrameKind::PackageEnd,
             extra: saved_base as u32,
         });
-        let merged = self.merge_packages(&mut *decls, left, right);
-        self.packages = Some(decls);
+        let merged = self.merge_packages(&*decls, left, right);
         if merged.is_err() {
             self.frames.truncate(base);
             self.saved.truncate(saved_base);
@@ -3723,7 +3733,7 @@ impl Checker {
     /// allocation beyond the frames.
     fn merge_packages(
         &mut self,
-        decls: &mut dyn PackageDecls,
+        decls: &dyn PackageDecls,
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
@@ -3791,7 +3801,8 @@ impl Checker {
     /// Otherwise [`PackageDecls::compatible`] with the left descriptor
     /// (`saved[frame.extra]`) and the right node's; `false` is a clash
     /// with no pair of its own. `saved` is cut back to the frame's
-    /// `extra`. O(1) plus the supplier. Cold and not inlined, like
+    /// `extra`. O(1) plus the supplier, which is a clone of the handle
+    /// (decision 129). Cold and not inlined, like
     /// [`Checker::unify_package`]. (R3p)
     #[cold]
     #[inline(never)]
@@ -3802,11 +3813,10 @@ impl Checker {
         if self.package_row(left).path == self.package_row(right).path {
             return Ok(());
         }
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let compatible = decls.compatible(self, left, right);
-        self.packages = Some(decls);
         if compatible { Ok(()) } else { Err(Clash) }
     }
 
