@@ -4085,7 +4085,7 @@ GROUP 2. The relations (relate.rs; item 6 of the list at the end of
     may be instantiated (`inst_nongen` true), against a tuple of n
     distinct variables above its level; call `c.moregen(true,
     pattern, subject)` on the two nodes themselves. OCaml:
-    `moregen_occur` (2897-2919).
+    `moregen_occur` (2897-2915).
  2b `moregen_row_walks_ten_thousand_common_tags`: step test. Reaches:
     the common tags of `moregen_row` with `moregen_row_field`. Shape:
     two open rows of the same n tags, `Tag::Either(false, Some(x_i),
@@ -7192,8 +7192,8 @@ programs were put to a `bsc` built from this tree with `dune build`
 133. **The copy with `partial` does not exist in the kernel; it is a
      slice of its own, still owed** (item 6 of the ninth turn's list,
      third place). Read in the file: `instance ?partial env sch`
-     (879-887) is called twice, both in `type_cases` (typecore.ml:4065
-     and 4848, with `Some false` when the patterns have a polymorphic
+     (879-887) is called twice, in `type_function` (typecore.ml:4065)
+     and in `type_cases` (4848), with `Some false` when the patterns have a polymorphic
      variant to erase and `None` otherwise), and passes `Some
      (compute_univars sch, keep)` to `copy`. With it (744-767, 832-869):
      - a node that is NOT generic and has no free universal variable
@@ -10183,6 +10183,81 @@ as the fourteen programs of "The scopes after an inclusion check").
     reviewer through a compiler built from trunk and through today's
     Rust checker, which accepted all fourteen before pull request
     405).
+
+**Corrections after the review of the twelfth turn** (pull request 418:
+first pass 7241536735; the turn closed A1, A2 and two of the three
+places of A3 and said so).
+
+1. Made, in the reviewer's commit: decision 133 named `type_cases` for
+   both callers of the copy with `partial`; the one at typecore.ml:4065
+   is in `type_function`. `moregen_occur` is 2897-2915 (the prompt of
+   the owed tests, 2a). The call `!package_subtype` of the subtyping
+   trial is at ctype.ml:4092 (two doc comments said 4089, where the
+   snapshot is taken).
+2. Accepted: decisions 129 to 134; `#[cold] #[inline(never)]` on
+   `lower_traced_field`, `lower_traced_row` and `bind_member_leaf`;
+   the 16-byte `top` that `set_more` takes by value (two calls a pair
+   of rows; not in the cost sentence of the pull request, in the doc
+   comment as "one load of `Checker::gadt` a call"); tracing read once
+   in `unify_fields` (the first pass followed every writer of the
+   tracing bit: each puts its value back before the next field's frame
+   pops). Decision 129's question on nested inclusion checks: the
+   program `rec1` put to a released compiler by the reviewer ends
+   after seven seconds with `Fatal error: exception Stack overflow`
+   at two gigabytes. OCaml crashes there, so there is no reference:
+   the supplier of R5 refuses at a depth and the kernel has no bound.
+3. OWED, built code, before the gate of R5c: `unify_univars` lowers
+   the right universal variable by a plain write where OCaml calls
+   `update_level !env t1.level t2` (ctype.ml:2246). A universal
+   variable that is a member of an instance set is the shape decision
+   132 corrects for `bind_leaf`: a case first, then the same load and
+   branch.
+4. OWED, a slice with a skeleton, before R5b types the cases of a
+   function or of a `switch`: the copy with `partial` (decision 133).
+   Its design says which of the four arms the copy with the
+   environment (`copy_in`, decision 107) already does: the join at
+   ctype.ml:770-774 runs for every copied node under local
+   constraints, with or without `partial`.
+5. Known, one more caller: `lower_traced_row` lowers through
+   `Checker::lower`, which in a unit without a scoped type is
+   `Graph::lower`, and that writes the level of the inner nodes of a
+   chain where `iter_row` hands none of them to `update_level`
+   (decision 89 records it). Tracing without a scoped type is
+   reachable (an existential sets the local-constraint bit and counts
+   no scoped type). Still owed from decision 89: a case in which a
+   holder of an inner node reads its level (a generalization or a
+   lowering through the row variable `set_more` linked to it), or the
+   reason none exists.
+6. OWED, an assertion: the `Field` frame packs the row variable's
+   handle plus one above two bits. `Graph::push` asserts the length
+   BEFORE the push, so the largest handle is `(1 << 30) - 1` and its
+   packed form is zero, which reads as "no tracing". A debug assertion
+   where the frame is packed, or the bound of `push` one lower.
+7. OWED, tests: `the_lowerings_under_tracing_at_ten_thousand` does not
+   assert that the small shape runs its loop 1,000 times. For two of
+   the ten tests of decision 130 (the renaming test and the exit of
+   `subtype_row` with nothing walked) the review could not tell from
+   the test alone that the removed guard changes an asserted value;
+   they stand on the turn's statement that each was seen to fail. In
+   the explaining mode the order of the pair of an escaping node
+   against the pair of the two fields was not read.
+8. The prompt of the owed tests (8.4) is issued for the tests whose
+   shape, assertion and removal it gives: 1a to 1d, 2a, 2b, 2e, 3a,
+   4a, 4b, 4c, 5b. It is NOT issued for 1e, 2c, 2d, 3b and 5a, which
+   leave an expected value or a bound to the builder: the next design
+   turn gives each or drops it. Not in the prompt at all: item 2 of
+   the review of R3q (`mark_holders` against `add_univar`) and the
+   step tests of its item 3 beyond 4a and 4c.
+9. Still owed from the turn itself, to the thirteenth: the rest of A4
+   (`has_fixed_row` in `duplicate_type`, the memo slot and the name
+   arguments of `Graph::copy`, the level `rigidify` links at, the
+   clear of `Checker::related`), A5 (marks held across an expansion
+   with a constrained parameter), A6 (the expansion of a failed
+   trace), group B, and the figures of group C.
+10. Not rerun in the review: the tests on a host; the programs `rec0`,
+    `nest` and `rec3` (`rec1` and `rec2` were); no source program was
+    run for the two lowerings (the fixtures of pull request 385 are
+    the programs, the tests are the kernel's forms of them).
 
 ## 9. R4 as designed
 

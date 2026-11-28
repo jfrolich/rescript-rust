@@ -327,7 +327,7 @@ pub trait PackageDecls {
     /// (R3j)
     fn same_path(&self, left: u32, right: u32) -> bool;
     /// `!package_subtype env p1 nl1 tl1 p2 nl2 tl2`
-    /// (compiler/ml/ctype.ml:4089; typemod.ml:1224-1238): whether the
+    /// (compiler/ml/ctype.ml:4092; typemod.ml:1224-1238): whether the
     /// module type of the left package is included in the right one's,
     /// in that ONE direction, after the completed lists were unified
     /// under a speculation the caller restores. `left` and `right` are

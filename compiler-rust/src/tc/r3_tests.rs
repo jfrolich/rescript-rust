@@ -9751,7 +9751,7 @@ fn a_walk_the_supplier_starts_finds_the_supplier() {
 /// each check unifying the next pair of packages and the last running
 /// nothing; then the same from `subtype`, whose trial asks ONE
 /// direction (`!package_subtype env p1 nl1 tl1 p2 nl2 tl2`,
-/// compiler/ml/ctype.ml:4089) and whose check unifies `(9, 10)`.
+/// compiler/ml/ctype.ml:4092) and whose check unifies `(9, 10)`.
 /// `asked` is the order of the calls, outermost first. Seen to fail
 /// with the supplier taken out for its calls (the first inner
 /// unification is refused).
