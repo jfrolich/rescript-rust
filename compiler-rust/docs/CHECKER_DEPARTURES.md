@@ -128,7 +128,7 @@ checker witness.
 | E2 | REACHED, NO DIFFERENCE SEEN | 6 |
 | E3 | REACHED, NO DIFFERENCE SEEN | 6 |
 | E4 | WITNESS, FIXED | 6 |
-| E5 | WITNESS, FIXED (two rows open) | 16 |
+| E5 | WITNESS, FIXED | 16 |
 
 ## D1 — REACHED, NO DIFFERENCE SEEN
 
@@ -2960,22 +2960,39 @@ forms.
 | b1: fields | `variant_coercion.ml:238 match field with 239 \| Rpresent None -> Some label` | `matches!(btype::row_field_repr(ctx, field), Rpresent(None))` | DIFFERS, fixed | A, B, C with `type t = \| @as("a") A \| @as("b") B`: refused / accepted |
 | b2: closed flag | `ctype.ml:4039 \| Tvariant {row_closed = true; row_fields}, Tconstr (_, [], _)` | `row_repr(ctx, &ctx.row_desc(row)).row_closed` | DIFFERS, fixed | `(x, y: [#a \| #b]) => { let _ = [x, #a]; let _ = [x, y]; (x :> t) }`: refused / accepted |
 | c1: unboxed payload in b | `variant_coercion.ml:266 match (unboxed, c.cd_args) with 267 \| true, Cstr_tuple [{desc = Tconstr (p, _, _)}] -> 268 Path.same p Predef.path_string` | `string` payload matches, any other falls back to the name | DIFFERS, fixed | `@unboxed type t = Int(int) \| @as("x") X`, `(v: [#Int]) :> t`: refused / accepted |
-| c2: variant to primitive | `variant_coercion.ml:58 match args with 59 \| Cstr_tuple [{desc = Tconstr (p, [], _)}] when unboxed ->` | `CstrTuple(args) if args.len() == 1 && unboxed` (any payload) | DIFFERS, open | `@unboxed type t = Arr(array<string>) \| @as("x") X`, `(v: t) :> string`: both refuse; OCaml explains "The constructor Arr of variant t has a payload, but the variant itself is not unboxed…", Rust prints no explanation |
+| c2: variant to primitive | `variant_coercion.ml:58 match args with 59 \| Cstr_tuple [{desc = Tconstr (p, [], _)}] when unboxed ->` | `CstrTuple(args) if args.len() == 1 && unboxed` (any payload) | DIFFERS, fixed | `@unboxed type t = Arr(array<string>) \| @as("x") X`, `(v: t) :> string`: both refuse; OCaml explains "The constructor Arr of variant t has a payload, but the variant itself is not unboxed…", Rust prints no explanation |
 | c3: primitive to unboxed variant | `variant_coercion.ml:42 match args with 43 \| Cstr_tuple [{desc = Tconstr (p, [], _)}] -> path_is_same_fn p` | `type_expr_path_same` (arguments empty, no expansion) | SAME | `type s = string; @unboxed type t = S(s) \| I(int)`, `(x: string) :> t`: both refuse, same text; `S(string)` both accept |
 | c4: private abbreviation | `ctype.ml:3705 \| Tconstr (p1, _, _), _ when generic_private_abbrev env p1 -> 3706 subtype_rec env trace (expand_abbrev_opt env t1) t2 cstrs` | `try_expand_head_with_mode(Optimize)` (whole head) | SAME | `type b = private string; type a = private b`, `(x: M.a) :> M.b` and `:> string`: both accept |
 | c5: into a private type | `ctype.ml:3707 \| _, Tconstr _ when coerces_into_private_type env t1 t2 ->` | `coerces_into_private_type` over `extract_concrete_typedecl` | SAME | `type q = {a: int}`, `(x: q) :> M.r` with `M.r` private: both refuse, same text |
 | c6: records, variants | `ctype.ml:1297 let ty = 1298 try try_expand_once env ty with Cannot_expand -> raise Not_found` | `extract_concrete_typedecl`: `try_expand_head` | SAME | `{x, y} :> {x}` both accept; abstract `M.a :> b` both refuse; `type c = a` (variant) `:> b` both accept |
-| c7: `nondep_type` copy | `ctype.ml:4459 let row = copy_row (nondep_type_rec env id) true row true more' in` | `nondep_type_rec`: every field through `row_field_repr`, link reset | DIFFERS, open | `module F = (X: {}) => { let g = x => { let _ = switch x { \| #a => 1 }; let _ = [x, #a]; x } }; module N = F({}); let h = x => (N.g(x) :> string)`: refused / accepted |
+| c7: `nondep_type` copy | `ctype.ml:4459 let row = copy_row (nondep_type_rec env id) true row true more' in` | `nondep_type_rec`: every field through `row_field_repr`, link reset | DIFFERS, fixed | `module F = (X: {}) => { let g = x => { let _ = switch x { \| #a => 1 }; let _ = [x, #a]; x } }; module N = F({}); let h = x => (N.g(x) :> string)`: refused / accepted |
 | c8: `copy_sep` copy | `ctype.ml:1068 let row = copy_row copy_rec fixed' row keep more' in` | `copy_sep_row`: `_ => field` (the resolved one) | SAME (not reached) | `type r = {f: 'a. ([< #a] as 'a) => string}` agreed; `copy_sep` copies declared polymorphic types, whose conjunctions are not yet resolved |
 | c9: `Subst.typexp` copy | `subst.ml:213 let row = copy_row (typexp_rec s) true row (not dup) more' in` | `subst_identity_copy_rec` | SAME | A's row through `F(A)` and through a second module of a package: both refuse / both accept |
 | d: other hooks | `bs_conditional_initial.ml:37 Parmatch.print_res_pat := Pattern_printer.print_pattern;` `38 Printtyp.print_res_poly_identifier := …` and `Matching.*` (lines 28-33) | | SAME (no row) | they take a pattern (`Tpat_variant (label, p_opt, _row_desc)` ignores the row), a string or Lambda |
 
-### Open
+### Fixed later
 
-- c2: the explanation of a variant whose unboxed constructor's payload has
-  arguments (`array<string>`).
-- c7: `nondep_type_rec` reads every field through its reference and resets
-  the reference of a conjunction, where OCaml's `copy_row … true` keeps both.
+- c7, `93f62d80d`: `nondep_type_rec` keeps a resolved field as the row held
+  it and a conjunction's reference, as `copy_row … true` does (fixture
+  `variant_to_primitive_coercion_anonymous_functor_argument`; the forms
+  `module N = F({type t = int})` with a result that mentions `X.t` refuse
+  in both too).
+- c2, `46250ff4e`: the unboxed case takes only a payload that is a
+  constructor without arguments (variant_coercion.ml:59); fixture
+  `variant_to_primitive_coercion_unboxed_payload_with_arguments`.
+
+### The other copies of a row
+
+| Rust function | OCaml call it ports | Keeps a resolved field as held |
+| --- | --- | --- |
+| `copy_row_cached` | `Ctype.copy` (ctype.ml:868, `copy_row copy true row keep more'`) | yes, since `ea6837ff2` |
+| `copy_sep_row` | `Ctype.copy_sep` (ctype.ml:1068) | no; not reached: `copy_sep` copies declared polymorphic types (`instance_poly`), whose conjunctions no unification has resolved; `type r = {f: 'a. ([< #a] as 'a) => string}` agrees |
+| `nondep_type_rec` | `Ctype.nondep_type_rec` (ctype.ml:4459) | yes, since `93f62d80d` |
+| `subst_identity_copy_rec` | `Subst.typexp` (subst.ml:213) | no; agrees on every program tried: a named functor argument `F(A)` with and without a result mentioning `X.t`, `include M`, `module N = M`, a value used from another file (OCaml's `normalize_type` puts the resolved fields in the saved signature) |
+| `copy_type_deep` | the substitution of a functor's result (`Subst.modtype`, subst.ml:213 for its rows) | no; agrees on the same programs |
+| `normalize_type_rec` | `Ctype.normalize_type_rec` (ctype.ml:4334-4356, `\| _ -> f`, the resolved field) | resolves, as OCaml does |
+| `make_fixed_univars` | `Typecore.make_fixed_univars` (`\| _ -> p`, the field as held) | yes |
+| `copy_lookup_type_expr_with_paths`, `substitute_type_params` | path and parameter substitution of the port (no OCaml copy of its own) | yes: match the stored field |
 
 ## Reachability measurement
 
