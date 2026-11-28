@@ -1,0 +1,1 @@
+- Report the illegal recursive module reference error at OCaml's location: without a location for a module alias in a recursive module's signature, and at the opened path for an `open` in one, which was accepted before.
