@@ -2471,8 +2471,7 @@ impl New {
                     return Err(());
                 }
                 let _ = write!(line, "{}", coercion.constraints.len());
-                for index in 0..coercion.constraints.len() {
-                    let constraint = coercion.constraints[index];
+                for &constraint in &coercion.constraints {
                     let mut seen = vec![NONE; self.checker.g.nodes.len()];
                     let mut count = 0;
                     self.cells.clear();
@@ -6748,10 +6747,11 @@ mod tests {
 
     /// O(the nodes walked): the arms of `build_subtype` that
     /// `enlarge_type` of `ty` reaches, read as [`subtype_arms`] reads
-    /// those of a coercion: the path (`visited`), the sign and the budget
-    /// as ctype.ml:3427-3593 keeps them.
+    /// those of a coercion: the path (`visited`) and the budget as
+    /// ctype.ml:3427-3593 keeps them. The sign (`posi`) decides what an
+    /// arm builds, not which arm a node takes, and is not kept.
     fn enlarge_arms(old: &Old, env: &Env, ty: TypeExprRef) -> [bool; ENLARGE_ARMS.len()] {
-        fn walk(ctx: &TypeContext, env: &Env, visited: &[TypeExprRef], posi: bool, level: i32, t: TypeExprRef, hit: &mut [bool; ENLARGE_ARMS.len()], depth: u32) {
+        fn walk(ctx: &TypeContext, env: &Env, visited: &[TypeExprRef], level: i32, t: TypeExprRef, hit: &mut [bool; ENLARGE_ARMS.len()], depth: u32) {
             let t = ctx.repr(t);
             if depth > 64 {
                 return;
@@ -6775,9 +6775,9 @@ mod tests {
                     inner.push(t);
                     let params: Vec<TypeExprRef> = ctx.type_args(args).iter().map(|a| a.typ).collect();
                     for param in params {
-                        walk(ctx, env, &inner, !posi, level, param, hit, depth + 1);
+                        walk(ctx, env, &inner, level, param, hit, depth + 1);
                     }
-                    walk(ctx, env, &inner, posi, level, ret, hit, depth + 1);
+                    walk(ctx, env, &inner, level, ret, hit, depth + 1);
                 }
                 TypeDesc::Ttuple(list) => {
                     if found(hit) {
@@ -6787,7 +6787,7 @@ mod tests {
                     inner.push(t);
                     let elements: Vec<TypeExprRef> = ctx.type_list(list).iter().collect();
                     for element in elements {
-                        walk(ctx, env, &inner, posi, level, element, hit, depth + 1);
+                        walk(ctx, env, &inner, level, element, hit, depth + 1);
                     }
                 }
                 TypeDesc::Tconstr { path, args, .. } => {
@@ -6796,7 +6796,7 @@ mod tests {
                     if let (Some(expanded), true) = (expanded, level > 0) {
                         hit[3] = true;
                         let level = if level % 2 == 0 && level > 0 { level - 1 } else { level };
-                        walk(ctx, env, visited, posi, level, expanded, hit, depth + 1);
+                        walk(ctx, env, visited, level, expanded, hit, depth + 1);
                         return;
                     }
                     if found(hit) {
@@ -6816,9 +6816,8 @@ mod tests {
                     for (variance, arg) in decl.type_variance.iter().zip(args) {
                         match variance.get_upper() {
                             (true, true) => {}
-                            (_, true) => walk(ctx, env, &inner, !posi, level, arg, hit, depth + 1),
-                            (true, false) => walk(ctx, env, &inner, posi, level, arg, hit, depth + 1),
                             (false, false) => hit[5] = true,
+                            _ => walk(ctx, env, &inner, level, arg, hit, depth + 1),
                         }
                     }
                 }
@@ -6833,7 +6832,7 @@ mod tests {
                     inner.insert(0, t);
                     for (_, field) in row.row_fields.iter() {
                         if let crate::types::type_expr::RowField::Rpresent(Some(ty)) = crate::types::btype::row_field_repr(ctx, field) {
-                            walk(ctx, env, &inner, posi, lower, ty, hit, depth + 1);
+                            walk(ctx, env, &inner, lower, ty, hit, depth + 1);
                         }
                     }
                 }
@@ -6845,19 +6844,19 @@ mod tests {
                     let lower = if level % 2 == 1 { level - 1 } else { level };
                     let mut inner = if lower < level { Vec::new() } else { filter_visited(ctx, visited) };
                     inner.insert(0, t);
-                    walk(ctx, env, &inner, posi, lower, fields, hit, depth + 1);
+                    walk(ctx, env, &inner, lower, fields, hit, depth + 1);
                 }
                 TypeDesc::Tfield { mutability, typ, rest, .. } => {
                     hit[8] = true;
                     if ctx.mutability_repr(mutability) != crate::types::asttypes::MutableFlag::Mutable {
-                        walk(ctx, env, visited, posi, level, typ, hit, depth + 1);
+                        walk(ctx, env, visited, level, typ, hit, depth + 1);
                     }
-                    walk(ctx, env, visited, posi, level, rest, hit, depth + 1);
+                    walk(ctx, env, visited, level, rest, hit, depth + 1);
                 }
                 TypeDesc::Tnil => hit[9] = true,
                 TypeDesc::Tpoly { body, .. } => {
                     hit[10] = true;
-                    walk(ctx, env, visited, posi, level, body, hit, depth + 1);
+                    walk(ctx, env, visited, level, body, hit, depth + 1);
                 }
                 _ => {}
             }
@@ -6871,7 +6870,7 @@ mod tests {
             }
         }
         let mut hit = [false; ENLARGE_ARMS.len()];
-        walk(&old.ctx, env, &[], true, 4, ty, &mut hit, 0);
+        walk(&old.ctx, env, &[], 4, ty, &mut hit, 0);
         hit
     }
 
