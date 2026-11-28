@@ -4818,7 +4818,6 @@ enum ExpandHeadMode {
     Optimize,
 }
 
-#[inline]
 fn try_expand_head_with_mode(
     ctx: &TypeContext,
     env: &Env,
