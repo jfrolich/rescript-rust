@@ -6745,7 +6745,8 @@ nested blocks, the statements grow by two a level, `moves` equals
    in `oracle_tests.rs`; three places said five); the sentence of
    decision 14 on the order of the finds; the two sentences on the
    range loop, which the OCaml compiler was not asked about.
-   `State:` done (385d8132b3).
+   `State:` done in pull request 408 (its reviewer commit; trunk has
+   it as part of d8ccba814a).
 2. *Owed before `below` gets a caller for `HAS_GLOBAL` (T6r-f), built
    code of T6r-c.* The two sides do not find the same things in two
    forms. (a) An assignment whose target is an identifier: rows read
@@ -6763,8 +6764,12 @@ nested blocks, the statements grow by two a level, `moves` equals
    nullish form of `bin`, in the target of an assignment to an
    identifier, in a `while_` without a label, or in a `call` with a
    unit argument; `Builder::substitute`'s flags are tested at one depth.
-   `State:` **met in design turn 12**, on trunk with its pull request
-   (decisions 19 and 20): the builder reads the target by its row, in
+   `State:` **met in design turn 12**, on trunk with pull request 424
+   (decisions 19 and 20; its commits "Builder: the variable an
+   assignment writes is found by the descent and by the walk of
+   references", "Builder: a global tested for null and undefined is
+   given twice by the descent" and "Builder tests: the inherited flags
+   in the forms the test of every constructor left out"): the builder reads the target by its row, in
    `below` and in `references`; a global tested for null and undefined
    is given twice on both sides; the four forms and a substitution at
    two depths are tested, and `replay::both` (`rows_stmt_tests.rs`)
@@ -6774,7 +6779,9 @@ nested blocks, the statements grow by two a level, `moves` equals
    Today only leaves are without a row. A constructor that wraps a
    flagged operand in a node without a row would hide it silently: a
    debug assertion where such a node is made, or a row for it.
-   `State:` **met in design turn 12** (decision 21): `Builder::attach`
+   `State:` **met in design turn 12** (decision 21; pull request 424,
+   "Builder: a node without a row is a leaf of a printed form, asserted
+   where a node is attached"): `Builder::attach`
    asserts in a debug build that each operand of the node it attaches
    has a row or is a leaf of a printed form.
 4. *Owed to T4d (step B, the record rest), decision 12.* "No
@@ -6805,7 +6812,9 @@ nested blocks, the statements grow by two a level, `moves` equals
    (`scripts/check_lowering_cost_docs.py`) reads `bir/lower` only, so
    the stated costs of the bodies under `bir/j` and `emit` are checked
    by review and by their step tests alone.
-   `State:` **met in design turn 12**: the trait's doc comment lists
+   `State:` **met in design turn 12** (pull request 424, "Lowering
+   interface: `below` names the variable of a range loop over a
+   variable declared before it"): the trait's doc comment lists
    the variable of a `ForRangeExisting`, with a test on rows that pins
    the read (the builder has no range loop before T6d; `Builder::own`
    says what that constructor's arm reads). That the cost check reads
@@ -7161,8 +7170,9 @@ appended again, on the builder a move each way).
   this section.
 - The check-mode cost of T6r on a 3,735-module application. `State:`
   +0.030% by means and +0.071% by medians for T6r-a to T6r-d2 (the
-  coordinator, ten runs a side); T6r-e is measured after it is merged
-  (decision 26 says what to expect).
+  coordinator, ten runs a side); T6r-e: +0.054% by means and +0.042%
+  by medians, measured on its posted build before the merge (item 1 of
+  the corrections after the review of the twelfth turn, below).
 - A `return_calls` test with a call that has arguments; the small
   tests owed from the review of T6x-e4; items 7 and 8 of the ninth
   turn's corrections; item 5 of the eighth's. `State:` not written in
@@ -7182,6 +7192,84 @@ that existed on trunk has a changed expected value, no pinned number
 moves, and no attribute is added to built code. Tests added:
 `--lib bir::lower` 594 to 595, `--lib bir::j` 102 to 109, `--lib
 emit::builder` 71 to 78.
+
+**Corrections after the review of the twelfth turn.** The review read
+the built code of the pull request, the posted build of T6r-e and its
+prompt, and measured the build. What was built is kept; these are owed
+or decided.
+
+1. *The cost of T6r-e, measured (decision 26).* The posted build
+   applied on the head of pull request 424, against that head, on a
+   3,735-module application, ten alternating clean builds a side with
+   one worker: the check-mode extra rises by +0.054% of the check
+   build by means and +0.042% by medians; the default build by
+   +0.000%. With T6r-a to T6r-d2 (+0.030% and +0.071%) row T6r stands
+   at +0.084% by means and +0.113% by medians of the about +0.1% it
+   was given, and phase C of T6 at about +0.18% to +0.22% of its
+   +0.3%.
+   `State:` accepted for T6r-e as built: the reads are of rows, which
+   keep no flag, and go at the flip, where the descent is pruned
+   (decision 1). **Owed by T6r-f:** by its counts it comes out at or
+   below T6r-e in check mode (its descent is this one asked for a
+   second flag, and what `decide` reads by sites goes), or it brings
+   a saving with it: one of the three sites above, or item 2.
+2. *A descent that ends early, not decided.* The log knows how many
+   closed rows a unit has; once the replay has found that many
+   literals no later statement can hold one, and `want` could lose
+   `HAS_FUN` for the rest of the unit. It is right only if no header
+   is found twice (a copied literal has a header of its own: to be
+   read, not assumed), and it saves nothing in a unit whose last
+   statement holds a literal.
+   `State:` owed to the turn that builds T6r-f: counted on the runtime
+   and on `tests/tests`, and built only if the count says it saves.
+3. *Owed before the flip (T6s): the two sides compared form by form.*
+   `replay::both` builds four forms on both sides (an assignment to an
+   identifier, a nullish pair on one global, a call with a unit
+   argument, a `while` without a label). It has no function literal,
+   which is the find T6r-e asks for, and none of: an assignment to a
+   member or to an index, a conditional, a sequence, a `new`, the
+   nullish test of `is_nullish`, a `while` with a label, a `return`, a
+   `throw`, a declaration, an `if`. For these the two sides are alike
+   by reading only. Check mode runs rows, so nothing on trunk rests on
+   the builder's side before the flip.
+   `State:` owed; the turn that builds T6r-f adds the pair of a
+   function literal and of each form its `HAS_GLOBAL` walk can meet,
+   the rest goes on T6v's list.
+4. *Owed to T6v: a substitution into a nullish pair.* The lowering
+   counts two uses of the tested variable and the builder holds one
+   node for the two, so `Builder::substitute` can answer one where
+   rows answer two (the first pass's reading; not tested, and no
+   program was built for it).
+   `State:` owed: a test on both sides first, then the count made
+   alike.
+5. *Owed, one line: `Builder::assigned`.* It gives the target's id
+   without reading that the target's row is a `Var`; `references`
+   would report a named target as variable 0. Every identifier target
+   comes from `JsStmt::assign` with a variable today.
+   `State:` owed to the turn that builds T6r-f: a debug assertion.
+6. *Owed to the build of T6r-f: the spine test's bound.*
+   `ten_thousand_literals_on_one_spine_...` bounds `descended` by
+   `3 * 2 * 10_000` after T6r-e; a replay that descends every
+   statement twice may still meet it. The other step test
+   (`the_replay_is_linear_in_statements_and_rows`) asserts an equality
+   and fails for it, so the property is held by one test.
+   `State:` owed: the spine test's bound as the count it is. Not in
+   T6r-e's build, which is applied as posted.
+7. *Owed to T6v: operand positions no flag test fills.* The object
+   and the index of an assignment to an index; the nullish `bin` by
+   operand; a `new` with more than one argument; `copy_leaf` and
+   `copy_members`; the body list of `function`; a `dot` whose key is
+   no identifier.
+   `State:` owed.
+8. *Document.* The `State:` lines of items 1, 2, 3 and 6 of the
+   eleventh turn's list named no pull request or a commit that is not
+   on trunk.
+   `State:` done in this commit.
+9. *What the review did not rerun.* The three filters, clippy and
+   `cargo doc` (CI's, on the head before this commit: 595, 109, 78;
+   3,249 library tests passed, 24 ignored); the designer's check-mode
+   runs and its breaks; the fixtures corpus under T6r-e (the builder's
+   CI runs it).
 
 ### 11.5 Worker prompt for T4b
 
