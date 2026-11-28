@@ -9547,6 +9547,131 @@ the coercion without a source annotation gives `x` the ENLARGED target
 (3576-3579), which `the_enlarged_type_of_a_coercion_without_a_source`
 expects of a closed object.
 
+**The harness of subtyping as built** (pull request 416; decision 126
+and item 8 below). In `src/tc/differential.rs`:
+- *The plan bit* `SUBTYPING` (`1 << 12`). Its programs declare
+  `co<+'a>`, `contra<-'a>`, `inv<'a>`, `ex<'a> = (co<'a>, contra<'a>)`,
+  a private abbreviation `pr<'a> = private ('a, int)` and a variant
+  with a phantom parameter `ph<'a> = Ph` (the one change
+  `build_subtype` makes outside a row: 3494), and values whose eight
+  parameters are four pairs to coerce (`subtyping_values`: variance
+  over a variable and over a structure, tuples of two lengths, arrows
+  with a label; with `OBJECTS`, objects with fewer and more fields, open
+  and closed, a mutable field on either side; with `VARIANTS`, rows with
+  fewer and more tags, a tag with and without an argument; with
+  `UNIVARS`, polymorphic fields with zero, one and two variables and
+  rows whose row variable is bound). A plan without the bit draws what
+  it drew before: no seed list of an earlier test moved.
+- *The operations.* `Op::Subtype(left, right)` collects and forces at
+  once, as the typer does (typecore.ml:3594-3613; types/typecore.rs
+  `type_coerce`), on the old side `ctype::subtype` and
+  `ctype::force_subtype`; its answer line, ahead of the operands, is
+  `i: subtype = clash` or the number of constraints, each constraint's
+  two types in the order they are forced (printed before the forcing)
+  and `forced` or `force clash`; a clash ends the case and, under the
+  bit, a case a later failure ends keeps its answer lines. The old
+  side's constraints are private to types/ctype.rs and are read from
+  their `Debug` text. `Op::Enlarge(operand)` makes a new operand and
+  answers the flag and whether the type is the operand itself. The
+  generator makes the typer's two sequences for a coercion without a
+  source (the target enlarged and the source unified with it; the
+  source coerced to the target), an enlargement coerced to what it was
+  built from, and an operand against a copy or a generalized copy of
+  itself. `Fault::WrongCollect`, `Fault::DroppedConstraint` and
+  `Fault::EnlargeUnchanged` are each reported
+  (`a_wrong_coercion_is_reported`).
+- *The tests.* `old_side_of_the_subtyping_plans_is_not_vacuous` (1,200
+  cases a plan, six counts at floors) and
+  `subtyping_plan_agrees_on_generated_cases`: 10,000, 10,000 and 5,000
+  cases of the bit alone, with objects and variants and with the plan
+  of universal variables. All 25,000 agree; it adds about 25 seconds to
+  the filter in a debug build. Of the 8,098 pairs `Enlarge(a)` then
+  `Subtype(new, a)` the cases reach, one clashes, on both sides (seed
+  19,000,072 of the plan with universal variables): `a` is a bare list
+  of fields (an `Op::Inside` of an object, a type no expression has),
+  so the pair takes the default arm (4101), and the forcing would bind
+  the variable `build_subtype` made for the phantom argument of
+  `ph<inv<'p>>` (3494) to `inv<'p>`, in which the universal variable
+  `'p` of the field's polymorphic type escapes. Between two objects the
+  field is walked and the phantom argument makes no constraint.
+- *The arms the cases reach*, counted by test code that replays a case
+  on the old side up to each operation and walks the two types as
+  ctype.ml's arms do (`count_arms`); the test asserts that every arm is
+  reached but the three at zero, which no generated case can reach: no
+  declaration (every constructor of a case is declared), a row that
+  ends in one constructor on both sides (only the expansion of a private
+  row type ends so, and none is declared or expanded), two packages (no
+  program has a module type, and the harness has no supplier of
+  declarations for `Checker::packages`).
+
+| `subtype_rec` arm | bit alone | objects, variants | universal variables | all |
+|---|---:|---:|---:|---:|
+| a variable on either side (3654-3655) | 932 | 441 | 126 | 1499 |
+| two arrows (3656-3668) | 539 | 1079 | 437 | 2055 |
+| two tuples (3669-3671) | 601 | 423 | 130 | 1154 |
+| two tuples of different lengths (subtype_list, 4104) | 125 | 44 | 15 | 184 |
+| two nullary constructors of one path (3672) | 386 | 922 | 325 | 1633 |
+| an abbreviation expanded on the left (3673-3675) | 209 | 259 | 63 | 531 |
+| an abbreviation expanded on the right (3676-3678) | 216 | 358 | 116 | 690 |
+| by variance: a covariant argument (3692) | 238 | 498 | 155 | 891 |
+| by variance: a contravariant argument (3693) | 231 | 266 | 86 | 583 |
+| by variance: an invariant argument (3684-3691) | 378 | 184 | 64 | 626 |
+| by variance: an invariant argument that leaves a constraint (3686-3691) | 337 | 158 | 60 | 555 |
+| by variance: an argument of neither (3694) | 565 | 227 | 76 | 868 |
+| by variance: no declaration (3696-3697) | 0 | 0 | 0 | 0 |
+| a private abbreviation on the left (3698-3699) | 191 | 93 | 31 | 315 |
+| two nullary constructors of two paths (3721-4027; decision 124) | 7 | 0 | 0 | 7 |
+| a closed variant against a nullary constructor (4039-4062; decision 124) | 0 | 1 | 1 | 2 |
+| two objects that both end in a variable (4030-4033) | 0 | 2 | 3 | 5 |
+| two objects (subtype_fields, 4034) | 0 | 1311 | 736 | 2047 |
+| subtype_fields: a field missing on the left (4126-4134) | 0 | 208 | 98 | 306 |
+| subtype_fields: a field missing on the right (4116-4124) | 0 | 186 | 99 | 285 |
+| subtype_fields: two fields of different mutability (4136-4172) | 0 | 91 | 29 | 120 |
+| subtype_fields: a mutable field on the right (4146-4172) | 0 | 241 | 72 | 313 |
+| subtype_row: one constructor at both ends (4180-4181) | 0 | 0 | 0 | 0 |
+| subtype_row: a closed left row without a tag of its own (4182-4195) | 0 | 986 | 332 | 1318 |
+| subtype_row: two universal variables (4196-4209) | 0 | 0 | 12 | 12 |
+| subtype_row: Exit, the constraint of the two rows (4037-4038, 4210) | 0 | 277 | 105 | 382 |
+| two polymorphic types without variables (4063) | 0 | 616 | 267 | 883 |
+| a polymorphic type with variables on the left only (4064-4066) | 0 | 0 | 24 | 24 |
+| a polymorphic type with variables on the right only (to 4101) | 0 | 0 | 26 | 26 |
+| two polymorphic types with variables (4067-4072) | 0 | 0 | 100 | 100 |
+| two packages (4073-4100) | 0 | 0 | 0 | 0 |
+| the default that leaves a constraint (4101) | 1223 | 1065 | 488 | 2776 |
+
+| `build_subtype` arm | bit alone | objects, variants | universal variables | all |
+|---|---:|---:|---:|---:|
+| a variable (3430-3437) | 3454 | 2010 | 610 | 6074 |
+| an arrow (3438-3454) | 3528 | 3565 | 1442 | 8535 |
+| a tuple (3455-3464) | 3841 | 2119 | 740 | 6700 |
+| a constructor that expands (3465-3471) | 2037 | 1227 | 403 | 3667 |
+| a constructor with arguments, by variance (3472-3500) | 5140 | 3603 | 1102 | 9845 |
+| by variance: an argument of neither, a new variable (3494) | 939 | 435 | 127 | 1501 |
+| a static variant (3501-3537) | 0 | 1732 | 597 | 2329 |
+| an object (3538-3547) | 0 | 2536 | 1217 | 3753 |
+| a field (3548-3575) | 0 | 2536 | 1225 | 3761 |
+| Tnil (3576-3582) | 0 | 2536 | 1224 | 3760 |
+| a polymorphic type (3584-3586) | 0 | 2536 | 1227 | 3763 |
+| the path found again (memq_warn, 3409-3413) | 0 | 608 | 223 | 831 |
+| the depth used up: an abbreviation not expanded at level 0 (3481-3484) | 0 | 31 | 4 | 35 |
+
+- *The classes.* One, `SeedClass::VariantToPrimitive`, named for
+  decision 124 and for the NEW side, which departs from OCaml there by
+  design: a closed variant of constant tags coerced to `string` or
+  `int` is accepted by OCaml (`variant_is_subtype`, 4062) and by
+  today's checker, and the new side makes the constraint of the two
+  types, whose forcing clashes. Its list,
+  `SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS`, is empty: none of the
+  25,000 cases differs. Three seeds found outside them (one of the plan
+  with objects and variants, two of that plan with `CELLS` and `BUILD`,
+  in more than 500,000 further cases run while the generator was built:
+  programs 101 to 1,000 of the three plans, and the plans with `CELLS`
+  and `BUILD` or with `REFS` added) are run by
+  `a_listed_seed_of_subtyping_must_fit_its_class`. No case panicked or
+  failed to end, and no outcome differed by decisions 122, 125, 127 or
+  128, nor by an item of the list below, nor by a class of the R3i
+  lists.
+
 **Corrections after the review of the eleventh turn** (pull request 404:
 first passes 7236251477, of the first turn, and 7237444591, of the
 correction turn; the review put the first turn's package arm to OCaml
@@ -9617,7 +9742,11 @@ as the fourteen programs of "The scopes after an inclusion check").
    said one line more; and the doc comment of `moregen_row`, which
    names `forget_name_children` as its body calls it. Not renumbered:
    the citations of the same file in `compiler-rust/src/types` and in
-   CHECKER_DEPARTURES.md.
+   CHECKER_DEPARTURES.md. `State:` the harness of subtyping is built
+   (pull request 416, "The harness of subtyping as built" above): 25,000
+   generated cases agree with today's checker, and the one class it
+   names, decision 124's coercion of a variant to a primitive, has no
+   seed among them.
 9. Accepted: decisions 119 to 128; `#[inline]` on `TypeTable::upper`,
    `enlarge_state`, `empty_scopes`, `leave_poly`, `enter_relation`,
    `leave_relation` and `#[cold] #[inline(never)]` on the two shelf
