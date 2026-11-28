@@ -10233,10 +10233,14 @@ and item 8 below). In `src/tc/differential.rs`:
   repeats programs 101 to 1,000; its programs 51 to 100 are in that
   run), in 525 seconds of a debug build. Five seeds of the class came
   out, one of the plan with objects and variants, two of that plan with
-  `CELLS` and `BUILD`, two of it with `REFS`. All five are in
+  `CELLS` and `BUILD`, two of it with `REFS`. Four of them are in
   `VARIANT_TO_PRIMITIVE_SEEDS`, which
   `a_listed_seed_of_subtyping_must_fit_its_class` runs, asserting that
-  each reaches the arm of 4062 and not that of 4039-4061. The sweep
+  each reaches the arm of 4062 and not that of 4039-4061. The fifth,
+  program 423 of the plan with objects and variants, agrees since pull
+  request 422: today's checker reads the fields of the row as the row
+  holds them, as OCaml's `variant_is_subtype` does, so a conjunction
+  resolved to present no longer coerces and both sides refuse. The sweep
   the first form of this paragraph cited ("more than 500,000 further
   cases") was not kept; it had found three of the five. The sweep found
   one seed of no class, owed: seed 707,002,190 of the plan of universal
