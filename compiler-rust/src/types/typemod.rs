@@ -12768,6 +12768,16 @@ fn approx_modtype_rec<'a>(
                     items.push(SigItem::SigModtype(id, mtd));
                 }
                 PSigDesc::Psig_open(od) => {
+                    // `approx_sig` types the open (compiler/ml/typemod.ml:564-565),
+                    // whose `Typetexp.lookup_module` reports a recursive
+                    // module still bound to its placeholder at the opened
+                    // path (compiler/ml/typemod.ml:92, compiler/ml/typetexp.ml:95-96).
+                    check_recursive_module_reference_lid(
+                        od.popen_lid.txt,
+                        od.popen_lid.loc,
+                        arena,
+                        &sig_env,
+                    )?;
                     let open_lid = arena.get_longident(od.popen_lid.txt);
                     crate::types::typecore::mark_open_lid_use(
                         tctx.type_ctx,
