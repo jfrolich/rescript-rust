@@ -1038,10 +1038,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// applies to is reached (`statement`), one step. Cost: `seal::step`,
     /// then `statement`.
     fn seal(&mut self, statement: B::S, mode: super::seal::Mode) {
-        let super::seal::Outcome::Final { statement, literals, bodies } =
-            super::seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal);
-        self.done.statements += 1;
-        self.statement(statement, literals, bodies);
+        match super::seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal) {
+            super::seal::Outcome::Final { statement, literals, bodies } => {
+                self.done.statements += 1;
+                self.statement(statement, literals, bodies);
+            }
+            super::seal::Outcome::Replaced => {}
+        }
     }
 
     /// The list a frame rebuilt, given back to the statement it was taken

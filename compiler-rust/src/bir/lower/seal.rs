@@ -91,6 +91,9 @@ pub(crate) enum Outcome<S> {
     /// the mode of the bodies of its function literals, `bodies` that of
     /// its lists.
     Final { statement: S, literals: Mode, bodies: Mode },
+    /// A rule replaced the statement by what it pushed on the work stack
+    /// (nothing, for a dropped statement).
+    Replaced,
 }
 
 /// Offer `statement`, in a list of `mode`, to the rules F1 to F8. A rule
@@ -121,6 +124,19 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             let written = js.if_plain(a, test, yes, no);
             Outcome::Final { statement: written, literals: unentered(mode), bodies: mode }
         }
+        // F6 `Return(Seq)`: the head as a statement, then `return` of the
+        // rest, each offered again (js_pass_flatten.ml:88-96). The pass
+        // maps its result once more, so the heads are sealed with their
+        // tests entered.
+        (Kind::Return, Some(Kind::Seq)) => {
+            work.sealed.seal_f6 += 1;
+            let value = take(js, a, statement, work);
+            let (head, rest) = sequence(js, a, value);
+            let rest = js.return_(a, rest);
+            work.pending.push(Pending { statement: rest, mode });
+            part(js, a, head, Mode::Entered, work);
+            Outcome::Replaced
+        }
         _ => Outcome::Final { statement, literals: mode, bodies: mode },
     }
 }
@@ -132,6 +148,30 @@ fn take<B: JsStmt>(js: &mut B, a: &mut Pools, mut statement: B::S, work: &mut Wo
     work.marks.last_mut().expect("an open list").changed = true;
     js.own(a, &mut statement);
     js.take_value(a, statement)
+}
+
+/// `value` as an expression statement offered to the rules in `mode`,
+/// pushed on the work stack; a number or `undefined` is dropped, as the
+/// pass's statement constructor makes it an empty block
+/// (`js_ir::build::stmt::exp`). One step.
+fn part<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E, mode: Mode, work: &mut Work<B::S>) {
+    if matches!(js.kind(a, B::of(&value)), Kind::Number | Kind::Undefined) {
+        work.sealed.seal_dropped += 1;
+        js.release(a, value);
+        return;
+    }
+    let statement = js.exp(a, value);
+    work.pending.push(Pending { statement, mode });
+}
+
+/// The two operands of a sequence, taken apart. One step and two
+/// operands.
+fn sequence<B: Js>(js: &mut B, a: &mut Pools, value: B::E) -> (B::E, B::E) {
+    let operands = js.unpack_rev(a, value);
+    debug_assert_eq!(operands, 2, "a sequence has two operands");
+    let first = js.pop();
+    let second = js.pop();
+    (first, second)
 }
 
 /// The mode of the literals in the test of an `if` that F3 or F5 wrote in
