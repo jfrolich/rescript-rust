@@ -7497,9 +7497,15 @@ fn expand_head_with_mode(
 }
 
 /// Trunk's head expansion: [`expand_head_with_mode`] outside an instance
-/// scope. Cost: at most 20 expansions of the head, each one memo scan or
-/// one declaration lookup and a substitution, plus a scan of the up to 20
-/// heads already seen.
+/// scope. OCaml `try_expand_head` (compiler/ml/ctype.ml:1267-1285): expand
+/// until the head cannot be expanded, however many expansions that takes.
+///
+/// The first [`SEEN_HEADS`] heads are kept in a stack array and a head met
+/// again among them ends the expansion; past them the expansion goes on
+/// with no array, as OCaml's does. A declared abbreviation cannot be cyclic
+/// (`cyclic_abbrev` refuses it), so the chain of a well-formed environment
+/// ends. Cost: one memo scan, or one declaration lookup and a substitution,
+/// an expansion, plus a scan of the up to [`SEEN_HEADS`] heads seen.
 fn expand_head_plain(
     ctx: &TypeContext,
     env: &Env,
@@ -7507,12 +7513,12 @@ fn expand_head_plain(
     mode: ExpandHeadMode,
 ) -> TypeExprRef {
     let mut current = ctx.repr(ty);
-    // Stack-allocated cycle detection for up to 20 iterations.
-    // Linear scan is faster than HashSet for this small size.
-    let mut seen = [TypeExprRef(0); 20];
+    // Linear scan of a stack array: cheaper than a set for the short
+    // chains nearly every head has.
+    let mut seen = [TypeExprRef(0); SEEN_HEADS];
     for seen_len in 0..seen.len() {
         if seen[..seen_len].contains(&current) {
-            break;
+            return current;
         }
         seen[seen_len] = current;
         let seen_len = seen_len + 1;
@@ -7520,18 +7526,30 @@ fn expand_head_plain(
             Some(expanded) => {
                 let expanded = ctx.repr(expanded);
                 if expanded == current {
-                    break;
+                    return current;
                 }
                 if seen[..seen_len].contains(&expanded) {
-                    break;
+                    return current;
                 }
                 current = expanded;
             }
-            None => break,
+            None => return current,
         }
+    }
+    // A chain longer than the array: go on to its end.
+    while let Some(expanded) = try_expand_head_with_mode(ctx, env, current, mode) {
+        let expanded = ctx.repr(expanded);
+        if expanded == current {
+            break;
+        }
+        current = expanded;
     }
     current
 }
+
+/// The heads [`expand_head_plain`] and [`expand_head_traced`] keep to stop
+/// at a head met again. Not a bound: a longer chain is expanded on.
+const SEEN_HEADS: usize = 20;
 
 /// OCaml `expand_head_unif` (compiler/ml/ctype.ml:2289-2292) of both sides
 /// of a unification: trunk's expansions while no instance can be expanded
@@ -7554,7 +7572,7 @@ fn expand_heads_unif(
 }
 
 /// The traced expansions of [`expand_heads_unif`]. Cost: two
-/// [`expand_head_traced`], each at most 20 expansions, every one with the
+/// [`expand_head_traced`], each expanding the head to its end, every expansion with the
 /// instance test of [`try_expand_head_traced`] (one memo scan, one
 /// local-constraint lookup and one [`gadt_instance_level`]).
 fn expand_heads_traced(
@@ -7599,7 +7617,8 @@ fn ambiguous_instance(ctx: &TypeContext, ty: TypeExprRef) -> TypeError {
 /// cannot be expanded. With `PROPAGATE` an ambiguous GADT instance is `Err`
 /// (`try_expand_once`); without, it ends the expansion (`try_expand_safe`).
 /// When the result is an instance, `ty` and the expansions memorized from
-/// it join its set. At most 20 expansions.
+/// it join its set. Like [`expand_head_plain`], it keeps the first
+/// [`SEEN_HEADS`] heads and expands a longer chain on to its end.
 fn expand_head_traced<const PROPAGATE: bool>(
     ctx: &TypeContext,
     env: &Env,
@@ -7608,30 +7627,51 @@ fn expand_head_traced<const PROPAGATE: bool>(
 ) -> Result<TypeExprRef, TypeExprRef> {
     let start = ctx.repr(ty);
     let mut current = start;
-    let mut seen = [TypeExprRef(0); 20];
-    for seen_len in 0..seen.len() {
-        if seen[..seen_len].contains(&current) {
-            break;
-        }
-        seen[seen_len] = current;
-        let seen_len = seen_len + 1;
-        match try_expand_head_traced(ctx, env, current, mode) {
-            Ok(Some(expanded)) => {
-                let expanded = ctx.repr(expanded);
-                if expanded == current {
-                    break;
-                }
-                if seen[..seen_len].contains(&expanded) {
-                    break;
-                }
-                current = expanded;
+    let mut seen = [TypeExprRef(0); SEEN_HEADS];
+    'expand: {
+        for seen_len in 0..seen.len() {
+            if seen[..seen_len].contains(&current) {
+                break 'expand;
             }
-            Ok(None) => break,
-            Err(ambiguous) => {
-                if PROPAGATE {
-                    return Err(ambiguous);
+            seen[seen_len] = current;
+            let seen_len = seen_len + 1;
+            match try_expand_head_traced(ctx, env, current, mode) {
+                Ok(Some(expanded)) => {
+                    let expanded = ctx.repr(expanded);
+                    if expanded == current {
+                        break 'expand;
+                    }
+                    if seen[..seen_len].contains(&expanded) {
+                        break 'expand;
+                    }
+                    current = expanded;
                 }
-                break;
+                Ok(None) => break 'expand,
+                Err(ambiguous) => {
+                    if PROPAGATE {
+                        return Err(ambiguous);
+                    }
+                    break 'expand;
+                }
+            }
+        }
+        // A chain longer than the array: go on to its end.
+        loop {
+            match try_expand_head_traced(ctx, env, current, mode) {
+                Ok(Some(expanded)) => {
+                    let expanded = ctx.repr(expanded);
+                    if expanded == current {
+                        break;
+                    }
+                    current = expanded;
+                }
+                Ok(None) => break,
+                Err(ambiguous) => {
+                    if PROPAGATE {
+                        return Err(ambiguous);
+                    }
+                    break;
+                }
             }
         }
     }
