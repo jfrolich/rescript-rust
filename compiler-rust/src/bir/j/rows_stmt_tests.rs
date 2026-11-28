@@ -1487,5 +1487,31 @@ mod replay {
             let statement = b.exp(test);
             assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
         }
+
+        /// `g4();`, a call whose one argument is the unit value (the
+        /// builder does not print it), and `while (g5) { x; }` without
+        /// a label.
+        #[test]
+        fn a_call_with_a_unit_argument_and_a_loop_without_a_label() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let (callee, unit) = (r.var(&mut u.b, VarId(4)), r.undefined(&mut u.b, true));
+            let value = call(&mut r, &mut u, callee, vec![unit]);
+            let mut statement = r.exp(&mut u.b, value);
+            let test = r.var(&mut u.b, VarId(5));
+            let list = body(&mut r, &mut u);
+            let mut looping = r.while_(&mut u.b, test, list, None);
+            let rows_found = [
+                found_on_rows(&mut r, &mut u, &mut statement, BOTH, &[]),
+                found_on_rows(&mut r, &mut u, &mut looping, BOTH, &[]),
+            ];
+            assert_eq!(rows_found, [[(false, 4)], [(false, 5)]]);
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let statements = crate::emit::builder::tests::replay::unit_call_and_loop(&mut b);
+            for (statement, on_rows) in statements.iter().zip(rows_found) {
+                assert_eq!(found_here(&mut b, statement, BOTH, &[]), on_rows);
+            }
+        }
     }
 }
