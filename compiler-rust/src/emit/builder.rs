@@ -372,8 +372,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Give `expr` the next `node_id`, push its row and count the step.
-    /// O(1): one store into the node and one push onto the table.
+    /// O(1): one store into the node and one push onto the table. A debug
+    /// build reads the operands once ([`Builder::operands_have_rows`]):
+    /// each has a row, or is a leaf of the printed form.
     fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
+        debug_assert!(
+            Self::operands_have_rows(&expr),
+            "an operand without a row that is no leaf of a printed form: the descent would stop at it"
+        );
         expr.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -1516,42 +1522,61 @@ impl<'a> Builder<'a> {
     }
 
     /// The operands of `expr`, pushed on `out` in order: what a walk that
-    /// reads an expression enters. Nothing for a leaf. O(arity). Panics on
-    /// a node no constructor of the builder makes: the slice that adds a
-    /// constructor adds its arm.
+    /// reads an expression enters ([`Builder::each_operand`]). O(arity).
     fn operands_into<'s>(expr: &'s Expression<'a>, out: &mut Vec<&'s Expression<'a>>) {
+        Self::each_operand(expr, |operand| out.push(operand));
+    }
+
+    /// The operands of `expr`, each given to `each` in order. Nothing for
+    /// a leaf, and nothing for the identifier an assignment writes, which
+    /// is no expression ([`Builder::assigned`]). O(arity); no allocation.
+    /// Panics on a node no constructor of the builder makes: the slice
+    /// that adds a constructor adds its arm.
+    fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         match expr {
-            Expression::UnaryExpression(node) => out.push(&node.argument),
-            Expression::BinaryExpression(node) => out.extend([&node.left, &node.right]),
-            Expression::LogicalExpression(node) => out.extend([&node.left, &node.right]),
-            Expression::ConditionalExpression(node) => {
-                out.extend([&node.test, &node.consequent, &node.alternate])
+            Expression::UnaryExpression(node) => each(&node.argument),
+            Expression::BinaryExpression(node) => {
+                each(&node.left);
+                each(&node.right);
             }
-            Expression::SequenceExpression(node) => out.extend(node.expressions.iter()),
-            Expression::StaticMemberExpression(node) => out.push(&node.object),
-            Expression::ComputedMemberExpression(node) => out.extend([&node.object, &node.expression]),
+            Expression::LogicalExpression(node) => {
+                each(&node.left);
+                each(&node.right);
+            }
+            Expression::ConditionalExpression(node) => {
+                each(&node.test);
+                each(&node.consequent);
+                each(&node.alternate);
+            }
+            Expression::SequenceExpression(node) => node.expressions.iter().for_each(each),
+            Expression::StaticMemberExpression(node) => each(&node.object),
+            Expression::ComputedMemberExpression(node) => {
+                each(&node.object);
+                each(&node.expression);
+            }
             Expression::AssignmentExpression(node) => {
                 match &node.left {
-                    AssignmentTarget::StaticMemberExpression(target) => out.push(&target.object),
+                    AssignmentTarget::StaticMemberExpression(target) => each(&target.object),
                     AssignmentTarget::ComputedMemberExpression(target) => {
-                        out.extend([&target.object, &target.expression])
+                        each(&target.object);
+                        each(&target.expression);
                     }
                     AssignmentTarget::AssignmentTargetIdentifier(_) => {}
                     _ => unreachable!("an assignment target no constructor of the builder makes"),
                 }
-                out.push(&node.right);
+                each(&node.right);
             }
             Expression::CallExpression(node) => {
-                out.push(&node.callee);
-                out.extend(node.arguments.iter().map(|argument| {
-                    argument.as_expression().expect("an argument that is an expression")
-                }));
+                each(&node.callee);
+                for argument in &node.arguments {
+                    each(argument.as_expression().expect("an argument that is an expression"));
+                }
             }
             Expression::NewExpression(node) => {
-                out.push(&node.callee);
-                out.extend(node.arguments.iter().map(|argument| {
-                    argument.as_expression().expect("an argument that is an expression")
-                }));
+                each(&node.callee);
+                for argument in &node.arguments {
+                    each(argument.as_expression().expect("an argument that is an expression"));
+                }
             }
             // A function literal has no operand: its body is a list by
             // header ([`Builder::function`]).
@@ -1564,6 +1589,37 @@ impl<'a> Builder<'a> {
             | Expression::ArrowFunctionExpression(_) => {}
             _ => unreachable!("an expression no constructor of the builder makes"),
         }
+    }
+
+    /// Whether every operand of `expr` has a row of its own or is a leaf
+    /// of a printed form: a literal the constructor writes beside its
+    /// operands (the `null` of a nullish test, the key of a member read
+    /// that is no identifier, the digits, `NaN` or `Infinity` under a
+    /// negative literal). A
+    /// node without a row reads the unused row 0, which has no flag, so
+    /// the walks that are pruned by a flag ([`Builder::below`]) stop at
+    /// it: an operand with `HAS_FUN` or `HAS_GLOBAL` wrapped in such a
+    /// node would be hidden. What [`Builder::attach`] asserts in a debug
+    /// build. O(arity); no allocation.
+    fn operands_have_rows(expr: &Expression<'a>) -> bool {
+        fn printed_leaf(expr: &Expression<'_>) -> bool {
+            match expr {
+                // An identifier without a row is `NaN` or `Infinity`.
+                Expression::NullLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BigIntLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::Identifier(_) => true,
+                // A negative numeric key of a member read.
+                Expression::UnaryExpression(node) => {
+                    node.operator == UnaryOperator::UnaryNegation && matches!(node.argument, Expression::NumericLiteral(_))
+                }
+                _ => false,
+            }
+        }
+        let mut all = true;
+        Self::each_operand(expr, |operand| all &= operand.node_id() != NodeId::DUMMY || printed_leaf(operand));
+        all
     }
 
     /// Every reference and every function literal at or below `e`, each

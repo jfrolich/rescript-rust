@@ -2899,4 +2899,49 @@ pub(crate) mod replay {
         let body = effects(b, 1);
         [b.exp(value), b.while_(None, test, body)]
     }
+
+    /// A node of a printed form without a row of its own reads row 0,
+    /// which has no flag, so the descent stops at it. Every such node a
+    /// constructor makes today is a leaf beside the operands: the digits
+    /// under a negative literal, `Infinity` under one, the key of a
+    /// member read that is no identifier, the `null` of a nullish test.
+    /// Each is built here, and a global beside one is still found.
+    #[test]
+    fn a_node_without_a_row_is_a_leaf_of_a_printed_form() {
+        use crate::js_ir::op::BigIntLit;
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        b.int(-3);
+        b.number(&Number::BigInt(BigIntLit { positive: false, value: "7".into() })).unwrap();
+        b.number(&Number::Float(FloatLit { f: "-1.5".into() })).unwrap();
+        b.number(&Number::Float(FloatLit { f: "-inf".into() })).unwrap();
+        // `g8[-1] == null`, and `0 - g8` written `-g8`.
+        let object = b.reference(8, var::GLOBAL);
+        let member = b.dot(object, "-1", None, false);
+        assert!(matches!(&member.expr, Expression::ComputedMemberExpression(_)));
+        let test = b.is_nullish(member);
+        let statement = b.exp(test);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 5));
+        let (zero, global) = (b.int(0), b.reference(9, var::GLOBAL));
+        let negated = b.bin(BinOp::Minus, zero, global).unwrap();
+        assert!(matches!(&negated.expr, Expression::UnaryExpression(_)));
+        let statement = b.exp(negated);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(9)], 2));
+    }
+
+    /// A constructor that wrapped an operand in a node without a row
+    /// would hide what the operand holds from the descent: a debug build
+    /// refuses it where the node is attached.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an operand without a row that is no leaf of a printed form")]
+    fn an_operand_wrapped_in_a_node_without_a_row_is_refused() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let global = b.reference(8, var::GLOBAL);
+        // `-(-g8)`: the inner negation gets no row.
+        let inner = b.negation(global.expr);
+        let outer = b.negation(inner);
+        b.attach(outer, Row { flags: global.row.flags, kind: Kind::Bin, aux: BinOp::Minus as u8, payload: 0 });
+    }
 }
