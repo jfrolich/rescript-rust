@@ -8004,20 +8004,22 @@ fn persistent_module_deprecated(
     if components.is_empty() {
         return ps.ps_deprecated.clone();
     }
-    signature_submodule_deprecated(pers_env, &ps.ps_sig, &components, 0)
+    signature_submodule_deprecated(pers_env, &ps.ps_sig, &components)
 }
 
+/// The deprecation of the submodule `components` of the signature `items`
+/// of a persistent unit, read as `Env.find_module` reads the components
+/// (env.ml:1516-1578), with no bound on the path: a step consumes a
+/// component or follows an alias into another unit, and units alias only
+/// the units they depend on, so the walk ends. Cost: one scan of a signature
+/// a step.
 fn signature_submodule_deprecated(
     pers_env: &crate::cmi::persistent_env::PersistentEnv,
     items: &[crate::types::decl::SignatureItem],
     components: &[crate::name::Name],
-    depth: usize,
 ) -> Option<String> {
     use crate::types::decl::{ModuleType, SignatureItem};
     let (first, rest) = components.split_first()?;
-    if depth > 32 {
-        return None;
-    }
     let md = items.iter().rev().find_map(|item| match item {
         SignatureItem::SigModule(id, md, _) if id.name_atom() == *first => Some(md),
         _ => None,
@@ -8030,13 +8032,13 @@ fn signature_submodule_deprecated(
     }
     match &md.md_type {
         ModuleType::MtySignature(items) => {
-            signature_submodule_deprecated(pers_env, items, rest, depth + 1)
+            signature_submodule_deprecated(pers_env, items, rest)
         }
         ModuleType::MtyAlias(_, path) => {
             let (unit, mut target) = persistent_path_components(path)?;
             target.extend(rest.iter().copied());
             let ps = pers_env.loaded_pers_struct(&unit)?;
-            signature_submodule_deprecated(pers_env, &ps.ps_sig, &target, depth + 1)
+            signature_submodule_deprecated(pers_env, &ps.ps_sig, &target)
         }
         _ => None,
     }
@@ -23716,14 +23718,9 @@ fn expand_type_path_for_compare(
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    depth: usize,
     visiting: &mut PathNameSet,
     force_env_normalize: bool,
 ) -> Path {
-    if depth > 50 {
-        return *path;
-    }
-
     if !visiting.insert(*path) {
         return *path;
     }
@@ -23749,7 +23746,6 @@ fn expand_type_path_for_compare(
                                 env,
                                 pers_env,
                                 ctx,
-                                depth + 1,
                                 visiting,
                                 force_env_normalize,
                             );
@@ -23767,7 +23763,6 @@ fn expand_type_path_for_compare(
                                 env,
                                 pers_env,
                                 ctx,
-                                depth + 1,
                                 visiting,
                                 force_env_normalize,
                             );
@@ -23781,7 +23776,6 @@ fn expand_type_path_for_compare(
                     env,
                     pers_env,
                     ctx,
-                    depth + 1,
                     visiting,
                     force_env_normalize,
                 );
@@ -23808,7 +23802,6 @@ fn expand_type_path_for_compare(
             env,
             pers_env,
             ctx,
-            depth + 1,
             visiting,
             force_env_normalize,
         );
@@ -23922,7 +23915,6 @@ fn compare_type_paths_for_disambiguation_impl(
         env,
         pers_env,
         ctx,
-        0,
         &mut left_visiting,
         force_env_normalize,
     );
@@ -23931,7 +23923,6 @@ fn compare_type_paths_for_disambiguation_impl(
         env,
         pers_env,
         ctx,
-        0,
         &mut right_visiting,
         force_env_normalize,
     );
@@ -24535,7 +24526,7 @@ fn qualified_constructor_type_mismatch(
         return None;
     }
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, 0, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
     };
     let tpath0 = match &*ctx.get_desc(ctx.repr(expected_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
@@ -26666,7 +26657,7 @@ fn mark_module_lid_used(
                     md_type,
                 } => {
                     let path_name = Path::pdot(parent_name, arena.name(*idx));
-                    match submodule_declaration(env, &md_type, name, 0) {
+                    match submodule_declaration(env, &md_type, name) {
                         Some(md) => (name, path_name, std::borrow::Cow::Owned(md)),
                         None => {
                             let target = local_module_type_persistent_target(env, &md_type, 0)?;
@@ -26763,16 +26754,16 @@ fn local_module_type_persistent_target(
 
 /// The declaration of submodule `name` in the components of a local module
 /// type (`components_of_module_maker`, env.ml:1516-1578).
+///
+/// It follows module type names and aliases to the end, as the components
+/// do: an environment resolves each in finitely many steps. Cost: one lookup
+/// a name or alias followed, then one scan of the signature.
 fn submodule_declaration(
     env: &Env,
     mty: &crate::types::decl::ModuleType,
     name: &str,
-    depth: usize,
 ) -> Option<crate::types::decl::ModuleDeclaration> {
     use crate::types::decl::{ModuleType, SignatureItem};
-    if depth > 32 {
-        return None;
-    }
     match mty {
         ModuleType::MtySignature(items) => items.iter().rev().find_map(|item| match item {
             SignatureItem::SigModule(id, md, _) if id.name() == name => Some(md.clone()),
@@ -26781,12 +26772,12 @@ fn submodule_declaration(
         ModuleType::MtyIdent(path) => {
             let decl = env.lookup_modtype(path).ok()?;
             let mty = decl.mtd_type.clone()?;
-            submodule_declaration(env, &mty, name, depth + 1)
+            submodule_declaration(env, &mty, name)
         }
         ModuleType::MtyAlias(_, path) => {
             let md = env.lookup_module(path).ok()?;
             let mty = md.md_type.clone();
-            submodule_declaration(env, &mty, name, depth + 1)
+            submodule_declaration(env, &mty, name)
         }
         _ => None,
     }

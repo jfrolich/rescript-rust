@@ -29671,3 +29671,175 @@ I9PROBE TY call=1 ty=TypeExprRef(47) desc=Tconstr(myint) level=1005 member=None 
 I9PROBE TY call=1 ty=TypeExprRef(58) desc=Tconstr(unit) level=1005 member=None expanded=false abbrev0=false exp=TypeExprRef(58) exp_desc=Tconstr(unit) exp_level=1005 exp_member=None
 I9PROBE SITE toplevel-unit caught
 ```
+
+## F — bounds the port chose where OCaml runs to the end
+
+The port stops some walks and loops after a number of steps it chose, where
+OCaml's function has no bound. This place starts from one witness, traces its
+cause, and audits every such bound in `compiler-rust/src/types` on trunk
+`2f33ac3d1`. Programs were run with `bsc -w +A -bs-jsx 4 -color never` from
+the repository root through the OCaml compiler (`dune build`, the runtime and
+Belt built with `rescript build-reference`) and through a release build of
+`rescript` (`rescript bsc`); a program that needs a second unit names it. Line
+numbers are trunk's.
+
+### F1 — the witness
+
+A recursive group of 40 types in a chain whose last type is contravariant:
+
+```rescript
+type rec t1<'a> = A1(t2<'a>)
+and t2<'a> = A2(t3<'a>)
+/* ... */
+and t40<'a> = A40('a => unit)
+
+let f = (x: t1<[#a]>) => (x :> t1<[#a | #b]>)
+```
+
+| Program | OCaml | Rust on trunk |
+| --- | --- | --- |
+| the coercion, chain of 10 | refused: `Type t1<[#a]> is not a subtype of t1<[#a \| #b]>` | refused, same text |
+| the coercion, chain of 40 | refused, same text | accepted, `function f(x) { return x; }` |
+| the coercion, chain of 80 | refused | accepted |
+| `t1<+'a>`, chain of 40 | refused: `In this definition, expected parameter variances are not satisfied.` | accepted |
+| `t1<+'a>`, chain of 40 written in reverse order | refused, at `and t1<+'a>` | accepted |
+| `t1<+'a>`, chain of 40, in a module type | refused | accepted |
+| `t1<+'a>`, chain of 40, with `and r = private [> #a]` | refused | accepted |
+| the reverse coercion and `t1<-'a>`, chain of 40 | accepted | accepted, same JavaScript |
+
+Cause. `compute_type_variance_fixpoint` (typemod.rs:7156-7222, four callers)
+ran `for _ in 0..32` and returned what it had. A round computes every
+declaration's variance in an environment holding the previous round's, so it
+carries a variance one link further along a chain whatever the order of the
+declarations; 32 rounds leave the head of a chain of 40 with the null variance
+of its parameter. OCaml's `compute_properties_fixpoint`
+(compiler/ml/typedecl.ml:1383-1428) recomputes until neither the variances nor
+the immediacies change, then checks the `@immediate` attribute of every
+declaration and the required variances. The candidate given with the task was
+the cause.
+
+The immediacy was a second departure of the same function. The port decided it
+while translating each declaration, against the group's placeholders (never
+immediate), checked `@immediate` there, and never recomputed it:
+
+| Program | OCaml | Rust on trunk |
+| --- | --- | --- |
+| `@immediate type rec t = u and u = int` | accepted | refused: `Types marked with the immediate attribute must be non-pointer types like int or bool` |
+| the same through `t = t1`, `t1 = t2`, `t2 = t3`, `t3 = int` | accepted | refused |
+| the same in a module type | accepted | refused |
+| `@immediate type rec t = string and u = list<u>` | refused: `The type abbreviation u is cyclic` | refused at `t`: the immediate attribute |
+| `@immediate type rec t = string and u = missing` | refused: ``This type constructor, `missing`, can't be found.`` | refused at `t`: the immediate attribute |
+
+Fix. One round function recomputes the variance and the immediacy of every
+declaration of the group, and the loop runs until a round changes nothing;
+the `@immediate` check runs once the loop ends, before the variance checks.
+The immediacy starts at the translation's value, which is OCaml's first round
+from `false` (the placeholders are not immediate and the outer environment is
+the same), so a group takes the rounds it took before: `k + 1` for `k` rounds
+that change something. The rows and the immediacies are allocated once and
+updated in place.
+
+Termination. A union only adds flags to a variance row and a variance has
+seven; an immediacy is monotone in the immediacies it reads, so from OCaml's
+start it only turns from false to true. A round that is not the last changes
+one of them, so a group of `n` declarations with `p` parameters in all ends
+within `7p + n + 1` rounds, for any group that can be written. The tests
+`ten_thousand_independent_declarations_take_one_round_and_the_one_that_sees_no_change`
+(two rounds) and `a_chain_runs_one_round_a_link_to_its_end` (101 rounds for
+100 links) count them.
+
+A chain of 4,000 is refused as OCaml refuses it, in the three forms above
+(coercion, mark, mark in reverse order). OCaml takes 43.5 s, 44.6 s and 39.4 s;
+the fixed Rust compiler 17.1 s, 16.2 s and 19.3 s: both run one round a link
+over every declaration.
+
+### F2 — the audit
+
+Searches, over `compiler-rust/src/types/*.rs` on trunk; the second count leaves
+out `#[cfg(test)]` modules:
+
+| Search | Lines | Outside tests |
+| --- | ---: | ---: |
+| `for _ in 0\.\.[0-9_]+\|depth > [0-9]+\|fuel\|MAX_(ROUNDS\|ITER\|DEPTH\|PASSES)` | 46 | 27 |
+| a counter (`depth`, `count`, `budget`, `steps`, `limit`, ...) compared with a constant of two digits or more | 11 | 10 |
+| `\.take\([0-9_]+\)` | 2 | 2 |
+| a numeric `const` | 83 | 81 |
+| a loop or comparison against a named constant (`MAX_*`, `*LIMIT*`) | 8 | 7 |
+| `while` against a constant | 0 | 0 |
+| a budget decremented (`-= 1`, `saturating_sub(1)`) | 8 | 8 |
+| a budget initialised to a constant | 9 | 5 |
+| `depth >=` or `depth ==` a constant | 10 | 9 |
+| comments saying cap, bounded, give up, guard against | 10 | 10 |
+| a fixed array used as a bounded stack (`[T; N]`) | 4 | 4 |
+| a loop over a fixed array's length | 4 | 4 |
+
+Most matches of the wider searches are not bounds on a walk: pool and cache
+sizes (`PAIR_POOL_LIMIT`, `POOL_LIMIT`, `RECENT_LIMIT`), bit layouts and stamps,
+index capacities (`MAX_SHARED_INDEX`), nesting state compared with zero
+(`store_build_depth > 0`, `applicative_functor_body_depth > 0`), and
+`derived.rs:1941`, a test function outside a test module. The fixed arrays and
+the loops over their length found two bounds the first search misses (F2-9 and
+F2-10). The places that remain are the rows below; a row is "same" (the bound
+is OCaml's, or cannot change an outcome, with the reason), "DIFFERS" (with a
+program) or "not decided" (with what was tried).
+
+| Row | Place, and what the bound stops | OCaml, and its bound | At the bound the port returns | Program, both compilers | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| F2-1 | typemod.rs:7182 `compute_type_variance_fixpoint`, the rounds of a group's variance | typedecl.ml:1383-1428 `compute_properties_fixpoint`: none | the partial variances | F1 | DIFFERS, fixed |
+| F2-2 | typemod.rs:18827-18839, 20816-20828, the immediacy of a group (no number: decided once, at translation) | typedecl.ml:1366-1422: recomputed in the fixpoint | the translation's immediacy, checked before later errors | F1 | DIFFERS, fixed |
+| F2-3 | btype.rs:374 `iter_abbrev`, the cells of an abbreviation memo (256) | btype.ml:274-280 `iter_abbrev`: none (read by `generalize`, ctype.ml:514) | stops: later memo entries are not generalized | 300 parametric aliases `a0<'x>` ... `a300<'x> = list<'x>`, a function over `a0<'x>` used at `int` and `string`: reached 31,498 times; both refuse the last line, and the one difference in the text is F2-9's | not decided |
+| F2-4 | context.rs:4063 `scan_abbrev_chain`, the cells of a memo searched for an expansion (128) | btype.ml:612-618 `find_expans`, ctype.ml:720-724 `find_repr`: none | `None`, a miss | the program of F2-3 and 300 nullary aliases `b0` ... `b300 = int`: reached; both refuse, the difference in the text is F2-9's | not decided |
+| F2-5 | context.rs:5981 `repr_chain`, the links followed (10,000), and its compression buffer (32) | btype.ml:99-110 `repr`: none | a node that is still a link | 10,011 parameters linked by `eq(x0, x1)`, `eq(x1, x2)`, ..., in both orders: reached; both refuse `let _: string = x10010` with the same text (callers take `repr` again) | not decided |
+| F2-6 | ctype.rs:2185, 2227, 2284, 2514, 2647, 13779: the budgets of `binding_facts` (64), `occurs`, `deep_occur`, `occur_univar`, `fresh_expected_only_links` (256) and the label substitution (64 + 8 a parameter) | ctype.ml:1384-1500 `occur`, 1563 `occur_univar`, 1775 `deep_occur`: none | `None` or `false`: "not known" | none needed: on "not known" each caller runs the full walk ported from OCaml, so the budget only chooses the path | same |
+| F2-7 | ctype.rs:2582 `.take(64)`, the arguments visited by `occur_univar` through a 64-bit mask | ctype.ml:1563-1600: none | a declaration with more than 64 parameters gets the full mask (`u64::MAX`, ctype.rs:2564), so every argument is visited | none needed | same |
+| F2-8 | ctype.rs:4442 `normalize_path_full_inner`, the depth of a path's normalization (20) | env.ml:991-1011 `normalize_path`: none | the path not normalized | 30 nested modules; 30 and 100 module aliases with an abstract type; an alias at the root of a 30-deep path: reached by the nested ones; outcomes and texts agree | not decided |
+| F2-9 | ctype.rs:7512 `expand_head_plain`, the expansions of a head (20, a fixed `seen` array) | ctype.ml:1267-1285 `try_expand_head`, `expand_head`: none | the 20th expansion | `type f20 = int => int`, `type f19 = f20`, ..., `type f0 = f1`, `let g: f0 = x => x + 1`, `let y = g(1)`: OCaml accepts; Rust refuses `This can't be called, it's not a function. It has type: f20`; with 19 aliases both accept. With 20 nullary aliases to `int` and a mismatch, Rust prints `(defined as b20)` where OCaml prints `(defined as int)` | DIFFERS, open |
+| F2-10 | ctype.rs:7611 `expand_head_traced`, the same under a GADT instance (20) | ctype.ml:1267-1285: none | the 20th expansion | 25 aliases to `int => int` applied in the branch `Int` of a GADT `w<a>`: OCaml accepts; Rust refuses | DIFFERS, open |
+| F2-11 | ctype.rs:8430 `unify`, the recursion depth (2048) | ctype.ml:2227-2305 `unify`, `unify2`, `unify3`: none | a unification error | `type t1 = option<...<int>>` and `type t2` the same, 2,048 options deep, `let f = (x: t1): t2 => x`: OCaml accepts; Rust refuses at `x`; at 2,047 both accept | DIFFERS, open |
+| F2-12 | ctype.rs:8992 `has_cached_expansion`, the cells searched (128) | ctype.ml:1688-1692: none | `false` | the nullary chain of F2-4: not reached | not decided |
+| F2-13 | ctype.rs:12525 `compute_variance_rec`, the depth of a parameter (100) | typedecl.ml:1076-1124: none (a visited map) | stops: the variance below is not recorded | `type t<+'a> = A(option<...<'a => unit>>)` with 100 options: OCaml refuses (variances not satisfied); Rust accepted; at 99 both refuse | DIFFERS, fixed |
+| F2-14 | derived.rs:454 `identity_endpoint`, the alias steps of a derived item's identity (64) | none: OCaml types the item's expansion as syntax | `Fallback`: the unit is checked again with its derived items as syntax | none needed: past the bound the unit takes the path that types syntax | same |
+| F2-15 | env.rs:2195 `lookup_type`, module type names followed to find a type (10) | env.ml:849-930 `find_module_descr`, `find_type_full`: none | `None`, then a lookup by name | 15 module type aliases with `type t = string`, a top-level `type t = int` shadowing it; the same with a variant and with a parameter; 100 module aliases: reached; outcomes and texts agree | not decided |
+| F2-16 | env.rs:2680 `normalize_shared_path`, the depth of a path's normalization (20) | env.ml:991-1011: none | the path not normalized | the programs of F2-8: not reached | not decided |
+| F2-17 | includemod.rs:1277 `modtypes_inner`, the nesting of an inclusion check (50, a thread-local counter) | includemod.ml:194-267 `modtypes`: none | `Tcoerce_none`: included | a signature of 26 nested modules whose innermost `let x: int` the module defines as `"s"`: OCaml refuses (`Signature mismatch`); Rust accepted; at 25 both refuse | DIFFERS, fixed |
+| F2-18 | parmatch.rs:1853 `exhaust_gadt_aux`, the steps of the GADT exhaustiveness search (1000) | parmatch.ml:1345-1351: the same bound, `exhaust_gadt_limit = 1000` | `None` (`Rnone`) | none needed | same |
+| F2-19 | typecore.rs:8018 `signature_submodule_deprecated`, the components of a path into a unit (32) | env.ml:849-880, 1640-1726: none | `None`: no deprecation | `Lib1` nests `M1` ... `M17` and `module X = Lib2`, `Lib2` nests `K1` ... `K16` and a deprecated `Sub`; `let y: Lib1.M1...M17.X.K1...K16.Sub.t = 1`: OCaml warns (3, deprecated: module Lib1...Sub); Rust did not | DIFFERS, fixed |
+| F2-20 | typecore.rs:23723 `expand_type_path_for_compare`, the steps of `compare_type_path` (50) | typecore.ml:810-822 `expand_path`: none | the path unexpanded | `type r0 = {a: int}`, `type r1 = r0 = {a: int}`, ..., 52 of them, `let z = {a: 2}`: OCaml no warning; Rust warning 41 (labels of several types); at 51 both silent | DIFFERS, fixed |
+| F2-21 | typecore.rs:26745 `local_module_type_persistent_target`, names and aliases followed (32) | env.ml:849-880: none | `None` | `M.Sub` through 40 module type aliases and through 40 module aliases reached it on trunk only after F2-22's walk failed; 40 aliases of a deprecated unit, with `open` and a type: not reached | not decided |
+| F2-22 | typecore.rs:26773 `submodule_declaration`, names and aliases followed (32) | env.ml:1640-1726 `components_of_module_maker`: none | `None`: no deprecation, no usage mark | `module type S0 = {@deprecated("Sub is old") module Sub: {type t = int}}`, `S1 = S0` ... `S32 = S31`, `module M: S32 = ...`, `let y: M.Sub.t = 1`: OCaml warns (3); Rust did not; at 31 both warn | DIFFERS, fixed |
+| F2-23 | typecore.rs:29205 `wildcard_may_reach_gadt`, types (2048) and declarations (256) walked | typecore.ml:1166-1186, parmatch.ml:936-960: none | `true`: "may reach" | none needed: `true` makes the caller type the wildcard exploded, as OCaml always does | same |
+| F2-24 | typemod.rs:1274 `get_primitive_arity_from_type_depth` (100) | ctype.ml:4582-4585 `get_arity`: none | `None` | none reaches it: each step follows a link (gone after `repr`) or takes a full `expand_head`, whose result does not expand again, so the depth stays below 3 | same |
+| F2-25 | typemod.rs:6029 `touch_manifest_cyclic_abbrev_check`, the expansions it forces (20) | ctype.ml:4259-4275 `cyclic_abbrev`: none | stops forcing | its result is discarded and the cyclic check is `ctype::cyclic_abbrev`, which has no bound; raised to 400 in a local build, the outputs of the alias chains of F2-4 and F2-9 did not change | not decided |
+| F2-26 | variant_layout.rs:538 `value_shape`, the expansions read for a shape (100) | variant_layout.ml:16-28: the same `fuel` of 100 | `Unstated` | none needed | same |
+| F2-27 | context.rs:5226 `.take(8)`, the frames of a debug backtrace | none | eight frames, printed with `RESCRIPT_STORE_DEBUG_BT` only | none needed: debugging output | same |
+
+Counts: 27 rows; 10 differ (F2-1, F2-2, F2-9, F2-10, F2-11, F2-13, F2-17,
+F2-19, F2-20, F2-22), 8 are the same, 9 are not decided.
+
+### F3 — fixed and open
+
+Fixed, each with a fixture whose expected output is the OCaml compiler's:
+
+- F2-1 and F2-2: the loop runs to its end and computes the immediacy, as
+  `compute_properties_fixpoint`. Fixtures
+  `super_errors/fixtures/variance_fixpoint_chain_*.res`,
+  `immediate_fixpoint_*.res`, `tests/tests/src/variance_fixpoint_chain.res`,
+  `immediate_fixpoint_chain.res`.
+- F2-13: no depth; the visited map ends the walk.
+  `variance_of_a_parameter_nested_100_deep.res`.
+- F2-17: no depth and no thread-local counter.
+  `signature_mismatch_26_modules_deep.res`.
+- F2-20: no depth; the visiting set stops a cycle.
+  `tests/tests/src/record_label_of_a_52_alias_chain.res`.
+- F2-22: no depth. `deprecated_submodule_through_32_module_type_aliases.res`.
+- F2-19: no depth. `super_errors_multi/fixtures/deprecated_submodule_34_components_deep`.
+
+Open, each a task of its own (more than five rows differ, and their fixes are
+the largest):
+
+- F2-9 and F2-10, `expand_head` stops after 20 expansions: the program in the
+  table. OCaml has no cycle guard there either (well-formed declarations
+  cannot expand in a cycle); the fix is on the hottest path of the checker and
+  needs its own cost measurement.
+- F2-11, `unify` refuses past a recursion depth of 2048: the program in the
+  table. Removing the guard needs a stack that holds what OCaml's holds.
