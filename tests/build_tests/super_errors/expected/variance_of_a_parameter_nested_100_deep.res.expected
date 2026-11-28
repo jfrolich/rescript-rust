@@ -1,0 +1,21 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_of_a_parameter_nested_100_deep.res[0m:[2m1:1-827[0m
+
+  [1;31m1[0m [2m│[0m [1;31mtype t<+'a> = A(option<option<option<option<option<option<option<option<[0m
+    [2m│[0m [1;31moption<option<option<option<option<option<option<option<option<option<op[0m
+    [2m│[0m [1;31mtion<option<option<option<option<option<option<option<option<option<opti[0m
+    [2m│[0m [1;31mon<option<option<option<option<option<option<option<option<option<option[0m
+    [2m│[0m [1;31m<option<option<option<option<option<option<option<option<option<option<o[0m
+    [2m│[0m [1;31mption<option<option<option<option<option<option<option<option<option<opt[0m
+    [2m│[0m [1;31mion<option<option<option<option<option<option<option<option<option<optio[0m
+    [2m│[0m [1;31mn<option<option<option<option<option<option<option<option<option<option<[0m
+    [2m│[0m [1;31moption<option<option<option<option<option<option<option<option<option<op[0m
+    [2m│[0m [1;31mtion<option<option<option<option<option<option<option<option<option<'a =[0m
+    [2m│[0m [1;31m> unit>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>[0m
+    [2m│[0m [1;31m>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>)[0m
+  2 [2m│[0m 
+
+  In this definition, expected parameter variances are not satisfied.
+  The 1st type parameter was expected to be covariant,
+  but it is injective contravariant.
