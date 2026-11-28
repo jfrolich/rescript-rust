@@ -10868,7 +10868,7 @@ fn inherit_own_passes_ten_thousand_nodes() {
 /// Reaches the scopes of `instance_scope_at`: n nested instance scopes
 /// and one addition at the outermost level, which looks the scope up
 /// from the innermost outwards (`List.assoc lv env.gadt_instances`,
-/// compiler/ml/env.ml:1325-1329).
+/// compiler/ml/env.ml:1462-1466).
 #[test]
 fn instance_scope_at_walks_ten_thousand_scopes() {
     let run = |n: u32| -> u64 {
@@ -10920,9 +10920,9 @@ fn copy_in_adds_ten_thousand_copies() {
 
 /// PINS A QUADRATIC: `lower` of a tuple of n nodes that are no members,
 /// in a unit whose one scope has n members, asks `instance_level` of
-/// every node it lowers, and that reads every member (`Env.
-/// gadt_instance_level`, compiler/ml/env.ml:1314-1323, from
-/// `update_level`, compiler/ml/ctype.ml:584-589).
+/// every node it lowers, and that reads every member (`Type_set.exists
+/// is_Tlink` in `Env.gadt_instance_level`, compiler/ml/env.ml:1451-1460,
+/// from `update_level`, compiler/ml/ctype.ml:584-589).
 #[test]
 fn lowering_beside_ten_thousand_members_is_quadratic() {
     let run = |n: u32| -> u64 {
