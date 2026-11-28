@@ -3984,6 +3984,255 @@ Push it and wait for review of that commit. Then the bodies, one function
 family a commit, in the order of the signatures in the file.
 ```
 
+**The owed tests (after the twelfth turn).** A verbatim prompt for a
+builder that writes tests and decides nothing. It lists every test the
+seven lists of corrections (8.9, 8.11, 8.12, 8.13), the review of R3q
+(comment 7113469755) and the review of R3j (comment 7239671408) leave
+owed after the twelfth turn. The searches it gives were run on the
+head of the twelfth turn and print what the block after the prompt
+shows.
+
+```text
+TASK: tests only, in compiler-rust/src/tc/r3_tests.rs, for the kernel
+of the new checker (compiler-rust/src/tc). You change NO body, NO
+signature, NO doc comment of built code and NO test that exists; you
+add no #[ignore], no allow, no helper outside r3_tests.rs, and nothing
+in differential.rs. One commit a group below, pushed at once.
+
+THE RULE FOR A TEST THAT FAILS ON TRUNK. Every test below states what
+OCaml does, from the cited lines of compiler/ml (read them with
+`sed -n 'A,Bp' compiler/ml/ctype.ml` before you write the test; a
+range here names the function, and the file decides the lines). If a
+test you were told to write FAILS on trunk: STOP that test. Do not
+change a body to make it pass and do not change the expectation to
+what the kernel answers. Leave the test out of the commit, and report:
+the test as written, the two types (or the shape and n), what the
+kernel answered, what the cited lines say, and the line of the kernel
+that decides. A case test that fails is a finding for the next design
+turn; a step test that fails (more than 11 times the steps from 1,000
+to 10,000) is one too.
+
+THE RULE FOR SEEING A TEST FAIL. For every test you DO commit, break
+the structure it guards in your working copy (the "Remove" sentence),
+see the test fail, restore the file with `git checkout -- <file>`,
+and say in the pull request body what you removed and what the
+failure was. A walk that may not terminate when broken is run only as
+`(ulimit -v 8000000; timeout 180 <test binary> <name>)`. If the test
+still passes with the structure broken, do not commit it: report that
+the guard was not needed or that the shape does not reach it.
+
+A STEP TEST is: build the shape at n = 1,000 and n = 10,000, count
+with `steps::scope(|| ...)`, assert `large <= 11 * small` and that
+`small >= 1_000` (the loop ran), as `enlarging_at_ten_thousand` does.
+Where no "Remove" is given for a step test, see it fail by building
+the shape n squared (n elements of n elements each) and seeing the
+assertion refuse it, then restore.
+
+HELPERS of r3_tests.rs you use (find each with `grep -n "^fn NAME"`):
+var_at, var, constr_at, constr, tuple, arrow, abbreviation, abbreviated,
+declared, obj, nil_at, variant_at (with `Tag`), named_row, univar_at,
+poly_of, package_at, with_supplier, with_checks, two_packages,
+relating, pattern_checker, case_checker, used_at_int, read_row, shape,
+pairs, assert_subtype_left, poly_checker.
+
+GROUP 1. Subtyping and enlarging (relate.rs; review 7239671408).
+ 1a `enlarging_an_arrow_of_ten_thousand_parameters`: step test.
+    Reaches: the parameter loop of the arrow arm of `enlarge_visit`
+    and the parameter loop of the arrow rebuild of `enlarge_leave`.
+    Shape: an arrow A of n parameters, each a closed object `{"a":
+    int}` (`obj` with `nil_at`), as the ONE parameter of an outer
+    arrow (a parameter of a parameter is a positive position, where a
+    closed object is enlarged); `c.enlarge_type(outer)`. Assert that
+    the result is not the input, and the relation. OCaml:
+    `build_subtype`, the arm `Tarrow` (ctype.ml 3438-3454).
+ 1b `enlarging_a_tuple_copies_its_slots_once`: step test. Reaches:
+    the slot copy of `enlarge_leave` for a tuple and for a
+    constructor. Shapes: one tuple of n closed objects; one
+    constructor `declared(c, &upper)` of n covariant parameters, each
+    argument a closed object. OCaml: 3455-3464, 3472-3500.
+ 1c `enlarging_a_named_row_copies_its_name_arguments`: step test and
+    case. Reaches: the copy of name arguments in `enlarge_variant`.
+    Shape: a closed static row with one tag WITHOUT an argument and a
+    name with n arguments (build the `VariantRow` by hand as
+    `variant_at` does, with `name_arguments` of length n). The
+    enlarged row keeps the name and its n arguments are the SAME
+    nodes (`row_name = if c > Unchanged then None else row.row_name`,
+    3528-3536). Then the same row with one tag whose argument is a
+    closed object: the name is dropped. Remove: the loop that copies
+    the arguments (the case fails).
+ 1d `a_trial_of_two_packages_unifies_ten_thousand_pairs`: step test.
+    Reaches: the loop of trial unifications of `subtype_package`.
+    Shape: `package_at` twice with the paths 7 and 8 and n arguments
+    each (variables on the left, nodes `int` on the right), supplier
+    `relating(Mode::Success, Runs::Nothing)`; `c.subtype`. Assert n
+    constraints, no variable linked afterwards (the trial is
+    restored), and the relation. OCaml: 4086-4098. Remove: the
+    `self.restore(token)` after the trial (the variables stay
+    linked).
+ 1e `mcomp_inside_an_expansion_that_unifies_packages`: case. Reaches:
+    `leave_poly` in `mcomp_frames` with a floor raised inside (see
+    `mcomp_after_an_emptying_leaves_the_floor`, which could not reach
+    it). Needs an abbreviation with a CONSTRAINED parameter whose
+    expansion unifies two packages of different paths. If no helper
+    builds a constrained parameter, report that and write nothing.
+
+GROUP 2. The relations (relate.rs; item 6 of the list at the end of
+8.12, and decision 135).
+ 2a `moregen_occur_walks_ten_thousand_nodes`: step test. Reaches: the
+    walk of `moregen_occur` (every shape of
+    `relations_at_ten_thousand` calls it at the generic level, which
+    skips it). Shape: a pattern variable BELOW the generic level that
+    may be instantiated (`inst_nongen` true), against a tuple of n
+    distinct variables above its level; call `c.moregen(true,
+    pattern, subject)` on the two nodes themselves. OCaml:
+    `moregen_occur` (2897-2915).
+ 2b `moregen_row_walks_ten_thousand_common_tags`: step test. Reaches:
+    the common tags of `moregen_row` with `moregen_row_field`. Shape:
+    two open rows of the same n tags, `Tag::Either(false, Some(x_i),
+    false)` on the pattern side and `Tag::Present(Some(int))` on the
+    subject side. OCaml: `moregen_row` (3027-3086).
+ 2c `equal_with_renaming_over_ten_thousand_opened_rows`: a test that
+    PINS A QUADRATIC. `normalize_renaming` scans the renaming after
+    every write of the trail, as `normalize_subst` does (3187-3194).
+    Shape: `equal(true, ...)` of two tuples of n pairs (a variable,
+    then an open row with one `Either` tag), so that a row is opened
+    after each variable was renamed. Assert `large >= 50 * small` and
+    `large <= 110 * small`; correct nothing (the doc comment of
+    `normalize_renaming` says less: the design turn corrects it).
+    Report the two counts.
+ 2d Cases, one test each, for arms no hand-built test reaches. For
+    each: read the arm in `moregen_pair` and `eqtype_pair`, build the
+    two smallest types that reach it, assert what the OCaml arm
+    gives: two packages of one path and different arguments, by
+    `moregeneral` and by `equal`; two polymorphic types of one bound
+    variable each, and of two with the variables swapped in the body;
+    `Reither` against `Reither` in `moregen_row_field` and in
+    `eqtype_row` (constant against constant; one type against one
+    type; constant against typed, a clash); `filter_fields` with
+    `erase` (read the function for the condition).
+ 2e `the_copy_of_moregeneral_copies_the_arguments_of_a_row_name`:
+    case. `c.moregeneral(false, pattern, subject)`, `subject` a named
+    row (`named_row`) whose name has one argument `x`, `pattern` a
+    generic variable: afterwards the pattern's representative is a
+    row whose name argument is NOT the node `x` when `x` is generic
+    and IS `x` when it is not (btype.ml:381-384; a variable that is
+    not generic is itself, subst.ml:134-143).
+
+GROUP 3. GADT instances (unify.rs, expand.rs; item 11 of the list
+"Corrections after the review of the ninth turn").
+ 3a Step tests, each a test of its own, for the loops no shape of
+    `instance_sets_at_ten_thousand` runs wide: the parents of
+    `own_ancestor` (a chain of n traced expansions, then one lookup
+    from the last copy); the nodes of `inherit_own` (one expansion
+    whose body has n nullary constructor nodes); the scopes of
+    `instance_scope_at` (n nested `enter_instance_scope`, one
+    `add_instances` at the outermost level); the additions of
+    `copy_in` (a generalized tuple of n members). And one that PINS A
+    QUADRATIC: one scope of n members asked by `lower` of a tuple of
+    n nodes that are not members (`instance_level` is linear in the
+    members): assert only `large >= 50 * small` and report the two
+    counts.
+ 3b Cases, one test each: an `ExpandMode::Opt` expansion of a member
+    adds no member (`try_expand_head_opt`, 1319-1321); `subst_traced`
+    in `Opt`; a clash inside a traced pair of a pattern unification
+    that was entered without a local constraint, after which `c.gadt
+    & GADT_TRACING` is 0; `own_ancestor` past its first row;
+    `own_ancestor` through a row that `cleanup_abbrev` emptied (state
+    what it answers and assert nothing about right or wrong: item 4
+    of the list of R3s is a design turn's); `inherit_own` on a
+    private entry; `copy_in` with one source that is a member of two
+    scopes; `leave_case` after a failed pattern unification.
+
+GROUP 4. Polymorphic copies (rows.rs; the review of R3q, comment
+7113469755).
+ 4a `a_plain_label_after_a_polymorphic_one_on_one_checker`: case.
+    `instance_label` of a label with a polymorphic type, then of a
+    label without one, on ONE `poly_checker()`: the second copy's
+    mutability cells are its own. Remove: the emptying of the delayed
+    and field pools at the end of `poly_session`.
+ 4b `sep_conflicts_on_a_type_that_meets_its_binder_again`: a step
+    test that MAY FAIL. Shape (from the review): `'a. o`, `o = k2<p,
+    'a>`, `p = 'u. T0`, `T_i = (T_{i+1}, 'u, o)` for i below n, the
+    cycle closed by writing the list slot of `o`; `c.instance_poly`.
+    OCaml's `conflicts` (1023-1025) is one membership test a meeting.
+    If the count is more than 11 times: report it and do not commit
+    the test.
+ 4c Shape 3 of `instance_poly_at_ten_thousand` seen to fail: break
+    what its comment says it guards, report, change nothing.
+
+GROUP 5. Pattern mode (rows.rs, unify.rs; items 6 and 10 of the list
+"Corrections after the review of the eighth turn").
+ 5a `a_met_node_below_shared_tuples_is_entered_once_a_path`: a test
+    that PINS AN EXPONENTIAL at small depths. Shape: `y = k2<a, D0>`,
+    `D_i = (D_{i+1}, D_{i+1})`, `D_n = (y)`, only the second
+    parameter of `k2` constrained; `non_recursive_abbrev`. Assert
+    that the steps at depth 12 are between 3 and 5 times the steps at
+    depth 10. Report the counts.
+ 5b `matching_the_fields_of_a_fixed_row_is_one_step_a_field` (it
+    exists, in rows.rs) seen to fail: break `match_fixed_fields` so
+    that it scans from the start for every field, see the test fail,
+    restore, report. Change nothing.
+
+REPORT, in the pull request body: per test, committed or not, what
+you removed and the failure, or the finding. The count of
+`cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::`
+before (389 passed and 0 ignored at the head of the twelfth turn)
+and after. Run that whole command once, in the background with its
+output in a file; run single tests by name while you work.
+
+SEARCHES to run first:
+ grep -n -E '^\s*(pub(\(super\))? )?fn (enlarge_visit|enlarge_leave|enlarge_variant|subtype_package|moregen_occur|moregen_row|moregen_row_field|normalize_renaming|filter_fields|eqtype_row|own_ancestor|inherit_own|subst_traced|instance_scope_at|instance_level|copy_in|leave_case|poly_begin|poly_session|sep_conflicts|mark_holders|match_fixed_fields|non_recursive_abbrev|occur_pattern)\b' compiler-rust/src/tc/*.rs | sed 's/(.*//'
+ grep -c '#\[test\]' compiler-rust/src/tc/r3_tests.rs
+ grep -n -E '^fn (with_checks|two_packages|relating|case_checker|poly_checker|named_row|declared|abbreviated)\b' compiler-rust/src/tc/r3_tests.rs | sed 's/(.*//'
+```
+
+What the three searches print on the head of the twelfth turn:
+
+```text
+compiler-rust/src/tc/expand.rs:854:    fn own_ancestor
+compiler-rust/src/tc/expand.rs:887:    fn inherit_own
+compiler-rust/src/tc/expand.rs:1201:    fn subst_traced
+compiler-rust/src/tc/relate.rs:636:    fn moregen_occur
+compiler-rust/src/tc/relate.rs:1016:    fn normalize_renaming
+compiler-rust/src/tc/relate.rs:1222:    fn moregen_row
+compiler-rust/src/tc/relate.rs:1323:    fn filter_fields
+compiler-rust/src/tc/relate.rs:1389:    fn moregen_row_field
+compiler-rust/src/tc/relate.rs:1497:    fn eqtype_row
+compiler-rust/src/tc/relate.rs:2686:    fn subtype_package
+compiler-rust/src/tc/relate.rs:2964:    fn enlarge_visit
+compiler-rust/src/tc/relate.rs:3142:    fn enlarge_leave
+compiler-rust/src/tc/relate.rs:3290:    fn enlarge_variant
+compiler-rust/src/tc/rows.rs:2889:    fn match_fixed_fields
+compiler-rust/src/tc/rows.rs:4291:    pub fn non_recursive_abbrev
+compiler-rust/src/tc/rows.rs:4895:    fn poly_begin
+compiler-rust/src/tc/rows.rs:4971:    fn mark_holders
+compiler-rust/src/tc/rows.rs:5134:    fn sep_conflicts
+compiler-rust/src/tc/rows.rs:5499:    fn poly_session
+compiler-rust/src/tc/unify.rs:1249:    fn occur_pattern
+compiler-rust/src/tc/unify.rs:1982:    pub fn leave_case
+compiler-rust/src/tc/unify.rs:2007:    pub fn instance_level
+compiler-rust/src/tc/unify.rs:2033:    fn instance_scope_at
+compiler-rust/src/tc/unify.rs:2158:    pub fn copy_in
+172
+3456:fn named_row
+5913:fn poly_checker
+6655:fn case_checker
+7973:fn declared
+7983:fn abbreviated
+9284:fn relating
+9833:fn with_checks
+9838:fn two_packages
+```
+
+Not in the prompt, because each needs a decision first: the hand-built
+cases of items 2 to 5 of the list of R3s, of items 7 to 10 of the
+ninth turn's list and of items 5, 7, 8 and 9 of the eighth turn's
+list (each says "a case, or the reason none exists": the reason is a
+design turn's to give); `Op::InstancePoly` and the harness of
+subtyping (`differential.rs` has its own builder); the copy with
+`partial` (decision 133).
+
+
 ### 8.5 Open questions
 
 1. **The occurrence walk per structure pair makes unification of deep
@@ -6740,6 +6989,282 @@ its bodies are made; the prototype is posted again against the
 corrected skeleton; fourteen tests of R3j are ignored and all passed
 against it.
 
+**The twelfth turn** (trunk `2f33ac3d1`) designs no slice: it closes
+what the reviews of the kernel's slices left owed, in the lists at the
+end of 8.9, 8.11, 8.12 and 8.13. Its decisions are numbered on from
+129; each names the list item it closes. The line numbers were read
+from `compiler/ml/ctype.ml` with `sed` when they were written. Source
+programs were put to a `bsc` built from this tree with `dune build`
+(`_build/default/compiler/bsc/rescript_compiler_main.exe -nostdlib
+-nopervasives -bs-no-builtin-ppx -color never`).
+
+129. **The supplier of package declarations is shared, not taken
+     out** (item 3 of the eleventh turn's list). OCaml's
+     `!package_subtype` is one global reference (2115); every
+     `unify_package` reads it, the one an inclusion check reaches
+     too, and two packages of one path never ask it
+     (`eq_package_path`, 2110-2112, the first operand of the `||` at
+     2177). The kernel took its `Box<dyn PackageDecls>` out of
+     `Checker::packages` to hand the supplier `&mut Checker`, so a
+     walk the supplier started found `None` and refused every pair of
+     packages.
+     - *The form.* `Checker::packages` is `Option<Rc<dyn
+       PackageDecls>>` and the three methods that are handed the
+       checker (`complete`, `compatible`, `subtype`) take `&self`. A
+       call clones the handle (one non-atomic increment and one
+       decrement a pair of PACKAGES, in the three cold functions
+       `unify_package`, `package_end`, `subtype_package`), calls, and
+       drops it; nothing is taken out and nothing is put back, so
+       there is no state between "out" and "back" for an inner walk
+       to see. A supplier that keeps state of its own (a cache of
+       normalized paths) holds it behind a `Cell` or `RefCell` that
+       it does not hold across a call into the checker; the two
+       suppliers of the tests record their calls that way.
+     - *Rejected:* a shelf like `related_shelf` (the supplier is one
+       object, there is nothing to shelve); a raw pointer (no new
+       `unsafe`); passing the supplier down every walk as a parameter
+       (a word in every frame loop of unification for a structure
+       only a pair of packages reads).
+     - *What a unification that meets no package pays:* nothing. The
+       field is the same 16 bytes (`Option<Box<dyn _>>` and
+       `Option<Rc<dyn _>>` are both a fat pointer with a niche), it is
+       read only in the three cold functions, and `Checker` was not
+       `Send` before (the trait has no such bound).
+     - *What bounds the nesting.* Nothing in the kernel, as nothing
+       in `ctype.ml`: a check of `(p1, p2)` that unifies two packages
+       of the different paths `(q1, q2)` asks the supplier about
+       them, inside. The depth is the supplier's: `Includemod.modtypes`
+       walks two signatures, and a signature can name a package of
+       another module type only when that one is in scope, which a
+       plain `module type` is not in its own body (program `rec0`:
+       "Unbound module type S"). Program `nest` (two levels) is
+       accepted. Through RECURSIVE MODULES two module types can name
+       each other, and there OCaml does not end: program `rec1` ran
+       60 seconds and 1.8 GB without an answer (the declarations
+       alone, `rec2`, and one of the two package types alone, `rec3`,
+       compile at once). So the kernel adds no bound of its own and
+       the tests' chain ends because the supplier's plan does; what
+       R5's supplier does for `rec1` (follow OCaml into the loop, or
+       refuse at a depth) is R5's decision and an open question of
+       this turn: a depth limit refuses a program OCaml never
+       answers, which no accepted program can tell.
+     - Each level of nesting holds, in the kernel: the frames of its
+       walk above the length it found, and one clone of the handle.
+     - Tests: `a_walk_the_supplier_starts_finds_the_supplier` (the
+       test of 8.13: by `unify`, `equal` and `moregeneral`, two
+       packages of one path and of two) and
+       `nested_inclusion_checks_end_with_the_supplier` (a chain of
+       four checks, and the trial of `subtype`). Both seen to fail
+       with the supplier taken out for the three calls.
+
+     ```text
+     rec0   module type S = { let x: module(S) }
+            Unbound module type S                               (exit 2)
+     nest   module type A = { type t  let v: t }   module type B = the same
+            module type S = { let x: module(A) }   module type T = { let x: module(B) }
+            let f = (a: module(S)): module(T) => a
+            accepted                                            (exit 0)
+     rec1   module rec M: { module type S = { let x: module(N.S) } } = M
+            and N: { module type S = { let x: module(M.S) } } = N
+            let f = (a: module(M.S)): module(N.S) => a
+            no answer in 60 s; 1.8 GB resident when stopped     (timeout)
+     rec2   rec1 without its last line          accepted        (exit 0)
+     rec3   rec1 with  let f = (a: module(M.S)) => a   accepted (exit 0)
+     ```
+
+130. **The tests of the scopes' floor and of the supplier's relations;
+     no body changed** (item 4 of the eleventh turn's list, and the
+     two shapes review 7239671408 named). Ten tests, each run
+     against the body with its guard taken out; nine fail there and one
+     is recorded as not having a guard of its own.
+
+     | Test | What it shows | Removed to see it fail |
+     |---|---|---|
+     | `a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope` | `enter_poly` (1655-1669) computes `known_univars` and the family from the list as it is: two hand-built witnesses, each a universal variable bound by two polymorphic nodes | `enter_poly` marking from scope 0 (first witness refused); `univars_escape` reading from scope 0 (second refused) |
+     | `an_inclusion_check_that_runs_moregeneral` | the entry of `moregen` empties the scopes (3089) and has a table of its own (3115): PkgNoCstr and VarFirst of 8.13 as coercions and as unifications; the outer table of an `equal` is the same set after the check | `empty_scopes` in `moregen` (the constraint is under scope 0); `enter_relation` and `leave_relation` in `moregen` (the outer table is emptied) |
+     | `the_leave_of_an_inner_polymorphic_type_puts_the_floor_back` | `SubKind::Leave` writes the floor its entry found (1675): a second trial inside a second inner type | the store of the floor in the `Leave` arm (the floor is 2 when the walk ends) |
+     | `the_outer_renaming_is_normalized_after_an_inner_relation` | `unshelve_related` puts back the LIST and the trail length: a variable of the outer renaming linked inside the check, before an inner `equal` with renaming (`normalize_subst`, 3187-3194) | the store of `renaming_trail` (`false` for `true`); the outer list (`true` for `false`) |
+     | `forcing_assigns_the_scopes_again_for_each_constraint` | `force_subtype` writes the floor before each constraint (`unify_pairs`, 2769-2771): the first constraint's unification runs a check that empties | the store inside the loop (the second constraint is refused) |
+     | `matches_with_a_scope_open_reads_no_scope` | `matches` empties before its unification (3163-3174 by 2773) | `empty_scopes` in `matches` (`true` for `false`) |
+     | `an_attempt_that_fails_after_an_emptying_puts_the_floor_back` | `recover` leaves the scopes of a failed attempt with the floor (1677-1679): the next attempt pairs its universal variables | `leave_scopes` in `recover` (the floor is 1 above no scope) |
+     | `mcomp_after_an_emptying_leaves_the_floor` | `mcomp` (1960-1962) enters and leaves above the floor it finds, on both answers | NOT a guard of its own: nothing `mcomp` calls raises the floor, so `leave_poly` there writes the value it read. Without `leave_scopes` the `debug_assert_eq!` of `mcomp` fails. The floor can move inside `mcomp` only through an expansion that unifies two packages; that test is owed (8.4, "The owed tests") |
+     | `rows_that_end_in_universal_variables_and_raise_exit` | the two ends are walked before the tags (4195-4209) and the common tags are met last label first (`merge_rf`, 374): three witnesses | `&& !univars` in the `walked == 0` exit of `subtype_row` (a second constraint `(u, v)`) |
+     | `an_enlarged_row_takes_the_results_of_its_typed_tags` | the count of typed tags at the leave is the count of the visit | counting every present tag (the subtraction overflows) |
+
+     Two things the tests decided:
+     - *The count of `enlarge_variant` needs no check.* The first pass
+       of the review of R3j asked what happens "if a child walk
+       changed the row between visit and leave". A row that is
+       enlarged is static (3503: `not (static_row row)` leaves it
+       alone), so each of its tags is `Rpresent` or dropped by
+       `filter_row_fields false`; the only writes to a tag are
+       `set_row_field` on the reference of an `Reither`
+       (btype.ml:742-744), which an `Rpresent` tag does not have. No
+       walk moves the count, an expansion that unifies included.
+     - *My first expectation of the third witness of the row test was
+       wrong, and the kernel right:* with the argument on `#A` and the
+       mismatch on `#B`, `#B` is met FIRST and nothing of `#A` is
+       walked. The test has both orders.
+
+131. **The two lowerings under tracing are built** (item 6 of the ninth
+     turn's list, first place). While GADT instances are traced OCaml
+     lowers, before the walk that would otherwise expand it higher up:
+     in `unify_fields` the left type of each common field to the level
+     of the row variable both lists end in (`if !(trace_gadt_instances
+     ()) then update_level !env va.level f1.f_typ`, 2486), and in
+     `set_more` the whole row that is about to gain tags to the level
+     of its own row variable (`update_level !env rm.level (newgenty
+     (Tvariant row))`, 2606-2607). The kernel did neither and ACCEPTED
+     the kernel's forms of `{"f": y} === o` with `o: {.."f": int}` and
+     of `#A(y) === v` with `v: [> #A(int)]` (fixtures
+     `gadt_instance_row_object_open_left` and
+     `gadt_instance_row_variant_open_left`; CHECKER_DEPARTURES A1,
+     "Third part", p01 and p02, which cites the two lines by their
+     numbers before the renumbering, 2490 and 2611).
+     - *`unify_fields`.* `va.level` is read when the field is reached,
+       after the two rests were unified (2480-2481), and off the node
+       `va` itself, which may be a link by then: `link_type` leaves the
+       level (`Graph::link` keeps it too). So the frame of a common
+       field carries `va`: `extra` holds the two `open` bits and, under
+       tracing, the handle plus one above them (a handle is below `1 <<
+       30`, `Graph::push`). The frames are pushed before `make_rowvar`
+       runs, so under tracing one pass writes the `common` frames;
+       `unify_field` compares the `extra` it has loaded with 3 and
+       calls `lower_traced_field`, cold. Whether tracing is on is read
+       ONCE, in `unify_fields`: OCaml reads the flag at each field, and
+       between the call and a field only a NESTED `unify` can turn it
+       on, which puts it back when it returns (`reset_trace_gadt_instances`,
+       2271), in the kernel a `FrameKind::Untrace` frame above the next
+       field's frame.
+     - *The clash of that lowering* is raised inside the `try` of the
+       field (2485-2487) and outside the `unify` of the two types: it
+       has the pair of the two fields and no pair of the two types
+       (`Err([NONE, NONE])` above the `FieldEnd` frame).
+     - *`set_more`.* The lowering goes through a NEW generic node of
+       the same row, so the row's own node keeps its level and its
+       name (`update_level` writes the node it is handed, 615-623). In
+       the kernel that node is the descriptor of the row's outermost
+       node pushed again at the generic level: it shares the descriptor
+       row and the slots, and `lower_row_name` writes only the node it
+       is given. `set_more` gets that descriptor as a new parameter
+       `top` (signature changed).
+     - *The other four level updates of the table of "Third part"*
+       (2614, 2699, 2710, 2717 today) are not conditional on tracing
+       and were already `Checker::lower`, which asks the sets once a
+       member exists.
+     - *Cost for a unit without a local constraint:* one load of the
+       byte `Checker::gadt` and one branch a call of `unify_fields` and
+       a call of `set_more` (two a pair of rows), and one compare of a
+       loaded word a common field. Under tracing: one store a common
+       field, 16 bytes a `set_more`, and the lowerings.
+     - Tests: `a_field_is_lowered_to_the_row_variable_under_tracing`,
+       `a_row_is_lowered_to_its_row_variable_under_tracing` (each seen
+       to be ACCEPTED with its lowering taken out) and the step test
+       `the_lowerings_under_tracing_at_ten_thousand` (seen to fail
+       with the pass of `unify_fields` taken out).
+
+132. **`bind_leaf` asks the sets before it lowers a variable** (item 6
+     of the ninth turn's list, second place). `unify1_var` (2216-2225)
+     links and then runs `update_level env t1.level t2`, whose first
+     test is the set of `t2` (587-589), whatever `t2` is; a variable is
+     a member when it is the expansion of a member (`Env.add_gadt_instances
+     env lv [ty; ty']`, 1227, for an abbreviation of its parameter) or
+     was added by unify2 (2297-2298). `bind_leaf` wrote the level
+     without asking. Now, inside the branch that writes (the target is
+     above the variable), one load of `Checker::gadt` and one branch:
+     with a member the lowering is `bind_member_leaf`, cold, which is
+     `Checker::lower` and the variable's descriptor put back on a
+     refusal (`t1.desc <- d1`, 2224). `bind_leaf` returns a `Result`
+     (signature changed; its two call sites return it). Nothing is
+     paid where no level is written, and with no member one load and
+     one not-taken branch where one is.
+     - The membership is asked after the link, as OCaml does: a set
+       that holds the bound variable holds the target by then.
+     - Which side is bound decides: `v` (a member, above) against `w`
+       binds `v` and lowers nothing; OCaml accepts and so does the
+       kernel, with a member whose representative is below its set's
+       level afterwards. My first form of the test expected a refusal
+       in both orders; 2242-2243 say otherwise.
+     - Test: `a_member_that_is_a_variable_is_not_lowered_below_its_set`,
+       seen to be ACCEPTED with the test of `gadt` taken out. No source
+       program: none was looked for in this turn.
+
+133. **The copy with `partial` does not exist in the kernel; it is a
+     slice of its own, still owed** (item 6 of the ninth turn's list,
+     third place). Read in the file: `instance ?partial env sch`
+     (879-887) is called twice, in `type_function` (typecore.ml:4065)
+     and in `type_cases` (4848), with `Some false` when the patterns have a polymorphic
+     variant to erase and `None` otherwise), and passes `Some
+     (compute_univars sch, keep)` to `copy`. With it (744-767, 832-869):
+     - a node that is NOT generic and has no free universal variable
+       is not copied: it becomes a NEW VARIABLE, at its own level when
+       `keep` and at the current level otherwise (754-763);
+     - a node that is not generic and HAS a free universal variable is
+       copied like a generic one, and its copy joins the set of the
+       source when the environment has a local constraint (770-774):
+       the "copied member joining" of the item;
+     - a closed row that is not fixed, has no free universal variable
+       and has an `Reither` tag is OPENED: its `Reither` tags dropped,
+       a new row variable, no name (832-864), for `Some (_, false)`
+       only;
+     - an object is copied through its field list (`Tobject ty1 when
+       partial <> None -> Tobject (copy ty1)`, 869), not through
+       `copy_type_desc`.
+     The kernel has `copy`, `copy_in` and `instance_poly` and nothing
+     that takes `partial`; no body ACCEPTS wrongly today because no
+     body does this at all. It needs: the freeness of universal
+     variables a node (R3q has it for `instance_poly`: the holders),
+     the three arms above, the join. That is a design with a skeleton,
+     which this turn may not make; it must exist before R5b types a
+     `switch` (the two call sites are the scrutinee's type). `State:`
+     owed to the next design turn, with these lines as its start.
+
+134. **`moregen` reads no current level** (item 7 of the tenth turn's
+     list, its last part). The item said `build_variant` makes the
+     extension of `moregen_row` at the current level where OCaml uses
+     `newgenty` (3048-3050), and asked for `moregen` to be private or
+     to state a precondition. Read in the code as it is on trunk:
+     `Checker::build_variant` pushes its node with `level: GENERIC`,
+     and no line of the bodies of `moregen` and `equal` in `relate.rs`
+     reads `Graph::level` or makes a variable (`awk 'NR>=400 &&
+     NR<=1640 && /g\.level|fresh_var|instance_poly|\.copy\(/'
+     compiler-rust/src/tc/relate.rs` prints nothing); the expansions
+     they call make their nodes at the level of the node expanded
+     (`subst` sets `current_level` to it, 1113-1117). OCaml's only
+     caller of the inner `moregen` is `moregeneral`, which sets the
+     generic level first (3100-3111). So `moregen` at another level
+     answers the same; it stays public and nothing is built.
+
+135. **What the twelfth turn did not reach.** The turn spent its time
+     on A1 to A3 (decisions 129 to 133) and decided one part of A4
+     (134). Not looked at beyond reading the item, and still owed as
+     their lists say: the other four parts of item 7 of the tenth
+     turn's list; A5 (the walks that hold a generation of
+     `Checker::marks` across an expansion, the last item of the list
+     of R3s); A6 (the expansion of a failed trace, item 5 of the ninth
+     turn's list); group B; group C (`valgrind --version` answers
+     "command not found" in the turn's sandbox: no figure was taken). Read on the
+     way and recorded here because a later turn starts from them:
+     - *A4, `has_fixed_row`.* `Subst.typexp` replaces a variant whose
+       row ends in a constructor of the form `M.t#row` by the
+       constructor `M.t` (subst.ml:152-166: `has_fixed_row = (not
+       (is_Tconstr ty)) && is_constr_row ~allow_ident:false tm`). The
+       kernel's `duplicate_type` copies the variant. Deciding it needs
+       the table of types to say that a type is the row type of
+       another, which only R5a's declarations can write; the kernel
+       side is one arm in `duplicate_type` once that flag exists.
+     - *A4, the arguments of a row's name.* `copy_row` copies them for
+       both copies (`Some (path, tl) -> Some (path, List.map f tl)`,
+       btype.ml:381-384), and `Subst` then keeps the copied list
+       (subst.ml:215-222). Whether `Graph::copy` does is a test of two
+       lines on `moregeneral` of a named row; it is in the prompt of
+       owed tests (8.4).
+     - *A3, a level update not named by the item:* `unify_univars`
+       lowers the right variable by a plain write where OCaml calls
+       `update_level !env t1.level t2` (2246); a universal variable
+       that is a member of a set is the same shape as decision 132.
+       No case was built.
+
 
 ### 8.7 The hot paths of unification (K2)
 
@@ -8687,8 +9212,16 @@ designed differs from OCaml, where one is known.
    are not generic too, each copied member joining. None may be open
    when the new checker is first allowed to accept a unit with a
    local constraint (the gate of R5c).
-   State: still owed, to the next design turn; the tenth turn ended
-   in R3i (decision 118) and did not look at it.
+   State: the first two places are closed in the twelfth turn: the
+   lowerings under tracing are built (decision 131; tests
+   `a_field_is_lowered_to_the_row_variable_under_tracing`,
+   `a_row_is_lowered_to_its_row_variable_under_tracing`,
+   `the_lowerings_under_tracing_at_ten_thousand`) and `bind_leaf`
+   asks the sets (decision 132; test
+   `a_member_that_is_a_variable_is_not_lowered_below_its_set`). The
+   third is STILL OWED: the kernel has no copy with `partial` at all
+   (decision 133 says what OCaml's does, from the file); it is a
+   design with a skeleton, due before R5b types a `switch`.
 7. OWED, decision 109, the chain through a parent with arguments:
    the kernel makes a node where OCaml links, and `has_own_expansion`
    reads false where `has_cached_expansion` reads through `Mlink`
@@ -9113,6 +9646,12 @@ beside its OCaml function, then the final review).
    the next relation's clear finds no entry; whether a clear of an
    empty table that one large relation grew still writes its control
    bytes is not measured. Still owed.
+   `State` after the twelfth turn: one part is decided, nothing to
+   build (decision 134: `moregen` reads no current level;
+   `build_variant` makes its node generic). The other four parts are
+   still owed; decision 135 records what was read of two of them
+   (`has_fixed_row` needs a flag R5a writes; the name arguments are a
+   test in "The owed tests" of 8.4).
 8. Checked in the review beyond the turn's runs: the five source
    programs of this section and thirteen more (open and closed rows in
    both directions, open and closed objects, a weak variable against
@@ -9372,7 +9911,7 @@ through an expansion, `unify` on the checker it is handed.
 | `Checker::related` | an outer relation: its pairs | cleared and filled at the entry of a relation | corrected: `enter_relation` shelves the outer table (decision 128); `a_relation_inside_a_relation_has_a_table_of_its_own` |
 | `Checker::subtyped` | `subtype_frames` | nothing: no relation and no unification reads it | corrected (it was `related`); `the_pairs_of_a_coercion_are_not_those_of_a_relation_run_inside_it` |
 | the renaming of `equal`: `renaming`, `renaming_generation`, `renamed`, `renaming_trail` | an outer `equal` with renaming | an inner `equal` with renaming takes a new generation, clears `renamed` and moves the trail | corrected: the list and the trail are shelved with the table, and the outer rows are written again under a new generation (decision 128); `an_inclusion_check_that_runs_a_relation_empties_the_scopes` (`Includecore` calls `Ctype.equal env true`, includecore.ml:92-157) |
-| `Checker::packages` | taken OUT for each of the three calls, so that the supplier can be handed the checker | an inner walk that meets two packages finds no supplier and refuses the pair (`unify_package`: `Err`), also a pair of one path, where OCaml accepts equal paths (2177) and recurses for the others | **OWED**, in built code of R3g (`unify_package`, `package_end`). The test: a check that runs `c.unify` of two packages of two module types answers `Err` with a supplier that says they are compatible |
+| `Checker::packages` | a clone of the handle, for each of the three calls; the field is not touched | an inner walk that meets two packages clones the handle too and asks the same supplier, as OCaml reads the one `!package_subtype` (2178-2179); two packages of one path ask nothing (2177) | corrected in the twelfth turn (decision 129): it was taken OUT for the call and an inner walk refused every pair of packages; `a_walk_the_supplier_starts_finds_the_supplier`, `nested_inclusion_checks_end_with_the_supplier` |
 | `Checker::rigid_vars` | `matches`, across its unification | nothing: only `matches` and `subtype_poly` use it, and no inclusion check calls either | holds |
 | `Checker::frames` | every walk, below the length an inner call finds | pushed and cut above that length | holds |
 | `Checker::saved`, `Checker::trace` | a unification: the pairs for its links, the trace it is building | cut back to the length the inner call found | holds |
@@ -9774,6 +10313,13 @@ as the fourteen programs of "The scopes after an inclusion check").
    refuses every pair of packages, equal paths included (decision
    128). A form in which an inner walk finds the supplier, with the
    test of 8.13 and one for two packages of one path.
+   `State:` closed in the twelfth turn (decision 129): the supplier
+   is a shared handle (`Rc`) whose methods take `&self`; tests
+   `a_walk_the_supplier_starts_finds_the_supplier` and
+   `nested_inclusion_checks_end_with_the_supplier`. The nesting is
+   bounded by the supplier, as OCaml's is by `Includemod`; OCaml does
+   not end on two module types of recursive modules that name each
+   other (program `rec1` of decision 129), which R5 decides.
 4. OWED, tests, each seen to fail without what it guards: a second
    polymorphic type entered INSIDE an emptied body that holds a known
    variable (`enter_poly` and `univars_escape` read from the floor);
@@ -9784,6 +10330,13 @@ as the fourteen programs of "The scopes after an inclusion check").
    inner relation); `force_subtype` with two constraints under
    different scopes; `recover` and `mcomp` after an emptying;
    `matches` with a scope open.
+   `State:` closed in the twelfth turn (decision 130): eight tests
+   for the seven shapes and two for the shapes review 7239671408
+   named, no body changed; the table of decision 130 says what was
+   removed to see each fail. One is left: `mcomp` has no guard of its
+   own to remove, and the shape that would need one (an expansion
+   inside `mcomp` that unifies two packages) is in the prompt "The
+   owed tests" of 8.4.
 5. OWED, cost: the five unification figures of `tc_kernel` before and
    after the floor (the builder of R3j reports them where its sandbox
    can measure; otherwise at R5c); `unshelve_related` writes again
@@ -9836,6 +10389,81 @@ as the fourteen programs of "The scopes after an inclusion check").
     reviewer through a compiler built from trunk and through today's
     Rust checker, which accepted all fourteen before pull request
     405).
+
+**Corrections after the review of the twelfth turn** (pull request 418:
+first pass 7241536735; the turn closed A1, A2 and two of the three
+places of A3 and said so).
+
+1. Made, in the reviewer's commit: decision 133 named `type_cases` for
+   both callers of the copy with `partial`; the one at typecore.ml:4065
+   is in `type_function`. `moregen_occur` is 2897-2915 (the prompt of
+   the owed tests, 2a). The call `!package_subtype` of the subtyping
+   trial is at ctype.ml:4092 (two doc comments said 4089, where the
+   snapshot is taken).
+2. Accepted: decisions 129 to 134; `#[cold] #[inline(never)]` on
+   `lower_traced_field`, `lower_traced_row` and `bind_member_leaf`;
+   the 16-byte `top` that `set_more` takes by value (two calls a pair
+   of rows; not in the cost sentence of the pull request, in the doc
+   comment as "one load of `Checker::gadt` a call"); tracing read once
+   in `unify_fields` (the first pass followed every writer of the
+   tracing bit: each puts its value back before the next field's frame
+   pops). Decision 129's question on nested inclusion checks: the
+   program `rec1` put to a released compiler by the reviewer ends
+   after seven seconds with `Fatal error: exception Stack overflow`
+   at two gigabytes. OCaml crashes there, so there is no reference:
+   the supplier of R5 refuses at a depth and the kernel has no bound.
+3. OWED, built code, before the gate of R5c: `unify_univars` lowers
+   the right universal variable by a plain write where OCaml calls
+   `update_level !env t1.level t2` (ctype.ml:2246). A universal
+   variable that is a member of an instance set is the shape decision
+   132 corrects for `bind_leaf`: a case first, then the same load and
+   branch.
+4. OWED, a slice with a skeleton, before R5b types the cases of a
+   function or of a `switch`: the copy with `partial` (decision 133).
+   Its design says which of the four arms the copy with the
+   environment (`copy_in`, decision 107) already does: the join at
+   ctype.ml:770-774 runs for every copied node under local
+   constraints, with or without `partial`.
+5. Known, one more caller: `lower_traced_row` lowers through
+   `Checker::lower`, which in a unit without a scoped type is
+   `Graph::lower`, and that writes the level of the inner nodes of a
+   chain where `iter_row` hands none of them to `update_level`
+   (decision 89 records it). Tracing without a scoped type is
+   reachable (an existential sets the local-constraint bit and counts
+   no scoped type). Still owed from decision 89: a case in which a
+   holder of an inner node reads its level (a generalization or a
+   lowering through the row variable `set_more` linked to it), or the
+   reason none exists.
+6. OWED, an assertion: the `Field` frame packs the row variable's
+   handle plus one above two bits. `Graph::push` asserts the length
+   BEFORE the push, so the largest handle is `(1 << 30) - 1` and its
+   packed form is zero, which reads as "no tracing". A debug assertion
+   where the frame is packed, or the bound of `push` one lower.
+7. OWED, tests: `the_lowerings_under_tracing_at_ten_thousand` does not
+   assert that the small shape runs its loop 1,000 times. For two of
+   the ten tests of decision 130 (the renaming test and the exit of
+   `subtype_row` with nothing walked) the review could not tell from
+   the test alone that the removed guard changes an asserted value;
+   they stand on the turn's statement that each was seen to fail. In
+   the explaining mode the order of the pair of an escaping node
+   against the pair of the two fields was not read.
+8. The prompt of the owed tests (8.4) is issued for the tests whose
+   shape, assertion and removal it gives: 1a to 1d, 2a, 2b, 2e, 3a,
+   4a, 4b, 4c, 5b. It is NOT issued for 1e, 2c, 2d, 3b and 5a, which
+   leave an expected value or a bound to the builder: the next design
+   turn gives each or drops it. Not in the prompt at all: item 2 of
+   the review of R3q (`mark_holders` against `add_univar`) and the
+   step tests of its item 3 beyond 4a and 4c.
+9. Still owed from the turn itself, to the thirteenth: the rest of A4
+   (`has_fixed_row` in `duplicate_type`, the memo slot and the name
+   arguments of `Graph::copy`, the level `rigidify` links at, the
+   clear of `Checker::related`), A5 (marks held across an expansion
+   with a constrained parameter), A6 (the expansion of a failed
+   trace), group B, and the figures of group C.
+10. Not rerun in the review: the tests on a host; the programs `rec0`,
+    `nest` and `rec3` (`rec1` and `rec2` were); no source program was
+    run for the two lowerings (the fixtures of pull request 385 are
+    the programs, the tests are the kernel's forms of them).
 
 ## 9. R4 as designed
 

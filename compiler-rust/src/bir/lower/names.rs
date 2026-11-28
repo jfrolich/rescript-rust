@@ -691,42 +691,74 @@ pub(crate) struct Program<'a> {
     pub(crate) raw: &'a [Name],
 }
 
-/// One level of the replay's walk over statement lists.
+/// One open list of the replay's walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Frame {
-    /// The statement whose children are being read.
-    statement: NodeId,
-    /// The next child list or literal to read.
+struct Frame<L> {
+    /// The list, taken out of its statement or literal.
+    list: L,
+    /// The next statement of the list to take.
     at: u32,
     /// The scope row to leave when the frame is done, or `ScopeId::NONE`.
     leave: u32,
 }
 
+/// A statement taken out of its list whose function literals and lists
+/// are being walked: the literals first (`literals` of them from `first`
+/// in `Scratch::literals`), then its `bodies` lists.
+struct Held<S> {
+    statement: S,
+    kind: Kind,
+    /// Literals and bodies opened so far.
+    next: u32,
+    first: u32,
+    literals: u32,
+    bodies: u32,
+}
+
 /// Storage the replay reuses between units.
-#[derive(Default)]
-pub(crate) struct Scratch {
-    /// Dense by NodeId, sized to the arena at each replay. For a statement:
-    /// the first of its function literals (a row) plus one. For an
-    /// expression on the way from a literal to its statement: the statement
-    /// plus one.
+pub(crate) struct Scratch<B: JsStmt> {
+    frames: Vec<Frame<B::L>>,
+    /// The statements whose lists are open, innermost last.
+    held: Vec<Held<B::S>>,
+    /// The statements taken from the open lists, waiting for their list to
+    /// be rebuilt (`JsStmt::list`).
+    staged: Vec<B::S>,
+    /// The rows of the function literals of the held statements, in the
+    /// order the prelude chained them.
+    literals: Vec<u32>,
+    /// By statement id: the first row attached to the statement, plus one;
+    /// by the id of an expression above a literal: its statement, plus one.
     marks: Vec<u32>,
-    /// The next literal of the same statement, plus one. Dense by row.
+    /// By row: the next row attached to the same statement, plus one.
     next: Vec<u32>,
-    frames: Vec<Frame>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
     spelling: String,
+}
+impl<B: JsStmt> Default for Scratch<B> {
+    /// Empty vectors. Cost: O(1), no allocation.
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            held: Vec::new(),
+            staged: Vec::new(),
+            literals: Vec::new(),
+            marks: Vec::new(),
+            next: Vec::new(),
+            reservation: Vec::new(),
+            spelling: String::new(),
+        }
+    }
 }
 
 /// The replay's storage, kept in the lowering's state beside its other
 /// pools: the naming tables, the walk's scratch, and the program's import
 /// and reservation lists. A second replay with the same storage allocates
 /// nothing.
-#[derive(Default)]
-pub(crate) struct Storage {
+pub(crate) struct Storage<B: JsStmt> {
     pub(crate) tables: Tables,
-    pub(crate) scratch: Scratch,
+    pub(crate) scratch: Scratch<B>,
     /// The imports the program names, in the order of the module list.
     pub(crate) imports: Vec<ImportId>,
     /// The reservations of export coercion as subjects, pushed where the
@@ -734,20 +766,26 @@ pub(crate) struct Storage {
     /// instead of a list of variables and a list built from it.
     pub(crate) reservations: Vec<Subject>,
 }
-impl Storage {
+impl<B: JsStmt> Default for Storage<B> {
+    /// Empty tables and vectors. Cost: O(1), no allocation.
+    fn default() -> Self {
+        Self { tables: Tables::default(), scratch: Scratch::default(), imports: Vec::new(), reservations: Vec::new() }
+    }
+}
+impl<B: JsStmt> Storage<B> {
     /// Size the storage for the unit in `bir`, once, before `replay`: every
     /// vector whose length the unit bounds gets that length, so a fresh
     /// storage costs a number of allocations that does not grow with the
     /// unit (LOWERING_ALLOCATION_SCALING.md lists them). The bounds: one
-    /// mark per node, one chain link and at most one level per row, a
-    /// reservation no longer than the longest free list and its binder,
-    /// one list entry per import (the reservations of export coercion are
-    /// pushed where the coercion makes them, `State::reserve_name`);
-    /// for the tables (`Tables::size`) one group and one visible name
-    /// per slot, and one saved row per entry of an environment on the
-    /// stack or name first assigned in a scope (at most the free entries
-    /// of the unit, one binder per row and one name per slot). Cost: one step per row (the longest free list); no step per
-    /// node, variable or entry.
+    /// staged statement per node, one literal per row, a reservation no
+    /// longer than the longest free list and its binder, one list entry per
+    /// import (the reservations of export coercion are pushed where the
+    /// coercion makes them, `State::reserve_name`); for the tables
+    /// (`Tables::size`) one group and one visible name per slot, and one
+    /// saved row per entry of an environment on the stack or name first
+    /// assigned in a scope (at most the free entries of the unit, one
+    /// binder per row and one name per slot). Cost: one step per row (the
+    /// longest free list); no step per node, variable or entry.
     pub(crate) fn reserve(&mut self, bir: &Bir) {
         let log = &bir.js_scope.as_ref().expect("lowering scope").names;
         let (rows, imports) = (log.rows.len(), bir.pools.j_modules.len());
@@ -755,6 +793,8 @@ impl Storage {
         let scratch = &mut self.scratch;
         scratch.marks.reserve_exact(bir.nodes.len().saturating_sub(scratch.marks.len()));
         scratch.next.reserve_exact(rows.saturating_sub(scratch.next.len()));
+        scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
+        scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
         self.imports.reserve_exact(imports.saturating_sub(self.imports.len()));
         let slots = bir.vars.len() + imports;
@@ -767,7 +807,7 @@ impl Storage {
 pub(crate) struct Replayed {
     /// Statements read, one step each.
     pub(crate) statements: usize,
-    /// Scope rows read, one step each (a released literal included).
+    /// Scope rows read, one step each.
     pub(crate) scopes: usize,
     /// Free entries and binders reserved, one step each.
     pub(crate) reserved: usize,
@@ -777,6 +817,9 @@ pub(crate) struct Replayed {
     /// with more than one function literal: the order of the literals then
     /// decides names, and the replay reads them in the order they closed.
     pub(crate) ambiguous_orders: usize,
+    /// Statements taken out of a list and staged for its rebuild: what
+    /// "moves equal statements" counts.
+    pub(crate) moves: usize,
     /// Variables with a live reference, a stamp and no name at the end: a
     /// use the pass would have named.
     pub(crate) unnamed_references: usize,
@@ -791,46 +834,47 @@ impl Replayed {
 /// Assign the printed names of the unit whose root block is `root`
 /// (`State::finish`, after `globals::decide`; the log is the arena's).
 ///
-/// Prelude: each closed row whose literal is live is attached to the
-/// statement its literal stands in, by reading the literal's ancestors up
-/// to the first statement or marked expression (rows last to first, each
-/// pushed at the front of its statement's chain, so a chain is in closing
-/// order).
-///
-/// Then the program, in the pass's order: the imports (`Tables::add_module`),
-/// the reservations, the statements of `root`, the exports. A statement, by
-/// its kind (naming.rs `stmt`): the binders it names (a declaration's rest
-/// fields, then its variable; a loop variable; `Tables::synthetic` for the
+/// The program, in the pass's order: the imports (`Tables::add_module`),
+/// the reservations, the statements of `root`, the exports. The walk keeps
+/// one frame per open list: each statement of a list is taken out
+/// (`JsStmt::take_at`), read, and staged; when the list is done its
+/// statements are made a list again (`JsStmt::list`) and put back where
+/// the list was taken from (`JsStmt::set_body`, or the literal's body). A
+/// statement, by its kind (naming.rs `stmt`): the binders it names (a
+/// declaration's variable; a loop variable; `Tables::synthetic` for the
 /// cached bound of a range loop whose bound is neither a number nor a
-/// reference), then its function literals, then its child lists in print
-/// order, the catch variable of a `try` between its body and its handler.
-/// A function literal (naming.rs `function`): the reservation is its free
-/// list with the binder of its declaration merged in, in `Ident`'s order;
-/// for `ETA` the binder is named before the reservation; `Tables::reserve`
-/// each, the binder named, `Tables::enter`; unless `ETA`, the parameters
-/// (not the first one of a method without `FIRST_READ`) and the body's list;
-/// `Tables::leave`.
+/// reference), then its function literals in the order they closed (the
+/// prelude's chain, by the statement's id), then its lists in print order
+/// (`JsStmt::bodies`), the catch variable of a `try` between its body and
+/// its handler. A function literal (naming.rs `function`): the reservation
+/// is its free list with the binder of its declaration merged in, in
+/// `Ident`'s order; for `ETA` the binder is named before the reservation;
+/// `Tables::reserve` each, the binder named, `Tables::enter`; unless `ETA`,
+/// the parameters (not the first one of a method without `FIRST_READ`) and
+/// the body's list; `Tables::leave`.
 ///
-/// No expression is read: a function literal is reached through its row.
-/// Cost: one step per statement of the final lists, one per row, one per
-/// reserved entry, one per ancestor between a literal and its statement (a
-/// node is read at most twice), plus the cost of each `Tables` call. `marks`
-/// is cleared once per unit (four bytes a node). Then one load per variable
-/// of the unit (its use count, for `unnamed_references`), and for a
-/// referenced variable left unnamed its subject and `eta_parameter`, both
-/// constant. Nothing is allocated once `scratch`, `tables` and `printed`
-/// have held a unit of this size.
-pub(crate) fn replay(
-    bir: &Bir,
-    root: NodeId,
+/// The prelude attaches each closed row whose literal is live to the
+/// statement its literal stands in, by reading the literal's ancestors up
+/// to the first statement or marked expression; the walk reads no node:
+/// a literal's body is taken and put back by its header
+/// (`JsStmt::literal_body`, `set_literal_body`). Cost: one step and one
+/// move per statement of the final lists, one per row, one per reserved
+/// entry, one per ancestor between a literal and its statement (a node is
+/// read at most twice), plus the cost of each `Tables` call. Then
+/// one load per variable of the unit (its use count, for
+/// `unnamed_references`), and one read per row and per parameter of a row
+/// with `ETA`. Nothing is allocated once
+/// `scratch`, `tables` and `printed` have held a unit of this size.
+pub(crate) fn replay<B: JsStmt>(
+    js: &mut B,
+    bir: &mut Pools,
+    root: &mut B::S,
     idents: &[crate::ident::Ident],
     program: &Program<'_>,
-    tables: &mut Tables,
-    scratch: &mut Scratch,
+    (tables, scratch): (&mut Tables, &mut Scratch<B>),
     printed: &mut Printed,
 ) -> Replayed {
-    let scope = bir.js_scope.as_ref().expect("lowering scope");
-    let log = &scope.names;
+    let log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
     let variables = bir.vars.len();
     let imports = bir.pools.j_modules.len();
     tables.begin(variables + imports, program.raw);
@@ -839,7 +883,7 @@ pub(crate) fn replay(
     printed.modules.clear();
     printed.modules.resize(imports, None);
     printed.finishes.clear();
-    let mut replay = Replay { bir, idents, log, tables, scratch, printed, done: Replayed::default() };
+    let mut replay = Replay { js: &mut *js, bir: &mut *bir, idents, log: &log, tables, scratch, printed, done: Replayed::default() };
     replay.prelude();
     for &import in program.imports {
         replay.name_import(import);
@@ -857,17 +901,38 @@ pub(crate) fn replay(
     // A use names nothing here: a variable that is referenced and has no
     // name is one the pass would have named at the use, unless it is a
     // parameter of a function the printer eta-reduces, which no side names.
-    for var in 0..variables {
-        let referenced = scope.uses.get(var).is_some_and(|uses| uses.remaining > 0);
-        if referenced
-            && replay.printed.names[var].is_none()
-            && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0)
-            && !replay.eta_parameter(VarId(var as u32))
-        {
-            replay.done.unnamed_references += 1;
+    let mut unnamed = 0;
+    {
+        let scope = replay.bir.js_scope.as_ref().expect("lowering scope");
+        for var in 0..variables {
+            let referenced = scope.uses.get(var).is_some_and(|uses| uses.remaining > 0);
+            if referenced && replay.printed.names[var].is_none() && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0) {
+                unnamed += 1;
+            }
+        }
+        // The parameters of the functions the printer eta-reduces, read
+        // from the rows: one read per row and per such parameter, no node.
+        for (row, info) in log.rows.iter().enumerate().skip(1) {
+            if info.flags & ScopeRow::CLOSED == 0
+                || log.scope(info.function) != Some(ScopeId(row as u32))
+                || replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none()
+                || !replay.eta(*info)
+            {
+                continue;
+            }
+            for i in 0..replay.bir.function(info.function).params.len() {
+                let param = replay.bir.function_parameter(info.function, i);
+                let referenced = scope.uses.get(param.index()).is_some_and(|uses| uses.remaining > 0);
+                if referenced && replay.printed.names[param.index()].is_none() && replay.subject(param).is_some_and(|s| s.stamp != 0) {
+                    unnamed -= 1;
+                }
+            }
         }
     }
-    replay.done
+    replay.done.unnamed_references = unnamed;
+    let done = replay.done;
+    bir.js_scope.as_mut().expect("lowering scope").names = log;
+    done
 }
 
 /// How the printer writes a declaration (`emit::walk::Declaration`).
@@ -878,27 +943,24 @@ enum Declaration {
     Binding,
 }
 
-/// A frame's `at` while it reads its statement's function literals: this
-/// bit and the row; without it, the index of the next child list.
-const LITERAL: u32 = 1 << 31;
-
 /// The state of one `replay`.
-struct Replay<'a, 'b> {
-    bir: &'a Bir,
+struct Replay<'a, 'b, B: JsStmt> {
+    js: &'b mut B,
+    bir: &'b mut Pools,
     idents: &'a [crate::ident::Ident],
     log: &'a Log,
     tables: &'b mut Tables,
-    scratch: &'b mut Scratch,
+    scratch: &'b mut Scratch<B>,
     printed: &'b mut Printed,
     done: Replayed,
 }
 
-impl Replay<'_, '_> {
+impl<B: JsStmt> Replay<'_, '_, B> {
     /// Attach each closed, live row to the statement its literal stands in
     /// (see `replay`). One step per row and per ancestor read; an ancestor
     /// is read once on the first walk and once when it is marked.
     fn prelude(&mut self) {
-        let (bir, scratch) = (self.bir, &mut *self.scratch);
+        let (bir, scratch): (&Pools, _) = (&*self.bir, &mut *self.scratch);
         scratch.marks.clear();
         scratch.marks.resize(bir.nodes.len(), 0);
         scratch.next.clear();
@@ -938,118 +1000,146 @@ impl Replay<'_, '_> {
     }
 
     /// The statements of the block `root` and everything below them, one
-    /// frame per open list. Cost: one step per statement of the lists and
-    /// per frame, plus `literal` per attached row and `statement` per
-    /// statement; nothing is allocated once `frames` has its capacity.
-    fn statements(&mut self, root: NodeId) {
+    /// frame per open list. Cost: one step and one move per statement of
+    /// the lists, one `list` and one `set_body` (or literal write) per list,
+    /// plus `statement` per statement; nothing is allocated once the
+    /// scratch vectors have their capacity.
+    fn statements(&mut self, root: &mut B::S) {
         self.scratch.frames.clear();
-        self.scratch.frames.push(Frame { statement: root, at: 0, leave: ScopeId::NONE.0 });
+        self.scratch.held.clear();
+        self.scratch.staged.clear();
+        self.scratch.literals.clear();
+        let list = self.js.body(self.bir, root, 0);
+        self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
         while let Some(&frame) = self.scratch.frames.last() {
-            if frame.at & LITERAL != 0 {
-                let row = frame.at & !LITERAL;
-                let next = self.scratch.next[row as usize];
-                self.scratch.frames.last_mut().expect("the frame read").at = if next == 0 { 0 } else { LITERAL | (next - 1) };
-                self.literal(row, frame.statement);
-                continue;
-            }
-            let Some(child) = self.child(frame.statement, frame.at) else {
-                self.scratch.frames.pop();
-                if frame.leave != ScopeId::NONE.0 {
-                    self.tables.leave();
-                }
-                continue;
-            };
-            self.scratch.frames.last_mut().expect("the frame read").at += 1;
-            let in_list = self.bir.nodes[frame.statement.index()].op() == Op::SBlock;
-            if in_list {
+            let len = self.js.len(self.bir, frame.list);
+            if frame.at < len {
+                self.scratch.frames.last_mut().expect("the frame read").at += 1;
                 self.done.statements += 1;
+                let statement = self.js.take_at(self.bir, frame.list, frame.at);
+                self.statement(statement);
+                continue;
             }
-            self.statement(child);
+            self.scratch.frames.pop();
+            if frame.leave != ScopeId::NONE.0 {
+                self.tables.leave();
+            }
+            self.done.moves += len as usize;
+            let Replay { js, bir, scratch, .. } = &mut *self;
+            let start = scratch.staged.len() - len as usize;
+            let rebuilt = js.list(bir, len, scratch.staged.drain(start..));
+            if self.scratch.frames.is_empty() {
+                self.js.set_body(self.bir, root, 0, rebuilt);
+                return;
+            }
+            self.give(rebuilt);
         }
     }
 
-    /// Child list `index` of `statement` in print order, or a statement of
-    /// a block; for a `try`, its catch variable is named before its handler.
-    /// Cost: O(1) reads of the statement's operands; for a `try` with a
-    /// catch variable, at `index` 1 also `name` (one `Tables::add`).
-    fn child(&mut self, statement: NodeId, index: u32) -> Option<NodeId> {
-        use crate::bir::View;
-        let i = index as usize;
-        match self.bir.view(statement) {
-            View::SBlock { statements } => statements.get(i).copied(),
-            View::SIf { then_, else_, .. } => match i {
-                0 => Some(then_),
-                1 => else_,
-                _ => None,
-            },
-            View::SWhile { body, .. } => (i == 0).then_some(body),
-            View::SForRange { parts, .. }
-            | View::SForRangeExisting { parts, .. }
-            | View::SForOf { parts, .. }
-            | View::SForAwaitOf { parts, .. } => (i == 0).then(|| parts[parts.len() - 1]),
-            View::STry { parts, exception } => {
-                if i == 1
-                    && let Some(var) = exception
-                {
-                    self.name(var);
+    /// The list a frame rebuilt, given back to the statement it was taken
+    /// from: a literal's body or one of its lists. Then the statement's next
+    /// literal or list is opened (`advance`). Cost: O(1), one write, then
+    /// `advance`.
+    fn give(&mut self, rebuilt: B::L) {
+        let held = self.scratch.held.last_mut().expect("a frame's statement");
+        let slot = held.next - 1;
+        if slot < held.literals {
+            let header = self.log.rows[self.scratch.literals[(held.first + slot) as usize] as usize].function;
+            self.js.set_literal_body(self.bir, header, rebuilt);
+        } else {
+            self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
+        }
+        self.advance();
+    }
+
+    /// Open the next literal or list of the innermost held statement; when
+    /// it has none left, it is staged. Cost: `literal` per literal and one
+    /// `body` per list.
+    fn advance(&mut self) {
+        loop {
+            let held = self.scratch.held.last_mut().expect("a held statement");
+            if held.next < held.literals {
+                let row = self.scratch.literals[(held.first + held.next) as usize];
+                held.next += 1;
+                if self.literal(row) {
+                    return;
                 }
-                parts.get(i).copied()
+                continue;
             }
-            View::SSwitch { actions, .. } => actions.get(i).copied(),
-            _ => None,
+            let body = held.next - held.literals;
+            if body < held.bodies {
+                held.next += 1;
+                if held.kind == Kind::Try && body == 1 {
+                    let catch = self.js.binder(self.bir, &held.statement);
+                    if let Some(var) = catch {
+                        self.name(var);
+                    }
+                }
+                let held = self.scratch.held.last_mut().expect("a held statement");
+                let list = self.js.body(self.bir, &mut held.statement, body);
+                self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                return;
+            }
+            let Held { statement, first, .. } = self.scratch.held.pop().expect("a held statement");
+            self.scratch.literals.truncate(first as usize);
+            self.scratch.staged.push(statement);
+            return;
         }
     }
 
-    /// Reach `statement`: name its binders and open its frame, which reads
-    /// its function literals, then its child lists. Cost: one `Tables::add`
-    /// per binder (one per field of a rest declaration), `finish` for a
-    /// range loop, one push.
-    fn statement(&mut self, statement: NodeId) {
-        use crate::bir::View;
-        let bir = self.bir;
-        match bir.view(statement) {
-            View::SDecl { var, value } => match self.declaration(statement, value.is_some()) {
+    /// Reach `statement`, taken out of its list: name its binders, then
+    /// open its literals and lists, or stage it when it has none. Cost: one
+    /// `Tables::add` per binder, `finish` for a range loop, one read per
+    /// row attached to the statement, one push.
+    fn statement(&mut self, statement: B::S) {
+        let kind = self.js.stmt_kind(self.bir, &statement);
+        match kind {
+            Kind::Declare => match self.declaration(&statement) {
                 // Not printed: nothing below it is named.
-                Declaration::Omit => return,
+                Declaration::Omit => {
+                    self.scratch.staged.push(statement);
+                    return;
+                }
                 // Printed as its value: no binder; its literals are read.
                 Declaration::Effect => {}
                 // A function literal as the value names the binder with its
                 // reservation (`literal`).
                 Declaration::Binding => {
-                    if !value.is_some_and(|value| self.closed_literal(value)) {
+                    if !self.closed_literal(&statement) {
+                        let var = self.js.binder(self.bir, &statement).expect("a declaration binds");
                         self.name(var);
                     }
                 }
             },
-            View::SRest { var, info, .. } => match self.declaration(statement, true) {
-                Declaration::Omit => return,
-                Declaration::Effect => {}
-                Declaration::Binding => {
-                    if let crate::bir::JsPayload::Rest(fields) = bir.javascript(info) {
-                        for field in bir.rest_fields(*fields) {
-                            if let Some(binding) = field.binding {
-                                self.name(binding);
-                            }
-                        }
-                    }
-                    self.name(var);
-                }
-            },
-            View::SForRange { var, parts, .. } => {
+            Kind::ForRange => {
+                let var = self.js.binder(self.bir, &statement).expect("a range loop binds");
                 self.name(var);
-                self.finish(var, parts[parts.len() - 2]);
+                self.finish(&statement);
             }
-            View::SForRangeExisting { variable, parts, .. } => {
-                if let View::Var { var } = bir.view(variable) {
-                    self.finish(var, parts[parts.len() - 2]);
-                }
+            Kind::ForRangeExisting => self.finish(&statement),
+            Kind::ForOf | Kind::ForAwaitOf => {
+                let var = self.js.binder(self.bir, &statement).expect("a loop binds");
+                self.name(var);
             }
-            View::SForOf { var, .. } | View::SForAwaitOf { var, .. } => self.name(var),
             _ => {}
         }
-        let first = self.scratch.marks[statement.index()];
-        let at = if first == 0 { 0 } else { LITERAL | (first - 1) };
-        self.scratch.frames.push(Frame { statement, at, leave: ScopeId::NONE.0 });
+        // No unit of the lowering has a rest declaration (THREE_TREES 11.4,
+        // "T6r", decision 12).
+        debug_assert!(kind != Kind::Rest, "a rest declaration in a lowered unit");
+        let first = self.scratch.literals.len();
+        let mut row = self.scratch.marks[self.js.stmt_id(self.bir, &statement) as usize];
+        while row != 0 {
+            self.scratch.literals.push(row - 1);
+            row = self.scratch.next[row as usize - 1];
+        }
+        let literals = index(self.scratch.literals.len() - first);
+        let bodies = self.js.bodies(self.bir, &statement);
+        if literals == 0 && bodies == 0 {
+            self.scratch.staged.push(statement);
+            return;
+        }
+        self.scratch.held.push(Held { statement, kind, next: 0, first: index(first), literals, bodies });
+        self.advance();
     }
 
     /// How the printer writes the declaration `statement`
@@ -1059,12 +1149,10 @@ impl Replay<'_, '_> {
     /// lowering writes every declaration as used; the decisions that mark
     /// one dead are applied before the replay from T4g on. Cost: O(1), one
     /// read of the node's status bits.
-    fn declaration(&self, statement: NodeId, has_value: bool) -> Declaration {
+    fn declaration(&self, statement: &B::S) -> Declaration {
         use crate::js_ir::op::UsedStats;
-        let node = self.bir.nodes[statement.index()];
-        // `SDecl` packs the let kind in two bits and the status above;
-        // `SRest` keeps bit 15 for its descriptor.
-        let status = (node.aux() & 0x7fff) >> 2;
+        let has_value = self.js.stmt_kind(self.bir, statement) == Kind::Rest || self.js.value_of(self.bir, statement).is_some();
+        let status = u16::from(self.js.status(self.bir, statement));
         if status == UsedStats::DeadPure as u16 || (status == UsedStats::DeadNonPure as u16 && !has_value) {
             Declaration::Omit
         } else if status == UsedStats::DeadNonPure as u16 {
@@ -1072,20 +1160,6 @@ impl Replay<'_, '_> {
         } else {
             Declaration::Binding
         }
-    }
-
-    /// Whether `var` is a parameter of a function literal whose row has
-    /// `ETA`: the printer eta-reduces it, and the pass names none of its
-    /// parameters (naming.rs `function`, `FunctionForm::Eta`). A copy's
-    /// parameters are read through the copy's literal. Cost: O(1): the
-    /// binder's op and header, one `Log::scope` read and `eta`.
-    fn eta_parameter(&self, var: VarId) -> bool {
-        let Some(binder) = self.bir.vars.binder(var) else { return false };
-        if self.bir.nodes[binder.index()].op() != Op::JFun {
-            return false;
-        }
-        let crate::bir::View::JFun { header, .. } = self.bir.view(binder) else { return false };
-        self.log.scope(header).is_some_and(|scope| self.eta(self.log.rows[scope.0 as usize]))
     }
 
     /// Whether the printer eta-reduces the function of `row`: it had the
@@ -1096,20 +1170,22 @@ impl Replay<'_, '_> {
         row.flags & ScopeRow::ETA != 0 && self.bir.function(row.function).flags & crate::bir::FuncHeader::METHOD == 0
     }
 
-    /// Whether `node` is a function literal with a closed row. Cost: O(1),
-    /// one `Log::scope` read and one flag test.
-    fn closed_literal(&self, node: NodeId) -> bool {
-        use crate::bir::View;
-        let View::JFun { header, .. } = self.bir.view(node) else { return false };
+    /// Whether the value of the declaration `statement` is a function
+    /// literal with a closed row. Cost: O(1), the value's header, one
+    /// `Log::scope` read and one flag test.
+    fn closed_literal(&self, statement: &B::S) -> bool {
+        let Some(value) = self.js.value_of(self.bir, statement) else { return false };
+        let Some(header) = self.js.function_of(self.bir, value) else { return false };
         self.log.scope(header).is_some_and(|scope| self.log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0)
     }
 
-    /// The cached bound of a range loop over `var`, when the bound `end` is
-    /// neither a number nor a reference (`walk::finish_binding`). Cost: one
-    /// read of the bound's op; when cached, the bytes of the name, one
-    /// interning and one `Tables::synthetic`.
-    fn finish(&mut self, var: VarId, end: NodeId) {
-        if matches!(self.bir.nodes[end.index()].op(), Op::JNumber | Op::Var | Op::JQualified) {
+    /// The cached bound of a range loop, when the bound is neither a
+    /// number nor a reference (`walk::finish_binding`). Cost: one read of
+    /// the bound's kind; when cached, the bytes of the name, one interning
+    /// and one `Tables::synthetic`.
+    fn finish(&mut self, statement: &B::S) {
+        let Some((Some(var), bound)) = self.js.range_of(self.bir, statement) else { return };
+        if matches!(bound, Kind::Number | Kind::Var | Kind::Qualified) {
             return;
         }
         let Some(subject) = self.subject(var) else { return };
@@ -1121,38 +1197,36 @@ impl Replay<'_, '_> {
         self.printed.finishes.push(name);
     }
 
-    /// The function literal of `row`, standing in `statement`: its
-    /// reservation, its scope, its parameters and its body's frame. Cost:
+    /// The function literal of `row`, standing in the innermost held
+    /// statement: its reservation, its scope, its parameters and the frame
+    /// of its body (`JsStmt::literal_body`, by the row's header). Returns
+    /// whether a frame was opened: not for a literal the printer
+    /// eta-reduces, whose scope is entered and left at once. Cost:
     /// `reserve` per entry of the free list (and the binder), one
     /// `Tables::add` per parameter and for the binder, `Tables::enter`, one
     /// push.
-    fn literal(&mut self, row: u32, statement: NodeId) {
-        use crate::bir::View;
-        let bir = self.bir;
+    fn literal(&mut self, row: u32) -> bool {
         let info = self.log.rows[row as usize];
-        let node = bir.func_owners[info.function.index()].expect("an attached row is live");
-        let binder = match bir.view(statement) {
-            View::SDecl { var, value: Some(value) }
-                if value == node && self.declaration(statement, true) == Declaration::Binding =>
-            {
-                Some(var)
-            }
-            _ => None,
-        };
+        let header = info.function;
+        let held = self.scratch.held.last().expect("a held statement");
+        // More than one literal in the statement: the order of the
+        // reservations is the closing order, not a print order.
+        let several = held.literals > 1;
+        let statement = &held.statement;
+        let binder = (held.kind == Kind::Declare
+            && self.js.value_of(self.bir, statement).and_then(|value| self.js.function_of(self.bir, value)) == Some(header)
+            && self.declaration(statement) == Declaration::Binding)
+            .then(|| self.js.binder(self.bir, statement).expect("a declaration binds"));
         let eta = self.eta(info);
         if eta && let Some(binder) = binder {
             self.name(binder);
         }
-        // More than one literal in the statement: the order of the
-        // reservations is the closing order, not a print order.
-        let first = self.scratch.marks[statement.index()] - 1;
-        let several = self.scratch.next[first as usize] != 0;
         self.scratch.reservation.clear();
         let mut pending = binder.map(FreeRef::var);
         let log = self.log;
         for &entry in log.free(ScopeId(row)) {
             if let Some(own) = pending {
-                match ident_order(bir, self.idents, own, entry) {
+                match ident_order(self.bir, self.idents, own, entry) {
                     std::cmp::Ordering::Less => {
                         self.reserve(own, several);
                         pending = None;
@@ -1172,18 +1246,19 @@ impl Replay<'_, '_> {
         self.tables.enter(&self.scratch.reservation);
         if eta {
             self.tables.leave();
-            return;
+            return false;
         }
-        let header = bir.function(info.function);
-        let method = header.flags & crate::bir::FuncHeader::METHOD != 0;
-        for i in 0..header.params.len() {
+        let function = self.bir.function(info.function);
+        let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
+        for i in 0..function.params.len() {
             if i == 0 && method && info.flags & ScopeRow::FIRST_READ == 0 {
                 continue;
             }
-            self.name(bir.function_parameter(info.function, i));
+            self.name(self.bir.function_parameter(info.function, i));
         }
-        let View::JFun { body, .. } = bir.view(node) else { unreachable!("a row's node is a function literal") };
-        self.scratch.frames.push(Frame { statement: body, at: 0, leave: row });
+        let list = self.js.literal_body(self.bir, header);
+        self.scratch.frames.push(Frame { list, at: 0, leave: row });
+        true
     }
 
     /// Reserve one entry of a literal's reservation and keep it for
@@ -1320,9 +1395,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<Open>(), 16);
         assert_eq!(std::mem::size_of::<Child>(), 12);
         assert_eq!(std::mem::size_of::<Place>(), 8);
-        assert_eq!(std::mem::size_of::<Frame>(), 12);
+        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 12);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
-        assert_eq!(std::mem::size_of::<Replayed>(), 48);
+        assert_eq!(std::mem::size_of::<Replayed>(), 56);
+        assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
         assert_eq!(std::mem::size_of::<Declaration>(), 1);
         assert_eq!(std::mem::size_of::<super::super::jsx::PrintedForm>(), 1);
     }
@@ -1344,7 +1420,7 @@ mod tests {
         assert!(log.places.is_empty() && log.seen_import.is_empty());
         assert!(log.open.is_empty() && log.run.is_empty() && log.children.is_empty());
         assert_eq!((log.steps, log.adopted_nodes), (0, 0));
-        let scratch = Scratch::default();
+        let scratch: Scratch<Rows> = Scratch::default();
         assert!(scratch.marks.is_empty() && scratch.next.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         assert_eq!(program.imports.len() + program.reservations.len() + program.exports.len() + program.raw.len(), 0);
@@ -1453,7 +1529,7 @@ mod tests {
             let raw: Vec<Name> = raw.iter().map(|name| Name::new(name)).collect();
             let program = Program { imports: &[], reservations: &[], exports: &[], raw: &raw };
             let mut printed = Printed::default();
-            let replayed = replay(&self.b, root, &self.idents, &program, &mut Tables::default(), &mut Scratch::default(), &mut printed);
+            let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             (printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(), replayed)
         }
 
@@ -1478,7 +1554,7 @@ mod tests {
                 .collect();
             let program = Program { imports, reservations: &subjects, exports, raw: &[] };
             let mut printed = Printed::default();
-            let replayed = replay(&self.b, root, &self.idents, &program, &mut Tables::default(), &mut Scratch::default(), &mut printed);
+            let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             let idents: Vec<Ident> = (0..self.b.vars.len()).map(|var| self.idents[self.b.vars.j_origin[var].index()]).collect();
             let modules: Vec<Ident> = self.b.pools.j_modules.iter().map(|module| module.id).collect();
             let free = free_lists(&self.b, &self.idents);
@@ -1610,24 +1686,6 @@ mod tests {
             (name(&names, first), name(&names, caught), name(&names, second), name(&names, third)),
             (Some("e"), Some("e$1"), Some("e$2"), Some("e$3"))
         );
-    }
-
-    #[test]
-    fn the_replay_names_the_fields_of_a_rest_declaration_before_its_variable() {
-        // `let source = []; let {a: rest, ...rest$1} = source`: the binders
-        // of the removed fields are named before the rest variable
-        // (`walk::rest_declaration`).
-        let mut u = Unit::new();
-        let (source, field, rest) = (u.local("source"), u.local("rest"), u.local("rest"));
-        let declare_source = u.declare_read(source, &[]);
-        let label = u.b.intern_text("a");
-        let info = u.b.rest_info([crate::bir::RestField { name: label, binding: Some(field) }]);
-        let read = u.b.new_node(View::Var { var: source }, 0);
-        let value = u.b.new_node(View::JRecordRest { value: read, info }, 0);
-        let used = (crate::js_ir::op::UsedStats::Used as u16) << 2;
-        let declare_rest = u.b.new_node(View::SRest { var: rest, value, info }, (1 << 15) | used | LetKind::Strict as u16);
-        let (names, _) = u.agrees(&[declare_source, declare_rest], &[], &[], &[field, rest]);
-        assert_eq!((name(&names, field), name(&names, rest)), (Some("rest"), Some("rest$1")));
     }
 
     #[test]
@@ -2594,6 +2652,13 @@ mod tests {
         (u, statements)
     }
 
+    /// What the replay read to find the function literals of its
+    /// statements: its steps less the statements, the rows and the
+    /// reservations.
+    fn found(replayed: Replayed) -> usize {
+        replayed.steps() - replayed.statements - replayed.scopes - replayed.reserved
+    }
+
     #[test]
     fn the_replay_is_linear_in_statements_and_rows() {
         let run = |count: usize| {
@@ -2602,15 +2667,21 @@ mod tests {
             assert_eq!(name(&names, VarId(2)), Some("v$1"));
             replayed
         };
-        let (small, large) = (run(5_000), run(10_000));
+        let (small, large) = (run(1_000), run(10_000));
         // Per function: its declaration and the two statements of its body;
-        // one row; the free variable and the binder reserved; one ancestor
-        // (the declaration the literal is the value of).
-        assert_eq!(large.statements - small.statements, 3 * 5_000);
-        assert_eq!(large.scopes - small.scopes, 5_000);
-        assert_eq!(large.reserved - small.reserved, 2 * 5_000);
-        assert_eq!((small.ancestors, large.ancestors), (5_000, 10_000));
-        assert_eq!(large.steps() - small.steps(), 7 * 5_000);
+        // one row; the free variable and the binder reserved.
+        assert_eq!(large.statements - small.statements, 3 * 9_000);
+        assert_eq!(large.scopes - small.scopes, 9_000);
+        assert_eq!(large.reserved - small.reserved, 2 * 9_000);
+        // Finding a literal that is the value of its declaration costs the
+        // same for each, and at most two reads.
+        assert_eq!(found(large), 10 * found(small));
+        assert!(found(large) <= 2 * 10_000, "{}", found(large));
+        // The steps at 10,000 are ten times those at 1,000 less nine times
+        // the constant (the first declaration).
+        let constant = small.steps() - (large.steps() - small.steps()) / 9;
+        assert_eq!(constant, 1);
+        assert_eq!(large.steps(), 10 * small.steps() - 9 * constant);
     }
 
     #[test]
@@ -2621,9 +2692,10 @@ mod tests {
         let root = u.block(&statements);
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
-        let first = replay(&u.b, root, &u.idents, &program, &mut tables, &mut scratch, &mut printed);
+        let mut rows = Rows::default();
+        let first = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
         let allocations = allocation_counter::measure(|| {
-            let second = replay(&u.b, root, &u.idents, &program, &mut tables, &mut scratch, &mut printed);
+            let second = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
             assert_eq!(second, first);
         });
         assert_eq!(allocations.count_total, 0, "{allocations:?}");
@@ -2631,10 +2703,12 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_literals_on_one_spine_read_each_ancestor_at_most_twice() {
+    fn ten_thousand_literals_on_one_spine_are_found_in_at_most_three_reads_a_node() {
         // `[f1, [f2, [f3, ...]]]` in one statement: literal `k` is `k`
-        // arrays below its statement. Each array is read once on the way up
-        // and at most once more by the literal that stops at it.
+        // arrays below its statement. The spine has two nodes a literal
+        // (the literal and its array); finding the literals reads each at
+        // most three times (on trunk an array once on the way up and at
+        // most once more by the literal that stops at it).
         let run = |count: usize| {
             let mut u = Unit::new();
             let mut literals = Vec::new();
@@ -2652,10 +2726,12 @@ mod tests {
             let statement = u.effect(spine);
             u.names(&[statement], &[]).1
         };
-        let (small, large) = (run(5_000), run(10_000));
-        assert!(large.ancestors <= 3 * 10_000, "{}", large.ancestors);
-        assert!(large.ancestors <= 2 * small.ancestors + 8, "{} -> {}", small.ancestors, large.ancestors);
-        // Nothing is named for the first time by a reservation.
-        assert_eq!(large.ambiguous_orders, 0);
+        let (small, large) = (run(1_000), run(10_000));
+        assert!(found(large) >= 10_000, "{}", found(large));
+        assert!(found(large) <= 3 * 2 * 10_000, "{}", found(large));
+        assert!(found(large) <= 10 * found(small) + 8, "{} -> {}", found(small), found(large));
+        // The rest of the replay: the statement and each body's `return`,
+        // one row a literal, nothing reserved.
+        assert_eq!((large.statements, large.scopes, large.reserved), (10_001, 10_000, 0));
     }
 }

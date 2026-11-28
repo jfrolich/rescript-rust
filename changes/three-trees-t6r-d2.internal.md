@@ -1,0 +1,1 @@
+- The naming replay of the backend lowering walks the lists of the unit through the statement interface: a frame holds a list taken out of its statement, a statement whose lists are walked is held, and every list is given back when it is done.
