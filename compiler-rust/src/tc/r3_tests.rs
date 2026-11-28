@@ -9787,3 +9787,584 @@ fn nested_inclusion_checks_end_with_the_supplier() {
     // The trial was restored: the inner link is gone.
     assert_ne!(c.g.repr(chain[2]), c.g.repr(chain[3]));
 }
+
+/// One thing an inclusion check does with the checker it is handed.
+type Check = Box<dyn Fn(&mut Checker)>;
+
+/// A supplier whose `n`-th inclusion check (`compatible` or `subtype`,
+/// counted together) runs the `n`-th entry of `plan` and answers
+/// `true`; a check past the plan runs nothing. Names are positions and
+/// no module type completes a name.
+struct Checks {
+    plan: Vec<Check>,
+    next: std::cell::Cell<usize>,
+}
+
+impl Checks {
+    fn check(&self, c: &mut Checker) -> bool {
+        let at = self.next.get();
+        self.next.set(at + 1);
+        if let Some(check) = self.plan.get(at) {
+            check(c);
+        }
+        true
+    }
+}
+
+impl PackageDecls for Checks {
+    fn compare(&self, left: u32, right: u32) -> std::cmp::Ordering {
+        left.cmp(&right)
+    }
+    fn complete(&self, _: &mut Checker, _: u32, _: u32, _: u32) -> Completion {
+        Completion::Missing
+    }
+    fn compatible(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+        self.check(c)
+    }
+    fn same_path(&self, _: u32, _: u32) -> bool {
+        false
+    }
+    fn subtype(&self, c: &mut Checker, _: Node, _: Node) -> bool {
+        self.check(c)
+    }
+}
+
+/// Give `c` a [`Checks`] supplier.
+fn with_checks(c: &mut Checker, plan: Vec<Check>) {
+    c.packages = Some(Rc::new(Checks { plan, next: std::cell::Cell::new(0) }));
+}
+
+/// Two packages without arguments of the module types 7 and 8.
+fn two_packages(c: &mut Checker) -> [Ty; 2] {
+    [package_at(c, 2, 7, 0, &[]), package_at(c, 2, 8, 0, &[])]
+}
+
+/// A polymorphic type entered INSIDE a body whose scopes were emptied
+/// reads no scope below the floor (CHECKER_REWRITE 8.6, decision 127;
+/// item 4 of the eleventh turn's list). OCaml's `enter_poly` computes
+/// `known_univars` and the family of `univars_escape` from the list as
+/// it IS, which an inclusion check has emptied
+/// (compiler/ml/ctype.ml:1655-1669):
+///
+/// ```text
+/// let enter_poly env univar_pairs t1 tl1 t2 tl2 f =
+///   let old_univars = !univar_pairs in
+///   let known_univars =
+///     List.fold_left
+///       (fun s (cl, _) -> add_univars s cl)
+///       Type_set.empty old_univars
+///   in
+///   let tl1 = List.map repr tl1 and tl2 = List.map repr tl2 in
+///   if
+///     List.exists (fun t -> Type_set.mem t known_univars) tl1
+///     && univars_escape env old_univars tl1 (newty (Tpoly (t2, tl2)))
+///     || List.exists (fun t -> Type_set.mem t known_univars) tl2
+///        && univars_escape env old_univars tl2 (newty (Tpoly (t1, tl1)))
+///   then raise (Unify []);
+/// ```
+///
+/// Witnesses, hand-built (one universal variable bound by two
+/// polymorphic nodes; no source program builds them), the check of the
+/// two packages emptying the scopes:
+/// - `'b. (module(S), 'b. ('b, 'b))` against `'c. (module(T), 'd. ('d,
+///   'b))`: ACCEPTED. The inner left type binds `b`, which the outer
+///   scope knows, and `b` is free in the inner right type: with the
+///   outer scope read, `known1` holds and `b` escapes. The list is
+///   empty, so nothing is known.
+/// - `'b. (module(S), 'b2. 'b2 'b. ('b2, 'b, 'c))` against `'c.
+///   (module(T), 'd. 'e 'f. ('e, 'f, 'c))`: ACCEPTED. At the innermost
+///   pair the middle scope is open and knows `b2`; the family of `{b2,
+///   b}` gains `d` through it, and would gain `c` through the dead
+///   outer scope (`b` is paired with `c` there), which is free in the
+///   right type.
+///
+/// Seen to fail with `enter_poly` marking the known variables from
+/// scope 0 (the first witness is refused) and with `univars_escape`
+/// reading the scopes from 0 (the second is refused).
+#[test]
+fn a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let mut c = relating(mode, Runs::Empties);
+        let [p, q] = two_packages(&mut c);
+        let [b, cc, d] = [(); 3].map(|()| univar_at(&mut c, 2));
+        let (t1, t2) = (tuple(&mut c, &[b, b]), tuple(&mut c, &[d, b]));
+        let (p2, q2) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[d]));
+        let (t1, t2) = (tuple(&mut c, &[p, p2]), tuple(&mut c, &[q, q2]));
+        let (left, right) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[cc]));
+        assert!(c.unify(left, right).is_ok(), "the first witness, {mode:?}");
+        assert!(c.scopes.is_empty() && c.frames.is_empty() && c.scope_floor == 0);
+
+        let mut c = relating(mode, Runs::Empties);
+        let [p, q] = two_packages(&mut c);
+        let [b, b2, cc, d, e, f] = [(); 6].map(|()| univar_at(&mut c, 2));
+        let (t1, t2) = (tuple(&mut c, &[b2, b, cc]), tuple(&mut c, &[e, f, cc]));
+        let (p3, q3) = (poly_of(&mut c, 2, t1, &[b2, b]), poly_of(&mut c, 2, t2, &[e, f]));
+        let (p2, q2) = (poly_of(&mut c, 2, p3, &[b2]), poly_of(&mut c, 2, q3, &[d]));
+        let (t1, t2) = (tuple(&mut c, &[p, p2]), tuple(&mut c, &[q, q2]));
+        let (left, right) = (poly_of(&mut c, 2, t1, &[b]), poly_of(&mut c, 2, t2, &[cc]));
+        assert!(c.unify(left, right).is_ok(), "the second witness, {mode:?}");
+        assert!(c.scopes.is_empty() && c.frames.is_empty() && c.scope_floor == 0);
+    }
+}
+
+/// A supplier that runs `moregeneral`, as `Includecore` does for two
+/// values (includecore.ml:47): its entry empties the scopes and has a
+/// table of pairs of its own (compiler/ml/ctype.ml:3088-3089, 3113-3115;
+/// CHECKER_REWRITE 8.6, decisions 127 and 128):
+///
+/// ```text
+/// let moregen inst_nongen type_pairs env patt subj =
+///   current_univar_pairs () := [];
+///   moregen inst_nongen type_pairs env patt subj
+/// ...
+///   let res =
+///     try
+///       moregen inst_nongen (Type_pairs.create 13) env patt subj;
+/// ```
+///
+/// Witnesses:
+/// - PkgNoCstr of 8.13 as a coercion, `'a. (module(S), 'a)` against
+///   `'a. (module(T), 'a)`, no completed pair, the check running
+///   `moregeneral(int, int)`: the constraint `(u, v)` is under NO
+///   scope and forcing refuses.
+/// - VarFirst, `'a. ('a, module(S))`: the constraint is under the
+///   scope and forcing accepts.
+/// - The same two by unification (UPkgFirst refused, UVarFirst
+///   accepted).
+/// - The outer table: `equal` of `(module(S), x)` and `(module(T),
+///   y)`; the check finds the outer relation's table not empty, runs
+///   `moregeneral(int, int)` and finds the same table afterwards; the
+///   outer `equal` answers `false` (`x` is not `y`).
+///
+/// Seen to fail with `moregen` not emptying the scopes (the first
+/// witness: the constraint is under scope 0) and with `moregen` not
+/// calling `enter_relation` and `leave_relation` (the table witness:
+/// the outer table is emptied).
+#[test]
+fn an_inclusion_check_that_runs_moregeneral() {
+    let ints = |c: &mut Checker| -> Check {
+        let (i1, i2) = (constr(c, INT, &[]), constr(c, INT, &[]));
+        Box::new(move |c| assert!(c.moregeneral(false, i1, i2)))
+    };
+    for (package, scopes) in [(0, NONE), (1, 0)] {
+        let mut c = checker(Mode::Success);
+        let plan = vec![ints(&mut c)];
+        with_checks(&mut c, plan);
+        let ([left, right], [u, v]) = package_and_univar(&mut c, package, false);
+        let mut out = Coercion::default();
+        c.subtype(left, right, &mut out).unwrap();
+        assert_subtype_left(&c, &out);
+        assert_eq!((pairs(&mut c, &out), out.constraints[0].scopes), (vec![[u, v]], scopes));
+        assert_eq!(c.force_subtype(&out).is_ok(), scopes != NONE);
+
+        let mut c = checker(Mode::Success);
+        let plan = vec![ints(&mut c)];
+        with_checks(&mut c, plan);
+        let ([left, right], _) = package_and_univar(&mut c, package, false);
+        assert_eq!(c.unify(left, right).is_ok(), scopes != NONE, "package at {package}");
+        assert!(c.scopes.is_empty() && c.scope_floor == 0 && c.relating == 0);
+    }
+
+    let mut c = checker(Mode::Success);
+    let (i1, i2) = (constr(&mut c, INT, &[]), constr(&mut c, INT, &[]));
+    let seen = Rc::new(std::cell::Cell::new(0));
+    let count = seen.clone();
+    with_checks(
+        &mut c,
+        vec![Box::new(move |c| {
+            let before = c.related.keys.clone();
+            assert!(!before.is_empty(), "the outer relation entered its root pair");
+            assert!(c.moregeneral(false, i1, i2));
+            assert!(c.related.keys == before, "the outer table after the inner relation");
+            count.set(count.get() + 1);
+        })],
+    );
+    let [p, q] = two_packages(&mut c);
+    let (x, y) = (var(&mut c), var(&mut c));
+    let (left, right) = (tuple(&mut c, &[p, x]), tuple(&mut c, &[q, y]));
+    assert!(!c.equal(false, &[left], &[right]));
+    assert_eq!(seen.get(), 1);
+    assert!(c.related_shelf.is_empty() && c.relating == 0);
+}
+
+/// The `Leave` frame of subtyping puts back the FLOOR its entry found,
+/// not only the scope it holds (`univar_pairs := old_univars`,
+/// compiler/ml/ctype.ml:1675; CHECKER_REWRITE 8.6, decision 127).
+///
+/// Witness: `'a. ('b. (module(S with type t = int), 'b), 'c.
+/// (module(S), 'c))` against the same with `T`. The first trial
+/// unifies `int` with `int` under the typer's `unify`, which empties
+/// the list (2773), so `(b, b')` is constrained under no scope; the
+/// exit of `'b` puts the list of `'a` back; inside `'c` the second
+/// trial unifies nothing and its check runs nothing, so `(c, c')` is
+/// under the scope of `'c`. The constraints and their scopes (0 is the
+/// scope of `'a`, 1 of `'b`, 2 of `'c`): `(int, int)` under 1, `(b,
+/// b')` under none, `(c, c')` under 2.
+///
+/// Seen to fail with the `Leave` frame not writing the floor: the
+/// floor is 2 when the walk ends (the second trial found it equal to
+/// the length inside `'c`).
+#[test]
+fn the_leave_of_an_inner_polymorphic_type_puts_the_floor_back() {
+    let mut c = relating(Mode::Success, Runs::Nothing);
+    let [a1, a2, b1, b2, c1, c2] = [(); 6].map(|()| univar_at(&mut c, 2));
+    let side = |c: &mut Checker, path: u32, [a, b, cc]: [Ty; 3]| {
+        let int = constr(c, INT, &[]);
+        let (with_int, bare) = (package_at(c, 2, path, 0, &[int]), package_at(c, 2, path, 0, &[]));
+        let (t1, t2) = (tuple(c, &[with_int, b]), tuple(c, &[bare, cc]));
+        let (first, second) = (poly_of(c, 2, t1, &[b]), poly_of(c, 2, t2, &[cc]));
+        let body = tuple(c, &[first, second]);
+        poly_of(c, 2, body, &[a])
+    };
+    let (left, right) = (side(&mut c, 7, [a1, b1, c1]), side(&mut c, 8, [a2, b2, c2]));
+    let mut out = Coercion::default();
+    c.subtype(left, right, &mut out).unwrap();
+    assert_subtype_left(&c, &out);
+    let found: Vec<_> = out.constraints.iter().map(|k| (k.left, k.right, k.scopes)).collect();
+    assert_eq!(found[1..], [(b1, b2, NONE), (c1, c2, 2)]);
+    assert_eq!((found.len(), found[0].2), (3, 1));
+    assert_eq!(out.scopes.iter().map(|held| held.parent).collect::<Vec<_>>(), [NONE, 0, 0]);
+}
+
+/// A relation that waited for an inner relation has its renaming
+/// again as a LIST and with the trail length it had
+/// (`Checker::unshelve_related`; `subst` is a `ref []` a call of
+/// `equal`, compiler/ml/ctype.ml:3370, and `normalize_subst`,
+/// 3187-3194, reads the list at every pair of variables):
+///
+/// ```text
+/// let normalize_subst subst =
+///   if
+///     List.exists
+///       (function
+///         | {desc = Tlink _}, _ | _, {desc = Tlink _} -> true
+///         | _ -> false)
+///       !subst
+///   then subst := List.map (fun (t1, t2) -> (repr t1, repr t2)) !subst
+/// ```
+///
+/// Witness: `equal` with renaming of `(a, module(S), a2)` and `(b,
+/// module(T), b)`. `a` is renamed to `b`; the check of the two
+/// packages links `a` to `a2` (as an expansion with a constrained
+/// parameter does inside an inclusion check) and THEN runs an `equal`
+/// with renaming of two other variables; the pair `(a2, b)` is met
+/// after it: the list is normalized, `a2` is renamed to `b`, the
+/// answer is `true`. And `(a, module(S), a2)` against `(b, module(T),
+/// d)` is `false`.
+///
+/// Seen to fail with `unshelve_related` not writing `renaming_trail`
+/// (the inner relation's trail length is the current one, nothing is
+/// normalized and `a2` has no row: `b` is taken, `false`), and with it
+/// keeping the inner list in `renamed` (the outer pair `(a, b)` is
+/// forgotten: the second witness answers `true`).
+#[test]
+fn the_outer_renaming_is_normalized_after_an_inner_relation() {
+    for (same, expected) in [(true, true), (false, false)] {
+        let mut c = checker(Mode::Success);
+        let [a, a2, b, d, p, q] = [(); 6].map(|()| var(&mut c));
+        with_checks(
+            &mut c,
+            vec![Box::new(move |c| {
+                c.g.link(a, a2);
+                assert!(c.equal(true, &[p], &[q]));
+            })],
+        );
+        let [m, n] = two_packages(&mut c);
+        let left = tuple(&mut c, &[a, m, a2]);
+        let right = tuple(&mut c, &[b, n, if same { b } else { d }]);
+        assert_eq!(c.equal(true, &[left], &[right]), expected, "same: {same}");
+        assert!(c.related_shelf.is_empty() && c.relating == 0);
+        assert_eq!(c.g.repr(a), a, "the speculation of the outer relation is restored");
+    }
+}
+
+/// `force_subtype` writes the floor of the scopes before EACH
+/// constraint (`unify_pairs`: `univar_pairs := pairs`,
+/// compiler/ml/ctype.ml:2769-2771, once a constraint at 4224), also
+/// after a constraint whose unification emptied them:
+///
+/// ```text
+/// let unify_pairs env ty1 ty2 pairs =
+///   current_univar_pairs () := pairs;
+///   unify env ty1 ty2
+/// ```
+///
+/// Witness: `('a. (x, 'a), 'b. 'b)` coerced to `('a. (module(T), 'a),
+/// 'b. 'b)`, `x` a variable: three constraints, `(x, module(T))` and
+/// `(a, a')` under the scope of `'a`, `(b, b')` under that of `'b`.
+/// Before the coercion is forced `x` is unified with `module(S)` (the
+/// typer forces the annotation between `subtype` and the closure,
+/// typecore.ml:3608): forcing the first constraint runs the inclusion
+/// check of the two packages, which empties the scopes
+/// ([`Runs::Empties`]). ACCEPTED: the second constraint assigns its
+/// list again, and the third opens another scope.
+///
+/// Seen to fail with `force_subtype` writing the floor once before
+/// the loop (the second constraint is refused).
+#[test]
+fn forcing_assigns_the_scopes_again_for_each_constraint() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let mut c = relating(mode, Runs::Empties);
+        let [p, q] = two_packages(&mut c);
+        let [a1, a2, b1, b2] = [(); 4].map(|()| univar_at(&mut c, 2));
+        let x = var(&mut c);
+        let (t1, t2) = (tuple(&mut c, &[x, a1]), tuple(&mut c, &[q, a2]));
+        let (f1, f2) = (poly_of(&mut c, 2, t1, &[a1]), poly_of(&mut c, 2, t2, &[a2]));
+        let (s1, s2) = (poly_of(&mut c, 2, b1, &[b1]), poly_of(&mut c, 2, b2, &[b2]));
+        let (left, right) = (tuple(&mut c, &[f1, s1]), tuple(&mut c, &[f2, s2]));
+        let mut out = Coercion::default();
+        c.subtype(left, right, &mut out).unwrap();
+        assert_eq!(out.constraints.iter().map(|k| k.scopes).collect::<Vec<_>>(), [0, 0, 1]);
+        c.unify(x, p).unwrap();
+        assert!(c.force_subtype(&out).is_ok(), "{mode:?}");
+        assert_subtype_left(&c, &out);
+        assert_eq!((c.g.repr(a1), c.g.repr(b1)), (c.g.repr(a2), c.g.repr(b2)));
+    }
+}
+
+/// `matches` empties the scopes before its unification and puts
+/// nothing back (compiler/ml/ctype.ml:3163-3174: its `unify` is the
+/// typer's, `unify_pairs (ref env) ty1 ty2 []`, 2773; CHECKER_REWRITE
+/// 8.6, decision 127, "Who empties").
+///
+/// Witness: the scope of `'a. 'a` against `'b. 'b` is entered by hand
+/// (`enter_poly`), and `matches(a, b)` is asked while it is open:
+/// `false` (`unify_univar` finds no entry, 1559), and the floor is the
+/// length afterwards; popping the `LeavePoly` frame puts it back to 0.
+/// With the scope read the two variables are a pair of it and the
+/// answer is `true`.
+///
+/// Seen to fail with `matches` not calling `empty_scopes` (`true`).
+#[test]
+fn matches_with_a_scope_open_reads_no_scope() {
+    let mut c = checker(Mode::Success);
+    let (a, b) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
+    let (left, right) = (poly_of(&mut c, 2, a, &[a]), poly_of(&mut c, 2, b, &[b]));
+    let (d1, d2) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
+    c.enter_poly(d1, d2).unwrap();
+    assert_eq!((c.scopes.len(), c.scope_floor), (1, 0));
+    assert!(!c.matches(a, b));
+    assert_eq!((c.scopes.len(), c.scope_floor), (1, 1));
+    // The pair of the bodies, then the frame that leaves the scope.
+    c.frames.pop();
+    let leave = c.frames.pop().unwrap();
+    c.leave_poly(leave);
+    assert_eq!((c.scopes.len(), c.scope_floor), (0, 0));
+    assert!(c.frames.is_empty());
+}
+
+/// An attempt of pattern mode that fails AFTER an inclusion check
+/// emptied the scopes inside it leaves the floor as its entry found
+/// it (`Checker::recover`; `univar_pairs := old_univars; raise exn`,
+/// compiler/ml/ctype.ml:1677-1679, on the way out of `enter_poly`,
+/// before the handler of the attempt at 2370-2374 runs):
+///
+/// ```text
+///   with exn ->
+///     univar_pairs := old_univars;
+///     raise exn
+/// ```
+///
+/// Witness: `k2<'a. (module(S), (int, int)), 'c. 'c>` against `k2<'b.
+/// (module(T), (int, int, int)), 'd. 'd>` in pattern mode, neither
+/// parameter injective: each argument is an attempt. The first enters
+/// a scope, its check empties the scopes ([`Runs::Empties`]), and the
+/// two tuples of different lengths clash: the attempt is taken back
+/// and both arguments are reified. The second attempt then enters a
+/// scope of its own and pairs `c` with `d`: they are one node
+/// afterwards.
+///
+/// Seen to fail with `recover` not calling `leave_scopes` (the floor
+/// stays 1 above no scope, the second attempt's pair of universal
+/// variables finds no entry, 1559, and `c` and `d` stay two nodes).
+#[test]
+fn an_attempt_that_fails_after_an_emptying_puts_the_floor_back() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let (mut c, _) = pattern_checker(mode);
+        c.packages = Some(Rc::new(Relating { runs: Runs::Empties }));
+        let [p, q] = two_packages(&mut c);
+        let ints = |c: &mut Checker, n: usize| {
+            let elements: Vec<Ty> = (0..n).map(|_| constr(c, INT, &[])).collect();
+            tuple(c, &elements)
+        };
+        let (two, three) = (ints(&mut c, 2), ints(&mut c, 3));
+        let [u1, u2, w1, w2] = [(); 4].map(|()| univar_at(&mut c, 2));
+        let (t1, t2) = (tuple(&mut c, &[p, two]), tuple(&mut c, &[q, three]));
+        let (a1, a2) = (poly_of(&mut c, 2, t1, &[u1]), poly_of(&mut c, 2, t2, &[u2]));
+        let (b1, b2) = (poly_of(&mut c, 2, w1, &[w1]), poly_of(&mut c, 2, w2, &[w2]));
+        let (left, right) = (constr(&mut c, K2, &[a1, b1]), constr(&mut c, K2, &[a2, b2]));
+        assert!(c.unify_pattern(2, true, false, left, right).is_ok(), "{mode:?}");
+        assert_pattern_left(&c);
+        assert_eq!(c.scope_floor, 0);
+        assert_eq!(c.g.repr(w1), c.g.repr(w2), "{mode:?}");
+    }
+}
+
+/// `mcomp` with the scopes emptied around it enters and leaves its own
+/// scopes above the floor it finds, on both answers
+/// (compiler/ml/ctype.ml:1960-1962: `Tpoly (t1, tl1), Tpoly (t2, tl2)
+/// -> enter_poly env (current_univar_pairs ()) t1 tl1 t2 tl2 (mcomp
+/// type_pairs env)`; 1675-1679).
+///
+/// Witness: a scope entered by hand and then emptied (length 1, floor
+/// 1); `mcomp` of `'a. 'a` and `'b. 'b` is `Ok` (the pair is found in
+/// the scope `mcomp` entered) and of `'a. ('a, (int, int))` and `'b.
+/// ('b, (int, int, int))` a clash; after each the length and the floor
+/// are 1.
+///
+/// NOT seen to fail without a guard of its own: nothing `mcomp` calls
+/// raises the floor (it asks no supplier), so `leave_poly` in
+/// `mcomp_frames` and `leave_scopes` in `mcomp` write the floor they
+/// found. Removing the `leave_scopes` of `mcomp` fails its own
+/// `debug_assert_eq!` on the length, here in the second witness. The
+/// floor could move inside `mcomp` only through an expansion that
+/// unifies two packages (a constrained parameter); the test of that
+/// is owed with the expansions (CHECKER_REWRITE 8.4, "The owed tests").
+#[test]
+fn mcomp_after_an_emptying_leaves_the_floor() {
+    let (mut c, _) = pattern_checker(Mode::Success);
+    let (a, b) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
+    let (left, right) = (poly_of(&mut c, 2, a, &[a]), poly_of(&mut c, 2, b, &[b]));
+    let (d1, d2) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
+    c.enter_poly(d1, d2).unwrap();
+    c.frames.clear();
+    c.empty_scopes();
+    let [u1, u2, w1, w2] = [(); 4].map(|()| univar_at(&mut c, 2));
+    let (p1, p2) = (poly_of(&mut c, 2, u1, &[u1]), poly_of(&mut c, 2, u2, &[u2]));
+    assert!(c.mcomp(p1, p2).is_ok());
+    assert_eq!((c.scopes.len(), c.scope_floor, c.frames.len()), (1, 1, 0));
+    let ints = |c: &mut Checker, n: usize| {
+        let elements: Vec<Ty> = (0..n).map(|_| constr(c, INT, &[])).collect();
+        tuple(c, &elements)
+    };
+    let (two, three) = (ints(&mut c, 2), ints(&mut c, 3));
+    let (t1, t2) = (tuple(&mut c, &[w1, two]), tuple(&mut c, &[w2, three]));
+    let (p1, p2) = (poly_of(&mut c, 2, t1, &[w1]), poly_of(&mut c, 2, t2, &[w2]));
+    assert!(c.mcomp(p1, p2).is_err());
+    assert_eq!((c.scopes.len(), c.scope_floor, c.frames.len()), (1, 1, 0));
+}
+
+/// Two rows that end in universal variables and raise `Exit`
+/// (compiler/ml/ctype.ml:4195-4209 under the handler of 4035-4038):
+///
+/// ```text
+///   | Tunivar _, Tunivar _
+///     when row1.row_closed = row2.row_closed && r1 = [] && r2 = [] ->
+///     let cstrs = subtype_rec env ((more1, more2) :: trace) more1 more2 cstrs in
+///     List.fold_left
+///       (fun cstrs (_, f1, f2) ->
+///         match (row_field_repr f1, row_field_repr f2) with
+///         ...
+///         | _ -> raise Exit)
+///       cstrs pairs
+/// ```
+///
+/// The two ends are walked BEFORE the tags, so the pair `(u, v)` is in
+/// the table of pairs when a tag raises `Exit`, and the handler has
+/// the list of before the row: the one constraint is the two rows.
+///
+/// Witnesses, `u` and `v` universal variables, `x` and `y` variables:
+/// - `([#B | u], u)` against `([#B(int) | v], v)`: the FIRST tag
+///   raises `Exit`. The constraints: the two rows, and nothing for the
+///   second `(u, v)`: the pair was visited inside the row.
+/// - `([#A | #B(x) | u], x, u)` against `([#A(int) | #B(y) | v], y,
+///   v)`: the common tags are met LAST LABEL FIRST (`merge_rf` conses
+///   each pair, `(l1, f1, f2) :: pairs`, ctype.ml:374), so `(x, y)` of
+///   `#B` is walked inside the row before `#A` raises `Exit`: the
+///   constraints are the two rows only.
+/// - The same with the argument on `#A` and the mismatch on `#B`:
+///   `#B` raises `Exit` first and `(x, y)` is not walked in the row:
+///   the constraints are the two rows, then `(x, y)`.
+///
+/// Seen to fail with `subtype_row` ending the arm at once when no pair
+/// was walked, whatever the ends (`walked == 0` without `&& !univars`):
+/// the first witness has the second constraint `(u, v)`.
+#[test]
+fn rows_that_end_in_universal_variables_and_raise_exit() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let mut c = checker(mode);
+        let mut out = Coercion::default();
+        let (u, v) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
+        let int = constr(&mut c, INT, &[]);
+        let row1 = variant_at(&mut c, 2, &[("B", Tag::Present(None))], u, false, NONE);
+        let row2 = variant_at(&mut c, 2, &[("B", Tag::Present(Some(int)))], v, false, NONE);
+        let (left, right) = (tuple(&mut c, &[row1, u]), tuple(&mut c, &[row2, v]));
+        c.subtype(left, right, &mut out).unwrap();
+        assert_subtype_left(&c, &out);
+        assert_eq!(pairs(&mut c, &out), [[row1, row2]], "{mode:?}");
+
+        for (typed, bare) in [("B", "A"), ("A", "B")] {
+            let (x, y) = (var(&mut c), var(&mut c));
+            let (u, v) = (univar_at(&mut c, 2), univar_at(&mut c, 2));
+            let int = constr(&mut c, INT, &[]);
+            let row1 =
+                variant_at(&mut c, 2, &[(typed, Tag::Present(Some(x))), (bare, Tag::Present(None))], u, false, NONE);
+            let row2 = variant_at(
+                &mut c,
+                2,
+                &[(typed, Tag::Present(Some(y))), (bare, Tag::Present(Some(int)))],
+                v,
+                false,
+                NONE,
+            );
+            let (left, right) = (tuple(&mut c, &[row1, x, u]), tuple(&mut c, &[row2, y, v]));
+            c.subtype(left, right, &mut out).unwrap();
+            assert_subtype_left(&c, &out);
+            let expected: &[[Ty; 2]] = if typed == "B" { &[[row1, row2]] } else { &[[row1, row2], [x, y]] };
+            assert_eq!(pairs(&mut c, &out), expected, "{mode:?}, the argument on #{typed}");
+        }
+    }
+}
+
+/// The new variant of an enlarged static row takes its typed tags'
+/// results by the count of typed tags the row has at the LEAVE
+/// (`Checker::enlarge_variant`), which is the count its visit pushed:
+/// a static row has only `Rpresent` tags and the tags `filter_row_fields
+/// false` drops (compiler/ml/ctype.ml:3501-3537, quoted at
+/// `enlarge_variant`; `static_row`, btype.ml:162-170), and no write of
+/// the kernel turns an `Rpresent` tag into another kind or gives or
+/// takes its argument, so nothing a child walk does moves the count.
+///
+/// Witness: the closed row `[#A({"a": int}) | #B | #C- | #D(int) |
+/// #E([#F])]` (an absent tag between the typed ones, and two typed
+/// tags whose own walks make new nodes: an object and a row). The
+/// result is `[closed A?1 B?c0 D?1 E?1 | ']`, `#A` holds an object
+/// that ends in a variable, `#D` holds the node `int` itself, `#E` a
+/// new row.
+///
+/// Seen to fail with `enlarge_variant` counting every present tag as
+/// typed (the count is above the results on the stack and the
+/// subtraction that finds them overflows).
+#[test]
+fn an_enlarged_row_takes_the_results_of_its_typed_tags() {
+    let mut c = checker(Mode::Success);
+    let int = constr(&mut c, INT, &[]);
+    let nil = nil_at(&mut c, 2);
+    let (object, _) = obj(&mut c, &[("a", false, int)], nil);
+    let (nil1, nil2) = (nil_at(&mut c, 2), nil_at(&mut c, 2));
+    let inner = variant_at(&mut c, 2, &[("F", Tag::Present(None))], nil1, true, NONE);
+    let row = variant_at(
+        &mut c,
+        2,
+        &[
+            ("A", Tag::Present(Some(object))),
+            ("B", Tag::Present(None)),
+            ("C", Tag::Absent),
+            ("D", Tag::Present(Some(int))),
+            ("E", Tag::Present(Some(inner))),
+        ],
+        nil2,
+        true,
+        NONE,
+    );
+    let (enlarged, warn) = c.enlarge_type(row);
+    assert!(enlarged != row && !warn);
+    assert_eq!(shape(&mut c, enlarged), "[closed A?1 B?c0 D?1 E?1 | ']");
+    let (tags, _, _) = read_row(&mut c, enlarged);
+    let [a, _, d, e] = &tags[..] else { panic!("{tags:?}") };
+    let held = c.g.repr(a.1.first);
+    assert!(held != object && c.g.nodes[held.0 as usize].tag() != VAR);
+    assert_eq!(c.g.repr(d.1.first), int);
+    assert_eq!(shape(&mut c, e.1.first), "[closed F?c0 | ']");
+    assert!(c.enlarging.is_empty() && c.enlarged.is_empty());
+}

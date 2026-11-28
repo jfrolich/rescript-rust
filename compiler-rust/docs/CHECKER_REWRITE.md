@@ -6823,6 +6823,40 @@ programs were put to a `bsc` built from this tree with `dune build`
      rec3   rec1 with  let f = (a: module(M.S)) => a   accepted (exit 0)
      ```
 
+130. **The tests of the scopes' floor and of the supplier's relations;
+     no body changed** (item 4 of the eleventh turn's list, and the
+     two shapes review 7239671408 named). Eleven tests, each run
+     against the body with its guard taken out; ten fail there and one
+     is recorded as not having a guard of its own.
+
+     | Test | What it shows | Removed to see it fail |
+     |---|---|---|
+     | `a_polymorphic_type_entered_in_an_emptied_body_reads_no_dead_scope` | `enter_poly` (1655-1669) computes `known_univars` and the family from the list as it is: two hand-built witnesses, each a universal variable bound by two polymorphic nodes | `enter_poly` marking from scope 0 (first witness refused); `univars_escape` reading from scope 0 (second refused) |
+     | `an_inclusion_check_that_runs_moregeneral` | the entry of `moregen` empties the scopes (3089) and has a table of its own (3115): PkgNoCstr and VarFirst of 8.13 as coercions and as unifications; the outer table of an `equal` is the same set after the check | `empty_scopes` in `moregen` (the constraint is under scope 0); `enter_relation` and `leave_relation` in `moregen` (the outer table is emptied) |
+     | `the_leave_of_an_inner_polymorphic_type_puts_the_floor_back` | `SubKind::Leave` writes the floor its entry found (1675): a second trial inside a second inner type | the store of the floor in the `Leave` arm (the floor is 2 when the walk ends) |
+     | `the_outer_renaming_is_normalized_after_an_inner_relation` | `unshelve_related` puts back the LIST and the trail length: a variable of the outer renaming linked inside the check, before an inner `equal` with renaming (`normalize_subst`, 3187-3194) | the store of `renaming_trail` (`false` for `true`); the outer list (`true` for `false`) |
+     | `forcing_assigns_the_scopes_again_for_each_constraint` | `force_subtype` writes the floor before each constraint (`unify_pairs`, 2769-2771): the first constraint's unification runs a check that empties | the store inside the loop (the second constraint is refused) |
+     | `matches_with_a_scope_open_reads_no_scope` | `matches` empties before its unification (3163-3174 by 2773) | `empty_scopes` in `matches` (`true` for `false`) |
+     | `an_attempt_that_fails_after_an_emptying_puts_the_floor_back` | `recover` leaves the scopes of a failed attempt with the floor (1677-1679): the next attempt pairs its universal variables | `leave_scopes` in `recover` (the floor is 1 above no scope) |
+     | `mcomp_after_an_emptying_leaves_the_floor` | `mcomp` (1960-1962) enters and leaves above the floor it finds, on both answers | NOT a guard of its own: nothing `mcomp` calls raises the floor, so `leave_poly` there writes the value it read. Without `leave_scopes` the `debug_assert_eq!` of `mcomp` fails. The floor can move inside `mcomp` only through an expansion that unifies two packages; that test is owed (8.4, "The owed tests") |
+     | `rows_that_end_in_universal_variables_and_raise_exit` | the two ends are walked before the tags (4195-4209) and the common tags are met last label first (`merge_rf`, 374): three witnesses | `&& !univars` in the `walked == 0` exit of `subtype_row` (a second constraint `(u, v)`) |
+     | `an_enlarged_row_takes_the_results_of_its_typed_tags` | the count of typed tags at the leave is the count of the visit | counting every present tag (the subtraction overflows) |
+
+     Two things the tests decided:
+     - *The count of `enlarge_variant` needs no check.* The first pass
+       of the review of R3j asked what happens "if a child walk
+       changed the row between visit and leave". A row that is
+       enlarged is static (3503: `not (static_row row)` leaves it
+       alone), so each of its tags is `Rpresent` or dropped by
+       `filter_row_fields false`; the only writes to a tag are
+       `set_row_field` on the reference of an `Reither`
+       (btype.ml:742-744), which an `Rpresent` tag does not have. No
+       walk moves the count, an expansion that unifies included.
+     - *My first expectation of the third witness of the row test was
+       wrong, and the kernel right:* with the argument on `#A` and the
+       mismatch on `#B`, `#B` is met FIRST and nothing of `#A` is
+       walked. The test has both orders.
+
 
 ### 8.7 The hot paths of unification (K2)
 
@@ -9674,6 +9708,13 @@ as the fourteen programs of "The scopes after an inclusion check").
    inner relation); `force_subtype` with two constraints under
    different scopes; `recover` and `mcomp` after an emptying;
    `matches` with a scope open.
+   `State:` closed in the twelfth turn (decision 130): nine tests
+   for the seven shapes and two for the shapes review 7239671408
+   named, no body changed; the table of decision 130 says what was
+   removed to see each fail. One is left: `mcomp` has no guard of its
+   own to remove, and the shape that would need one (an expansion
+   inside `mcomp` that unifies two packages) is in the prompt "The
+   owed tests" of 8.4.
 5. OWED, cost: the five unification figures of `tc_kernel` before and
    after the floor (the builder of R3j reports them where its sandbox
    can measure; otherwise at R5c); `unshelve_related` writes again
