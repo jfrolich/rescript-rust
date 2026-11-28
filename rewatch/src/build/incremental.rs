@@ -473,17 +473,21 @@ pub fn current_record(
             if record.partial
                 && !build_state.compiled_modules.contains(module_name)
                 && let Some(previous) = previous.and_then(|previous| previous.state.deps.get(&key))
-                && build_state.source_mtimes.get(&key) == Some(&previous.mtime)
+                && source_mtime(build_state, &key) == Some(previous.mtime)
             {
                 continue;
             }
-            let row = match (in_memory_deps.get(&key), build_state.source_mtimes.get(&key)) {
+            let row = match (in_memory_deps.get(&key), source_mtime(build_state, &key)) {
                 (Some(deps), Some(mtime)) => Some(SourceDeps {
-                    mtime: *mtime,
+                    mtime,
                     deps: deps.iter().cloned().collect(),
                     gentype_annotations: source_file.gentype_annotations[usize::from(*kind == "intf")]
                         .unwrap_or(true),
-                    gentype_declarations: if build_state.packages[package_name].config.gentype_config.is_none() {
+                    gentype_declarations: if build_state.packages[package_name]
+                        .config
+                        .gentype_config
+                        .is_none()
+                    {
                         false
                     } else if build_state.compiled_modules.contains(module_name) {
                         build_state.gentype_needed.as_ref()
@@ -650,32 +654,59 @@ fn source_keys<'a>(module_name: &str, module: &'a Module) -> Vec<(String, &'a Pa
     keys
 }
 
-/// Read every source file's modification time, before anything is parsed.
-pub fn collect_source_mtimes(build_state: &mut BuildCommandState) {
-    let mtimes: AHashMap<String, i64> = build_state
-        .modules
-        .iter()
-        .flat_map(|(module_name, module)| {
-            source_keys(module_name, module)
-                .into_iter()
-                .map(|(key, _)| key)
-                .zip(source_times(module).unwrap_or_default())
-                .map(|(key, time)| (key, state_db::nanos_from_time(time)))
-        })
-        .collect();
-    build_state.source_mtimes = mtimes;
+/// The modification time of a source file, keyed `Module:impl` /
+/// `Module:intf`, as source discovery or the watcher last read it. Nothing
+/// updates it while a build runs, so it is the time the source had when
+/// the build started; it is recorded with the source's dependencies.
+fn source_mtime(build_state: &BuildCommandState, key: &str) -> Option<i64> {
+    let (module_name, kind) = key.rsplit_once(':')?;
+    let SourceType::SourceFile(source_file) = &build_state.modules.get(module_name)?.source_type else {
+        return None;
+    };
+    let time = match kind {
+        "impl" => source_file.implementation.last_modified,
+        "intf" => source_file.interface.as_ref()?.last_modified,
+        _ => return None,
+    };
+    Some(state_db::nanos_from_time(time))
+}
+
+/// Whether a module's implementation or interface is marked for parsing.
+fn marked_for_parsing(module: &Module) -> bool {
+    match &module.source_type {
+        SourceType::SourceFile(source_file) => {
+            source_file.implementation.parse_dirty
+                || source_file
+                    .interface
+                    .as_ref()
+                    .is_some_and(|interface| interface.parse_dirty)
+        }
+        SourceType::MlMap(_) => false,
+    }
 }
 
 /// Use the recorded module references of every source file that has not
-/// changed since it was last parsed, and mark the others for parsing. Run
-/// after [`collect_source_mtimes`].
+/// changed since it was last parsed, and mark the others for parsing.
+///
+/// Once the module graph is known (every build after a watch session's
+/// first), each module keeps its resolved dependencies, and the record
+/// holds the modification time of every source as the session knows it: a
+/// source's time changes only through an edit the watcher reported, which
+/// marks the source for parsing. Only the sources marked for parsing are
+/// then compared with the record; one whose recorded row is current (a
+/// source parsed again only to repeat its warnings) is not parsed again.
 pub fn seed_recorded_deps(build_state: &mut BuildCommandState) {
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return;
     };
+    let graph_known = build_state.deps_initialized;
     let mut seeded = Vec::new();
+    let mut current = Vec::new();
     let mut to_parse = AHashSet::new();
     for (module_name, module) in build_state.build_state.modules.iter() {
+        if graph_known && !marked_for_parsing(module) {
+            continue;
+        }
         let keys = source_keys(module_name, module);
         if keys.is_empty() {
             continue;
@@ -685,15 +716,30 @@ pub fn seed_recorded_deps(build_state: &mut BuildCommandState) {
             .iter()
             .map(|(key, _)| {
                 let row = record?.state.deps.get(key)?;
-                (build_state.source_mtimes.get(key) == Some(&row.mtime)).then(|| (key.clone(), row))
+                (source_mtime(build_state, key) == Some(row.mtime)).then(|| (key.clone(), row))
             })
             .collect();
         match recorded {
+            Some(_) if graph_known => current.push(module_name.clone()),
             Some(rows) => seeded.extend(rows),
             None => {
                 to_parse.insert(module_name.clone());
             }
         }
+    }
+    if graph_known {
+        // The plan decides what compiles.
+        for module_name in current {
+            if let Some(module) = build_state.build_state.modules.get_mut(&module_name)
+                && let SourceType::SourceFile(source_file) = &mut module.source_type
+            {
+                source_file.implementation.parse_dirty = false;
+                if let Some(interface) = source_file.interface.as_mut() {
+                    interface.parse_dirty = false;
+                }
+            }
+        }
+        return;
     }
     {
         let mut in_memory_deps = build_state.in_memory_deps.lock().unwrap();
@@ -881,7 +927,6 @@ pub fn graph_from_record(build_state: &mut BuildCommandState) -> bool {
     if build_state.previous_in_process.is_none() {
         return false;
     }
-    collect_source_mtimes(build_state);
     seed_recorded_deps(build_state);
     // The modules of a prebuilt package (the Belt snapshot) have no recorded
     // references; the graph resolves none for them either.
