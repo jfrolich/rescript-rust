@@ -5541,12 +5541,15 @@ fn variant_constructor_matches_polyvariant_label(
     if tag.is_some() {
         return false;
     }
+    // variant_coercion.ml:266-268: in an unboxed variant, a constructor whose
+    // one payload is a type constructor matches every value when that is
+    // `string` and none otherwise; its name is not compared.
     if unboxed
         && let crate::types::decl::ConstructorArguments::CstrTuple(args) = &constructor.cd_args
-        && args.len() == 1
-        && type_expr_path_same(ctx, args[0], &crate::types::predef::path_string())
+        && let [arg] = args.as_slice()
+        && let TypeDesc::Tconstr { path, .. } = &*ctx.get_desc(ctx.repr(*arg))
     {
-        return true;
+        return path.same(&crate::types::predef::path_string());
     }
     constructor.cd_id.name() == label
 }
