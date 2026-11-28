@@ -7577,7 +7577,20 @@ fn expand_head_plain(
             None => return current,
         }
     }
-    // A chain longer than the array: go on to its end.
+    expand_head_plain_past_seen(ctx, env, current, mode)
+}
+
+/// The rest of a chain longer than the [`SEEN_HEADS`] heads of
+/// [`expand_head_plain`]: expand `current` on to its end. Out of line so
+/// that the hot function keeps one call of [`try_expand_head_with_mode`].
+#[cold]
+#[inline(never)]
+fn expand_head_plain_past_seen(
+    ctx: &TypeContext,
+    env: &Env,
+    mut current: TypeExprRef,
+    mode: ExpandHeadMode,
+) -> TypeExprRef {
     while let Some(expanded) = try_expand_head_with_mode(ctx, env, current, mode) {
         let expanded = ctx.repr(expanded);
         if expanded == current {
@@ -7696,25 +7709,7 @@ fn expand_head_traced<const PROPAGATE: bool>(
                 }
             }
         }
-        // A chain longer than the array: go on to its end.
-        loop {
-            match try_expand_head_traced(ctx, env, current, mode) {
-                Ok(Some(expanded)) => {
-                    let expanded = ctx.repr(expanded);
-                    if expanded == current {
-                        break;
-                    }
-                    current = expanded;
-                }
-                Ok(None) => break,
-                Err(ambiguous) => {
-                    if PROPAGATE {
-                        return Err(ambiguous);
-                    }
-                    break;
-                }
-            }
-        }
+        current = expand_head_traced_past_seen::<PROPAGATE>(ctx, env, current, mode)?;
     }
     // ctype.ml:1273-1275.
     if current != start
@@ -7723,6 +7718,38 @@ fn expand_head_traced<const PROPAGATE: bool>(
         ctx.add_gadt_instance_chain(env.gadt_instance_scope(), level, start);
     }
     Ok(current)
+}
+
+/// The rest of a chain longer than the [`SEEN_HEADS`] heads of
+/// [`expand_head_traced`]: expand `current` on to its end, with the same
+/// handling of an ambiguous instance. Out of line so that the hot function
+/// keeps one call of [`try_expand_head_traced`].
+#[cold]
+#[inline(never)]
+fn expand_head_traced_past_seen<const PROPAGATE: bool>(
+    ctx: &TypeContext,
+    env: &Env,
+    mut current: TypeExprRef,
+    mode: ExpandHeadMode,
+) -> Result<TypeExprRef, TypeExprRef> {
+    loop {
+        match try_expand_head_traced(ctx, env, current, mode) {
+            Ok(Some(expanded)) => {
+                let expanded = ctx.repr(expanded);
+                if expanded == current {
+                    return Ok(current);
+                }
+                current = expanded;
+            }
+            Ok(None) => return Ok(current),
+            Err(ambiguous) => {
+                if PROPAGATE {
+                    return Err(ambiguous);
+                }
+                return Ok(current);
+            }
+        }
+    }
 }
 
 // ============================================================================
