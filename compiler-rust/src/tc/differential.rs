@@ -41,8 +41,8 @@
 //!   an operand's child, so that a type can hold a node above its own level
 //!   and a unification can meet a type inside itself.
 //! - [`OBJECTS`], [`VARIANTS`], [`UNIVARS`], [`PATTERN`], [`INSTANCES`],
-//!   [`RELATIONS`]: the types and operations of slices R3e to R3i and
-//!   R3s.
+//!   [`RELATIONS`], [`SUBTYPING`]: the types and operations of slices R3e
+//!   to R3j and R3s.
 //!
 //! Nothing here is on a compile path; the harness allocates freely.
 
@@ -212,6 +212,21 @@ pub(crate) const INSTANCES: u16 = 1 << 10;
 /// the operands, and what it left in the graph is in the operands' form.
 pub(crate) const RELATIONS: u16 = 1 << 11;
 
+/// Subtyping (slice R3j; section 8.13, decision 126). The program
+/// declares three abstract types with a covariant, a contravariant and
+/// an invariant parameter and an abbreviation over them
+/// ([`SUBTYPING_TYPES`]), and values whose parameters are pairs to
+/// coerce ([`subtyping_values`]). The operations get [`Op::Subtype`]
+/// and [`Op::Enlarge`], and the two sequences the typer runs for a
+/// coercion without a source (`Pexp_coerce`, compiler/ml/typecore.ml:
+/// 3565-3611): the target enlarged and the source unified with the
+/// enlargement, and the coercion of the source to the target; and an
+/// operand enlarged, then coerced to what it was enlarged from. The
+/// answers are lines of the form ahead of the operands, as a relation's
+/// ([`RELATIONS`]); a coercion that clashes ends the case, and its
+/// answer line is compared.
+pub(crate) const SUBTYPING: u16 = 1 << 12;
+
 /// A tier and what a case adds to it. 4 bytes, passed by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -326,6 +341,24 @@ pub(crate) enum Op {
     /// `Checker::matches`); then the cleanup of [`Op::Equal`].
     /// [`RELATIONS`].
     Matches(u16, u16),
+    /// `subtype env left right ()` (compiler/ml/ctype.ml:4212-4231;
+    /// `Checker::subtype` and then `Checker::force_subtype`): the
+    /// constraints of `left :> right` are collected and, when that does
+    /// not clash, forced at once, as the typer does for `(e : t1 :> t2)`
+    /// and for `(e :> t)` when the trial of the enlarged target failed
+    /// (typecore.ml:3605-3611; types/typecore.rs `type_coerce`). What
+    /// the forcing links stays. The answer line: `i: subtype = clash`
+    /// when collecting clashed, otherwise the number of constraints,
+    /// each constraint's two types in the order they are forced (left
+    /// `:>` right, numbered on the line alone, printed before the
+    /// forcing), and `forced` or `force clash`. A clash ends the case.
+    /// [`SUBTYPING`].
+    Subtype(u16, u16),
+    /// A new operand: `enlarge_type env operand` (compiler/ml/ctype.ml:
+    /// 3589-3593; `Checker::enlarge_type`). The answer line: the flag
+    /// it returns (`warn`) and whether the type is the operand itself
+    /// (`same`) or a new one (`new`). [`SUBTYPING`].
+    Enlarge(u16),
 }
 
 /// A deliberately wrong new side, for the tests that prove the harness sees
@@ -623,6 +656,12 @@ pub(crate) fn program_source(rng: &mut Rng, plan: impl Into<Plan>) -> String {
         unary.push("k".to_string());
         unary.push("d".to_string());
     }
+    if plan.has(SUBTYPING) {
+        source.push_str(SUBTYPING_TYPES);
+        for name in ["co", "contra", "inv", "ex", "ph", "pr"] {
+            unary.push(name.to_string());
+        }
+    }
     for index in 0..3 + rng.below(4) {
         let mut body = String::new();
         type_text_with(rng, plan.with, 3, &["'a", "'b"], &nullary, &unary, &mut body);
@@ -632,6 +671,11 @@ pub(crate) fn program_source(rng: &mut Rng, plan: impl Into<Plan>) -> String {
         source.push_str(PATTERN_VALUES);
         if plan.has(VARIANTS) {
             source.push_str(PATTERN_ROWS);
+        }
+    }
+    if plan.has(SUBTYPING) {
+        for value in subtyping_values(plan) {
+            source.push_str(value);
         }
     }
     source.push_str("let dup = x => (x, x)\n");
@@ -665,6 +709,77 @@ const PATTERN_VALUES: &str = "external q0: (n0, n1, int, (int, t0)) => unit = \"
 /// one with an argument).
 const PATTERN_ROWS: &str = "external q4: ([#A(n0) | #B], [#A(int) | #B], [#A(int) | #C], [#A | #B]) => unit = \"q4\"\n\
      external q5: ([> #A(n0)], [< #A(int) | #B], [#C(n1)]) => unit = \"q5\"\n";
+
+/// The declarations of a [`SUBTYPING`] program: an abstract type with a
+/// covariant, one with a contravariant and one with an invariant
+/// parameter (an abstract type without an annotation is invariant); an
+/// abbreviation over two of them, which expands; a private
+/// abbreviation, which `subtype_rec` expands on the left only
+/// (3705-3706) and `build_subtype` does not expand (`generic_abbrev` is
+/// false for a private abstract type, compiler/ml/ctype.ml:1317-1321);
+/// and a variant whose parameter is phantom, so neither `co` nor `cn`:
+/// `build_subtype` replaces its argument with a new variable (3496),
+/// the one change it makes outside an object or a variant row (a
+/// program without them never uses the budget up), and `subtype_rec`
+/// takes two of one path by variance (3679-3704) before any arm that
+/// reads a declaration (decision 124). The arms of 3673-3706 and
+/// 3465-3500.
+const SUBTYPING_TYPES: &str = "type co<+'a>\ntype contra<-'a>\ntype inv<'a>\ntype ex<'a> = (co<'a>, contra<'a>)\n\
+     type ph<'a> = Ph\ntype pr<'a> = private ('a, int)\n";
+
+/// O(1): the values of a [`SUBTYPING`] program, after the generated
+/// ones: each is a function of eight parameters, four pairs of types to
+/// coerce one into the other (parameters `2k` and `2k + 1`; the
+/// generator takes a pair three times in four, [`Op::Child`]), so that
+/// a coercion reaches the arms of `subtype_rec` and `build_subtype`
+/// (compiler/ml/ctype.ml:3427-3587, 3643-4210) that two random types
+/// rarely do: constructors by variance, over a variable and over a
+/// structure; tuples of two lengths; arrows with and without a label;
+/// with [`OBJECTS`], objects with fewer and with more fields, open and
+/// closed, a mutable field on either side (in values of their own,
+/// whose objects are all closed: the instance of a template with an
+/// open row duplicates its cells, [`CELLS`]); with [`VARIANTS`],
+/// closed, open and bounded rows with fewer and with more tags, a tag
+/// with an argument against one without; with [`UNIVARS`], polymorphic
+/// fields with zero, one and two variables, bound in either order, and
+/// rows whose row variable is bound.
+fn subtyping_values(plan: Plan) -> Vec<&'static str> {
+    let mut values = vec![
+        "external w0: (co<'a>, co<int>, contra<'a>, contra<int>, inv<'a>, inv<int>, ex<'a>, ex<int>) => unit = \"w0\"\n",
+        "external w1: ((int, 'a), (int, 'a, string), (~x: int) => 'a, int => 'a, 'a => int, int => 'b, inv<(int, 'a)>, inv<(int, int)>) => unit = \"w1\"\n",
+        "external w2: (ph<int>, ph<string>, pr<int>, (int, int), (int, int), pr<int>, pr<'a>, pr<int>) => unit = \"w2\"\n",
+    ];
+    if plan.has(OBJECTS) {
+        values.push(
+            "external w3: ({\"x\": int, \"y\": string}, {\"x\": int}, {\"x\": int}, {\"x\": int, \"y\": string}, {..\"x\": int}, {\"x\": int}, {\"x\": 'a}, {\"x\": int, \"z\": t0}) => unit = \"w3\"\n",
+        );
+        values.push(
+            "external w4: (co<{\"x\": int, \"y\": string}>, co<{\"x\": int}>, contra<{\"x\": int}>, contra<{\"x\": int, \"y\": string}>, inv<{\"x\": int}>, inv<{\"x\": int, \"y\": string}>, {\"x\": int} => int, {\"x\": int, \"y\": string} => int) => unit = \"w4\"\n",
+        );
+        values.push(
+            "external w5: ({\"x\": int, @set \"y\": string}, {\"x\": int, \"y\": string}, {\"x\": int, \"y\": string}, {\"x\": int, @set \"y\": string}, {\"x\": int, @set \"y\": 'a}, {\"x\": int, @set \"y\": string}, co<{\"x\": int, @set \"y\": string}>, co<{\"x\": int}>) => unit = \"w5\"\n",
+        );
+    }
+    if plan.has(VARIANTS) {
+        values.push(
+            "external w6: ([#A | #B(int)], [#A | #B(int) | #C], [#A | #B(int) | #C], [#A | #B(int)], [> #A], [< #A | #B(int)], [#A(int) | #B], [#A | #B]) => unit = \"w6\"\n",
+        );
+        values.push(
+            "external w7: ([< #A | #B(int)], [#A | #B(int) | #C], [#A], [> #A | #B], co<[#A]>, co<[#A | #B]>, [#A | #B(int)] => int, [#A] => int) => unit = \"w7\"\n",
+        );
+    }
+    if plan.has(UNIVARS) && plan.has(OBJECTS) {
+        values.push(
+            "external w8: ({\"f\": 'p. 'p => 'p}, {\"f\": int => int}, {\"f\": 'p. ('p, int) => 'p}, {\"f\": 'q. ('q, int) => 'q}, {\"f\": 'q 'p. ('p, 'q) => 'p}, {\"f\": 'p 'q. ('p, 'q) => 'p}, {\"f\": 'p. 'p => 'p, \"g\": int}, {\"f\": 'p. 'p => 'p}) => unit = \"w8\"\n",
+        );
+        if plan.has(VARIANTS) {
+            values.push(
+                "external w9: ({\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A | #B] as 'p) => 'p}, {\"f\": 'p. ([< #A | #B] as 'p) => 'p}, {\"f\": 'p. ([< #A] as 'p) => 'p}, {\"f\": [#A] => [#A]}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": [#A] => [#A]}) => unit = \"w9\"\n",
+            );
+        }
+    }
+    values
+}
 
 /// O(the program): compile with the old checker. Panics with the source when
 /// the generator wrote a program the old checker rejects.
@@ -829,6 +944,56 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                 5 | 6 => Op::Equal(a, b, flag),
                 _ => Op::Matches(a, b),
             }
+        } else if plan.has(SUBTYPING) && rng.below(3) == 0 {
+            // [`SUBTYPING`], `follow` being last first: two parameters of
+            // an instance of a value of [`subtyping_values`], then the
+            // coercion of the first to the second, or the typer's trial
+            // (the second enlarged, the first unified with that), or
+            // the first enlarged and the enlargement coerced to it; the
+            // same three over operands of the case; an operand and a
+            // copy of it, made at the current level or generalized
+            // inside a definition, coerced one way or the other.
+            let (a, b) = (operand(rng), operand(rng));
+            let next = operands as u16;
+            let shape = rng.below(3);
+            match rng.below(12) {
+                0..=4 => {
+                    let count = subtyping_values(plan).len();
+                    let value = values - 2 - count + rng.below(count);
+                    let i = rng.below(8);
+                    let j = if rng.below(4) != 0 { i ^ 1 } else { rng.below(8) };
+                    let (i, j) = (i as u8, j as u8);
+                    follow = match shape {
+                        0 => vec![Op::Subtype(next + 1, next + 2), Op::Child(next, j), Op::Child(next, i)],
+                        1 => vec![
+                            Op::Unify(next + 1, next + 3),
+                            Op::Enlarge(next + 2),
+                            Op::Child(next, j),
+                            Op::Child(next, i),
+                        ],
+                        _ => vec![Op::Subtype(next + 2, next + 1), Op::Enlarge(next + 1), Op::Child(next, i)],
+                    };
+                    Op::Instance(value as u16)
+                }
+                5 | 6 => {
+                    follow = match shape {
+                        0 => vec![Op::Unify(a, next)],
+                        _ => vec![Op::Subtype(next, b)],
+                    };
+                    Op::Enlarge(b)
+                }
+                7 => {
+                    follow = vec![if rng.below(2) == 0 { Op::Subtype(a, next) } else { Op::Subtype(next, a) }];
+                    Op::Copy(a)
+                }
+                8 if depth < 4 => {
+                    let pair = if rng.below(2) == 0 { Op::Subtype(a, next) } else { Op::Subtype(next, a) };
+                    follow = vec![pair, Op::Generalize(next), Op::EndDef, Op::Copy(a)];
+                    Op::BeginDef
+                }
+                9 => Op::Enlarge(a),
+                _ => Op::Subtype(a, b),
+            }
         } else if plan.has(BUILD) && rng.below(4) == 0 {
             match rng.below(4) {
                 0 => Op::Var,
@@ -852,7 +1017,7 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
             }
         };
         match op {
-            Op::Instance(_) | Op::Copy(_) | Op::Expand(_) => operands += 1,
+            Op::Instance(_) | Op::Copy(_) | Op::Expand(_) | Op::Enlarge(_) => operands += 1,
             Op::Var
             | Op::Tuple(..)
             | Op::Child(..)
@@ -867,9 +1032,9 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
             Op::EndDef => {
                 depth -= 1;
                 if !follow.is_empty() {
-                    // The `EndDef` of a [`RELATIONS`] sequence: what
-                    // follows it is drawn already. No other plan has an
-                    // `EndDef` in `follow`.
+                    // The `EndDef` of a [`RELATIONS`] or a [`SUBTYPING`]
+                    // sequence: what follows it is drawn already. No other
+                    // plan has an `EndDef` in `follow`.
                 } else if plan.has(BUILD) && rng.below(2) == 0 {
                     let (tuple, var) = (operands as u16, operands as u16 + 1);
                     let unify = if rng.below(2) == 0 {
@@ -1217,6 +1382,51 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 answer = Some(("matches", ctype::matches(ctx, env, ty, pattern)));
                 ctx.clear_abbrev_memos();
             }
+            Op::Subtype(left, right) => {
+                let (left, right) = (operands[left as usize], operands[right as usize]);
+                let _ = write!(relations, "{index}: subtype = ");
+                // The typer's two calls (types/typecore.rs `type_coerce`).
+                let clashed = match ctype::subtype(ctx, env, left, right) {
+                    Err(_) => {
+                        relations.push_str("clash");
+                        true
+                    }
+                    Ok(constraints) => {
+                        let pairs = old_constraints(&constraints);
+                        let _ = write!(relations, "{}", pairs.len());
+                        for (left, right) in pairs {
+                            let mut seen = OldSeen {
+                                nodes: Vec::new(),
+                                cells: plan.has(CELLS).then(Vec::new),
+                                refs: plan.has(REFS).then(Vec::new),
+                                bare_nil: false,
+                            };
+                            relations.push_str(" [");
+                            old_form(ctx, base, plan.tier.names(), left, &mut seen, &mut relations);
+                            relations.push_str(" :> ");
+                            old_form(ctx, base, plan.tier.names(), right, &mut seen, &mut relations);
+                            relations.push(']');
+                        }
+                        let forced = ctype::force_subtype(ctx, env, constraints).is_ok();
+                        relations.push_str(if forced { ", forced" } else { ", force clash" });
+                        !forced
+                    }
+                };
+                relations.push('\n');
+                if clashed {
+                    // A coercion that clashes ends the case in every mode
+                    // (no plan with [`EXPLAIN`] has [`SUBTYPING`]); its
+                    // answer line is compared.
+                    return Outcome { failed: Some(index), form: relations, unchanged: 0, changed: 0 };
+                }
+            }
+            Op::Enlarge(operand) => {
+                let ty = operands[operand as usize];
+                let (enlarged, warn) = ctype::enlarge_type(ctx, env, ty);
+                let same = if ctx.repr(enlarged) == ctx.repr(ty) { "same" } else { "new" };
+                let _ = writeln!(relations, "{index}: enlarge = {warn}, {same}");
+                operands.push(enlarged);
+            }
             Op::Instance(value) => operands.push(ctype::instance(ctx, old.values[value as usize])),
             // `instance env` (ctype.ml:846-851): the copy of a member
             // joins the member's set.
@@ -1346,6 +1556,31 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
         outcome.form.push_str(&old_equations(&old, &current));
     }
     outcome
+}
+
+/// O(constraints): the two types of each constraint the old checker
+/// collected, in the order `force_subtype` unifies them. Its constraints
+/// are private to types/ctype.rs (`SubtypeConstraint`, whose fields are
+/// not `pub`), and that file is not the harness's to change; they are
+/// read from the text `Debug` gives them, in which each constraint shows
+/// as `t1: TypeExprRef(n), t2: TypeExprRef(m)` and nothing else does.
+fn old_constraints(constraints: &ctype::SubtypeConstraints) -> Vec<(TypeExprRef, TypeExprRef)> {
+    let text = format!("{constraints:?}");
+    let number = |rest: &str| -> (u32, usize) {
+        let end = rest.find(')').expect("a closing parenthesis");
+        (rest[..end].parse().expect("a type index"), end)
+    };
+    let mut pairs = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("t1: TypeExprRef(") {
+        rest = &rest[at + "t1: TypeExprRef(".len()..];
+        let (left, end) = number(rest);
+        rest = rest[end..].strip_prefix("), t2: TypeExprRef(").expect("t2 after t1");
+        let (right, end) = number(rest);
+        rest = &rest[end..];
+        pairs.push((TypeExprRef(left), TypeExprRef(right)));
+    }
+    pairs
 }
 
 /// One pattern unification on the old checker, as `unify_pattern_types_gadt`
@@ -2191,6 +2426,43 @@ impl New {
                 self.checker.cleanup_abbrev();
                 self.answer("matches", answer != (fault == Fault::WrongAnswer));
             }
+            Op::Subtype(left, right) => {
+                let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
+                let mut line = format!("{}: subtype = ", self.applied);
+                let mut coercion = super::relate::Coercion::default();
+                let collected = self.checker.subtype(left, right, &mut coercion).is_ok();
+                if !collected {
+                    line.push_str("clash\n");
+                    self.relations.push_str(&line);
+                    return Err(());
+                }
+                let _ = write!(line, "{}", coercion.constraints.len());
+                for index in 0..coercion.constraints.len() {
+                    let constraint = coercion.constraints[index];
+                    let mut seen = vec![NONE; self.checker.g.nodes.len()];
+                    let mut count = 0;
+                    self.cells.clear();
+                    self.refs.clear();
+                    line.push_str(" [");
+                    self.node_form(constraint.left, &mut seen, &mut count, &mut line);
+                    line.push_str(" :> ");
+                    self.node_form(constraint.right, &mut seen, &mut count, &mut line);
+                    line.push(']');
+                }
+                let forced = self.checker.force_subtype(&coercion).is_ok();
+                line.push_str(if forced { ", forced\n" } else { ", force clash\n" });
+                self.relations.push_str(&line);
+                if !forced {
+                    return Err(());
+                }
+            }
+            Op::Enlarge(operand) => {
+                let ty = self.operands[operand as usize];
+                let (enlarged, warn) = self.checker.enlarge_type(ty);
+                let same = if self.checker.g.repr(enlarged) == self.checker.g.repr(ty) { "same" } else { "new" };
+                let _ = writeln!(self.relations, "{}: enlarge = {warn}, {same}", self.applied);
+                self.operands.push(enlarged);
+            }
             Op::Gadt(left, right, flags) => {
                 let (left, right) = (self.operands[left as usize], self.operands[right as usize]);
                 if fault == Fault::ExpressionMode {
@@ -2549,6 +2821,10 @@ pub(crate) fn run_new(program: &Program, plan: impl Into<Plan>, ops: &[Op], faul
         };
         new.applied = index;
         if new.apply(op, fault).is_err() {
+            if let Op::Subtype(..) = op {
+                // As on the old side: the case ends, with the answers.
+                return Outcome { failed: Some(index), form: new.relations, unchanged: 0, changed: 0 };
+            }
             if !explain {
                 return Outcome::ended(index);
             }
