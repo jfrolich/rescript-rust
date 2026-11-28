@@ -2954,6 +2954,20 @@ pub(crate) fn run_plan(
     programs: u64,
     per_program: u64,
 ) -> (Coverage, Vec<(u64, String)>) {
+    run_plan_with(plan, first_seed, programs, per_program, |_, _| {})
+}
+
+/// [`run_plan`], and `each` is shown the program and the operations of
+/// every case before the case runs, so that a test reads the cases
+/// without compiling the programs again (every compilation publishes
+/// into the process's pool, which the whole test binary shares).
+pub(crate) fn run_plan_with(
+    plan: impl Into<Plan>,
+    first_seed: u64,
+    programs: u64,
+    per_program: u64,
+    mut each: impl FnMut(&Program, &[Op]),
+) -> (Coverage, Vec<(u64, String)>) {
     let plan = plan.into();
     let mut coverage = Coverage::default();
     let mut mismatches = Vec::new();
@@ -2965,6 +2979,7 @@ pub(crate) fn run_plan(
             let case_seed = seed.wrapping_mul(1_000_003).wrapping_add(sequence);
             let mut rng = Rng(case_seed);
             let ops = operations(&mut rng, plan, program.values.len());
+            each(&program, &ops);
             match compare(case_seed, &program, plan, &ops, Fault::None) {
                 Ok(outcome) => {
                     coverage.cases += 1;
@@ -6963,9 +6978,12 @@ mod tests {
             let mut counts = [0usize; 6];
             let mut subtype = [0usize; SUBTYPE_ARMS.len()];
             let mut enlarge = [0usize; ENLARGE_ARMS.len()];
+            // One compilation a program (`case` would make one a case):
+            // the cases are the same.
             for seed in 1..=12u64 {
+                let program = compile(program_source(&mut Rng(seed), plan));
                 for sequence in 0..100u64 {
-                    let (program, ops) = case(plan, seed * 1_000_003 + sequence);
+                    let ops = operations(&mut Rng(seed * 1_000_003 + sequence), plan, program.values.len());
                     subtyping_answers(&run_old(&program, plan, &ops).form, &mut counts);
                     count_arms(&program, plan, &ops, &mut subtype, &mut enlarge);
                 }
@@ -7094,7 +7112,11 @@ mod tests {
         for (at, programs) in [(0, 100), (1, 100), (2, 50)] {
             let with = SUBTYPING_PLANS[at];
             let plan = Plan::new(Tier::Full, with);
-            let (coverage, differing) = run_plan(plan, 1, programs, 100);
+            // The arms, on the cases `run_plan` draws.
+            let (mut plan_subtype, mut plan_enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
+            let (coverage, differing) = run_plan_with(plan, 1, programs, 100, |program, ops| {
+                count_arms(program, plan, ops, &mut plan_subtype, &mut plan_enlarge)
+            });
             let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
             let lists: &[(&str, &[u64], SeedClass)] = match at {
                 0 => &[],
@@ -7125,15 +7147,6 @@ mod tests {
                 }
             }
             assert!(refused.is_empty(), "{} listed seeds do not fit their class\n{}", refused.len(), refused.join("\n"));
-            // The arms, on the cases `run_plan` drew.
-            let (mut plan_subtype, mut plan_enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
-            for seed in 1..=programs {
-                let program = compile(program_source(&mut Rng(seed), plan));
-                for sequence in 0..100 {
-                    let ops = operations(&mut Rng(seed * 1_000_003 + sequence), plan, program.values.len());
-                    count_arms(&program, plan, &ops, &mut plan_subtype, &mut plan_enlarge);
-                }
-            }
             print_arms(with, &plan_subtype, &plan_enlarge);
             subtype.iter_mut().zip(plan_subtype).for_each(|(sum, count)| *sum += count);
             enlarge.iter_mut().zip(plan_enlarge).for_each(|(sum, count)| *sum += count);
