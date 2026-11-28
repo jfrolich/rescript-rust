@@ -32,9 +32,9 @@
 //! unit is complete; check mode compares the names with the pass. The
 //! names are not printed yet.
 use super::js::{Found, Js, JsxHead, Pools};
-use super::js_stmt::JsStmt;
-use crate::bir::{Bir, FuncId, ImportId, NodeId, Op, VarId};
-use crate::emit::row::Kind;
+use super::js_stmt::{Below, JsStmt};
+use crate::bir::{Bir, FuncId, ImportId, NodeId, VarId};
+use crate::emit::row::{Kind, flag};
 use crate::emit::{Printed, Subject, Tables};
 use crate::name::Name;
 
@@ -724,13 +724,8 @@ pub(crate) struct Scratch<B: JsStmt> {
     /// be rebuilt (`JsStmt::list`).
     staged: Vec<B::S>,
     /// The rows of the function literals of the held statements, in the
-    /// order the prelude chained them.
+    /// order the descent found them (`JsStmt::below`: operand order).
     literals: Vec<u32>,
-    /// By statement id: the first row attached to the statement, plus one;
-    /// by the id of an expression above a literal: its statement, plus one.
-    marks: Vec<u32>,
-    /// By row: the next row attached to the same statement, plus one.
-    next: Vec<u32>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
@@ -744,8 +739,6 @@ impl<B: JsStmt> Default for Scratch<B> {
             held: Vec::new(),
             staged: Vec::new(),
             literals: Vec::new(),
-            marks: Vec::new(),
-            next: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
         }
@@ -791,8 +784,6 @@ impl<B: JsStmt> Storage<B> {
         let (rows, imports) = (log.rows.len(), bir.pools.j_modules.len());
         let longest = log.rows.iter().map(|row| row.free_len as usize).max().unwrap_or(0);
         let scratch = &mut self.scratch;
-        scratch.marks.reserve_exact(bir.nodes.len().saturating_sub(scratch.marks.len()));
-        scratch.next.reserve_exact(rows.saturating_sub(scratch.next.len()));
         scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
         scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
@@ -811,12 +802,12 @@ pub(crate) struct Replayed {
     pub(crate) scopes: usize,
     /// Free entries and binders reserved, one step each.
     pub(crate) reserved: usize,
-    /// Ancestors read on the way from a literal to its statement.
-    pub(crate) ancestors: usize,
-    /// Reservations that named a variable for the first time in a statement
-    /// with more than one function literal: the order of the literals then
-    /// decides names, and the replay reads them in the order they closed.
-    pub(crate) ambiguous_orders: usize,
+    /// Nodes the descent read to find the function literals of the
+    /// statements (`JsStmt::below`), one step each: on rows every
+    /// expression node of a statement outside function literals, in a
+    /// unit that has a function; on an implementation that keeps
+    /// `HAS_FUN` only the nodes on the way to a literal.
+    pub(crate) descended: usize,
     /// Statements taken out of a list and staged for its rebuild: what
     /// "moves equal statements" counts.
     pub(crate) moves: usize,
@@ -825,9 +816,9 @@ pub(crate) struct Replayed {
     pub(crate) unnamed_references: usize,
 }
 impl Replayed {
-    /// All steps. Constant.
+    /// All steps. Cost: O(1), three additions.
     pub(crate) fn steps(&self) -> usize {
-        self.statements + self.scopes + self.reserved + self.ancestors
+        self.statements + self.scopes + self.reserved + self.descended
     }
 }
 
@@ -843,8 +834,9 @@ impl Replayed {
 /// statement, by its kind (naming.rs `stmt`): the binders it names (a
 /// declaration's variable; a loop variable; `Tables::synthetic` for the
 /// cached bound of a range loop whose bound is neither a number nor a
-/// reference), then its function literals in the order they closed (the
-/// prelude's chain, by the statement's id), then its lists in print order
+/// reference), then its function literals in print order (the order
+/// `JsStmt::below` finds them in, which is the pass's), then its lists in
+/// print order
 /// (`JsStmt::bodies`), the catch variable of a `try` between its body and
 /// its handler. A function literal (naming.rs `function`): the reservation
 /// is its free list with the binder of its declaration merged in, in
@@ -853,14 +845,16 @@ impl Replayed {
 /// the parameters (not the first one of a method without `FIRST_READ`) and
 /// the body's list; `Tables::leave`.
 ///
-/// The prelude attaches each closed row whose literal is live to the
-/// statement its literal stands in, by reading the literal's ancestors up
-/// to the first statement or marked expression; the walk reads no node:
-/// a literal's body is taken and put back by its header
-/// (`JsStmt::literal_body`, `set_literal_body`). Cost: one step and one
-/// move per statement of the final lists, one per row, one per reserved
-/// entry, one per ancestor between a literal and its statement (a node is
-/// read at most twice), plus the cost of each `Tables` call. Then
+/// The function literals of a statement are found by one descent of its
+/// own expressions (`JsStmt::below` with `HAS_FUN`), asked only in a unit
+/// whose log has a function's row; the walk reads no node: a literal is
+/// given by its header, its row is the log's by that header, and its
+/// body is taken and put back by it (`JsStmt::literal_body`,
+/// `set_literal_body`). A literal the walk does not reach (below an
+/// omitted declaration, or released) is not read at all. Cost: one step
+/// and one move per statement of the final lists, one per literal
+/// reached, one per reserved entry, one per node the descent reads
+/// (`Replayed::descended`), plus the cost of each `Tables` call. Then
 /// one load per variable of the unit (its use count, for
 /// `unnamed_references`), and one read per row and per parameter of a row
 /// with `ETA`. Nothing is allocated once
@@ -883,8 +877,13 @@ pub(crate) fn replay<B: JsStmt>(
     printed.modules.clear();
     printed.modules.resize(imports, None);
     printed.finishes.clear();
-    let mut replay = Replay { js: &mut *js, bir: &mut *bir, idents, log: &log, tables, scratch, printed, done: Replayed::default() };
-    replay.prelude();
+    // A unit without a function has only the program's row: no statement
+    // is descended for a literal.
+    let want = if log.rows.len() > 1 { flag::HAS_FUN } else { 0 };
+    if want != 0 {
+        js.reserve_below(bir);
+    }
+    let mut replay = Replay { js: &mut *js, bir: &mut *bir, idents, log: &log, tables, scratch, printed, want, done: Replayed::default() };
     for &import in program.imports {
         replay.name_import(import);
     }
@@ -952,53 +951,13 @@ struct Replay<'a, 'b, B: JsStmt> {
     tables: &'b mut Tables,
     scratch: &'b mut Scratch<B>,
     printed: &'b mut Printed,
+    /// What the descent of a statement is asked for: `flag::HAS_FUN` in a
+    /// unit whose log has a function's row, nothing otherwise.
+    want: u16,
     done: Replayed,
 }
 
 impl<B: JsStmt> Replay<'_, '_, B> {
-    /// Attach each closed, live row to the statement its literal stands in
-    /// (see `replay`). One step per row and per ancestor read; an ancestor
-    /// is read once on the first walk and once when it is marked.
-    fn prelude(&mut self) {
-        let (bir, scratch): (&Pools, _) = (&*self.bir, &mut *self.scratch);
-        scratch.marks.clear();
-        scratch.marks.resize(bir.nodes.len(), 0);
-        scratch.next.clear();
-        scratch.next.resize(self.log.rows.len(), 0);
-        for row in (1..self.log.rows.len()).rev() {
-            self.done.scopes += 1;
-            let info = self.log.rows[row];
-            if info.flags & ScopeRow::CLOSED == 0 {
-                continue;
-            }
-            let Some(literal) = bir.func_owners.get(info.function.index()).copied().flatten() else { continue };
-            // The first walk: up to a statement or a marked expression.
-            let mut at = bir.parents[literal.index()];
-            let (stop, statement) = loop {
-                let Some(node) = at else { break (None, None) };
-                self.done.ancestors += 1;
-                if is_statement(bir.nodes[node.index()].op()) {
-                    break (Some(node), Some(node));
-                }
-                let mark = scratch.marks[node.index()];
-                if mark != 0 {
-                    break (Some(node), Some(NodeId(mark - 1)));
-                }
-                at = bir.parents[node.index()];
-            };
-            let (Some(stop), Some(statement)) = (stop, statement) else { continue };
-            // The second walk marks the expressions passed on the first.
-            let mut node = bir.parents[literal.index()].expect("read on the first walk");
-            while node != stop {
-                self.done.ancestors += 1;
-                scratch.marks[node.index()] = statement.0 + 1;
-                node = bir.parents[node.index()].expect("read on the first walk");
-            }
-            scratch.next[row] = scratch.marks[statement.index()];
-            scratch.marks[statement.index()] = row as u32 + 1;
-        }
-    }
-
     /// The statements of the block `root` and everything below them, one
     /// frame per open list. Cost: one step and one move per statement of
     /// the lists, one `list` and one `set_body` (or literal write) per list,
@@ -1088,10 +1047,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     }
 
     /// Reach `statement`, taken out of its list: name its binders, then
-    /// open its literals and lists, or stage it when it has none. Cost: one
-    /// `Tables::add` per binder, `finish` for a range loop, one read per
-    /// row attached to the statement, one push.
-    fn statement(&mut self, statement: B::S) {
+    /// find its function literals (`JsStmt::below`) and open them and its
+    /// lists, or stage it when it has none. A literal is kept by the row
+    /// its header has in the log, when that row is closed: a literal
+    /// without one is not walked. Cost: one `Tables::add` per binder,
+    /// `finish` for a range loop, one step per node the descent reads
+    /// and one per literal found, one push.
+    fn statement(&mut self, mut statement: B::S) {
         let kind = self.js.stmt_kind(self.bir, &statement);
         match kind {
             Kind::Declare => match self.declaration(&statement) {
@@ -1127,12 +1089,19 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         // "T6r", decision 12).
         debug_assert!(kind != Kind::Rest, "a rest declaration in a lowered unit");
         let first = self.scratch.literals.len();
-        let mut row = self.scratch.marks[self.js.stmt_id(self.bir, &statement) as usize];
-        while row != 0 {
-            self.scratch.literals.push(row - 1);
-            row = self.scratch.next[row as usize - 1];
-        }
+        let (log, found) = (self.log, &mut self.scratch.literals);
+        let read = self.js.below(self.bir, &mut statement, self.want, |below| {
+            if let Below::Function(header) = below
+                && let Some(scope) = log.scope(header)
+                && log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0
+            {
+                found.push(scope.0);
+            }
+            false
+        });
         let literals = index(self.scratch.literals.len() - first);
+        self.done.descended += read as usize;
+        self.done.scopes += literals as usize;
         let bodies = self.js.bodies(self.bir, &statement);
         if literals == 0 && bodies == 0 {
             self.scratch.staged.push(statement);
@@ -1209,9 +1178,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let info = self.log.rows[row as usize];
         let header = info.function;
         let held = self.scratch.held.last().expect("a held statement");
-        // More than one literal in the statement: the order of the
-        // reservations is the closing order, not a print order.
-        let several = held.literals > 1;
         let statement = &held.statement;
         let binder = (held.kind == Kind::Declare
             && self.js.value_of(self.bir, statement).and_then(|value| self.js.function_of(self.bir, value)) == Some(header)
@@ -1228,17 +1194,17 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             if let Some(own) = pending {
                 match ident_order(self.bir, self.idents, own, entry) {
                     std::cmp::Ordering::Less => {
-                        self.reserve(own, several);
+                        self.reserve(own);
                         pending = None;
                     }
                     std::cmp::Ordering::Equal => pending = None,
                     std::cmp::Ordering::Greater => {}
                 }
             }
-            self.reserve(entry, several);
+            self.reserve(entry);
         }
         if let Some(own) = pending {
-            self.reserve(own, several);
+            self.reserve(own);
         }
         if let Some(binder) = binder {
             self.name(binder);
@@ -1263,7 +1229,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
 
     /// Reserve one entry of a literal's reservation and keep it for
     /// `Tables::enter`. One step.
-    fn reserve(&mut self, entry: FreeRef, several: bool) {
+    fn reserve(&mut self, entry: FreeRef) {
         let subject = match (entry.as_var(), entry.as_import()) {
             (Some(var), _) => self.subject(var),
             (None, Some(import)) => Some(self.import_subject(import)),
@@ -1271,9 +1237,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         };
         let Some(subject) = subject else { return };
         self.done.reserved += 1;
-        if self.tables.reserve(subject) && several {
-            self.done.ambiguous_orders += 1;
-        }
+        self.tables.reserve(subject);
         self.scratch.reservation.push(subject);
         if subject.stamp == 0 {
             return;
@@ -1314,30 +1278,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let id = &self.bir.pools.j_modules[import.index()].id;
         Subject { slot: index(self.bir.vars.len() + import.index()), stamp: id.stamp(), name: id.name_atom() }
     }
-}
-
-/// Whether nodes of `op` are statements. Cost: O(1), one match on `op`.
-fn is_statement(op: Op) -> bool {
-    matches!(
-        op,
-        Op::SBlock
-            | Op::SDecl
-            | Op::SExp
-            | Op::SIf
-            | Op::SWhile
-            | Op::SForRangeExisting
-            | Op::SForRange
-            | Op::SForOf
-            | Op::SForAwaitOf
-            | Op::SSwitch
-            | Op::SReturn
-            | Op::SThrow
-            | Op::STry
-            | Op::SBreak
-            | Op::SContinue
-            | Op::SDebugger
-            | Op::SRest
-    )
 }
 
 /// The free lists of the live rows, copies included (the pass keeps one
@@ -1397,7 +1337,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Place>(), 8);
         assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 12);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
-        assert_eq!(std::mem::size_of::<Replayed>(), 56);
+        assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
         assert_eq!(std::mem::size_of::<Declaration>(), 1);
         assert_eq!(std::mem::size_of::<super::super::jsx::PrintedForm>(), 1);
@@ -1421,7 +1361,7 @@ mod tests {
         assert!(log.open.is_empty() && log.run.is_empty() && log.children.is_empty());
         assert_eq!((log.steps, log.adopted_nodes), (0, 0));
         let scratch: Scratch<Rows> = Scratch::default();
-        assert!(scratch.marks.is_empty() && scratch.next.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
+        assert!(scratch.literals.is_empty() && scratch.staged.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         assert_eq!(program.imports.len() + program.reservations.len() + program.exports.len() + program.raw.len(), 0);
         assert_eq!(Replayed::default().steps(), 0);
@@ -1538,8 +1478,7 @@ mod tests {
         /// (`emit::naming::compare_with_pass` on the exported program, its
         /// module list `imports`, its reservations and exports those of
         /// `reservations` and `exports`): every name, every cached bound
-        /// and every free list agree, no order is in question and no
-        /// reference is left unnamed. Returns the names by variable and the
+        /// and every free list agree, and no reference is left unnamed. Returns the names by variable and the
         /// cached bounds.
         fn agrees(mut self, statements: &[NodeId], imports: &[ImportId], reservations: &[VarId], exports: &[VarId]) -> (Vec<Option<String>>, Vec<String>) {
             use crate::js_ir::ModulePathResolver;
@@ -1572,7 +1511,7 @@ mod tests {
             println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false));
             let stats = crate::emit::compare_with_pass(&printed, &idents, &modules, &free, &js, &resolver, false).expect("the pass supports the unit");
             assert_eq!((stats.name_differences, stats.finish_differences, stats.free_differences), (0, 0, 0), "{stats:?} {printed:?}");
-            assert_eq!((replayed.ambiguous_orders, replayed.unnamed_references), (0, 0), "{replayed:?}");
+            assert_eq!(replayed.unnamed_references, 0, "{replayed:?}");
             assert_eq!(stats.names_replayed, stats.names_pass, "{stats:?} {printed:?}");
             (
                 printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(),
@@ -1868,7 +1807,7 @@ mod tests {
         let (mut u, statement, _, [v, inner]) = nested(true);
         let (names, replayed) = u.names(&[statement], &[]);
         assert_eq!((name(&names, v), name(&names, inner)), (Some("v"), Some("v$1")));
-        assert_eq!((replayed.ambiguous_orders, replayed.unnamed_references), (0, 0));
+        assert_eq!(replayed.unnamed_references, 0);
         let (mut u, statement, _, [v, inner]) = nested(false);
         let (names, _) = u.names(&[statement], &[]);
         assert_eq!((name(&names, v), name(&names, inner)), (Some("v"), Some("v")));
@@ -2083,9 +2022,11 @@ mod tests {
     }
 
     /// `[() => [left], () => [right]]; let a = null; let a' = null`, where
-    /// the literals capture the two `a`s declared after them. Returns the
-    /// names of `left` and `right` and what the replay did.
-    fn two_literals(swapped: bool) -> ([Option<String>; 2], Replayed) {
+    /// the literals capture the two `a`s declared after them; with
+    /// `reversed` the literal built (and closed) first is printed second.
+    /// Returns the names of the variables the literal printed first and
+    /// the one printed second capture.
+    fn two_literals(swapped: bool, reversed: bool) -> [Option<String>; 2] {
         let mut u = Unit::new();
         let (first, second) = (u.local("a"), u.local("a"));
         let (left, right) = if swapped { (first, second) } else { (second, first) };
@@ -2095,28 +2036,33 @@ mod tests {
             open(&mut u.b);
             let body = u.read(&[captured]);
             let body = u.ret(body);
-            literals.push(u.function(header, &[body]).0);
+            literals.push((u.function(header, &[body]).0, captured));
         }
-        let both = u.b.new_node(View::JArray { values: &literals }, 0);
+        if reversed {
+            literals.reverse();
+        }
+        let both = u.b.new_node(View::JArray { values: &[literals[0].0, literals[1].0] }, 0);
         let effect = u.effect(both);
         let (a, b) = (u.b.new_node(View::JNull, 0), u.b.new_node(View::JNull, 0));
         let statements = [effect, u.declare(first, a), u.declare(second, b)];
         let (names, replayed) = u.names(&statements, &[]);
-        ([names[left.index()].clone(), names[right.index()].clone()], replayed)
+        assert_eq!(replayed.unnamed_references, 0);
+        [names[literals[0].1.index()].clone(), names[literals[1].1.index()].clone()]
     }
 
     #[test]
-    fn two_function_literals_of_one_statement_are_replayed_in_closing_order_and_counted() {
-        // The literal that closed first names its variable `a` (the pass:
-        // the literal printed first, `emit::naming`,
-        // `two_function_literals_of_one_statement_name_what_they_capture_in_print_order`).
-        // Both reservations name a variable for the first time in a
-        // statement with two literals: both are counted, so a unit where
-        // closing order and print order could differ is visible.
+    fn two_function_literals_of_one_statement_are_replayed_in_print_order() {
+        // The literal printed first names its variable `a` (the pass:
+        // `emit::naming`,
+        // `two_function_literals_of_one_statement_name_what_they_capture_in_print_order`),
+        // whichever variable it captures and whichever literal closed
+        // first: the descent gives the literals of a statement in operand
+        // order, so the order in which the lowering closed them decides
+        // nothing.
         for swapped in [false, true] {
-            let (names, replayed) = two_literals(swapped);
-            assert_eq!(names, [Some("a".to_string()), Some("a$1".to_string())]);
-            assert_eq!(replayed.ambiguous_orders, 2);
+            for reversed in [false, true] {
+                assert_eq!(two_literals(swapped, reversed), [Some("a".to_string()), Some("a$1".to_string())], "{swapped} {reversed}");
+            }
         }
     }
 
@@ -2135,10 +2081,8 @@ mod tests {
         assert_eq!(u.free(scope), [FreeRef::var(v), FreeRef::var(later)]);
         let (a, b) = (u.b.new_node(View::JNull, 0), u.b.new_node(View::JNull, 0));
         let statements = [u.declare(f, value), u.declare(v, a), u.declare(later, b)];
-        let (names, replayed) = u.names(&statements, &[]);
+        let (names, _) = u.names(&statements, &[]);
         assert_eq!((name(&names, v), name(&names, later), name(&names, f)), (Some("v"), Some("v$1"), Some("f")));
-        // One literal in the statement: its order is not in question.
-        assert_eq!(replayed.ambiguous_orders, 0);
     }
 
     #[test]
@@ -2483,7 +2427,7 @@ mod tests {
         let (mut u, statement, _, [outer_param, fresh]) = partial_application();
         let (names, replayed) = u.names(&[statement], &[]);
         assert_eq!((name(&names, outer_param), name(&names, fresh)), (Some("param"), Some("param$1")));
-        assert_eq!((replayed.ambiguous_orders, replayed.unnamed_references), (0, 0));
+        assert_eq!(replayed.unnamed_references, 0);
     }
 
     /// `let f = () => { let v = null; return param => [() => { let v' = [v];
@@ -2538,7 +2482,7 @@ mod tests {
         let (mut u, statement, _, [v, inner_v], _) = adopted_literal();
         let (names, replayed) = u.names(&[statement], &[]);
         assert_eq!((name(&names, v), name(&names, inner_v)), (Some("v"), Some("v$1")));
-        assert_eq!((replayed.ambiguous_orders, replayed.unnamed_references), (0, 0));
+        assert_eq!(replayed.unnamed_references, 0);
     }
 
     #[test]
@@ -2652,13 +2596,6 @@ mod tests {
         (u, statements)
     }
 
-    /// What the replay read to find the function literals of its
-    /// statements: its steps less the statements, the rows and the
-    /// reservations.
-    fn found(replayed: Replayed) -> usize {
-        replayed.steps() - replayed.statements - replayed.scopes - replayed.reserved
-    }
-
     #[test]
     fn the_replay_is_linear_in_statements_and_rows() {
         let run = |count: usize| {
@@ -2673,14 +2610,16 @@ mod tests {
         assert_eq!(large.statements - small.statements, 3 * 9_000);
         assert_eq!(large.scopes - small.scopes, 9_000);
         assert_eq!(large.reserved - small.reserved, 2 * 9_000);
-        // Finding a literal that is the value of its declaration costs the
-        // same for each, and at most two reads.
-        assert_eq!(found(large), 10 * found(small));
-        assert!(found(large) <= 2 * 10_000, "{}", found(large));
-        // The steps at 10,000 are ten times those at 1,000 less nine times
-        // the constant (the first declaration).
+        // The descent for the literals reads, on rows, each expression
+        // node of the statements once: the literal of a declaration, and
+        // the array and the reference of each statement of its body.
+        assert_eq!(large.descended - small.descended, 5 * 9_000);
+        // The steps are the four counts, and those at 10,000 are ten times
+        // those at 1,000 less nine times the constant (the first
+        // declaration: the statement and its value).
+        assert_eq!(large.steps(), large.statements + large.scopes + large.reserved + large.descended);
         let constant = small.steps() - (large.steps() - small.steps()) / 9;
-        assert_eq!(constant, 1);
+        assert_eq!(constant, 2);
         assert_eq!(large.steps(), 10 * small.steps() - 9 * constant);
     }
 
@@ -2707,8 +2646,8 @@ mod tests {
         // `[f1, [f2, [f3, ...]]]` in one statement: literal `k` is `k`
         // arrays below its statement. The spine has two nodes a literal
         // (the literal and its array); finding the literals reads each at
-        // most three times (on trunk an array once on the way up and at
-        // most once more by the literal that stops at it).
+        // most three times (the descent of the statement reads each
+        // once; rows read the value of each body's `return` too).
         let run = |count: usize| {
             let mut u = Unit::new();
             let mut literals = Vec::new();
@@ -2727,9 +2666,9 @@ mod tests {
             u.names(&[statement], &[]).1
         };
         let (small, large) = (run(1_000), run(10_000));
-        assert!(found(large) >= 10_000, "{}", found(large));
-        assert!(found(large) <= 3 * 2 * 10_000, "{}", found(large));
-        assert!(found(large) <= 10 * found(small) + 8, "{} -> {}", found(small), found(large));
+        assert!(large.descended >= 10_000, "{}", large.descended);
+        assert!(large.descended <= 3 * 2 * 10_000, "{}", large.descended);
+        assert!(large.descended <= 10 * small.descended + 8, "{} -> {}", small.descended, large.descended);
         // The rest of the replay: the statement and each body's `return`,
         // one row a literal, nothing reserved.
         assert_eq!((large.statements, large.scopes, large.reserved), (10_001, 10_000, 0));
