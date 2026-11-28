@@ -8004,20 +8004,22 @@ fn persistent_module_deprecated(
     if components.is_empty() {
         return ps.ps_deprecated.clone();
     }
-    signature_submodule_deprecated(pers_env, &ps.ps_sig, &components, 0)
+    signature_submodule_deprecated(pers_env, &ps.ps_sig, &components)
 }
 
+/// The deprecation of the submodule `components` of the signature `items`
+/// of a persistent unit, read as `Env.find_module` reads the components
+/// (env.ml:1516-1578), with no bound on the path: a step consumes a
+/// component or follows an alias into another unit, and units alias only
+/// the units they depend on, so the walk ends. Cost: one scan of a signature
+/// a step.
 fn signature_submodule_deprecated(
     pers_env: &crate::cmi::persistent_env::PersistentEnv,
     items: &[crate::types::decl::SignatureItem],
     components: &[crate::name::Name],
-    depth: usize,
 ) -> Option<String> {
     use crate::types::decl::{ModuleType, SignatureItem};
     let (first, rest) = components.split_first()?;
-    if depth > 32 {
-        return None;
-    }
     let md = items.iter().rev().find_map(|item| match item {
         SignatureItem::SigModule(id, md, _) if id.name_atom() == *first => Some(md),
         _ => None,
@@ -8030,13 +8032,13 @@ fn signature_submodule_deprecated(
     }
     match &md.md_type {
         ModuleType::MtySignature(items) => {
-            signature_submodule_deprecated(pers_env, items, rest, depth + 1)
+            signature_submodule_deprecated(pers_env, items, rest)
         }
         ModuleType::MtyAlias(_, path) => {
             let (unit, mut target) = persistent_path_components(path)?;
             target.extend(rest.iter().copied());
             let ps = pers_env.loaded_pers_struct(&unit)?;
-            signature_submodule_deprecated(pers_env, &ps.ps_sig, &target, depth + 1)
+            signature_submodule_deprecated(pers_env, &ps.ps_sig, &target)
         }
         _ => None,
     }
