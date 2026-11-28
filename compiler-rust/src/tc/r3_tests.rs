@@ -10726,3 +10726,64 @@ fn a_trial_of_two_packages_unifies_ten_thousand_pairs() {
     assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
     assert!(small >= 1_000, "vacuous: {small}");
 }
+
+/// Reaches the walk of `moregen_occur` below the generic level: a
+/// pattern variable at level 2 that may be instantiated
+/// (`inst_nongen`) against a tuple of n distinct variables at level 3,
+/// each node above the level walked once, then lowered to it
+/// (compiler/ml/ctype.ml:2897-2915).
+#[test]
+fn moregen_occur_walks_ten_thousand_nodes() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        let pattern = var_at(&mut c, 2);
+        let vars: Vec<Ty> = (0..n).map(|_| var_at(&mut c, 3)).collect();
+        let subject = tuple_at(&mut c, 3, &vars);
+        let mut related = false;
+        let count = steps::scope(|| related = c.moregen(true, pattern, subject));
+        assert!(related);
+        assert_eq!(c.g.repr(pattern), subject);
+        for &v in &vars {
+            assert_eq!(c.g.nodes[v.0 as usize].level, 2, "`update_level env level ty`");
+        }
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// Reaches the common tags of `moregen_row` and the arm `Reither
+/// (false, tl1, _, e1), Rpresent (Some t2) when may_inst` of each in
+/// `moregen_row_field`: two open rows of the same n tags, every tag of
+/// the pattern made present and its type instantiated to the subject's
+/// (compiler/ml/ctype.ml:3027-3085).
+#[test]
+fn moregen_row_walks_ten_thousand_common_tags() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        let labels: Vec<String> = (0..n).map(|at| format!("T{at:05}")).collect();
+        let xs: Vec<Ty> = (0..n).map(|_| var(&mut c)).collect();
+        let left: Vec<(&str, Tag)> =
+            labels.iter().zip(&xs).map(|(label, &x)| (label.as_str(), Tag::Either(false, Some(x), false))).collect();
+        let right: Vec<(&str, Tag)> =
+            labels.iter().map(|label| (label.as_str(), Tag::Present(Some(constr(&mut c, INT, &[]))))).collect();
+        let (m1, m2) = (var(&mut c), var(&mut c));
+        let pattern = variant_at(&mut c, 2, &left, m1, false, NONE);
+        let subject = variant_at(&mut c, 2, &right, m2, false, NONE);
+        let mut related = false;
+        let count = steps::scope(|| related = c.moregen(true, pattern, subject));
+        assert!(related);
+        for &x in &xs {
+            let x = c.g.repr(x);
+            let node = c.g.nodes[x.0 as usize];
+            assert_eq!((node.tag(), node.a), (CONSTR, INT));
+        }
+        let (tags, _, _) = read_row(&mut c, pattern);
+        assert!(tags.iter().all(|(_, field)| field.kind == RowFieldKind::Present));
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
