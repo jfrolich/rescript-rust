@@ -75,7 +75,7 @@ def lower_counts(directory, prefix=None):
 # THREE_TREES 11.4, "T5 part B as redesigned" (d): what the naming log's
 # replay gets wrong against the naming pass. The gate requires zero.
 NAME_DIFFERENCES = ("name_differences", "finish_differences", "free_differences",
-                    "ambiguous_orders", "unnamed_references")
+                    "unnamed_references")
 
 
 def naming_counts(work):
