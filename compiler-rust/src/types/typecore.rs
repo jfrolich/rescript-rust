@@ -23716,14 +23716,9 @@ fn expand_type_path_for_compare(
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
-    depth: usize,
     visiting: &mut PathNameSet,
     force_env_normalize: bool,
 ) -> Path {
-    if depth > 50 {
-        return *path;
-    }
-
     if !visiting.insert(*path) {
         return *path;
     }
@@ -23749,7 +23744,6 @@ fn expand_type_path_for_compare(
                                 env,
                                 pers_env,
                                 ctx,
-                                depth + 1,
                                 visiting,
                                 force_env_normalize,
                             );
@@ -23767,7 +23761,6 @@ fn expand_type_path_for_compare(
                                 env,
                                 pers_env,
                                 ctx,
-                                depth + 1,
                                 visiting,
                                 force_env_normalize,
                             );
@@ -23781,7 +23774,6 @@ fn expand_type_path_for_compare(
                     env,
                     pers_env,
                     ctx,
-                    depth + 1,
                     visiting,
                     force_env_normalize,
                 );
@@ -23808,7 +23800,6 @@ fn expand_type_path_for_compare(
             env,
             pers_env,
             ctx,
-            depth + 1,
             visiting,
             force_env_normalize,
         );
@@ -23922,7 +23913,6 @@ fn compare_type_paths_for_disambiguation_impl(
         env,
         pers_env,
         ctx,
-        0,
         &mut left_visiting,
         force_env_normalize,
     );
@@ -23931,7 +23921,6 @@ fn compare_type_paths_for_disambiguation_impl(
         env,
         pers_env,
         ctx,
-        0,
         &mut right_visiting,
         force_env_normalize,
     );
@@ -24535,7 +24524,7 @@ fn qualified_constructor_type_mismatch(
         return None;
     }
     let mut expand = |path: &Path| {
-        expand_type_path_for_compare(path, env, pers_env, ctx, 0, &mut PathNameSet::default(), true)
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
     };
     let tpath0 = match &*ctx.get_desc(ctx.repr(expected_ty)) {
         TypeDesc::Tconstr { path, .. } => *path,
