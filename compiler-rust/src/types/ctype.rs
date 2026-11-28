@@ -5541,12 +5541,15 @@ fn variant_constructor_matches_polyvariant_label(
     if tag.is_some() {
         return false;
     }
+    // variant_coercion.ml:266-268: in an unboxed variant, a constructor whose
+    // one payload is a type constructor matches every value when that is
+    // `string` and none otherwise; its name is not compared.
     if unboxed
         && let crate::types::decl::ConstructorArguments::CstrTuple(args) = &constructor.cd_args
-        && args.len() == 1
-        && type_expr_path_same(ctx, args[0], &crate::types::predef::path_string())
+        && let [arg] = args.as_slice()
+        && let TypeDesc::Tconstr { path, .. } = &*ctx.get_desc(ctx.repr(*arg))
     {
-        return true;
+        return path.same(&crate::types::predef::path_string());
     }
     constructor.cd_id.name() == label
 }
@@ -5557,11 +5560,13 @@ fn can_coerce_polyvariant_to_variant(
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
 ) -> bool {
-    // OCaml compiler/ml/variant_coercion.ml:246-286 accepts only closed
+    // OCaml compiler/ml/variant_coercion.ml:232-273 accepts only closed
     // payload-free polymorphic variant rows, then compares each row label with
-    // the target variant constructor runtime representation.
+    // the target variant constructor runtime representation. A field counts
+    // only when the row holds `Rpresent None` itself (variant_coercion.ml:239):
+    // a conjunction resolved to present through its link does not.
     row.row_fields.iter().all(|(label, field)| {
-        matches!(btype::row_field_repr(ctx, field), RowField::Rpresent(None))
+        matches!(field, RowField::Rpresent(None))
             && constructors.iter().any(|constructor| {
                 variant_constructor_matches_polyvariant_label(
                     ctx,
@@ -5584,25 +5589,43 @@ fn is_valid_hash_number_label(value: &str) -> bool {
     }
 }
 
+/// OCaml `Typeopt.is_base_type env ty base` (compiler/ml/typeopt.ml:170-173):
+/// `scrape env ty`, which expands the head (private abbreviations included)
+/// and takes the representation of an unboxed type, is a constructor of
+/// `base`, with any arguments.
+///
+/// A target that is `base` itself answers with one load: `scrape` would copy
+/// it and find `base` again. Any other target costs one `scrape_ty`, a copy of
+/// the target and the expansion of its head.
+fn target_is_base_type(ctx: &TypeContext, env: &Env, target: TypeExprRef, base: &Path) -> bool {
+    let is_base = |ty: TypeExprRef| {
+        matches!(
+            &*ctx.get_desc(ctx.repr(ty)),
+            TypeDesc::Tconstr { path, .. } if path.same(base)
+        )
+    };
+    is_base(target) || is_base(crate::raw_lambda::typeopt::scrape_ty(ctx, env, target))
+}
+
 fn variant_row_is_subtype_of_primitive(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     target: TypeExprRef,
 ) -> bool {
-    // OCaml compiler/core/matching_polyfill.ml:51-70 plugs
-    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:33:
+    // OCaml compiler/core/matching_polyfill.ml:29-49 plugs
+    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:34:
     // closed payload-free numeric rows coerce to int, and closed payload-free
-    // nonnumeric rows coerce to string.
+    // nonnumeric rows coerce to string. It reads each field as the row holds
+    // it: a conjunctive field (`Reither`) does not coerce, even when a later
+    // unification resolved it to present through its link.
     let row = row_repr(ctx, row);
     if !row.row_closed {
         return false;
     }
     let mut numeric_row = None;
     for (label, field) in &row.row_fields {
-        if !matches!(
-            btype::row_field_repr(ctx, field),
-            RowField::Rabsent | RowField::Rpresent(None)
-        ) {
+        if !matches!(field, RowField::Rabsent | RowField::Rpresent(None)) {
             return false;
         }
         let numeric = is_valid_hash_number_label(label);
@@ -5613,8 +5636,8 @@ fn variant_row_is_subtype_of_primitive(
         }
     }
     match numeric_row {
-        Some(true) => type_expr_path_same(ctx, target, &crate::types::predef::path_int()),
-        Some(false) => type_expr_path_same(ctx, target, &crate::types::predef::path_string()),
+        Some(true) => target_is_base_type(ctx, env, target, &crate::types::predef::path_int()),
+        Some(false) => target_is_base_type(ctx, env, target, &crate::types::predef::path_string()),
         None => false,
     }
 }
@@ -5629,15 +5652,31 @@ fn variant_runtime_representation_issues(
         .iter()
         .filter_map(|constructor| {
             let constructor_name = constructor.cd_id.name().to_string();
+            // variant_coercion.ml:59 `Cstr_tuple [{desc = Tconstr (p, [], _)}]
+            // when unboxed`: one payload that is a constructor without
+            // arguments, read as the declaration holds it. Any other payload
+            // falls to `Cstr_tuple _` (line 109).
+            let unboxed_payload = match &constructor.cd_args {
+                crate::types::decl::ConstructorArguments::CstrTuple(args) if unboxed => {
+                    match args.as_slice() {
+                        [arg] => match &*ctx.get_desc(*arg) {
+                            TypeDesc::Tconstr { path, args, .. } if args.is_empty() => Some(*path),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             match &constructor.cd_args {
-                crate::types::decl::ConstructorArguments::CstrTuple(args)
-                    if args.len() == 1 && unboxed =>
+                crate::types::decl::ConstructorArguments::CstrTuple(_)
+                    if let Some(payload_path) = unboxed_payload =>
                 {
                     let matches_unboxed_payload = (target_path
                         .same(&crate::types::predef::path_string())
                         || target_path.same(&crate::types::predef::path_float())
                         || target_path.same(&crate::types::predef::path_bigint()))
-                        && type_expr_path_same(ctx, args[0], target_path);
+                        && payload_path.same(target_path);
                     if matches_unboxed_payload {
                         None
                     } else {
@@ -6660,12 +6699,14 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
-            if row_repr(ctx, &ctx.row_desc(row)).row_closed
+            if ctx.row_desc(row).row_closed
                 && args.is_empty()
                 && can_try_coerce_polyvariant_to_variant(extract_concrete_typedecl(ctx, env, t2)) =>
         {
-            // Polymorphic variant to variant.
-            let row = row_repr(ctx, &ctx.row_desc(row));
+            // Polymorphic variant to variant. OCaml matches the row as the
+            // type holds it, without `row_repr` (ctype.ml:4039): a row whose
+            // `row_more` a unification linked to a closed row is open here.
+            let row = ctx.row_desc(row);
             if let Some((_, _, decl)) = extract_concrete_typedecl(ctx, env, t2)
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
@@ -6681,7 +6722,7 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tvariant(row), _)
-            if variant_row_is_subtype_of_primitive(ctx, &ctx.row_desc(row), t2) =>
+            if variant_row_is_subtype_of_primitive(ctx, env, &ctx.row_desc(row), t2) =>
         {
             Ok(())
         }
@@ -15040,8 +15081,13 @@ pub(crate) fn copy_type_cached(
                         let more_is_constr = matches!(&*more_desc, TypeDesc::Tconstr { .. });
                         if more_is_constr {
                             row_copy.row_fixed = true;
+                            // `copy_row` sets `m` only on the conjunctions it
+                            // rebuilds, whose links are unresolved; a resolved
+                            // one it keeps as the row held it.
                             for (_, field) in row_copy.row_fields.iter_mut() {
-                                if let RowField::Reither { matched, .. } = field {
+                                if let RowField::Reither { matched, link, .. } = field
+                                    && ctx.get_row_field(*link).is_none()
+                                {
                                     *matched = true;
                                 }
                             }
@@ -15073,7 +15119,12 @@ pub(crate) fn copy_type_cached(
     }
 }
 
-/// Copy a row descriptor.
+/// Copy a row descriptor (OCaml `Btype.copy_row`, compiler/ml/btype.ml:366-379).
+///
+/// A field that `row_field_repr` resolves to `Rpresent None` or `Rabsent` is
+/// copied as the row holds it (`| _ -> fi`): a resolved conjunctive field
+/// stays conjunctive in the copy, which is what `variant_is_subtype` reads.
+/// One call costs one step per field plus the copies of its types.
 fn copy_row_cached(
     ctx: &TypeContext,
     row: &RowDesc,
@@ -15086,8 +15137,14 @@ fn copy_row_cached(
         row_fields: row
             .row_fields
             .iter()
-            .map(|(label, field)| {
-                let field = super::btype::row_field_repr(ctx, field);
+            .map(|(label, stored)| {
+                let field = match stored {
+                    RowField::Rpresent(None) | RowField::Rabsent => {
+                        return (label.clone(), stored.clone());
+                    }
+                    RowField::Rpresent(Some(_)) => stored.clone(),
+                    RowField::Reither { .. } => super::btype::row_field_repr(ctx, stored),
+                };
                 let copied = match field {
                     RowField::Rpresent(Some(ty)) => {
                         RowField::Rpresent(Some(copy_type_cached(ctx, ty, cache)))
@@ -15110,7 +15167,7 @@ fn copy_row_cached(
                             ctx.alloc_row_field(None)
                         },
                     },
-                    _ => field,
+                    RowField::Rpresent(None) | RowField::Rabsent => stored.clone(),
                 };
                 (label.clone(), copied)
             })
@@ -15628,21 +15685,31 @@ fn nondep_type_rec(
                 .row_fields
                 .iter()
                 .map(|(label, field)| {
-                    let repr_field = super::btype::row_field_repr(ctx, field);
+                    // OCaml copies the row with `copy_row … true row true`
+                    // (ctype.ml:4459, btype.ml:366-379): a field resolved to
+                    // `Rpresent None` or `Rabsent` is kept as the row held
+                    // it, and a conjunction keeps its reference.
+                    let repr_field = match field {
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => {
+                            return Some((label.clone(), field.clone()));
+                        }
+                        super::type_expr::RowField::Rpresent(Some(_)) => field.clone(),
+                        super::type_expr::RowField::Reither { .. } => {
+                            super::btype::row_field_repr(ctx, field)
+                        }
+                    };
                     let new_field = match repr_field {
                         super::type_expr::RowField::Rpresent(Some(ty)) => {
                             super::type_expr::RowField::Rpresent(Some(nondep_type_rec(
                                 ctx, env, mid, ty, cache,
                             )?))
                         }
-                        super::type_expr::RowField::Rpresent(None) => {
-                            super::type_expr::RowField::Rpresent(None)
-                        }
                         super::type_expr::RowField::Reither {
                             constant,
                             types,
                             matched,
-                            ..
+                            link,
                         } => {
                             let new_types: Option<Vec<_>> = types
                                 .iter()
@@ -15651,11 +15718,12 @@ fn nondep_type_rec(
                             super::type_expr::RowField::Reither {
                                 constant,
                                 types: new_types?,
-                                matched,
-                                link: super::type_expr::RowFieldRef::null(),
+                                matched: row.row_fixed || matched,
+                                link,
                             }
                         }
-                        super::type_expr::RowField::Rabsent => super::type_expr::RowField::Rabsent,
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => field.clone(),
                     };
                     Some((label.clone(), new_field))
                 })
