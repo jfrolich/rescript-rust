@@ -9602,8 +9602,9 @@ and item 8 below). In `src/tc/differential.rs`:
   ctype.ml's arms do (`count_arms`); the test asserts that every arm is
   reached but the five at zero, which no generated case reaches: no
   declaration (every constructor of a case is declared), a closed
-  variant against a declared variant (4039-4061: no program declares a
-  variant type), a closed variant of constant tags against string or
+  variant against a declared variant (4039-4061: the arm takes a
+  nullary constructor, the one variant declared, `ph<'a> = Ph`, has a
+  parameter, and `bool` and `unit` are excluded), a closed variant of constant tags against string or
   int (4062: no generated case coerces such a row to a primitive; the
   three pinned seeds of the class below reach it, and their test
   asserts so), a row that ends in one constructor on both sides (only

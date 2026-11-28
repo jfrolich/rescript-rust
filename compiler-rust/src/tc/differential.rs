@@ -5984,8 +5984,8 @@ mod tests {
         FreeUnivar,
         /// [`SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS`] (decision 124):
         /// the NEW side collects, for a closed variant of constant tags
-        /// against a nullary constructor, the constraint of the two
-        /// types, where OCaml and today's checker accept the pair
+        /// against a type whose expansion is `string` (or `int`, for
+        /// numeric tags), the constraint of the two types, where OCaml and today's checker accept the pair
         /// (`variant_is_subtype`, compiler/ml/ctype.ml:4062).
         VariantToPrimitive,
     }
@@ -6103,10 +6103,15 @@ mod tests {
         (constraints.len() == count).then_some((index.parse().ok()?, constraints, end))
     }
 
-    /// O(text): whether a constraint as printed is a closed variant of
-    /// constant tags against a nullary constructor:
-    /// `&0[l][closed #A #B | &1[l]nil] :> &2[l]name`.
-    fn variant_against_a_nullary_constructor(constraint: &str) -> bool {
+    /// O(text): whether a constraint as printed is the pair of the arm of
+    /// 4062 (`variant_is_subtype`): a closed variant of constant tags
+    /// against `string`, or of numeric tags against `int`:
+    /// `&0[l][closed #A #B | &1[l]nil] :> &2[l]string`. The new side
+    /// makes the constraint of the two types after `expand_head` (step
+    /// 13 of `subtype_pair`), so an abbreviation of `string` prints as
+    /// `string`; a target of another name (a declared variant, the pair
+    /// of 4039-4061) is refused.
+    fn variant_against_string_or_int(constraint: &str) -> bool {
         let Some((left, right)) = constraint.split_once(" :> ") else {
             return false;
         };
@@ -6116,15 +6121,20 @@ mod tests {
             (text[..close].split_once('[')?.0.chars().all(|c| c.is_ascii_digit())).then_some(close + 2)
         };
         let row = mark(left).and_then(|at| left[at..].strip_prefix("[closed ")).and_then(|rest| rest.split_once(" | "));
-        let constant = row.is_some_and(|(tags, end)| {
-            tags.split(' ').all(|tag| tag.strip_prefix('#').is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())))
-                && mark(end).is_some_and(|at| &end[at..] == "nil]")
-        });
-        let nullary = mark(right).is_some_and(|at| {
-            let name = &right[at..];
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        constant && nullary
+        let Some((tags, end)) = row else {
+            return false;
+        };
+        let names: Option<Vec<&str>> = tags
+            .split(' ')
+            .map(|tag| tag.strip_prefix('#').filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())))
+            .collect();
+        let numeric = |name: &str| name.chars().all(|c| c.is_ascii_digit());
+        let base = match names.as_deref() {
+            Some(names) if names.iter().all(|name| numeric(name)) => "int",
+            Some(names) if names.iter().all(|name| !numeric(name)) => "string",
+            _ => return false,
+        };
+        mark(end).is_some_and(|at| &end[at..] == "nil]") && mark(right).is_some_and(|at| &right[at..] == base)
     }
 
     /// O(text): `Ok` when the two outcomes of a listed seed differ and
@@ -6193,8 +6203,9 @@ mod tests {
             SeedClass::VariantToPrimitive => {
                 // The first line that differs is the answer of one
                 // coercion on both sides: the new side's constraints are
-                // the old side's with one or more of a closed variant of
-                // constant tags against a nullary constructor among them,
+                // the old side's with one or more pairs of the arm of 4062
+                // (a closed variant of constant tags against string or
+                // int, [`variant_against_string_or_int`]) among them,
                 // in order, and its forcing clashed there, which ended
                 // the case. What the old side did after it is not read:
                 // the new side has stopped.
@@ -6215,14 +6226,14 @@ mod tests {
                 for constraint in new_constraints {
                     if rest.peek() == Some(&&constraint) {
                         rest.next();
-                    } else if variant_against_a_nullary_constructor(constraint) {
+                    } else if variant_against_string_or_int(constraint) {
                         extra += 1;
                     } else {
-                        return refuse("a constraint of the new side is neither the old side's nor a variant against a nullary constructor", left, right);
+                        return refuse("a constraint of the new side is neither the old side's nor a variant against string or int", left, right);
                     }
                 }
                 if rest.next().is_some() || extra == 0 {
-                    return refuse("the new side's constraints are not the old side's and a variant against a nullary constructor", left, right);
+                    return refuse("the new side's constraints are not the old side's and a variant against string or int", left, right);
                 }
                 Ok(())
             }
@@ -7138,9 +7149,10 @@ mod tests {
     /// unit, and on the new side a supplier of declarations,
     /// `Checker::packages`, which `New::convert` does not install; the
     /// harness's one supplier is [`FreshNames`], of pattern mode); a
-    /// closed variant against a declared variant (4039-4061: no program
-    /// declares a variant type, so `extract_concrete_typedecl` never
-    /// finds `Type_variant` other than `bool` and `unit`); a closed
+    /// closed variant against a declared variant (4039-4061: the arm
+    /// takes a nullary constructor, and the one variant a program
+    /// declares, `ph<'a> = Ph`, has a parameter; `bool` and `unit` are
+    /// excluded by `can_try_coerce_polyvariant_to_variant`); a closed
     /// variant of constant tags against string or int (4062: the
     /// generated cases coerce no such row to a primitive; the seeds of
     /// [`VARIANT_TO_PRIMITIVE_SEEDS`] reach it, and
@@ -7254,5 +7266,19 @@ mod tests {
         assert!(fits(SeedClass::VariantToPrimitive, &old, &open).is_err());
         let forced = outcome(None, "3: subtype = 1 [&0[0][closed #A | &1[0]nil] :> &2[0]string], forced\n");
         assert!(fits(SeedClass::VariantToPrimitive, &old, &forced).is_err());
+        // Numeric tags against `int` are of the arm; the pair of the other
+        // arm, 4039-4061 (a closed variant against a nullary declared
+        // variant `v`), another nullary constructor, and numeric tags
+        // against `string` or other tags against `int` are not.
+        let numeric = outcome(Some(3), "3: subtype = 1 [&0[0][closed #1 #2 | &1[0]nil] :> &2[0]int], force clash\n");
+        assert_eq!(fits(SeedClass::VariantToPrimitive, &old, &numeric), Ok(()));
+        for target in ["v", "t0", "float"] {
+            let declared = outcome(Some(3), &format!("3: subtype = 1 [&0[0][closed #A | &1[0]nil] :> &2[0]{target}], force clash\n"));
+            assert!(fits(SeedClass::VariantToPrimitive, &old, &declared).unwrap_err().contains("neither the old side's"), "{target}");
+        }
+        for pair in ["[&0[0][closed #1 | &1[0]nil] :> &2[0]string]", "[&0[0][closed #A | &1[0]nil] :> &2[0]int]", "[&0[0][closed #A #1 | &1[0]nil] :> &2[0]string]"] {
+            let mixed = outcome(Some(3), &format!("3: subtype = 1 {pair}, force clash\n"));
+            assert!(fits(SeedClass::VariantToPrimitive, &old, &mixed).is_err(), "{pair}");
+        }
     }
 }
