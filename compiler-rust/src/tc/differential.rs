@@ -6965,8 +6965,21 @@ mod tests {
     /// [`Op::Enlarge`] operations of the case reach each arm
     /// ([`subtype_arms`], [`enlarge_arms`]), each on a replay of the
     /// operations before it on the old side; an operation after a
-    /// failed one is not reached.
-    fn count_arms(program: &Program, plan: Plan, ops: &[Op], subtype: &mut [usize; SUBTYPE_ARMS.len()], enlarge: &mut [usize; ENLARGE_ARMS.len()]) {
+    /// failed one is not reached. `enlarged` counts the reached pairs
+    /// `Enlarge(a)` then `Subtype(new, a)`, `new` the operand the
+    /// enlargement made, and of them those whose collection or forcing
+    /// clashes on the old side (`ctype::subtype` and `force_subtype` run
+    /// on the replay, which is then dropped).
+    fn count_arms(
+        program: &Program,
+        plan: Plan,
+        ops: &[Op],
+        subtype: &mut [usize; SUBTYPE_ARMS.len()],
+        enlarge: &mut [usize; ENLARGE_ARMS.len()],
+        enlarged: &mut [usize; 2],
+    ) {
+        // The operand each reached `Enlarge` made, and the one it enlarged.
+        let mut made: Vec<(usize, usize)> = Vec::new();
         for (index, &op) in ops.iter().enumerate() {
             if !matches!(op, Op::Subtype(..) | Op::Enlarge(..)) {
                 continue;
@@ -6977,12 +6990,20 @@ mod tests {
                 }
                 match op {
                     Op::Subtype(left, right) => {
-                        let hit = subtype_arms(old, env, operands[left as usize], operands[right as usize]);
+                        let (left, right) = (left as usize, right as usize);
+                        let hit = subtype_arms(old, env, operands[left], operands[right]);
                         for (count, hit) in subtype.iter_mut().zip(hit) {
                             *count += usize::from(hit);
                         }
+                        if made.contains(&(left, right)) {
+                            enlarged[0] += 1;
+                            let clashed = ctype::subtype(&old.ctx, env, operands[left], operands[right])
+                                .map_or(true, |constraints| ctype::force_subtype(&old.ctx, env, constraints).is_err());
+                            enlarged[1] += usize::from(clashed);
+                        }
                     }
                     Op::Enlarge(operand) => {
+                        made.push((operands.len(), operand as usize));
                         let hit = enlarge_arms(old, env, operands[operand as usize]);
                         for (count, hit) in enlarge.iter_mut().zip(hit) {
                             *count += usize::from(hit);
@@ -7047,7 +7068,7 @@ mod tests {
                 for sequence in 0..100u64 {
                     let ops = operations(&mut Rng(seed * 1_000_003 + sequence), plan, program.values.len());
                     subtyping_answers(&run_old(&program, plan, &ops).form, &mut counts);
-                    count_arms(&program, plan, &ops, &mut subtype, &mut enlarge);
+                    count_arms(&program, plan, &ops, &mut subtype, &mut enlarge, &mut [0; 2]);
                 }
             }
             print_arms(with, &subtype, &enlarge);
@@ -7127,14 +7148,19 @@ mod tests {
     /// Seeds of [`SeedClass::VariantToPrimitive`] found outside the
     /// cases of `subtyping_plan_agrees_on_generated_cases`, with their
     /// plans: program 423 of the plan with objects and variants
-    /// (`[#A | #B] :> a0<a3>`, `a0<'a> = string`), and programs 41 and
-    /// 383 of that plan with [`CELLS`] and [`BUILD`] (`[#A] :> a1`,
-    /// `a1 = string`; `[#A | #C] :> string` beside two constraints both
-    /// sides collect).
-    const VARIANT_TO_PRIMITIVE_SEEDS: [(u16, u64); 3] = [
+    /// (`[#A | #B] :> a0<a3>`, `a0<'a> = string`), programs 41 and 383
+    /// of that plan with [`CELLS`] and [`BUILD`] (`[#A] :> a1`, `a1 =
+    /// string`; `[#A | #C] :> string` beside two constraints both sides
+    /// collect), and programs 301 and 797 of that plan with [`REFS`]
+    /// (`[#A | #C] :> string`, `[#A] :> string`). They are all the seeds
+    /// of the class in the sweep of CHECKER_REWRITE's paragraph "The
+    /// harness of subtyping as built" (775,000 further cases).
+    const VARIANT_TO_PRIMITIVE_SEEDS: [(u16, u64); 5] = [
         (SUBTYPING | OBJECTS | VARIANTS, 423_001_306),
         (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 41_000_167),
         (SUBTYPING | OBJECTS | VARIANTS | CELLS | BUILD, 383_001_184),
+        (SUBTYPING | OBJECTS | VARIANTS | REFS, 301_000_939),
+        (SUBTYPING | OBJECTS | VARIANTS | REFS, 797_002_433),
     ];
 
     /// The arms of [`SUBTYPE_ARMS`] that no operation of the generated
@@ -7184,8 +7210,9 @@ mod tests {
             let plan = Plan::new(Tier::Full, with);
             // The arms, on the cases `run_plan` draws.
             let (mut plan_subtype, mut plan_enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
+            let mut enlarged = [0usize; 2];
             let (coverage, differing) = run_plan_with(plan, 1, programs, 100, |program, ops| {
-                count_arms(program, plan, ops, &mut plan_subtype, &mut plan_enlarge)
+                count_arms(program, plan, ops, &mut plan_subtype, &mut plan_enlarge, &mut enlarged)
             });
             let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
             let lists: &[(&str, &[u64], SeedClass)] = match at {
@@ -7218,6 +7245,8 @@ mod tests {
             }
             assert!(refused.is_empty(), "{} listed seeds do not fit their class\n{}", refused.len(), refused.join("\n"));
             print_arms(with, &plan_subtype, &plan_enlarge);
+            // Printed, not asserted (the document quotes the sum).
+            println!("plan {with:#x}: {} pairs Enlarge(a) then Subtype(new, a) reached, {} clash on the old side", enlarged[0], enlarged[1]);
             subtype.iter_mut().zip(plan_subtype).for_each(|(sum, count)| *sum += count);
             enlarge.iter_mut().zip(plan_enlarge).for_each(|(sum, count)| *sum += count);
         }
@@ -7249,7 +7278,7 @@ mod tests {
             // The arm of 4062 is reached ([`UNREACHED_SUBTYPE_ARMS`]: by no
             // case of the generated-case test).
             let (mut subtype, mut enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
-            count_arms(&program, plan, &ops, &mut subtype, &mut enlarge);
+            count_arms(&program, plan, &ops, &mut subtype, &mut enlarge, &mut [0; 2]);
             assert!(subtype[16] > 0 && subtype[15] == 0, "seed {seed}: {subtype:?}");
             fits(SeedClass::VariantToPrimitive, &old, &new)
                 .unwrap_or_else(|reason| panic!("seed {seed} of plan {with:#x}: {reason}\n{}--\n{}", old.form, new.form));

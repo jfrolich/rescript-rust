@@ -9588,8 +9588,14 @@ and item 8 below). In `src/tc/differential.rs`:
   the filter in a debug build. Each program is compiled once: every
   compilation publishes into the process's pool, which the whole test
   binary shares, and a first form that compiled a program a case
-  (4,100 compilations) filled it in CI. Of the 8,098 pairs `Enlarge(a)` then
-  `Subtype(new, a)` the cases reach, one clashes, on both sides (seed
+  (4,100 compilations) filled it in CI. Of the 8,230 pairs `Enlarge(a)`
+  then `Subtype(new, a)` the cases reach (3,505, 3,450 and 1,275: the
+  test counts them in `count_arms`, with the old side's `subtype` and
+  `force_subtype` run on its replay, and prints them per plan, `plan
+  0x1000: 3505 pairs Enlarge(a) then Subtype(new, a) reached, 0 clash
+  on the old side`; it asserts neither number; the 8,098 an earlier
+  turn of this paragraph gave came from a throw-away loop that was not
+  kept and counted fewer pairs), one clashes, on both sides (seed
   19,000,072 of the plan with universal variables): `a` is a bare list
   of fields (an `Op::Inside` of an object, a type no expression has),
   so the pair takes the default arm (4101), and the forcing would bind
@@ -9678,12 +9684,30 @@ and item 8 below). In `src/tc/differential.rs`:
   today's checker, and the new side makes the constraint of the two
   types, whose forcing clashes. Its list,
   `SUBTYPING_NEW_VARIANT_TO_PRIMITIVE_DIFFERS`, is empty: none of the
-  25,000 cases differs. Three seeds found outside them (one of the plan
-  with objects and variants, two of that plan with `CELLS` and `BUILD`,
-  in more than 500,000 further cases run while the generator was built:
-  programs 101 to 1,000 of the three plans, and the plans with `CELLS`
-  and `BUILD` or with `REFS` added) are run by
-  `a_listed_seed_of_subtyping_must_fit_its_class`. No case panicked or
+  25,000 cases differs. The seeds outside them come from a sweep
+  run as a throw-away test, not committed: for each plan `p` of the
+  three, `run_plan_with(Plan::new(Tier::Full, p), 101, 900, 100, ..)`
+  (programs 101 to 1,000), then programs 1 to 1,000 of `p | CELLS |
+  BUILD` and of `p | REFS`, printing the seeds that differ. That is
+  870,000 cases, 775,000 of them distinct and outside the test's (the
+  plan of universal variables has `REFS` already, so its `p | REFS` run
+  repeats programs 101 to 1,000; its programs 51 to 100 are in that
+  run), in 525 seconds of a debug build. Five seeds of the class came
+  out, one of the plan with objects and variants, two of that plan with
+  `CELLS` and `BUILD`, two of it with `REFS`. All five are in
+  `VARIANT_TO_PRIMITIVE_SEEDS`, which
+  `a_listed_seed_of_subtyping_must_fit_its_class` runs, asserting that
+  each reaches the arm of 4062 and not that of 4039-4061. The sweep
+  the first form of this paragraph cited ("more than 500,000 further
+  cases") was not kept; it had found three of the five. The sweep found
+  one seed of no class, owed: seed 707,002,190 of the plan of universal
+  variables with `CELLS` and `BUILD`. There today's checker accepts
+  `Unify(v, ('p. 'p, 'p))`, `v` a variable and the second `'p` a free
+  universal variable, where OCaml's `occur_univar` refuses it
+  (`unify1_var`, 2216-2219, then 1584-1585) and the new side does
+  too. It is not a relation of R3j: today's unification skips
+  `occur_univar` when its cached facts say `univar_free` (types/ctype.rs
+  `unify1_var`, the likely cause; not traced). No case panicked or
   failed to end, and no outcome differed by decisions 122, 125, 127 or
   128, nor by an item of the list below, nor by a class of the R3i
   lists.
