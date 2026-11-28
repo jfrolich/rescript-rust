@@ -122,19 +122,27 @@ mod tests {
     // and T6x-f: the fold reads where its rows are", decision 10.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 85);
+        // PROBE (T6u): +2, the seal's work stack (`seal::Work::pending`,
+        // reserved by the nodes) and its marks (`seal::Work::marks`).
+        assert_unit_allocation_count("conditionals", 87);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 103);
+        // PROBE (T6u): +2, the seal's work stack (`seal::Work::pending`,
+        // reserved by the nodes) and its marks (`seal::Work::marks`).
+        assert_unit_allocation_count("switches", 105);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 85);
+        // PROBE (T6u): +2, the seal's work stack (`seal::Work::pending`,
+        // reserved by the nodes) and its marks (`seal::Work::marks`).
+        assert_unit_allocation_count("applications", 87);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 155);
+        // PROBE (T6u): +2, the seal's work stack (`seal::Work::pending`,
+        // reserved by the nodes) and its marks (`seal::Work::marks`).
+        assert_unit_allocation_count("untagged", 157);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

@@ -586,6 +586,40 @@ pub trait JsStmt: Js {
     /// the walk; the probe sized the stack of its two descents to the
     /// arena in the same place.)
     fn reserve_below(&mut self, a: &Pools);
+
+    // ---- PROBE (T6u, not to merge): what the seal needs ----
+
+    // PROBE-ADD 1: a statement taken out of a list (`take_at`), or one a
+    // rule made, becomes the caller's to take apart or release
+    // (`take_value`, `unblock`, `release_stmt`), which `take_at` does not
+    // allow on rows: there a taken statement keeps its owner. Rows: the
+    // row is detached from its block (`Bir::detach`, one store and the
+    // weight pinned) when it has an owner, nothing otherwise; O(1). An
+    // implementation that owns its nodes owns the statement already: a
+    // no-op.
+    /// PROBE-ADD 1 (T6u): `s`, taken out of a list in flight or made since,
+    /// is the caller's: it may be taken apart or released, and is put back
+    /// only through [`JsStmt::set_body_adopting`] or
+    /// [`JsStmt::set_literal_body_adopting`]. O(1); counts no step.
+    fn own(&mut self, a: &mut Pools, s: &mut Self::S);
+    // PROBE-ADD 2: `set_body` for a list that holds statements the seal
+    // made or moved there, which `set_body` refuses (on rows it checks
+    // that each statement is the block's own). Rows: `set_body`, and each
+    // statement of the list that has no owner is adopted by the block
+    // (`Bir::adopt_statement`: its use weight made the block's, its
+    // parent set): one read per statement and one store per adopted one.
+    // An implementation that owns its nodes: `set_body`, the same moves.
+    /// PROBE-ADD 2 (T6u): [`JsStmt::set_body`] of a list whose statements
+    /// are the block's own or owned by the caller ([`JsStmt::own`], or
+    /// made since the list was taken). One step, one read per statement
+    /// and one store per statement adopted.
+    fn set_body_adopting(&mut self, a: &mut Pools, s: &mut Self::S, index: u32, body: Self::L);
+    // PROBE-ADD 3: the same for the body of a function literal. Rows and
+    // an implementation that owns its nodes as PROBE-ADD 2.
+    /// PROBE-ADD 3 (T6u): [`JsStmt::set_literal_body`] of a list as
+    /// [`JsStmt::set_body_adopting`] takes it. One step, one read per
+    /// statement and one store per statement adopted.
+    fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: Self::L);
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a

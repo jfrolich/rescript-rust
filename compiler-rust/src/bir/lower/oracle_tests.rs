@@ -117,6 +117,11 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 modules: vec![],
                 side_effect: None,
             };
+            // PROBE (T6u): the seal flattens the lowering's statements in
+            // the replay's walk, so both programs are compared after the
+            // legacy flatten pass, as check mode's `before`.
+            let actual = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(actual);
+            let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
             for preserve in [false, true] {
             let print = |p: &JsDepsProgram| {
                 crate::js_ir::print_deps_program_with_directives_and_options(

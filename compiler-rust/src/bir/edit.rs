@@ -1251,6 +1251,24 @@ impl Bir {
         self.parents[node.index()] = None;
     }
 
+    /// PROBE (T6u, not to merge): the detached statement `child` becomes a
+    /// statement of the block `block`, which is written over a list that
+    /// holds it (`Rows::set_body_adopting`): its uses take the weight of
+    /// the block's slot and its parent is set. O(1) when the weights agree
+    /// (every unit without a weighted switch); else one step per node of
+    /// `child`.
+    pub(crate) fn adopt_statement(&mut self, block: NodeId, child: NodeId) {
+        assert!(self.parents[child.index()].is_none(), "statement already attached");
+        if !self.bulk {
+            let slot = self.weight(block);
+            let weight = self.weight(child);
+            if weight != slot {
+                self.adjust_counts(child, i64::from(slot) - i64::from(weight));
+            }
+        }
+        self.parents[child.index()] = Some(block);
+    }
+
     /// The use weight of a slot: 1, doubled for each switch default above it
     /// that today's counts visit twice.
     pub fn weight_of(&mut self, node: NodeId) -> u32 {

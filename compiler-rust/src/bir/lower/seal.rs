@@ -1,0 +1,152 @@
+//! PROBE (T6u, not to merge): the flatten rules F1 to F8 of THREE_TREES
+//! 11.4, "T6 design" (e), applied by the naming replay's walk to each
+//! statement it takes out of a list, before the statement is named.
+//!
+//! The rules are those of the legacy pass (`Flatten::statement` in
+//! `lambda/js_pass_flatten_and_mark_dead.rs`), written over the
+//! interface. The replay calls [`step`] with a statement in hand; what a
+//! rule makes is pushed on [`Work::pending`], the work stack of the
+//! replay's scratch, and offered to the rules again when the replay pops
+//! it. A statement no rule applies to is final: the replay names and
+//! stages it. Nothing recurses, and nothing is allocated once the work
+//! stack has its capacity.
+//!
+//! Where a rule reads further than the statement in hand, it reads the
+//! kind and the flags of the value's node and of its operands
+//! ([`Js::kind`], [`Js::has`], [`Js::operand`]): O(1) each.
+use super::js::{Js, Pools};
+use super::js_stmt::JsStmt;
+use crate::emit::row::Kind;
+
+/// What the walk does to the statements of a list (and of the lists and
+/// literals below it). One byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The rules are not applied: the body of a function literal that
+    /// stands in the test of an `if` F3 or F5 wrote, which the pass does
+    /// not enter.
+    Off,
+    /// The rules are applied once.
+    Seal,
+    /// The rules are applied, and the test of an `if` F3 or F5 writes is
+    /// entered: the heads of an F6, which the pass maps a second time
+    /// (`map_statement_children` of its block, js_pass_flatten.ml:88-96),
+    /// and everything below them.
+    Entered,
+}
+
+/// A statement the rules made, waiting to be offered to them again.
+pub(crate) struct Pending<S> {
+    pub(crate) statement: S,
+    pub(crate) mode: Mode,
+}
+
+/// The seal's part of one open list of the replay: where its pending
+/// statements and its staged statements start, its mode, and whether a
+/// rule rewrote one of its statements (the list is then put back with
+/// `JsStmt::set_body_adopting`). Kept beside the replay's frame, one per
+/// frame. 12 bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Marks {
+    pub(crate) pending: u32,
+    pub(crate) staged: u32,
+    pub(crate) mode: Mode,
+    pub(crate) changed: bool,
+}
+
+/// What the seal did in one unit, per rule. Check mode reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Sealed {
+    /// Statements offered to the rules: taken out of a list, or popped
+    /// from the work stack. One step each.
+    pub seal_offered: usize,
+    pub seal_f1: usize,
+    pub seal_f2: usize,
+    pub seal_f3: usize,
+    pub seal_f4: usize,
+    pub seal_f5: usize,
+    pub seal_f6: usize,
+    pub seal_f78: usize,
+    /// Statements the rules dropped: a part without effect, an `Exp` of a
+    /// conditional with nothing left.
+    pub seal_dropped: usize,
+}
+
+/// The seal's storage in the replay's scratch, reused between units.
+pub(crate) struct Work<S> {
+    pub(crate) pending: Vec<Pending<S>>,
+    pub(crate) marks: Vec<Marks>,
+    pub(crate) sealed: Sealed,
+}
+impl<S> Default for Work<S> {
+    /// Empty vectors. O(1), no allocation.
+    fn default() -> Self {
+        Self { pending: Vec::new(), marks: Vec::new(), sealed: Sealed::default() }
+    }
+}
+
+/// What [`step`] did with the statement it was given.
+pub(crate) enum Outcome<S> {
+    /// No rule applies: the statement is named and staged. `literals` is
+    /// the mode of the bodies of its function literals, `bodies` that of
+    /// its lists.
+    Final { statement: S, literals: Mode, bodies: Mode },
+}
+
+/// Offer `statement`, in a list of `mode`, to the rules F1 to F8. A rule
+/// that applies takes the statement apart and pushes what replaces it on
+/// `work.pending`, the statement to be offered first on top. Cost: one
+/// step, the reads of the statement's value and of its operands' kinds
+/// and flags (O(1) each), and the interface functions of the rule that
+/// applies: O(1) and one per operand taken apart.
+pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: Mode, work: &mut Work<B::S>) -> Outcome<B::S> {
+    work.sealed.seal_offered += 1;
+    if mode == Mode::Off {
+        return Outcome::Final { statement, literals: Mode::Off, bodies: Mode::Off };
+    }
+    let kind = js.stmt_kind(a, &statement);
+    let value = js.value_of(a, &statement).map(|value| js.kind(a, value));
+    match (kind, value) {
+        // F5 `Return(Cond)`: `if (test) { return yes } else { return no }`;
+        // each `return` is sealed where the walk reaches the `if`'s lists,
+        // the test is not entered (js_pass_flatten.ml:79-86).
+        (Kind::Return, Some(Kind::Cond)) => {
+            work.sealed.seal_f5 += 1;
+            let value = take(js, a, statement, work);
+            let (test, yes, no) = conditional(js, a, value);
+            let yes = js.return_(a, yes);
+            let no = js.return_(a, no);
+            let yes = js.list(a, 1, std::iter::once(yes));
+            let no = js.list(a, 1, std::iter::once(no));
+            let written = js.if_plain(a, test, yes, no);
+            Outcome::Final { statement: written, literals: unentered(mode), bodies: mode }
+        }
+        _ => Outcome::Final { statement, literals: mode, bodies: mode },
+    }
+}
+
+/// The value of the statement in hand, which a rule rewrites: the
+/// statement is owned (`JsStmt::own`), taken apart and released, and the
+/// open list is marked changed. One step.
+fn take<B: JsStmt>(js: &mut B, a: &mut Pools, mut statement: B::S, work: &mut Work<B::S>) -> B::E {
+    work.marks.last_mut().expect("an open list").changed = true;
+    js.own(a, &mut statement);
+    js.take_value(a, statement)
+}
+
+/// The mode of the literals in the test of an `if` that F3 or F5 wrote in
+/// a list of `mode`: not entered, unless the pass maps the `if` again.
+fn unentered(mode: Mode) -> Mode {
+    if mode == Mode::Entered { Mode::Entered } else { Mode::Off }
+}
+
+/// The test and the two branches of a conditional, taken apart. One step
+/// and three operands.
+fn conditional<B: Js>(js: &mut B, a: &mut Pools, value: B::E) -> (B::E, B::E, B::E) {
+    let operands = js.unpack_rev(a, value);
+    debug_assert_eq!(operands, 3, "a conditional has three operands");
+    let test = js.pop();
+    let yes = js.pop();
+    let no = js.pop();
+    (test, yes, no)
+}

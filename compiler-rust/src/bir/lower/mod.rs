@@ -16,6 +16,8 @@ mod globals;
 pub mod js;
 pub mod js_stmt;
 pub(crate) mod names;
+/// PROBE (T6u, not to merge): the flatten rules in the replay's walk.
+pub(crate) mod seal;
 mod expr;
 mod konst;
 mod prim;
@@ -334,6 +336,9 @@ pub(crate) struct SwitchStats {
     /// the new side, per arm; zero until check mode runs it.
     #[serde(flatten)]
     pub flatten: crate::lambda::js_pass_flatten_and_mark_dead::FlattenCounts,
+    /// PROBE (T6u): what the seal of the replay's walk rewrote, per rule.
+    #[serde(flatten)]
+    pub sealed: seal::Sealed,
 }
 
 /// The decisions of step A (`close::decide`) compared with those of the
@@ -844,6 +849,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
+        let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
             .map_or((0, 0), |scope| (scope.names.adopted_nodes, scope.names.steps));
@@ -874,6 +880,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_compared: 0,
                 names_uncompared: 0,
                 flatten: Default::default(),
+                sealed,
             },
             printed,
             name_imports,

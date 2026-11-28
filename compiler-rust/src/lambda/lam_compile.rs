@@ -891,7 +891,9 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
-            let before = if CHECK { Some(deps.clone()) } else { None };
+            // PROBE (T6u): `before` is the legacy program after its flatten
+            // pass, as "The order of the flip" moves it at T6u.
+            let before = if CHECK { Some(apply_js_flatten_pass(deps.clone())) } else { None };
             let deps = self.finish_lowered_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
@@ -939,7 +941,9 @@ impl LambdaCompiler {
                     );
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
-                        before: [before.expect("check capture"), new_before],
+                        // PROBE (T6u) step 2: the seal runs in the replay and the
+                        // pass still runs behind it, on both points.
+                        before: [before.expect("check capture"), apply_js_flatten_pass(new_before)],
                         after: [deps.clone(), new_after],
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))

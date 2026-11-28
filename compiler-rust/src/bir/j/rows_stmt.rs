@@ -533,6 +533,26 @@ impl JsStmt for Rows {
         // Above what the stack holds: a walk under way keeps its nodes.
         self.work.reserve_exact(a.nodes.len());
     }
+    // PROBE-ADD 1 (T6u).
+    fn own(&mut self, a: &mut Pools, s: &mut S) {
+        if a.parents[s.0.index()].is_some() {
+            a.detach(s.0);
+        }
+    }
+    // PROBE-ADD 2 (T6u).
+    fn set_body_adopting(&mut self, a: &mut Pools, s: &mut S, index: u32, body: ListId) {
+        self.steps += 1;
+        let block = Self::body_block(a, s, index);
+        Self::adopt_list(a, block, body);
+        Self::write_block(a, block, body);
+    }
+    // PROBE-ADD 3 (T6u).
+    fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: ListId) {
+        self.steps += 1;
+        let block = Self::literal_block(a, header);
+        Self::adopt_list(a, block, body);
+        Self::write_block(a, block, body);
+    }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);
         debug_assert!(work.is_empty());
@@ -807,6 +827,19 @@ impl Rows {
             if node.aux() != 0 { crate::bir::Node::explicit_block_list(list) } else { crate::bir::Node::block_list(list) };
         written.set_flags(node.flags());
         a.nodes[block.index()] = written;
+    }
+    /// PROBE (T6u): each statement of `list` that has no owner is adopted
+    /// by `block` (`Bir::adopt_statement`); the others must be the
+    /// block's own (a debug build checks it). One read per statement and
+    /// one store per statement adopted.
+    fn adopt_list(a: &mut Pools, block: NodeId, list: ListId) {
+        for i in 0..a.lists.get(list).len() {
+            let statement = a.lists.get(list)[i];
+            match a.parents[statement.index()] {
+                None => a.adopt_statement(block, statement),
+                Some(owner) => debug_assert_eq!(owner, block, "a statement put back into a list it was not taken from"),
+            }
+        }
     }
     /// Entry `index` of the `statements` of the `SBlock` `block`. O(1).
     /// Panics on a statement that is not a block, on an index outside it

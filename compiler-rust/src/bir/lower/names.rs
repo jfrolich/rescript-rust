@@ -708,6 +708,10 @@ struct Frame<L> {
 struct Held<S> {
     statement: S,
     kind: Kind,
+    /// PROBE (T6u): the seal's mode of the bodies of its literals and of
+    /// its lists.
+    literal_mode: super::seal::Mode,
+    body_mode: super::seal::Mode,
     /// Literals and bodies opened so far.
     next: u32,
     first: u32,
@@ -730,6 +734,8 @@ pub(crate) struct Scratch<B: JsStmt> {
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
     spelling: String,
+    /// PROBE (T6u): the seal's work stack and its marks, one per frame.
+    seal: super::seal::Work<B::S>,
 }
 impl<B: JsStmt> Default for Scratch<B> {
     /// Empty vectors. Cost: O(1), no allocation.
@@ -741,6 +747,7 @@ impl<B: JsStmt> Default for Scratch<B> {
             literals: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
+            seal: super::seal::Work::default(),
         }
     }
 }
@@ -785,11 +792,18 @@ impl<B: JsStmt> Storage<B> {
         let longest = log.rows.iter().map(|row| row.free_len as usize).max().unwrap_or(0);
         let scratch = &mut self.scratch;
         scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
+        // PROBE (T6u): the seal's work stack, one entry per node.
+        scratch.seal.pending.reserve_exact(bir.nodes.len().saturating_sub(scratch.seal.pending.len()));
         scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
         self.imports.reserve_exact(imports.saturating_sub(self.imports.len()));
         let slots = bir.vars.len() + imports;
         self.tables.size(slots, log.free.len() + rows + slots, rows);
+    }
+
+    /// PROBE (T6u): what the seal did in the last replay. O(1).
+    pub(crate) fn sealed(&self) -> super::seal::Sealed {
+        self.scratch.seal.sealed
     }
 }
 
@@ -968,43 +982,84 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.held.clear();
         self.scratch.staged.clear();
         self.scratch.literals.clear();
+        self.scratch.seal.pending.clear();
+        self.scratch.seal.marks.clear();
+        self.scratch.seal.sealed = super::seal::Sealed::default();
         let list = self.js.body(self.bir, root, 0);
-        self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+        self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 }, super::seal::Mode::Seal);
         while let Some(&frame) = self.scratch.frames.last() {
+            let marks = *self.scratch.seal.marks.last().expect("the frame's marks");
+            // PROBE (T6u): what the rules made of the frame's last statement
+            // is offered before the next statement of the list.
+            if self.scratch.seal.pending.len() > marks.pending as usize {
+                let super::seal::Pending { statement, mode } = self.scratch.seal.pending.pop().expect("a pending statement");
+                self.seal(statement, mode);
+                continue;
+            }
             let len = self.js.len(self.bir, frame.list);
             if frame.at < len {
                 self.scratch.frames.last_mut().expect("the frame read").at += 1;
-                self.done.statements += 1;
                 let statement = self.js.take_at(self.bir, frame.list, frame.at);
-                self.statement(statement);
+                self.seal(statement, marks.mode);
                 continue;
             }
             self.scratch.frames.pop();
+            self.scratch.seal.marks.pop();
             if frame.leave != ScopeId::NONE.0 {
                 self.tables.leave();
             }
+            let start = marks.staged as usize;
+            let len = index(self.scratch.staged.len() - start);
             self.done.moves += len as usize;
             let Replay { js, bir, scratch, .. } = &mut *self;
-            let start = scratch.staged.len() - len as usize;
             let rebuilt = js.list(bir, len, scratch.staged.drain(start..));
             if self.scratch.frames.is_empty() {
-                self.js.set_body(self.bir, root, 0, rebuilt);
+                if marks.changed {
+                    self.js.set_body_adopting(self.bir, root, 0, rebuilt);
+                } else {
+                    self.js.set_body(self.bir, root, 0, rebuilt);
+                }
                 return;
             }
-            self.give(rebuilt);
+            self.give(rebuilt, marks.changed);
         }
+    }
+
+    /// PROBE (T6u): open the frame of a list whose statements the walk
+    /// seals in `mode`. O(1), two pushes.
+    fn open(&mut self, frame: Frame<B::L>, mode: super::seal::Mode) {
+        let seal = &mut self.scratch.seal;
+        seal.marks.push(super::seal::Marks { pending: index(seal.pending.len()), staged: index(self.scratch.staged.len()), mode, changed: false });
+        self.scratch.frames.push(frame);
+    }
+
+    /// PROBE (T6u): offer `statement`, taken out of a list of `mode` or
+    /// made by a rule, to the seal (`seal::step`); a statement no rule
+    /// applies to is reached (`statement`), one step. Cost: `seal::step`,
+    /// then `statement`.
+    fn seal(&mut self, statement: B::S, mode: super::seal::Mode) {
+        let super::seal::Outcome::Final { statement, literals, bodies } =
+            super::seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal);
+        self.done.statements += 1;
+        self.statement(statement, literals, bodies);
     }
 
     /// The list a frame rebuilt, given back to the statement it was taken
     /// from: a literal's body or one of its lists. Then the statement's next
     /// literal or list is opened (`advance`). Cost: O(1), one write, then
     /// `advance`.
-    fn give(&mut self, rebuilt: B::L) {
+    fn give(&mut self, rebuilt: B::L, changed: bool) {
         let held = self.scratch.held.last_mut().expect("a frame's statement");
         let slot = held.next - 1;
         if slot < held.literals {
             let header = self.log.rows[self.scratch.literals[(held.first + slot) as usize] as usize].function;
-            self.js.set_literal_body(self.bir, header, rebuilt);
+            if changed {
+                self.js.set_literal_body_adopting(self.bir, header, rebuilt);
+            } else {
+                self.js.set_literal_body(self.bir, header, rebuilt);
+            }
+        } else if changed {
+            self.js.set_body_adopting(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         } else {
             self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         }
@@ -1035,8 +1090,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                     }
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
+                let mode = held.body_mode;
                 let list = self.js.body(self.bir, &mut held.statement, body);
-                self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 }, mode);
                 return;
             }
             let Held { statement, first, .. } = self.scratch.held.pop().expect("a held statement");
@@ -1053,7 +1109,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// without one is not walked. Cost: one `Tables::add` per binder,
     /// `finish` for a range loop, one step per node the descent reads
     /// and one per literal found, one push.
-    fn statement(&mut self, mut statement: B::S) {
+    fn statement(&mut self, mut statement: B::S, literal_mode: super::seal::Mode, body_mode: super::seal::Mode) {
         let kind = self.js.stmt_kind(self.bir, &statement);
         match kind {
             Kind::Declare => match self.declaration(&statement) {
@@ -1107,7 +1163,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             self.scratch.staged.push(statement);
             return;
         }
-        self.scratch.held.push(Held { statement, kind, next: 0, first: index(first), literals, bodies });
+        self.scratch.held.push(Held { statement, kind, literal_mode, body_mode, next: 0, first: index(first), literals, bodies });
         self.advance();
     }
 
@@ -1178,6 +1234,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let info = self.log.rows[row as usize];
         let header = info.function;
         let held = self.scratch.held.last().expect("a held statement");
+        let mode = held.literal_mode;
         let statement = &held.statement;
         let binder = (held.kind == Kind::Declare
             && self.js.value_of(self.bir, statement).and_then(|value| self.js.function_of(self.bir, value)) == Some(header)
@@ -1223,7 +1280,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             self.name(self.bir.function_parameter(info.function, i));
         }
         let list = self.js.literal_body(self.bir, header);
-        self.scratch.frames.push(Frame { list, at: 0, leave: row });
+        self.open(Frame { list, at: 0, leave: row }, mode);
         true
     }
 
