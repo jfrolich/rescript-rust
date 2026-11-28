@@ -435,7 +435,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     call_arity_index: std::collections::HashMap<(crate::bir::ImportId, crate::bir::StrId), Option<call::AritySpan>>,
     eta_arguments: Vec<B::E>,
     /// The storage of the naming log's replay (`replay_names`).
-    names: names::Storage,
+    names: names::Storage<B>,
     calls: Vec<Option<call::Plan>>,
     tail_order: Vec<VarId>,
     rec_members: Vec<rec::Member<B::S, B::L>>,
@@ -824,8 +824,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.
-        let root = self.js.block_of(&mut self.arena, list);
-        let root = NodeId(self.js.stmt_id(&self.arena, &root));
+        let mut block = self.js.block_of(&mut self.arena, list);
+        let root = NodeId(self.js.stmt_id(&self.arena, &block));
         // The headers keep their labels and parameters; the exits they count
         // stay in the source, which reads the counts while a function of
         // another module is inlined. One write per catch of the unit.
@@ -839,7 +839,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // pass receives, so the bindings around a reference are final.
         globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
-        let (replayed, name_imports) = self.replay_names(root, &mut printed);
+        let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
+        debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
             .map_or((0, 0), |scope| (scope.names.adopted_nodes, scope.names.steps));
         let (close_steps, globals_qualified, global_steps) = self.arena.js_scope.as_ref()
@@ -885,7 +886,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// state's (`names::Storage`), sized here once per unit
     /// (`names::Storage::reserve`). Cost: one step per import and a sort of
     /// the named ones, one per reservation, and `names::replay`.
-    fn replay_names(&mut self, root: NodeId, printed: &mut crate::emit::Printed) -> (names::Replayed, Vec<crate::bir::ImportId>) {
+    fn replay_names(&mut self, root: &mut B::S, printed: &mut crate::emit::Printed) -> (names::Replayed, Vec<crate::bir::ImportId>) {
         let mut storage = std::mem::take(&mut self.names);
         let scope = self.arena.js_scope.as_ref().expect("lowering scope");
         let modules = &self.arena.pools.j_modules;
@@ -900,18 +901,22 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             })
             .map(|index| crate::bir::ImportId(index as u32)));
         storage.imports.sort_by(|a, b| crate::lambda::lam_compile::module_sort_cmp(&modules[a.index()], &modules[b.index()]));
+        // The replay takes the pools mutably: the raw names are taken out
+        // of the scope for the call and put back.
+        let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
         let names::Storage { tables, scratch, imports, reservations } = &mut storage;
         let program = names::Program {
             imports,
             reservations,
             exports: &self.coercion.selected,
-            raw: &scope.globals.raw,
+            raw: &raw,
         };
         // The names of the variables are written in the arena's own
         // column (`Vars::printed`, one entry per variable, unused until
         // now): the replay borrows it and gives it back.
         printed.names = std::mem::take(&mut self.arena.vars.printed);
-        let replayed = names::replay(&self.arena, root, &self.idents, &program, tables, scratch, printed);
+        let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch), printed);
+        self.arena.js_scope.as_mut().expect("lowering scope").globals.raw = raw;
         self.arena.vars.printed = std::mem::take(&mut printed.names);
         // The named imports leave with the unit; the rest of the storage
         // stays the state's.
