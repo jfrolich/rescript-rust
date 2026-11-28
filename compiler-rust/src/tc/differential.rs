@@ -6457,7 +6457,7 @@ mod tests {
     /// The arms of `subtype_rec`, `subtype_fields` and `subtype_row`
     /// (compiler/ml/ctype.ml:3643-4210) that [`subtype_arms`] tells
     /// apart, in the order of the source.
-    const SUBTYPE_ARMS: [&str; 32] = [
+    const SUBTYPE_ARMS: [&str; 33] = [
         "a variable on either side (3654-3655)",
         "two arrows (3656-3668)",
         "two tuples (3669-3671)",
@@ -6473,12 +6473,13 @@ mod tests {
         "by variance: no declaration (3703-3704)",
         "a private abbreviation on the left (3705-3706)",
         "two nullary constructors of two paths (3721-4027; decision 124)",
-        "a closed variant against a nullary constructor (4039-4062; decision 124)",
+        "a closed variant against a nullary declared variant (4039-4061; decision 124)",
+        "a closed variant of constant tags against string or int (variant_is_subtype, 4062; decision 124)",
         "two objects that both end in a variable (4030-4033)",
         "two objects (subtype_fields, 4034)",
         "subtype_fields: a field missing on the left (4127-4134)",
         "subtype_fields: a field missing on the right (4116-4124)",
-        "subtype_fields: two fields of different mutability (4140-4172)",
+        "subtype_fields: an immutable field on the right (4140-4143)",
         "subtype_fields: a mutable field on the right (4144-4172)",
         "subtype_row: one constructor at both ends (4180-4181)",
         "subtype_row: a closed left row without a tag of its own (4182-4194)",
@@ -6486,8 +6487,8 @@ mod tests {
         "subtype_row: Exit, the constraint of the two rows (4037-4038, 4210)",
         "two polymorphic types without variables (4063)",
         "a polymorphic type with variables on the left only (4064-4066)",
-        "a polymorphic type with variables on the right only (to 4101)",
-        "two polymorphic types with variables (4067-4072)",
+        "two polymorphic types, variables on the right only (the third pattern, 4067-4072)",
+        "two polymorphic types, variables on both sides (the third pattern, 4067-4072)",
         "two packages (4073-4100)",
         "the default that leaves a constraint (4101)",
     ];
@@ -6519,6 +6520,33 @@ mod tests {
         }
         let expanded = ctx.repr(ctype::expand_head(ctx, env, ty));
         (expanded != ty).then_some(expanded)
+    }
+
+    /// O(tags): `variant_is_subtype` (compiler/core/matching_polyfill.ml:
+    /// 29-49, installed at bs_conditional_initial.ml:34): a closed row
+    /// whose tags are all `Rabsent` or `Rpresent None`, numeric names
+    /// against a type whose base is `int`, other names against `string`.
+    fn variant_is_subtype(ctx: &TypeContext, env: &Env, row: crate::types::type_expr::RowDescRef, target: TypeExprRef) -> bool {
+        use crate::types::type_expr::RowField;
+        let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
+        let numeric = |name: &str| {
+            let digits = name.strip_prefix('-').unwrap_or(name);
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        };
+        let Some((first, _)) = row.row_fields.iter().next() else {
+            return false;
+        };
+        // Each field through `row_field_repr`, as today's checker reads it
+        // (`variant_row_is_subtype_of_primitive`, types/ctype.rs).
+        let constant = row
+            .row_fields
+            .iter()
+            .all(|(_, field)| matches!(crate::types::btype::row_field_repr(ctx, field), RowField::Rabsent | RowField::Rpresent(None)));
+        let wanted = numeric(first.as_str());
+        let same_kind = row.row_fields.iter().all(|(name, _)| numeric(name.as_str()) == wanted);
+        let base = if wanted { crate::types::predef::path_int() } else { crate::types::predef::path_string() };
+        let is_base = matches!(*ctx.get_desc(ctx.repr(ctype::expand_head(ctx, env, target))), TypeDesc::Tconstr { path, .. } if path.same(&base));
+        row.row_closed && constant && same_kind && is_base
     }
 
     /// The walk of [`subtype_arms`]: its pair table, the arms reached,
@@ -6603,7 +6631,10 @@ mod tests {
                         match variance.get_upper() {
                             (true, true) => {
                                 self.hit[9] = true;
-                                if self.pair(x, y, depth + 1) | self.pair(y, x, depth + 1) {
+                                // `... [] = [] && ... [] = []` (3689-3690): the
+                                // second direction is walked only when the first
+                                // left no constraint.
+                                if self.pair(x, y, depth + 1) || self.pair(y, x, depth + 1) {
                                     self.hit[10] = true;
                                     made = true;
                                 }
@@ -6626,17 +6657,23 @@ mod tests {
                     let expanded = ctype::expand_abbrev_opt_once(ctx, self.env, t1).unwrap();
                     self.pair(expanded, t2, depth + 1)
                 }
-                (TypeDesc::Tconstr { args: a1, .. }, TypeDesc::Tconstr { args: a2, .. }) if a1.is_empty() && a2.is_empty() => {
-                    constrain(self, 14)
+                (TypeDesc::Tconstr { path: p1, args: a1, .. }, TypeDesc::Tconstr { path: p2, args: a2, .. })
+                    if a1.is_empty() && a2.is_empty() =>
+                {
+                    // Every arm of 3721-4027 makes the constraint of the two
+                    // types in these programs (none declares a nullary variant
+                    // or record), but `int` to `float` (3721-3724) accepts.
+                    self.hit[14] = true;
+                    !(p1.same(&crate::types::predef::path_int()) && p2.same(&crate::types::predef::path_float()))
                 }
                 (TypeDesc::Tobject { fields: f1 }, TypeDesc::Tobject { fields: f2 })
                     if matches!(*ctx.get_desc(ctype::object_row(ctx, f1)), TypeDesc::Tvar(_))
                         && matches!(*ctx.get_desc(ctype::object_row(ctx, f2)), TypeDesc::Tvar(_)) =>
                 {
-                    constrain(self, 16)
+                    constrain(self, 17)
                 }
                 (TypeDesc::Tobject { fields: f1 }, TypeDesc::Tobject { fields: f2 }) => {
-                    self.hit[17] = true;
+                    self.hit[18] = true;
                     let (fields1, rest1) = ctype::flatten_fields(ctx, f1);
                     let (fields2, rest2) = ctype::flatten_fields(ctx, f2);
                     let (pairs, miss1, miss2) = ctype::associate_fields(fields1, fields2);
@@ -6645,44 +6682,58 @@ mod tests {
                         if miss1.is_empty() {
                             made |= self.pair(rest1, rest2, depth + 1);
                         } else {
-                            made |= constrain(self, 19);
+                            made |= constrain(self, 20);
                         }
                     } else if !miss1.is_empty() {
-                        self.hit[19] = true;
+                        self.hit[20] = true;
                     }
                     if !miss2.is_empty() {
-                        made |= constrain(self, 18);
+                        made |= constrain(self, 19);
                     }
+                    // The fold branches on the RIGHT field's mutability only
+                    // (4139-4172).
                     for (x, y) in pairs {
-                        if ctx.mutability_repr(x.mutability) != ctx.mutability_repr(y.mutability) {
-                            self.hit[20] = true;
-                        }
                         if ctx.mutability_repr(y.mutability) == crate::types::asttypes::MutableFlag::Mutable {
-                            made |= constrain(self, 21);
+                            made |= constrain(self, 22);
                         } else {
+                            self.hit[21] = true;
                             made |= self.pair(x.typ, y.typ, depth + 1);
                         }
                     }
                     made
                 }
                 (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => self.row(row1, row2, depth),
+                // 4039-4061: a closed row against a nullary constructor whose
+                // declaration (after expansion) is a variant other than
+                // `bool` and `unit` (`can_try_coerce_polyvariant_to_variant`).
                 (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
-                    if args.is_empty() && crate::types::btype::row_repr(ctx, &ctx.row_desc(row)).row_closed =>
+                    if args.is_empty()
+                        && crate::types::btype::row_repr(ctx, &ctx.row_desc(row)).row_closed
+                        && ctype::extract_concrete_typedecl(ctx, self.env, t2).is_some_and(|(_, path, decl)| {
+                            matches!(decl.type_kind, crate::types::TypeKind::TypeVariant(..)) && !ctype::is_bool_or_unit(&path)
+                        }) =>
                 {
                     constrain(self, 15)
+                }
+                (TypeDesc::Tvariant(row), _) if variant_is_subtype(ctx, self.env, row, t2) => {
+                    self.hit[16] = true;
+                    false
                 }
                 (TypeDesc::Tpoly { body: u1, vars: v1 }, TypeDesc::Tpoly { body: u2, vars: v2 }) => {
                     let (n1, n2) = (ctx.type_list(v1).iter().count(), ctx.type_list(v2).iter().count());
                     match (n1, n2) {
-                        (0, 0) => self.hit[26] = true,
-                        (_, 0) => self.hit[27] = true,
-                        (0, _) => return constrain(self, 28),
-                        _ => self.hit[29] = true,
+                        (0, 0) => self.hit[27] = true,
+                        (_, 0) => self.hit[28] = true,
+                        // The third pattern with an empty left list:
+                        // `enter_poly` raises only on an escape (1656-1680),
+                        // so the bodies are walked.
+                        (0, _) => self.hit[29] = true,
+                        _ => self.hit[30] = true,
                     }
                     self.pair(u1, u2, depth + 1)
                 }
-                (TypeDesc::Tpackage { .. }, TypeDesc::Tpackage { .. }) => constrain(self, 30),
-                _ => constrain(self, 31),
+                (TypeDesc::Tpackage { .. }, TypeDesc::Tpackage { .. }) => constrain(self, 31),
+                _ => constrain(self, 32),
             }
         }
 
@@ -6700,16 +6751,16 @@ mod tests {
             let (m1, m2): (TypeDesc, TypeDesc) = (*ctx.get_desc(more1), *ctx.get_desc(more2));
             let end = |d: &TypeDesc| matches!(d, TypeDesc::Tvar(_) | TypeDesc::Tconstr { .. } | TypeDesc::Tnil);
             let exit = |walk: &mut Self| {
-                walk.hit[25] = true;
+                walk.hit[26] = true;
                 true
             };
             match (m1, m2) {
                 (TypeDesc::Tconstr { path: p1, .. }, TypeDesc::Tconstr { path: p2, .. }) if p1.same(&p2) => {
-                    self.hit[22] = true;
+                    self.hit[23] = true;
                     self.pair(more1, more2, depth + 1)
                 }
                 (a, b) if end(&a) && end(&b) && row1.row_closed && r1.is_empty() => {
-                    self.hit[23] = true;
+                    self.hit[24] = true;
                     let mut made = false;
                     for (f1, f2) in pairs {
                         match (f1, f2) {
@@ -6727,7 +6778,7 @@ mod tests {
                 (TypeDesc::Tunivar(_), TypeDesc::Tunivar(_))
                     if row1.row_closed == row2.row_closed && r1.is_empty() && r2.is_empty() =>
                 {
-                    self.hit[24] = true;
+                    self.hit[25] = true;
                     let mut made = self.pair(more1, more2, depth + 1);
                     for (f1, f2) in pairs {
                         match (f1, f2) {
@@ -7086,9 +7137,16 @@ mod tests {
     /// program has a package type: that needs a module type in the
     /// unit, and on the new side a supplier of declarations,
     /// `Checker::packages`, which `New::convert` does not install; the
-    /// harness's one supplier is [`FreshNames`], of pattern mode). Every
+    /// harness's one supplier is [`FreshNames`], of pattern mode); a
+    /// closed variant against a declared variant (4039-4061: no program
+    /// declares a variant type, so `extract_concrete_typedecl` never
+    /// finds `Type_variant` other than `bool` and `unit`); a closed
+    /// variant of constant tags against string or int (4062: the
+    /// generated cases coerce no such row to a primitive; the seeds of
+    /// [`VARIANT_TO_PRIMITIVE_SEEDS`] reach it, and
+    /// [`a_listed_seed_of_subtyping_must_fit_its_class`] says so). Every
     /// arm of [`ENLARGE_ARMS`] is reached.
-    const UNREACHED_SUBTYPE_ARMS: [usize; 3] = [12, 22, 30];
+    const UNREACHED_SUBTYPE_ARMS: [usize; 5] = [12, 15, 16, 23, 31];
 
     /// The acceptance test of R3j against today's checker: 10,000 cases
     /// of every operation, coercions and enlargements on plain programs,
@@ -7176,6 +7234,11 @@ mod tests {
             let old = run_old(&program, plan, &ops);
             let new = run_new(&program, plan, &ops, Fault::None);
             assert_ne!(old, new, "seed {seed} of plan {with:#x} does not differ");
+            // The arm of 4062 is reached ([`UNREACHED_SUBTYPE_ARMS`]: by no
+            // case of the generated-case test).
+            let (mut subtype, mut enlarge) = ([0usize; SUBTYPE_ARMS.len()], [0usize; ENLARGE_ARMS.len()]);
+            count_arms(&program, plan, &ops, &mut subtype, &mut enlarge);
+            assert!(subtype[16] > 0 && subtype[15] == 0, "seed {seed}: {subtype:?}");
             fits(SeedClass::VariantToPrimitive, &old, &new)
                 .unwrap_or_else(|reason| panic!("seed {seed} of plan {with:#x}: {reason}\n{}--\n{}", old.form, new.form));
             assert!(fits(SeedClass::VariantToPrimitive, &old, &old).is_err());

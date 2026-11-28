@@ -9600,17 +9600,28 @@ and item 8 below). In `src/tc/differential.rs`:
 - *The arms the cases reach*, counted by test code that replays a case
   on the old side up to each operation and walks the two types as
   ctype.ml's arms do (`count_arms`); the test asserts that every arm is
-  reached but the three at zero, which no generated case can reach: no
-  declaration (every constructor of a case is declared), a row that
-  ends in one constructor on both sides (only the expansion of a private
-  row type ends so, and none is declared or expanded), two packages (no
-  program has a module type, and the harness has no supplier of
-  declarations for `Checker::packages`).
+  reached but the five at zero, which no generated case reaches: no
+  declaration (every constructor of a case is declared), a closed
+  variant against a declared variant (4039-4061: no program declares a
+  variant type), a closed variant of constant tags against string or
+  int (4062: no generated case coerces such a row to a primitive; the
+  three pinned seeds of the class below reach it, and their test
+  asserts so), a row that ends in one constructor on both sides (only
+  the expansion of a private row type ends so, and none is declared or
+  expanded), two packages (no program has a module type, and the
+  harness has no supplier of declarations for `Checker::packages`).
+  The walk follows `subtype_rec`: the invariant argument walks its
+  second direction only when the first left no constraint (the `&&`
+  of 3689-3690); a field of an object is counted by the RIGHT field's
+  mutability, the only thing `subtype_fields` branches on (4139-4172);
+  two polymorphic types with variables on the right only take the
+  third pattern (4067-4072) and their bodies are walked, as
+  `enter_poly` raises only on an escape (1656-1680).
 
 | `subtype_rec` arm | bit alone | objects, variants | universal variables | all |
 |---|---:|---:|---:|---:|
 | a variable on either side (3654-3655) | 932 | 441 | 126 | 1499 |
-| two arrows (3656-3668) | 539 | 1079 | 437 | 2055 |
+| two arrows (3656-3668) | 539 | 1079 | 462 | 2080 |
 | two tuples (3669-3671) | 601 | 423 | 130 | 1154 |
 | two tuples of different lengths (subtype_list, 4104) | 125 | 44 | 15 | 184 |
 | two nullary constructors of one path (3672) | 386 | 922 | 325 | 1633 |
@@ -9624,23 +9635,24 @@ and item 8 below). In `src/tc/differential.rs`:
 | by variance: no declaration (3703-3704) | 0 | 0 | 0 | 0 |
 | a private abbreviation on the left (3705-3706) | 191 | 93 | 31 | 315 |
 | two nullary constructors of two paths (3721-4027; decision 124) | 7 | 0 | 0 | 7 |
-| a closed variant against a nullary constructor (4039-4062; decision 124) | 0 | 1 | 1 | 2 |
+| a closed variant against a nullary declared variant (4039-4061; decision 124) | 0 | 0 | 0 | 0 |
+| a closed variant of constant tags against string or int (variant_is_subtype, 4062; decision 124) | 0 | 0 | 0 | 0 |
 | two objects that both end in a variable (4030-4033) | 0 | 2 | 3 | 5 |
 | two objects (subtype_fields, 4034) | 0 | 1311 | 736 | 2047 |
 | subtype_fields: a field missing on the left (4127-4134) | 0 | 208 | 98 | 306 |
-| subtype_fields: a field missing on the right (4116-4124) | 0 | 186 | 99 | 285 |
-| subtype_fields: two fields of different mutability (4140-4172) | 0 | 91 | 29 | 120 |
+| subtype_fields: a field missing on the right (4116-4124) | 0 | 165 | 95 | 260 |
+| subtype_fields: an immutable field on the right (4140-4143) | 0 | 1308 | 732 | 2040 |
 | subtype_fields: a mutable field on the right (4144-4172) | 0 | 241 | 72 | 313 |
 | subtype_row: one constructor at both ends (4180-4181) | 0 | 0 | 0 | 0 |
 | subtype_row: a closed left row without a tag of its own (4182-4194) | 0 | 986 | 332 | 1318 |
 | subtype_row: two universal variables (4195-4209) | 0 | 0 | 12 | 12 |
-| subtype_row: Exit, the constraint of the two rows (4037-4038, 4210) | 0 | 277 | 105 | 382 |
+| subtype_row: Exit, the constraint of the two rows (4037-4038, 4210) | 0 | 277 | 122 | 399 |
 | two polymorphic types without variables (4063) | 0 | 616 | 267 | 883 |
 | a polymorphic type with variables on the left only (4064-4066) | 0 | 0 | 24 | 24 |
-| a polymorphic type with variables on the right only (to 4101) | 0 | 0 | 26 | 26 |
-| two polymorphic types with variables (4067-4072) | 0 | 0 | 100 | 100 |
+| two polymorphic types, variables on the right only (the third pattern, 4067-4072) | 0 | 0 | 26 | 26 |
+| two polymorphic types, variables on both sides (the third pattern, 4067-4072) | 0 | 0 | 100 | 100 |
 | two packages (4073-4100) | 0 | 0 | 0 | 0 |
-| the default that leaves a constraint (4101) | 1223 | 1065 | 488 | 2776 |
+| the default that leaves a constraint (4101) | 1223 | 1066 | 497 | 2786 |
 
 | `build_subtype` arm | bit alone | objects, variants | universal variables | all |
 |---|---:|---:|---:|---:|
