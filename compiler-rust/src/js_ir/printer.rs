@@ -714,63 +714,67 @@ impl<'r> JsPrinter<'r> {
 
                 self.write("for ");
                 self.write_char('(');
+                // OCaml prints the head inside `P.paren_group f 1`
+                // (js_dump.ml:1335): a multi-line first value or bound, such
+                // as a function literal with statements, is one step deeper.
+                self.with_indent(1, |this| {
+                    match (info.init, finish_binding.as_deref()) {
+                        (Some(init_expr), Some(finish_name)) => {
+                            this.write("let ");
+                            this.write(&id_name);
+                            this.write(" = ");
+                            this.print_expression(init_expr, 1);
+                            this.write(", ");
+                            this.write(finish_name);
+                            this.write(" = ");
+                            this.print_expression(end, 1);
+                        }
+                        // js_dump.ml: `Some ident_expression, (Number _ | Var _)`
+                        // prints the start at level 0.
+                        (Some(init_expr), None) => {
+                            this.write("let ");
+                            this.write(&id_name);
+                            this.write(" = ");
+                            this.print_expression(init_expr, 0);
+                        }
+                        // js_dump.ml: `None, _` prints the finish at level 15.
+                        (None, Some(finish_name)) => {
+                            this.write("let ");
+                            this.write(finish_name);
+                            this.write(" = ");
+                            this.print_expression(end, 15);
+                        }
+                        (None, None) => {}
+                    }
 
-                match (info.init, finish_binding.as_deref()) {
-                    (Some(init_expr), Some(finish_name)) => {
-                        self.write("let ");
-                        self.write(&id_name);
-                        self.write(" = ");
-                        self.print_expression(init_expr, 1);
-                        self.write(", ");
-                        self.write(finish_name);
-                        self.write(" = ");
-                        self.print_expression(end, 1);
-                    }
-                    // js_dump.ml: `Some ident_expression, (Number _ | Var _)`
-                    // prints the start at level 0.
-                    (Some(init_expr), None) => {
-                        self.write("let ");
-                        self.write(&id_name);
-                        self.write(" = ");
-                        self.print_expression(init_expr, 0);
-                    }
-                    // js_dump.ml: `None, _` prints the finish at level 15.
-                    (None, Some(finish_name)) => {
-                        self.write("let ");
-                        self.write(finish_name);
-                        self.write(" = ");
-                        self.print_expression(end, 15);
-                    }
-                    (None, None) => {}
-                }
+                    this.semi();
+                    this.space();
 
-                self.semi();
-                self.space();
-
-                self.write(&id_name);
-                match info.direction {
-                    ForDirection::Upto => self.write(" <= "),
-                    ForDirection::Downto => self.write(" >= "),
-                    ForDirection::Up => self.write(" < "),
-                }
-                if let Some(finish_name) = finish_binding.as_deref() {
-                    self.write(finish_name);
-                } else {
-                    self.print_expression(end, 0);
-                }
-                self.semi();
-                self.space();
-
-                match info.direction {
-                    ForDirection::Upto | ForDirection::Up => {
-                        self.write("++");
-                        self.write(&id_name);
+                    this.write(&id_name);
+                    match info.direction {
+                        ForDirection::Upto => this.write(" <= "),
+                        ForDirection::Downto => this.write(" >= "),
+                        ForDirection::Up => this.write(" < "),
                     }
-                    ForDirection::Downto => {
-                        self.write("--");
-                        self.write(&id_name);
+                    if let Some(finish_name) = finish_binding.as_deref() {
+                        this.write(finish_name);
+                    } else {
+                        this.print_expression(end, 0);
                     }
-                }
+                    this.semi();
+                    this.space();
+
+                    match info.direction {
+                        ForDirection::Upto | ForDirection::Up => {
+                            this.write("++");
+                            this.write(&id_name);
+                        }
+                        ForDirection::Downto => {
+                            this.write("--");
+                            this.write(&id_name);
+                        }
+                    }
+                });
 
                 self.write(") ");
                 self.print_brace_block(a.stmts(info.body));
@@ -835,7 +839,8 @@ impl<'r> JsPrinter<'r> {
                 let info = a.int_switch(info);
                 self.write("switch ");
                 self.write_char('(');
-                self.print_expression(expr, 0);
+                // `P.paren_group f 1` (js_dump.ml:1505, 1523).
+                self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
 
@@ -861,7 +866,8 @@ impl<'r> JsPrinter<'r> {
                 let info = a.string_switch(info);
                 self.write("switch ");
                 self.write_char('(');
-                self.print_expression(expr, 0);
+                // `P.paren_group f 1` (js_dump.ml:1505, 1523).
+                self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
 
@@ -5098,6 +5104,45 @@ mod tests {
     }
 
     #[test]
+    fn test_print_for_range_multiline_head_keeps_hanging_indent_like_ocaml() {
+        // js_dump.ml:1335 prints the head inside `P.paren_group f 1`.
+        let mut j = JsArena::new();
+        let start = JE::call(
+            test_fun(
+                false,
+                &[],
+                &[
+                    JS::variable(
+                        VarDecl {
+                            ident: Ident::create_local("b"),
+                            value: Some(JE::number(Number::int(9), &mut j)),
+                            property: crate::lambda::lam_compat::LetKind::Strict,
+                            ident_info: Default::default(),
+                        },
+                        &mut j,
+                    ),
+                    JS::return_(JE::number(Number::int(0), &mut j), &mut j),
+                ],
+                false,
+                false,
+                None,
+                &mut j,
+            ),
+            &[],
+            CallInfo::default(),
+            &mut j,
+        );
+        let end = JE::number(Number::int(3), &mut j);
+        let i = Ident::create_local("i");
+        let body = [JS::break_(None, &mut j)];
+        let stmt = JS::for_range(None, Some(start), end, i, ForDirection::Upto, &body, &mut j);
+        assert_eq!(
+            print_stmts(&j, &[stmt]),
+            "for (let i = (() => {\n    let b = 9;\n    return 0;\n  })(); i <= 3; ++i) {\n  break;\n}"
+        );
+    }
+
+    #[test]
     #[ignore = "stale internal shape expectation; covered by strict lambda/JS parity gates"]
     fn test_print_for_range_complex_finish_uses_finish_binding() {
         let mut j = JsArena::new();
@@ -7097,6 +7142,39 @@ mod tests {
             rendered,
             "switch (tag) {\n  case 0 :\n    return 1;\n  case 1 :\n  default:\n    return 2;\n}"
         );
+    }
+
+    /// `(() => { let b = 9; return 0; })()`: a scrutinee that breaks over lines.
+    fn multiline_scrutinee(j: &mut JsArena) -> Expr {
+        let value = JE::number(Number::int(9), j);
+        let declare = JS::variable(
+            VarDecl {
+                ident: Ident::create_local("b"),
+                value: Some(value),
+                property: crate::lambda::lam_compat::LetKind::Strict,
+                ident_info: Default::default(),
+            },
+            j,
+        );
+        let zero = JE::number(Number::int(0), j);
+        let ret = JS::return_(zero, j);
+        let fun = test_fun(false, &[], &[declare, ret], false, false, None, j);
+        JE::call(fun, &[], CallInfo::default(), j)
+    }
+
+    #[test]
+    fn test_print_switch_multiline_head_keeps_hanging_indent_like_ocaml() {
+        // js_dump.ml:1505 and 1523 print the head inside `P.paren_group f 1`.
+        let mut j = JsArena::new();
+        let test = multiline_scrutinee(&mut j);
+        let default = Some(JS::list(&[JS::break_(None, &mut j)], &mut j));
+        let int = JS::int_switch(test, vec![], default, &mut j);
+        let test = multiline_scrutinee(&mut j);
+        let default = Some(JS::list(&[JS::break_(None, &mut j)], &mut j));
+        let string = JS::string_switch(test, vec![], default, &mut j);
+        let head = "switch ((() => {\n    let b = 9;\n    return 0;\n  })()) {\n  default:\n    break;\n}";
+        assert_eq!(print_stmts(&j, &[int]), head);
+        assert_eq!(print_stmts(&j, &[string]), head);
     }
 
     #[test]
