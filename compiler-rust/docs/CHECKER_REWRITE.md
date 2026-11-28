@@ -7242,7 +7242,8 @@ programs were put to a `bsc` built from this tree with `dune build`
      turn's list; A5 (the walks that hold a generation of
      `Checker::marks` across an expansion, the last item of the list
      of R3s); A6 (the expansion of a failed trace, item 5 of the ninth
-     turn's list); group B; group C (no bench was run). Read on the
+     turn's list); group B; group C (`valgrind --version` answers
+     "command not found" in the turn's sandbox: no figure was taken). Read on the
      way and recorded here because a later turn starts from them:
      - *A4, `has_fixed_row`.* `Subst.typexp` replaces a variant whose
        row ends in a constructor of the form `M.t#row` by the
