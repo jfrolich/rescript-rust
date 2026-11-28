@@ -29698,9 +29698,9 @@ program) or "not decided" (with what was tried).
 | F2-6 | ctype.rs:2185, 2227, 2284, 2514, 2647, 13779: the budgets of `binding_facts` (64), `occurs`, `deep_occur`, `occur_univar`, `fresh_expected_only_links` (256) and the label substitution (64 + 8 a parameter) | ctype.ml:1384-1500 `occur`, 1563 `occur_univar`, 1775 `deep_occur`: none | `None` or `false`: "not known" | none needed: on "not known" each caller runs the full walk ported from OCaml, so the budget only chooses the path | same |
 | F2-7 | ctype.rs:2582 `.take(64)`, the arguments visited by `occur_univar` through a 64-bit mask | ctype.ml:1563-1600: none | a declaration with more than 64 parameters gets the full mask (`u64::MAX`, ctype.rs:2564), so every argument is visited | none needed | same |
 | F2-8 | ctype.rs:4442 `normalize_path_full_inner`, the depth of a path's normalization (20) | env.ml:991-1011 `normalize_path`: none | the path not normalized | 30 nested modules; 30 and 100 module aliases with an abstract type; an alias at the root of a 30-deep path: reached by the nested ones; outcomes and texts agree | not decided |
-| F2-9 | ctype.rs:7512 `expand_head_plain`, the expansions of a head (20, a fixed `seen` array) | ctype.ml:1267-1285 `try_expand_head`, `expand_head`: none | the 20th expansion | `type f20 = int => int`, `type f19 = f20`, ..., `type f0 = f1`, `let g: f0 = x => x + 1`, `let y = g(1)`: OCaml accepts; Rust refuses `This can't be called, it's not a function. It has type: f20`; with 19 aliases both accept. With 20 nullary aliases to `int` and a mismatch, Rust prints `(defined as b20)` where OCaml prints `(defined as int)` | DIFFERS, open |
-| F2-10 | ctype.rs:7611 `expand_head_traced`, the same under a GADT instance (20) | ctype.ml:1267-1285: none | the 20th expansion | 25 aliases to `int => int` applied in the branch `Int` of a GADT `w<a>`: OCaml accepts; Rust refuses | DIFFERS, open |
-| F2-11 | ctype.rs:8430 `unify`, the recursion depth (2048) | ctype.ml:2227-2305 `unify`, `unify2`, `unify3`: none | a unification error | `type t1 = option<...<int>>` and `type t2` the same, 2,048 options deep, `let f = (x: t1): t2 => x`: OCaml accepts; Rust refuses at `x`; at 2,047 both accept | DIFFERS, open |
+| F2-9 | ctype.rs:7512 `expand_head_plain`, the expansions of a head (20, a fixed `seen` array) | ctype.ml:1267-1285 `try_expand_head`, `expand_head`: none | the 20th expansion | `type f20 = int => int`, `type f19 = f20`, ..., `type f0 = f1`, `let g: f0 = x => x + 1`, `let y = g(1)`: OCaml accepts; Rust refuses `This can't be called, it's not a function. It has type: f20`; with 19 aliases both accept. With 20 nullary aliases to `int` and a mismatch, Rust prints `(defined as b20)` where OCaml prints `(defined as int)` | DIFFERS, fixed |
+| F2-10 | ctype.rs:7611 `expand_head_traced`, the same under a GADT instance (20) | ctype.ml:1267-1285: none | the 20th expansion | 25 aliases to `int => int` applied in the branch `Int` of a GADT `w<a>`: OCaml accepts; Rust refuses (that refusal came from F2-9: fixing `expand_head_plain` alone makes Rust accept). The traced expansion's own stop shows in a mismatch in such a branch through 25 aliases to `int`: Rust printed `b0 (defined as b20)`, OCaml `b0 (defined as int)` | DIFFERS, fixed |
+| F2-11 | ctype.rs:8430 `unify`, the recursion depth (2048) | ctype.ml:2227-2305 `unify`, `unify2`, `unify3`: none | a unification error | `type t1 = option<...<int>>` and `type t2` the same, 2,048 options deep, `let f = (x: t1): t2 => x`: OCaml accepts; Rust refuses at `x`; at 2,047 both accept | DIFFERS, fixed |
 | F2-12 | ctype.rs:8992 `has_cached_expansion`, the cells searched (128) | ctype.ml:1688-1692: none | `false` | the nullary chain of F2-4: not reached | not decided |
 | F2-13 | ctype.rs:12525 `compute_variance_rec`, the depth of a parameter (100) | typedecl.ml:1076-1124: none (a visited map) | stops: the variance below is not recorded | `type t<+'a> = A(option<...<'a => unit>>)` with 100 options: OCaml refuses (variances not satisfied); Rust accepted; at 99 both refuse | DIFFERS, fixed |
 | F2-14 | derived.rs:454 `identity_endpoint`, the alias steps of a derived item's identity (64) | none: OCaml types the item's expansion as syntax | `Fallback`: the unit is checked again with its derived items as syntax | none needed: past the bound the unit takes the path that types syntax | same |
@@ -29739,12 +29739,18 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 - F2-22: no depth. `deprecated_submodule_through_32_module_type_aliases.res`.
 - F2-19: no depth. `super_errors_multi/fixtures/deprecated_submodule_34_components_deep`.
 
-Open, each a task of its own (more than five rows differ, and their fixes are
-the largest):
-
-- F2-9 and F2-10, `expand_head` stops after 20 expansions: the program in the
-  table. OCaml has no cycle guard there either (well-formed declarations
-  cannot expand in a cycle); the fix is on the hottest path of the checker and
-  needs its own cost measurement.
-- F2-11, `unify` refuses past a recursion depth of 2048: the program in the
-  table. Removing the guard needs a stack that holds what OCaml's holds.
+- F2-9 and F2-10: the first 20 heads still go through the `seen` array, with
+  the same code; a longer chain is expanded on to its end with no array, as
+  `try_expand_head`. The array was a cycle guard, and a declared abbreviation
+  cannot be cyclic (`cyclic_abbrev` and the recursive-module checks refuse
+  every cycle tried, in both compilers). A chain of 4,000 aliases is
+  accepted by both: OCaml 137 s, Rust 16 s. Fixtures
+  `tests/tests/src/type_abbreviation_chain.res`,
+  `super_errors/fixtures/gadt_branch_mismatch_through_25_aliases.res`.
+- F2-11: no depth bound; the depth still tells the outermost call. A cycle
+  ends because `unify3` links the types before it unifies their parts
+  (ctype.ml:2330-2331). Two types 10,000 options deep unify on a 256 MB
+  build worker (33 s) and bsc's 512 MB thread (36 s); OCaml takes 689 s. At
+  100,000 a build overflows its stack after 1.3 s, before it unifies, with or without the
+  bound, and neither compiler finishes in 1,200 s on a single file. Unit
+  test `two_types_three_thousand_constructors_deep_unify`.
