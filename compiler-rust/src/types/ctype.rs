@@ -15032,8 +15032,13 @@ pub(crate) fn copy_type_cached(
                         let more_is_constr = matches!(&*more_desc, TypeDesc::Tconstr { .. });
                         if more_is_constr {
                             row_copy.row_fixed = true;
+                            // `copy_row` sets `m` only on the conjunctions it
+                            // rebuilds, whose links are unresolved; a resolved
+                            // one it keeps as the row held it.
                             for (_, field) in row_copy.row_fields.iter_mut() {
-                                if let RowField::Reither { matched, .. } = field {
+                                if let RowField::Reither { matched, link, .. } = field
+                                    && ctx.get_row_field(*link).is_none()
+                                {
                                     *matched = true;
                                 }
                             }
@@ -15065,7 +15070,12 @@ pub(crate) fn copy_type_cached(
     }
 }
 
-/// Copy a row descriptor.
+/// Copy a row descriptor (OCaml `Btype.copy_row`, compiler/ml/btype.ml:366-379).
+///
+/// A field that `row_field_repr` resolves to `Rpresent None` or `Rabsent` is
+/// copied as the row holds it (`| _ -> fi`): a resolved conjunctive field
+/// stays conjunctive in the copy, which is what `variant_is_subtype` reads.
+/// One call costs one step per field plus the copies of its types.
 fn copy_row_cached(
     ctx: &TypeContext,
     row: &RowDesc,
@@ -15078,8 +15088,14 @@ fn copy_row_cached(
         row_fields: row
             .row_fields
             .iter()
-            .map(|(label, field)| {
-                let field = super::btype::row_field_repr(ctx, field);
+            .map(|(label, stored)| {
+                let field = match stored {
+                    RowField::Rpresent(None) | RowField::Rabsent => {
+                        return (label.clone(), stored.clone());
+                    }
+                    RowField::Rpresent(Some(_)) => stored.clone(),
+                    RowField::Reither { .. } => super::btype::row_field_repr(ctx, stored),
+                };
                 let copied = match field {
                     RowField::Rpresent(Some(ty)) => {
                         RowField::Rpresent(Some(copy_type_cached(ctx, ty, cache)))
@@ -15102,7 +15118,7 @@ fn copy_row_cached(
                             ctx.alloc_row_field(None)
                         },
                     },
-                    _ => field,
+                    RowField::Rpresent(None) | RowField::Rabsent => stored.clone(),
                 };
                 (label.clone(), copied)
             })
