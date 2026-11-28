@@ -684,14 +684,21 @@ pub fn incremental_build_without_lock(
         rescript_compiler::perf_counters::reset();
     }
     logs::initialize(&build_state.packages);
-    if build_state.packages.values().any(|package| package.config.js_post_build.is_some()) {
-        // A command can create another module's output after discovery.
-        // Do not use a directory snapshot across arbitrary user code.
+    // The directory listings of source discovery let genType skip probing
+    // for an output file of each module it compiles. They describe the
+    // files of the first build only: a later build in the process (watch
+    // mode) probes the few modules it compiles instead of listing every
+    // directory again. A post-build command can create another module's
+    // output after discovery, so with one even the first build probes.
+    if !matches!(build_state.build_run, BuildRun::NotStarted)
+        || build_state
+            .packages
+            .values()
+            .any(|package| package.config.js_post_build.is_some())
+    {
         for package in build_state.build_state.packages.values_mut() {
             package.gentype_outputs = None;
         }
-    } else if !matches!(build_state.build_run, BuildRun::NotStarted) {
-        packages::refresh_gentype_outputs(&mut build_state.build_state.packages);
     }
     build_state.build_run = BuildRun::Running {
         started_at: std::time::SystemTime::now(),
