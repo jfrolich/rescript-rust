@@ -6656,6 +6656,32 @@ What the build settled:
   lines in the 51 tests, and no expected value but the size of
   `Replayed` changes.
 
+*As merged* (design turn 12 read both pull requests and their reviews).
+T6r-d1 is pull request 417 and T6r-d2 pull request 420, each compared
+by its reviewer with the posted build, tree against tree. Differences
+from the builds, none in built code: T6r-d1 wrapped two doc comments at
+another column (which made two hunks of the d2 build fail to apply as
+posted, and is why the prompts from turn 12 on forbid rewrapping); the
+builder of T6r-d2 corrected the cost sentence of `Replay::give` ("O(1),
+one write, then `advance`") and the doc comment of `Replay::literal`,
+which named two parameters the function does not take and a case its
+body does not have (the design's text was wrong; the body was right).
+On trunk at 6f68e6fd9f: `--lib bir::lower` 594 (T6r-b made it 595,
+T6r-d1 deleted one test), `--lib bir::j` 102, `--lib emit::builder` 71,
+none ignored; the allocation counts 87, 105, 87, 157, as the table
+above gives them; `size_of::<Rows>()` 416; the self-test 0 transition
+calls. CI's `Backend bridge coverage` on T6r-d1's head: 112, 799 and
+616 units compared, the naming log against the pass summing to 0,
+`unnamed_references` 0 on the three corpora (item 8 of the list below).
+On T6r-d2's head: `moves` equal to `statements` on the three (1,934,
+22,176 and 16,388), and `statements`, `scopes`, `reserved`, `ancestors`
+and `name_replay_steps` equal to the base's. T6r-d2's task forbade
+adding tests, so its walk over lists had no step test at 10,000: design
+turn 12 adds it on trunk (`names.rs`,
+`ten_thousand_nested_lists_move_each_statement_once`: 1,000 and 10,000
+nested blocks, the statements grow by two a level, `moves` equals
+`statements` at both sizes, a second walk as deep allocates nothing).
+
 **State of what is owed**, after design turn 11.
 
 - T6r-c, the interface of the replay on both sides. `State:` on trunk
@@ -6719,6 +6745,7 @@ What the build settled:
    in `oracle_tests.rs`; three places said five); the sentence of
    decision 14 on the order of the finds; the two sentences on the
    range loop, which the OCaml compiler was not asked about.
+   `State:` done (385d8132b3).
 2. *Owed before `below` gets a caller for `HAS_GLOBAL` (T6r-f), built
    code of T6r-c.* The two sides do not find the same things in two
    forms. (a) An assignment whose target is an identifier: rows read
@@ -6736,11 +6763,20 @@ What the build settled:
    nullish form of `bin`, in the target of an assignment to an
    identifier, in a `while_` without a label, or in a `call` with a
    unit argument; `Builder::substitute`'s flags are tested at one depth.
+   `State:` **met in design turn 12**, on trunk with its pull request
+   (decisions 19 and 20): the builder reads the target by its row, in
+   `below` and in `references`; a global tested for null and undefined
+   is given twice on both sides; the four forms and a substitution at
+   two depths are tested, and `replay::both` (`rows_stmt_tests.rs`)
+   builds each form on both sides and compares what the visitors saw.
 3. *Owed before T6r-f, the builder.* A node of a printed form without
    a row reads row 0, which has no flag, and the descent stops there.
    Today only leaves are without a row. A constructor that wraps a
    flagged operand in a node without a row would hide it silently: a
    debug assertion where such a node is made, or a row for it.
+   `State:` **met in design turn 12** (decision 21): `Builder::attach`
+   asserts in a debug build that each operand of the node it attaches
+   has a row or is a leaf of a printed form.
 4. *Owed to T4d (step B, the record rest), decision 12.* "No
    constructor of the interface makes a rest declaration" holds until
    the lowering applies the record-rest step itself. That step makes
@@ -6749,6 +6785,9 @@ What the build settled:
    the interface, on both sides, and gives the replay back the rule
    T6r-d1 deletes with its test (the fields are named before the
    variable, `walk::rest_declaration`).
+   `State:` owed to T4d, unchanged. T6r-d1 is merged (pull request
+   417): the rule and its test are gone from trunk and come back with
+   the constructor.
 5. *Owed to T6v, the builder.* A second `take_body` of the same list
    gives an empty list without a word, and `set_body` of a list that
    was never taken passes its assertion when that list is empty: a
@@ -6758,6 +6797,7 @@ What the build settled:
    state it or release it. With the three found in the turn (the copy
    of a literal, a substitution that enters one, a labelled `while` in
    `S::value`).
+   `State:` owed to T6v, unchanged (five items).
 6. *Owed, document.* The trait's doc comment of `below` lists the
    expressions of a statement without the variable of a range loop
    over a variable declared before it, which rows read
@@ -6765,24 +6805,152 @@ What the build settled:
    (`scripts/check_lowering_cost_docs.py`) reads `bir/lower` only, so
    the stated costs of the bodies under `bir/j` and `emit` are checked
    by review and by their step tests alone.
+   `State:` **met in design turn 12**: the trait's doc comment lists
+   the variable of a `ForRangeExisting`, with a test on rows that pins
+   the read (the builder has no range loop before T6d; `Builder::own`
+   says what that constructor's arm reads). That the cost check reads
+   `bir/lower` only stays true and is stated here: every stated cost
+   of a body under `bir/j` or `emit` is checked by its step test and
+   by review.
 7. *Owed, T6r-d2.* The reservation of the list pool decision 9
    designed needs a function of the interface and is not built: the
    allocation counts become 87, 105, 87, 157 in T6r-d2, each rise once
    a unit (`staged`, `held`, the list pool of the switches unit). The
    turn that designs T6r-e adds the reservation or says why the three
    stay.
+   `State:` **decided in design turn 12: the three stay** (decision
+   22).
 8. *T6r-d1.* The new count of `unnamed_references` equals the old one
    only if every parameter of an eta-reduced function is reached
    through exactly one closed row; a parameter reached twice would
    make the count wrap. Nothing but the zero of CI's `Backend bridge
    coverage` on the slice's own pull request shows it; that pull
    request is not merged without it.
+   `State:` **met**: pull request 417's own `Backend bridge coverage`
+   was zero with `unnamed_references` 0 on the three corpora, and
+   every run since (420, and this turn's) is.
 9. *The corpus of the check-mode run.* The turn's sandbox built 795
    units of `tests/tests`; CI builds 799 on this head. The slices are
    judged by CI's run.
+   `State:` unchanged: design turn 12 gives its sandbox's unit counts
+   beside its numbers, and CI's run judges.
 10. *Not rerun in the review.* The tests on a host; the three
     throw-away builds (applied with `patch` in order on the head, all
     clean, not built); check mode.
+    `State:` the three slices are merged (pull requests 413, 417 and
+    420), each with CI's tests and its own check-mode job.
+
+**Design turn 12: the descent agrees on both sides, and T6r-e built
+once.** The third turn of the row. Its "before", checked first on trunk
+at 6f68e6fd9f: `--lib bir::lower` 594 passed, `--lib bir::j` 102,
+`--lib emit::builder` 71, none ignored; `python3
+../scripts/count_lowering_ids.py --self-test` printed
+"count_lowering_ids self-test ok: 32 files, 0 transition calls"; the
+end-state search of the row (from `compiler-rust`, the test module of
+each file cut off with `sed -E '/^mod tests|^#\[cfg\(test\)\]$/q'`,
+then `grep -cE 'View::J|Op::J|View::S[A-Z]|Op::S[A-Z]|parents\['`)
+printed 19 for `globals.rs` and 21 for `names.rs`; `grep -rnE
+'ambiguous_orders|fn prelude' src` printed 9 lines in `names.rs` and 1
+in `oracle_tests.rs`; the four allocation pins of `unit.rs` read 87,
+105, 87, 157 and `size_of::<Rows>()` 416.
+
+The turn first corrects on trunk what the review of the eleventh turn
+found in the descent (its pull request, one commit an item), then
+builds T6r-e once. Decisions are numbered on from 19.
+
+**Decision 19: the variable an assignment writes is read by its row**
+(item 2a). Rows read the `Var` child of an assignment. The builder
+turns the reference into the assignment's target (`Builder::bin`, the
+arm `BinOp::Eq`), which keeps its `node_id` and its row but is no
+expression, so `operands_into` cannot give it. Both walks of the
+builder that find references now read the target by that id, before
+the assigned value: `Builder::below` (the row; a `Var` with
+`HAS_GLOBAL` is given and marked) and `Builder::references` (the
+variable goes to the naming log). `Builder::assigned` is the reader:
+two comparisons for a node that is no assignment. The second walk was
+not in the review's list and has the same gap with a worse effect: a
+function that writes a variable of an enclosing scope from an adopted
+expression would lose it from its free list.
+
+The other choice, an assertion on both sides that an assigned variable
+is no global, was not taken, so the design does not rest on "cannot"
+and nothing was put to the compiler for it. What was read: every
+assignment to an identifier of the lowering goes through
+`JsStmt::assign` (`assign.rs:19`, a source `Lassign`; `cond.rs:595`,
+`897` and `906`; `exit.rs:563`; `mod.rs:1152`; `tail.rs:71`), on a
+variable the lowering binds; every other `BinOp::Eq` writes a member
+or an index (`external.rs:221`, `444`, `465`; `prim_block.rs:200`;
+`prim.rs:342`, `674`). So no unit shows a global there today; the
+descent finds one all the same. What the seal prints for a marked
+target (`globalThis.name = value`) is T6e's.
+
+Tests: `emit::builder`,
+`the_variable_an_assignment_writes_is_read_by_its_row`; `bir::j`,
+`the_variable_an_assignment_writes_is_a_reference`; and both sides
+compared, `replay::both::the_variable_an_assignment_writes`. With
+`assigned` answering "no" the builder's test read `[1, 9]` for `[1, 8,
+9]` and the comparison `[0, 5]` for `[0, 4, 5]` (seen once, restored).
+The rows' test pins a body this turn does not change and was not
+broken.
+
+**Decision 20: the finds of `below` are the references the lowering
+built** (item 2b). `x === null || x === undefined` on one variable is
+two `Var` nodes on rows; the builder writes `x == null` and keeps one.
+The count the replay takes is of references built: it is what the
+arena's use counts, the sites of the naming log and the marks of the
+external-shadow decision count today, and `globals_qualified` has to
+be equal before and after T6r-f on every unit. So the builder gives
+the tested global twice and marks the one node (`Builder::nullish_pair`:
+a `Bin` row with `||` whose node is a binary expression, which only
+that form is), and rows are unchanged. `Js::references` is left alone:
+its trait says the order is the implementation's and the caller builds
+a set, so one or two visits of a variable are the same answer; the
+comparison of the two sides is of sets there.
+
+Tests: `emit::builder`,
+`a_global_tested_for_null_and_undefined_is_two_references_of_the_descent`;
+`bir::j`, `a_global_tested_for_null_and_undefined_is_two_references`;
+both sides, `replay::both::a_global_tested_for_null_and_undefined`.
+With `nullish_pair` answering "no": `([Global(8)], 3)` for `([Global(8),
+Global(8)], 4)`, and `[(false, 4)]` for two of them (seen once).
+
+The forms `inherited_by_every_constructor` left out go through the
+same check in a second list (`built_over_the_rest`: the target and the
+value of an assignment to an identifier, the callee of a call with a
+unit argument, the test and the body of a `while` without a label; the
+first list keeps its 50 positions), the nullish form is asserted
+beside it, and `a_global_substituted_at_two_depths_marks_each_path`
+replaces one reference one level down and one three levels down in one
+statement. With the flags of a unit call dropped and `inherit` cut
+short, three tests failed (seen once). `replay::both` also compares a
+call with a unit argument and a loop without a label.
+
+**Decision 21: a node without a row is a leaf of a printed form,
+asserted where a node is attached** (item 3). A node that gets no row
+reads row 0, which has no flag, and the pruned descent stops there.
+The constructors that make such a node today, each read:
+
+| Where | The node without a row | Over a flagged operand? |
+| --- | --- | --- |
+| `Builder::negation`, from `int`, `number` | the digits (a numeric or bigint literal), `NaN` or `Infinity` under a negative literal | no: a leaf made there |
+| `Builder::negation`, from `bin` (`0 - x`) | none: the negation is the node attached, with the `Bin` row | the operand keeps its own row |
+| `Builder::member` (`dot`, `copy_members`) | the key of `object[key]`: a string, a number, or a negated number | no: a leaf made there |
+| `Builder::is_nullish`, `Builder::bin` (the nullish form) | the `null` it compares with | no |
+| `Builder::if_`, `block_of` | the two block statements of an `if`, the block of a `while` | statements: their lists are the caller's to walk (`body`), not `below`'s |
+| `Builder::while_` with a label | the `while` under the labelled statement, which has the row | its test is flagged: `Builder::own` and `substitute` look through the label |
+| `Builder::declare`, `Builder::function` | the declarator and its binding; the parameter list and the empty body of the arrow function | no operand of an expression |
+
+So no expression constructor wraps a flagged operand in a node without
+a row. `Builder::attach` asserts it in a debug build
+(`operands_have_rows`: each operand has a row or is one of the leaves
+above), reading the operands through a callback (`each_operand`, which
+`operands_into` now pushes from), so the check allocates nothing: the
+builder's allocation tests pass unchanged. Rows have no node without a
+row. Tests: `a_node_without_a_row_is_a_leaf_of_a_printed_form` (every
+leaf form built; a global beside one is found) and
+`an_operand_wrapped_in_a_node_without_a_row_is_refused`. With the
+assertion made to pass anything the second failed; with the bigint and
+the identifier taken out of the leaves the first did (both seen once).
 
 ### 11.5 Worker prompt for T4b
 
