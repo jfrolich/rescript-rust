@@ -1,0 +1,1 @@
+- `rescript watch` does less work per build that grows with the project: a one-module edit finishes about 10 ms sooner and an interface edit about 14 ms sooner on a 3,700-module project.
