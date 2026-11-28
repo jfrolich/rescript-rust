@@ -2182,13 +2182,13 @@ pub(crate) mod replay {
         inherited_by(built_over, special, flag)
     }
 
+    /// The nodes and statements a list of forms makes from the operands
+    /// it draws ([`built_over`]).
+    type Built = for<'a> fn(&mut Builder<'a>, &mut Operands<'a>) -> Vec<(&'static str, u16, bool)>;
+
     /// What [`inherited_by_every_constructor`] asserts, of the nodes and
     /// statements `built` makes.
-    fn inherited_by(
-        built: for<'a> fn(&mut Builder<'a>, &mut Operands<'a>) -> Vec<(&'static str, u16, bool)>,
-        special: for<'a> fn(&mut Builder<'a>) -> J<'a>,
-        flag: u16,
-    ) -> u32 {
+    fn inherited_by(built: Built, special: for<'a> fn(&mut Builder<'a>) -> J<'a>, flag: u16) -> u32 {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let mut count = Operands { special, at: u32::MAX, next: 0 };
