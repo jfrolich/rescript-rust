@@ -372,8 +372,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Give `expr` the next `node_id`, push its row and count the step.
-    /// O(1): one store into the node and one push onto the table.
+    /// O(1): one store into the node and one push onto the table. A debug
+    /// build reads the operands once ([`Builder::operands_have_rows`]):
+    /// each has a row, or is a leaf of the printed form.
     fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
+        debug_assert!(
+            Self::operands_have_rows(&expr),
+            "an operand without a row that is no leaf of a printed form: the descent would stop at it"
+        );
         expr.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -1516,42 +1522,61 @@ impl<'a> Builder<'a> {
     }
 
     /// The operands of `expr`, pushed on `out` in order: what a walk that
-    /// reads an expression enters. Nothing for a leaf. O(arity). Panics on
-    /// a node no constructor of the builder makes: the slice that adds a
-    /// constructor adds its arm.
+    /// reads an expression enters ([`Builder::each_operand`]). O(arity).
     fn operands_into<'s>(expr: &'s Expression<'a>, out: &mut Vec<&'s Expression<'a>>) {
+        Self::each_operand(expr, |operand| out.push(operand));
+    }
+
+    /// The operands of `expr`, each given to `each` in order. Nothing for
+    /// a leaf, and nothing for the identifier an assignment writes, which
+    /// is no expression ([`Builder::assigned`]). O(arity); no allocation.
+    /// Panics on a node no constructor of the builder makes: the slice
+    /// that adds a constructor adds its arm.
+    fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         match expr {
-            Expression::UnaryExpression(node) => out.push(&node.argument),
-            Expression::BinaryExpression(node) => out.extend([&node.left, &node.right]),
-            Expression::LogicalExpression(node) => out.extend([&node.left, &node.right]),
-            Expression::ConditionalExpression(node) => {
-                out.extend([&node.test, &node.consequent, &node.alternate])
+            Expression::UnaryExpression(node) => each(&node.argument),
+            Expression::BinaryExpression(node) => {
+                each(&node.left);
+                each(&node.right);
             }
-            Expression::SequenceExpression(node) => out.extend(node.expressions.iter()),
-            Expression::StaticMemberExpression(node) => out.push(&node.object),
-            Expression::ComputedMemberExpression(node) => out.extend([&node.object, &node.expression]),
+            Expression::LogicalExpression(node) => {
+                each(&node.left);
+                each(&node.right);
+            }
+            Expression::ConditionalExpression(node) => {
+                each(&node.test);
+                each(&node.consequent);
+                each(&node.alternate);
+            }
+            Expression::SequenceExpression(node) => node.expressions.iter().for_each(each),
+            Expression::StaticMemberExpression(node) => each(&node.object),
+            Expression::ComputedMemberExpression(node) => {
+                each(&node.object);
+                each(&node.expression);
+            }
             Expression::AssignmentExpression(node) => {
                 match &node.left {
-                    AssignmentTarget::StaticMemberExpression(target) => out.push(&target.object),
+                    AssignmentTarget::StaticMemberExpression(target) => each(&target.object),
                     AssignmentTarget::ComputedMemberExpression(target) => {
-                        out.extend([&target.object, &target.expression])
+                        each(&target.object);
+                        each(&target.expression);
                     }
                     AssignmentTarget::AssignmentTargetIdentifier(_) => {}
                     _ => unreachable!("an assignment target no constructor of the builder makes"),
                 }
-                out.push(&node.right);
+                each(&node.right);
             }
             Expression::CallExpression(node) => {
-                out.push(&node.callee);
-                out.extend(node.arguments.iter().map(|argument| {
-                    argument.as_expression().expect("an argument that is an expression")
-                }));
+                each(&node.callee);
+                for argument in &node.arguments {
+                    each(argument.as_expression().expect("an argument that is an expression"));
+                }
             }
             Expression::NewExpression(node) => {
-                out.push(&node.callee);
-                out.extend(node.arguments.iter().map(|argument| {
-                    argument.as_expression().expect("an argument that is an expression")
-                }));
+                each(&node.callee);
+                for argument in &node.arguments {
+                    each(argument.as_expression().expect("an argument that is an expression"));
+                }
             }
             // A function literal has no operand: its body is a list by
             // header ([`Builder::function`]).
@@ -1566,9 +1591,42 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether every operand of `expr` has a row of its own or is a leaf
+    /// of a printed form: a literal the constructor writes beside its
+    /// operands (the `null` of a nullish test, the key of a member read
+    /// that is no identifier, the digits, `NaN` or `Infinity` under a
+    /// negative literal). A
+    /// node without a row reads the unused row 0, which has no flag, so
+    /// the walks that are pruned by a flag ([`Builder::below`]) stop at
+    /// it: an operand with `HAS_FUN` or `HAS_GLOBAL` wrapped in such a
+    /// node would be hidden. What [`Builder::attach`] asserts in a debug
+    /// build. O(arity); no allocation.
+    fn operands_have_rows(expr: &Expression<'a>) -> bool {
+        fn printed_leaf(expr: &Expression<'_>) -> bool {
+            match expr {
+                // An identifier without a row is `NaN` or `Infinity`.
+                Expression::NullLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BigIntLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::Identifier(_) => true,
+                // A negative numeric key of a member read.
+                Expression::UnaryExpression(node) => {
+                    node.operator == UnaryOperator::UnaryNegation && matches!(node.argument, Expression::NumericLiteral(_))
+                }
+                _ => false,
+            }
+        }
+        let mut all = true;
+        Self::each_operand(expr, |operand| all &= operand.node_id() != NodeId::DUMMY || printed_leaf(operand));
+        all
+    }
+
     /// Every reference and every function literal at or below `e`, each
     /// given to `visit` once with the builder, to read a row by id (the
     /// lowering's `Js::references`); a function literal is not entered. `e` is the caller's and is not changed.
+    /// The identifier an assignment writes is a reference like any other,
+    /// given before what the assigned value holds ([`Builder::assigned`]).
     /// Returns the number of nodes read. One read per node at or below `e`
     /// outside function literals, a node of a printed form without a row
     /// of its own (the operand of a negative literal) counted: O(nodes);
@@ -1587,7 +1645,15 @@ impl<'a> Builder<'a> {
                 Kind::Var => visit(self, Reference::Var { variable: row.payload, id }),
                 Kind::Named => visit(self, Reference::Named { id }),
                 Kind::Fun => visit(self, Reference::Function(row.payload)),
-                _ => Self::operands_into(expr, &mut work),
+                _ => {
+                    // The identifier an assignment writes is no operand
+                    // of the node: it is read here, before the value.
+                    if let Some(target) = self.assigned(expr, row) {
+                        read += 1;
+                        visit(self, Reference::Var { variable: self.rows[target as usize].payload, id: target });
+                    }
+                    Self::operands_into(expr, &mut work);
+                }
             }
         }
         self.spare = recycle(work);
@@ -1642,6 +1708,42 @@ impl<'a> Builder<'a> {
         }
         self.spare = recycle(work);
         read
+    }
+
+    /// The id of the reference an assignment writes, when the node `expr`
+    /// of row `row` is an assignment to an identifier: [`Builder::bin`]
+    /// turns the reference it is given into the assignment's target,
+    /// which keeps its `node_id` and its row but is no expression, so
+    /// [`Builder::operands_into`] cannot give it. The walks that find
+    /// references ([`Builder::references`], [`Builder::below`]) read it by
+    /// this id, before the assigned value, as rows read the `Var` child of
+    /// the assignment. O(1): two comparisons for a node that is no
+    /// assignment, the node and its target for one that is.
+    fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
+        if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
+            return None;
+        }
+        let Expression::AssignmentExpression(node) = expr else { return None };
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
+        Some(target.node_id.get().index() as u32)
+    }
+
+    /// What `x === null || x === undefined` on one variable tests, when
+    /// the node `expr` of row `row` is the one test [`Builder::bin`]
+    /// writes for it (`x == null`): the lowering built two references to
+    /// `x`, of which the node keeps one, and counts two (the arena's use
+    /// counts, the sites of the naming log, the marks of the
+    /// external-shadow decision). [`Builder::below`] gives the reference
+    /// twice, as rows give the two `Var` nodes; [`Builder::references`]
+    /// gives it once, because its caller builds a set. O(1): two
+    /// comparisons for a node that is no `||`, and the node's form (a
+    /// `||` that is no such pair is a logical expression).
+    fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
+        if row.kind != Kind::Bin || row.aux != BinOp::Or as u8 {
+            return None;
+        }
+        let Expression::BinaryExpression(node) = expr else { return None };
+        Some(&node.left)
     }
 
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
@@ -1869,7 +1971,10 @@ impl<'a> Builder<'a> {
     /// `return`, a `throw` and a declaration that has one; the test of an
     /// `if` and of a `while`, labelled or not. O(1). Panics on a statement
     /// no constructor of the builder makes: the slice that adds a
-    /// constructor adds its arm (a range loop has two).
+    /// constructor adds its arm (a range loop has two expressions, its
+    /// bounds, and a loop over a variable declared before it a third,
+    /// the reference to that variable, read first: rows read it, and the
+    /// lowering's `JsStmt::below` lists it).
     fn own<'s>(stmt: &'s Statement<'a>) -> Option<&'s Expression<'a>> {
         let mut stmt = stmt;
         if let Statement::LabeledStatement(node) = stmt {
@@ -1898,7 +2003,13 @@ impl<'a> Builder<'a> {
     /// header). For a global reference `visit` returns whether it prints
     /// as `globalThis.name`, which is then written into the reference's
     /// row (`var::QUALIFIED`); what it returns for a function literal is
-    /// not read. `visit` is given no builder: it can start no walk.
+    /// not read. `visit` is given no builder: it can start no walk. The
+    /// identifier an assignment writes is read by its row, before the
+    /// assigned value ([`Builder::assigned`]): a global there is found as
+    /// rows find the `Var` child of the assignment. A global tested
+    /// by `x === null || x === undefined`, which is one node here, is
+    /// given twice ([`Builder::nullish_pair`]): the finds are the
+    /// references the lowering built, on both implementations.
     /// Returns the number of rows read.
     ///
     /// Pruned by the flags: a statement whose row has none of the flags
@@ -1938,6 +2049,22 @@ impl<'a> Builder<'a> {
                     }
                 }
                 _ => {
+                    // The identifier an assignment writes is no operand
+                    // of the node: its row is read here, before the
+                    // value's, and it is a `Var` when it has the flag.
+                    if let Some(target) = self.assigned(expr, row) {
+                        read += 1;
+                        let reference = self.rows[target as usize];
+                        if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                            self.rows[target as usize].aux |= var::QUALIFIED;
+                        }
+                    }
+                    // `x === null || x === undefined` on one variable is
+                    // one test of `x` here and two references where the
+                    // lowering built them: the variable is given twice.
+                    if let Some(tested) = Self::nullish_pair(expr, row) {
+                        work.push(tested);
+                    }
                     // The last operand is popped first: turn the run
                     // around so that the operands are read in order.
                     let from = work.len();
@@ -1949,8 +2076,17 @@ impl<'a> Builder<'a> {
         self.spare = recycle(work);
         read
     }
+
+    /// Room for [`Builder::below`] of any statement built so far (the
+    /// lowering's `JsStmt::reserve_below`): the kept storage of the
+    /// walks' stack gets one entry per node built, so that no descent
+    /// grows it. O(1): at most one allocation, none when the capacity is
+    /// there (it is kept between units); counts no step.
+    pub fn reserve_below(&mut self) {
+        self.spare.reserve_exact(self.rows.len());
+    }
 }
 
 #[cfg(test)]
 #[path = "builder_tests.rs"]
-mod tests;
+pub(crate) mod tests;

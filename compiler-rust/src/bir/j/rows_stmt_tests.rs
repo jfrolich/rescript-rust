@@ -1325,4 +1325,250 @@ mod replay {
         let mut statement = r.exp(&mut u.b, x);
         r.below(&mut u.b, &mut statement, flag::SEAL, |_| false);
     }
+
+    /// `g = h + x;`: the variable an assignment writes is the `Var` child
+    /// of the assignment, a reference like any other for the descent and
+    /// for the walk of references (the builder reads it by its row:
+    /// `emit::builder`,
+    /// `the_variable_an_assignment_writes_is_found_as_on_rows`).
+    #[test]
+    fn the_variable_an_assignment_writes_is_a_reference() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (g, h) = (global(&mut u), global(&mut u));
+        let target = r.var(&mut u.b, g);
+        let target_id = r.id(&u.b, Rows::of(&target));
+        let (left, right) = (r.var(&mut u.b, h), r.var(&mut u.b, u.x));
+        let sum = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Plus, left, right);
+        let assignment = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Eq, target, sum);
+        let mut referenced = Vec::new();
+        let read = r.references(&u.b, &assignment, |_, _, found| {
+            if let crate::bir::lower::js::Found::Var { var, .. } = found {
+                referenced.push(var);
+            }
+        });
+        // The order of the visits is the implementation's.
+        referenced.sort();
+        assert_eq!((referenced, read), (vec![u.x, g, h], 5));
+        let mut statement = r.exp(&mut u.b, assignment);
+        let both = flag::HAS_FUN | flag::HAS_GLOBAL;
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 5));
+        assert!(u.b.global_qualified(NodeId(target_id)));
+    }
+
+    /// A range loop over a variable declared before it holds a reference
+    /// to that variable, which is one of the statement's own expressions:
+    /// the descent reads it before the bound (the trait's doc comment of
+    /// `below` lists it; the builder has no range loop before T6d, whose
+    /// constructor adds the same read to `Builder::own`).
+    #[test]
+    fn the_variable_of_a_loop_over_an_existing_variable_is_one_of_its_expressions() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (g, h) = (global(&mut u), global(&mut u));
+        let (variable, end) = (u.b.new_node(View::Var { var: g }, 0), u.b.new_node(View::Var { var: h }, 0));
+        let list = body(&mut r, &mut u);
+        let block = Rows::stmt_node(r.block_of(&mut u.b, list));
+        let mut statement =
+            Rows::stmt_from_node(u.b.new_node(View::SForRangeExisting { variable, parts: &[end, block], label: None }, 0));
+        assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Var)));
+        let both = flag::HAS_FUN | flag::HAS_GLOBAL;
+        // The variable and the bound; the body is the caller's to walk.
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 2));
+        assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
+    }
+
+    /// A statement wider than any before it is descended without an
+    /// allocation once the work stack was given room for the unit
+    /// (`reserve_below`, one allocation, above what the stack holds);
+    /// without the room its first descent grows the stack.
+    #[test]
+    fn the_descent_of_a_wide_statement_allocates_nothing_after_the_reservation() {
+        let wide = |r: &mut Rows, u: &mut Unit| {
+            let callee = r.var(&mut u.b, u.x);
+            let arguments = (0..10_000).map(|_| r.var(&mut u.b, u.f)).collect();
+            let value = call(r, u, callee, arguments);
+            r.exp(&mut u.b, value)
+        };
+        let (mut r, mut u) = (Rows::default(), unit());
+        let mut statement = wide(&mut r, &mut u);
+        // A walk under way keeps what it has pending.
+        r.work.push(NodeId(0));
+        let reserved = allocation_counter::measure(|| r.reserve_below(&u.b));
+        assert_eq!(reserved.count_total, 1, "{reserved:?}");
+        assert!(r.work.capacity() > u.b.nodes.len());
+        let descended = allocation_counter::measure(|| {
+            assert_eq!(r.below(&mut u.b, &mut statement, flag::HAS_FUN, |_| false), 10_002);
+        });
+        assert_eq!(descended.count_total, 0, "{descended:?}");
+        assert_eq!(r.work, [NodeId(0)]);
+        let again = allocation_counter::measure(|| r.reserve_below(&u.b));
+        assert_eq!(again.count_total, 0, "{again:?}");
+        // Without it, the first descent of a wide statement allocates.
+        let (mut r, mut u) = (Rows::default(), unit());
+        let mut statement = wide(&mut r, &mut u);
+        let grown = allocation_counter::measure(|| {
+            r.below(&mut u.b, &mut statement, flag::HAS_FUN, |_| false);
+        });
+        assert!(grown.count_total > 0, "{grown:?}");
+    }
+
+    /// `x === null || x === undefined` on a global `g`.
+    fn nullish(r: &mut Rows, u: &mut Unit, var: VarId) -> E {
+        use crate::js_ir::BinOp;
+        let (x, null) = (r.var(&mut u.b, var), r.null(&mut u.b));
+        let left = r.bin_plain(&mut u.b, BinOp::EqEqEq, x, null);
+        let (x, undefined) = (r.var(&mut u.b, var), r.undefined(&mut u.b, false));
+        let right = r.bin_plain(&mut u.b, BinOp::EqEqEq, x, undefined);
+        r.bin_plain(&mut u.b, BinOp::Or, left, right)
+    }
+
+    /// `g === null || g === undefined`: two references on rows, each
+    /// found and each marked (the printer writes `g == null` from them;
+    /// the builder keeps one node and gives it twice: `emit::builder`,
+    /// `a_global_tested_for_null_and_undefined_is_two_references_of_the_descent`).
+    #[test]
+    fn a_global_tested_for_null_and_undefined_is_two_references() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let g = global(&mut u);
+        let test = nullish(&mut r, &mut u, g);
+        let mut statement = r.exp(&mut u.b, test);
+        let both = flag::HAS_FUN | flag::HAS_GLOBAL;
+        // The `||`, two `===`, two references, `null` and `undefined`.
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(g)], 7));
+        let sites = &u.b.js_scope.as_ref().unwrap().sites;
+        let marked = sites.iter().filter(|site| site.node != NodeId(u32::MAX) && u.b.global_qualified(site.node)).count();
+        assert_eq!(marked, 2);
+    }
+
+    /// The two implementations of the lowering's interface, given the
+    /// same statement, find the same things: each test builds one form on
+    /// rows and through the builder (`emit::builder`) and compares what
+    /// the visitor of `below` was given, in order, and the set of
+    /// variables `references` gives. The variables are numbered alike:
+    /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
+    /// globals; on the builder the same numbers.
+    mod both {
+        use super::*;
+        use crate::emit::builder::tests::replay::{found_here, referenced};
+        use crate::emit::builder::{Builder, J, var};
+        use oxc_allocator::Allocator;
+
+        /// The arena of the rows with the variables 0 to 5, of which 4
+        /// and 5 are JavaScript globals.
+        fn arena() -> Unit {
+            let mut u = unit();
+            assert_eq!((u.x, u.f), (VarId(0), VarId(1)));
+            assert_eq!((fresh(&mut u), fresh(&mut u)), (VarId(2), VarId(3)));
+            assert_eq!((global(&mut u), global(&mut u)), (VarId(4), VarId(5)));
+            u
+        }
+
+        /// A reference to variable `variable` of [`arena`] on the builder.
+        fn reference<'a>(b: &mut Builder<'a>, variable: u32) -> J<'a> {
+            b.reference(variable, if variable >= 4 { var::GLOBAL } else { 0 })
+        }
+
+        /// What `below` finds on rows, as (is a literal, header or
+        /// variable), the globals of `qualify` answered "shadowed".
+        fn found_on_rows(r: &mut Rows, u: &mut Unit, s: &mut S, want: u16, qualify: &[u32]) -> Vec<(bool, u32)> {
+            let mut found = Vec::new();
+            r.below(&mut u.b, s, want, |below| match below {
+                Below::Function(header) => {
+                    found.push((true, header.0));
+                    false
+                }
+                Below::Global(var) => {
+                    found.push((false, var.0));
+                    qualify.contains(&var.0)
+                }
+            });
+            found
+        }
+
+        /// The variables `references` gives on rows, sorted, one each.
+        fn referenced_on_rows(r: &mut Rows, u: &Unit, e: &E) -> Vec<u32> {
+            let mut found = Vec::new();
+            r.references(&u.b, e, |_, _, reference| {
+                if let crate::bir::lower::js::Found::Var { var, .. } = reference {
+                    found.push(var.0);
+                }
+            });
+            found.sort();
+            found.dedup();
+            found
+        }
+
+        const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
+
+        /// `g4 = g5 + x;`: the variable an assignment writes.
+        #[test]
+        fn the_variable_an_assignment_writes() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let target = r.var(&mut u.b, VarId(4));
+            let (left, right) = (r.var(&mut u.b, VarId(5)), r.var(&mut u.b, VarId(0)));
+            let sum = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Plus, left, right);
+            let assignment = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Eq, target, sum);
+            let rows_referenced = referenced_on_rows(&mut r, &u, &assignment);
+            let mut statement = r.exp(&mut u.b, assignment);
+            let rows_found = found_on_rows(&mut r, &mut u, &mut statement, BOTH, &[4]);
+            assert_eq!((&rows_found[..], &rows_referenced[..]), (&[(false, 4), (false, 5)][..], &[0, 4, 5][..]));
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let target = reference(&mut b, 4);
+            let (left, right) = (reference(&mut b, 5), reference(&mut b, 0));
+            let sum = b.bin(crate::js_ir::BinOp::Plus, left, right).unwrap();
+            let assignment = b.bin(crate::js_ir::BinOp::Eq, target, sum).unwrap();
+            assert_eq!(referenced(&mut b, &assignment), rows_referenced);
+            let statement = b.exp(assignment);
+            assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
+        }
+
+        /// `g4 === null || g4 === undefined`: two references in the
+        /// lowering, one node on the builder, two finds on both.
+        #[test]
+        fn a_global_tested_for_null_and_undefined() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let test = nullish(&mut r, &mut u, VarId(4));
+            let rows_referenced = referenced_on_rows(&mut r, &u, &test);
+            let mut statement = r.exp(&mut u.b, test);
+            let rows_found = found_on_rows(&mut r, &mut u, &mut statement, BOTH, &[4]);
+            assert_eq!((&rows_found[..], &rows_referenced[..]), (&[(false, 4), (false, 4)][..], &[4][..]));
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let test = crate::emit::builder::tests::replay::nullish(&mut b, 4, var::GLOBAL);
+            assert_eq!(referenced(&mut b, &test), rows_referenced);
+            let statement = b.exp(test);
+            assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
+        }
+
+        /// `g4();`, a call whose one argument is the unit value (the
+        /// builder does not print it), and `while (g5) { x; }` without
+        /// a label.
+        #[test]
+        fn a_call_with_a_unit_argument_and_a_loop_without_a_label() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let (callee, unit) = (r.var(&mut u.b, VarId(4)), r.undefined(&mut u.b, true));
+            let value = call(&mut r, &mut u, callee, vec![unit]);
+            let mut statement = r.exp(&mut u.b, value);
+            let test = r.var(&mut u.b, VarId(5));
+            let list = body(&mut r, &mut u);
+            let mut looping = r.while_(&mut u.b, test, list, None);
+            let rows_found = [
+                found_on_rows(&mut r, &mut u, &mut statement, BOTH, &[]),
+                found_on_rows(&mut r, &mut u, &mut looping, BOTH, &[]),
+            ];
+            assert_eq!(rows_found, [[(false, 4)], [(false, 5)]]);
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let statements = crate::emit::builder::tests::replay::unit_call_and_loop(&mut b);
+            for (statement, on_rows) in statements.iter().zip(rows_found) {
+                assert_eq!(found_here(&mut b, statement, BOTH, &[]), on_rows);
+            }
+        }
+    }
 }

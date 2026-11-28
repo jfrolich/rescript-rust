@@ -2734,4 +2734,60 @@ mod tests {
         // one row a literal, nothing reserved.
         assert_eq!((large.statements, large.scopes, large.reserved), (10_001, 10_000, 0));
     }
+
+    #[test]
+    fn ten_thousand_nested_lists_move_each_statement_once() {
+        // `{ v; { v; { v; ... } } }`, `depth` blocks deep, each a list of
+        // a statement and the next block: the walk keeps one frame an open
+        // list and one held block a level, takes each statement out of its
+        // list once and stages it once, whatever the depth (no recursion:
+        // a recursive walk would not return from 10,000 levels).
+        let run = |depth: usize| {
+            let mut u = Unit::new();
+            let v = u.local("v");
+            let mut block: Option<NodeId> = None;
+            for _ in 0..depth {
+                let value = u.read(&[v]);
+                let effect = u.effect(value);
+                block = Some(match block {
+                    Some(inner) => u.block(&[effect, inner]),
+                    None => u.block(&[effect]),
+                });
+            }
+            let null = u.b.new_node(View::JNull, 0);
+            let statements = [u.declare(v, null), block.expect("a block")];
+            let (names, replayed) = u.names(&statements, &[]);
+            assert_eq!(name(&names, v), Some("v"));
+            replayed
+        };
+        let (small, large) = (run(1_000), run(10_000));
+        // A level: its statement and its block. One move a statement.
+        assert_eq!(large.statements - small.statements, 2 * 9_000);
+        assert_eq!((small.moves, large.moves), (small.statements, large.statements));
+        // Every statement is in one list, and no list is walked twice: the
+        // steps of the walk grow with the statements and nothing else.
+        assert_eq!((large.scopes, large.reserved), (small.scopes, small.reserved));
+        // A warm walk as deep allocates nothing.
+        let mut u = Unit::new();
+        let v = u.local("v");
+        let mut block = u.block(&[]);
+        for _ in 0..10_000 {
+            let value = u.read(&[v]);
+            let effect = u.effect(value);
+            block = u.block(&[effect, block]);
+        }
+        let root = u.block(&[block]);
+        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+        let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
+        let mut rows = Rows::default();
+        let first = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
+        let allocations = allocation_counter::measure(|| {
+            let second = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
+            assert_eq!(second, first);
+        });
+        assert_eq!(allocations.count_total, 0, "{allocations:?}");
+        // The effects, the blocks below the outermost (the empty one
+        // among them) and the outermost.
+        assert_eq!((first.moves, first.statements), (20_001, 20_001));
+    }
 }

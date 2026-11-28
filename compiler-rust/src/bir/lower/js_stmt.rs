@@ -526,8 +526,15 @@ pub trait JsStmt: Js {
     /// is `flag::HAS_FUN`, `flag::HAS_GLOBAL` (`emit::row::flag`) or both,
     /// and `visit` is given what is wanted, in operand order (the order of
     /// print). The expressions are the statement's own: its value, its
-    /// test, its scrutinee, the bounds of a range loop, the iterable of a
-    /// loop. The statements of its lists are not read (the caller walks
+    /// test, its scrutinee, the bounds of a range loop, the variable of a
+    /// range loop over a variable declared before it (a
+    /// `ForRangeExisting`, whose variable is a reference and no binder:
+    /// [`JsStmt::range_of`]), the iterable of a loop. Within an
+    /// expression the variable an assignment writes is a reference like
+    /// any other, and both references of `x === null || x === undefined`
+    /// are given, also where an implementation keeps one node for the
+    /// two: the finds are the references the lowering built. The
+    /// statements of its lists are not read (the caller walks
     /// them: [`JsStmt::body`]), and a function literal is given by its
     /// header and not entered (the caller walks its body:
     /// [`JsStmt::literal_body`]).
@@ -561,6 +568,24 @@ pub trait JsStmt: Js {
     /// T6r-e), and `globals.rs`, the references `decide` finds through
     /// the sites of each global (slice T6r-f).)
     fn below(&mut self, a: &mut Pools, s: &mut Self::S, want: u16, visit: impl FnMut(Below) -> bool) -> u32;
+    /// Room for [`JsStmt::below`] of any statement of the unit as it is
+    /// now, so that no descent of the replay grows the walk's stack: the
+    /// caller asks once a unit, before its first descent, and only when
+    /// it will descend. Without it the stack grows by doubling under the
+    /// widest and deepest statement, a number of allocations that rises
+    /// with the unit (`unit.rs`, the allocation tests: a unit of one
+    /// array of 10,000 function literals).
+    ///
+    /// O(1): at most one allocation, none when the stack has the
+    /// capacity; counts no step. On rows one entry of the work stack per
+    /// node of the arena, 4 bytes each, above what the stack holds (the
+    /// expressions of a statement are at most that many); on an
+    /// implementation that owns its nodes one entry per node built,
+    /// kept between units. (THREE_TREES 11.4, "T6r: the naming replay
+    /// behind the interface", decision 23: `names.rs`, `replay`, before
+    /// the walk; the probe sized the stack of its two descents to the
+    /// arena in the same place.)
+    fn reserve_below(&mut self, a: &Pools);
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a

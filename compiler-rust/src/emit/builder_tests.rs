@@ -1836,7 +1836,7 @@ mod walks {
 /// What the naming replay reads of a statement and takes out of it
 /// (THREE_TREES 11.4, "T6r: the naming replay behind the interface", slice
 /// T6r-c).
-mod replay {
+pub(crate) mod replay {
     use super::*;
     use crate::lambda::lam_compat::LetKind;
 
@@ -2179,15 +2179,25 @@ mod replay {
     /// the operand `special` makes went into it, whichever of its operands
     /// or of its lists' statements that is. Returns the operands drawn.
     fn inherited_by_every_constructor(special: for<'a> fn(&mut Builder<'a>) -> J<'a>, flag: u16) -> u32 {
+        inherited_by(built_over, special, flag)
+    }
+
+    /// The nodes and statements a list of forms makes from the operands
+    /// it draws ([`built_over`]).
+    type Built = for<'a> fn(&mut Builder<'a>, &mut Operands<'a>) -> Vec<(&'static str, u16, bool)>;
+
+    /// What [`inherited_by_every_constructor`] asserts, of the nodes and
+    /// statements `built` makes.
+    fn inherited_by(built: Built, special: for<'a> fn(&mut Builder<'a>) -> J<'a>, flag: u16) -> u32 {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let mut count = Operands { special, at: u32::MAX, next: 0 };
-        for (name, flags, _) in built_over(&mut b, &mut count) {
+        for (name, flags, _) in built(&mut b, &mut count) {
             assert_eq!(flags & flag, 0, "{name}: without the operand");
         }
         for at in 0..count.next {
             let mut operands = Operands { special, at, next: 0 };
-            let made = built_over(&mut b, &mut operands);
+            let made = built(&mut b, &mut operands);
             assert_eq!(made.iter().filter(|(_, _, holds)| *holds).count(), 1);
             for (name, flags, holds) in made {
                 assert_eq!(flags & flag != 0, holds, "{name}: operand {at}");
@@ -2681,5 +2691,290 @@ mod replay {
         assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 1));
         // The walk's path and depths are left empty.
         assert!(b.path.is_empty() && b.depths.is_empty());
+    }
+
+    /// What [`found`] gives as (is a literal, header or variable): the
+    /// form the tests of `bir::j` compare the two implementations in
+    /// (`rows_stmt_tests.rs`, `replay::both`).
+    pub(crate) fn found_here<'a>(b: &mut Builder<'a>, statement: &S<'a>, want: u16, qualify: &[u32]) -> Vec<(bool, u32)> {
+        let (found, _) = found(b, statement, want, qualify);
+        found
+            .into_iter()
+            .map(|below| match below {
+                Below::Function(header) => (true, header),
+                Below::Global(variable) => (false, variable),
+            })
+            .collect()
+    }
+
+    /// The variables `Builder::references` gives for `e`, sorted, one
+    /// each: the caller of the lowering builds a set.
+    pub(crate) fn referenced<'a>(b: &mut Builder<'a>, e: &J<'a>) -> Vec<u32> {
+        let mut found = Vec::new();
+        b.references(e, |_, reference| {
+            if let Reference::Var { variable, .. } = reference {
+                found.push(variable);
+            }
+        });
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// `g8 = g9 + v1;`: the variable an assignment writes is a reference.
+    /// The builder makes it the assignment's target, which is no operand
+    /// of the node; the descent and the walk of references read it by its
+    /// row all the same, before the value, and the descent marks it
+    /// (`bir::j`, `replay::both`, compares the finds with those of rows).
+    #[test]
+    fn the_variable_an_assignment_writes_is_read_by_its_row() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let target = b.reference(8, var::GLOBAL);
+        let target_id = target.expr.node_id().index();
+        let (left, right) = (b.reference(9, var::GLOBAL), b.reference(1, 0));
+        let sum = b.bin(BinOp::Plus, left, right).unwrap();
+        let assignment = b.bin(BinOp::Eq, target, sum).unwrap();
+        assert!(assignment.row.has(flag::HAS_GLOBAL));
+        assert_eq!(referenced(&mut b, &assignment), [1, 8, 9]);
+        // The assignment, its target, the sum and its two operands.
+        assert_eq!(b.references(&assignment, |_, _| {}), 5);
+        let statement = b.exp(assignment);
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(9)], 5));
+        assert_eq!(b.rows[target_id].aux, var::GLOBAL | var::QUALIFIED);
+        // Asked for literals alone, nothing of the statement is read.
+        assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
+        // A local variable written: a reference for the log, no global.
+        let (target, value) = (b.reference(2, var::ASSIGNED), b.reference(8, var::GLOBAL));
+        let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+        assert_eq!(referenced(&mut b, &assignment), [2, 8]);
+        let statement = b.exp(assignment);
+        // The assignment, its target's row and the value.
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
+    }
+
+    /// `g8 === null || g8 === undefined`, on a reference of row `known`.
+    pub(crate) fn nullish<'a>(b: &mut Builder<'a>, variable: u32, known: u8) -> J<'a> {
+        let (x, null) = (b.reference(variable, known), b.null());
+        let left = b.bin(BinOp::EqEqEq, x, null).unwrap();
+        let (x, undefined) = (b.reference(variable, known), b.undefined(false));
+        let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
+        b.bin(BinOp::Or, left, right).unwrap()
+    }
+
+    /// `x === null || x === undefined` on one variable is one test of
+    /// `x` on the builder and two references in the lowering: the node
+    /// has the flag of the global it tests, the descent gives the global
+    /// twice (the count the replay takes is of the references built) and
+    /// marks the one reference the node kept; the walk of references,
+    /// whose caller builds a set, gives it once.
+    #[test]
+    fn a_global_tested_for_null_and_undefined_is_two_references_of_the_descent() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let test = nullish(&mut b, 8, var::GLOBAL);
+        assert!(matches!(&test.expr, Expression::BinaryExpression(node) if node.operator == BinaryOperator::Equality));
+        assert!(test.row.has(flag::HAS_GLOBAL));
+        let Expression::BinaryExpression(node) = &test.expr else { unreachable!() };
+        let kept = node.left.node_id().index();
+        assert_eq!(referenced(&mut b, &test), [8]);
+        // The test, the reference and the `null` of the printed form.
+        assert_eq!(b.references(&test, |_, _| {}), 3);
+        let statement = b.exp(test);
+        // The test, the reference twice and the `null`.
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 4));
+        assert_eq!(b.rows[kept].aux, var::GLOBAL | var::QUALIFIED);
+        // A local variable tested: no flag, nothing read.
+        let test = nullish(&mut b, 1, 0);
+        assert!(!test.row.has(flag::HAS_GLOBAL));
+        let statement = b.exp(test);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![], 0));
+        // A `||` that is no such pair is entered as any node: once each.
+        let (left, right) = (b.reference(8, var::GLOBAL), b.reference(9, var::GLOBAL));
+        let either = b.bin(BinOp::Or, left, right).unwrap();
+        let statement = b.exp(either);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8), Below::Global(9)], 3));
+    }
+
+    /// The forms [`built_over`] leaves out: an assignment to an
+    /// identifier (its target is drawn from `o` when `target` says the
+    /// special operand can be one: a reference), a call whose one
+    /// argument is the unit value, which is not printed, and a `while`
+    /// without a label.
+    fn built_over_the_rest<'a>(b: &mut Builder<'a>, o: &mut Operands<'a>, target: bool) -> Vec<(&'static str, u16, bool)> {
+        let mut made = Vec::new();
+        let from = o.next;
+        let written = if target { o.next(b) } else { b.reference(1, var::ASSIGNED) };
+        let value = o.next(b);
+        let node = b.bin(BinOp::Eq, written, value).unwrap();
+        assert!(matches!(&node.expr, Expression::AssignmentExpression(_)));
+        made.push(("assignment to an identifier", node.row.flags, (from..o.next).contains(&o.at)));
+        let from = o.next;
+        let callee = o.next(b);
+        let mark = b.mark();
+        let unit = b.undefined(true);
+        b.push(unit);
+        let node = b.call(callee, mark, 0, false);
+        assert!(matches!(&node.expr, Expression::CallExpression(call) if call.arguments.is_empty()));
+        made.push(("call with a unit argument", node.row.flags, (from..o.next).contains(&o.at)));
+        let from = o.next;
+        let test = o.next(b);
+        let list = o.list(b, 2);
+        let node = b.while_(None, test, list);
+        assert!(matches!(&node.stmt, Statement::WhileStatement(_)));
+        made.push(("while without a label", node.row.flags, (from..o.next).contains(&o.at)));
+        made
+    }
+
+    /// The flags a node inherits, in the forms the test of every
+    /// constructor leaves out (the review of design turn 11): the target
+    /// and the value of an assignment to an identifier, the callee of a
+    /// call with a unit argument, the test and the body of a `while`
+    /// without a label; and the one test of `x === null || x ===
+    /// undefined`, whose two references are one variable.
+    #[test]
+    fn the_inherited_flags_reach_the_forms_the_test_of_every_constructor_leaves_out() {
+        fn literal<'a>(b: &mut Builder<'a>) -> J<'a> {
+            let header = b.literals.len() as u32;
+            let body = effects(b, 1);
+            b.function(header, body)
+        }
+        let global = inherited_by(|b, o| built_over_the_rest(b, o, true), |b| b.reference(3, var::GLOBAL), flag::HAS_GLOBAL);
+        // The target and the value; the callee; the test and two
+        // statements.
+        assert_eq!(global, 2 + 1 + 3);
+        // A function literal is no target.
+        let fun = inherited_by(|b, o| built_over_the_rest(b, o, false), literal, flag::HAS_FUN);
+        assert_eq!(fun, 1 + 1 + 3);
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        assert!(nullish(&mut b, 3, var::GLOBAL).row.has(flag::HAS_GLOBAL));
+        assert!(!nullish(&mut b, 3, 0).row.has(flag::HAS_GLOBAL));
+    }
+
+    /// `!(typeof v2) + v2;` with both references replaced by a global,
+    /// one at a time (the walk reads the last operand first): the flag
+    /// is written into the rows above each replacement and no other,
+    /// one level for the first and three for the second, into the
+    /// statement and its handle, and the descent finds both.
+    #[test]
+    fn a_global_substituted_at_two_depths_marks_each_path() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (deep, shallow) = (b.reference(2, 0), b.reference(2, 0));
+        let kind = b.typeof_(deep);
+        let kind_id = kind.expr.node_id().index();
+        let not = b.not(kind);
+        let not_id = not.expr.node_id().index();
+        let sum = b.bin(BinOp::Plus, not, shallow).unwrap();
+        let sum_id = sum.expr.node_id().index();
+        let mut statement = b.exp(sum);
+        // The reference one level down: the path below `!` is not marked.
+        assert_eq!(b.substitute(&mut statement, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
+        assert!(b.rows[sum_id].has(flag::HAS_GLOBAL) && statement.row.has(flag::HAS_GLOBAL));
+        assert!(!b.rows[not_id].has(flag::HAS_GLOBAL) && !b.rows[kind_id].has(flag::HAS_GLOBAL));
+        // The sum and its two operands.
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 3));
+        // The reference three levels down.
+        assert_eq!(b.substitute(&mut statement, 2, 1, |b| b.reference(9, var::GLOBAL)), 1);
+        for id in [sum_id, not_id, kind_id, statement.stmt.node_id().index()] {
+            assert!(b.rows[id].has(flag::HAS_GLOBAL), "row {id}");
+        }
+        assert_eq!(statement.row, b.statement_row(&statement.stmt));
+        // The sum, the `!`, the `typeof` and the two references.
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(9), Below::Global(8)], 5));
+        assert!(b.path.is_empty() && b.depths.is_empty());
+    }
+
+    /// `g8();` (a call whose one argument is the unit value) and a
+    /// `while (g8) {}` without a label, for the comparison with rows
+    /// (`bir::j`, `replay::both`).
+    pub(crate) fn unit_call_and_loop<'a>(b: &mut Builder<'a>) -> [S<'a>; 2] {
+        let callee = b.reference(4, var::GLOBAL);
+        let mark = b.mark();
+        let unit = b.undefined(true);
+        b.push(unit);
+        let value = b.call(callee, mark, 0, false);
+        let test = b.reference(5, var::GLOBAL);
+        let body = effects(b, 1);
+        [b.exp(value), b.while_(None, test, body)]
+    }
+
+    /// A node of a printed form without a row of its own reads row 0,
+    /// which has no flag, so the descent stops at it. Every such node a
+    /// constructor makes today is a leaf beside the operands: the digits
+    /// under a negative literal, `Infinity` under one, the key of a
+    /// member read that is no identifier, the `null` of a nullish test.
+    /// Each is built here, and a global beside one is still found.
+    #[test]
+    fn a_node_without_a_row_is_a_leaf_of_a_printed_form() {
+        use crate::js_ir::op::BigIntLit;
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        b.int(-3);
+        b.number(&Number::BigInt(BigIntLit { positive: false, value: "7".into() })).unwrap();
+        b.number(&Number::Float(FloatLit { f: "-1.5".into() })).unwrap();
+        b.number(&Number::Float(FloatLit { f: "-inf".into() })).unwrap();
+        // `g8[-1] == null`, and `0 - g8` written `-g8`.
+        let object = b.reference(8, var::GLOBAL);
+        let member = b.dot(object, "-1", None, false);
+        assert!(matches!(&member.expr, Expression::ComputedMemberExpression(_)));
+        let test = b.is_nullish(member);
+        let statement = b.exp(test);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 5));
+        let (zero, global) = (b.int(0), b.reference(9, var::GLOBAL));
+        let negated = b.bin(BinOp::Minus, zero, global).unwrap();
+        assert!(matches!(&negated.expr, Expression::UnaryExpression(_)));
+        let statement = b.exp(negated);
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(9)], 2));
+    }
+
+    /// A constructor that wrapped an operand in a node without a row
+    /// would hide what the operand holds from the descent: a debug build
+    /// refuses it where the node is attached.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an operand without a row that is no leaf of a printed form")]
+    fn an_operand_wrapped_in_a_node_without_a_row_is_refused() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let global = b.reference(8, var::GLOBAL);
+        // `-(-g8)`: the inner negation gets no row.
+        let inner = b.negation(global.expr);
+        let outer = b.negation(inner);
+        b.attach(outer, Row { flags: global.row.flags, kind: Kind::Bin, aux: BinOp::Minus as u8, payload: 0 });
+    }
+
+    /// A statement wider than any before it is descended without an
+    /// allocation once the walk's stack was given room for the unit
+    /// (`reserve_below`, one allocation); without the room its first
+    /// descent grows the stack.
+    #[test]
+    fn the_descent_of_a_wide_statement_allocates_nothing_after_the_reservation() {
+        fn wide<'a>(b: &mut Builder<'a>) -> S<'a> {
+            let callee = b.reference(1, 0);
+            let arguments = (0..10_000).map(|_| b.reference(8, var::GLOBAL)).collect();
+            let value = call(b, callee, arguments);
+            b.exp(value)
+        }
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let statement = wide(&mut b);
+        let reserved = allocation_counter::measure(|| b.reserve_below());
+        assert_eq!(reserved.count_total, 1, "{reserved:?}");
+        let descended = allocation_counter::measure(|| {
+            assert_eq!(b.below(&statement, flag::HAS_GLOBAL, |_| false), 10_002);
+        });
+        assert_eq!(descended.count_total, 0, "{descended:?}");
+        // The room is kept: a second reservation as large is free.
+        let again = allocation_counter::measure(|| b.reserve_below());
+        assert_eq!(again.count_total, 0, "{again:?}");
+        // Without it, the first descent of a wide statement allocates.
+        let mut b = Builder::new(&allocator);
+        let statement = wide(&mut b);
+        let grown = allocation_counter::measure(|| {
+            b.below(&statement, flag::HAS_GLOBAL, |_| false);
+        });
+        assert!(grown.count_total > 0, "{grown:?}");
     }
 }
