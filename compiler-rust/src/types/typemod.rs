@@ -7182,9 +7182,18 @@ struct GroupProperties {
 /// The variance starts null and the immediacy at its value in `env`, the one
 /// the translation computed with the group's placeholders, which are not
 /// immediate: that is OCaml's first round from `false`
-/// (typedecl.ml:1669-1671), so the rounds reach OCaml's fixpoint. The
-/// immediacy of a declaration is monotone in the immediacy of the
-/// declarations it names, so from there it only turns `false` to `true`.
+/// (typedecl.ml:1669-1671), so the rounds reach OCaml's fixpoint, one round
+/// sooner for a group whose immediacy changes last. Only the final values
+/// leave the loop, and a round is a function of the previous one's values, so
+/// no program sees the missing round.
+///
+/// Of the other declarations, `compute_immediacy` reads only their immediacy,
+/// through `maybe_pointer_type` on a manifest or an unboxed argument naming
+/// them (ctype.ml:4559: `not type_decl.type_immediate`, no expansion); their
+/// kinds and representations do not change between rounds. So it is monotone
+/// in the group's immediacies, and from the start `f(false)` each round turns
+/// an immediacy only from `false` to `true`: the round assigns, as OCaml does,
+/// and asserts that in debug builds.
 ///
 /// Termination: a union only adds flags to a row, and a [`TypesVariance`] has
 /// seven flags; an immediacy turns at most once. A round that is not the last
@@ -7292,6 +7301,10 @@ impl<'a> GroupFixpoint<'a> {
                 decl.type_manifest,
                 &decl.type_attributes,
                 decl.type_representation,
+            );
+            debug_assert!(
+                immediate || !properties.immediacies[idx],
+                "a round turned the immediacy of a group declaration from true to false"
             );
             changed |= immediate != properties.immediacies[idx];
             properties.immediacies[idx] = immediate;
