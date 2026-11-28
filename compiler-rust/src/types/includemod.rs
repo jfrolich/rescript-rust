@@ -1434,6 +1434,9 @@ fn modtypes_inner(
                 }) {
                 coercion?
             } else {
+                // includemod.ml:99-101 `expand_module_alias`: a module the
+                // environment does not hold is `Unbound_module_path p1`, the
+                // normalized path, never the same alias again.
                 let expanded =
                     expand_module_type_in_env(type_ctx, env, &impl_path, PathNamespace::Module)
                         .map(|mty| {
@@ -1441,9 +1444,7 @@ fn modtypes_inner(
                                 type_ctx, env, &impl_path, &mty,
                             )
                         })
-                        .unwrap_or_else(|| {
-                            ModuleType::MtyAlias(*pres_impl, std::sync::Arc::new(impl_path))
-                        });
+                        .ok_or(IncludeModError::UnboundModulePath { path: impl_path })?;
                 // includemod.ml:231: `modtypes ~loc env cxt subst mty1 mty2`.
                 modtypes_inner(
                     type_ctx,
