@@ -10787,3 +10787,156 @@ fn moregen_row_walks_ten_thousand_common_tags() {
     assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
     assert!(small >= 1_000, "vacuous: {small}");
 }
+
+/// `type u = int`, then `type t_{n-1} = last` and `type t_i = t_{i+1}`
+/// below it, all nullary: returns `t_0` and `u`.
+fn nullary_chain(c: &mut Checker, n: u32, last: Ty) -> (u32, u32) {
+    let int = constr_at(c, GENERIC, INT, &[]);
+    let u = abbreviated(c, &[], int, false);
+    let body = if last.0 == NONE { constr_at(c, GENERIC, u, &[]) } else { last };
+    let mut head = abbreviated(c, &[], body, false);
+    for _ in 1..n {
+        let body = constr_at(c, GENERIC, head, &[]);
+        head = abbreviated(c, &[], body, false);
+    }
+    (head, u)
+}
+
+/// Reaches the parents of `own_ancestor`: after a chain of n traced
+/// expansions of nullary abbreviations, the n-th copies a node of a type
+/// none of them has, and its lookup walks the n rows of the chain to its
+/// end, as `find_repr` walks its `Mlink` chain (compiler/ml/ctype.ml:
+/// 720-724, 778-798).
+#[test]
+fn own_ancestor_walks_ten_thousand_parents() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        let (t0, u) = nullary_chain(&mut c, n, Ty(NONE));
+        c.gadt |= GADT_TRACING;
+        let mut node = constr(&mut c, t0, &[]);
+        for _ in 1..n {
+            let next = c.expand_once(node, ExpandMode::Unif).unwrap();
+            node = c.g.repr(next);
+        }
+        let mut last = node;
+        let count = steps::scope(|| last = c.expand_once(node, ExpandMode::Unif).unwrap());
+        c.gadt &= !GADT_TRACING;
+        let last = c.g.repr(last);
+        let last = c.g.nodes[last.0 as usize];
+        assert_eq!((last.tag(), last.a), (CONSTR, u), "no row of the chain is of type `u`");
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// Reaches the nodes of `inherit_own`: one traced expansion of a
+/// nullary abbreviation whose body is a tuple of n nullary constructor
+/// nodes of an abbreviation, each copied node one step and one lookup
+/// of one row (`ref !abbrevs`, compiler/ml/ctype.ml:778-798).
+#[test]
+fn inherit_own_passes_ten_thousand_nodes() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        let int = constr_at(&mut c, GENERIC, INT, &[]);
+        let u = abbreviated(&mut c, &[], int, false);
+        let elements: Vec<Ty> = (0..n).map(|_| constr_at(&mut c, GENERIC, u, &[])).collect();
+        let body = tuple_at(&mut c, GENERIC, &elements);
+        let w = abbreviated(&mut c, &[], body, false);
+        c.gadt |= GADT_TRACING;
+        let node = constr(&mut c, w, &[]);
+        let mut expansion = node;
+        let count = steps::scope(|| expansion = c.expand_once(node, ExpandMode::Unif).unwrap());
+        c.gadt &= !GADT_TRACING;
+        let expansion = c.g.repr(expansion);
+        let copy = c.g.nodes[expansion.0 as usize];
+        assert_eq!((copy.tag(), copy.arity()), (TUPLE, n));
+        for i in 0..n {
+            let element = c.g.lists[(copy.b + i) as usize];
+            let element = c.g.repr(element);
+            let element = c.g.nodes[element.0 as usize];
+            assert_eq!((element.tag(), element.a), (CONSTR, u));
+        }
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// Reaches the scopes of `instance_scope_at`: n nested instance scopes
+/// and one addition at the outermost level, which looks the scope up
+/// from the innermost outwards (`List.assoc lv env.gadt_instances`,
+/// compiler/ml/env.ml:1325-1329).
+#[test]
+fn instance_scope_at_walks_ten_thousand_scopes() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        c.g.level = CASE;
+        for level in 0..n {
+            c.enter_instance_scope(CASE + level);
+        }
+        let member = constr(&mut c, INT, &[]);
+        let count = steps::scope(|| c.add_instances(CASE, &[member]));
+        assert_eq!(c.instance_level(member), CASE);
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// Reaches the additions of `copy_in`: the copy, under a local
+/// constraint, of a generic tuple of n members of a set, each copy
+/// added to the set of its source (`Some lv -> Env.add_gadt_instances
+/// env lv [t]`, compiler/ml/ctype.ml:770-774).
+#[test]
+fn copy_in_adds_ten_thousand_copies() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        c.g.level = CASE;
+        c.enter_instance_scope(CASE);
+        c.add_local_type();
+        let members: Vec<Ty> = (0..n).map(|_| constr_at(&mut c, GENERIC, INT, &[])).collect();
+        c.add_instances(CASE, &members);
+        let root = tuple_at(&mut c, GENERIC, &members);
+        let mut copy = root;
+        let count = steps::scope(|| copy = c.copy_in(root));
+        let copy = c.g.repr(copy);
+        assert_ne!(copy, root);
+        let node = c.g.nodes[copy.0 as usize];
+        for at in [0, n - 1] {
+            let element = c.g.repr(c.g.lists[(node.b + at) as usize]);
+            assert_ne!(element, members[at as usize]);
+            assert_eq!(c.instance_level(element), CASE, "element {at}");
+        }
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// PINS A QUADRATIC: `lower` of a tuple of n nodes that are no members,
+/// in a unit whose one scope has n members, asks `instance_level` of
+/// every node it lowers, and that reads every member (`Env.
+/// gadt_instance_level`, compiler/ml/env.ml:1314-1323, from
+/// `update_level`, compiler/ml/ctype.ml:584-589).
+#[test]
+fn lowering_beside_ten_thousand_members_is_quadratic() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        c.g.level = CASE;
+        c.enter_instance_scope(CASE);
+        let members: Vec<Ty> = (0..n).map(|_| constr(&mut c, INT, &[])).collect();
+        c.add_instances(CASE, &members);
+        let vars: Vec<Ty> = (0..n).map(|_| var_at(&mut c, CASE + 2)).collect();
+        let root = tuple_at(&mut c, CASE + 2, &vars);
+        let count = steps::scope(|| c.lower(root, CASE + 1).unwrap());
+        assert_eq!(c.g.nodes[vars[0].0 as usize].level, CASE + 1);
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large >= 50 * small, "{small} steps at 1,000, {large} at 10,000");
+}
