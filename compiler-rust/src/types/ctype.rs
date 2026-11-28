@@ -5589,20 +5589,19 @@ fn variant_row_is_subtype_of_primitive(
     row: &RowDesc,
     target: TypeExprRef,
 ) -> bool {
-    // OCaml compiler/core/matching_polyfill.ml:51-70 plugs
-    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:33:
+    // OCaml compiler/core/matching_polyfill.ml:29-49 plugs
+    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:34:
     // closed payload-free numeric rows coerce to int, and closed payload-free
-    // nonnumeric rows coerce to string.
+    // nonnumeric rows coerce to string. It reads each field as the row holds
+    // it: a conjunctive field (`Reither`) does not coerce, even when a later
+    // unification resolved it to present through its link.
     let row = row_repr(ctx, row);
     if !row.row_closed {
         return false;
     }
     let mut numeric_row = None;
     for (label, field) in &row.row_fields {
-        if !matches!(
-            btype::row_field_repr(ctx, field),
-            RowField::Rabsent | RowField::Rpresent(None)
-        ) {
+        if !matches!(field, RowField::Rabsent | RowField::Rpresent(None)) {
             return false;
         }
         let numeric = is_valid_hash_number_label(label);
