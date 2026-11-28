@@ -16457,7 +16457,9 @@ mod tests {
     fn variance_reaches_a_parameter_ten_thousand_constructors_deep() {
         // `option<...option<'a => unit>...>`, 10,000 options deep: the
         // contravariance of `'a` is found, each node entered once. The walk
-        // recurses, so it runs on the stack the compiler's driver gives one.
+        // recurses, so it runs on a 64 MB stack, a quarter of a build
+        // worker's (rewatch/src/build/pools.rs:17, 256 MB) and an eighth of
+        // `bsc`'s compiler thread (compiler-rust/src/cli/bsc.rs:156, 512 MB).
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
