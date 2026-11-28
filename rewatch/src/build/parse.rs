@@ -46,118 +46,73 @@ pub fn generate_asts(
         rescript_compiler::parser::code_frame::ColorMode::Always,
     );
 
-    // Count dirty modules for the span attribute only when a subscriber is
-    // listening. Otherwise iterating every module every parse phase is pure
-    // waste on the hot path.
-    let dirty_modules = build_state
+    // Only sources marked for parsing are parsed; the others keep their
+    // state, so the work follows the edit, not the project's size.
+    let dirty: Vec<&String> = build_state
         .modules
-        .values()
-        .filter(|m| match &m.source_type {
+        .iter()
+        .filter(|(_, module)| match &module.source_type {
             SourceType::SourceFile(sf) => {
                 sf.implementation.parse_dirty || sf.interface.as_ref().is_some_and(|i| i.parse_dirty)
             }
-            SourceType::MlMap(mlmap) => mlmap.parse_dirty,
+            SourceType::MlMap(_) => false,
         })
-        .count();
+        .map(|(module_name, _)| module_name)
+        .collect();
     let parse_span = if tracing::enabled!(tracing::Level::INFO) {
-        info_span!("build.parse", dirty_modules = dirty_modules)
+        info_span!("build.parse", dirty_modules = dirty.len())
     } else {
         tracing::Span::none()
     };
     let _span = parse_span.enter();
 
     let state: &BuildCommandState = build_state;
-    let parsed = super::pools::with_pool_for(dirty_modules, || {
-        state
-            .modules
+    let parsed = super::pools::with_pool_for(dirty.len(), || {
+        dirty
             .par_iter()
-            .map(|(module_name, module)| {
+            .map(|module_name| {
+                let module = &state.modules[*module_name];
                 let package = state
                     .get_package(&module.package_name)
                     .expect("Package not found");
-                match &module.source_type {
-                    SourceType::MlMap(_mlmap) => (
-                        module_name.to_owned(),
-                        Ok(GeneratedAst {
-                            stderr: None,
-                            stored_ast: None,
-                            deps: None,
-                            gentype_annotations: None,
-                        }),
-                        Ok(None),
-                        false,
-                    ),
-
-                    SourceType::SourceFile(source_file) => {
-                        let (ast_result, iast_result, dirty) = if source_file.implementation.parse_dirty
-                            || source_file
-                                .interface
-                                .as_ref()
-                                .map(|i| i.parse_dirty)
-                                .unwrap_or(false)
-                        {
-                            debug!("Generating AST for module: {module_name}");
-                            inc();
-                            let ast_result = generate_ast(
-                                package,
-                                &source_file.implementation.path,
-                                state,
-                                state.get_warn_error_override(),
-                                &parse_span,
-                                ParseFor::build(state, module_name),
-                            )
-                            .map_err(|e| e.to_string());
-
-                            let iast_result = match source_file.interface.as_ref() {
-                                Some(interface) => {
-                                    match generate_ast(
-                                        package,
-                                        &interface.path,
-                                        state,
-                                        state.get_warn_error_override(),
-                                        &parse_span,
-                                        ParseFor::build(state, module_name),
-                                    ) {
-                                        Ok(v) => Ok(Some(v)),
-                                        Err(e) => Err(e.to_string()),
-                                    }
-                                }
-                                _ => Ok(None),
-                            };
-
-                            (ast_result, iast_result, true)
-                        } else {
-                            (
-                                Ok(GeneratedAst {
-                                    stderr: None,
-                                    stored_ast: None,
-                                    deps: None,
-                                    gentype_annotations: None,
-                                }),
-                                Ok(source_file.interface.as_ref().map(|_| GeneratedAst {
-                                    stderr: None,
-                                    stored_ast: None,
-                                    deps: None,
-                                    gentype_annotations: None,
-                                })),
-                                false,
-                            )
-                        };
-
-                        (module_name.to_owned(), ast_result, iast_result, dirty)
-                    }
-                }
+                let SourceType::SourceFile(source_file) = &module.source_type else {
+                    unreachable!("only source files are marked for parsing")
+                };
+                debug!("Generating AST for module: {module_name}");
+                inc();
+                let ast_result = generate_ast(
+                    package,
+                    &source_file.implementation.path,
+                    state,
+                    state.get_warn_error_override(),
+                    &parse_span,
+                    ParseFor::build(state, module_name),
+                )
+                .map_err(|e| e.to_string());
+                let iast_result = match source_file.interface.as_ref() {
+                    Some(interface) => generate_ast(
+                        package,
+                        &interface.path,
+                        state,
+                        state.get_warn_error_override(),
+                        &parse_span,
+                        ParseFor::build(state, module_name),
+                    )
+                    .map(Some)
+                    .map_err(|e| e.to_string()),
+                    None => Ok(None),
+                };
+                ((*module_name).clone(), ast_result, iast_result)
             })
             .collect::<Vec<(
                 String,
                 Result<GeneratedAst, String>,
                 Result<Option<GeneratedAst>, String>,
-                bool,
             )>>()
     });
     parsed
         .into_iter()
-        .for_each(|(module_name, ast_result, iast_result, is_dirty)| {
+        .for_each(|(module_name, ast_result, iast_result)| {
             let Some(module) = build_state.build_state.modules.get_mut(&module_name) else {
                 eprintln!("Module not found: {module_name}");
                 return;
@@ -167,12 +122,10 @@ pub fn generate_asts(
                 .packages
                 .get(&module.package_name)
                 .expect("Package not found");
-            // if the module is dirty, mark it also compile_dirty
-            // do NOT set to false if the module is not parse_dirty, it needs to keep
-            // the compile_dirty flag if it was set before
-            if is_dirty {
-                module.compile_dirty = true;
-                module.deps_dirty = true;
+            // A parsed module compiles and resolves its dependencies again.
+            module.compile_dirty = true;
+            module.deps_dirty = true;
+            {
                 // Re-parsed: its warnings, if any, are recorded below.
                 let mut parse_warnings = build_state.parse_warnings.lock().unwrap();
                 parse_warnings.remove(&format!("{module_name}:impl"));
@@ -222,35 +175,26 @@ pub fn generate_asts(
             }
         });
 
-    // compile the mlmaps of dirty modules
-    // first collect dirty packages
-    let dirty_packages = build_state
+    // A package with a module to compile compiles its namespace module too
+    // (in-process builds synthesize its signature into the registry).
+    let dirty_packages: AHashSet<&str> = build_state
+        .modules
+        .values()
+        .filter(|module| module.compile_dirty)
+        .map(|module| module.package_name.as_str())
+        .collect();
+    let namespaces: Vec<String> = build_state
         .modules
         .iter()
-        .filter(|(_, module)| module.compile_dirty)
-        .map(|(_, module)| module.package_name.clone())
-        .collect::<AHashSet<String>>();
-
-    // Collect package names first to avoid borrow checker issues
-    let module_package_pairs = build_state.module_name_package_pairs();
-
-    for (module_name, package_name) in module_package_pairs {
+        .filter(|(_, module)| {
+            matches!(module.source_type, SourceType::MlMap(_))
+                && dirty_packages.contains(module.package_name.as_str())
+        })
+        .map(|(module_name, _)| module_name.clone())
+        .collect();
+    for module_name in namespaces {
         if let Some(module) = build_state.build_state.modules.get_mut(&module_name) {
-            let is_dirty = match &module.source_type {
-                SourceType::MlMap(_) => {
-                    if dirty_packages.contains(&package_name) {
-                        // In-process builds synthesize namespace signatures directly into
-                        // the module registry during compilation.
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if is_dirty {
-                module.compile_dirty = is_dirty;
-            }
+            module.compile_dirty = true;
         }
     }
 

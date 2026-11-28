@@ -834,14 +834,6 @@ impl BuildCommandState {
             self.stored_asts.lock().unwrap().extend(asts);
         }
     }
-
-    pub fn module_name_package_pairs(&self) -> Vec<(String, String)> {
-        self.build_state
-            .modules
-            .iter()
-            .map(|(name, module)| (name.clone(), module.package_name.clone()))
-            .collect()
-    }
 }
 
 // Implement Deref to automatically delegate method calls to the inner BuildState
