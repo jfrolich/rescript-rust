@@ -5586,8 +5586,27 @@ fn is_valid_hash_number_label(value: &str) -> bool {
     }
 }
 
+/// OCaml `Typeopt.is_base_type env ty base` (compiler/ml/typeopt.ml:170-173):
+/// `scrape env ty`, which expands the head (private abbreviations included)
+/// and takes the representation of an unboxed type, is a constructor of
+/// `base`, with any arguments.
+///
+/// A target that is `base` itself answers with one load: `scrape` would copy
+/// it and find `base` again. Any other target costs one `scrape_ty`, a copy of
+/// the target and the expansion of its head.
+fn target_is_base_type(ctx: &TypeContext, env: &Env, target: TypeExprRef, base: &Path) -> bool {
+    let is_base = |ty: TypeExprRef| {
+        matches!(
+            &*ctx.get_desc(ctx.repr(ty)),
+            TypeDesc::Tconstr { path, .. } if path.same(base)
+        )
+    };
+    is_base(target) || is_base(crate::raw_lambda::typeopt::scrape_ty(ctx, env, target))
+}
+
 fn variant_row_is_subtype_of_primitive(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     target: TypeExprRef,
 ) -> bool {
@@ -5614,8 +5633,8 @@ fn variant_row_is_subtype_of_primitive(
         }
     }
     match numeric_row {
-        Some(true) => type_expr_path_same(ctx, target, &crate::types::predef::path_int()),
-        Some(false) => type_expr_path_same(ctx, target, &crate::types::predef::path_string()),
+        Some(true) => target_is_base_type(ctx, env, target, &crate::types::predef::path_int()),
+        Some(false) => target_is_base_type(ctx, env, target, &crate::types::predef::path_string()),
         None => false,
     }
 }
@@ -6684,7 +6703,7 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tvariant(row), _)
-            if variant_row_is_subtype_of_primitive(ctx, &ctx.row_desc(row), t2) =>
+            if variant_row_is_subtype_of_primitive(ctx, env, &ctx.row_desc(row), t2) =>
         {
             Ok(())
         }

@@ -13,6 +13,20 @@ function toAbbreviation(x) {
   return x;
 }
 
+let Private = {};
+
+function toPrivateString(x) {
+  return x;
+}
+
+function toPrivateInt(x) {
+  return x;
+}
+
+function toUnboxedRecord(x) {
+  return x;
+}
+
 function toVariant(x) {
   return x;
 }
@@ -29,6 +43,10 @@ export {
   toString,
   toInt,
   toAbbreviation,
+  Private,
+  toPrivateString,
+  toPrivateInt,
+  toUnboxedRecord,
   toVariant,
   linkedToClosed,
   closedAfterOpen,
