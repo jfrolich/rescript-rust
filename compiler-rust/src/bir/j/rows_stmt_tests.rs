@@ -1378,6 +1378,41 @@ mod replay {
         assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
     }
 
+    /// A statement wider than any before it is descended without an
+    /// allocation once the work stack was given room for the unit
+    /// (`reserve_below`, one allocation, above what the stack holds);
+    /// without the room its first descent grows the stack.
+    #[test]
+    fn the_descent_of_a_wide_statement_allocates_nothing_after_the_reservation() {
+        let wide = |r: &mut Rows, u: &mut Unit| {
+            let callee = r.var(&mut u.b, u.x);
+            let arguments = (0..10_000).map(|_| r.var(&mut u.b, u.f)).collect();
+            let value = call(r, u, callee, arguments);
+            r.exp(&mut u.b, value)
+        };
+        let (mut r, mut u) = (Rows::default(), unit());
+        let mut statement = wide(&mut r, &mut u);
+        // A walk under way keeps what it has pending.
+        r.work.push(NodeId(0));
+        let reserved = allocation_counter::measure(|| r.reserve_below(&u.b));
+        assert_eq!(reserved.count_total, 1, "{reserved:?}");
+        assert!(r.work.capacity() > u.b.nodes.len());
+        let descended = allocation_counter::measure(|| {
+            assert_eq!(r.below(&mut u.b, &mut statement, flag::HAS_FUN, |_| false), 10_002);
+        });
+        assert_eq!(descended.count_total, 0, "{descended:?}");
+        assert_eq!(r.work, [NodeId(0)]);
+        let again = allocation_counter::measure(|| r.reserve_below(&u.b));
+        assert_eq!(again.count_total, 0, "{again:?}");
+        // Without it, the first descent of a wide statement allocates.
+        let (mut r, mut u) = (Rows::default(), unit());
+        let mut statement = wide(&mut r, &mut u);
+        let grown = allocation_counter::measure(|| {
+            r.below(&mut u.b, &mut statement, flag::HAS_FUN, |_| false);
+        });
+        assert!(grown.count_total > 0, "{grown:?}");
+    }
+
     /// `x === null || x === undefined` on a global `g`.
     fn nullish(r: &mut Rows, u: &mut Unit, var: VarId) -> E {
         use crate::js_ir::BinOp;

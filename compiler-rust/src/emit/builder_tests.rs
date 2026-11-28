@@ -2944,4 +2944,37 @@ pub(crate) mod replay {
         let outer = b.negation(inner);
         b.attach(outer, Row { flags: global.row.flags, kind: Kind::Bin, aux: BinOp::Minus as u8, payload: 0 });
     }
+
+    /// A statement wider than any before it is descended without an
+    /// allocation once the walk's stack was given room for the unit
+    /// (`reserve_below`, one allocation); without the room its first
+    /// descent grows the stack.
+    #[test]
+    fn the_descent_of_a_wide_statement_allocates_nothing_after_the_reservation() {
+        fn wide<'a>(b: &mut Builder<'a>) -> S<'a> {
+            let callee = b.reference(1, 0);
+            let arguments = (0..10_000).map(|_| b.reference(8, var::GLOBAL)).collect();
+            let value = call(b, callee, arguments);
+            b.exp(value)
+        }
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let statement = wide(&mut b);
+        let reserved = allocation_counter::measure(|| b.reserve_below());
+        assert_eq!(reserved.count_total, 1, "{reserved:?}");
+        let descended = allocation_counter::measure(|| {
+            assert_eq!(b.below(&statement, flag::HAS_GLOBAL, |_| false), 10_002);
+        });
+        assert_eq!(descended.count_total, 0, "{descended:?}");
+        // The room is kept: a second reservation as large is free.
+        let again = allocation_counter::measure(|| b.reserve_below());
+        assert_eq!(again.count_total, 0, "{again:?}");
+        // Without it, the first descent of a wide statement allocates.
+        let mut b = Builder::new(&allocator);
+        let statement = wide(&mut b);
+        let grown = allocation_counter::measure(|| {
+            b.below(&statement, flag::HAS_GLOBAL, |_| false);
+        });
+        assert!(grown.count_total > 0, "{grown:?}");
+    }
 }

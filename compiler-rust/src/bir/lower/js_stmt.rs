@@ -568,6 +568,24 @@ pub trait JsStmt: Js {
     /// T6r-e), and `globals.rs`, the references `decide` finds through
     /// the sites of each global (slice T6r-f).)
     fn below(&mut self, a: &mut Pools, s: &mut Self::S, want: u16, visit: impl FnMut(Below) -> bool) -> u32;
+    /// Room for [`JsStmt::below`] of any statement of the unit as it is
+    /// now, so that no descent of the replay grows the walk's stack: the
+    /// caller asks once a unit, before its first descent, and only when
+    /// it will descend. Without it the stack grows by doubling under the
+    /// widest and deepest statement, a number of allocations that rises
+    /// with the unit (`unit.rs`, the allocation tests: a unit of one
+    /// array of 10,000 function literals).
+    ///
+    /// O(1): at most one allocation, none when the stack has the
+    /// capacity; counts no step. On rows one entry of the work stack per
+    /// node of the arena, 4 bytes each, above what the stack holds (the
+    /// expressions of a statement are at most that many); on an
+    /// implementation that owns its nodes one entry per node built,
+    /// kept between units. (THREE_TREES 11.4, "T6r: the naming replay
+    /// behind the interface", decision 23: `names.rs`, `replay`, before
+    /// the walk; the probe sized the stack of its two descents to the
+    /// arena in the same place.)
+    fn reserve_below(&mut self, a: &Pools);
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a

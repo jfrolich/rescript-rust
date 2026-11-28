@@ -2076,6 +2076,15 @@ impl<'a> Builder<'a> {
         self.spare = recycle(work);
         read
     }
+
+    /// Room for [`Builder::below`] of any statement built so far (the
+    /// lowering's `JsStmt::reserve_below`): the kept storage of the
+    /// walks' stack gets one entry per node built, so that no descent
+    /// grows it. O(1): at most one allocation, none when the capacity is
+    /// there (it is kept between units); counts no step.
+    pub fn reserve_below(&mut self) {
+        self.spare.reserve_exact(self.rows.len());
+    }
 }
 
 #[cfg(test)]
