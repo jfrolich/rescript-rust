@@ -774,7 +774,7 @@ fn subtyping_values(plan: Plan) -> Vec<&'static str> {
         );
         if plan.has(VARIANTS) {
             values.push(
-                "external w9: ({\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A | #B] as 'p) => 'p}, {\"f\": 'p. ([< #A | #B] as 'p) => 'p}, {\"f\": 'p. ([< #A] as 'p) => 'p}, {\"f\": [#A] => [#A]}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": [#A] => [#A]}) => unit = \"w9\"\n",
+                "external w9: ({\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A | #B] as 'p) => 'p}, {\"f\": 'p. ([< #A | #B] as 'p) => 'p}, {\"f\": 'q. ([< #A | #B] as 'q) => 'q}, {\"f\": [#A] => [#A]}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": 'p. ([> #A] as 'p) => 'p}, {\"f\": [#A] => [#A]}) => unit = \"w9\"\n",
             );
         }
     }
@@ -1295,8 +1295,13 @@ fn record_failure(outcome: &mut Outcome, index: usize, before: &str, after: (Str
 
 /// O(operations + printed nodes²): the old checker's side of a case.
 pub(crate) fn run_old(program: &Program, plan: impl Into<Plan>, ops: &[Op]) -> Outcome {
-    run_old_until(program, plan.into(), ops, &mut None)
+    run_old_until(program, plan.into(), ops, &mut None, &mut |_, _, _, _| false)
 }
+
+/// What [`run_old_until`] shows a probe before each operation: the old
+/// side's types, the environment of the case, the operands and the
+/// operation's index. A probe that answers `true` ends the run there.
+type OldProbe<'p> = &'p mut dyn FnMut(&Old, &Env, &[TypeExprRef], usize) -> bool;
 
 /// How many of `ops` the old checker is a judge of under [`PATTERN`]
 /// (section 8.6, decision 62): the operations before the first pattern
@@ -1308,7 +1313,7 @@ pub(crate) fn run_old(program: &Program, plan: impl Into<Plan>, ops: &[Op]) -> O
 /// sides on this prefix. O(the case × operands).
 pub(crate) fn old_judges(program: &Program, plan: Plan, ops: &[Op]) -> usize {
     let mut cut = Some(ops.len());
-    run_old_until(program, plan, ops, &mut cut);
+    run_old_until(program, plan, ops, &mut cut, &mut |_, _, _, _| false);
     cut.unwrap()
 }
 
@@ -1340,7 +1345,8 @@ fn old_structures(
 
 /// [`run_old`]; with `cut` set, stops at the first operation the old
 /// checker is not a judge of ([`old_judges`]) and writes its index.
-fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usize>) -> Outcome {
+/// `probe` is asked before each operation ([`OldProbe`]).
+fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usize>, probe: OldProbe<'_>) -> Outcome {
     let old = old_context(program, plan);
     let (ctx, base) = (&old.ctx, old.base);
     // The environment of the case: a pattern unification that succeeds
@@ -1357,6 +1363,9 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
     // [`RELATIONS`]: the answers, one line each, ahead of the form.
     let mut relations = String::new();
     for (index, op) in ops.iter().enumerate() {
+        if probe(&old, &current, &operands, index) {
+            return outcome;
+        }
         let before = match op {
             Op::Unify(..) | Op::Lower(..) | Op::Gadt(..) if explain => {
                 old_forms(&old, plan, &operands, &[]).0
@@ -6298,5 +6307,552 @@ mod tests {
             unknown.map_or("", |(_, report)| report.as_str())
         );
         assert_eq!(explained.cases + seeds.len(), 2_000);
+    }
+
+    /// The plans of subtyping: on plain programs, on objects and
+    /// variants, and with universal variables.
+    const SUBTYPING_PLANS: [u16; 3] = [SUBTYPING, SUBTYPING | OBJECTS | VARIANTS, SUBTYPING | UNIVAR_PLAN];
+
+    /// The arms of `subtype_rec`, `subtype_fields` and `subtype_row`
+    /// (compiler/ml/ctype.ml:3643-4210) that [`subtype_arms`] tells
+    /// apart, in the order of the source.
+    const SUBTYPE_ARMS: [&str; 32] = [
+        "a variable on either side (3654-3655)",
+        "two arrows (3656-3668)",
+        "two tuples (3669-3671)",
+        "two tuples of different lengths (subtype_list, 4104)",
+        "two nullary constructors of one path (3672)",
+        "an abbreviation expanded on the left (3673-3675)",
+        "an abbreviation expanded on the right (3676-3678)",
+        "by variance: a covariant argument (3692)",
+        "by variance: a contravariant argument (3693)",
+        "by variance: an invariant argument (3684-3691)",
+        "by variance: an invariant argument that leaves a constraint (3686-3691)",
+        "by variance: an argument of neither (3694)",
+        "by variance: no declaration (3696-3697)",
+        "a private abbreviation on the left (3698-3699)",
+        "two nullary constructors of two paths (3721-4027; decision 124)",
+        "a closed variant against a nullary constructor (4039-4062; decision 124)",
+        "two objects that both end in a variable (4030-4033)",
+        "two objects (subtype_fields, 4034)",
+        "subtype_fields: a field missing on the left (4126-4134)",
+        "subtype_fields: a field missing on the right (4116-4124)",
+        "subtype_fields: two fields of different mutability (4136-4172)",
+        "subtype_fields: a mutable field on the right (4146-4172)",
+        "subtype_row: one constructor at both ends (4180-4181)",
+        "subtype_row: a closed left row without a tag of its own (4182-4195)",
+        "subtype_row: two universal variables (4196-4209)",
+        "subtype_row: Exit, the constraint of the two rows (4037-4038, 4210)",
+        "two polymorphic types without variables (4063)",
+        "a polymorphic type with variables on the left only (4064-4066)",
+        "a polymorphic type with variables on the right only (to 4101)",
+        "two polymorphic types with variables (4067-4072)",
+        "two packages (4073-4100)",
+        "the default that leaves a constraint (4101)",
+    ];
+
+    /// The arms of `build_subtype` (compiler/ml/ctype.ml:3427-3587) that
+    /// [`enlarge_arms`] tells apart.
+    const ENLARGE_ARMS: [&str; 13] = [
+        "a variable (3430-3437)",
+        "an arrow (3438-3454)",
+        "a tuple (3455-3464)",
+        "a constructor that expands (3465-3471)",
+        "a constructor with arguments, by variance (3472-3500)",
+        "by variance: an argument of neither, a new variable (3494)",
+        "a static variant (3501-3537)",
+        "an object (3538-3547)",
+        "a field (3548-3575)",
+        "Tnil (3576-3582)",
+        "a polymorphic type (3584-3586)",
+        "the path found again (memq_warn, 3409-3413)",
+        "the depth used up: an abbreviation not expanded at level 0 (3481-3484)",
+    ];
+
+    /// O(1): whether `ty` is a constructor the old side's `expand_head`
+    /// expands (`generic_abbrev` and `safe_abbrev`, compiler/ml/
+    /// ctype.ml:1317-1321, 1268-1277), and its expansion.
+    fn old_expansion(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
+        if !matches!(*ctx.get_desc(ty), TypeDesc::Tconstr { .. }) {
+            return None;
+        }
+        let expanded = ctx.repr(ctype::expand_head(ctx, env, ty));
+        (expanded != ty).then_some(expanded)
+    }
+
+    /// The walk of [`subtype_arms`]: its pair table, the arms reached,
+    /// and whether `subtype_list` raised.
+    struct ArmWalk<'a> {
+        ctx: &'a TypeContext,
+        env: &'a Env,
+        seen: std::collections::HashSet<(TypeExprRef, TypeExprRef)>,
+        hit: [bool; SUBTYPE_ARMS.len()],
+        raised: bool,
+    }
+
+    impl ArmWalk<'_> {
+        /// The pair of `subtype_rec`, read on the old side's graph:
+        /// whether it made a constraint. Follows ctype.ml's arms in their
+        /// order; writes nothing but the memos `expand_head` writes.
+        fn pair(&mut self, t1: TypeExprRef, t2: TypeExprRef, depth: u32) -> bool {
+            let ctx = self.ctx;
+            let (t1, t2) = (ctx.repr(t1), ctx.repr(t2));
+            if self.raised || t1 == t2 || depth > 64 || !self.seen.insert((t1, t2)) {
+                return false;
+            }
+            let (d1, d2): (TypeDesc, TypeDesc) = (*ctx.get_desc(t1), *ctx.get_desc(t2));
+            let constrain = |walk: &mut Self, arm: usize| {
+                walk.hit[arm] = true;
+                true
+            };
+            match (d1, d2) {
+                (TypeDesc::Tvar(_), _) | (_, TypeDesc::Tvar(_)) => constrain(self, 0),
+                (TypeDesc::Tarrow { args: a1, ret: r1 }, TypeDesc::Tarrow { args: a2, ret: r2 })
+                    if a1.len() == a2.len()
+                        && ctx.type_args(a1).iter().zip(ctx.type_args(a2).iter()).all(|(x, y)| x.label().same_label(y.label())) =>
+                {
+                    self.hit[1] = true;
+                    let pairs: Vec<(TypeExprRef, TypeExprRef)> =
+                        ctx.type_args(a1).iter().zip(ctx.type_args(a2).iter()).map(|(x, y)| (x.typ, y.typ)).collect();
+                    let mut made = false;
+                    for (x, y) in pairs {
+                        made |= self.pair(y, x, depth + 1);
+                    }
+                    made | self.pair(r1, r2, depth + 1)
+                }
+                (TypeDesc::Ttuple(l1), TypeDesc::Ttuple(l2)) => {
+                    self.hit[2] = true;
+                    let (l1, l2): (Vec<TypeExprRef>, Vec<TypeExprRef>) =
+                        (ctx.type_list(l1).iter().collect(), ctx.type_list(l2).iter().collect());
+                    if l1.len() != l2.len() {
+                        self.hit[3] = true;
+                        self.raised = true;
+                        return false;
+                    }
+                    let mut made = false;
+                    for (x, y) in l1.into_iter().zip(l2) {
+                        made |= self.pair(x, y, depth + 1);
+                    }
+                    made
+                }
+                (TypeDesc::Tconstr { path: p1, args: a1, .. }, TypeDesc::Tconstr { path: p2, args: a2, .. })
+                    if a1.is_empty() && a2.is_empty() && p1.same(&p2) =>
+                {
+                    self.hit[4] = true;
+                    false
+                }
+                _ if old_expansion(ctx, self.env, t1).is_some() => {
+                    self.hit[5] = true;
+                    let expanded = old_expansion(ctx, self.env, t1).unwrap();
+                    self.pair(expanded, t2, depth + 1)
+                }
+                _ if old_expansion(ctx, self.env, t2).is_some() => {
+                    self.hit[6] = true;
+                    let expanded = old_expansion(ctx, self.env, t2).unwrap();
+                    self.pair(t1, expanded, depth + 1)
+                }
+                (TypeDesc::Tconstr { path: p1, args: a1, .. }, TypeDesc::Tconstr { path: p2, args: a2, .. }) if p1.same(&p2) => {
+                    let Some(decl) = ctype::lookup_type_decl_for_path_pub(ctx, self.env, &p1) else {
+                        return constrain(self, 12);
+                    };
+                    let (a1, a2): (Vec<TypeExprRef>, Vec<TypeExprRef>) =
+                        (ctx.type_list(a1).iter().collect(), ctx.type_list(a2).iter().collect());
+                    let mut made = false;
+                    for ((variance, x), y) in decl.type_variance.iter().zip(a1).zip(a2) {
+                        match variance.get_upper() {
+                            (true, true) => {
+                                self.hit[9] = true;
+                                if self.pair(x, y, depth + 1) | self.pair(y, x, depth + 1) {
+                                    self.hit[10] = true;
+                                    made = true;
+                                }
+                            }
+                            (true, false) => {
+                                self.hit[7] = true;
+                                made |= self.pair(x, y, depth + 1);
+                            }
+                            (false, true) => {
+                                self.hit[8] = true;
+                                made |= self.pair(y, x, depth + 1);
+                            }
+                            (false, false) => self.hit[11] = true,
+                        }
+                    }
+                    made
+                }
+                (TypeDesc::Tconstr { .. }, _) if ctype::expand_abbrev_opt_once(ctx, self.env, t1).is_some() => {
+                    self.hit[13] = true;
+                    let expanded = ctype::expand_abbrev_opt_once(ctx, self.env, t1).unwrap();
+                    self.pair(expanded, t2, depth + 1)
+                }
+                (TypeDesc::Tconstr { args: a1, .. }, TypeDesc::Tconstr { args: a2, .. }) if a1.is_empty() && a2.is_empty() => {
+                    constrain(self, 14)
+                }
+                (TypeDesc::Tobject { fields: f1 }, TypeDesc::Tobject { fields: f2 })
+                    if matches!(*ctx.get_desc(ctype::object_row(ctx, f1)), TypeDesc::Tvar(_))
+                        && matches!(*ctx.get_desc(ctype::object_row(ctx, f2)), TypeDesc::Tvar(_)) =>
+                {
+                    constrain(self, 16)
+                }
+                (TypeDesc::Tobject { fields: f1 }, TypeDesc::Tobject { fields: f2 }) => {
+                    self.hit[17] = true;
+                    let (fields1, rest1) = ctype::flatten_fields(ctx, f1);
+                    let (fields2, rest2) = ctype::flatten_fields(ctx, f2);
+                    let (pairs, miss1, miss2) = ctype::associate_fields(fields1, fields2);
+                    let mut made = false;
+                    if !matches!(*ctx.get_desc(ctx.repr(rest2)), TypeDesc::Tnil) {
+                        if miss1.is_empty() {
+                            made |= self.pair(rest1, rest2, depth + 1);
+                        } else {
+                            made |= constrain(self, 19);
+                        }
+                    } else if !miss1.is_empty() {
+                        self.hit[19] = true;
+                    }
+                    if !miss2.is_empty() {
+                        made |= constrain(self, 18);
+                    }
+                    for (x, y) in pairs {
+                        if ctx.mutability_repr(x.mutability) != ctx.mutability_repr(y.mutability) {
+                            self.hit[20] = true;
+                        }
+                        if ctx.mutability_repr(y.mutability) == crate::types::asttypes::MutableFlag::Mutable {
+                            made |= constrain(self, 21);
+                        } else {
+                            made |= self.pair(x.typ, y.typ, depth + 1);
+                        }
+                    }
+                    made
+                }
+                (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => self.row(row1, row2, depth),
+                (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
+                    if args.is_empty() && crate::types::btype::row_repr(ctx, &ctx.row_desc(row)).row_closed =>
+                {
+                    constrain(self, 15)
+                }
+                (TypeDesc::Tpoly { body: u1, vars: v1 }, TypeDesc::Tpoly { body: u2, vars: v2 }) => {
+                    let (n1, n2) = (ctx.type_list(v1).iter().count(), ctx.type_list(v2).iter().count());
+                    match (n1, n2) {
+                        (0, 0) => self.hit[26] = true,
+                        (_, 0) => self.hit[27] = true,
+                        (0, _) => return constrain(self, 28),
+                        _ => self.hit[29] = true,
+                    }
+                    self.pair(u1, u2, depth + 1)
+                }
+                (TypeDesc::Tpackage { .. }, TypeDesc::Tpackage { .. }) => constrain(self, 30),
+                _ => constrain(self, 31),
+            }
+        }
+
+        /// `subtype_row` (compiler/ml/ctype.ml:4175-4210) and its handler
+        /// (4035-4038).
+        fn row(&mut self, row1: crate::types::type_expr::RowDescRef, row2: crate::types::type_expr::RowDescRef, depth: u32) -> bool {
+            use crate::types::btype::{row_field_repr, row_more, row_repr};
+            use crate::types::type_expr::RowField;
+            let ctx = self.ctx;
+            let (row1, row2) = (row_repr(ctx, &ctx.row_desc(row1)), row_repr(ctx, &ctx.row_desc(row2)));
+            let (r1, r2, pairs) = ctype::merge_row_fields(&row1.row_fields, &row2.row_fields);
+            let pairs: Vec<(RowField, RowField)> =
+                pairs.into_iter().map(|(_, f1, f2)| (row_field_repr(ctx, f1), row_field_repr(ctx, f2))).collect();
+            let (more1, more2) = (ctx.repr(row_more(ctx, &row1)), ctx.repr(row_more(ctx, &row2)));
+            let (m1, m2): (TypeDesc, TypeDesc) = (*ctx.get_desc(more1), *ctx.get_desc(more2));
+            let end = |d: &TypeDesc| matches!(d, TypeDesc::Tvar(_) | TypeDesc::Tconstr { .. } | TypeDesc::Tnil);
+            let exit = |walk: &mut Self| {
+                walk.hit[25] = true;
+                true
+            };
+            match (m1, m2) {
+                (TypeDesc::Tconstr { path: p1, .. }, TypeDesc::Tconstr { path: p2, .. }) if p1.same(&p2) => {
+                    self.hit[22] = true;
+                    self.pair(more1, more2, depth + 1)
+                }
+                (a, b) if end(&a) && end(&b) && row1.row_closed && r1.is_empty() => {
+                    self.hit[23] = true;
+                    let mut made = false;
+                    for (f1, f2) in pairs {
+                        match (f1, f2) {
+                            (RowField::Rpresent(None) | RowField::Reither { constant: true, .. }, RowField::Rpresent(None)) => {}
+                            (RowField::Rpresent(Some(x)), RowField::Rpresent(Some(y))) => made |= self.pair(x, y, depth + 1),
+                            (RowField::Reither { constant: false, types, .. }, RowField::Rpresent(Some(y))) if !types.is_empty() => {
+                                made |= self.pair(types[0], y, depth + 1)
+                            }
+                            (RowField::Rabsent, _) => {}
+                            _ => return exit(self),
+                        }
+                    }
+                    made
+                }
+                (TypeDesc::Tunivar(_), TypeDesc::Tunivar(_))
+                    if row1.row_closed == row2.row_closed && r1.is_empty() && r2.is_empty() =>
+                {
+                    self.hit[24] = true;
+                    let mut made = self.pair(more1, more2, depth + 1);
+                    for (f1, f2) in pairs {
+                        match (f1, f2) {
+                            (RowField::Rpresent(None), RowField::Rpresent(None)) | (RowField::Rabsent, RowField::Rabsent) => {}
+                            (RowField::Reither { constant: true, types: a, .. }, RowField::Reither { constant: true, types: b, .. })
+                                if a.is_empty() && b.is_empty() => {}
+                            (RowField::Rpresent(Some(x)), RowField::Rpresent(Some(y))) => made |= self.pair(x, y, depth + 1),
+                            (RowField::Reither { constant: false, types: a, .. }, RowField::Reither { constant: false, types: b, .. })
+                                if a.len() == 1 && b.len() == 1 =>
+                            {
+                                made |= self.pair(a[0], b[0], depth + 1)
+                            }
+                            _ => return exit(self),
+                        }
+                    }
+                    made
+                }
+                _ => exit(self),
+            }
+        }
+    }
+
+    /// O(the pairs walked): the arms of `subtype_rec` the coercion of `t1`
+    /// to `t2` reaches, read by a walk of the old side's graph that
+    /// follows ctype.ml's arms (test code: a replay, before the
+    /// operation; nothing it writes reaches a compared case).
+    fn subtype_arms(old: &Old, env: &Env, t1: TypeExprRef, t2: TypeExprRef) -> [bool; SUBTYPE_ARMS.len()] {
+        let mut walk = ArmWalk { ctx: &old.ctx, env, seen: Default::default(), hit: [false; SUBTYPE_ARMS.len()], raised: false };
+        walk.pair(t1, t2, 0);
+        walk.hit
+    }
+
+    /// O(the nodes walked): the arms of `build_subtype` that
+    /// `enlarge_type` of `ty` reaches, read as [`subtype_arms`] reads
+    /// those of a coercion: the path (`visited`), the sign and the budget
+    /// as ctype.ml:3427-3593 keeps them.
+    fn enlarge_arms(old: &Old, env: &Env, ty: TypeExprRef) -> [bool; ENLARGE_ARMS.len()] {
+        fn walk(ctx: &TypeContext, env: &Env, visited: &[TypeExprRef], posi: bool, level: i32, t: TypeExprRef, hit: &mut [bool; ENLARGE_ARMS.len()], depth: u32) {
+            let t = ctx.repr(t);
+            if depth > 64 {
+                return;
+            }
+            let found = |hit: &mut [bool; ENLARGE_ARMS.len()]| {
+                let on = visited.contains(&t);
+                if on {
+                    hit[11] = true;
+                }
+                on
+            };
+            let mut inner: Vec<TypeExprRef> = visited.to_vec();
+            let desc: TypeDesc = *ctx.get_desc(t);
+            match desc {
+                TypeDesc::Tvar(_) => hit[0] = true,
+                TypeDesc::Tarrow { args, ret } => {
+                    if found(hit) {
+                        return;
+                    }
+                    hit[1] = true;
+                    inner.push(t);
+                    let params: Vec<TypeExprRef> = ctx.type_args(args).iter().map(|a| a.typ).collect();
+                    for param in params {
+                        walk(ctx, env, &inner, !posi, level, param, hit, depth + 1);
+                    }
+                    walk(ctx, env, &inner, posi, level, ret, hit, depth + 1);
+                }
+                TypeDesc::Ttuple(list) => {
+                    if found(hit) {
+                        return;
+                    }
+                    hit[2] = true;
+                    inner.push(t);
+                    let elements: Vec<TypeExprRef> = ctx.type_list(list).iter().collect();
+                    for element in elements {
+                        walk(ctx, env, &inner, posi, level, element, hit, depth + 1);
+                    }
+                }
+                TypeDesc::Tconstr { path, args, .. } => {
+                    let expanded = old_expansion(ctx, env, t)
+                        .filter(|&e| !crate::types::btype::has_constr_row(ctx, e));
+                    if let (Some(expanded), true) = (expanded, level > 0) {
+                        hit[3] = true;
+                        let level = if level % 2 == 0 && level > 0 { level - 1 } else { level };
+                        walk(ctx, env, visited, posi, level, expanded, hit, depth + 1);
+                        return;
+                    }
+                    if found(hit) {
+                        return;
+                    }
+                    inner.push(t);
+                    let Some(decl) = ctype::lookup_type_decl_for_path_pub(ctx, env, &path) else {
+                        return;
+                    };
+                    if level == 0 && expanded.is_some() {
+                        hit[12] = true;
+                    }
+                    let args: Vec<TypeExprRef> = ctx.type_list(args).iter().collect();
+                    if !args.is_empty() {
+                        hit[4] = true;
+                    }
+                    for (variance, arg) in decl.type_variance.iter().zip(args) {
+                        match variance.get_upper() {
+                            (true, true) => {}
+                            (_, true) => walk(ctx, env, &inner, !posi, level, arg, hit, depth + 1),
+                            (true, false) => walk(ctx, env, &inner, posi, level, arg, hit, depth + 1),
+                            (false, false) => hit[5] = true,
+                        }
+                    }
+                }
+                TypeDesc::Tvariant(row) => {
+                    let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
+                    if found(hit) || !crate::types::btype::static_row(ctx, &row) {
+                        return;
+                    }
+                    hit[6] = true;
+                    let lower = if level % 2 == 1 { level - 1 } else { level };
+                    let mut inner = if lower < level { Vec::new() } else { filter_visited(ctx, visited) };
+                    inner.insert(0, t);
+                    for (_, field) in row.row_fields.iter() {
+                        if let crate::types::type_expr::RowField::Rpresent(Some(ty)) = crate::types::btype::row_field_repr(ctx, field) {
+                            walk(ctx, env, &inner, posi, lower, ty, hit, depth + 1);
+                        }
+                    }
+                }
+                TypeDesc::Tobject { fields } => {
+                    if found(hit) || ctype::object_row_is_structurally_open(ctx, fields) {
+                        return;
+                    }
+                    hit[7] = true;
+                    let lower = if level % 2 == 1 { level - 1 } else { level };
+                    let mut inner = if lower < level { Vec::new() } else { filter_visited(ctx, visited) };
+                    inner.insert(0, t);
+                    walk(ctx, env, &inner, posi, lower, fields, hit, depth + 1);
+                }
+                TypeDesc::Tfield { mutability, typ, rest, .. } => {
+                    hit[8] = true;
+                    if ctx.mutability_repr(mutability) != crate::types::asttypes::MutableFlag::Mutable {
+                        walk(ctx, env, visited, posi, level, typ, hit, depth + 1);
+                    }
+                    walk(ctx, env, visited, posi, level, rest, hit, depth + 1);
+                }
+                TypeDesc::Tnil => hit[9] = true,
+                TypeDesc::Tpoly { body, .. } => {
+                    hit[10] = true;
+                    walk(ctx, env, visited, posi, level, body, hit, depth + 1);
+                }
+                _ => {}
+            }
+        }
+        /// `filter_visited` (3404-3407): the list from its first object
+        /// or variant on; `visited` here is newest last.
+        fn filter_visited(ctx: &TypeContext, visited: &[TypeExprRef]) -> Vec<TypeExprRef> {
+            match visited.iter().rposition(|&t| matches!(*ctx.get_desc(t), TypeDesc::Tobject { .. } | TypeDesc::Tvariant(_))) {
+                Some(at) => visited[..=at].to_vec(),
+                None => Vec::new(),
+            }
+        }
+        let mut hit = [false; ENLARGE_ARMS.len()];
+        walk(&old.ctx, env, &[], true, 4, ty, &mut hit, 0);
+        hit
+    }
+
+    /// O(arms): the counts of [`count_arms`], one line an arm.
+    fn print_arms(with: u16, subtype: &[usize], enlarge: &[usize]) {
+        for (name, count) in SUBTYPE_ARMS.iter().zip(subtype) {
+            println!("plan {with:#x}, subtype_rec: {count:>6} {name}");
+        }
+        for (name, count) in ENLARGE_ARMS.iter().zip(enlarge) {
+            println!("plan {with:#x}, build_subtype: {count:>6} {name}");
+        }
+    }
+
+    /// O(the case × operations): how many [`Op::Subtype`] and
+    /// [`Op::Enlarge`] operations of the case reach each arm
+    /// ([`subtype_arms`], [`enlarge_arms`]), each on a replay of the
+    /// operations before it on the old side; an operation after a
+    /// failed one is not reached.
+    fn count_arms(program: &Program, plan: Plan, ops: &[Op], subtype: &mut [usize; SUBTYPE_ARMS.len()], enlarge: &mut [usize; ENLARGE_ARMS.len()]) {
+        for (index, &op) in ops.iter().enumerate() {
+            if !matches!(op, Op::Subtype(..) | Op::Enlarge(..)) {
+                continue;
+            }
+            run_old_until(program, plan, ops, &mut None, &mut |old, env, operands, at| {
+                if at != index {
+                    return false;
+                }
+                match op {
+                    Op::Subtype(left, right) => {
+                        let hit = subtype_arms(old, env, operands[left as usize], operands[right as usize]);
+                        for (count, hit) in subtype.iter_mut().zip(hit) {
+                            *count += usize::from(hit);
+                        }
+                    }
+                    Op::Enlarge(operand) => {
+                        let hit = enlarge_arms(old, env, operands[operand as usize]);
+                        for (count, hit) in enlarge.iter_mut().zip(hit) {
+                            *count += usize::from(hit);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            });
+        }
+    }
+
+    /// O(text): what the answer lines of [`Op::Subtype`] and
+    /// [`Op::Enlarge`] in a form say: `[collect clashed, collected with
+    /// no constraint, collected with one or more, forcing clashed,
+    /// enlarged with a change, enlarged unchanged]`.
+    fn subtyping_answers(form: &str, counts: &mut [usize; 6]) {
+        for line in form.lines() {
+            let Some((_, rest)) = line.split_once(": ") else {
+                continue;
+            };
+            if let Some(rest) = rest.strip_prefix("subtype = ") {
+                match rest {
+                    "clash" => counts[0] += 1,
+                    _ if rest.starts_with("0,") => counts[1] += 1,
+                    _ => counts[2] += 1,
+                }
+                counts[3] += usize::from(rest.ends_with(", force clash"));
+            } else if let Some(rest) = rest.strip_prefix("enlarge = ") {
+                counts[if rest.ends_with(", new") { 4 } else { 5 }] += 1;
+            }
+        }
+    }
+
+    /// The old side of the subtyping plans runs today and is not
+    /// vacuous: over 1,200 cases of each plan ([`SUBTYPING_PLANS`]), a
+    /// collection clashes, collects no constraint and collects some, a
+    /// forcing clashes, an enlargement changes the type and one leaves
+    /// it. The counts are printed; each floor is at most a third of
+    /// what was seen and never below 2 (seen, in the order of
+    /// `subtyping_answers`: `[19, 865, 257, 147, 100, 653]`, `[8, 854,
+    /// 268, 191, 350, 379]`, `[5, 614, 216, 147, 295, 271]`). The
+    /// answer lines are read from every case, also one that a clash
+    /// ended (its lines are kept). The arms the operations reach
+    /// ([`count_arms`]) are printed too.
+    ///
+    /// Reaches: R3j.
+    #[test]
+    fn old_side_of_the_subtyping_plans_is_not_vacuous() {
+        // The floors of each plan, in the order of `subtyping_answers`.
+        const FLOORS: [[usize; 6]; 3] =
+            [[6, 288, 85, 49, 33, 217], [2, 284, 89, 63, 116, 126], [2, 204, 72, 49, 98, 90]];
+        for (at, with) in SUBTYPING_PLANS.into_iter().enumerate() {
+            let plan = Plan::new(Tier::Full, with);
+            let mut counts = [0usize; 6];
+            let mut subtype = [0usize; SUBTYPE_ARMS.len()];
+            let mut enlarge = [0usize; ENLARGE_ARMS.len()];
+            for seed in 1..=12u64 {
+                for sequence in 0..100u64 {
+                    let (program, ops) = case(plan, seed * 1_000_003 + sequence);
+                    subtyping_answers(&run_old(&program, plan, &ops).form, &mut counts);
+                    count_arms(&program, plan, &ops, &mut subtype, &mut enlarge);
+                }
+            }
+            print_arms(with, &subtype, &enlarge);
+            println!(
+                "subtyping plan {with:#x}, old side over 1,200 cases: collect clashed {}, no constraint {}, \
+                 one or more {}, forcing clashed {}, enlarged with a change {}, unchanged {}",
+                counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]
+            );
+            for (count, floor) in counts.iter().zip(FLOORS[at]) {
+                assert!(*count >= floor, "plan {with:#x}: {counts:?} against the floors {:?}", FLOORS[at]);
+            }
+        }
     }
 }
