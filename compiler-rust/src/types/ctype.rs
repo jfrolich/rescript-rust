@@ -11908,7 +11908,7 @@ fn compute_variance_type(
         } else {
             Variance::covariant()
         };
-        compute_variance_rec(ctx, env, &mut visited, initial_variance, *ty, 0);
+        compute_variance_rec(ctx, env, &mut visited, initial_variance, *ty);
     }
 
     let is_type_var =
@@ -11993,7 +11993,7 @@ pub(crate) fn compute_variance_map_with_initial(
 ) -> crate::fast_hash::AHashMap<TypeExprRef, Variance> {
     let mut visited: HashMap<TypeExprRef, Variance> = HashMap::new();
     for (initial_variance, ty) in roots {
-        compute_variance_rec(ctx, env, &mut visited, *initial_variance, *ty, 0);
+        compute_variance_rec(ctx, env, &mut visited, *initial_variance, *ty);
     }
     visited
 }
@@ -12514,18 +12514,18 @@ fn equal_object_fields_without_renaming(
     Ok(())
 }
 
+/// OCaml `compute_variance_rec` (compiler/ml/typedecl.ml:1076-1124): add
+/// `vari` to the variance of `ty` in `visited` and propagate it below. A node
+/// is entered again only when its variance grows, and a [`Variance`] has
+/// seven flags, so the walk ends without a depth bound, after at most seven
+/// visits of each node reachable from `ty`.
 fn compute_variance_rec(
     ctx: &TypeContext,
     env: &Env,
     visited: &mut HashMap<TypeExprRef, Variance>,
     vari: Variance,
     ty: TypeExprRef,
-    depth: u32,
 ) {
-    if depth > 100 {
-        return; // prevent infinite recursion
-    }
-
     let ty = ctx.repr(ty);
     let current = visited.get(&ty).copied().unwrap_or(Variance::NULL);
     if vari.subset(&current) {
@@ -12547,14 +12547,14 @@ fn compute_variance_rec(
             let args = *args;
             let ret = *ret;
             for arg in ctx.type_args(args) {
-                compute_variance_rec(ctx, env, visited, v1, arg.typ, depth + 1);
+                compute_variance_rec(ctx, env, visited, v1, arg.typ);
             }
-            compute_variance_rec(ctx, env, visited, vari, ret, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, ret);
         }
         TypeDesc::Ttuple(tl) => {
             let tl = *tl;
             for t in ctx.type_list(tl).iter() {
-                compute_variance_rec(ctx, env, visited, vari, t, depth + 1);
+                compute_variance_rec(ctx, env, visited, vari, t);
             }
         }
         TypeDesc::Tconstr { path, args, .. } => {
@@ -12567,9 +12567,16 @@ fn compute_variance_rec(
                 // same lazy persistent signature components that later stamps
                 // depend on. Use Rust's path-aware helper instead of the
                 // name fallback-only env lookup.
-                let variances = lookup_type_decl_for_path(ctx, env, &path)
-                    .map(|d| d.type_variance.clone())
-                    .unwrap_or_else(|| vec![Variance::MAY_INV; args.len()]);
+                let Some(variances) =
+                    lookup_type_decl_for_path(ctx, env, &path).map(|d| d.type_variance.clone())
+                else {
+                    // typedecl.ml:1125: a type not found propagates `may_inv`
+                    // to each argument.
+                    for arg in ctx.type_list(args).iter() {
+                        compute_variance_rec(ctx, env, visited, Variance::MAY_INV, arg);
+                    }
+                    return;
+                };
                 for (i, arg) in ctx.type_list(args).iter().enumerate() {
                     let var = variances.get(i).copied().unwrap_or(Variance::MAY_INV);
                     let cv = |f: VarianceFlag| var.mem(f);
@@ -12578,7 +12585,7 @@ fn compute_variance_rec(
                         || ((cvari(VarianceFlag::Pos) || cvari(VarianceFlag::Neg))
                             && cv(VarianceFlag::Inv));
                     if strict {
-                        compute_variance_rec(ctx, env, visited, Variance::FULL, arg, depth + 1);
+                        compute_variance_rec(ctx, env, visited, Variance::FULL, arg);
                     } else {
                         let p1 = var.inter(&vari);
                         let n1 = var.inter(&vari.conjugate());
@@ -12592,7 +12599,7 @@ fn compute_variance_rec(
                             || ((cvari(VarianceFlag::MayPos) || cvari(VarianceFlag::MayNeg))
                                 && cv(VarianceFlag::MayWeak));
                         let v2 = v1.set(VarianceFlag::MayWeak, weak);
-                        compute_variance_rec(ctx, env, visited, v2, arg, depth + 1);
+                        compute_variance_rec(ctx, env, visited, v2, arg);
                     }
                 }
             }
@@ -12605,16 +12612,16 @@ fn compute_variance_rec(
             };
             let args: Vec<TypeExprRef> = ctx.type_list(args).to_vec();
             for t in &args {
-                compute_variance_rec(ctx, env, visited, v, *t, depth + 1);
+                compute_variance_rec(ctx, env, visited, v, *t);
             }
         }
         TypeDesc::Tpoly { body, .. } => {
             let body = *body;
-            compute_variance_rec(ctx, env, visited, vari, body, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, body);
         }
         TypeDesc::Tobject { fields, .. } => {
             let fields = *fields;
-            compute_variance_rec(ctx, env, visited, vari, fields, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, fields);
         }
         TypeDesc::Tfield {
             mutability,
@@ -12632,8 +12639,8 @@ fn compute_variance_rec(
                 MutableFlag::Mutable => Variance::FULL,
                 MutableFlag::Immutable => vari,
             };
-            compute_variance_rec(ctx, env, visited, typ_vari, typ, depth + 1);
-            compute_variance_rec(ctx, env, visited, vari, rest, depth + 1);
+            compute_variance_rec(ctx, env, visited, typ_vari, typ);
+            compute_variance_rec(ctx, env, visited, vari, rest);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
@@ -12642,7 +12649,7 @@ fn compute_variance_rec(
             for (_, field) in &row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        compute_variance_rec(ctx, env, visited, vari, *ty, depth + 1);
+                        compute_variance_rec(ctx, env, visited, vari, *ty);
                     }
                     RowField::Reither { types, .. } => {
                         let upper = Variance::NULL
@@ -12651,13 +12658,13 @@ fn compute_variance_rec(
                             .set(VarianceFlag::MayWeak, true);
                         let v = vari.inter(&upper);
                         for t in types {
-                            compute_variance_rec(ctx, env, visited, v, *t, depth + 1);
+                            compute_variance_rec(ctx, env, visited, v, *t);
                         }
                     }
                     _ => {}
                 }
             }
-            compute_variance_rec(ctx, env, visited, vari, row_more, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, row_more);
         }
         // Tvar, Tnil, Tlink, Tunivar, Tsubst: no children to recurse into
         _ => {}
@@ -16444,6 +16451,35 @@ mod tests {
         assert!(!occurs(&ctx, a, b));
         assert!(occurs(&ctx, a, a));
         assert!(occurs(&ctx, a, tuple));
+    }
+
+    #[test]
+    fn variance_reaches_a_parameter_ten_thousand_constructors_deep() {
+        // `option<...option<'a => unit>...>`, 10,000 options deep: the
+        // contravariance of `'a` is found, each node entered once. The walk
+        // recurses, so it runs on a 64 MB stack, a quarter of a build
+        // worker's (rewatch/src/build/pools.rs:17, 256 MB) and an eighth of
+        // `bsc`'s compiler thread (compiler-rust/src/cli/bsc.rs:156, 512 MB).
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+                let env = crate::types::initial_env(&ctx);
+                let param = ctx.new_var(None);
+                let unit = ctx.new_constr(crate::types::predef::path_unit(), vec![]);
+                let mut ty = ctx.new_arrow_simple(param, unit);
+                for _ in 0..10_000 {
+                    ty = ctx.new_constr(crate::types::predef::path_option(), vec![ty]);
+                }
+                let mut visited = HashMap::new();
+                compute_variance_rec(&ctx, &env, &mut visited, Variance::covariant(), ty);
+                assert_eq!(visited.len(), 10_000 + 3);
+                let found = visited[&ctx.repr(param)];
+                assert!(found.mem(VarianceFlag::Neg) && !found.mem(VarianceFlag::Pos));
+            })
+            .expect("spawn")
+            .join()
+            .expect("the walk ends");
     }
 
     #[test]

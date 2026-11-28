@@ -4013,17 +4013,6 @@ fn unify_with_constraint_original_params(
     Ok(())
 }
 
-fn union_variance_rows(lhs: &[TypesVariance], rhs: &[TypesVariance]) -> Vec<TypesVariance> {
-    let len = lhs.len().max(rhs.len());
-    (0..len)
-        .map(|idx| {
-            let left = lhs.get(idx).copied().unwrap_or_else(TypesVariance::null);
-            let right = rhs.get(idx).copied().unwrap_or_else(TypesVariance::null);
-            left.union(&right)
-        })
-        .collect()
-}
-
 fn parser_variance_requirement(variance: ParserVariance) -> (bool, bool, bool) {
     let (co, cn, inj) = match variance {
         ParserVariance::Covariant => (true, false, false),
@@ -7153,72 +7142,175 @@ fn check_constraints(
     Ok(())
 }
 
-fn compute_type_variance_fixpoint(
+/// OCaml typedecl.ml:1417-1422: once the fixpoint has decided the group's
+/// immediacy, the first declaration marked `@immediate` that is not immediate
+/// is an error at its location `loc_of(index)`. Runs before the variance
+/// requirements are checked, as in OCaml.
+///
+/// Cost: one scan of each declaration's attributes.
+fn check_group_immediate_attributes(
+    decls: &[crate::types::TypeDeclaration],
+    immediacies: &[bool],
+    loc_of: impl Fn(usize) -> LocIdx,
+) -> TypeModResult<()> {
+    match decls
+        .iter()
+        .zip(immediacies)
+        .position(|(decl, &immediate)| {
+            !immediate && decl_attrs_mark_immediate(&decl.type_attributes)
+        }) {
+        Some(idx) => Err(TypeModError::BadImmediateAttribute { loc: loc_of(idx) }),
+        None => Ok(()),
+    }
+}
+
+/// The variance and the immediacy of every declaration of a type group, as
+/// `compute_type_properties_fixpoint` computes them.
+struct GroupProperties {
+    /// The variance of each parameter, one row a declaration.
+    variances: Vec<Vec<TypesVariance>>,
+    /// Whether each declaration is immediate.
+    immediacies: Vec<bool>,
+}
+
+/// OCaml `compute_properties_fixpoint` (compiler/ml/typedecl.ml:1383-1428):
+/// recompute the variance of every parameter of the group `type_ids`, joined
+/// with the previous round's, and the immediacy of every declaration, in an
+/// environment holding the previous round's values, until a round changes
+/// neither. `None` when a declaration of the group is not bound in `env`.
+///
+/// The variance starts null and the immediacy at its value in `env`, the one
+/// the translation computed with the group's placeholders, which are not
+/// immediate: that is OCaml's first round from `false`
+/// (typedecl.ml:1669-1671), so the rounds reach OCaml's fixpoint, one round
+/// sooner for a group whose immediacy changes last. Only the final values
+/// leave the loop, and a round is a function of the previous one's values, so
+/// no program sees the missing round.
+///
+/// Of the other declarations, `compute_immediacy` reads only their immediacy,
+/// through `maybe_pointer_type` on a manifest or an unboxed argument naming
+/// them (ctype.ml:4559: `not type_decl.type_immediate`, no expansion); their
+/// kinds and representations do not change between rounds. So it is monotone
+/// in the group's immediacies, and from the start `f(false)` each round turns
+/// an immediacy only from `false` to `true`: the round assigns, as OCaml does,
+/// and asserts that in debug builds.
+///
+/// Termination: a union only adds flags to a row, and a [`TypesVariance`] has
+/// seven flags; an immediacy turns at most once. A round that is not the last
+/// changes one of them, so a group of `n` declarations with `p` parameters in
+/// all ends within `7p + n + 1` rounds, whatever its size or order.
+///
+/// Cost: a round clones `env`, stores the `n` declarations and computes each
+/// one's variance and immediacy (a walk of its body); `k + 1` rounds for a
+/// group that converges after `k` changing rounds. The rows and the
+/// immediacies are allocated once and updated in place.
+fn compute_type_properties_fixpoint(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     type_ids: &[Ident],
     required: &[Vec<(bool, bool, bool)>],
-) -> Vec<Vec<TypesVariance>> {
-    let paths: Vec<Path> = type_ids.iter().map(|id| Path::pident(*id)).collect();
+) -> Option<GroupProperties> {
+    let mut fixpoint = GroupFixpoint::new(env, type_ids, required)?;
+    while fixpoint.round(ctx)? {}
+    Some(fixpoint.properties)
+}
 
-    let templates: Vec<_> = paths
-        .iter()
-        .filter_map(|path| env.lookup_type(path).ok().cloned())
-        .collect();
-    if templates.len() != type_ids.len() {
-        return vec![];
+/// The state of `compute_type_properties_fixpoint` between two rounds.
+struct GroupFixpoint<'a> {
+    env: &'a Env,
+    type_ids: &'a [Ident],
+    required: &'a [Vec<(bool, bool, bool)>],
+    paths: Vec<Path>,
+    /// The declarations as bound in `env`; a round binds copies carrying the
+    /// current properties.
+    templates: Vec<crate::types::TypeDeclaration>,
+    properties: GroupProperties,
+}
+
+impl<'a> GroupFixpoint<'a> {
+    /// The state before the first round: null variances, the immediacy of
+    /// each declaration as bound in `env`. `None` when one is not bound.
+    ///
+    /// Cost: one lookup and one copy of each declaration.
+    fn new(
+        env: &'a Env,
+        type_ids: &'a [Ident],
+        required: &'a [Vec<(bool, bool, bool)>],
+    ) -> Option<Self> {
+        let paths: Vec<Path> = type_ids.iter().map(|id| Path::pident(*id)).collect();
+        let templates = paths
+            .iter()
+            .map(|path| env.lookup_type(path).ok().cloned())
+            .collect::<Option<Vec<_>>>()?;
+        let properties = GroupProperties {
+            variances: templates
+                .iter()
+                .map(|decl| vec![TypesVariance::null(); decl.type_params.len()])
+                .collect(),
+            immediacies: templates.iter().map(|decl| decl.type_immediate).collect(),
+        };
+        Some(Self {
+            env,
+            type_ids,
+            required,
+            paths,
+            templates,
+            properties,
+        })
     }
 
-    // OCaml typedecl.ml compute_properties_fixpoint:
-    // start from null variances and monotonically grow via union.
-    let mut variances: Vec<Vec<TypesVariance>> = templates
-        .iter()
-        .map(|decl| vec![TypesVariance::null(); decl.type_params.len()])
-        .collect();
-
-    // OCaml iterates until the variances stop changing; this port caps the
-    // fixpoint at 32 rounds. Union only grows the rows, so the cap is only
-    // reached for very large recursive groups.
-    for _ in 0..32 {
-        let mut iter_env = env.clone();
-        for ((type_id, template), variance) in
-            type_ids.iter().zip(templates.iter()).zip(variances.iter())
-        {
+    /// One round of typedecl.ml:1383-1408: bind the declarations with the
+    /// current properties in a copy of `env` and recompute them all there.
+    /// Whether a property changed; `None` when a declaration just bound
+    /// cannot be found.
+    ///
+    /// Cost: one clone of `env`, and for each declaration one copy, one
+    /// binding, one variance walk of its body and one immediacy test; the
+    /// rows are updated in place.
+    fn round(&mut self, ctx: &crate::types::context::TypeContext) -> Option<bool> {
+        let properties = &mut self.properties;
+        let mut iter_env = self.env.clone();
+        for (idx, (type_id, template)) in self.type_ids.iter().zip(&self.templates).enumerate() {
             let mut decl = template.clone();
-            decl.type_variance = variance.clone();
+            decl.type_variance = properties.variances[idx].clone();
+            decl.type_immediate = properties.immediacies[idx];
             iter_env.store_type(ctx, *type_id, decl);
         }
 
-        let computed: Vec<Vec<TypesVariance>> = paths
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, path)| iter_env.lookup_type(path).ok().map(|decl| (idx, decl)))
-            .map(|(idx, decl)| {
-                crate::types::ctype::compute_variance_decl(
-                    ctx,
-                    &iter_env,
-                    decl,
-                    required.get(idx).map(Vec::as_slice).unwrap_or(&[]),
-                )
-            })
-            .collect();
-        if computed.len() != variances.len() {
-            break;
+        // Every value of this round is computed in `iter_env`, which holds
+        // the previous round's, so updating the rows in place is OCaml's
+        // `List.map2` over the old ones.
+        let mut changed = false;
+        for (idx, path) in self.paths.iter().enumerate() {
+            let decl = iter_env.lookup_type(path).ok()?;
+            let computed = crate::types::ctype::compute_variance_decl(
+                ctx,
+                &iter_env,
+                decl,
+                self.required.get(idx).map(Vec::as_slice).unwrap_or(&[]),
+            );
+            for (old, new) in properties.variances[idx].iter_mut().zip(&computed) {
+                let joined = old.union(new);
+                changed |= joined != *old;
+                *old = joined;
+            }
+            let immediate = compute_type_immediacy(
+                ctx,
+                &iter_env,
+                &decl.type_kind,
+                decl.type_manifest,
+                &decl.type_attributes,
+                decl.type_representation,
+            );
+            debug_assert!(
+                immediate || !properties.immediacies[idx],
+                "a round turned the immediacy of a group declaration from true to false"
+            );
+            changed |= immediate != properties.immediacies[idx];
+            properties.immediacies[idx] = immediate;
         }
-
-        let next_variances: Vec<Vec<TypesVariance>> = variances
-            .iter()
-            .zip(computed.iter())
-            .map(|(old, new)| union_variance_rows(old, new))
-            .collect();
-
-        if next_variances == variances {
-            break;
-        }
-        variances = next_variances;
+        Some(changed)
     }
-
-    variances
 }
 
 // ============================================================================
@@ -18832,11 +18924,6 @@ fn type_structure_item<'a>(
                     &type_attributes,
                     type_representation,
                 );
-                if decl_attrs_mark_immediate(&type_attributes) && !type_immediate {
-                    return Err(TypeModError::BadImmediateAttribute {
-                        loc: decl.ptype_loc,
-                    });
-                }
 
                 // OCaml compiler/ml/typedecl.ml:700-706 stores the source
                 // declaration's private flag in the environment declaration.
@@ -19132,17 +19219,43 @@ fn type_structure_item<'a>(
                             .collect()
                     })
                     .collect();
-                let resolved_variances = compute_type_variance_fixpoint(
+                if let Some(properties) = compute_type_properties_fixpoint(
                     ctx,
                     &new_env,
                     &type_entry_ids,
                     &required_variances,
-                );
-                if resolved_variances.len() == type_entry_ids.len() {
+                ) {
+                    check_group_immediate_attributes(
+                        &internal_decls_for_generalize,
+                        &properties.immediacies,
+                        |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+                    )?;
                     for (idx, type_id) in type_entry_ids.iter().enumerate() {
-                        let Some(variance_row) = resolved_variances.get(idx) else {
+                        let variance_row = &properties.variances[idx];
+                        let immediate = properties.immediacies[idx];
+                        if new_env
+                            .update_type_decl(*type_id, |decl| {
+                                decl.type_variance = variance_row.clone();
+                                decl.type_immediate = immediate;
+                            })
+                            .is_none()
+                        {
                             continue;
-                        };
+                        }
+
+                        if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                            typed_decl.typ_type.type_variance = variance_row.clone();
+                            typed_decl.typ_type.type_immediate = immediate;
+                        }
+                        if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                            internal_decl.type_variance = variance_row.clone();
+                            internal_decl.type_immediate = immediate;
+                        }
+                    }
+                    // typedecl.ml:1420-1427: the variance of every
+                    // declaration is checked in the environment that holds the
+                    // final row of every declaration of the group.
+                    for (idx, variance_row) in properties.variances.iter().enumerate() {
                         if !type_entry_is_synthetic_row[idx]
                             && let Some(typed_decl) = typed_tree_decls.get(idx)
                         {
@@ -19154,19 +19267,6 @@ fn type_structure_item<'a>(
                                 typed_decl,
                                 variance_row,
                             )?;
-                        }
-                        if new_env
-                            .update_type_variance(*type_id, variance_row.clone())
-                            .is_none()
-                        {
-                            continue;
-                        }
-
-                        if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                            typed_decl.typ_type.type_variance = variance_row.clone();
-                        }
-                        if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                            internal_decl.type_variance = variance_row.clone();
                         }
                     }
                 }
@@ -19198,17 +19298,43 @@ fn type_structure_item<'a>(
                             .collect()
                     })
                     .collect();
-                let resolved_variances = compute_type_variance_fixpoint(
+                if let Some(properties) = compute_type_properties_fixpoint(
                     ctx,
                     &new_env,
                     &declared_type_ids,
                     &required_variances,
-                );
-                if resolved_variances.len() == declared_type_ids.len() {
+                ) {
+                    check_group_immediate_attributes(
+                        &internal_decls_for_generalize,
+                        &properties.immediacies,
+                        |idx| decls[idx].ptype_loc,
+                    )?;
                     for (idx, type_id) in declared_type_ids.iter().enumerate() {
-                        let Some(variance_row) = resolved_variances.get(idx) else {
+                        let variance_row = &properties.variances[idx];
+                        let immediate = properties.immediacies[idx];
+                        if new_env
+                            .update_type_decl(*type_id, |decl| {
+                                decl.type_variance = variance_row.clone();
+                                decl.type_immediate = immediate;
+                            })
+                            .is_none()
+                        {
                             continue;
-                        };
+                        }
+
+                        if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                            typed_decl.typ_type.type_variance = variance_row.clone();
+                            typed_decl.typ_type.type_immediate = immediate;
+                        }
+                        if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                            internal_decl.type_variance = variance_row.clone();
+                            internal_decl.type_immediate = immediate;
+                        }
+                    }
+                    // typedecl.ml:1420-1427: the variance of every
+                    // declaration is checked in the environment that holds the
+                    // final row of every declaration of the group.
+                    for (idx, variance_row) in properties.variances.iter().enumerate() {
                         if let Some(typed_decl) = typed_tree_decls.get(idx) {
                             check_type_decl_variance_requirements(
                                 &tctx.typed,
@@ -19218,19 +19344,6 @@ fn type_structure_item<'a>(
                                 typed_decl,
                                 variance_row,
                             )?;
-                        }
-                        if new_env
-                            .update_type_variance(*type_id, variance_row.clone())
-                            .is_none()
-                        {
-                            continue;
-                        }
-
-                        if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                            typed_decl.typ_type.type_variance = variance_row.clone();
-                        }
-                        if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                            internal_decl.type_variance = variance_row.clone();
                         }
                     }
                 }
@@ -20821,11 +20934,6 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 &type_attributes,
                 type_representation,
             );
-            if decl_attrs_mark_immediate(&type_attributes) && !type_immediate {
-                return Err(TypeModError::BadImmediateAttribute {
-                    loc: decl.ptype_loc,
-                });
-            }
 
             // Keep internal declaration shape aligned with parsed signature declaration.
             let internal_decl = crate::types::TypeDeclaration {
@@ -21069,14 +21177,40 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     .collect()
             })
             .collect();
-        let resolved_variances = compute_type_variance_fixpoint(
+        if let Some(properties) = compute_type_properties_fixpoint(
             ctx,
             &variance_env,
             &type_entry_ids,
             &required_variances,
-        );
-        if resolved_variances.len() == type_entry_ids.len() {
-            for (idx, variance_row) in resolved_variances.iter().enumerate() {
+        ) {
+            check_group_immediate_attributes(
+                &internal_decls_for_generalize,
+                &properties.immediacies,
+                |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+            )?;
+            for (idx, (variance_row, &immediate)) in properties
+                .variances
+                .iter()
+                .zip(&properties.immediacies)
+                .enumerate()
+            {
+                variance_env.update_type_decl(type_entry_ids[idx], |decl| {
+                    decl.type_variance = variance_row.clone();
+                    decl.type_immediate = immediate;
+                });
+                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                    typed_decl.typ_type.type_variance = variance_row.clone();
+                    typed_decl.typ_type.type_immediate = immediate;
+                }
+                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                    internal_decl.type_variance = variance_row.clone();
+                    internal_decl.type_immediate = immediate;
+                }
+            }
+            // typedecl.ml:1420-1427: the variance of every
+            // declaration is checked in the environment that holds the
+            // final row of every declaration of the group.
+            for (idx, variance_row) in properties.variances.iter().enumerate() {
                 if !type_entry_is_synthetic_row[idx]
                     && let Some(typed_decl) = typed_tree_decls.get(idx)
                 {
@@ -21088,12 +21222,6 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         typed_decl,
                         variance_row,
                     )?;
-                }
-                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                    typed_decl.typ_type.type_variance = variance_row.clone();
-                }
-                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                    internal_decl.type_variance = variance_row.clone();
                 }
             }
         }
@@ -21125,14 +21253,40 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     .collect()
             })
             .collect();
-        let resolved_variances = compute_type_variance_fixpoint(
+        if let Some(properties) = compute_type_properties_fixpoint(
             ctx,
             &variance_env,
             &declared_type_ids,
             &required_variances,
-        );
-        if resolved_variances.len() == declared_type_ids.len() {
-            for (idx, variance_row) in resolved_variances.iter().enumerate() {
+        ) {
+            check_group_immediate_attributes(
+                &internal_decls_for_generalize,
+                &properties.immediacies,
+                |idx| decls[idx].ptype_loc,
+            )?;
+            for (idx, (variance_row, &immediate)) in properties
+                .variances
+                .iter()
+                .zip(&properties.immediacies)
+                .enumerate()
+            {
+                variance_env.update_type_decl(declared_type_ids[idx], |decl| {
+                    decl.type_variance = variance_row.clone();
+                    decl.type_immediate = immediate;
+                });
+                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                    typed_decl.typ_type.type_variance = variance_row.clone();
+                    typed_decl.typ_type.type_immediate = immediate;
+                }
+                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                    internal_decl.type_variance = variance_row.clone();
+                    internal_decl.type_immediate = immediate;
+                }
+            }
+            // typedecl.ml:1420-1427: the variance of every
+            // declaration is checked in the environment that holds the
+            // final row of every declaration of the group.
+            for (idx, variance_row) in properties.variances.iter().enumerate() {
                 if let Some(typed_decl) = typed_tree_decls.get(idx) {
                     check_type_decl_variance_requirements(
                         &tctx.typed,
@@ -21142,12 +21296,6 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         typed_decl,
                         variance_row,
                     )?;
-                }
-                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                    typed_decl.typ_type.type_variance = variance_row.clone();
-                }
-                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                    internal_decl.type_variance = variance_row.clone();
                 }
             }
         }
@@ -21462,6 +21610,76 @@ module M3: {
             n_prime_decl.md_type.ident_or_alias_path().map(|p| p.view()),
             Some(PathView::Pident(id)) if id.same(&local_n)
         ));
+    }
+
+    /// `type t<'a> = target<'a>`, or `type t<'a> = 'a` without a target.
+    fn alias_decl(
+        ctx: &TypeContext,
+        env: &Env,
+        target: Option<Ident>,
+    ) -> crate::types::decl::TypeDeclaration {
+        let param = ctx.new_generic_var(None);
+        let manifest = match target {
+            Some(id) => ctx.new_generic_constr(Path::pident(id), vec![param]),
+            None => param,
+        };
+        crate::types::decl::TypeDeclaration {
+            type_params: vec![param],
+            type_arity: 1,
+            type_manifest: Some(manifest),
+            type_variance: vec![TypesVariance::full()],
+            // What the translation computes against the group's placeholders:
+            // `'a` and the placeholder of the next link may be pointers.
+            type_immediate: false,
+            ..env.find_type("int").expect("predef int").clone()
+        }
+    }
+
+    /// The rounds `compute_type_properties_fixpoint` runs on the group `ids`
+    /// of `env`, and the variance it gives the first one.
+    fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
+        let required = vec![Vec::new(); ids.len()];
+        let mut fixpoint = GroupFixpoint::new(env, ids, &required).expect("the group is bound");
+        let mut rounds = 1;
+        while fixpoint.round(ctx).expect("the group is bound") {
+            rounds += 1;
+        }
+        (rounds, fixpoint.properties.variances[0][0])
+    }
+
+    #[test]
+    fn ten_thousand_independent_declarations_take_one_round_and_the_one_that_sees_no_change() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let ids: Vec<Ident> = (0..10_000)
+            .map(|i| ctx.create_ident(format!("t{i}")))
+            .collect();
+        for id in &ids {
+            let decl = alias_decl(&ctx, &env, None);
+            env.store_type(&ctx, *id, decl);
+        }
+        let (rounds, head) = fixpoint_rounds(&ctx, &env, &ids);
+        assert_eq!(rounds, 2);
+        assert!(head.is_covariant());
+    }
+
+    #[test]
+    fn a_chain_runs_one_round_a_link_to_its_end() {
+        // `t0<'a> = t1<'a>`, ..., `t99<'a> = 'a`: the variance of `t99`
+        // reaches `t0` after 100 rounds, the 32 rounds the loop once stopped
+        // at being far behind.
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let n = 100;
+        let ids: Vec<Ident> = (0..n).map(|i| ctx.create_ident(format!("t{i}"))).collect();
+        for (idx, id) in ids.iter().enumerate() {
+            let decl = alias_decl(&ctx, &env, ids.get(idx + 1).copied());
+            env.store_type(&ctx, *id, decl);
+        }
+        let (rounds, head) = fixpoint_rounds(&ctx, &env, &ids);
+        assert_eq!(rounds, n + 1);
+        assert!(rounds <= 7 * n + n + 1);
+        assert!(head.is_covariant());
     }
 }
 

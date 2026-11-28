@@ -1,0 +1,9 @@
+Warning number 3
+  /.../fixtures/deprecated_submodule_34_components_deep/Main.res:1:8-133
+
+  1 │ let y: Lib1.M1.M2.M3.M4.M5.M6.M7.M8.M9.M10.M11.M12.M13.M14.M15.M16.M17.X
+    │ .K1.K2.K3.K4.K5.K6.K7.K8.K9.K10.K11.K12.K13.K14.K15.K16.Sub.t = 1
+  2 │ 
+
+  deprecated: module Lib1.M1.M2.M3.M4.M5.M6.M7.M8.M9.M10.M11.M12.M13.M14.M15.M16.M17.X.K1.K2.K3.K4.K5.K6.K7.K8.K9.K10.K11.K12.K13.K14.K15.K16.Sub
+Sub is old
