@@ -5557,11 +5557,13 @@ fn can_coerce_polyvariant_to_variant(
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
 ) -> bool {
-    // OCaml compiler/ml/variant_coercion.ml:246-286 accepts only closed
+    // OCaml compiler/ml/variant_coercion.ml:232-273 accepts only closed
     // payload-free polymorphic variant rows, then compares each row label with
-    // the target variant constructor runtime representation.
+    // the target variant constructor runtime representation. A field counts
+    // only when the row holds `Rpresent None` itself (variant_coercion.ml:239):
+    // a conjunction resolved to present through its link does not.
     row.row_fields.iter().all(|(label, field)| {
-        matches!(btype::row_field_repr(ctx, field), RowField::Rpresent(None))
+        matches!(field, RowField::Rpresent(None))
             && constructors.iter().any(|constructor| {
                 variant_constructor_matches_polyvariant_label(
                     ctx,

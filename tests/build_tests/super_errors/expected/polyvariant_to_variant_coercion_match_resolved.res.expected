@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/polyvariant_to_variant_coercion_match_resolved.res[0m:[2m10:4-9[0m
+
+   8 [2m│[0m   let _ = [x, #a]
+   9 [2m│[0m   let _ = [x, #b]
+  [1;31m10[0m [2m│[0m   ([1;31mx :> t[0m)
+  11 [2m│[0m }
+  12 [2m│[0m 
+
+  Type [#a | #b] is not a subtype of t
