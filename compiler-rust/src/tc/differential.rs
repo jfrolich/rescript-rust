@@ -32,7 +32,8 @@
 //!   observable. A failed operation does not end the case: its trace (the
 //!   pairs in order, numbered with the operands) is compared, and the graph
 //!   it leaves when that does not print as the graph before it; the case
-//!   goes on and the final form is compared.
+//!   goes on and the final form is compared. A failed coercion
+//!   ([`Op::Subtype`]) still ends the case, with its two traces printed.
 //! - [`SCOPED`]: the program declares three late types `s0`, `s1`, `s2<'a>`
 //!   whose scopes are one, two and three levels above the level the case
 //!   starts at, as a type declared after the item being checked is
@@ -1416,9 +1417,11 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 let (left, right) = (operands[left as usize], operands[right as usize]);
                 let _ = write!(relations, "{index}: subtype = ");
                 // The typer's two calls (types/typecore.rs `type_coerce`).
+                let error: Option<ctype::TypeError>;
                 let clashed = match ctype::subtype(ctx, env, left, right) {
-                    Err(_) => {
+                    Err(clash) => {
                         relations.push_str("clash");
+                        error = Some(clash);
                         true
                     }
                     Ok(constraints) => {
@@ -1437,16 +1440,20 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                             old_form(ctx, base, plan.tier.names(), right, &mut seen, &mut relations);
                             relations.push(']');
                         }
-                        let forced = ctype::force_subtype(ctx, env, constraints).is_ok();
-                        relations.push_str(if forced { ", forced" } else { ", force clash" });
-                        !forced
+                        let forced = ctype::force_subtype(ctx, env, constraints);
+                        relations.push_str(if forced.is_ok() { ", forced" } else { ", force clash" });
+                        error = forced.err();
+                        error.is_some()
                     }
                 };
                 relations.push('\n');
+                if let Some(error) = error.filter(|_| explain) {
+                    old_subtype_traces(&old, plan, index, &error, &mut relations);
+                }
                 if clashed {
-                    // A coercion that clashes ends the case in every mode
-                    // (no plan with [`EXPLAIN`] has [`SUBTYPING`]); its
-                    // answer line is compared.
+                    // A coercion that clashes ends the case in every mode;
+                    // its answer line is compared, and under [`EXPLAIN`]
+                    // the traces of its error.
                     return Outcome { failed: Some(index), form: relations, unchanged: 0, changed: 0 };
                 }
             }
@@ -1586,6 +1593,40 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
         outcome.form.push_str(&old_equations(&old, &current));
     }
     outcome
+}
+
+/// O(pairs): under [`EXPLAIN`], the two traces of the error of a failed
+/// [`Op::Subtype`] (`ctype::subtype` or `ctype::force_subtype`), as
+/// `! i subtype trace` and `! i unify trace`, each pair in the form of
+/// the trace of an explained unification (`  left ~ right`, the nodes
+/// numbered across both traces): `trace`, OCaml's first component
+/// (`expand_trace env (List.rev trace0)`, compiler/ml/ctype.ml:4228, not
+/// expanded), and `trace2`, the unification's trace of the constraint
+/// that clashed without its first pair (`List.tl (List.tl trace)`,
+/// 4229; empty after a clash of the collection, `subtype_error`, 3614).
+/// An error of another kind prints as such, and differs from every
+/// trace the new side prints.
+fn old_subtype_traces(old: &Old, plan: Plan, index: usize, error: &ctype::TypeError, out: &mut String) {
+    let ctype::TypeError::Subtype { trace, trace2, .. } = error else {
+        let _ = writeln!(out, "! {index} not a Subtype error");
+        return;
+    };
+    let mut seen = OldSeen {
+        nodes: Vec::new(),
+        cells: plan.has(CELLS).then(Vec::new),
+        refs: plan.has(REFS).then(Vec::new),
+        bare_nil: false,
+    };
+    for (name, pairs) in [("subtype", trace), ("unify", trace2)] {
+        let _ = writeln!(out, "! {index} {name} trace");
+        for &(left, right) in pairs {
+            out.push_str("  ");
+            old_form(&old.ctx, old.base, plan.tier.names(), left, &mut seen, out);
+            out.push_str(" ~ ");
+            old_form(&old.ctx, old.base, plan.tier.names(), right, &mut seen, out);
+            out.push('\n');
+        }
+    }
 }
 
 /// O(constraints): the two types of each constraint the old checker
@@ -2468,6 +2509,7 @@ impl New {
                 if !collected {
                     line.push_str("clash\n");
                     self.relations.push_str(&line);
+                    self.subtype_traces();
                     return Err(());
                 }
                 let _ = write!(line, "{}", coercion.constraints.len());
@@ -2489,6 +2531,7 @@ impl New {
                 line.push_str(if forced { ", forced\n" } else { ", force clash\n" });
                 self.relations.push_str(&line);
                 if !forced {
+                    self.subtype_traces();
                     return Err(());
                 }
             }
@@ -2566,6 +2609,36 @@ impl New {
             pairs.push('\n');
         }
         (form, pairs)
+    }
+
+    /// O(pairs): under [`EXPLAIN`], after a failed [`Op::Subtype`], the
+    /// two traces as [`old_subtype_traces`] prints them:
+    /// [`Checker::subtype_trace`] (filled by `Checker::read_subtype_trace`)
+    /// and [`Checker::trace`], the unification's trace of the constraint
+    /// that clashed without its first pair (empty after a clash of the
+    /// collection, which clears it).
+    fn subtype_traces(&mut self) {
+        if !self.plan.has(EXPLAIN) {
+            return;
+        }
+        let index = self.applied;
+        let (subtype, unify) = (self.checker.subtype_trace.clone(), self.checker.trace.clone());
+        let mut seen = vec![NONE; self.checker.g.nodes.len()];
+        let mut count = 0;
+        self.cells.clear();
+        self.refs.clear();
+        let mut out = String::new();
+        for (name, pairs) in [("subtype", subtype), ("unify", unify)] {
+            let _ = writeln!(out, "! {index} {name} trace");
+            for [left, right] in pairs {
+                out.push_str("  ");
+                self.node_form(left, &mut seen, &mut count, &mut out);
+                out.push_str(" ~ ");
+                self.node_form(right, &mut seen, &mut count, &mut out);
+                out.push('\n');
+            }
+        }
+        self.relations.push_str(&out);
     }
 
     /// O(bytes): the text of a segment string.
@@ -5988,6 +6061,17 @@ mod tests {
         /// numeric tags), the constraint of the two types, where OCaml and today's checker accept the pair
         /// (`variant_is_subtype`, compiler/ml/ctype.ml:4062).
         VariantToPrimitive,
+        /// [`SUBTYPING_EXPLAINED_OLD_ESCAPE_LEVEL_DIFFERS`]: a unification
+        /// (explained, or the forcing of a coercion) clashes on a
+        /// universal variable that escapes, and the last pair of its
+        /// trace pairs it with a fresh variable: OCaml's `occur_univar` raises `Unify [(ty,
+        /// newgenvar ())]` (compiler/ml/ctype.ml:1585), a variable of the
+        /// generic level, as the new side does; TODAY's checker pairs it
+        /// with `ctx.new_var(None)` (types/ctype.rs `occur_univar`), a
+        /// variable of the current level. The OLD side departs; it is
+        /// the departure of decision 49 (CHECKER_REWRITE 8.6), which kept
+        /// [`EXPLAIN`] out of the generated cases of R3g.
+        OldEscapeLevel,
     }
 
     /// O(line): the operation index, the relation and the answer of an
@@ -6199,6 +6283,52 @@ mod tests {
                         n.get(first).copied(),
                     ),
                 }
+            }
+            SeedClass::OldEscapeLevel => {
+                // Every line that differs is the last pair of a trace, of
+                // an explained unification (`! i trace`) or of a failed
+                // forcing (`! i unify trace`): `  @u ~ &k[l]'` (old, `l`
+                // a level) against `  @u ~ &k[G]'` (new). The fresh
+                // variable is in no operand, so nothing else moves.
+                if !same_rest {
+                    return failed();
+                }
+                let Some(first) = first else {
+                    return refuse("no line differs", None, None);
+                };
+                if o.len() != n.len() {
+                    return refuse("the forms have a different number of lines", o.get(first).copied(), n.get(first).copied());
+                }
+                let split = |line: &str| -> Option<(String, String)> {
+                    let (univar, var) = line.strip_prefix("  @")?.split_once(" ~ &")?;
+                    let (mark, level) = var.strip_suffix("]'")?.split_once('[')?;
+                    (univar.chars().all(|c| c.is_ascii_digit()) && mark.chars().all(|c| c.is_ascii_digit()))
+                        .then(|| (format!("{univar} {mark}"), level.to_string()))
+                };
+                for at in first..lines {
+                    if o[at] == n[at] {
+                        continue;
+                    }
+                    let (left, right) = (Some(o[at]), Some(n[at]));
+                    let start = o[..at].iter().rposition(|line| !line.starts_with("  "));
+                    let header = start.map(|start| o[start]).filter(|line| line.starts_with("! ") && line.ends_with(" trace"));
+                    let last = o.get(at + 1).is_none_or(|line| !line.starts_with("  "));
+                    if header.is_none() || !last {
+                        return refuse("a line that differs is not the last pair of a trace", left, right);
+                    }
+                    match (split(o[at]), split(n[at])) {
+                        (Some((old_pair, old_level)), Some((new_pair, new_level)))
+                            if old_pair == new_pair && new_level == "G" && old_level.parse::<u32>().is_ok() => {}
+                        _ => {
+                            return refuse(
+                                "a line that differs is not a universal variable against a variable of a level (old) and of the generic level (new)",
+                                left,
+                                right,
+                            );
+                        }
+                    }
+                }
+                Ok(())
             }
             SeedClass::VariantToPrimitive => {
                 // The first line that differs is the answer of one
@@ -7266,6 +7396,75 @@ mod tests {
     /// outcome on both sides, the two sides the other way round, and a
     /// new side whose extra constraint is of another shape are refused.
     ///
+    /// The seeds of the plan of universal variables with [`EXPLAIN`] in
+    /// [`explained_subtyping_plan_agrees_on_generated_cases`] that differ:
+    /// [`SeedClass::OldEscapeLevel`], the OLD side departing from the
+    /// OCaml lines. The other two plans have none.
+    const SUBTYPING_EXPLAINED_OLD_ESCAPE_LEVEL_DIFFERS: [u64; 3] = [19_000_072, 24_000_100, 34_000_182];
+
+    /// The three plans of [`subtyping_plan_agrees_on_generated_cases`]
+    /// with [`EXPLAIN`] added, on the same cases: a failed coercion
+    /// ends the case on both sides with its two traces printed
+    /// ([`old_subtype_traces`], [`New::subtype_traces`]), which are
+    /// compared; a failed unification is explained and the case goes
+    /// on. The seeds that differ must be exactly those of
+    /// [`SUBTYPING_EXPLAINED_OLD_ESCAPE_LEVEL_DIFFERS`], each fitting its
+    /// class. How many failed coercions had their traces compared is
+    /// printed, not asserted.
+    ///
+    /// Reaches: R3j.
+    #[test]
+    fn explained_subtyping_plan_agrees_on_generated_cases() {
+        for (at, programs) in [(0, 100), (1, 100), (2, 50)] {
+            let with = SUBTYPING_PLANS[at] | EXPLAIN;
+            let plan = Plan::new(Tier::Full, with);
+            let (mut cases, mut traces, mut differing) = (0usize, [0usize; 2], Vec::new());
+            for seed in 1..=programs {
+                let program = compile(program_source(&mut Rng(seed), plan));
+                for sequence in 0..100 {
+                    let case_seed = seed.wrapping_mul(1_000_003).wrapping_add(sequence);
+                    let ops = operations(&mut Rng(case_seed), plan, program.values.len());
+                    match compare(case_seed, &program, plan, &ops, Fault::None) {
+                        Ok(outcome) => {
+                            cases += 1;
+                            if outcome.form.contains(" subtype trace\n") {
+                                traces[usize::from(outcome.form.contains(", force clash\n"))] += 1;
+                            }
+                        }
+                        Err(report) => differing.push((case_seed, report)),
+                    }
+                }
+            }
+            println!(
+                "plan {with:#x}: {cases} cases agree; traces compared of {} failed collections and {} failed forcings",
+                traces[0], traces[1]
+            );
+            let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
+            let listed: &[u64] = if at == 2 { &SUBTYPING_EXPLAINED_OLD_ESCAPE_LEVEL_DIFFERS } else { &[] };
+            assert_eq!(seeds, listed, "plan {with:#x}: the seeds that differ\n{}", differing.first().map_or("", |(_, report)| report.as_str()));
+            for &seed in listed {
+                let (program, ops) = case(plan, seed);
+                let (old, new) = (run_old(&program, plan, &ops), run_new(&program, plan, &ops, Fault::None));
+                fits(SeedClass::OldEscapeLevel, &old, &new)
+                    .unwrap_or_else(|reason| panic!("seed {seed} of plan {with:#x}: {reason}\n{}--\n{}", old.form, new.form));
+                assert!(fits(SeedClass::OldEscapeLevel, &new, &old).is_err());
+            }
+        }
+        // Made-up lines: the arm takes the last pair of a trace and
+        // refuses a pair before the last, a pair of another kind and
+        // the levels the other way round.
+        let outcome = |form: &str| Outcome { failed: Some(3), form: form.to_string(), unchanged: 0, changed: 0 };
+        let forcing = |pair: &str, after: &str| {
+            outcome(&format!("3: subtype = 1 [&0[0]' :> &1[0]!], force clash\n! 3 subtype trace\n  &0[0]' ~ &1[0]!\n! 3 unify trace\n{pair}\n{after}"))
+        };
+        let old = forcing("  @1 ~ &2[0]'", "");
+        assert_eq!(fits(SeedClass::OldEscapeLevel, &old, &forcing("  @1 ~ &2[G]'", "")), Ok(()));
+        let not_last = (forcing("  @1 ~ &2[0]'", "  @2 ~ @1\n"), forcing("  @1 ~ &2[G]'", "  @2 ~ @1\n"));
+        assert!(fits(SeedClass::OldEscapeLevel, &not_last.0, &not_last.1).unwrap_err().contains("not the last pair"));
+        assert!(fits(SeedClass::OldEscapeLevel, &old, &forcing("  @1 ~ &2[G]int", "")).is_err());
+        assert!(fits(SeedClass::OldEscapeLevel, &forcing("  @1 ~ &2[G]'", ""), &old).is_err());
+    }
+
     /// Reaches: R3j.
     #[test]
     fn a_listed_seed_of_subtyping_must_fit_its_class() {

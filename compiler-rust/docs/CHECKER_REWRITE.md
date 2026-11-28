@@ -9677,7 +9677,7 @@ and item 8 below). In `src/tc/differential.rs`:
 | the path found again (memq_warn, 3409-3413) | 0 | 608 | 223 | 831 |
 | the depth used up: an abbreviation not expanded at level 0 (3483-3484) | 0 | 31 | 4 | 35 |
 
-- *The classes.* One, `SeedClass::VariantToPrimitive`, named for
+- *The classes.* Two. The first, `SeedClass::VariantToPrimitive`, named for
   decision 124 and for the NEW side, which departs from OCaml there by
   design: a closed variant of constant tags coerced to `string` or
   `int` is accepted by OCaml (`variant_is_subtype`, 4062) and by
@@ -9711,6 +9711,41 @@ and item 8 below). In `src/tc/differential.rs`:
   failed to end, and no outcome differed by decisions 122, 125, 127 or
   128, nor by an item of the list below, nor by a class of the R3i
   lists.
+- *The traces of a failed coercion*, compared by
+  `explained_subtyping_plan_agrees_on_generated_cases`, which runs the
+  three plans with `EXPLAIN` added on the same cases (10,000, 10,000
+  and 5,000), in about 17 seconds of a debug build. A coercion that
+  fails ends the case on both sides. Under `EXPLAIN` its answer line is
+  followed by two traces, each pair as an explained unification prints
+  it (`  left ~ right`, nodes numbered across the two traces). The
+  first, `! i subtype trace`, is the pairs `subtype_rec` went through,
+  outermost first (`List.rev trace0`; OCaml builds it in the trace
+  argument of `subtype_rec`, 3643 on, and in `subtype_error`, 3614).
+  The second, `! i unify trace`, is the unification's trace of the
+  constraint that clashed, without its first pair (4224-4231). It is
+  empty after a failed collection. The old side reads both from the
+  error of `ctype::subtype` or `ctype::force_subtype`
+  (`TypeError::Subtype { trace, trace2 }`), the new side from
+  `Checker::subtype_trace`, which `read_subtype_trace` fills, and
+  `Checker::trace`. The test counts the cases that end in a failed
+  collection and in a failed forcing, and prints them without
+  asserting them. Plain plan: 137 and 1,409. Objects and variants: 50
+  and 1,715. Universal variables: 17 and 674. A failed unification
+  of these plans is explained, and its case goes on.
+  All cases agree but three seeds of the plan of universal variables,
+  `SUBTYPING_EXPLAINED_OLD_ESCAPE_LEVEL_DIFFERS` (19,000,072,
+  24,000,100, 34,000,182), of the second class,
+  `SeedClass::OldEscapeLevel`, named for the OLD side. A universal
+  variable escapes, and the last pair of the trace pairs it with a fresh
+  variable. OCaml makes that variable with `newgenvar ()` (generic,
+  1585), as the new side does, and today's checker with `new_var` at
+  the current level: the departure of decision 49. Seeds 19,000,072
+  and 34,000,182 show it in the trace of a forcing, 24,000,100 in that
+  of an explained unification. The smallest, seed 34,000,182, is four
+  operations: a variable `'a`, a free universal variable `'p`,
+  `GeneralizeStructure`, and `Subtype('a, 'p)`. Its one constraint
+  `'a :> 'p` forces with the pair `@1 ~ &2[0]'` (old) against
+  `@1 ~ &2[G]'` (new).
 
 **Corrections after the review of the eleventh turn** (pull request 404:
 first passes 7236251477, of the first turn, and 7237444591, of the
@@ -9784,9 +9819,11 @@ as the fourteen programs of "The scopes after an inclusion check").
    the citations of the same file in `compiler-rust/src/types` and in
    CHECKER_DEPARTURES.md. `State:` the harness of subtyping is built
    (pull request 416, "The harness of subtyping as built" above): 25,000
-   generated cases agree with today's checker, and the one class it
-   names, decision 124's coercion of a variant to a primitive, has no
-   seed among them.
+   generated cases agree with today's checker, and decision 124's
+   coercion of a variant to a primitive has no seed among them. The
+   same cases with `EXPLAIN` compare the traces of every failed
+   coercion and agree but three seeds of the old side's escape pair
+   (decision 49).
 9. Accepted: decisions 119 to 128; `#[inline]` on `TypeTable::upper`,
    `enlarge_state`, `empty_scopes`, `leave_poly`, `enter_relation`,
    `leave_relation` and `#[cold] #[inline(never)]` on the two shelf
