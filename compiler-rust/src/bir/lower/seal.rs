@@ -137,6 +137,21 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             part(js, a, head, Mode::Entered, work);
             Outcome::Replaced
         }
+        // F7 and F8: a block statement in a list is spliced into it; its
+        // statements are offered to the rules again, in order (a block of
+        // one is that statement, js_pass_flatten.ml:97-98; the others
+        // `block_items`).
+        (Kind::Block, _) => {
+            work.sealed.seal_f78 += 1;
+            work.marks.last_mut().expect("an open list").changed = true;
+            let mut statement = statement;
+            js.own(a, &mut statement);
+            let start = work.pending.len();
+            let pending = &mut work.pending;
+            js.unblock(a, statement, |inner| pending.push(Pending { statement: inner, mode }));
+            work.pending[start..].reverse();
+            Outcome::Replaced
+        }
         _ => Outcome::Final { statement, literals: mode, bodies: mode },
     }
 }
