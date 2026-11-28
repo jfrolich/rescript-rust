@@ -26655,7 +26655,7 @@ fn mark_module_lid_used(
                     md_type,
                 } => {
                     let path_name = Path::pdot(parent_name, arena.name(*idx));
-                    match submodule_declaration(env, &md_type, name, 0) {
+                    match submodule_declaration(env, &md_type, name) {
                         Some(md) => (name, path_name, std::borrow::Cow::Owned(md)),
                         None => {
                             let target = local_module_type_persistent_target(env, &md_type, 0)?;
@@ -26752,16 +26752,16 @@ fn local_module_type_persistent_target(
 
 /// The declaration of submodule `name` in the components of a local module
 /// type (`components_of_module_maker`, env.ml:1516-1578).
+///
+/// It follows module type names and aliases to the end, as the components
+/// do: an environment resolves each in finitely many steps. Cost: one lookup
+/// a name or alias followed, then one scan of the signature.
 fn submodule_declaration(
     env: &Env,
     mty: &crate::types::decl::ModuleType,
     name: &str,
-    depth: usize,
 ) -> Option<crate::types::decl::ModuleDeclaration> {
     use crate::types::decl::{ModuleType, SignatureItem};
-    if depth > 32 {
-        return None;
-    }
     match mty {
         ModuleType::MtySignature(items) => items.iter().rev().find_map(|item| match item {
             SignatureItem::SigModule(id, md, _) if id.name() == name => Some(md.clone()),
@@ -26770,12 +26770,12 @@ fn submodule_declaration(
         ModuleType::MtyIdent(path) => {
             let decl = env.lookup_modtype(path).ok()?;
             let mty = decl.mtd_type.clone()?;
-            submodule_declaration(env, &mty, name, depth + 1)
+            submodule_declaration(env, &mty, name)
         }
         ModuleType::MtyAlias(_, path) => {
             let md = env.lookup_module(path).ok()?;
             let mty = md.md_type.clone();
-            submodule_declaration(env, &mty, name, depth + 1)
+            submodule_declaration(env, &mty, name)
         }
         _ => None,
     }
