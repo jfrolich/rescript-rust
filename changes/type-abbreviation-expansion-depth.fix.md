@@ -1,1 +1,2 @@
 - Expand a type abbreviation to its end however long its chain of aliases, as OCaml does: a function or an object reached through 20 or more aliases is no longer refused, and error messages show what such a chain is defined as.
+- Unify two types however deeply nested, as OCaml does: types nested more than 2,048 constructors deep are no longer reported as incompatible.

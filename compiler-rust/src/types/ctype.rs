@@ -8465,14 +8465,13 @@ pub fn unify(
     t1: TypeExprRef,
     t2: TypeExprRef,
 ) -> TypeResult<()> {
-    // Guard against non-terminating row-unification recursion. Without this,
-    // pathological cycles can overflow the stack before producing a type error.
-    const MAX_UNIFY_RECURSION_DEPTH: usize = 2048;
+    // The depth tells the outermost call (snapshot, trace expansion) from
+    // the nested ones. Like OCaml's `unify` (ctype.ml:2227-2305) it is no
+    // bound: `unify3` links the first type to the second before it unifies
+    // their parts (ctype.ml:2330-2331), so a cycle through recursive types
+    // meets types already made equal; two types 10,000 constructors deep
+    // unify on a build worker's and bsc's stacks.
     state.recursion_depth += 1;
-    if state.recursion_depth > MAX_UNIFY_RECURSION_DEPTH {
-        state.recursion_depth -= 1;
-        return Err(TypeError::Unify(vec![]));
-    }
     // OCaml's outer `unify` (ctype.ml:2589-2594) takes a snapshot so a
     // failure can `undo_compress` before expanding the trace.
     let top_snapshot = if state.recursion_depth == 1 {
@@ -16520,6 +16519,34 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("the walk ends");
+    }
+
+    #[test]
+    fn two_types_three_thousand_constructors_deep_unify() {
+        // `option<...option<int>...>` twice, 3,000 options deep, as distinct
+        // nodes: they unify, as in OCaml, past the 2,048 levels the
+        // recursion once stopped at. On a 64 MB stack, a quarter of a build
+        // worker's.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+                let env = crate::types::initial_env(&ctx);
+                let deep = || {
+                    let mut ty = ctx.new_constr(crate::types::predef::path_int(), vec![]);
+                    for _ in 0..3_000 {
+                        ty = ctx.new_constr(crate::types::predef::path_option(), vec![ty]);
+                    }
+                    ty
+                };
+                let (left, right) = (deep(), deep());
+                let mut state = UnifyState::new();
+                state.set_env(&env);
+                assert!(unify(&ctx, &mut state, left, right).is_ok());
+            })
+            .expect("spawn")
+            .join()
+            .expect("the unification ends");
     }
 
     #[test]
