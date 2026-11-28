@@ -10618,3 +10618,111 @@ fn the_lowerings_under_tracing_at_ten_thousand() {
         assert!(large >= plain + 10_000, "{name}: {large} traced, {plain} plain");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The tests the reviews of the kernel left owed (CHECKER_REWRITE.md 8.4,
+// "The owed tests (after the twelfth turn)").
+// ---------------------------------------------------------------------------
+
+/// `{"a": int}` closed, at the current level.
+fn closed_object(c: &mut Checker) -> Ty {
+    let (int, nil) = (constr(c, INT, &[]), nil_at(c, 2));
+    obj(c, &[("a", false, int)], nil).0
+}
+
+/// Reaches the parameter loop of the arrow arm of `enlarge_visit` and
+/// the parameter loop of the arrow rebuild of `enlarge_leave`, as
+/// `build_subtype` maps the parameters of a `Tarrow` (compiler/ml/
+/// ctype.ml:3438-3454): an arrow of n closed objects as the one
+/// parameter of an outer arrow, a positive position, where each object
+/// is enlarged and both arrows are rebuilt.
+#[test]
+fn enlarging_an_arrow_of_ten_thousand_parameters() {
+    let run = |n: u32| -> u64 {
+        let mut c = checker(Mode::Success);
+        let objects: Vec<Ty> = (0..n).map(|_| closed_object(&mut c)).collect();
+        let unit = constr(&mut c, UNIT, &[]);
+        let inner = arrow(&mut c, &objects, unit);
+        let outer = arrow(&mut c, &[inner], unit);
+        let mut result = outer;
+        let count = steps::scope(|| result = c.enlarge_type(outer).0);
+        assert_ne!(result, outer);
+        let result = c.g.repr(result);
+        let node = c.g.nodes[result.0 as usize];
+        assert_eq!((node.tag(), node.arity()), (ARROW, 1));
+        let rebuilt = c.g.repr(c.g.params[node.b as usize].ty);
+        assert_ne!(rebuilt, inner);
+        assert_eq!(c.g.nodes[rebuilt.0 as usize].arity(), n);
+        assert!(c.enlarging.is_empty() && c.enlarged.is_empty());
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
+
+/// Reaches the slot copy of `enlarge_leave` for a tuple and for a
+/// constructor, as `build_subtype` maps the members of a `Ttuple` and
+/// the covariant arguments of a `Tconstr` once each (compiler/ml/
+/// ctype.ml:3455-3464, 3472-3500): a tuple of n closed objects, and a
+/// constructor of n covariant parameters whose arguments are closed
+/// objects.
+#[test]
+fn enlarging_a_tuple_copies_its_slots_once() {
+    use super::expand::MAY_POS;
+    let run = |n: u32| -> [u64; 2] {
+        let mut c = checker(Mode::Success);
+        let objects: Vec<Ty> = (0..n).map(|_| closed_object(&mut c)).collect();
+        let wide = tuple(&mut c, &objects);
+        let mut result = wide;
+        let tuple_steps = steps::scope(|| result = c.enlarge_type(wide).0);
+        let result = c.g.repr(result);
+        let node = c.g.nodes[result.0 as usize];
+        assert_eq!((node.tag(), node.arity()), (TUPLE, n));
+        for i in 0..n {
+            assert_ne!(c.g.repr(c.g.lists[(node.b + i) as usize]), objects[i as usize]);
+        }
+        let co = declared(&mut c, &vec![MAY_POS; n as usize]);
+        let objects: Vec<Ty> = (0..n).map(|_| closed_object(&mut c)).collect();
+        let applied = constr(&mut c, co, &objects);
+        let mut result = applied;
+        let constr_steps = steps::scope(|| result = c.enlarge_type(applied).0);
+        let result = c.g.repr(result);
+        let node = c.g.nodes[result.0 as usize];
+        assert_eq!((node.tag(), node.arity(), node.a), (CONSTR, n, co));
+        for i in 0..n {
+            assert_ne!(c.g.repr(c.g.lists[(node.b + 1 + i) as usize]), objects[i as usize]);
+        }
+        [tuple_steps, constr_steps]
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    for (at, (s, l)) in small.iter().zip(large).enumerate() {
+        assert!(l <= 11 * s, "shape {at}: {s} steps at 1,000, {l} at 10,000");
+        assert!(*s >= 1_000, "shape {at} is vacuous: {s}");
+    }
+}
+
+/// Reaches the loop of trial unifications of `subtype_package`: two
+/// packages of different paths unify their n pairs of arguments inside
+/// one snapshot, ask the inclusion check, and backtrack, keeping the n
+/// pairs as constraints (compiler/ml/ctype.ml:4086-4098).
+#[test]
+fn a_trial_of_two_packages_unifies_ten_thousand_pairs() {
+    let run = |n: u32| -> u64 {
+        let mut c = relating(Mode::Success, Runs::Nothing);
+        let vars: Vec<Ty> = (0..n).map(|_| var(&mut c)).collect();
+        let ints: Vec<Ty> = (0..n).map(|_| constr(&mut c, INT, &[])).collect();
+        let (left, right) = (package_at(&mut c, 2, 7, 0, &vars), package_at(&mut c, 2, 8, 0, &ints));
+        let mut out = Coercion::default();
+        let count = steps::scope(|| c.subtype(left, right, &mut out).unwrap());
+        assert_subtype_left(&c, &out);
+        assert_eq!(out.constraints.len(), n as usize);
+        for &v in &vars {
+            assert_eq!(c.g.repr(v), v, "the trial is restored");
+        }
+        count
+    };
+    let (small, large) = (run(1_000), run(10_000));
+    assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "vacuous: {small}");
+}
