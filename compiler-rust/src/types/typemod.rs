@@ -19220,18 +19220,6 @@ fn type_structure_item<'a>(
                     for (idx, type_id) in type_entry_ids.iter().enumerate() {
                         let variance_row = &properties.variances[idx];
                         let immediate = properties.immediacies[idx];
-                        if !type_entry_is_synthetic_row[idx]
-                            && let Some(typed_decl) = typed_tree_decls.get(idx)
-                        {
-                            check_type_decl_variance_requirements(
-                                &tctx.typed,
-                                ctx,
-                                &new_env,
-                                &decls[type_entry_parser_indices[idx]],
-                                typed_decl,
-                                variance_row,
-                            )?;
-                        }
                         if new_env
                             .update_type_decl(*type_id, |decl| {
                                 decl.type_variance = variance_row.clone();
@@ -19249,6 +19237,23 @@ fn type_structure_item<'a>(
                         if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
                             internal_decl.type_variance = variance_row.clone();
                             internal_decl.type_immediate = immediate;
+                        }
+                    }
+                    // typedecl.ml:1420-1427: the variance of every
+                    // declaration is checked in the environment that holds the
+                    // final row of every declaration of the group.
+                    for (idx, variance_row) in properties.variances.iter().enumerate() {
+                        if !type_entry_is_synthetic_row[idx]
+                            && let Some(typed_decl) = typed_tree_decls.get(idx)
+                        {
+                            check_type_decl_variance_requirements(
+                                &tctx.typed,
+                                ctx,
+                                &new_env,
+                                &decls[type_entry_parser_indices[idx]],
+                                typed_decl,
+                                variance_row,
+                            )?;
                         }
                     }
                 }
@@ -19294,16 +19299,6 @@ fn type_structure_item<'a>(
                     for (idx, type_id) in declared_type_ids.iter().enumerate() {
                         let variance_row = &properties.variances[idx];
                         let immediate = properties.immediacies[idx];
-                        if let Some(typed_decl) = typed_tree_decls.get(idx) {
-                            check_type_decl_variance_requirements(
-                                &tctx.typed,
-                                ctx,
-                                &new_env,
-                                &decls[idx],
-                                typed_decl,
-                                variance_row,
-                            )?;
-                        }
                         if new_env
                             .update_type_decl(*type_id, |decl| {
                                 decl.type_variance = variance_row.clone();
@@ -19321,6 +19316,21 @@ fn type_structure_item<'a>(
                         if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
                             internal_decl.type_variance = variance_row.clone();
                             internal_decl.type_immediate = immediate;
+                        }
+                    }
+                    // typedecl.ml:1420-1427: the variance of every
+                    // declaration is checked in the environment that holds the
+                    // final row of every declaration of the group.
+                    for (idx, variance_row) in properties.variances.iter().enumerate() {
+                        if let Some(typed_decl) = typed_tree_decls.get(idx) {
+                            check_type_decl_variance_requirements(
+                                &tctx.typed,
+                                ctx,
+                                &new_env,
+                                &decls[idx],
+                                typed_decl,
+                                variance_row,
+                            )?;
                         }
                     }
                 }
@@ -21171,6 +21181,23 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 .zip(&properties.immediacies)
                 .enumerate()
             {
+                variance_env.update_type_decl(type_entry_ids[idx], |decl| {
+                    decl.type_variance = variance_row.clone();
+                    decl.type_immediate = immediate;
+                });
+                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                    typed_decl.typ_type.type_variance = variance_row.clone();
+                    typed_decl.typ_type.type_immediate = immediate;
+                }
+                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                    internal_decl.type_variance = variance_row.clone();
+                    internal_decl.type_immediate = immediate;
+                }
+            }
+            // typedecl.ml:1420-1427: the variance of every
+            // declaration is checked in the environment that holds the
+            // final row of every declaration of the group.
+            for (idx, variance_row) in properties.variances.iter().enumerate() {
                 if !type_entry_is_synthetic_row[idx]
                     && let Some(typed_decl) = typed_tree_decls.get(idx)
                 {
@@ -21182,14 +21209,6 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         typed_decl,
                         variance_row,
                     )?;
-                }
-                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                    typed_decl.typ_type.type_variance = variance_row.clone();
-                    typed_decl.typ_type.type_immediate = immediate;
-                }
-                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                    internal_decl.type_variance = variance_row.clone();
-                    internal_decl.type_immediate = immediate;
                 }
             }
         }
@@ -21238,6 +21257,23 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 .zip(&properties.immediacies)
                 .enumerate()
             {
+                variance_env.update_type_decl(declared_type_ids[idx], |decl| {
+                    decl.type_variance = variance_row.clone();
+                    decl.type_immediate = immediate;
+                });
+                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
+                    typed_decl.typ_type.type_variance = variance_row.clone();
+                    typed_decl.typ_type.type_immediate = immediate;
+                }
+                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
+                    internal_decl.type_variance = variance_row.clone();
+                    internal_decl.type_immediate = immediate;
+                }
+            }
+            // typedecl.ml:1420-1427: the variance of every
+            // declaration is checked in the environment that holds the
+            // final row of every declaration of the group.
+            for (idx, variance_row) in properties.variances.iter().enumerate() {
                 if let Some(typed_decl) = typed_tree_decls.get(idx) {
                     check_type_decl_variance_requirements(
                         &tctx.typed,
@@ -21247,14 +21283,6 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         typed_decl,
                         variance_row,
                     )?;
-                }
-                if let Some(typed_decl) = typed_tree_decls.get_mut(idx) {
-                    typed_decl.typ_type.type_variance = variance_row.clone();
-                    typed_decl.typ_type.type_immediate = immediate;
-                }
-                if let Some(internal_decl) = internal_decls_for_generalize.get_mut(idx) {
-                    internal_decl.type_variance = variance_row.clone();
-                    internal_decl.type_immediate = immediate;
                 }
             }
         }
