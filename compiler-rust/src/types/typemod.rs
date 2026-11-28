@@ -7880,15 +7880,19 @@ fn alias_of_module_type(
     }
 }
 
+/// Reports a module path that names a recursive module still bound to its
+/// placeholder, at `loc`. One call walks the path once, one environment
+/// lookup per component.
 fn check_recursive_module_reference_lid(
-    lid: &Located<LidentIdx>,
+    lid: LidentIdx,
+    loc: LocIdx,
     arena: &ParseArena,
     env: &Env,
 ) -> TypeModResult<()> {
-    let longident = arena.get_longident(lid.txt);
+    let longident = arena.get_longident(lid);
     if module_lid_references_recursive_placeholder(longident, arena, env) {
         Err(TypeModError::CoreError(
-            TypeCoreError::IllegalReferenceToRecursiveModule { loc: lid.loc },
+            TypeCoreError::IllegalReferenceToRecursiveModule { loc },
         ))
     } else {
         Ok(())
@@ -12540,7 +12544,11 @@ fn translate_module_type_to_decl_with_typed_hint<'a>(
             }
         }
         PMtyDesc::Pmty_alias(lid) => {
-            check_recursive_module_reference_lid(lid, arena, env)?;
+            // `approx_modtype` and `transl_modtype` report at the module
+            // type's location (compiler/ml/typemod.ml:504, :738), which the
+            // parser leaves at the default for `module M = P`
+            // (compiler/syntax/src/res_core.ml:7228).
+            check_recursive_module_reference_lid(lid.txt, mty.pmty_loc, arena, env)?;
             let longident = tctx.resolve_lid(lid.txt).clone();
             crate::types::typecore::mark_open_lid_use(
                 tctx.type_ctx,
@@ -12760,6 +12768,16 @@ fn approx_modtype_rec<'a>(
                     items.push(SigItem::SigModtype(id, mtd));
                 }
                 PSigDesc::Psig_open(od) => {
+                    // `approx_sig` types the open (compiler/ml/typemod.ml:564-565),
+                    // whose `Typetexp.lookup_module` reports a recursive
+                    // module still bound to its placeholder at the opened
+                    // path (compiler/ml/typemod.ml:92, compiler/ml/typetexp.ml:95-96).
+                    check_recursive_module_reference_lid(
+                        od.popen_lid.txt,
+                        od.popen_lid.loc,
+                        arena,
+                        &sig_env,
+                    )?;
                     let open_lid = arena.get_longident(od.popen_lid.txt);
                     crate::types::typecore::mark_open_lid_use(
                         tctx.type_ctx,
@@ -12828,7 +12846,11 @@ fn approx_modtype_rec<'a>(
             Ok(DeclMty::MtyIdent(path))
         }
         PMtyDesc::Pmty_alias(lid) => {
-            check_recursive_module_reference_lid(lid, arena, env)?;
+            // `approx_modtype` and `transl_modtype` report at the module
+            // type's location (compiler/ml/typemod.ml:504, :738), which the
+            // parser leaves at the default for `module M = P`
+            // (compiler/syntax/src/res_core.ml:7228).
+            check_recursive_module_reference_lid(lid.txt, mty.pmty_loc, arena, env)?;
             let longident = tctx.resolve_lid(lid.txt).clone();
             crate::types::typecore::mark_open_lid_use(
                 tctx.type_ctx,
@@ -16061,7 +16083,11 @@ fn transl_modtype<'a>(
             TMtyDesc::Tmty_typeof(tctx.typed.push_module_expr(typed_me))
         }
         PMtyDesc::Pmty_alias(lid) => {
-            check_recursive_module_reference_lid(lid, arena, env)?;
+            // `approx_modtype` and `transl_modtype` report at the module
+            // type's location (compiler/ml/typemod.ml:504, :738), which the
+            // parser leaves at the default for `module M = P`
+            // (compiler/syntax/src/res_core.ml:7228).
+            check_recursive_module_reference_lid(lid.txt, smty.pmty_loc, arena, env)?;
             let longident = tctx.resolve_lid(lid.txt).clone();
             crate::types::typecore::mark_open_lid_use(
                 tctx.type_ctx,
