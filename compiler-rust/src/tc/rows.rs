@@ -292,6 +292,15 @@ pub enum Completion {
 /// it over its module types; the tests of R3p supply one built by hand.
 /// Three questions and no state the kernel reads: the names of a package
 /// are ordered by `Longident.cmp`, which is on the declarations' side.
+///
+/// Every method takes `&self`: the supplier is one shared handle
+/// ([`Checker::packages`]) and a walk it starts on the checker it is
+/// handed asks the SAME supplier about the packages it meets, as every
+/// `unify_package` of OCaml reads the one `!package_subtype`
+/// (compiler/ml/ctype.ml:2115, 2178-2179). State of its own goes behind
+/// a `Cell` or `RefCell` that is not held across a call into the
+/// checker. The nesting of such calls is bounded by the supplier alone
+/// (CHECKER_REWRITE 8.6, decision 129).
 pub trait PackageDecls {
     /// `Longident.cmp` (compiler/ml/longident.ml:17-28) of two names of
     /// package rows. A name is a POSITION in the pool that
@@ -303,14 +312,14 @@ pub trait PackageDecls {
     /// type name `name`, as [`Completion`]; an instance is made in `c` at
     /// `level`. Called once per name one package lists and the other
     /// does not.
-    fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
+    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
     /// For two packages of different paths, after their completed lists
     /// are unified: `eq_package_path env p1 p2 || (!package_subtype env p1
     /// n1 tl1 p2 n2 tl2 && !package_subtype env p2 n2 tl2 p1 n1 tl1)`
     /// (ctype.ml:2175-2180), without the `Path.same` the kernel has
     /// already tested. `left` and `right` are the two descriptors; the
     /// arguments are their slots.
-    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool;
+    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool;
     /// `eq_package_path env p1 p2` (compiler/ml/ctype.ml:2110-2112) for
     /// two `PackageRow::path` that are not one index: whether the two
     /// module type paths are one after `normalize_package_path`.
@@ -318,12 +327,12 @@ pub trait PackageDecls {
     /// (R3j)
     fn same_path(&self, left: u32, right: u32) -> bool;
     /// `!package_subtype env p1 nl1 tl1 p2 nl2 tl2`
-    /// (compiler/ml/ctype.ml:4089; typemod.ml:1224-1238): whether the
+    /// (compiler/ml/ctype.ml:4092; typemod.ml:1224-1238): whether the
     /// module type of the left package is included in the right one's,
     /// in that ONE direction, after the completed lists were unified
     /// under a speculation the caller restores. `left` and `right` are
     /// the two descriptors. (R3j)
-    fn subtype(&mut self, c: &mut Checker, left: Node, right: Node) -> bool;
+    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool;
 }
 
 /// One equation of pattern mode in force (`Env.add_local_constraint`,
@@ -763,7 +772,9 @@ impl Checker {
     ///    ([`Checker::build_field`]), a field only on the right on the one
     ///    built at `l2`, and a name on both sides pushes a
     ///    [`FrameKind::Field`] frame (`left`, `right` the two field nodes,
-    ///    `extra` bit 0 `open1`, bit 1 `open2`). Walking backwards builds
+    ///    `extra` bit 0 `open1`, bit 1 `open2`; under tracing, after step
+    ///    3, the bits above hold `va`'s handle plus one, for the lowering
+    ///    of ctype.ml:2486: decision 131). Walking backwards builds
     ///    each list in name order (`List.fold_right`, ctype.ml:325-328) and
     ///    leaves the common fields to be popped in name order.
     /// 5. Push the pair `(rest1, built at l2)`, then the pair `(built at
@@ -774,7 +785,9 @@ impl Checker {
     /// Cost: the two flattenings, one step per merge step, one node and
     /// two list slots per field a side lacks, one 16-byte frame per common
     /// field, two pair frames; no descriptor row is made or written
-    /// (CHECKER_REWRITE 8.6, decision 27). `extras.fields` is cleared
+    /// (CHECKER_REWRITE 8.6, decision 27). One load of `Checker::gadt` a
+    /// call; under tracing one more step and one store a common field
+    /// (decision 131). `extras.fields` is cleared
     /// before it returns. (R3e)
     pub fn unify_fields(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
         // 1. Flatten, left first; the scratch is taken so that
@@ -845,6 +858,19 @@ impl Checker {
         let miss1 = n1 - common;
         let miss2 = fields.len() - n1 - common;
         let va = self.make_rowvar(l1.min(l2), miss2 == 0, rest1, miss1 == 0, rest2);
+        // `if !(trace_gadt_instances ()) then update_level !env va.level
+        // f1.f_typ` (ctype.ml:2486): under tracing each common field's
+        // frame carries `va`, whose level is read when the field is
+        // popped. One load of `gadt` a call; the frames are the last
+        // `common` pushed. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            let first = self.frames.len() - common;
+            for frame in &mut self.frames[first..] {
+                #[cfg(test)]
+                super::steps::tick();
+                frame.extra |= (va.0 + 1) << 2;
+            }
+        }
         // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478), after
         // `make_rowvar` may have named the right rest.
         if self.g.mode == Mode::Explain {
@@ -940,7 +966,11 @@ impl Checker {
     /// the two field nodes with the frame's `open1`, `open2`; its clash has
     /// no pair (`Err([NONE, NONE])`: `raise (Unify [])` outside the `try`).
     /// Then, in `Mode::Explain`, a [`FrameKind::FieldEnd`] frame with the
-    /// two field nodes, which stays below whatever the types push; then
+    /// two field nodes, which stays below whatever the types push; then,
+    /// when the frame carries the row variable (`extra` above 3: tracing
+    /// was on in [`Checker::unify_fields`]), the left type is lowered to
+    /// that variable's level (`Checker::lower_traced_field`,
+    /// ctype.ml:2486; one compare of `extra` otherwise); then
     /// the two types (slot 0 of each node), as `run_frames` treats a pair:
     /// their representatives, nothing when they are one node, else
     /// [`Checker::unify_pair`], whose clash is `Err([left, right])`.
@@ -959,10 +989,15 @@ impl Checker {
                 ..frame
             });
         }
+        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
+        // Under tracing the frame carries the row variable (bits 2 and
+        // up, plus one): one compare of the `extra` already loaded.
+        if frame.extra > 3 {
+            self.lower_traced_field(Ty((frame.extra >> 2) - 1), self.g.lists[n1.b as usize])?;
+        }
         // The pair of the two types goes on the stack and `run_frames` pops
         // it next: the representatives, nothing when they are one node,
         // else `unify_pair`, whose one call site stays in `run_frames`.
-        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
         self.frames.push(Frame {
             left: self.g.lists[n1.b as usize],
             right: self.g.lists[n2.b as usize],
@@ -970,6 +1005,31 @@ impl Checker {
             extra: 0,
         });
         Ok(())
+    }
+
+    /// `if !(trace_gadt_instances ()) then update_level !env va.level
+    /// f1.f_typ` (compiler/ml/ctype.ml:2486), inside the `try` of the
+    /// field: the left field's type `ty` is lowered to the level the
+    /// node `va` has NOW (`va.level` is read off the node itself, link
+    /// or not, after the two rests were unified: a link keeps the level
+    /// it had). A clash has no pair of the two types (it is not raised
+    /// by their `unify`): in `Mode::Explain` the trace holds the
+    /// escaping node and a variable ([`Checker::lower`]) and the
+    /// `FieldEnd` frame below gives the pair of the two fields. Reached
+    /// only under tracing. O(1) plus [`Checker::lower`]. Cold.
+    /// (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_field(&mut self, va: Ty, ty: Ty) -> Result<(), [Ty; 2]> {
+        let level = self.g.nodes[va.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let root = self.g.repr(ty);
+        if self.g.nodes[root.0 as usize].level <= level {
+            return Ok(());
+        }
+        self.lower(root, level).map_err(|Clash| [Ty(NONE), Ty(NONE)])
     }
 
     /// `unify_mutability ~open1 ~open2 f1 f2` (compiler/ml/ctype.ml:
@@ -1590,9 +1650,9 @@ impl Checker {
                 self.frames.push(Frame { left: rm1, right: rm2, kind: FrameKind::Fields, extra });
             }
             // 8. `set_more row2 r1; set_more row1 r2`.
-            self.set_more(row2, rm2, fixed2, r1, more, closed, name, false)
+            self.set_more(row2, right, rm2, fixed2, r1, more, closed, name, false)
                 .and_then(|pair2| {
-                    let pair1 = self.set_more(row1, rm1, fixed1, r2, more, closed, name, true)?;
+                    let pair1 = self.set_more(row1, left, rm1, fixed1, r2, more, closed, name, true)?;
                     Ok(pair2.or(pair1))
                 })
         };
@@ -1926,7 +1986,9 @@ impl Checker {
 
     /// `set_more row rest` (compiler/ml/ctype.ml:2593-2615). `rest` is
     /// `extras.row_scratch[rest]`, the fields the other row has and `row`
-    /// lacks; `row` is the `VariantRow` of the row that gains them, `rm`
+    /// lacks; `row` is the `VariantRow` of the row that gains them, `top`
+    /// the descriptor of its outermost node (for the lowering under
+    /// tracing between steps 2 and 3, `Checker::lower_traced_row`), `rm`
     /// its `more`, `fixed` its [`Checker::row_is_fixed`]; `more`, `closed`
     /// and `name` (a `VariantRow` whose `name` and `name_arguments` are
     /// the chosen row's, with `home` the list index those arguments are
@@ -1969,11 +2031,13 @@ impl Checker {
     /// row (12 bytes), one `VariantRow` (28), one `RowFieldRow` (20) per
     /// field left, and one slot per present type, per `Either` field, for
     /// `more` and per argument of the name. Nothing for a fixed row. One
-    /// step a field of `rest`. (R3f)
+    /// step a field of `rest`. One load of `Checker::gadt` a call; under
+    /// tracing one more node and the lowering (decision 131). (R3f)
     #[allow(clippy::too_many_arguments)]
     pub fn set_more(
         &mut self,
         row: VariantRow,
+        top: Node,
         rm: Ty,
         fixed: bool,
         rest: std::ops::Range<usize>,
@@ -2014,7 +2078,13 @@ impl Checker {
             }
             return Err(Clash);
         }
-        // 3. A fixed row (ctype.ml:2605-2608).
+        // `if !(trace_gadt_instances ()) then update_level !env rm.level
+        // (newgenty (Tvariant row))` (ctype.ml:2606-2607): one load of
+        // `gadt` a call. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            self.lower_traced_row(top, rm)?;
+        }
+        // 3. A fixed row (ctype.ml:2608-2611).
         if fixed {
             if more == rm {
                 return Ok(None);
@@ -2034,6 +2104,31 @@ impl Checker {
         }
         self.g.link(rm, ty);
         Ok(None)
+    }
+
+    /// `if !(trace_gadt_instances ()) then update_level !env rm.level
+    /// (newgenty (Tvariant row))` (compiler/ml/ctype.ml:2606-2607): the
+    /// whole row a `set_more` is about to extend is lowered to the level
+    /// of its own row variable `rm`, through a NEW node at the generic
+    /// level, so the row's own node keeps its level and its name
+    /// (`update_level` writes the node it is given: `set_level`, and
+    /// `ty.desc <- Tvariant {row with row_name = None}`, ctype.ml:
+    /// 615-623). The new node is `top`, the descriptor of the row's
+    /// outermost node, at the generic level: it shares the descriptor
+    /// row and the slots, so its children are the row's (the types of
+    /// its tags as their references read now, the arguments of its name,
+    /// `rm`), and nothing holds it afterwards. A clash is
+    /// [`Checker::lower`]'s. Reached only under tracing. One node of 16
+    /// bytes plus the walk. Cold. (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_row(&mut self, top: Node, rm: Ty) -> Result<(), Clash> {
+        let level = self.g.nodes[rm.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let ty = self.g.push(Node { level: GENERIC, ..top });
+        self.lower(ty, level)
     }
 
     /// `set_row_field e v` (compiler/ml/btype.ml:742-744) for a `v` that is
@@ -3679,8 +3774,10 @@ impl Checker {
     /// reversed in place, so that they are popped in name order
     /// (`unify_list`, ctype.ml:2175). A clash during the merge cuts
     /// `frames` and `saved` back to where they were: nothing stays
-    /// pushed. The supplier is taken out of [`Checker::packages`] for the
-    /// calls and put back, also on a clash. Pattern mode (`List.iter
+    /// pushed. The supplier is a clone of the handle in
+    /// [`Checker::packages`] (one non-atomic increment a call), which
+    /// stays in place: a walk the supplier starts finds it (decision
+    /// 129). Pattern mode (`List.iter
     /// (reify env) (tl1 @ tl2)`) is R3h's. O(names of both), one step a
     /// name; no allocation beyond the frames. Cold and not inlined, as its
     /// `todo!` was: packages are rare, and inlined it moves the code of
@@ -3693,7 +3790,7 @@ impl Checker {
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let (base, saved_base) = (self.frames.len(), self.saved.len());
@@ -3704,8 +3801,7 @@ impl Checker {
             kind: FrameKind::PackageEnd,
             extra: saved_base as u32,
         });
-        let merged = self.merge_packages(&mut *decls, left, right);
-        self.packages = Some(decls);
+        let merged = self.merge_packages(&*decls, left, right);
         if merged.is_err() {
             self.frames.truncate(base);
             self.saved.truncate(saved_base);
@@ -3723,7 +3819,7 @@ impl Checker {
     /// allocation beyond the frames.
     fn merge_packages(
         &mut self,
-        decls: &mut dyn PackageDecls,
+        decls: &dyn PackageDecls,
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
@@ -3791,7 +3887,8 @@ impl Checker {
     /// Otherwise [`PackageDecls::compatible`] with the left descriptor
     /// (`saved[frame.extra]`) and the right node's; `false` is a clash
     /// with no pair of its own. `saved` is cut back to the frame's
-    /// `extra`. O(1) plus the supplier. Cold and not inlined, like
+    /// `extra`. O(1) plus the supplier, which is a clone of the handle
+    /// (decision 129). Cold and not inlined, like
     /// [`Checker::unify_package`]. (R3p)
     #[cold]
     #[inline(never)]
@@ -3802,11 +3899,10 @@ impl Checker {
         if self.package_row(left).path == self.package_row(right).path {
             return Ok(());
         }
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let compatible = decls.compatible(self, left, right);
-        self.packages = Some(decls);
         if compatible { Ok(()) } else { Err(Clash) }
     }
 

@@ -2653,8 +2653,9 @@ impl Checker {
     /// [`super::rows::PackageDecls::same_path`]: one speculation, each
     /// pair of the frames unified in name order,
     /// [`super::rows::PackageDecls::subtype`], and
-    /// [`Checker::restore`] on either answer. The supplier is taken out
-    /// of `Checker::packages` for the calls and put back.
+    /// [`Checker::restore`] on either answer. The supplier is a clone
+    /// of the handle in `Checker::packages`, which stays in place for
+    /// the walks the supplier starts (decision 129).
     ///
     /// The scopes (CHECKER_REWRITE 8.6, decision 127). The `unify` of
     /// the trial is the typer's, which empties the list of scopes
@@ -2684,7 +2685,7 @@ impl Checker {
     #[inline(never)]
     fn subtype_package(&mut self, out: &mut Coercion, [t1, t2]: [Ty; 2], d1: Node, d2: Node, link: u32) {
         use super::rows::Completion;
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             self.constrain(out, link, t1, t2);
             return;
         };
@@ -2743,7 +2744,6 @@ impl Checker {
             self.trace.truncate(trace);
             self.restore(token);
         }
-        self.packages = Some(decls);
         if ok {
             // `cstrs' @ cstrs`, made before the trial (4083): under the
             // `out.held` the arm found.
