@@ -1,0 +1,1 @@
+- Checker rewrite: the citations of ctype.ml in the new checker and its design document follow the file as it is after an upstream merge moved its lines.

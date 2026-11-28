@@ -42,15 +42,15 @@ pub struct Constraint {
 /// passed down the walk by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relation {
-    /// `moregen inst_nongen` (compiler/ml/ctype.ml:2925-2991).
+    /// `moregen inst_nongen` (compiler/ml/ctype.ml:2921-2987).
     Moregen { inst_nongen: bool },
-    /// `eqtype rename` (compiler/ml/ctype.ml:3200-3274).
+    /// `eqtype rename` (compiler/ml/ctype.ml:3196-3270).
     Equal { rename: bool },
 }
 
 /// One row of [`Checker::renaming`], indexed by a node: 12 bytes. The
 /// substitution of `eqtype` (`subst`, a list of pairs searched with
-/// `List.assq` and `List.exists`, compiler/ml/ctype.ml:3209-3215) as a
+/// `List.assq` and `List.exists`, compiler/ml/ctype.ml:3205-3211) as a
 /// dense table: `partner` is what the node is renamed to when `left` is
 /// the live generation; `right` is the live generation when some node is
 /// renamed to this one.
@@ -62,7 +62,7 @@ pub struct Renamed {
     pub right: u32,
 }
 
-/// `may_instantiate inst_nongen t1` (compiler/ml/ctype.ml:2921-2923):
+/// `may_instantiate inst_nongen t1` (compiler/ml/ctype.ml:2917-2919):
 ///
 /// ```text
 /// let may_instantiate inst_nongen t1 =
@@ -78,7 +78,7 @@ pub fn may_instantiate(inst_nongen: bool, level: u32) -> bool {
 
 /// O(1): the ordered key of a pair in [`Checker::related`]
 /// (`Type_pairs` hashes and compares the pair as it is given,
-/// compiler/ml/ctype.ml:2941, 3225).
+/// compiler/ml/ctype.ml:2937, 3221).
 #[inline]
 fn ordered(left: Ty, right: Ty) -> u64 {
     u64::from(left.0) << 32 | u64::from(right.0)
@@ -86,7 +86,7 @@ fn ordered(left: Ty, right: Ty) -> u64 {
 
 impl Checker {
     /// `moregeneral env inst_nongen pat_sch subj_sch`
-    /// (compiler/ml/ctype.ml:3104-3124): whether the scheme `pattern` is at
+    /// (compiler/ml/ctype.ml:3100-3120): whether the scheme `pattern` is at
     /// least as general as the scheme `subject`, both nodes of the graph.
     ///
     /// 1. The level is saved. At level `GENERIC - 1`: [`Checker::copy`] of
@@ -95,7 +95,7 @@ impl Checker {
     /// 2. At level `GENERIC`: [`Checker::copy`] of `pattern`.
     /// 3. [`Checker::moregen`] of the two; the level is put back.
     ///
-    /// NO speculation: OCaml takes no snapshot here (ctype.ml:3104-3124
+    /// NO speculation: OCaml takes no snapshot here (ctype.ml:3100-3120
     /// has none), and with `inst_nongen` the links `moregen` writes into
     /// the nodes of `pattern` that are not generic are the caller's to
     /// keep (a weak variable of an implementation is instantiated by its
@@ -216,7 +216,7 @@ impl Checker {
                     }
                     self.g.children(current, true);
                 }
-                // `dup && is_Tvar more` (subst.ml:191-203): the row
+                // `dup && is_Tvar more` (subst.ml:191-207): the row
                 // variable of a static row is copied.
                 let rest = self.g.nodes[more.0 as usize];
                 if static_row && rest.tag() == VAR {
@@ -260,9 +260,9 @@ impl Checker {
         copy
     }
 
-    /// The outer `moregen` (compiler/ml/ctype.ml:3091-3094: `Must empty
+    /// The outer `moregen` (compiler/ml/ctype.ml:3087-3090: `Must empty
     /// univar_pairs first`) with the pair table of `moregeneral`
-    /// (`Type_pairs.create 13`, ctype.ml:3119) and its `try ... with Unify
+    /// (`Type_pairs.create 13`, ctype.ml:3115) and its `try ... with Unify
     /// _ -> false`: whether the instance `pattern` can be instantiated to
     /// `subject`, linking the variables [`may_instantiate`] allows. For a
     /// caller that made the two instances itself (from two templates).
@@ -292,8 +292,8 @@ impl Checker {
         result
     }
 
-    /// `equal env rename tyl1 tyl2` (compiler/ml/ctype.ml:3372-3376) with
-    /// the outer `eqtype_list` (3361-3369): structural equality of two
+    /// `equal env rename tyl1 tyl2` (compiler/ml/ctype.ml:3368-3372) with
+    /// the outer `eqtype_list` (3357-3365): structural equality of two
     /// lists of types, up to a bijective renaming of variables when
     /// `rename`.
     ///
@@ -311,7 +311,7 @@ impl Checker {
     ///
     /// Lists of different lengths: `false`, nothing opened
     /// (`if List.length tl1 <> List.length tl2 then raise (Unify [])`,
-    /// ctype.ml:3277, inside the snapshot, which then has nothing to
+    /// ctype.ml:3273, inside the snapshot, which then has nothing to
     /// undo). The scopes of universal variables are emptied at the entry,
     /// before that test ([`Checker::empty_scopes`]; OCaml at
     /// ctype.ml:3358), and stay emptied when `equal` returns
@@ -349,7 +349,7 @@ impl Checker {
         result
     }
 
-    /// `matches env ty ty'` (compiler/ml/ctype.ml:3167-3179): whether `ty`
+    /// `matches env ty ty'` (compiler/ml/ctype.ml:3163-3175): whether `ty`
     /// unifies with `pattern` without instantiating a variable of `ty`.
     ///
     /// ```text
@@ -419,15 +419,15 @@ impl Checker {
     /// caller cuts them).
     ///
     /// - A [`FrameKind::Pair`] frame: the two representatives; nothing when they
-    ///   are one node (`if t1 == t2 then ()`, compiler/ml/ctype.ml:2926,
-    ///   2930, 3201, 3205), otherwise [`Checker::moregen_pair`] or
+    ///   are one node (`if t1 == t2 then ()`, compiler/ml/ctype.ml:2922,
+    ///   2926, 3197, 3201), otherwise [`Checker::moregen_pair`] or
     ///   [`Checker::eqtype_pair`].
     /// - A [`FrameKind::LeavePoly`] frame: [`Checker::leave_poly`]: `scopes` is
     ///   cut to the frame's `extra` and the floor is the frame's `left`
     ///   (`univar_pairs := old_univars`, ctype.ml:1675).
     /// - A [`FrameKind::PackageEnd`] frame: [`Checker::package_end`]; a clash is
     ///   the relation's (`with Not_found -> raise (Unify [])`,
-    ///   ctype.ml:2974, 3257).
+    ///   ctype.ml:2970, 3253).
     /// - A [`FrameKind::Field`] frame: [`Checker::relate_field`].
     /// - A [`FrameKind::RowField`] frame: [`Checker::moregen_row_field`]
     ///   (`eqtype` pushes none).
@@ -465,7 +465,7 @@ impl Checker {
         Ok(())
     }
 
-    /// One pair of `moregen` (compiler/ml/ctype.ml:2925-2991), `t1` and
+    /// One pair of `moregen` (compiler/ml/ctype.ml:2921-2987), `t1` and
     /// `t2` two distinct representatives, in OCaml's order of tests:
     ///
     /// 1. `Tvar _, _ when may_instantiate inst_nongen t1` (2934-2937):
@@ -509,7 +509,7 @@ impl Checker {
         self.relate_children(Relation::Moregen { inst_nongen }, [t1x, t2x], l, r)
     }
 
-    /// One pair of `eqtype` (compiler/ml/ctype.ml:3200-3274), `t1` and
+    /// One pair of `eqtype` (compiler/ml/ctype.ml:3196-3270), `t1` and
     /// `t2` two distinct representatives:
     ///
     /// 1. `Tvar _, Tvar _ when rename` (3209-3215):
@@ -548,7 +548,7 @@ impl Checker {
     }
 
     /// The structure arms the two relations share
-    /// (compiler/ml/ctype.ml:2953-2990 and 3236-3273), for two expanded
+    /// (compiler/ml/ctype.ml:2949-2986 and 3232-3269), for two expanded
     /// heads `t1x`, `t2x` with descriptors `l` and `r`:
     ///
     /// - neither extended: [`Checker::push_children`] (two arrows of one
@@ -581,7 +581,7 @@ impl Checker {
                 let (fields1, fields2) = (self.g.lists[l.b as usize], self.g.lists[r.b as usize]);
                 self.relate_fields(relation, fields1, fields2)
             }
-            // "Actually unused" (ctype.ml:2978, 3261).
+            // "Actually unused" (ctype.ml:2976, 3259).
             (ExtraDescriptor::Field { .. }, ExtraDescriptor::Field { .. }) => self.relate_fields(relation, t1x, t2x),
             (ExtraDescriptor::Nil, ExtraDescriptor::Nil) => Ok(()),
             (ExtraDescriptor::Poly, ExtraDescriptor::Poly) if l.arity() == 1 && r.arity() == 1 => {
@@ -600,7 +600,7 @@ impl Checker {
         }
     }
 
-    /// `moregen_occur env level ty` (compiler/ml/ctype.ml:2901-2919):
+    /// `moregen_occur env level ty` (compiler/ml/ctype.ml:2897-2915):
     ///
     /// ```text
     /// let moregen_occur env level ty =
@@ -780,7 +780,7 @@ impl Checker {
         (row.closed && static_fields, home, row, more)
     }
 
-    /// `rigidify ty` (compiler/ml/ctype.ml:3130-3154): append to
+    /// `rigidify ty` (compiler/ml/ctype.ml:3126-3150): append to
     /// [`Checker::rigid_vars`] every variable of `ty`, and make every row
     /// that is not fixed and ends in a variable a fixed one.
     ///
@@ -892,7 +892,7 @@ impl Checker {
         }
     }
 
-    /// `all_distinct_vars env vars` (compiler/ml/ctype.ml:3156-3165) of
+    /// `all_distinct_vars env vars` (compiler/ml/ctype.ml:3152-3161) of
     /// [`Checker::rigid_vars`]:
     ///
     /// ```text
@@ -927,7 +927,7 @@ impl Checker {
             super::steps::tick();
             let var = self.rigid_vars[at];
             // A safe expansion turns a clash into no expansion
-            // (`try_expand_safe`, ctype.ml:1251-1256); were one to escape,
+            // (`try_expand_safe`, ctype.ml:1259-1264); were one to escape,
             // `matches` would answer `false` (`with Unify _ -> false`).
             match self.expand_head(var, ExpandMode::Safe) {
                 Ok(head) => self.rigid_vars[at] = head,
@@ -949,7 +949,7 @@ impl Checker {
     }
 
     /// `Tvar _, Tvar _ when rename` of `eqtype`
-    /// (compiler/ml/ctype.ml:3209-3215, 3228-3236), for two variables
+    /// (compiler/ml/ctype.ml:3205-3211, 3224-3232), for two variables
     /// that are representatives:
     ///
     /// ```text
@@ -990,7 +990,7 @@ impl Checker {
         Ok(())
     }
 
-    /// `normalize_subst subst` (compiler/ml/ctype.ml:3191-3198):
+    /// `normalize_subst subst` (compiler/ml/ctype.ml:3187-3194):
     ///
     /// ```text
     /// let normalize_subst subst =
@@ -1040,8 +1040,8 @@ impl Checker {
         }
     }
 
-    /// `moregen_fields` (compiler/ml/ctype.ml:2997-3029) and
-    /// `eqtype_fields` (3280-3323) of two field lists.
+    /// `moregen_fields` (compiler/ml/ctype.ml:2993-3025) and
+    /// `eqtype_fields` (3276-3319) of two field lists.
     ///
     /// Both: [`Checker::flatten_fields`] of the two into `Extras::fields`
     /// (taken and put back), `associate_fields` by one merge from the
@@ -1156,7 +1156,7 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::Field`] frame in a relation
-    /// (compiler/ml/ctype.ml:3006-3007, 3300-3301): `left` and `right`
+    /// (compiler/ml/ctype.ml:3002-3003, 3296-3297): `left` and `right`
     /// are the two field nodes of one name.
     ///
     /// ```text
@@ -1180,7 +1180,7 @@ impl Checker {
         Ok(())
     }
 
-    /// `moregen_row` (compiler/ml/ctype.ml:3031-3089) for the two variant
+    /// `moregen_row` (compiler/ml/ctype.ml:3027-3085) for the two variant
     /// nodes `t1x`, `t2x`.
     ///
     /// 1. Both nodes are opened ([`Checker::open_row`]) and flattened
@@ -1195,8 +1195,8 @@ impl Checker {
     ///    that is `Reither` and not matched is made absent
     ///    (`Checker::resolve`, `Checker::settle`) and dropped.
     /// 4. A clash when `r1` is not empty, or row 1 is closed and row 2
-    ///    is not or `r2` is not empty (3045-3046).
-    /// 5. By the two rests (3047-3058): two universal variables,
+    ///    is not or `r2` is not empty (3041-3042).
+    /// 5. By the two rests (3043-3054): two universal variables,
     ///    [`Checker::unify_univar`]; one, a clash; `static_row row1`
     ///    (row 1 closed and none of its fields `Reither` NOW, after step
     ///    3), nothing; `may_inst`: a new generic variant node of `r2`
@@ -1204,7 +1204,8 @@ impl Checker {
     ///    (`Checker::build_variant`), [`Checker::moregen_occur`]`
     ///    (rm1.level, it)`, `rm1` linked to it, and the arguments of row
     ///    1's name stop being children of its home
-    ///    (`Checker::drop_name_children`, decision 60); two
+    ///    (`Checker::forget_name_children`, the write of
+    ///    `Checker::drop_name_children` without its frame; decision 60); two
     ///    constructors: the pair `rm1`, `rm2`, popped before the fields;
     ///    anything else a clash.
     /// 6. One [`FrameKind::RowField`] frame a common tag, pushed so that
@@ -1343,7 +1344,7 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::RowField`] frame of `moregen_row`
-    /// (compiler/ml/ctype.ml:3059-3089), one common tag; `f1` and `f2`
+    /// (compiler/ml/ctype.ml:3055-3085), one common tag; `f1` and `f2`
     /// are the two fields read now ([`field_repr`]) and `may_inst` is
     /// the record's `a`:
     ///
@@ -1463,7 +1464,7 @@ impl Checker {
         result
     }
 
-    /// `eqtype_row` (compiler/ml/ctype.ml:3325-3358) for the two variant
+    /// `eqtype_row` (compiler/ml/ctype.ml:3321-3354) for the two variant
     /// nodes `t1x`, `t2x`. Nothing is written but the rows that are
     /// opened ([`Checker::open_row`], [`Checker::flatten_row`]), which
     /// the restore of `equal` undoes.
@@ -3041,7 +3042,7 @@ impl Checker {
                 let opened = self.open_row(t);
                 let (last, _) = self.flatten_row(opened);
                 let end = self.extras.row_scratch.len();
-                // `static_row row` (btype.ml:205-212).
+                // `static_row row` (btype.ml:162-170).
                 let mut fixed = self.last_row(last, opened).closed;
                 for at in first..end {
                     #[cfg(test)]
@@ -3167,7 +3168,7 @@ impl Checker {
                 made = match (node.tag(), descriptor) {
                     _ if expanded => self.enlarged[first].ty,
                     (_, Some(ExtraDescriptor::Field { name, mutability })) => {
-                        // A new cell with the value the field's has now (3566-3567).
+                        // A new cell with the value the field's has now (3565-3570).
                         let mutable = cell_mutable(&self.g, cell_repr(&self.g, Ty(mutability)));
                         let cell = self.g.push(super::rows::cell_node(mutable));
                         let a = self.extras.descriptors.len() as u32;

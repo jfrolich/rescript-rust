@@ -2478,7 +2478,7 @@ the trace. Tests: `success_mode_keeps_nothing_for_a_failure`,
   mode at all: every case links before it recurses (ctype.ml:2227-2440),
   and `unify_eq_set` is read only in pattern mode (ctype.ml:2205-2214).
   The old Rust checker's `already_unified` set exists because it links
-  after the children in one case (types/ctype.rs:8005-8022), which the
+  after the children in one case (types/ctype.rs:8001-8018), which the
   failure list forbids. The criterion becomes: `rg -n 'pairs'
   src/tc/unify.rs src/tc/rows.rs` shows the pair set in `unify_gadt`,
   `mcomp` and the pattern-mode branch only. If the differential test then
@@ -2487,7 +2487,7 @@ the trace. Tests: `success_mode_keeps_nothing_for_a_failure`,
   OCaml runs `occur` on every structure pair before it links
   (ctype.ml:2330), a walk of the right-hand subtree with no level cut
   (ctype.ml:1384-1408, 1488), and the old checker does the same
-  (types/ctype.rs:8210, 8242). The cost is therefore the pairs plus the sum
+  (types/ctype.rs:8206, 8238). The cost is therefore the pairs plus the sum
   of the right-hand subtree sizes: linear for a wide type, quadratic for a
   chain. The bounds are: at most 8 steps a pair on a wide type of 10,001
   pairs; on a 10,000-deep chain at most `n(n+1)/2 + 260n` steps and no
@@ -2508,7 +2508,7 @@ the trace. Tests: `success_mode_keeps_nothing_for_a_failure`,
   `TypeTable::scoped != 0`; and `matches`, `moregeneral` and the safe
   expansion of a type with constrained parameters.
 - *Subtyping.* The coercions ReScript adds read a declaration's labels and
-  constructors (types/ctype.rs:6648, `subtype_concrete_typedecls`; 5222,
+  constructors (types/ctype.rs:6644, `subtype_concrete_typedecls`; 5218,
   variant to primitive). Member tables do not exist before R5a. R3j builds
   `subtype_rec` without them; they move to R6e, whose row in 5.3 already
   lists coercions.
@@ -2657,7 +2657,7 @@ carrying the slice's name. End state for each: no `todo!` with its name;
 its generator extension and old-side vacuity test (first commit); the
 `Full` tier at 10,000 cases with the extension on. R3e: fields in OCaml's
 order, the mutability cells. R3f: the fresh row for the missing tags is
-made once; closedness and the row name as ctype.ml:2560-2600. R3h: the pair set only
+made once; closedness and the row name as ctype.ml:2556-2596. R3h: the pair set only
 here; an equation writes one `TypeTable` row and cleans the memos. R3i:
 `equal` and `matches` restore their speculation; `moregeneral` has none,
 as in OCaml (8.6, decision 114, which corrects this sentence and the
@@ -2825,7 +2825,7 @@ row); a change in graph.rs, level.rs or template.rs. At most 150 lines.
 
 ```text
 R3e. Read section 8.6, decisions 17, 18, 22 and 27; compiler/ml/ctype.ml
-314-342, 1380-1408, 1725-1778, 2305-2332, 2400-2424, 2445-2539;
+314-342, 1380-1408, 1725-1778, 2305-2332, 2400-2424, 2445-2535;
 compiler/ml/btype.ml 404-412, 449-532, 745-747; src/tc/rows.rs whole; in
 src/tc/unify.rs unify3, extended_children, run_frames, explain_failure,
 binding_occurrence and binding_scan; in src/tc/expand.rs link_memorized,
@@ -2883,7 +2883,7 @@ template.rs. At most 600 lines.
 
 ```text
 R3f. Read section 8.6, decisions 17, 18, 28 and 34; compiler/ml/ctype.ml
-366-397, 1704-1713, 2541-2730; compiler/ml/btype.ml 112-170, 229-241,
+366-397, 1704-1713, 2537-2726; compiler/ml/btype.ml 112-170, 229-241,
 742-744; src/tc/rows.rs whole (the comment "The reference of a variant
 field" is the layout; field_repr, field_types and published_slots are
 built and tested: use them, do not write a second reader); in
@@ -2978,7 +2978,7 @@ a change in graph.rs, level.rs or template.rs. At most 150 lines.
 R3g. Read section 8.8 whole and section 8.6, decisions 49 to 51;
 compiler/ml/ctype.ml 1544-1679 (unify_univar, occur_univar,
 univars_escape, enter_poly), 2216-2247, 2299-2331, 2413-2415 and
-2685-2704; compiler/ml/btype.ml 229-272 and 739-741; in src/tc/rows.rs
+2681-2700; compiler/ml/btype.ml 229-272 and 739-741; in src/tc/rows.rs
 the doc comments of PolyScope, partner_node, unify_univar, enter_poly,
 univars_escape, free_univar, occur_univar and split_univars, and
 join_either and row_field_end, which call split_univars; in
@@ -3114,7 +3114,7 @@ of R3h pass and the six R3r tests of `r3_tests.rs` fail.
 ```text
 R3h. Read section 8.9 whole and section 8.6, decisions 47, 60, 61, 62
 and 72 to 80; compiler/ml/ctype.ml 253-273, 1371-1408, 1467-1536,
-1802-1881, 2084-2108, 2229-2440 and 2739-2750; compiler/ml/env.ml
+1802-1881, 2084-2108, 2229-2440 and 2735-2746; compiler/ml/env.ml
 1805-1810; in src/tc/unify.rs the doc comments of PairSet,
 FrameKind::{Flags, Assumed, Try}, Checker::{unify_pattern,
 cut_equations, unify_newtypes, occur_pattern, unify3_pattern,
@@ -3468,7 +3468,7 @@ R3s. R3h, R3r and R3q are merged. Read section 8.11 (the part "As
 built in the ninth turn" first: it replaces the older table and
 contract below it) and section 8.6, decisions 85 to 88 and 97 to 112;
 compiler/ml/ctype.ml 176-203, 584-640, 744-800, 1113-1135, 1163-1167,
-1187-1279, 1319-1336, 1503-1536, 1697-1701, 2227-2303, 2732-2785;
+1187-1279, 1319-1336, 1503-1536, 1697-1701, 2227-2303, 2728-2781;
 compiler/ml/btype.ml 606-650, 749-804; compiler/ml/env.ml 1045-1048,
 1305-1345, 1802-1811; compiler/ml/typecore.ml 2824-2829; in src/tc/unify.rs the doc comments of GADT_LOCAL to
 CaseMark, of FrameKind::Untrace and Try, and the doc comments AND
@@ -3625,7 +3625,7 @@ R3i. Every slice above it in the table of 8.1 is merged. Read section
 8.12 and section 8.6, decisions 113 to 118; compiler/ml/ctype.ml
 314-397 (flatten_fields, associate_fields, merge_row_fields,
 filter_row_fields), 496, 1544-1600 (unify_univar, occur_univar),
-1656-1679, 2901-3124, 3126-3198, 3200-3380; compiler/ml/btype.ml 112-170, 229-265, 753-804;
+1656-1679, 2897-3120, 3122-3194, 3196-3376; compiler/ml/btype.ml 112-170, 229-265, 753-804;
 compiler/ml/subst.ml 132-215; in src/tc/relate.rs everything; in
 src/tc/unify.rs the doc comments of Frame, FrameKind, PairSet and of
 the fields of Checker, and the doc comments AND bodies of
@@ -3710,7 +3710,7 @@ as it was; a unit that calls no relation reaches none of your bodies.
 
 The first statement of `moregen` and of `equal`:
   debug_assert!(self.scopes.is_empty(), "a relation entered with a scope of universal variables open");
-OCaml empties its list of scopes there (ctype.ml:3093, 3363) and does
+OCaml empties its list of scopes there (ctype.ml:3089, 3358) and does
 not put the old value back; cutting `scopes` back to its length at
 the entry is the same only when that length is zero. The prototype
 does not have the assertion. If it fails in a test, stop and report
@@ -4331,7 +4331,7 @@ additions are `differential::Plan` bits; every number below is one run of
       run only for a template that has one, or cells as nodes of the
       graph), and its harness has to print cell classes before that
       decision can be tested. A promotion (`unify_mutability`,
-      ctype.ml:2520-2539) needs a mutable field in a generated program;
+      ctype.ml:2516-2535) needs a mutable field in a generated program;
       which surface syntax gives one was not established.
     - *An object's field is a `Tpoly` with no variables* in every generated
       type (`poly(int;)` above), so R3e's generator already reaches
@@ -4401,8 +4401,8 @@ Decided in the review of R3k.
     covered: in `Checker::subst`, the lowering of an argument to the
     node's level and the unification of a constrained parameter, when a
     safe expansion fails and the clash is turned into "does not expand"
-    (`try_expand_safe`, ctype.ml:1251-1256; `expand_head_opt`,
-    ctype.ml:1330-1335). It needs a type with a constrained parameter to
+    (`try_expand_safe`, ctype.ml:1259-1264; `expand_head_opt`,
+    ctype.ml:1323-1329). It needs a type with a constrained parameter to
     reach, and no generated program declares one. The slice that first
     generates constrained parameters adds the truncation there with a
     test; the design of R3m (decision 26), which changes `subst`, changes
@@ -4576,7 +4576,7 @@ from this turn.
     - *(d) Two polymorphic types without variables are R3e's* (decision
       22): `Checker::extended_children`.
     - *The order of work of `unify_fields` on the explicit stack*
-      (ctype.ml:2467-2518). It links nothing and cannot fail itself: it
+      (ctype.ml:2467-2514). It links nothing and cannot fail itself: it
       flattens and sorts both lists, makes `va`, builds the two lists of
       missing fields in one backward merge, and pushes frames so that they
       are popped as OCaml recurses: the pair `(built1, rest2)`, the pair
@@ -4619,17 +4619,17 @@ from this turn.
     its generated-case test and no hand-built tests, step relations or
     prompt, and no builder starts it. What its designer needs, read from
     the source and not run:
-    - *The arms, in OCaml's order* (ctype.ml:2541-2641). `unify_row`:
+    - *The arms, in OCaml's order* (ctype.ml:2537-2637). `unify_row`:
       `row_repr` of both; nothing when the two `row_more` are one node;
       `merge_row_fields` (sorted by tag text unless one side has one tag
       the other lacks, ctype.ml:380-386); `more` is `rm1` when row 1 is
       fixed, else `rm2` when row 2 is, else a new variable at the lower of
       the two levels; `closed` is either row closed; the empty-type clash
-      (ctype.ml:2565-2573); the name (ctype.ml:2574-2586); `set_more row2
+      (ctype.ml:2561-2569); the name (ctype.ml:2570-2582); `set_more row2
       r1` then `set_more row1 r2`, each of which filters the other side's
       fields when `closed`, clashes when a closed or fixed row would gain
       a field, and links the row's `more` to a **new generic variant
-      node** holding the fields it lacked (ctype.ml:2597-2619); then
+      node** holding the fields it lacked (ctype.ml:2593-2615); then
       `unify_row_field` per common tag in merged order; then a static row
       1 gets `Tnil` as its `more`. On any failure `rm1` and `rm2` get
       their descriptors back.
@@ -4642,7 +4642,7 @@ from this turn.
     - *The fact that blocks the layout.* A field `Reither (c, tl, m, e)`
       holds a reference `e` that is **shared**: by the two fields
       `unify_row_field` makes for one tag (`let e = ref None`,
-      ctype.ml:2700-2704; the one `f` of PR#7496, ctype.ml:2659-2662), and
+      ctype.ml:2696-2700; the one `f` of PR#7496, ctype.ml:2655-2658), and
       by a copy of a row whose row variable is not generic (`let e = if
       keep then e else ref None`, btype.ml:374, with `keep = more.level <>
       generic_level`, ctype.ml:806), which is every instance of an
@@ -4655,7 +4655,7 @@ from this turn.
       a scheme and a generic row's instance must have references of its
       own; (2) it cannot be a cell that no node has as a child, as a
       mutability cell is, because resolving `Reither (false, [], _, e)`
-      with `Rpresent (Some t)` (ctype.ml:2710-2716) or with another
+      with `Rpresent (Some t)` (ctype.ml:2706-2712) or with another
       `Reither` gives every variant node that shares `e` a child that is
       not among its list slots, and the level walk, generalization and
       `deep_occur` must reach it; (3) a field resolved to `Rabsent` stops
@@ -4834,7 +4834,7 @@ same fact it does, in a test that runs today.
       test reads row 1 *again* (`static_row` calls `row_repr`,
       btype.ml:162-170), so it sees the merged row: it is closed exactly
       when either row was. `unify_row_field` runs as frames too: the
-      `redo` of two `Reither` (ctype.ml:2663-2675) is a bit in the
+      `redo` of two `Reither` (ctype.ml:2659-2671) is a bit in the
       pair's record that `row_field_end` reads after the types were
       unified.
     - *Changes to the skeleton.* `rows.rs`: `unify_row` takes the pair
@@ -4851,10 +4851,10 @@ same fact it does, in a test that runs today.
       `REFS`, `Op::GeneralizeStructure`, the variant form reads fields
       through `field_repr`.
     - *Not in R3f.* The split of the types that hold a universal
-      variable (PR#6744, ctype.ml:2688-2702) is R3g's. `passive_variants`
+      variable (PR#6744, ctype.ml:2684-2698) is R3g's. `passive_variants`
       and `rigid_variants` are fields that nothing sets yet (R5b's
       `with_passive_variants`, R3i's `expand_head_rigid`). The GADT
-      instance trace of `set_more` (ctype.ml:2607-2608) is R3h's.
+      instance trace of `set_more` (ctype.ml:2603-2604) is R3h's.
 
 Open after the fourth turn, each with the recommended answer.
 
@@ -4899,7 +4899,7 @@ turn.
     rows.
 37. **`unify env rm more` of a fixed row runs as a frame**, popped after
     the other row's `set_more` where OCaml runs it before
-    (ctype.ml:2599-2606). The generated cases of R3n judge whether a
+    (ctype.ml:2595-2602). The generated cases of R3n judge whether a
     trace differs; a seed that differs is read against those lines before
     anything is pinned.
 38. **R3f's hand-built tests were not run against a prototype**, so the
@@ -4934,7 +4934,7 @@ turn.
     the first extended node of a manifest; the restore of a row's two
     rests after a failure writes the saved descriptor at the node's
     *current* level (`rest1.desc <- d1` restores the descriptor only,
-    ctype.ml:2513-2517).
+    ctype.ml:2509-2513).
 
 On record from the reviews of R3e, R3f, R3n, K3 and K4, for the turns
 that follow.
@@ -4960,7 +4960,7 @@ that follow.
     mode.** R3g's is decision 51.
 43. **The join of two `Reither` fields compares the two type lists
     pairwise** (`Checker::join_either`, O(|tl1| × |tl2|) comparisons of
-    representatives, as `List.memq` in `remq`, ctype.ml:2678-2683), and
+    representatives, as `List.memq` in `remq`, ctype.ml:2674-2679), and
     counts no step for it. Whether the order in which a reference is
     settled can show between its resolution and the end of the field's
     unifications is what the generated cases of R3n judge; none of
@@ -5018,7 +5018,7 @@ unless it says "ignored".
     |---|---|---|
     | `Ctype.copy` (ctype.ml:868), which is `instance` and the copy of an expansion | `true` | a field that is not matched becomes matched; the flag stays |
     | `copy_sep` (ctype.ml:1067-1068), which is `instance_poly` | `fixed && is_Tvar (repr more')` | with `~fixed:false` every field becomes unmatched and the row is no longer fixed; with `~fixed:true` as `copy` |
-    | `nondep_type_rec` (ctype.ml:4463), `Subst.typexp` (subst.ml:213) | `true` | as `copy`; neither is in R3 |
+    | `nondep_type_rec` (ctype.ml:4459), `Subst.typexp` (subst.ml:213) | `true` | as `copy`; neither is in R3 |
 
     Observed on the old checker with a row built by hand
     (`old_checker_matches_the_fields_of_a_fixed_row_it_copies`): the
@@ -5031,12 +5031,12 @@ unless it says "ignored".
     flag (typetexp.ml:684-696), so a row whose row variable is bound by a
     polymorphic type has matched fields (observed: `[closed fixed #A?m(int)
     #B?cm() | !a]`); `unify_row` gives a row that gains from a fixed one
-    the flag (`row0`, ctype.ml:2590-2596), but then every common
-    `Reither` pair is joined with `m1 || m2` (ctype.ml:2659, 2703-2704)
+    the flag (`row0`, ctype.ml:2586-2592), but then every common
+    `Reither` pair is joined with `m1 || m2` (ctype.ml:2655, 2699-2700)
     and a tag only the unfixed row has is a clash or is made absent
-    (ctype.ml:2597-2604, 388-397); and `reify` and `rigidify_rec` put a
+    (ctype.ml:2593-2600, 388-397); and `reify` and `rigidify_rec` put a
     fixed empty row under a row that keeps its unmatched fields
-    (ctype.ml:1841-1855, 3139-3147). Only the last is a source of such a
+    (ctype.ml:1841-1855, 3135-3143). Only the last is a source of such a
     row, and it is R3h's and R3i's. `instance_poly` reaches the rule from
     a program as soon as it exists (a field `'a. ([< #A | #B] as 'a) =>
     int` read from a record), and it is not a function of R3g (decision
@@ -5264,7 +5264,7 @@ On record from the reviews of the fifth skeleton turn, of R3g and of R3p
     unifies the gained types that hold a universal variable and then
     builds the two fields from the lists as they were before those
     unifications (`List.iter (unify env tu1) (tlu1 @ tlu2)`, then `tl1'`
-    and `tl2'` as already computed, ctype.ml:2693-2706). The kernel
+    and `tl2'` as already computed, ctype.ml:2689-2702). The kernel
     returns `Ok(None)`, lets the frame stack unify the holders, and runs
     `join_either` from its start: the two type lists are read again and
     compared again. The field holds the same SET of nodes either way. The
@@ -5278,7 +5278,7 @@ On record from the reviews of the fifth skeleton turn, of R3g and of R3p
 54. **`join_either` lowers the two gained ranges each on its own.** With
     `passive_variants` set and holders on both sides, `split_univars`
     returns two ranges with a gap between them (what its compaction left
-    behind: holders, which OCaml does not lower, ctype.ml:2699-2703). The
+    behind: holders, which OCaml does not lower, ctype.ml:2695-2699). The
     caller lowered everything from the start of the first range to the end
     of the second; corrected in the review of R3g. Nothing in `tc` sets
     `passive_variants`, so no test reached the correction until the sixth
@@ -5341,8 +5341,8 @@ the reviews above left owed; every test named runs today.
     Can it show? A printed type lists every type of a `Reither` field
     (`tree_of_row_field`, printtyp.ml:730-737), and a later join reads
     the length of the list: the arm of PR#7496 needs `List.length tl1 =
-    List.length tl2` (ctype.ml:2652-2655) and `rigid_variants` reads
-    `List.length tl1 = 1` (ctype.ml:2667-2668), so a field of three
+    List.length tl2` (ctype.ml:2648-2651) and `rigid_variants` reads
+    `List.length tl1 = 1` (ctype.ml:2663-2664), so a field of three
     types and a field of two can take different arms against the same
     third field. That is enough to correct it. (The diagnostic of the
     program above, with `let g: int = f` appended, prints two types for
@@ -5430,7 +5430,7 @@ the reviews above left owed; every test named runs today.
     a phantom parameter of a named open row, after the row gained a tag.
     Corrected on the write side, so that no walk pays a descriptor load
     per variant node: when `unify_row` has run both `set_more`, each row
-    that is not fixed has a variant node as its `more` (ctype.ml:2619),
+    that is not fixed has a variant node as its `more` (ctype.ml:2615),
     and when such a row has a name with arguments its home node is
     written with a new list in which the slots of those arguments hold
     what the `more` slot holds (`Checker::drop_name_children`; in the
@@ -5444,7 +5444,7 @@ the reviews above left owed; every test named runs today.
     lowering already reaches `y`, observed). Two other places link a row
     variable to a variant node, and each calls `drop_name_children` for
     the row when it is built: `reify` (ctype.ml:1848-1852, R3h; 8.9) and
-    `rigidify_rec` (ctype.ml:3139-3147, R3i).
+    `rigidify_rec` (ctype.ml:3135-3143, R3i).
     *In pattern mode* (rewritten in the seventh turn; the review of pull
     request 347 did not accept this decision there). What changed: the
     decision said that row 1's home is known only when `last1` is a
@@ -6164,8 +6164,8 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      `subst_traced` runs the plain expansion and then clashes, so a
      second expansion of that node finds the memo and is not refused,
      as in OCaml. In `Safe` and `Opt` OCaml's handler backtracks to
-     before the expansion (`try_expand_safe`, 1251-1256;
-     `expand_head_opt`, 1330-1335), which leaves a cleanup of the
+     before the expansion (`try_expand_safe`, 1259-1264;
+     `expand_head_opt`, 1323-1329), which leaves a cleanup of the
      memos and nothing else, so the kernel makes no node: a cleanup,
      and `Ok(NONE)` or the clash. Run: `a_node_below_its_equation_is_
      not_expanded_under_tracing`, which fails without the level test.
@@ -6223,7 +6223,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      expansion of a failed trace, and there it is the NEW side that
      differs (corrected in the review of this turn; the turn read it
      the other way): after a failure OCaml's `unify` expands the
-     types of the trace with tracing off (ctype.ml:2732-2737,
+     types of the trace with tracing off (ctype.ml:2728-2733,
      1697-1701), which puts the expansion in the shared memo, as the
      old side does (`ctype::record_trace_expansions`); the new side
      expands no trace yet (item 5 of "Corrections after the review of
@@ -6310,8 +6310,8 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      expansion under tracing refuses a node below it (ctype.ml:1226),
      and reads the expansion from the node's own memo once the shared
      one is empty. NOT built, each recorded as owed in 8.11: the two
-     lowerings under tracing (`unify_fields`, ctype.ml:2490;
-     `set_more`, 2610-2611: the first needs the level of `va` in the
+     lowerings under tracing (`unify_fields`, ctype.ml:2486;
+     `set_more`, 2606-2607: the first needs the level of `va` in the
      `Field` frame, the second the row as a node; today's checker has
      neither and no program shows them); a member whose
      representative is a VARIABLE, which `bind_leaf` lowers without
@@ -6333,7 +6333,7 @@ tables).
      turn, commit "the rigid expansion is the public one"). OCaml:
 
      ```text
-     (* compiler/ml/ctype.ml:3184-3189 *)
+     (* compiler/ml/ctype.ml:3180-3185 *)
      let expand_head_rigid env ty =
        let old = !(rigid_variants ()) in
        rigid_variants () := true;
@@ -6349,21 +6349,21 @@ tables).
      `Checker::expand_head` sends `Rigid` to `expand_head_rigid`, which
      sets `Extras::rigid_variants`, runs the `Safe` expansion and puts
      the flag back; the three tests read `mode == ExpandMode::Opt`.
-     `rigid_variants` is read at ctype.ml:2666 only (`unify_row_field`'s
+     `rigid_variants` is read at ctype.ml:2662 only (`unify_row_field`'s
      `redo`), which an expansion reaches when it unifies a constrained
      parameter. Test: `the_rigid_expansion_is_public_and_adds_the_chain`.
      This pays item 12 of the list after the ninth turn.
 
 114. **`moregeneral` takes no snapshot; `equal` and `matches` take
-     one.** `moregeneral` (ctype.ml:3104-3124) saves and restores the
+     one.** `moregeneral` (ctype.ml:3100-3120) saves and restores the
      current level and nothing else. What `moregen` writes: links of
      the variables of the pattern's instance (new nodes, held by nothing
      afterwards), with `inst_nongen` links of the pattern's variables
      that are NOT generic, which `instance` shares with the scheme
-     (`may_instantiate`, 2921-2923: every level but `generic_level - 1`),
+     (`may_instantiate`, 2917-2919: every level but `generic_level - 1`),
      levels of the subject's copy (`update_level` in `moregen_occur`),
      and resolved references of the pattern's rows (`set_row_field e1`,
-     3069-3086). The one caller is `Includecore.value_descriptions`
+     3065-3082). The one caller is `Includecore.value_descriptions`
      (includecore.ml:47), always with `inst_nongen = true`: a weak
      variable of an implementation is instantiated by its interface and
      stays so. Today's checker has the same form (types/ctype.rs
@@ -6404,7 +6404,7 @@ tables).
      the three relations reads a boolean (includecore.ml:47, 92, 127,
      131, 154, 157, 392, 429, 481, 488, 571, 583, 584, 726, 737;
      typedecl.ml:815, 911, 1017, 1224, 1738; typecore.ml:879;
-     ctype.ml:4351), so no trace is built and a clash of a callee cuts
+     ctype.ml:4347), so no trace is built and a clash of a callee cuts
      `Checker::trace` back to its length at the entry (decision 25).
      `moregen` and `eqtype` are `Checker::relate_frames` with a
      `Relation` (2 bytes) passed down, over `Checker::frames` with the
@@ -6447,7 +6447,7 @@ tables).
      - Today's `equal` answers `false` for two rows of which the right
        one was extended by a unification: it expands the FIELD
        `right.row_more` where OCaml expands `row_more row2`, the
-       function that follows the chain (ctype.ml:3327). 68 seeds
+       function that follows the chain (ctype.ml:3323). 68 seeds
        (`ROWS_OLD_EQUAL_DIFFERS`, `UNIVARS_OLD_EQUAL_DIFFERS`).
      - Today's copy keeps `Tnil` as it keeps a variable, where
        `Subst.typexp` copies it: 7 seeds (`ROWS_OLD_NIL_DIFFERS`,
@@ -6462,14 +6462,14 @@ tables).
        hold. In OCaml the copy keeps them (`let e = if keep then e else
        ref None`, btype.ml:374, with `keep = not dup`, subst.ml:213),
        and `set_row_field e1 (Reither (c2, [], m2, e2))`
-       (ctype.ml:3074) then joins the pattern's field to the SUBJECT's.
+       (ctype.ml:3070) then joins the pattern's field to the SUBJECT's.
        Today's checker was right. The restore now runs between the
        copy and the pass; test
        `the_copy_of_the_subject_shares_the_references_of_its_rows`
        (fails on the first prototype); the three seeds agree and are in
        no list. Two are today's checker (5000086, 13000118,
        `UNIVARS_OLD_FREE_UNIVAR_DIFFERS`): `moregen_occur` calls
-       `occur_univar env ty` unconditionally (ctype.ml:2917-2918), and
+       `occur_univar env ty` unconditionally (ctype.ml:2913-2914), and
        with no binder entered a `Tunivar` raises (1584-1585);
        types/ctype.rs runs it only `if !univars.pairs.is_empty()`, so it
        accepts a weak variable against a free universal variable.
@@ -6955,7 +6955,7 @@ the join again when it has. `occur_univar` itself is built: it calls
 | `enter_poly(left, right)` | ctype.ml:1656-1679 | no scope open: `k1 + k2` partner nodes, one scope, two frames. `s` scopes open with `B` bound variables: `B + k1 + k2` marks, and the escape walk only when a bound variable is already known |
 | `univars_escape(binder, other)` | ctype.ml:1612-1652 | the family: one pass over the scopes; then one walk of `other`, each node once, with `g.work` as its stack |
 | `free_univar(ty)` | ctype.ml:1563-1607 | one walk with `g.work`; a node is visited once per context it is met in after the one that marked it closed, as OCaml's `visited` map |
-| `split_univars(frame, gained)` | ctype.ml:2685-2697 | one `free_univar` per gained type; the types that hold one are unified pairwise through the frame stack, in two phases |
+| `split_univars(frame, gained)` | ctype.ml:2681-2693 | one `free_univar` per gained type; the types that hold one are unified pairwise through the frame stack, in two phases |
 
 `free_univar` keeps no set of bound variables. A context is a generation
 of `Checker::marks`: entering a polymorphic type takes a new generation,
@@ -7085,7 +7085,7 @@ kernel's index is OCaml's `id` for this purpose: a total order on
 nodes). It is a hash set: pairs of nodes have no dense index. Size: 8
 bytes a pair plus the set's control bytes; empty and unallocated for a
 unit that never types a pattern. Cleared when `unify_pattern` returns,
-on either result (ctype.ml:2746, 2749): `if !keys.is_empty() {
+on either result (ctype.ml:2742, 2745): `if !keys.is_empty() {
 keys.clear() }`, which is one byte a bucket of the capacity the largest
 pattern unification of the unit left. A pattern unification of 10,000
 structure pairs costs 10,000 inserts and at most 20,000 lookups; the
@@ -7749,7 +7749,7 @@ eighth skeleton turn is the line "State:" below it.
    first member only from an expansion under tracing; that
    `try_expand_head` adds the chain whatever the tracing flag when the
    environment has an instance scope (1271-1276); the wrapper
-   `expand_head_trace` (2781-2784); an equation whose level has no
+   `expand_head_trace` (2777-2780); an equation whose level has no
    instance scope.
    State: paid as text in the eighth turn: 8.11 is rewritten in place,
    (i) to (v), each with the lines pasted; decisions 97 to 104. The
@@ -7768,7 +7768,7 @@ eighth skeleton turn is the line "State:" below it.
    State: paid by the final reviews of pull requests 356 (decision 64
    against ctype.ml 2333-2425) and 361 (decision 70 against
    1905-2039); decision 83 of 8.6.
-10. Citations: `link_type rm ty` is ctype.ml:2619, not 2616 (decision
+10. Citations: `link_type rm ty` is ctype.ml:2615, not 2612 (decision
     60 and the comment in `unify_row`); `has_cached_expansion` is 2254,
     not 2251 (8.11); the ranges of `mcomp_fields` and `mcomp_row` in
     decision 70 are two lines off. Decision 80 (b) holds for every plan
@@ -7776,8 +7776,8 @@ eighth skeleton turn is the line "State:" below it.
     scoped types `Checker::lower` is `Graph::lower`, so nothing
     changed there).
     State: paid in the eighth turn (G1 (f)). Each range was pasted
-    from the file: `link_type rm ty` is ctype.ml:2619 and `set_more`
-    2597-2619 (decision 60, the comment in `unify_row`, the doc of
+    from the file: `link_type rm ty` is ctype.ml:2615 and `set_more`
+    2593-2615 (decision 60, the comment in `unify_row`, the doc of
     `set_more` and three tests); `has_cached_expansion` is called at
     2254 (the comment in `unify_pair`; 8.11 is rewritten in this
     turn); `mcomp` 1905-1965, `mcomp_fields` 1971-1981, `mcomp_row`
@@ -8146,8 +8146,8 @@ pays and what runs behind the read:
 | Site (function) | OCaml | The read | Behind it |
 |---|---|---|---|
 | `unify_distinct` | ctype.ml:2235 | `gadt & (LOCAL \| PATTERN)`: one load, one branch a unification of two distinct types, at every depth | `unify_distinct_gadt`: `trace_on`, off at the end; in pattern mode without a local constraint the frames run pair by pair (`late_pair`) |
-| `unify_var`, the variable arm | 2759-2764 | `gadt & LOCAL`, one load a call | `deep_occur` first (2757), then `trace_on`, off before the link |
-| `lower_args`, `non_recursive_abbrev`, `traced` | typecore.ml:2828; ctype.ml:1534; 2781-2785 | `gadt & LOCAL`, one load a call | `trace_on`, off at the end |
+| `unify_var`, the variable arm | 2755-2760 | `gadt & LOCAL`, one load a call | `deep_occur` first (2753), then `trace_on`, off before the link |
+| `lower_args`, `non_recursive_abbrev`, `traced` | typecore.ml:2828; ctype.ml:1534; 2777-2781 | `gadt & LOCAL`, one load a call | `trace_on`, off at the end |
 | `subst` (an expansion that was not memorized) | 1215-1227 | `gadt & TRACING`, one load an expansion | `subst_traced`: the level of the equation or of the node's set, the refusal, `inherit_own`, two members |
 | `memorize` of a constructor without arguments | 200-202 | `gadt & TRACING`, one load | `memorize_own` |
 | `find_expansion` of a constructor without arguments that the shared memo does not hold | 200-202, 1191-1192 | `memo.own_live`, one load | `find_own_expansion` (under tracing only) |
@@ -8177,8 +8177,8 @@ level of the newer equation (decision 112).
 | Add a scope, before the patterns are typed | `let mark = c.enter_instance_scope(lev)`, then `c.set_env(..)` for the new environment | `init_env` of `type_function` with a generalized constructor, typecore.ml:4034-4043; of the function with a pattern that is not a variable, 4196-4197 (`if do_init && not has_gadts then init_env ()`); of `type_cases`, 4819-4826; of its exhaustiveness check without one, 4913-4914 |
 | Drop the environment of a case, or of a pattern unification that failed (`set_state`, 1299-1305) | `c.leave_case(mark)`; a mark without a scope is `c.case_mark()` | the equations, the scope and the local-constraint bit go back together |
 | An existential type of a constructor pattern | `c.add_local_type()` | ctype.ml:970 |
-| `expand_head_trace` | `c.traced(\|c\| c.expand_head(ty, ExpandMode::Unif))` | `filter_arrow_n`, `filter_method`, `filter_method_field`, `filter_object_field_for_write` (ctype.ml:2781-2785) |
-| `lower_args`, `unify_var`, an equation's `local_non_recursive_abbrev` | nothing: the kernel's functions trace themselves | typecore.ml:2828; ctype.ml:2759, 1534 |
+| `expand_head_trace` | `c.traced(\|c\| c.expand_head(ty, ExpandMode::Unif))` | `filter_arrow_n`, `filter_method`, `filter_method_field`, `filter_object_field_for_write` (ctype.ml:2777-2781) |
+| `lower_args`, `unify_var`, an equation's `local_non_recursive_abbrev` | nothing: the kernel's functions trace themselves | typecore.ml:2828; ctype.ml:2755, 1534 |
 | A copy where OCaml writes `instance env` or `instance_list env` (61 of the 84 copy sites of the expression walk; the table is in the body of pull request 350) | `c.copy_in(root)` for a scheme held as nodes; a template (`c.instance`) needs nothing, it has no member. A scheme generalized while `c.gadt & GADT_MEMBER` is set is kept as nodes and not captured | typecore.ml lines 1869, 2553, 2607, 2660, 2782, 2825, 2826, 2905, 2968, 3044, 3102, 3126, 3148, 3153, 3161, 3189, 3242, 3264, 3288, 3551, 3552, 3780, 3794, 3992, 4065, 4076, 4169, 4172, 4211, 4233, 4235, 4293, 4315, 4338, 4359, 4575, 4591, 4598, 4659-4660, 4740, 4745, 4750, 4848, 4869, 4906, 4911, 4927, 4937, 5102; typetexp.ml 308, 310, 400, 417 |
 | A copy where OCaml writes `instance_def`, or typetexp's `instance_list` (19 sites) | `c.copy(root)` or `c.instance(template)` | typecore.ml 340-344 (constants), 2769, 4315 and 4319 (a label, in a record and in a field assignment), 4381-4483 (the results of the operators, seven), 4739 (a constructor); typetexp.ml:373 |
 | `instance_poly`, `instance_label` | as built: they never take the environment | ctype.ml:1081, 1097 |
@@ -8223,14 +8223,14 @@ range, 2227-2273); `unify_var` in its variable arm (2759-2766);
 and typecore's application around `lower_args` (typecore.ml:2828):
 
 ```text
-(* compiler/ml/ctype.ml:2759-2764, in unify_var *)
+(* compiler/ml/ctype.ml:2755-2760, in unify_var *)
       let reset_tracing = check_trace_gadt_instances env in
       try
         occur env t1 t2;
         update_level env t1.level t2;
         link_type t1 t2;
         reset_trace_gadt_instances reset_tracing
-(* compiler/ml/ctype.ml:2781-2785 *)
+(* compiler/ml/ctype.ml:2777-2781 *)
 let expand_head_trace env t =
   let reset_tracing = check_trace_gadt_instances env in
   let t = expand_head_unif env t in
@@ -8634,8 +8634,8 @@ the reviewer (items 1 to 4), owed (5 to 12), answered (13) or accepted
 designed differs from OCaml, where one is known.
 
 1. Made, decision 110 and the doc comments of the seed lists. They
-   said OCaml's `unify` expands no trace (citing ctype.ml:2779, which
-   is the wrapper). The `unify` that wrapper reaches is 2732-2737:
+   said OCaml's `unify` expands no trace (citing ctype.ml:2775, which
+   is the wrapper). The `unify` that wrapper reaches is 2728-2733:
    after a failure it runs `expand_trace` (1697-1701), a `full_expand`
    of every type of the trace, with tracing already put back, so a
    nullary expansion goes to the shared memo (200-202). The old side
@@ -8654,7 +8654,7 @@ designed differs from OCaml, where one is known.
    State: made in the review it names (on trunk).
 3. Made, the build prompt of R3s in 8.4: the count the builder must
    see (338); the test run in the background; the ranges 1113-1135,
-   1319-1336, 1697-1701, 2732-2737 and env.ml 1802-1811; what of the
+   1319-1336, 1697-1701, 2728-2733 and env.ml 1802-1811; what of the
    prototype is not the builder's to copy (it deletes four size
    assertions and keeps the test of `resume_frames`); the three lists
    of seeds; what is not in the slice.
@@ -8677,8 +8677,8 @@ designed differs from OCaml, where one is known.
    in R3i (decision 118) and did not look at it.
 6. OWED, three places where the kernel as designed ACCEPTS where
    OCaml refuses, each with a hand-built case and then its build:
-   the lowerings under tracing (`unify_fields`, ctype.ml:2490;
-   `set_more`, 2610-2611); a member whose representative is a
+   the lowerings under tracing (`unify_fields`, ctype.ml:2486;
+   `set_more`, 2606-2607); a member whose representative is a
    variable, which `bind_leaf` lowers without the test (reachable:
    the expansion of an abbreviation to its parameter joins a set at
    1227, and unify2 reached from the `deep_occur` arm, 2240, can add
@@ -8737,7 +8737,7 @@ designed differs from OCaml, where one is known.
 12. OWED, for the design of R3i: `ExpandMode::Rigid` expands private
     abbreviations (`matches!(mode, Opt | Rigid)` in expand.rs, since
     R3b), but `expand_head_rigid` is `expand_head` with rigid
-    variants (ctype.ml:3184-3189): public, and with the chain. No
+    variants (ctype.ml:3180-3185): public, and with the chain. No
     caller yet.
     State: paid in the tenth turn (the commit "the rigid expansion is
     the public one"; decision 113; test
@@ -8848,7 +8848,7 @@ designed in that turn; it is section 8.13 (the eleventh turn).
 | Relation | Called from | What is passed | What is read |
 |---|---|---|---|
 | `moregeneral env inst_nongen pat subj` | includecore.ml:47 (`value_descriptions`) | `true`, the two `val_type` | the boolean; the links in the pattern's weak variables stay |
-| `equal env rename tyl1 tyl2` | includecore.ml 92, 127, 131, 154, 157, 392, 429, 481, 488, 571, 583, 726, 737 (`true`); 584 (`false`); typedecl.ml 911, 1017, 1224 (`false`), 1738 (`true`); ctype.ml:4351 (`false`) | two lists: parameters with a type, parameters with arguments, one type each | the boolean |
+| `equal env rename tyl1 tyl2` | includecore.ml 92, 127, 131, 154, 157, 392, 429, 481, 488, 571, 583, 726, 737 (`true`); 584 (`false`); typedecl.ml 911, 1017, 1224 (`false`), 1738 (`true`); ctype.ml:4347 (`false`) | two lists: parameters with a type, parameters with arguments, one type each | the boolean |
 | `matches env ty ty'` | typecore.ml:879 (the result of an arrow against an expected type); typedecl.ml:815 (a constraint on a parameter) | two types | the boolean |
 
 `Checker::moregeneral(inst_nongen, pattern, subject)` takes two nodes
@@ -8863,14 +8863,14 @@ a list out of the graph's pools: the walk writes them).
 | | `moregeneral` | `equal` | `matches` |
 |---|---|---|---|
 | Speculation | none (decision 114) | one, restored on either answer | one, opened before `rigidify`, restored on either answer |
-| Writes that stay | links of the pattern's weak variables with `inst_nongen`; the memo of constructors without arguments | none (the memos: decision 115) | none (the memos are cleaned before the unification, ctype.ml:3170) |
-| Expansion | `ExpandMode::Safe` (`expand_head`, 2940-2941) | `ExpandMode::Rigid` (3218-3219; decision 113) | unification's own, then `Safe` for each variable (3160) |
+| Writes that stay | links of the pattern's weak variables with `inst_nongen`; the memo of constructors without arguments | none (the memos: decision 115) | none (the memos are cleaned before the unification, ctype.ml:3166) |
+| Expansion | `ExpandMode::Safe` (`expand_head`, 2936-2937) | `ExpandMode::Rigid` (3214-3215; decision 113) | unification's own, then `Safe` for each variable (3156) |
 | Universal variables | `enter_poly` and `unify_univar` on `Checker::scopes`, read from `Checker::scope_floor`, which the entry raises to the length (`empty_scopes`: OCaml empties the list there and does not put the old value back, `current_univar_pairs () := []`, 3089, 3358; decision 127 replaced the debug assertion of the tenth turn) | the same | unification's, after `empty_scopes` (the typer's `unify`, 2770) |
 | Packages | `unify_package` with the relation's loop popping its pairs; `package_end` (`PackageDecls`); no supplier: a clash | the same | unification's |
 | Pair table | `Checker::related`, cleared at the entry (decision 116) | the same | none: OCaml's `matches` has none |
 | Trace | none; cut back to the entry's length | the same | the same |
 
-**The arms of `moregen` (ctype.ml:2925-2991)** against the bodies:
+**The arms of `moregen` (ctype.ml:2921-2987)** against the bodies:
 
 | OCaml | Lines | Body |
 |---|---|---|
@@ -8889,10 +8889,10 @@ a list out of the graph's pools: the walk writes them).
 | anything else | 2990 | a clash |
 | `moregen_occur` | 2901-2919 | `moregen_occur`, `row_children` |
 
-**The arms of `eqtype` (ctype.ml:3200-3274)**: the same table with
-`eqtype_pair` for 3201-3235 (`rename_pair` for the two arms of
-variables, `normalize_renaming` for 3191-3198), `relate_children` for
-3236-3273, `relate_fields` for 3280-3323 and `eqtype_row` for 3325-3358.
+**The arms of `eqtype` (ctype.ml:3196-3270)**: the same table with
+`eqtype_pair` for 3197-3231 (`rename_pair` for the two arms of
+variables, `normalize_renaming` for 3187-3194), `relate_children` for
+3232-3269, `relate_fields` for 3276-3319 and `eqtype_row` for 3321-3354.
 
 **`matches` (3167-3179)**: `rigidify` (3130-3154) with `row_children`,
 `Checker::cleanup_abbrev`, `Checker::unify`, `all_distinct_vars`
@@ -8979,10 +8979,10 @@ implementation, `equal` does not expand a private abbreviation, and
 
 **What the tenth turn did not do**: decision 118. **R3j** (`subtype`,
 `force_subtype`, `enlarge_type`) keeps its three signatures and
-`todo!("R3j")` bodies; the range ctype.ml:3396-4235 was not read in the
+`todo!("R3j")` bodies; the range ctype.ml:3392-4231 was not read in the
 turn, so nothing is said here about its arms. What the next turn
 inherits for it: `Checker::related` is the pair table `subtype_rec`
-clears (`TypePairs.clear subtypes`, 4217); `relate_frames` and
+clears (`TypePairs.clear subtypes`, 4213); `relate_frames` and
 `relate_children` are the form its walk should take; `row_children` is
 `iter_row`; the entry of R3j in
 `ignored_tests_name_the_slices_they_reach` names R3i.
@@ -9000,7 +9000,7 @@ beside its OCaml function, then the final review).
    differs from the skeleton's, the skeleton is right.
 2. Made, in the prompt of R3i, the table above and the doc comments of
    `moregen` and `equal`: OCaml EMPTIES its list of universal-variable
-   scopes at the entry of the two relations (ctype.ml:3093, 3363) and
+   scopes at the entry of the two relations (ctype.ml:3089, 3358) and
    does not put the old value back; the kernel cuts `scopes` back to
    its length at the entry. The two are one thing only when no scope
    is open at the entry, which the build asserts in debug builds
@@ -9072,12 +9072,12 @@ beside its OCaml function, then the final review).
 5. OWED, today's checker, each with a source program first (decision
    20): `equal` on a row that a unification extended
    (`equal_rows_without_renaming` expands the field `row_more` where
-   OCaml follows the chain, ctype.ml:3327 and btype.ml:148-151; 68
+   OCaml follows the chain, ctype.ml:3323 and btype.ml:148-151; 68
    seeds); the copy of `moregeneral` keeps `Tnil` (subst.ml:135-143; 7
    seeds, sharing only); `moregen_occur` asks `occur_univar` only with
-   a scope open (ctype.ml:2918; 2 seeds; a free universal variable
+   a scope open (ctype.ml:2914; 2 seeds; a free universal variable
    does not come from a program); `equal` takes no snapshot
-   (3361-3369). When one is corrected its list is emptied in the same
+   (3357-3365). When one is corrected its list is emptied in the same
    pull request, and the test says so by failing.
 6. OWED by the eleventh turn, tests: step shapes that run the walk of
    `moregen_occur` (a variable below the generic level), the common
@@ -9101,9 +9101,9 @@ beside its OCaml function, then the final review).
    as `Subst.typexp` does, and what `duplicate_type` does for a
    private row (`has_fixed_row`, subst.ml:153-166); the level of the
    node `rigidify` links a row variable to (OCaml's is the marked
-   level of the row, ctype.ml:3139-3144); `moregen` called at a level
+   level of the row, ctype.ml:3135-3140); `moregen` called at a level
    other than the generic one (`build_variant` makes the extension at
-   the current level where OCaml uses `newgenty`, 3052-3054): its one
+   the current level where OCaml uses `newgenty`, 3048-3050): its one
    caller is `moregeneral`, so make it private or state the
    precondition.
    State: not done. The eleventh turn ended in K1 (R3j) and started
@@ -9123,7 +9123,7 @@ beside its OCaml function, then the final review).
    at 343 passed and 9 ignored, the count the turn had inferred.
 9. Accepted: decisions 113 to 118. 114 (no speculation in
    `moregeneral`) and 115 (the memos are not compared after `equal`
-   and `matches`) were read against ctype.ml:3104-3124 and 3361-3369
+   and `matches`) were read against ctype.ml:3100-3120 and 3357-3365
    and `Btype.backtrack`; for 116, a hash set of pairs is OCaml's own
    structure here and no dense index of pairs exists; `#[inline(never)]`
    on `expand_head_rigid` and the allowance on `mod relate` until R3j
@@ -9605,15 +9605,19 @@ as the fourteen programs of "The scopes after an inclusion check").
    (`Op::Subtype`, `Op::Enlarge`, generated cases; the posted
    prototype is its oracle); every item the lists of 8.9, 8.11 and
    8.12 mark as owed (item 6 of the tenth turn's list is due now that
-   R3i is merged); and one commit that renumbers the citations of
-   ctype.ml above line 2478 written before 28 November (four too high
-   since an upstream merge: the doc comments of R3i and earlier
-   slices, 3093 and 3363 in 8.12 and in the prompt of R3i), with the
-   three citations the builder of R3i reported (`relate_children`
-   2978 and 3261 are 2976 and 3259; `all_distinct_vars` 1251-1256 is
-   1259-1264; subst.ml 191-203 is 191-207) and the doc comment of
-   `moregen_row`, which names `drop_name_children` where the body
-   rightly calls `forget_name_children`.
+   R3i is merged). The citations of ctype.ml written before 28
+   November were four too high above line 2481 since an upstream
+   merge. `State:` renumbered in one commit after the merge of R3j:
+   every such citation under `src/tc` and in this document on a line
+   last written before that merge (the lines of R3j and of 8.13 cited
+   the file as it is); the three citations the builder of R3i reported
+   (`relate_children` 2976 and 3259; `try_expand_safe` 1259-1264;
+   subst.ml 191-207); `expand_head_opt`, 1323-1329; `static_row`,
+   btype.ml:162-170; `eqtype_list` empties at 3358, where two places
+   said one line more; and the doc comment of `moregen_row`, which
+   names `forget_name_children` as its body calls it. Not renumbered:
+   the citations of the same file in `compiler-rust/src/types` and in
+   CHECKER_DEPARTURES.md.
 9. Accepted: decisions 119 to 128; `#[inline]` on `TypeTable::upper`,
    `enlarge_state`, `empty_scopes`, `leave_poly`, `enter_relation`,
    `leave_relation` and `#[cold] #[inline(never)]` on the two shelf

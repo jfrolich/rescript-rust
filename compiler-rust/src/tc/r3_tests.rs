@@ -1272,11 +1272,11 @@ fn recursion_repair_over_ten_thousand_elements_is_linear() {
         .unwrap();
 }
 
-/// `unify_var` (compiler/ml/ctype.ml:2752-2771) writes the level before the
+/// `unify_var` (compiler/ml/ctype.ml:2748-2767) writes the level before the
 /// link, so of two named variables the name is chosen by the levels after
 /// it (btype.ml:727): the target keeps its own, where `unify1_var`, which
 /// links first, gives it the lower variable's. A variable in a constructor
-/// goes to `unify` (ctype.ml:2755); a failure starts the trace with the
+/// goes to `unify` (ctype.ml:2751); a failure starts the trace with the
 /// pair.
 #[test]
 fn unify_var_lowers_before_it_links() {
@@ -1621,7 +1621,7 @@ fn class(c: &Checker, field: Ty) -> Ty {
     cell_repr(&c.g, Ty(mutability))
 }
 
-/// Fields each side lacks (compiler/ml/ctype.ml:2467-2486):
+/// Fields each side lacks (compiler/ml/ctype.ml:2467-2482):
 ///
 /// ```text
 /// let pairs, miss1, miss2 = associate_fields fields1 fields2 in
@@ -1667,7 +1667,7 @@ fn fields_a_side_lacks_are_built_on_one_row_variable() {
 }
 
 /// A closed row gains nothing and an open one takes what it lacks
-/// (ctype.ml:2478-2486). `{a, b}` closed against `{.. a}`: the left lacks
+/// (ctype.ml:2477-2482). `{a, b}` closed against `{.. a}`: the left lacks
 /// nothing of the right, so `va` is the left rest (`use1`); the right rest
 /// is bound to `b; nil` and `unify rest1 va` is one node on both sides.
 /// The other way, `{a}` closed against `{.. a, b}`: `va` is the right rest
@@ -1701,14 +1701,14 @@ fn a_closed_row_takes_no_field() {
 }
 
 /// Common fields are unified in name order, and what a failure leaves in
-/// `Mode::Explain` (ctype.ml:2487-2517). `{b: int, a: int}` against `{a:
+/// `Mode::Explain` (ctype.ml:2483-2513). `{b: int, a: int}` against `{a:
 /// string, b: unit}`, both closed: the pair of `a` fails first although
 /// `b` is first in the left list. The trace is the pair of the objects,
 /// the pair of two new one-field lists for `a` (`Tfield {f1 with rest =
-/// newty Tnil}`, ctype.ml:2493-2510), the pair of the two field types, and
+/// newty Tnil}`, ctype.ml:2489-2506), the pair of the two field types, and
 /// the pair that clashed. The left rest, linked to the right one by the
 /// tail unification (`Tnil, Tnil`, ctype.ml:2412), has its descriptor back
-/// (`rest1.desc <- d1`, ctype.ml:2514), and so has the left object
+/// (`rest1.desc <- d1`, ctype.ml:2510), and so has the left object
 /// (`t1'.desc <- d1`, ctype.ml:2437).
 /// Reaches: R3e.
 #[test]
@@ -1737,7 +1737,7 @@ fn common_fields_unify_in_name_order_and_a_failure_restores_the_rests() {
     assert_eq!(c.g.repr(left), left);
 }
 
-/// `unify_mutability` (ctype.ml:2520-2539), arm by arm:
+/// `unify_mutability` (ctype.ml:2516-2535), arm by arm:
 ///
 /// ```text
 /// | Mutability_value Immutable, Mutability_value Mutable ->
@@ -1816,8 +1816,8 @@ fn the_row_variable_keeps_a_name() {
     assert_eq!(c.g.nodes[rest2.0 as usize].level, 2);
 }
 
-/// What a failure leaves of the name `make_rowvar` gave (ctype.ml:2477-2482,
-/// 2512-2517): `let d1 = rest1.desc and d2 = rest2.desc` is read after
+/// What a failure leaves of the name `make_rowvar` gave (ctype.ml:2477-2478,
+/// 2508-2513): `let d1 = rest1.desc and d2 = rest2.desc` is read after
 /// `make_rowvar`, so the descriptor a failure puts back on the right rest
 /// is the named one (`set_name rest2 name`, ctype.ml:2458). `{x: int, ..}`
 /// with a named rest against `{x: string, ..}` in `Mode::Explain`: the
@@ -2272,7 +2272,7 @@ fn opening_a_row_gives_each_reither_field_a_reference() {
 }
 
 /// Two open rows with no tag in common (compiler/ml/ctype.ml:380-386,
-/// 2548-2552, 2597-2619):
+/// 2544-2548, 2593-2615):
 ///
 /// ```text
 /// | [p1], _ when not (List.mem_assoc (fst p1) fi2) -> (fi1, fi2, [])
@@ -2320,7 +2320,7 @@ fn an_open_row_takes_the_tags_it_lacks() {
 }
 
 /// A closed row closes the other and takes nothing; the static row
-/// (compiler/ml/ctype.ml:2553, 2597-2619, 2630-2636):
+/// (compiler/ml/ctype.ml:2549, 2593-2615, 2626-2632):
 ///
 /// ```text
 /// and closed = row1.row_closed || row2.row_closed in
@@ -2360,7 +2360,7 @@ fn a_closed_row_closes_the_other_and_a_static_row_ends_in_nil() {
 }
 
 /// The two clashes of a row that may not gain a tag, in `Mode::Explain`
-/// (compiler/ml/ctype.ml:2564-2573, 2596-2604, 2637-2641):
+/// (compiler/ml/ctype.ml:2560-2569, 2592-2600, 2633-2637):
 ///
 /// ```text
 /// then raise (Unify [(mkvariant [] true, mkvariant [] true)]);
@@ -2404,7 +2404,7 @@ fn a_closed_row_refuses_a_tag_and_the_empty_type_is_a_clash() {
 }
 
 /// `Reither` against a present tag, and `filter_row_fields`
-/// (compiler/ml/ctype.ml:388-397, 2711-2717):
+/// (compiler/ml/ctype.ml:388-397, 2707-2713):
 ///
 /// ```text
 /// | Reither (_, _, false, e) when erase -> set_row_field e Rabsent; fi
@@ -2464,19 +2464,19 @@ fn tag_pair(left: Kind, right: Kind, fixed: bool) -> Option<String> {
 }
 
 /// `unify_row_field`, one pair of kinds at a time, in the order of its
-/// arms (compiler/ml/ctype.ml:2643-2730). `X()` is present with an
+/// arms (compiler/ml/ctype.ml:2639-2726). `X()` is present with an
 /// argument, `X` present without, `X-` absent, `X?cm2` `Reither` with its
 /// flags and two types.
 ///
 /// - `Rpresent (Some t1), Rpresent (Some t2) -> unify env t1 t2`;
 ///   `Rpresent None, Rpresent None -> ()`.
-/// - Two `Reither`, no row fixed, neither matched (ctype.ml:2676-2708):
+/// - Two `Reither`, no row fixed, neither matched (ctype.ml:2672-2704):
 ///   each side gains the types of the other it lacks (`remq`), `c` is
-///   `c1 || c2`. With one matched (`redo`, ctype.ml:2663-2675) the types
+///   `c1 || c2`. With one matched (`redo`, ctype.ml:2659-2671) the types
 ///   are unified first: `if c1 || c2 then raise (Unify [])`; otherwise
 ///   the two `int` become one node and neither side gains a type.
 /// - Two `Reither` of one length, a row fixed, neither constant (PR#7496,
-///   ctype.ml:2652-2661): both get a `Reither` with no type and one new
+///   ctype.ml:2648-2657): both get a `Reither` with no type and one new
 ///   reference, and the types are unified pairwise.
 /// - `Reither (_, _, false, e1), Rabsent when not fixed1 -> set_row_field
 ///   e1 f2`, and mirrored; a matched one clashes.
@@ -2527,7 +2527,7 @@ fn each_pair_of_tag_kinds() {
     assert_eq!(tag_pair(either, some, true).as_deref(), Some("X()"));
 }
 
-/// The name of the row (compiler/ml/ctype.ml:2574-2586):
+/// The name of the row (compiler/ml/ctype.ml:2570-2582):
 ///
 /// ```text
 /// if row1.row_name <> None && (row1.row_closed || empty r2)
@@ -2558,7 +2558,7 @@ fn the_row_keeps_a_name_only_when_it_stays_the_named_row() {
     assert_eq!(shape(&mut c, right), "[closed A | nil]");
 }
 
-/// A fixed row (compiler/ml/ctype.ml:2548-2551, 2596-2612; `row_fixed`,
+/// A fixed row (compiler/ml/ctype.ml:2544-2547, 2592-2608; `row_fixed`,
 /// btype.ml:153-160: a row whose `more` is a constructor):
 ///
 /// ```text
@@ -2656,7 +2656,7 @@ fn rows_of_ten_thousand_tags_are_linear() {
 }
 
 /// A clash below a swapped `unify3` is reported reversed, also when
-/// `set_more` made it (compiler/ml/ctype.ml:2299-2303, 2600-2606):
+/// `set_more` made it (compiler/ml/ctype.ml:2299-2303, 2596-2602):
 ///
 /// ```text
 /// if unify_eq t1 t1' || not (unify_eq t2 t2') then unify3 env t1 t1' t2 t2'
@@ -3271,7 +3271,7 @@ fn a_clash_in_the_bodies_below_a_swapped_unify3_is_reversed() {
     assert!(c.scopes.is_empty() && c.frames.is_empty() && c.saved.is_empty());
 }
 
-/// PR#6744 in `unify_row_field` (compiler/ml/ctype.ml:2685-2704):
+/// PR#6744 in `unify_row_field` (compiler/ml/ctype.ml:2681-2700):
 ///
 /// ```text
 /// let split_univars =
@@ -3387,7 +3387,7 @@ fn conjunctive_row(c: &mut Checker, types: &[Ty], more: Ty) -> Ty {
 
 /// What two `Reither` fields gain is decided before the types that hold
 /// a universal variable are unified (section 8.6, decisions 53 and 58;
-/// compiler/ml/ctype.ml:2685-2706):
+/// compiler/ml/ctype.ml:2681-2702):
 ///
 /// ```text
 /// let tl2' = remq tl2 tl1 and tl1' = remq tl1 tl2 in
@@ -3571,7 +3571,7 @@ fn lowering_a_row_below_the_scope_of_its_name_drops_the_name() {
 /// Witness, per walk: `[> #B]` unified with `[> #A] as P<y>` at level 2,
 /// `y` in no field. The named row is the right node, gains `#B` through
 /// a variant node its row variable is linked to, and the merged row has
-/// no name (ctype.ml:2574-2586, 2597-2619). Then, each on a graph of its
+/// no name (ctype.ml:2570-2582, 2593-2615). Then, each on a graph of its
 /// own:
 /// - `Checker::lower` of the row to level 1 leaves `y` at 2
 ///   (`update_level`, ctype.ml:584-630, through `iter_type_expr`);
@@ -3760,7 +3760,7 @@ fn a_free_universal_variable_is_found_in_a_row_in_order() {
 }
 
 /// The split of the types that hold a universal variable while the
-/// variants are passive (compiler/ml/ctype.ml:2693-2703):
+/// variants are passive (compiler/ml/ctype.ml:2689-2699):
 ///
 /// ```text
 /// | tu1 :: tlu1, _ :: _ ->
@@ -5626,7 +5626,7 @@ fn recovering_inside_ten_thousand_nested_attempts_is_linear() {
 /// add_type_equality t1' t2'`, compiler/ml/ctype.ml:2327-2332), so the
 /// home of row 1 is the left node itself, still a variant node whose
 /// `more` is linked to a variant node by `set_more` (`link_type rm ty`,
-/// ctype.ml:2619): the arguments of its name are children no longer
+/// ctype.ml:2615): the arguments of its name are children no longer
 /// (`iter_row`, compiler/ml/btype.ml:229-241):
 ///
 /// ```text
@@ -6734,7 +6734,7 @@ fn an_expansion_under_tracing_gives_the_set_its_first_members() {
 /// compiler/ml/printtyp.ml:1354-1359 prints "This instance of ... is
 /// ambiguous" for it); in [`ExpandMode::Safe`] the node does not expand
 /// and nothing is left (`try_expand_safe` backtracks, ctype.ml:
-/// 1251-1256). No source program: typing makes the nodes of a case at
+/// 1259-1264). No source program: typing makes the nodes of a case at
 /// or above its level.
 ///
 /// Bodies: `subst_traced` (both refusals), `instance_clash`, `traced`.
@@ -7105,7 +7105,7 @@ fn a_constructor_expanded_under_tracing_is_not_linked_at_once() {
 
 /// The wrappers the kernel owns trace by themselves: `lower_args`
 /// (compiler/ml/typecore.ml:2828, `wrap_trace_gadt_instances env
-/// (lower_args env []) ty`), `unify_var` (ctype.ml:2759-2764) and
+/// (lower_args env []) ty`), `unify_var` (ctype.ml:2755-2760) and
 /// `non_recursive_abbrev` (ctype.ml:1534). `lower_args` is the kernel's
 /// form of the programs of "Second part" (`switch x { | Int => ((z: a)
 /// => z)(y) }`, refused by OCaml): the expansion of the function's
@@ -7489,7 +7489,7 @@ use super::expand::PRIVATE;
 /// with the chain of GADT instances:
 ///
 /// ```text
-/// (* compiler/ml/ctype.ml:3184-3189 *)
+/// (* compiler/ml/ctype.ml:3180-3185 *)
 /// let expand_head_rigid env ty =
 ///   let old = !(rigid_variants ()) in
 ///   rigid_variants () := true;
@@ -7542,16 +7542,16 @@ fn the_rigid_expansion_is_public_and_adds_the_chain() {
 /// no other, and takes no snapshot.
 ///
 /// ```text
-/// (* compiler/ml/ctype.ml:2921-2923 *)
+/// (* compiler/ml/ctype.ml:2917-2919 *)
 /// let may_instantiate inst_nongen t1 =
 ///   if inst_nongen then t1.level <> generic_level - 1
 ///   else t1.level = generic_level
-/// (* compiler/ml/ctype.ml:2934-2937, moregen *)
+/// (* compiler/ml/ctype.ml:2930-2933, moregen *)
 ///         | Tvar _, _ when may_instantiate inst_nongen t1 ->
 ///           moregen_occur env t1.level t2;
 ///           occur env t1 t2;
 ///           link_type t1 t2
-/// (* compiler/ml/ctype.ml:2905, moregen_occur *)
+/// (* compiler/ml/ctype.ml:2901, moregen_occur *)
 ///       if is_Tvar ty && ty.level >= generic_level - 1 then raise Occur;
 /// ```
 ///
@@ -7565,7 +7565,7 @@ fn the_rigid_expansion_is_public_and_adds_the_chain() {
 /// A weak variable `w` (level 2) in the pattern `w => w`: without
 /// `inst_nongen` it is not instantiated (`false`, `w` still a
 /// variable); with it, `w` is linked to the subject's `int` and STAYS
-/// linked after the call: no speculation (ctype.ml:3104-3124 has no
+/// linked after the call: no speculation (ctype.ml:3100-3120 has no
 /// snapshot). (4) With `inst_nongen` a weak variable is not instantiated
 /// to a type that holds a generic variable of the subject (`raise
 /// Occur`): `false`. The level is what it was after every call, and no
@@ -7615,7 +7615,7 @@ fn moregeneral_instantiates_what_may_be_and_keeps_its_links() {
 /// `equal` with and without a renaming, and what it leaves.
 ///
 /// ```text
-/// (* compiler/ml/ctype.ml:3209-3215, eqtype *)
+/// (* compiler/ml/ctype.ml:3205-3211, eqtype *)
 ///         | Tvar _, Tvar _ when rename -> (
 ///           try
 ///             normalize_subst subst;
@@ -7623,7 +7623,7 @@ fn moregeneral_instantiates_what_may_be_and_keeps_its_links() {
 ///           with Not_found ->
 ///             if List.exists (fun (_, t) -> t == t2) !subst then raise (Unify []);
 ///             subst := (t1, t2) :: !subst)
-/// (* compiler/ml/ctype.ml:3361-3369: the snapshot restored on every exit *)
+/// (* compiler/ml/ctype.ml:3357-3365: the snapshot restored on every exit *)
 /// ```
 ///
 /// Witnesses: `('a, 'b)` and `('c, 'd)` are equal up to a renaming and
@@ -7680,7 +7680,7 @@ fn equal_renames_bijectively_and_restores() {
 /// argument, and restores.
 ///
 /// ```text
-/// (* compiler/ml/ctype.ml:3167-3179 *)
+/// (* compiler/ml/ctype.ml:3163-3175 *)
 /// let matches env ty ty' =
 ///   let snap = snapshot () in
 ///   let vars = rigidify ty in
@@ -7738,7 +7738,7 @@ fn matches_instantiates_nothing_of_its_first_argument() {
 /// `matches` does not let it gain a tag.
 ///
 /// ```text
-/// (* compiler/ml/ctype.ml:3136-3147, rigidify_rec *)
+/// (* compiler/ml/ctype.ml:3132-3143, rigidify_rec *)
 ///     | Tvariant row ->
 ///       let row = row_repr row in
 ///       let more = repr row.row_more in
@@ -7786,17 +7786,17 @@ fn matches_does_not_let_a_row_gain_a_tag() {
 /// 1. `equal` with `rename` of two tuples of n distinct variables: the
 ///    loop of `relate_frames` and n calls of `rename_pair`, whose table
 ///    is O(1) a pair where OCaml's `List.assq` and `List.exists` scan
-///    (ctype.ml:3212-3214).
+///    (ctype.ml:3208-3210).
 /// 2. `equal` of two chains n deep (`chain`): no machine stack, 16
 ///    bytes of frame a level.
 /// 3. `matches` of a tuple of n variables against another: the walk of
 ///    `rigidify` and the two passes of `all_distinct_vars`, where
-///    OCaml's `List.memq` scans (ctype.ml:3161).
+///    OCaml's `List.memq` scans (ctype.ml:3157).
 /// 4. `moregeneral` of a tuple of n generic variables against a tuple
 ///    of n `int`: `duplicate_type`, the loop, n links.
 /// 5. `equal` of `d(40)` with a copy of it, `d(k) = (d(k-1), d(k-1))`
 ///    sharing its one child: 41 pairs with the table of pairs
-///    (`Type_pairs`, ctype.ml:3224-3226), two frames each and the
+///    (`Type_pairs`, ctype.ml:3220-3222), two frames each and the
 ///    restore, and 2^40 without: at most 500 steps.
 ///
 /// Bodies: every body of the slice that has a loop over pairs or
@@ -7852,12 +7852,12 @@ fn relations_at_ten_thousand() {
 ///    `relate_field` frames.
 /// 2. `moregeneral` of an open object of no field against a closed one
 ///    of n: `relate_fields` builds n fields for the pattern's rest
-///    (`build_fields`, ctype.ml:3002-3003).
+///    (`build_fields`, ctype.ml:2998-2999).
 /// 3. `equal` of two closed rows of n present tags in opposite orders:
 ///    `eqtype_row`.
 /// 4. `moregeneral` of the open row `[> ]` (a generic row variable)
 ///    against a closed row of n tags: `moregen_row` builds one node for
-///    the n tags the pattern lacks (ctype.ml:3065-3068).
+///    the n tags the pattern lacks (ctype.ml:3061-3064).
 /// 5. `matches` of a row of n tags, each with a variable as its
 ///    argument, against a copy of it: `rigidify` through
 ///    `row_children`.
@@ -7920,7 +7920,7 @@ fn relations_over_ten_thousand_fields_and_tags() {
 ///             let row = copy_row (typexp_rec s) true row (not dup) more' in
 /// (* compiler/ml/btype.ml:374, copy_row *)
 ///           let e = if keep then e else ref None in
-/// (* compiler/ml/ctype.ml:3071-3074, moregen_row *)
+/// (* compiler/ml/ctype.ml:3067-3070, moregen_row *)
 ///           | Reither (c1, tl1, _, e1), Reither (c2, tl2, m2, e2) ->
 ///             if e1 != e2 then (
 ///               if c1 && not c2 then raise (Unify []);
