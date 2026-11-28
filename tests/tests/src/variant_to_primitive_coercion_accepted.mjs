@@ -13,9 +13,24 @@ function toAbbreviation(x) {
   return x;
 }
 
+function toVariant(x) {
+  return x;
+}
+
+function linkedToClosed(x) {
+  return x;
+}
+
+function closedAfterOpen(x) {
+  return x;
+}
+
 export {
   toString,
   toInt,
   toAbbreviation,
+  toVariant,
+  linkedToClosed,
+  closedAfterOpen,
 }
 /* No side effect */

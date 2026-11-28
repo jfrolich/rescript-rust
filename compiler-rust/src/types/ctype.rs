@@ -6661,12 +6661,14 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
-            if row_repr(ctx, &ctx.row_desc(row)).row_closed
+            if ctx.row_desc(row).row_closed
                 && args.is_empty()
                 && can_try_coerce_polyvariant_to_variant(extract_concrete_typedecl(ctx, env, t2)) =>
         {
-            // Polymorphic variant to variant.
-            let row = row_repr(ctx, &ctx.row_desc(row));
+            // Polymorphic variant to variant. OCaml matches the row as the
+            // type holds it, without `row_repr` (ctype.ml:4039): a row whose
+            // `row_more` a unification linked to a closed row is open here.
+            let row = ctx.row_desc(row);
             if let Some((_, _, decl)) = extract_concrete_typedecl(ctx, env, t2)
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
