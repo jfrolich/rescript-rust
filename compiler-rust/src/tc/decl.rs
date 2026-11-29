@@ -13,9 +13,10 @@
 
 use super::Declined;
 use super::Stop;
-use super::graph::Ty;
+use super::expand::{DATATYPE, PLAIN_PARAMS, TypeInfo};
+use super::graph::{NONE, Ty};
 use super::name_table::Name;
-use super::scope::Scopes;
+use super::scope::{BinderKind, Key, Namespace, Scopes};
 use super::template::Template;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -212,7 +213,27 @@ impl Decls {
     /// (`Binders::push`, `Scopes::bind`) and one `NameTable::intern`.
     /// The members of the predefined variants are R5a-5's. (R5a-1)
     pub fn predefine(&mut self, c: &mut Checker, scopes: &mut Scopes, st: &mut AnnotState) {
-        todo!("R5a-1")
+        debug_assert!(c.types.rows.is_empty(), "the predefined types come first");
+        for (name, arity, datatype) in PREDEFINED {
+            let type_index = c.types.rows.len() as u32;
+            c.types.rows.push(TypeInfo {
+                manifest: NONE,
+                scope: 0,
+                newtype: NONE,
+                arity,
+                flags: if datatype { DATATYPE } else { 0 },
+                reserved: PLAIN_PARAMS,
+            });
+            c.types.set_predefined(type_index);
+            c.types.set_local(type_index);
+            let key = Key::new(scopes.names.intern(name), Namespace::Type);
+            let binder = scopes.binders.push(key, type_index, NONE, BinderKind::Type);
+            scopes.bind(binder);
+            if name == "option" {
+                st.option = type_index;
+            }
+        }
+        self.first = PREDEFINED.len() as u32;
     }
 
     /// O(1): the row of a type index; [`NO_DECL`] for a predefined type,

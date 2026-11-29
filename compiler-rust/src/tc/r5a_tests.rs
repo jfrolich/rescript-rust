@@ -298,7 +298,6 @@ fn canon(w: &mut World, root: Ty) -> String {
 /// optional, grouped), a tuple, a constructor (nullary, with arguments,
 /// with the repeated `_`).
 #[test]
-#[ignore = "R5a-1 build"]
 fn annotations_agree_with_todays_checker() {
     for (annotation, line) in ANNOTATIONS {
         let mut w = world();
@@ -320,7 +319,6 @@ fn annotations_agree_with_todays_checker() {
 /// whose payload is the node's type index, and the two uses of `'a` have
 /// one node in their rows.
 #[test]
-#[ignore = "R5a-1 build"]
 fn rows_levels_and_names() {
     let mut w = world();
     w.c.g.begin_def();
@@ -368,7 +366,6 @@ fn rows_levels_and_names() {
 /// item (`used_variables` lives until it is emptied, typetexp.ml:738),
 /// and a new node after `forget_used`.
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_used_variable_lives_until_it_is_forgotten() {
     let mut w = world();
     let (arena1, root1) = parse("'a");
@@ -390,7 +387,6 @@ fn a_used_variable_lives_until_it_is_forgotten() {
 /// `_` under `Policy::Fixed` is an error (typetexp.ml:300-302); a named
 /// variable is not (304-321 has no test of the policy for `Fixed`).
 #[test]
-#[ignore = "R5a-1 build"]
 fn the_fixed_policy_refuses_only_the_anonymous_variable() {
     let mut w = world();
     let (arena, root) = parse("k<_>");
@@ -408,7 +404,6 @@ fn the_fixed_policy_refuses_only_the_anonymous_variable() {
 /// translated (typetexp.ml:364-369 stands before 370): `k<int, missing>`
 /// makes no node.
 #[test]
-#[ignore = "R5a-1 build"]
 fn errors_stop_the_unit() {
     for annotation in REJECTED {
         let mut w = world();
@@ -433,7 +428,6 @@ fn errors_stop_the_unit() {
 /// Every annotation of [`DECLINED`] stops with its variant when the node
 /// is entered, and `Policy::Univars` with `PolyType`.
 #[test]
-#[ignore = "R5a-1 build"]
 fn unbuilt_annotations_decline() {
     for (annotation, reason) in DECLINED {
         let mut w = world();
@@ -459,7 +453,6 @@ fn unbuilt_annotations_decline() {
 /// `PLAIN_PARAMS`, `LOCAL` and `DATATYPE` as the table says; `AnnotState::option` is the
 /// index of `option`.
 #[test]
-#[ignore = "R5a-1 build"]
 fn the_predefined_types_are_rows_and_binders() {
     use super::expand::{DATATYPE, PREDEF};
     // The binders are bound in the scope that is current at the call
@@ -575,7 +568,6 @@ fn old_checker_unifies_arguments_of_shared_parameters() {
 /// translated (no node is made), where a body that only lowers the
 /// arguments would accept `t<int, string>`.
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_type_without_plain_parameters_is_declined() {
     let mut w = world();
     declare_shared(&mut w, "t");
@@ -629,7 +621,6 @@ fn arguments_of_shared_parameters_are_unified() {
 /// `Checker::lower` calls the variable stays one level too high (seen:
 /// left 2, right 1).
 #[test]
-#[ignore = "R5a-1 build"]
 fn an_argument_is_lowered_to_the_annotations_level() {
     let mut w = world();
     let outer = w.c.g.level;
@@ -657,7 +648,6 @@ fn an_argument_is_lowered_to_the_annotations_level() {
 /// `Scopes::mark` the used bit stays clear; without `Scopes::use_found`
 /// no row is raised (both seen).
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_use_marks_the_type_and_warns_when_it_is_deprecated() {
     use super::scope::{DEPRECATED, USED, WarningKind};
     let mut w = world();
@@ -689,7 +679,6 @@ fn a_use_marks_the_type_and_warns_when_it_is_deprecated() {
 /// when the name is new): for `('a, 'a)` it is the first component's.
 /// A body that stores the location again at the second use fails (seen).
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_used_variable_keeps_its_first_location() {
     let mut w = world();
     let (arena, root) = parse("('a, 'a)");
@@ -719,7 +708,6 @@ fn a_used_variable_keeps_its_first_location() {
 /// (observed), where OCaml's lines drop it; this was not put to the
 /// OCaml compiler.
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_variable_with_an_invalid_name_has_no_name() {
     let mut w = world();
     let (arena, root) = parse("'\\\"1a\" => '\\\"1a\"");
@@ -759,7 +747,6 @@ fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
 /// without arguments: its node, `Scopes::find`, `Scopes::use_found`,
 /// `Scopes::mark` (measured on the prototype: 40,001 at 10,000).
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_tuple_of_ten_thousand() {
     linear("tuple", |n| format!("({})", vec!["int"; n].join(", ")), 4);
 }
@@ -768,7 +755,6 @@ fn a_tuple_of_ten_thousand() {
 /// `(int, int, ..) => int` of n parameters, one arrow node; 4 steps a
 /// parameter as in `a_tuple_of_ten_thousand` (measured: 40,005).
 #[test]
-#[ignore = "R5a-1 build"]
 fn an_arrow_of_ten_thousand_parameters() {
     linear("arrow", |n| format!("({}) => int", vec!["int"; n].join(", ")), 4);
 }
@@ -779,7 +765,6 @@ fn an_arrow_of_ten_thousand_parameters() {
 /// outside that thread, on a large stack: the parser is recursive and is
 /// not what this test measures.
 #[test]
-#[ignore = "R5a-1 build"]
 fn a_constructor_nested_ten_thousand_deep() {
     let steps_at = |n: usize| {
         let annotation = format!("{}int{}", "k<".repeat(n), ">".repeat(n));
@@ -817,7 +802,6 @@ fn a_constructor_nested_ten_thousand_deep() {
 /// lookup is a load. Seen to fail on a body that enters every child
 /// twice (20,001 steps at 10,000).
 #[test]
-#[ignore = "R5a-1 build"]
 fn ten_thousand_uses_of_one_variable() {
     linear("uses", |n| format!("({})", vec!["'a"; n].join(", ")), 1);
     let mut w = world();
@@ -840,7 +824,6 @@ fn ten_thousand_uses_of_one_variable() {
 /// 10,000). The structure is read too: after the translation every used
 /// variable's head is its own row, and forgetting takes each head back.
 #[test]
-#[ignore = "R5a-1 build"]
 fn distinct_variables_are_linear() {
     let distinct = |n: usize| {
         format!(
