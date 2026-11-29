@@ -2790,3 +2790,87 @@ fn ten_thousand_references_below_ten_thousand_conditionals_are_decided_in_linear
     };
     assert_eq!(shadow_steps_are_linear(build), 0);
 }
+
+/// `let t = [ext(), "b"]; ext(t[0], <global global>); ...`, `count` times,
+/// each `t` a variable of its own: the substitution pass binds the first
+/// element of each block as `t_0`, so every declaration shadows a global
+/// `t_0` in the list they all stand in.
+fn block_declarations(a: &mut LamArena, count: usize, global: &str) -> Lam {
+    use crate::lambda::lam_compat::FieldDbgInfo;
+    use crate::lambda::lam_primitive::{Mutable, Primitive};
+    use crate::lambda::{LamLoc, TagInfo};
+    let mut body = a.const_(C::Int { i: 0, comment: None });
+    for i in 0..count {
+        let t = Ident::new("t", 1_000 + i as i32, IdentFlags::NONE);
+        let (element, second) = (ext_call(a, &[]), a.const_(C::String("b".into())));
+        let block = a.prim_raw(Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &[element, second], LamLoc::NONE);
+        let target = a.var(t);
+        let field = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Tuple), &[target], LamLoc::NONE);
+        let reference = js_global(a, global);
+        let used = ext_call(a, &[field, reference]);
+        let rest = a.seq_raw(used, body);
+        body = a.let_(LetKind::Strict, t, block, rest);
+    }
+    body
+}
+
+#[test]
+fn ten_thousand_block_declarations_are_decided_in_linear_steps() {
+    // Every reference stands in the list of every declaration: all are
+    // qualified, and each declaration costs the same steps (its
+    // statement read where the list is entered, its two elements, the
+    // binding entered and left, the nodes the descent reads).
+    assert_eq!(shadow_steps_are_linear(|a, count| block_declarations(a, count, "t_0")), 10_000);
+}
+
+/// `let location = ext(); ext(<global global>); ...; return ext(location, location)`.
+fn references_under_one_declaration(a: &mut LamArena, count: usize, global: &str) -> Lam {
+    let local = Ident::new("location", 14, IdentFlags::NONE);
+    let (first, second) = (a.var(local), a.var(local));
+    let mut body = ext_call(a, &[first, second]);
+    for _ in 0..count {
+        let global = js_global(a, global);
+        let effect = ext_call(a, &[global]);
+        body = a.seq_raw(effect, body);
+    }
+    let value = ext_call(a, &[]);
+    a.let_(LetKind::Strict, local, value, body)
+}
+
+#[test]
+fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_and_references() {
+    // The decision's tables are sized once a unit. A unit of `count`
+    // references under one binding of their name, and one of `count`
+    // block declarations that each bind an element with the global's
+    // name, is lowered with as many allocations more than the same unit
+    // with a global nothing shadows (where no decision is taken) at
+    // 10,000 as at 1,000.
+    use crate::lambda::LamLoc;
+    type Shape = fn(&mut LamArena, usize, &str) -> Lam;
+    let shapes: [(Shape, &str); 2] = [(references_under_one_declaration, "location"), (block_declarations, "t_0")];
+    let allocations = |build: Shape, count: usize, global: &str, qualified: usize| {
+        let mut a = LamArena::new();
+        let body = build(&mut a, count, global);
+        let ext = Ident::new("ext", 13, IdentFlags::NONE);
+        let run = Ident::new("run", 900, IdentFlags::NONE);
+        let function = a.function_(1, &[ext], body, Default::default(), LamLoc::NONE);
+        let end = a.var(run);
+        let root = a.let_(LetKind::Strict, run, function, end);
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        // Both imports are outside the interval, as in `unit.rs`.
+        let warm = bridge::import_for_lowering(&a, root).0.expect("lowering input");
+        let input = bridge::import_for_lowering(&a, root).0.expect("lowering input");
+        drop(lower_with_resolver(warm, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+        let mut lowered = None;
+        let allocations = allocation_counter::measure(|| {
+            lowered = Some(lower_with_resolver(input, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+        });
+        assert_eq!(lowered.expect("lowered").switch_stats.globals_qualified, qualified);
+        allocations.count_total as i64
+    };
+    for (build, global) in shapes {
+        let more = [1_000, 10_000].map(|count| allocations(build, count, global, count) - allocations(build, count, "plain", 0));
+        assert!(more[0] > 0, "{more:?}");
+        assert_eq!(more[0], more[1], "the allocations of the decision rise with the unit");
+    }
+}
