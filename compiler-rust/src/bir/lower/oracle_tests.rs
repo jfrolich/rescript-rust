@@ -117,6 +117,11 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 modules: vec![],
                 side_effect: None,
             };
+            // The seal flattens the lowering's statements in the replay's
+            // walk, so the legacy program is compared after its flatten
+            // pass. The lowering's program is not given to that pass: a
+            // second run of it splices the blocks its first run leaves.
+            let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
             for preserve in [false, true] {
             let print = |p: &JsDepsProgram| {
                 crate::js_ir::print_deps_program_with_directives_and_options(
@@ -1021,7 +1026,6 @@ fn export_coercion_consumes_the_export_tuple_occurrence() {
     // itself, so `built` is the count the tail-call pass reads.
     use crate::lambda::{LamLoc, TagInfo};
     use crate::lambda::lam_primitive::{Mutable, Primitive};
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass;
     use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass;
     use crate::lambda::js_pass_tailcall_inline::UseCounts;
     use crate::bir::shadow::LowerCheck;
@@ -1043,7 +1047,7 @@ fn export_coercion_consumes_the_export_tuple_occurrence() {
     let mut compiler = LambdaCompiler::new();
     let (_, check) = compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());
     let Some(LowerCheck::Supported(pair)) = check else { panic!("supported export tuple") };
-    let legacy = apply_external_shadow_pass(apply_js_flatten_pass(pair.before[0].clone()));
+    let legacy = apply_external_shadow_pass(pair.before[0].clone());
     let mut counts = UseCounts::default();
     crate::js_ir::walk::walk_block(&mut counts, &legacy.program.arena, &legacy.program.block);
     assert_eq!(counts.counts.get(&f).copied().unwrap_or(0), 0);
@@ -1194,12 +1198,11 @@ fn flattening_after_a_site_in_a_returned_conditional_was_spliced_maps_its_predic
 }
 
 /// Step A's decisions for one Lambda (not simplified first) against the
-/// legacy tail-call pass on the same program after P1 and P2: the comparison
+/// legacy tail-call pass on the same program, sealed, after P2: the comparison
 /// counters, and `(name, status, inline, built)` per decided declaration.
 fn step_a(build: impl Fn(&mut LamArena) -> Lam) -> (DecisionStats, Vec<(String, crate::js_ir::op::UsedStats, bool, u32)>) {
     use crate::js_ir::op::UsedStats;
     use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass as shadow;
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1207,7 +1210,7 @@ fn step_a(build: impl Fn(&mut LamArena) -> Lam) -> (DecisionStats, Vec<(String, 
     let mut state = State::new(input);
     let probed = state.probe(Cx::value(), source_root).unwrap();
     let lowered = state.complete(Cx::value(), probed);
-    let program = shadow(flatten(bridge_j::export_js(&lowered.program).unwrap()));
+    let program = shadow(bridge_j::export_js(&lowered.program).unwrap());
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
     let decisions: Vec<_> = scope.decisions.iter().map(|decision| (lowered.program.idents[decision.var.index()], *decision)).collect();
     let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
@@ -1441,7 +1444,6 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     use crate::js_ir::op::UsedStats;
     use crate::lambda::LamLoc;
     use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass as shadow;
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     let mut a = LamArena::new();
     let (g, p) = (Ident::new("g", 10, IdentFlags::NONE), Ident::new("p", 11, IdentFlags::NONE));
     let (ext, read) = (a.var(Ident::new("ext", 13, IdentFlags::NONE)), a.var(p));
@@ -1473,7 +1475,7 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     assert_eq!(decisions.len(), 1);
     assert_eq!((decisions[0].1.status(), decisions[0].1.inline(), decisions[0].1.built()), (UsedStats::OncePure as u32, true, 1));
     // The legacy pass on the same program: `g` is used twice, no candidate.
-    let program = shadow(flatten(bridge_j::export_js(&lowered.program).unwrap()));
+    let program = shadow(bridge_j::export_js(&lowered.program).unwrap());
     let legacy = crate::lambda::js_pass_tailcall_inline::decisions(&program.program);
     assert_eq!(legacy[&g], (UsedStats::Used, 2, false));
     let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
@@ -1591,8 +1593,10 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 /// The new side of the gate on the function `build` gives, bound to an
 /// exported `run`: lowered, the references the lowering marked written as
 /// `globalThis.name` (`bridge_j::qualify`), then the legacy passes `order`
-/// names (as `legacy_text`), printed. `order` never holds pass 2 here: the
-/// new side runs no external-shadow pass (THREE_TREES 11.4, "T5 design").
+/// names (as `legacy_text`), printed. `order` never holds pass 1 or pass 2
+/// here: the new side's statements are flattened by the seal (THREE_TREES
+/// 11.4, "T6u: the seal") and it runs no external-shadow pass ("T5
+/// design").
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
     new_text_assigning(build, resolver, order, &Default::default())
 }
@@ -1600,7 +1604,6 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
 /// `new_text` with `assignable` given to P3 and P5, as check mode gives the
 /// new side the backend in use's set (`finish_flattened_output`).
 fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> (String, usize) {
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     let mut a = LamArena::new();
     let root = build(&mut a);
     let exported = Ident::new("run", 900, IdentFlags::NONE);
@@ -1623,7 +1626,6 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
     let mut program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
     for pass in order {
         program = match pass {
-            1 => flatten(program),
             3 => crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, assignable),
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
@@ -1639,8 +1641,8 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
 /// and after all passes. Returns the final text and the number of
 /// references the lowering marked.
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
-    assert_eq!(new_text(build, None, &[1]).0, legacy_text(build, &[1, 2]));
-    let (text, marked) = new_text(build, None, &[1, 3, 4, 5, 6]);
+    assert_eq!(new_text(build, None, &[]).0, legacy_text(build, &[1, 2]));
+    let (text, marked) = new_text(build, None, &[3, 4, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 2, 3, 4, 5, 6]));
     (text, marked)
 }
@@ -1657,7 +1659,7 @@ fn ext_call(a: &mut LamArena, args: &[Lam]) -> Lam {
 #[test]
 fn the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide() {
     // THREE_TREES.md 11.4, "T4c design" (c), first counterexample, on the
-    // new side: lowered, then P1, P3, P4, P5, P6 and no P2. The parameter
+    // new side: lowered and sealed, then P3, P4, P5, P6 and no P2. The parameter
     // `location` is around the reference when the lowering decides, so the
     // reference is qualified although P3 then removes the parameter.
     use crate::lambda::LamLoc;
@@ -1672,7 +1674,7 @@ fn the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide() {
         let inner = a.let_(LetKind::Strict, g, function, applied);
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, None, &[1, 3, 4, 5, 6]);
+    let (text, marked) = new_text(build, None, &[3, 4, 5, 6]);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, globalThis.location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 1);
     assert_eq!(text, legacy_text(build, &[1, 2, 3, 4, 5, 6]));
@@ -1835,7 +1837,7 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
         let body = ext_call(a, &[field, global]);
         a.function_(0, &[], body, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, Some(&resolver), &[1, 3, 4, 5, 6]);
+    let (text, marked) = new_text(build, Some(&resolver), &[3, 4, 5, 6]);
     assert_eq!(marked, 1);
     assert!(text.contains("return ext(Other.run, globalThis.Other);"), "{text}");
 }
@@ -1866,7 +1868,7 @@ fn a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global
         let body = a.seq_raw(ignored, result);
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
-    let (new, marked) = new_text(build, Some(&resolver), &[1, 3, 4, 5, 6]);
+    let (new, marked) = new_text(build, Some(&resolver), &[3, 4, 5, 6]);
     let legacy = legacy_text(build, &[1, 2, 3, 4, 5, 6]);
     assert_eq!(marked, 1);
     // The new side: qualified.
@@ -2481,11 +2483,11 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
     names_agree(a, root, None, false);
 }
 
-/// The new side, lowered and run through P1, P3, P4, P5 and P6, against the
+/// The new side, lowered, sealed and run through P3, P4, P5 and P6, against the
 /// backend in use, which runs P2 after P5 (`finish_flattened_output`:
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
-    let (text, _) = new_text(build, None, &[1, 3, 4, 5, 6]);
+    let (text, _) = new_text(build, None, &[3, 4, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2552,7 +2554,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
         a.function_(0, &[], variable, Default::default(), LamLoc::NONE)
     };
     let assignable = std::iter::once(x).collect();
-    let (text, _) = new_text_assigning(build, None, &[1, 3, 4, 5, 6], &assignable);
+    let (text, _) = new_text_assigning(build, None, &[3, 4, 5, 6], &assignable);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");

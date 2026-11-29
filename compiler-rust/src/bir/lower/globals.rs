@@ -471,8 +471,11 @@ fn simple_element<B: Js>(js: &B, a: &Pools, idents: &[Ident], item: B::Ref<'_>) 
 /// node of the element it reads, up to the first that is none. A loop
 /// over the options and blocks that are open, innermost last, each with
 /// the operand to read next: no recursion, and no allocation for an
-/// element that nests at most eight deep (a deeper one spills the stack
-/// once).
+/// element that nests at most eight deep. The stack is the call's own
+/// (a local of eight entries, not a scratch of the walk), so an element
+/// that nests deeper allocates once in every call that reads it, and
+/// frees it at the call's end. It is called for the elements of a block
+/// declaration in a unit that has an underscored global only.
 fn deep_constant<'r, B: Js>(js: &B, a: &'r Pools, item: B::Ref<'r>, steps: &mut usize) -> bool {
     let mut open: smallvec::SmallVec<[(B::Ref<'r>, u32); 8]> = smallvec::SmallVec::new();
     let mut next = Some(item);

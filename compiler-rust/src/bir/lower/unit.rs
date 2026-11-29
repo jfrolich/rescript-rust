@@ -119,22 +119,27 @@ mod tests {
     // recursion and no longer pushes every statement of the top level
     // through `Tables::path`, which nothing else allocates in these two
     // units (`row_of` does in the other two). THREE_TREES 11.4, "T6x-e
-    // and T6x-f: the fold reads where its rows are", decision 10.
+    // and T6x-f: the fold reads where its rows are", decision 10. Each
+    // reads one higher since T6u: the work stack of the seal
+    // (`seal::Work::pending`), reserved once a unit by its nodes
+    // (`names::Storage::reserve`), so that a block or a literal a rule
+    // takes apart grows nothing (THREE_TREES 11.4, "T6u: the seal",
+    // decision 14).
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 85);
+        assert_unit_allocation_count("conditionals", 86);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 103);
+        assert_unit_allocation_count("switches", 104);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 85);
+        assert_unit_allocation_count("applications", 86);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 155);
+        assert_unit_allocation_count("untagged", 156);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

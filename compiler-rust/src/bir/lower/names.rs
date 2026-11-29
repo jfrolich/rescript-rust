@@ -33,6 +33,7 @@
 //! names are not printed yet.
 use super::js::{Found, Js, JsxHead, Pools};
 use super::js_stmt::{Below, JsStmt};
+use super::seal::{self, Marks, Mode};
 use crate::bir::{Bir, FuncId, ImportId, NodeId, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::emit::{Printed, Subject, Tables};
@@ -700,6 +701,8 @@ struct Frame<L> {
     at: u32,
     /// The scope row to leave when the frame is done, or `ScopeId::NONE`.
     leave: u32,
+    /// The seal's part of the frame (`seal::Marks`).
+    seal: Marks,
 }
 
 /// A statement taken out of its list whose function literals and lists
@@ -708,6 +711,9 @@ struct Frame<L> {
 struct Held<S> {
     statement: S,
     kind: Kind,
+    /// How the seal treats the bodies of its literals and its lists.
+    literal_mode: Mode,
+    body_mode: Mode,
     /// Literals and bodies opened so far.
     next: u32,
     first: u32,
@@ -741,6 +747,8 @@ pub(crate) struct Scratch<B: JsStmt> {
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
     spelling: String,
+    /// The seal's work stack and what it did in the last replay.
+    seal: seal::Work<B::S>,
 }
 impl<B: JsStmt> Default for Scratch<B> {
     /// Empty vectors. Cost: O(1), no allocation.
@@ -752,6 +760,7 @@ impl<B: JsStmt> Default for Scratch<B> {
             literals: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
+            seal: seal::Work::default(),
         }
     }
 }
@@ -782,7 +791,9 @@ impl<B: JsStmt> Storage<B> {
     /// storage costs a number of allocations that does not grow with the
     /// unit (LOWERING_ALLOCATION_SCALING.md lists them). The bounds: one
     /// staged statement per node, one literal per row, a reservation no
-    /// longer than the longest free list and its binder, one list entry per
+    /// longer than the longest free list and its binder, one statement the
+    /// seal has pending per node (a statement a rule makes holds a node
+    /// that was there), one list entry per
     /// import (the reservations of export coercion are pushed where the
     /// coercion makes them, `State::reserve_name`); for the tables
     /// (`Tables::size`) one group and one visible name per slot, and one
@@ -796,11 +807,18 @@ impl<B: JsStmt> Storage<B> {
         let longest = log.rows.iter().map(|row| row.free_len as usize).max().unwrap_or(0);
         let scratch = &mut self.scratch;
         scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
+        scratch.seal.pending.reserve_exact(bir.nodes.len().saturating_sub(scratch.seal.pending.len()));
         scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
         self.imports.reserve_exact(imports.saturating_sub(self.imports.len()));
         let slots = bir.vars.len() + imports;
         self.tables.size(slots, log.free.len() + rows + slots, rows);
+    }
+
+    /// What the seal did in the last replay. Cost: O(1), a copy of 88
+    /// bytes.
+    pub(crate) fn sealed(&self) -> seal::Sealed {
+        self.scratch.seal.sealed
     }
 }
 
@@ -922,16 +940,23 @@ pub(crate) fn replay<B: JsStmt>(
     // The literals the descent can find: the closed rows a header names.
     // When the last is found the descent has nothing left to look for. An
     // active unit descends every statement for its references to globals.
+    // Of those, the rows whose literal is released already: the seal
+    // releases more when it drops a branch that holds one, and the
+    // difference at the end is `Sealed::seal_dropped_literals`. One read
+    // a row.
     let mut unfound = 0;
+    let mut released = 0;
+    for (row, info) in log.rows.iter().enumerate().skip(1) {
+        if info.flags & ScopeRow::CLOSED != 0 && log.scope(info.function) == Some(ScopeId(row as u32)) {
+            unfound += 1;
+            released += usize::from(bir.func_owners.get(info.function.index()).copied().flatten().is_none());
+        }
+    }
     if globals.active {
         want |= flag::HAS_GLOBAL;
-    } else {
-        for (row, info) in log.rows.iter().enumerate().skip(1) {
-            unfound += u32::from(info.flags & ScopeRow::CLOSED != 0 && log.scope(info.function) == Some(ScopeId(row as u32)));
-        }
-        if unfound == 0 {
-            want = 0;
-        }
+        unfound = 0;
+    } else if unfound == 0 {
+        want = 0;
     }
     if want != 0 {
         js.reserve_below(bir);
@@ -977,12 +1002,16 @@ pub(crate) fn replay<B: JsStmt>(
         }
         // The parameters of the functions the printer eta-reduces, read
         // from the rows: one read per row and per such parameter, no node.
+        let mut released_now = 0;
         for (row, info) in log.rows.iter().enumerate().skip(1) {
-            if info.flags & ScopeRow::CLOSED == 0
-                || log.scope(info.function) != Some(ScopeId(row as u32))
-                || replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none()
-                || !replay.eta(*info)
-            {
+            if info.flags & ScopeRow::CLOSED == 0 || log.scope(info.function) != Some(ScopeId(row as u32)) {
+                continue;
+            }
+            if replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none() {
+                released_now += 1;
+                continue;
+            }
+            if !replay.eta(*info) {
                 continue;
             }
             for i in 0..replay.bir.function(info.function).params.len() {
@@ -993,6 +1022,8 @@ pub(crate) fn replay<B: JsStmt>(
                 }
             }
         }
+        // Only the seal releases a literal during the replay.
+        replay.scratch.seal.sealed.seal_dropped_literals = released_now - released;
     }
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
@@ -1045,49 +1076,126 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.held.clear();
         self.scratch.staged.clear();
         self.scratch.literals.clear();
+        self.scratch.seal.pending.clear();
+        self.scratch.seal.sealed = seal::Sealed::default();
         let list = self.js.body(self.bir, root, 0);
-        self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+        self.open(list, 0, ScopeId::NONE.0, Mode::Seal);
         if self.globals.active {
             self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
         }
         while let Some(&frame) = self.scratch.frames.last() {
+            // What the rules made of the frame's last statement is offered
+            // before the next statement of the list.
+            if self.scratch.seal.pending.len() > frame.seal.pending as usize {
+                let seal::Pending { statement, mode, group } = self.scratch.seal.pending.pop().expect("a pending statement");
+                let base = index(self.scratch.seal.pending.len());
+                if self.seal(statement, mode) && group {
+                    // What the rule made of a grouped part becomes one
+                    // block (`seal::Pending::group`): a frame of its own
+                    // over the statements the rule pushed, with no list.
+                    self.scratch.seal.sealed.seal_groups += 1;
+                    let len = self.js.len(self.bir, frame.list);
+                    self.open(frame.list, len, ScopeId::NONE.0, mode);
+                    let marks = &mut self.scratch.frames.last_mut().expect("the group's frame").seal;
+                    (marks.pending, marks.group) = (base, true);
+                }
+                continue;
+            }
             let len = self.js.len(self.bir, frame.list);
             if frame.at < len {
                 self.scratch.frames.last_mut().expect("the frame read").at += 1;
-                self.done.statements += 1;
                 let statement = self.js.take_at(self.bir, frame.list, frame.at);
-                self.statement(statement);
+                self.seal(statement, frame.seal.mode);
                 continue;
             }
             self.scratch.frames.pop();
             if self.globals.active {
                 self.globals.close();
             }
+            if frame.seal.group {
+                self.close_group(frame.seal);
+                continue;
+            }
             if frame.leave == QUIET {
                 self.quiet -= 1;
             } else if frame.leave != ScopeId::NONE.0 {
                 self.tables.leave();
             }
+            let start = frame.seal.staged as usize;
+            let len = index(self.scratch.staged.len() - start);
             self.done.moves += len as usize;
             let Replay { js, bir, scratch, .. } = &mut *self;
-            let start = scratch.staged.len() - len as usize;
             let rebuilt = js.list(bir, len, scratch.staged.drain(start..));
             if self.scratch.frames.is_empty() {
-                self.js.set_body(self.bir, root, 0, rebuilt);
+                if frame.seal.changed {
+                    self.js.set_body_adopting(self.bir, root, 0, rebuilt);
+                } else {
+                    self.js.set_body(self.bir, root, 0, rebuilt);
+                }
                 return;
             }
-            self.give(rebuilt);
+            self.give(rebuilt, frame.seal.changed);
         }
     }
 
-    /// Open the frame of a list; in an active unit the bindings entered
-    /// from here on are the list's, left when the frame is done. Cost:
-    /// O(1), one push, two in an active unit.
-    fn open(&mut self, frame: Frame<B::L>) {
-        self.scratch.frames.push(frame);
+    /// Open the frame of `list`, read from statement `at`, whose
+    /// statements the walk seals in `mode`; in an active unit the
+    /// bindings entered from here on are the list's, left when the frame
+    /// is done. Cost: O(1), one push, two in an active unit.
+    fn open(&mut self, list: B::L, at: u32, leave: u32, mode: Mode) {
+        let marks = Marks {
+            pending: index(self.scratch.seal.pending.len()),
+            staged: index(self.scratch.staged.len()),
+            mode,
+            changed: false,
+            group: false,
+        };
+        self.scratch.frames.push(Frame { list, at, leave, seal: marks });
         if self.globals.active {
             self.globals.open();
         }
+    }
+
+    /// Offer `statement`, taken out of a list of `mode` or made by a
+    /// rule, to the seal (`seal::step`); a statement that is final is
+    /// reached (`statement`), one step. A statement a rule wrote or
+    /// replaced marks the innermost frame changed. Returns whether a rule
+    /// replaced the statement by what it pushed on the work stack. Cost:
+    /// `seal::step`, then `statement`.
+    fn seal(&mut self, statement: B::S, mode: Mode) -> bool {
+        match seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal) {
+            seal::Outcome::Final { statement, literals, bodies, written } => {
+                if written {
+                    self.scratch.frames.last_mut().expect("an open list").seal.changed = true;
+                }
+                self.done.statements += 1;
+                self.statement(statement, literals, bodies);
+                false
+            }
+            seal::Outcome::Replaced => {
+                self.scratch.frames.last_mut().expect("an open list").seal.changed = true;
+                true
+            }
+        }
+    }
+
+    /// The statements a group frame staged become one statement of the
+    /// list below it, as the pass's `S::block` makes one of a rule's
+    /// results: one is itself, none an empty block, more a block over
+    /// them (it keeps its braces on rows, so no later walk splices it).
+    /// Cost: one step, and one move per statement.
+    fn close_group(&mut self, marks: Marks) {
+        let start = marks.staged as usize;
+        let len = index(self.scratch.staged.len() - start);
+        if len == 1 {
+            return;
+        }
+        self.done.moves += len as usize;
+        self.done.statements += 1;
+        let Replay { js, bir, scratch, .. } = &mut *self;
+        let list = js.list(bir, len, scratch.staged.drain(start..));
+        let block = js.explicit_block(bir, list);
+        self.scratch.staged.push(block);
     }
 
     /// The header of the literal an entry of `Scratch::literals` stands
@@ -1097,16 +1205,24 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     }
 
     /// The list a frame rebuilt, given back to the statement it was taken
-    /// from: a literal's body or one of its lists. Then the statement's next
-    /// literal or list is opened (`advance`). Cost: O(1), one write, then
-    /// `advance`.
-    fn give(&mut self, rebuilt: B::L) {
+    /// from: a literal's body or one of its lists, as a changed list
+    /// (`JsStmt::set_body_adopting`) when a rule of the seal replaced one
+    /// of its statements. Then the statement's next literal or list is
+    /// opened (`advance`). Cost: O(1), one write, then `advance`; for a
+    /// changed list one read per statement of it.
+    fn give(&mut self, rebuilt: B::L, changed: bool) {
         let held = self.scratch.held.last_mut().expect("a frame's statement");
         let slot = held.next - 1;
         if slot < held.literals {
             let entry = self.scratch.literals[(held.first + slot) as usize];
             let header = self.header(entry);
-            self.js.set_literal_body(self.bir, header, rebuilt);
+            if changed {
+                self.js.set_literal_body_adopting(self.bir, header, rebuilt);
+            } else {
+                self.js.set_literal_body(self.bir, header, rebuilt);
+            }
+        } else if changed {
+            self.js.set_body_adopting(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         } else {
             self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         }
@@ -1142,8 +1258,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                     self.enter_cases();
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
+                let mode = held.body_mode;
                 let list = self.js.body(self.bir, &mut held.statement, body);
-                self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                self.open(list, 0, ScopeId::NONE.0, mode);
                 if self.globals.active {
                     // A catch variable covers its handler. The
                     // declarations of a list cover it; those of a block
@@ -1175,7 +1292,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// without one is not walked. Cost: one `Tables::add` per binder,
     /// `finish` for a range loop, one step per node the descent reads
     /// and one per literal found, one push.
-    fn statement(&mut self, mut statement: B::S) {
+    fn statement(&mut self, mut statement: B::S, literal_mode: Mode, body_mode: Mode) {
         let kind = self.js.stmt_kind(self.bir, &statement);
         let quiet = self.quiet != 0;
         match kind {
@@ -1240,9 +1357,15 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                         named += 1;
                     }
                     // Not named, and walked all the same where the
-                    // references to globals are decided.
-                    _ if active => found.push(UNNAMED | header.0),
-                    _ => {}
+                    // references to globals are decided. Outside a quiet
+                    // walk every literal has a closed row (THREE_TREES
+                    // 11.4, "T6r", corrections after the review of the
+                    // thirteenth turn, item 3).
+                    _ if active => {
+                        debug_assert!(quiet, "a function literal without a closed row outside a quiet walk");
+                        found.push(UNNAMED | header.0);
+                    }
+                    _ => debug_assert!(quiet, "a function literal without a closed row outside a quiet walk"),
                 }
                 false
             }
@@ -1277,7 +1400,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             // start them after the loop variable.
             self.globals.open_at(cover);
         }
-        self.scratch.held.push(Held { statement, kind, next: 0, first: index(first), literals, bodies });
+        self.scratch.held.push(Held { statement, kind, literal_mode, body_mode, next: 0, first: index(first), literals, bodies });
         self.advance();
     }
 
@@ -1392,8 +1515,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             self.name(self.bir.function_parameter(info.function, i));
         }
+        let mode = self.scratch.held.last().expect("a held statement").literal_mode;
         let list = self.js.literal_body(self.bir, header);
-        self.open(Frame { list, at: 0, leave: row });
+        self.open(list, 0, row, mode);
         if self.globals.active {
             self.enter_function(header, list);
         }
@@ -1410,8 +1534,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         if !self.globals.active {
             return false;
         }
+        let mode = self.scratch.held.last().expect("a held statement").literal_mode;
         let list = self.js.literal_body(self.bir, header);
-        self.open(Frame { list, at: 0, leave: QUIET });
+        self.open(list, 0, QUIET, mode);
         self.quiet += 1;
         self.enter_function(header, list);
         true
@@ -1554,7 +1679,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Open>(), 16);
         assert_eq!(std::mem::size_of::<Child>(), 12);
         assert_eq!(std::mem::size_of::<Place>(), 8);
-        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 12);
+        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 24);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
@@ -1736,6 +1861,9 @@ mod tests {
                 printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(),
                 printed.finishes.iter().map(|name| name.to_string()).collect(),
             )
+        }
+        fn var(&mut self, var: VarId) -> NodeId {
+            self.b.new_node(View::Var { var }, 0)
         }
         /// `let var = [reads]`.
         fn declare_read(&mut self, var: VarId, reads: &[VarId]) -> NodeId {
@@ -2901,31 +3029,40 @@ mod tests {
 
     #[test]
     fn ten_thousand_nested_lists_move_each_statement_once() {
-        // `{ v; { v; { v; ... } } }`, `depth` blocks deep, each a list of
-        // a statement and the next block: the walk keeps one frame an open
-        // list and one held block a level, takes each statement out of its
-        // list once and stages it once, whatever the depth (no recursion:
-        // a recursive walk would not return from 10,000 levels).
+        // `if (v) { v; if (v) { v; ... } }`, `depth` conditionals deep,
+        // each list a statement and the next conditional: the walk keeps
+        // one frame an open list and one held statement a level, takes
+        // each statement out of its list once and stages it once, whatever
+        // the depth (no recursion: a recursive walk would not return from
+        // 10,000 levels). The lists are those of conditionals, which stay
+        // lists: a block statement in a list is spliced into it by the
+        // seal (`the_seal_splices_ten_thousand_nested_blocks_into_one_list`).
+        let guarded = |u: &mut Unit, v: VarId, inner: Option<NodeId>| {
+            let value = u.read(&[v]);
+            let effect = u.effect(value);
+            let then_ = match inner {
+                Some(inner) => u.block(&[effect, inner]),
+                None => u.block(&[effect]),
+            };
+            let condition = u.var(v);
+            u.b.new_node(View::SIf { condition, then_, else_: None }, 0)
+        };
         let run = |depth: usize| {
             let mut u = Unit::new();
             let v = u.local("v");
-            let mut block: Option<NodeId> = None;
+            let mut nested: Option<NodeId> = None;
             for _ in 0..depth {
-                let value = u.read(&[v]);
-                let effect = u.effect(value);
-                block = Some(match block {
-                    Some(inner) => u.block(&[effect, inner]),
-                    None => u.block(&[effect]),
-                });
+                nested = Some(guarded(&mut u, v, nested));
             }
             let null = u.b.new_node(View::JNull, 0);
-            let statements = [u.declare(v, null), block.expect("a block")];
+            let statements = [u.declare(v, null), nested.expect("a conditional")];
             let (names, replayed) = u.names(&statements, &[]);
             assert_eq!(name(&names, v), Some("v"));
             replayed
         };
         let (small, large) = (run(1_000), run(10_000));
-        // A level: its statement and its block. One move a statement.
+        // A level: its statement and its conditional. One move a
+        // statement.
         assert_eq!(large.statements - small.statements, 2 * 9_000);
         assert_eq!((small.moves, large.moves), (small.statements, large.statements));
         // Every statement is in one list, and no list is walked twice: the
@@ -2934,13 +3071,12 @@ mod tests {
         // A warm walk as deep allocates nothing.
         let mut u = Unit::new();
         let v = u.local("v");
-        let mut block = u.block(&[]);
+        let value = u.read(&[v]);
+        let mut nested = u.effect(value);
         for _ in 0..10_000 {
-            let value = u.read(&[v]);
-            let effect = u.effect(value);
-            block = u.block(&[effect, block]);
+            nested = guarded(&mut u, v, Some(nested));
         }
-        let root = u.block(&[block]);
+        let root = u.block(&[nested]);
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
@@ -2950,8 +3086,7 @@ mod tests {
             assert_eq!(second, first);
         });
         assert_eq!(allocations.count_total, 0, "{allocations:?}");
-        // The effects, the blocks below the outermost (the empty one
-        // among them) and the outermost.
+        // The effects (the innermost among them) and the conditionals.
         assert_eq!((first.moves, first.statements), (20_001, 20_001));
     }
 }
