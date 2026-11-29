@@ -188,6 +188,23 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             work.pending[start..].reverse();
             Outcome::Replaced
         }
+        // F4 `Exp(target = Seq)`: the head as a statement, then the
+        // assignment of the rest, each offered again
+        // (js_pass_flatten.ml:63-77).
+        (Kind::Exp, Some(Kind::Bin)) if assigns_sequence(js, a, &statement) => {
+            work.sealed.seal_f4 += 1;
+            let value = take(js, a, statement, work);
+            let operands = js.unpack_rev(a, value);
+            debug_assert_eq!(operands, 2, "an assignment has two operands");
+            let target = js.pop();
+            let value = js.pop();
+            let (head, rest) = sequence(js, a, value);
+            let assignment = js.bin_plain(a, crate::js_ir::BinOp::Eq, target, rest);
+            let assignment = js.exp(a, assignment);
+            work.pending.push(Pending { statement: assignment, mode, group: false });
+            part(js, a, head, mode, work);
+            Outcome::Replaced
+        }
         // F3 `Exp(Cond)`: an `if`; a branch without effect (the lowering's
         // `PURE`) is dropped and released, the test negated when only the
         // else-branch is left; the test alone, or nothing, when both go
@@ -338,6 +355,14 @@ fn sequence<B: Js>(js: &mut B, a: &mut Pools, value: B::E) -> (B::E, B::E) {
     let first = js.pop();
     let second = js.pop();
     (first, second)
+}
+
+/// Whether the expression statement `statement` is an assignment whose
+/// value is a sequence (F4). O(1): the kind and `aux` of the value and the
+/// kind of its second operand.
+fn assigns_sequence<B: JsStmt>(js: &B, a: &Pools, statement: &B::S) -> bool {
+    let Some(value) = js.value_of(a, statement) else { return false };
+    js.aux(a, value) == crate::js_ir::BinOp::Eq as u8 && js.kind(a, js.operand(a, value, 1)) == Kind::Seq
 }
 
 /// Whether `e` has no effect: the lowering's `PURE` flag (the pass asks
