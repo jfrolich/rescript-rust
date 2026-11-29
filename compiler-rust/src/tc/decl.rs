@@ -24,6 +24,9 @@ use crate::parser::ast::{Structure, TypeDeclaration};
 
 /// [`DeclRow::kind`].
 pub const ABSTRACT: u8 = 0;
+/// The slot of a type index that is not a declaration of the unit: a
+/// predefined type, a type of another unit.
+pub const NOT_LOCAL: u8 = 255;
 pub const RECORD: u8 = 1;
 pub const VARIANT: u8 = 2;
 pub const OPEN: u8 = 3;
@@ -53,12 +56,13 @@ pub const MEMBER_OPEN_ROW: u32 = 2;
 /// The number of arguments of a constructor starts at this bit.
 pub const MEMBER_ARGS_SHIFT: u32 = 8;
 
-/// One type declaration of the unit being checked. Read by index, never
-/// cloned to be read.
+/// One type declaration of the unit being checked, at its TYPE INDEX in
+/// [`Decls::rows`]. Read by index, never cloned to be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DeclRow {
-    /// [`ABSTRACT`], [`RECORD`], [`VARIANT`] or [`OPEN`].
+    /// [`ABSTRACT`], [`RECORD`], [`VARIANT`], [`OPEN`], or [`NOT_LOCAL`]
+    /// for a slot that is no declaration of the unit ([`NO_DECL`]).
     pub kind: u8,
     pub flags: u8,
     pub arity: u16,
@@ -75,6 +79,20 @@ pub struct DeclRow {
     /// The first of `arity` bytes in [`Decls::variance`].
     pub variance: u32,
 }
+
+/// The row of a type index that is not a declaration of the unit.
+pub const NO_DECL: DeclRow = DeclRow {
+    kind: NOT_LOCAL,
+    flags: 0,
+    arity: 0,
+    params: super::graph::NONE,
+    manifest: Ty(super::graph::NONE),
+    members: 0,
+    member_len: 0,
+    name: Name(super::graph::NONE),
+    loc: super::graph::NONE,
+    variance: super::graph::NONE,
+};
 
 /// One constructor or label of a declaration of the unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +155,18 @@ pub const PREDEFINED: [(&str, u16, bool); 18] = [
 /// between units.
 #[derive(Default)]
 pub struct Decls {
-    /// The type index of row 0 of `rows`: the number of predefined types.
+    /// The number of predefined types: the length every table by type
+    /// index is cut back to between units.
     pub first: u32,
+    /// By TYPE INDEX, parallel to `Checker::types.rows`: the row of a
+    /// declaration of the unit, [`NO_DECL`] in the slot of a predefined
+    /// type or of a type of another unit (which gets its type index when
+    /// an annotation first names it, R5a-2, in the middle of the unit's
+    /// own). A type index beyond the end is no declaration of the unit.
+    /// A group's declarations are consecutive: all are entered before
+    /// any annotation of the group is translated. The 32 bytes a slot
+    /// of another unit's type costs buy one load for
+    /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
     pub schemes: Vec<Template>,
@@ -146,12 +174,15 @@ pub struct Decls {
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
     pub variance: Vec<u8>,
-    /// Per row of the group being translated: the variable `enter_type`
-    /// gave a declaration with a manifest, or `Ty(NONE)`.
+    /// Per declaration of the group being translated, from `group` on:
+    /// the variable `enter_type` gave a declaration with a manifest, or
+    /// `Ty(NONE)`.
     pub stubs: Vec<Ty>,
-    /// The first row of the group being translated; `rows.len()` when
-    /// none is.
+    /// The type index of the first declaration of the group being
+    /// translated; `NONE` when none is.
     pub group: u32,
+    /// The number of declarations of that group.
+    pub group_len: u32,
     /// Warning 30 of the unit so far, in the order raised.
     pub warnings: Vec<DeclWarning>,
     /// By [`Name`]: the row of the declaration of the group that first
@@ -182,16 +213,42 @@ impl Decls {
         todo!("R5a-1")
     }
 
-    /// O(1): the row of a type of this unit. One subtraction, one load.
-    /// `type_index` is not a predefined type. (R5a-3)
+    /// O(1): the row of a type index; [`NO_DECL`] for a predefined type,
+    /// a type of another unit and an index beyond the end. One bounds
+    /// test and one load of 32 bytes. (R5a-3)
     #[inline]
     pub fn row_of(&self, type_index: u32) -> DeclRow {
         todo!("R5a-3")
     }
 
-    /// O(1) plus the truncation of the pools: forget the unit's
-    /// declarations; the predefined types stay. (R5a-3)
-    pub fn reset(&mut self) {
+    /// Forget the unit: everything the new checker wrote for it, whether
+    /// the unit was checked to its end or declined half-way
+    /// (CHECKER_REWRITE 10.2, decision 1, has the list this function
+    /// must cover). In this order:
+    ///
+    /// - `self`: every pool truncated, `rows` to `first`; the entries of
+    ///   `first_constructor`, `first_label` are already taken back.
+    /// - `c.types`: `rows`, `variances` to `first`; `manifests`, `roots`,
+    ///   `occurs`, `newtypes` to the lengths `predefine` left (0 until
+    ///   R5a-5 gives predefined variants members); `injective_bits`,
+    ///   `constrained_bits` to at most `first`; `scoped` to 0.
+    /// - `c.g`: `Graph::clear_instances` (the nodes, lists and
+    ///   parameters), and the template pools truncated to the lengths
+    ///   `predefine` left.
+    /// - `scopes`: `Scopes::reset` (binders, used bits, warnings, read
+    ///   logs, back to the frozen prefix; names stay for the worker).
+    /// - `st`: `rows`, `frames`, `values`, `params`, `params_of` (to
+    ///   `first`) cleared; `StrNames::reset`; `TypeVars::reset`.
+    ///
+    /// The memos and scratch tables of `Checker` (`memo`, `extras`,
+    /// `marks`, `pairs`) are the kernel's own per-unit state; the
+    /// function that empties them is named by the design turn of
+    /// R5a-3, which reads them, and called here.
+    ///
+    /// O(1) per pool, plus `Scopes::reset` (O(bindings above the prefix
+    /// + reads of the unit)) and `TypeVars::reset` (O(variables of the
+    /// last item)). No pool is freed. (R5a-3)
+    pub fn reset(&mut self, c: &mut Checker, scopes: &mut Scopes, st: &mut AnnotState) {
         todo!("R5a-3")
     }
 

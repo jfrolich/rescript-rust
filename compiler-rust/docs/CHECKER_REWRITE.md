@@ -11251,14 +11251,40 @@ by `CoreTypeIdx`, sized once per unit from the parse arena.
 
 **How the kernel finds a declaration of the unit being checked.** By type
 index and never by path: a constructor node's `a` is a row of
-`expand::TypeTable`. Type indices of a unit are dense: the predefined
-types first, in the order of `decl::PREDEFINED` (`Decls::predefine`, once
-per worker, frozen with scope 0), then the unit's declarations in the
-order entered, then the types of other units in the order first named
-(R5a-2). The binder of a type (`BinderKind::Type`) holds the type index as
-its payload, so an annotation resolves a name with one `Scopes::find` and
-reads `TypeTable::info` with one load. `Decls::row_of(type_index)` is
-`type_index - Decls::first` for a local type: one subtraction.
+`expand::TypeTable`. The binder of a type (`BinderKind::Type`) holds the
+type index as its payload, so an annotation resolves a name with one
+`Scopes::find` and reads `TypeTable::info` with one load.
+
+**The index space** (corrected in the second turn: the first version
+had `row_of` as `type_index - first`, which is wrong as soon as a first
+group names a type of another unit). One space, three kinds of rows
+interleaved in the order made: the predefined types first, in the
+order of `decl::PREDEFINED` (`Decls::predefine`, once per worker,
+frozen with scope 0: indices 0 to `Decls::first - 1`); then, as the
+unit goes, a declaration of the unit when its group is entered and a
+type of another unit when an annotation first names it (R5a-2).
+`Decls::rows` is indexed by the TYPE INDEX, parallel to
+`TypeTable::rows`: the slot of a predefined type and of another
+unit's type holds `NO_DECL` (kind `NOT_LOCAL`). `Decls::row_of` is one
+bounds test and one load, and stays right whatever the interleaving. A
+group's declarations are consecutive indices (all are entered before
+any annotation of the group is translated), so a group is a range
+(`Decls::group`, `Decls::group_len`). The price is 32 bytes for each
+type of another unit a unit names; no second table, no subtraction.
+
+**What the annotation walk reaches of a declaration** (second turn).
+`Annot` holds no `Decls`, and cannot: the functions of `Decls` hold
+it mutably while they call the walk. The walk needs two facts of a
+type, and both are where it already loads: `PLAIN_PARAMS` on the
+`TypeInfo` row (decision 5), and for a type without it the declared
+parameters, `AnnotState::params` from `AnnotState::params_of[type
+index]` (one load; written by `Decls::install`, first reachable in
+R5a-8, and by R5a-2 for another unit's type). A stub of a group being
+translated needs neither: its parameters are distinct generic
+variables (`enter_type`), so its row has `PLAIN_PARAMS` and its
+arguments are lowered like any other's. R5a-1 cannot meet a stub (no
+declaration of the unit exists before R5a-3), and the sentence that
+asked it to decline one is taken out of `transl_type`'s doc comment.
 
 **Who fills `TypeTable`, and when** (the "R5a decides" of 8.6):
 
@@ -11304,6 +11330,26 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    is logged in `Scopes::read_units` and dropped with the unit. So no
    warning is printed twice and nothing is published. Until R8c every row
    of 10.4 reads "detected by slice X, the unit takes the old road".
+
+   *What is written before a decline can happen, and who empties it*
+   (second turn). Nothing of it is read by today's checker
+   (`src/types` reads nothing of `src/tc` outside the bridge) and no
+   printer of the rows exists before R5c, so today's checker running
+   afterwards sees none of it. What is left is the worker's own state
+   for its next unit: one function, `Decls::reset(c, scopes, st)`,
+   called by `check_unit`'s wiring (R5a-10) after EVERY unit, declined
+   or not.
+
+   | Written by R5a's code | Emptied by | Cost |
+   |---|---|---|
+   | nodes, list slots, arrow parameters of `c.g` | `Graph::clear_instances`, in `Decls::reset` | O(1) |
+   | templates of `c.g` (from R5a-3: `install`) | truncated to the lengths `predefine` left, in `Decls::reset` | O(1) |
+   | rows of `c.types` and its pools | truncated to `Decls::first` and to the lengths `predefine` left, in `Decls::reset` | O(1) a pool |
+   | the memos and scratch tables of `Checker` an expansion or a unification wrote | the kernel's per-unit reset; R5a-3's design turn names it (no expansion runs before R5a-3) | the kernel's |
+   | binders, `USED` bits, rows of `Scopes::warnings`, read logs | `Scopes::reset`, in `Decls::reset` | O(bindings above the frozen prefix + reads of the unit) |
+   | names of `NameTable` | nobody: a `Name` is the worker's, kept across units by R4's design; a name only a declined unit used costs its bytes once | 0 |
+   | `AnnotState`: `rows`, `frames`, `values`, `params`, `params_of`, `StrNames`, `TypeVars` | cleared in `Decls::reset` (`StrNames::reset`, `TypeVars::reset`) | O(1) a pool, O(variables of the last item) |
+   | `Decls`: rows, members, schemes, parameters, variance, stubs, `DeclWarning`s | truncated in `Decls::reset` | O(1) a pool |
 2. **One declaration feature, one `Declined` variant**, found by a
    pre-scan of the parse tree (`decl::scan_unit`, R5a-10) before the
    first node is made: 10.5. A slice that meets a feature inside its
