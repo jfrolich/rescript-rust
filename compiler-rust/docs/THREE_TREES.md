@@ -7588,9 +7588,12 @@ Design turn 14. The seal is the flatten pass of the backend in use
 `lambda/js_pass_flatten_and_mark_dead.rs`) written once over the
 statement interface and run by the naming replay's walk; with it the
 new side of check mode runs no `apply_js_flatten_pass`. It was built
-once, in a throw-away on commit 751e1216b of pull request 434 (the
-two comments there that start `// T6X-THROWAWAY T6u`), and everything
-below marked "as built" is read from that build. The default build
+once, in a throw-away on commit 751e1216b of pull request 434, and
+corrected once after the review of that build (the two comments there
+that start `// T6X-THROWAWAY T6u v2`, on commit 84e1bb8ba7; the two
+that start `// T6X-THROWAWAY T6u (` are the first build and are
+superseded). Everything below marked "as built" is read from the
+second build. The default build
 does not reach it and its JavaScript is unchanged.
 
 **(a) F1 to F8 as built, beside the pass.** `seal::step(js, a,
@@ -7608,9 +7611,9 @@ final. Each offer is one step (`Sealed::seal_offered`).
 | --- | --- | --- | --- | --- | --- | --- |
 | F1 | `StmtKind::Exp(expr)`, `ExprKind::Seq(_, _)`: `flatten_sequence_statements`, then `S::block(&block, j)` | the two operands, each a part (`part`), the second pushed first; a chain is opened one operand an offer | kind of the value | two `exp` statements, or an empty block for a trivial part | the sequence node (`take_value`, `unpack_rev`) | O(1) an offer; a chain of n parts n - 1 offers |
 | F2 | `ExprKind::CamlBlock(args, _, _)`: `S::exp` and `self.statement` an element, then `S::block` | `unpack_rev`, one `exp` an element, in order | kind of the value, kind of each element | one statement an element | the literal node; a trivial element | one step an element |
-| F3 | `ExprKind::Cond(test, consequent, alternate)`: `branch` drops a side for which `expression_has_no_side_effects`; `(true, true)` gives the test or an empty block, `(true, false)` `If(not test)`, `(false, _)` `If(test)` | the same four cases over the `PURE` flag (decision 5); the branches are statements of the `if`'s lists and are offered where the walk reaches those lists; the test is not entered | kind of the value, `PURE` of the three operands | `if_plain`, one or two lists of one statement, `not` | the conditional node; each dropped branch (one step a node of it) | O(1) and the release |
+| F3 | `ExprKind::Cond(test, consequent, alternate)`: `branch` drops a side for which `expression_has_no_side_effects`; `(true, true)` gives the test or an empty block, `(true, false)` `If(not test)`, `(false, _)` `If(test)` | the same four cases over the `PURE` flag (decision 5); the branches are statements of the `if`'s lists and are offered where the walk reaches those lists (decision 20); the test is not entered; the statement written takes the conditional's source location (decision 17) | kind and location of the value, `PURE` of the three operands | `if_plain`, one or two lists of one statement, `not` | the conditional node; each dropped branch (one step a node of it) | O(1) and the release |
 | F4 | `ExprKind::Bin(BinOp::Eq, target, value) if matches!(j.ek(value), ExprKind::Seq(_, _))` | the head a part, then `target = rest` offered again (so a chain costs one F4 a part) | kind and `aux` of the value, kind of its second operand | `bin_plain`, `exp` | the assignment and the sequence nodes | O(1) an offer |
-| F5 | `StmtKind::Return(expr)`, `ExprKind::Cond(test, consequent, alternate)` | `if (test) { return yes } else { return no }`; each `return` is offered where the walk reaches its list; the test is not entered | kind of the value | two `return_`, two lists, `if_plain` | the conditional node | O(1) |
+| F5 | `StmtKind::Return(expr)`, `ExprKind::Cond(test, consequent, alternate)` | `if (test) { return yes } else { return no }`; each `return` is offered where the walk reaches its list (decision 20); the test is not entered; the `if` takes the conditional's source location | kind and location of the value | two `return_`, two lists, `if_plain` | the conditional node | O(1) |
 | F6 | `StmtKind::Return(expr)`, `ExprKind::Seq(_, _)`: heads by `S::exp` and `self.statement`, `S::return_(last)`, `S::block`, then `map_statement_children(self, j, block)` | `return rest` pushed, then the head a part in `Mode::Entered` (decision 2) | kind of the value | `return_`, `exp` | the sequence node | O(1) an offer |
 | F7 | `StmtKind::Block(block) if j.stmts(block).len() == 1` | one arm with F8: the block's statements pushed in order (`unblock`), offered again | kind of the statement | nothing | the block node | one step a statement |
 | F8 | `Flatten::block_items`: `StmtKind::Block(inner) => flattened.extend_from_slice(j.stmts(inner))` | the same arm | the same | nothing | the block node | one step a statement |
@@ -7625,15 +7628,17 @@ the build:
 | A second map | F6 ends with `map_statement_children` of its block, which maps the heads again: the test of an `if` F3 wrote is entered, an empty block is spliced away | `Mode::Entered` on the heads and everything below them | `the_heads_of_a_returned_sequence_are_sealed_with_their_tests_entered` |
 | One level of splice | `block_items` splices the block a rule returned, one level: what a rule made of a part of F1, F2 or F4 stays a block inside it | `Pending::group` and a group frame: the statements a rule makes of a grouped part are staged apart and become one `explicit_block` when the frame closes (`Replay::close_group`) | `f1_...` third form (`"f();\ng();\n\nh();\n\n"`, `seal_groups` 1) |
 
-**(b) The three interface additions.** All three are kept, as landed
-in this pull request (`JsStmt` in `js_stmt.rs`, both sides, a pair
-each for the two setters):
+**(b) The interface additions.** The three of the probe are kept, as
+landed in this pull request (`JsStmt` in `js_stmt.rs`, both sides, a
+pair each for the two setters), and the review of the build added a
+fourth, `Js::location` (decision 17):
 
 | Function | Kept | Caller in the seal | Rows | Builder |
 | --- | --- | --- | --- | --- |
 | `own(a, &mut statement)` | yes (decision 6) | `seal::take` (F1 to F6) and the block arm (F7, F8): a statement taken out of a list is still its block's until it is taken apart | `Bir::detach` when the parent is set; no step | `Builder::own_statement`: nothing, and a debug assertion that the handle's row is the table's |
 | `set_body_adopting(a, &mut statement, slot, list)` | yes (decision 7) | `Replay::statements` when a frame closes with `Marks::changed`: the root list, and a list of a held statement | `write_block`, then `Bir::adopt_block_list` | `set_body`, and the statement's row gains the inherited flags of the statements put back |
 | `set_literal_body_adopting(a, header, list)` | yes (decision 7) | the same place, for the body of a function literal | the same on the literal's body | `set_literal_body` |
+| `Js::location(a, r)` | new (decision 17) | `seal::conditional`: the location of the conditional F3 or F5 takes apart, given to the statement written with `locate_stmt` | the node's flag, then its cold row | none: the builder has no form of `located`, `locate` or `locate_stmt` either |
 
 A list whose statements are all final as taken is put back with the
 plain `set_body` (`changed` false): the adopting forms are paid only
@@ -7701,10 +7706,11 @@ the first:
 1. `seal.rs`, the walk (`names.rs`), the counters (`mod.rs`), the new
    side of check mode (`lam_compile.rs`), the oracles (`oracle_tests.rs`,
    `export.rs`, `ffi_args.rs`), the allocation pins (`unit.rs`), the
-   cost note of `deep_constant` (`globals.rs`): 649 lines added, 97
+   cost note of `deep_constant` (`globals.rs`): 695 lines added, 109
    removed.
-2. The hand-built tests (`names.rs`, 381 lines) and the two
-   external-shadow tests (`oracle_tests.rs`, 58 lines).
+2. The hand-built tests (`names.rs`, 489 lines) and three tests of
+   `oracle_tests.rs` (two of the external-shadow decision, one of
+   the location; 81 lines).
 
 The first commit is over the 600 lines a slice is cut to (decision
 16). It cannot be cut by rule: a program sealed by some rules cannot
@@ -7734,6 +7740,7 @@ corpora, on commit 751e1216b and on the build:
 | `seal_offered` | | 2,303 | | 24,203 |
 | F1 / F2 / F3 / F4 / F5 / F6 / F7 and F8 | | 7 / 0 / 5 / 0 / 166 / 7 / 3 | | 8 / 3 / 42 / 0 / 841 / 99 / 58 |
 | `seal_dropped` / `seal_groups` | | 0 / 0 | | 0 / 2 |
+| `seal_dropped_literals` (decision 12) | | 0 | | 0 |
 
 `globals_qualified`, `scopes`, `reserved`, `name_log_steps` and
 `close_steps` are equal on every unit of both corpora; `moves` equals
@@ -7745,8 +7752,31 @@ adds one step an offer: 2,303 and 24,203, against 8,498 and 108,655
 steps of the replay. Allocations: one a fresh unit (decision 14),
 none warm. Not measured here: instructions (the probe read +0.008% of
 the check-mode build; the coordinator measures the posted build), the
-fixtures corpus (no OCaml compiler was built in the sandbox), the
-3,735-module application.
+fixtures corpus (no OCaml compiler was built in the sandbox). The
+second build read the same numbers in every row.
+
+What the walk pays a statement, by counts. Of the 24,203 offers of
+`tests/tests`, 1,051 fire a rule. The other 23,152 pay: one counter,
+one test of the mode, `stmt_kind`, for an `Exp` or a `Return`
+`value_of` and one `kind`, an outcome of 8 bytes returned, and one
+compare of the work stack's length with the frame's mark before the
+next statement is taken. Nothing else of the build is paid by such a
+statement. The frame's 12 bytes more are written once a list opened,
+not once a statement, in place of the probe's push on a vector beside
+the frames. The two modes of a held statement are two bytes of the 24
+a held statement had, written only for a statement with a function
+literal or a list. A group frame opened twice on `tests/tests` and
+never on the runtime. The location is read when F3 or F5 fires (883
+times). The counter of decision 12 adds one read a scope row at the
+start of the replay, also in a unit whose decision is active (it had
+no such loop), and one compare a row in the loop at its end. None of
+it is plainly not needed. Measured by the coordinator on a
+3,735-module application, ten alternating clean builds a side, the
+first build against 751e1216b: the check-mode extra moves by +0.032%
+of the check build by means and +0.045% by medians, where the default
+build, which this code cannot reach, moves by +0.013% and +0.028%
+(the noise of the run); the probe read +0.008%. The counts above do
+not tell the two apart.
 
 **Decisions.**
 
@@ -7784,10 +7814,26 @@ fixtures corpus (no OCaml compiler was built in the sandbox), the
    on the break of its body (six tests fail).
 7. *The two adopting setters are kept*, and on rows they are one
    primitive, `Bir::adopt_block_list` (in `bir/edit.rs`, outside the
-   interface files: the parent links, the slot weight, the use counts
-   and `repair` are private there). It sets the parent of each entry
-   without one, recounts uses when the weights differ and repairs the
-   block: one step and one a statement adopted. On the builder the
+   interface files: the parent links and `repair` are private there).
+   It sets the parent of each entry without one and repairs the
+   block: one step and one a statement adopted. It recounts no use
+   and stores no weight, and says so as a precondition a debug build
+   checks, as does the rows form of `own`: the arena holds no weighted
+   switch (`weighted_switches == 0`), so every use weight is 1. Only a
+   `Switch` of level L is weighted (`is_weighted_switch`,
+   `edge_weight`); the count rises and falls where such a node is
+   counted and released (`edit.rs`, the accounting of a node). The
+   lowering reads those from its source arena and writes level J into
+   an arena of its own (`State::with`, `Bir::default()`), the replay
+   runs on that arena after `finish_bulk` (`State::finish`), and a
+   JavaScript program imported into rows has none. The branch that
+   recounted ran in no test and, unlike `replace`, stored no weight:
+   it is deleted. A second precondition is stated and not checked: an
+   adoption computes no capture (`replace` does, `capture_moved`), so
+   the statements adopted use no variable across a function or a loop
+   boundary they did not use it across before; a test that adopted a
+   fresh `f();` into a literal's body failed validation with "missing
+   capture flag", and the rules never do that. On the builder the
    statement's row gains the inherited flags of the statements put
    back and loses none (a superset: a flag the rules removed below
    stays set, which costs a descent and no correctness). Rests on the
@@ -7824,7 +7870,20 @@ fixtures corpus (no OCaml compiler was built in the sandbox), the
     Before the flip it needs one of: the drop done where the
     expression statement is built, before the function around it
     closes; or the free entries of a dropped literal taken out of the
-    rows around it. Neither is designed here.
+    rows around it. Neither is designed here. The reference names the
+    FLATTENED program (the coordinator's runs of the OCaml compiler
+    and of the default build of the Rust compiler, which agree): with
+    the literal dropped, `let _ = c ? (z => z + y) : ext2()` and the
+    same written `if c { ignore(z => z + y) } else { ext2() }` both
+    print `let y = ext(); return y + 1 | 0;` in the function; with
+    the literal kept, `if c { use(z => z + y) }`, both print `let y$1
+    = ext();`. So the new naming must name the flattened program too.
+    The build counts the form: `Sealed::seal_dropped_literals`, the
+    function literals released during the replay (only the seal
+    releases one), read from the scope rows before and after the
+    walk; check mode reports it for each unit. It is 0 on the runtime
+    and on `tests/tests`, 1 on the reproducer, and the fixtures corpus
+    has not been read by anyone: the builder's bridge job shows it.
 13. *The debug assertion owed by T6r-f's review (item 3):* both arms
     of `Replay::statement` that take a literal without a closed row
     assert the walk is quiet. It did not fire in the three filters or
@@ -7835,17 +7894,61 @@ fixtures corpus (no OCaml compiler was built in the sandbox), the
     155 to 86, 104, 86, 156, the same at both widths; a warm replay
     allocates nothing.
 15. *F4 and F7 stay* though no corpus unit reaches them: (e).
-16. *One slice, two commits, the first of 746 changed lines:* (f).
-17. *The `if` of F3 and F5 has no source location.* The pass gives it
-    the conditional's; no conditional the lowering builds has one, and
-    `seal::conditional` asserts it in debug builds. Neither corpus
-    enables source maps, so mappings are compared in the oracle tests
-    only. A review should confirm.
-18. *The counters* (`Sealed`, ten `usize`) are flattened into
-    `SwitchStats` (`#[serde(flatten)]`) and reported by check mode.
+16. *One slice, two commits, the first of 804 changed lines:* (f).
+17. *The statement F3 or F5 writes takes the conditional's source
+    location*, as the pass gives it (`source_loc: j.expr_loc(expr)`).
+    The first build carried none and asserted that no lowered
+    conditional has one; that was wrong. The backend in use locates
+    the expression a call or a primitive with default compilation
+    compiles to (`compile_apply_call`, C:1372; C:1930), the lowering
+    does the same (`call.rs`, `prim.rs`: `js.locate`), and a primitive
+    of two literals compiles to a conditional: `min(2, 3)` is `2 < 3
+    ? 2 : 3`, located, on both sides. Returned, it is the conditional
+    of an F5, and with source maps on the pass's `if` has a mapping
+    the first build's did not (`"mappings":";;;AAAI"` against `""`).
+    The seal reads the location (`Js::location`, new on trunk in this
+    pull request, rows only: the builder has no form of `located`,
+    `locate` or `locate_stmt`) and gives it to the statement it writes
+    (`locate_stmt`): the `if` of F5 and of F3, and the test F3 leaves
+    alone. Tests: `a_located_conditional_gives_its_location_to_the_if_the_seal_writes`
+    (the main oracle with mappings, every context) and
+    `the_statement_written_for_a_located_conditional_has_its_location`
+    (hand-built: F3, F5 and the test alone, located and not). A
+    located conditional with an effect in a branch, the F3 form, was
+    not found through the lowering (the located conditionals found
+    are pure), so F3 has the hand-built test only. The pass also gives
+    F3's statement the comment of the statement it replaces; the
+    lowering's interface makes no statement comment, so none can be
+    there. Neither corpus enables source maps.
+18. *The counters* (`Sealed`, eleven `usize`, 88 bytes) are flattened
+    into `SwitchStats` (`#[serde(flatten)]`) and reported by check
+    mode.
 19. *`deep_constant`'s cost note* (T6r-f review, item 7) says the
     stack is the call's own local of eight entries, so a deeper
     element allocates once a call.
+20. *The lists of the `if` F3 and F5 write hold the parts of a
+    branch, where the pass holds one block.* The pass puts what
+    `this.statement(S::exp(e))` returns into `j.stmt_list(..)` as it
+    is: a branch F1, F2, F4 or F6 rewrites stays ONE block statement
+    in the `if`'s list. The seal seals that list like any other, so
+    the parts are statements of the list itself: `c ? (f(), g()) :
+    h();` is `If(c, [Block[f(); g()]], ..)` on the pass and `If(c,
+    [f(); g()], ..)` on the seal. The trees differ and the JavaScript
+    does not: the printer writes a block in a list without braces,
+    and no pass after the flatten pass reads the difference. Shown by
+    `a_branch_a_rule_rewrites_prints_as_the_pass_prints_it`: nine
+    branches (a sequence; a sequence with a trivial part, at its end
+    and in its middle; a block literal with a trivial first element;
+    a block literal of two; an assignment of a sequence; a
+    conditional; a sequence whose part is a block literal; a sequence
+    holding a conditional), each in four statements (used for its
+    effect; that as the head of a returned sequence, where the pass
+    splices too; returned; returned after a head), 36 forms. Each
+    prints the same text on both judges: as sealed against the
+    flatten pass, and after the passes that follow the flatten pass
+    on both programs (`bir_passes_oracle`). `Unit::sealed` runs both
+    judges for every hand-built test now. The tree difference is
+    accepted on that.
 
 **What this design changes in what T6 fixed before.** The re-cut row
 T6u named `JsStmt::seal` on `Rows` and edits of `bir/shadow.rs`:
@@ -7859,8 +7962,39 @@ nested `if`s (plain nested blocks are spliced now), its numbers kept.
 The rows form of `own` is `#[inline]`. In oracle_tests.rs the
 expected side is flattened and the passes lists lose pass 1.
 
-Decisions a review should confirm: 5, 7 (the superset of flags and
-the primitive in edit.rs), 12, 16, 17.
+`Js::location` is new in `js.rs` and on rows.
+
+Decisions a review should confirm: 7 (the superset of flags, and the
+two preconditions of the primitive in edit.rs), 12, 16, 20. Decision
+5 was confirmed node kind by node kind by the first review, and 17
+is corrected.
+
+**Corrections after the review of the fourteenth turn.** One line an
+item of the coordinator's list.
+
+1. *The lists of the `if` F3 and F5 write.* `State:` the trees
+   differ, every text agrees on both judges in 36 forms; accepted as
+   decision 20, the test is in the build.
+2. *The tests of the interface on trunk.* `State:` done in pull
+   request 434: the rows test of `set_literal_body_adopting` validates
+   and reads the body's purity; the builder's flags test has one
+   carrier each of `HAS_FUN`, `HAS_GLOBAL` and `SEAL`; the two pairs
+   compare what each statement holds on both sides. Each seen to fail
+   on the wrong body named.
+3. *`adopt_block_list` and rows `own` under a weight.* `State:` the
+   precondition is stated and asserted, the recount deleted (decision
+   7).
+4. *The prompt's contradiction on the external-shadow tests.*
+   `State:` the prompt names every line that changes ((10) of "the
+   task wins").
+5. *The doc comment of `mod both`.* `State:` moved back.
+6. *Decision 17.* `State:` wrong as first written; the seal carries
+   the location, `Js::location` is on trunk, two tests are in the
+   build.
+7. *Decision 12.* `State:` the three outputs are recorded and the
+   build counts the form; the fix is not designed.
+8. *Cost.* `State:` accepted by the coordinator as measured; the
+   paragraph is in (g).
 
 ### 11.5 Worker prompt for T4b
 
@@ -14303,10 +14437,12 @@ changed.
 
 T6u (with the common block of phase C and the common block of T6x-a1
 to T6x-a4; read also 11.4 "T6u: the seal", (a) to (g) and decisions 1
-to 19). Written from a throw-away build that ran (pull request 434;
-the diff is the two comments there that start `// T6X-THROWAWAY T6u`,
-"1 of 2" and "2 of 2", built on the commit 751e1216b of that pull
-request's branch: the build is larger than one comment holds).
+to 20). Written from a throw-away build that ran and was corrected
+once after its review (pull request 434; the diff is the two comments
+there that start `// T6X-THROWAWAY T6u v2`, "1 of 2" and "2 of 2",
+built on the commit 84e1bb8ba7 of that pull request's branch: the
+build is larger than one comment holds. The two comments that start
+`// T6X-THROWAWAY T6u (` are the first build: not those).
 
 ```text
 Task T6u: the seal. The flatten rules F1 to F8 are applied by the walk
@@ -14319,11 +14455,12 @@ with "- " (continuation lines indented by two spaces).
 
 Precondition, check it first and stop with a report if it fails. From
 compiler-rust: `grep -c 'fn set_body_adopting' src/bir/lower/js_stmt.rs`
-prints 1 and `grep -c 'fn adopt_block_list' src/bir/edit.rs` prints 1
-(pull request 434 is merged); `ls src/bir/lower/seal.rs` finds no
+prints 1, `grep -c 'fn adopt_block_list' src/bir/edit.rs` prints 1 and
+`grep -c 'fn location' src/bir/lower/js.rs` prints 1 (pull request 434
+is merged); `ls src/bir/lower/seal.rs` finds no
 file; the three filters (`cargo test --manifest-path
 compiler-rust/Cargo.toml --lib bir::lower`, `--lib bir::j`, `--lib
-emit::builder`) read 595, 131 and 85, none ignored; `python3
+emit::builder`) read 596, 131 and 85, none ignored; `python3
 ../scripts/count_lowering_ids.py --self-test` prints
 `count_lowering_ids self-test ok: 32 files, 0 transition calls`; the
 four allocation pins of src/bir/lower/unit.rs read 85, 103, 85, 155;
@@ -14334,7 +14471,8 @@ gives: say both numbers.
 
 Yours: src/bir/lower/seal.rs (new); in src/bir/lower/names.rs the
 struct `Frame`, the struct `Held`, `Scratch`, `Storage::reserve`, the
-new `Storage::sealed`, `Replay::statements`, `Replay::open`, the new
+new `Storage::sealed`, the two loops over the scope rows in `replay`,
+`Replay::statements`, `Replay::open`, the new
 `Replay::seal` and `Replay::close_group`, `Replay::give`,
 `Replay::statement`, and in its tests `row_sizes`,
 `ten_thousand_nested_lists_move_each_statement_once`, the helpers of
@@ -14356,7 +14494,7 @@ as it is for the backend in use.
 How to build it. Apply the posted build AS IT IS, from the repository
 root: save the fenced diff of each of the two comments to a file and
 run `git apply` on the first, then on the second (the first line of a
-comment, `// T6X-THROWAWAY T6u ...`, is not part of the diff; a hunk
+comment, `// T6X-THROWAWAY T6u v2 ...`, is not part of the diff; a hunk
 has two lines of context). If one does not apply, stop and report the
 hunk: do not write the hunk by hand. Do not rewrap, reword or
 reformat a doc comment or a line of it, and do not run a formatter
@@ -14366,8 +14504,8 @@ What the slice is, so that you can check what you applied:
 
 - seal.rs. `Mode { Off, Seal, Entered }` (1 byte); `Pending<S> {
   statement, mode, group }` (8 bytes on rows); `Marks { pending,
-  staged, mode, changed, group }` (12 bytes); `Sealed` (ten counters,
-  80 bytes); `Work<S> { pending, sealed }`; `Outcome { Final {
+  staged, mode, changed, group }` (12 bytes); `Sealed` (eleven
+  counters, 88 bytes); `Work<S> { pending, sealed }`; `Outcome { Final {
   statement, literals, bodies, written }, Replaced }`. `step(js, a,
   statement, mode, work)` counts one offer, returns the statement as
   final when `mode == Mode::Off`, and else matches the statement's
@@ -14376,9 +14514,12 @@ What the slice is, so that you can check what you applied:
   Bin) if assigns_sequence` F4, `(Exp, Cond)` F3, `(Block, _)` F7 and
   F8, anything else final in `mode`. The helpers are `take`,
   `trivial`, `part`, `branch`, `strip`, `sequence`,
-  `assigns_sequence`, `pure`, `unentered`, `conditional`. No node is
-  read: every read is `Js::kind`, `Js::aux`, `Js::has`, `Js::operand`,
-  `Js::located`, `JsStmt::stmt_kind` or `JsStmt::value_of`.
+  `assigns_sequence`, `pure`, `unentered`, `conditional`, `located`.
+  `conditional` gives the conditional's source location with its
+  three operands, and F3 and F5 give it to the statement they write
+  (`located`: `JsStmt::locate_stmt`). No node is read: every read is
+  `Js::kind`, `Js::aux`, `Js::has`, `Js::operand`, `Js::location`,
+  `JsStmt::stmt_kind` or `JsStmt::value_of`.
 - names.rs. `Frame` gains `seal: Marks` (24 bytes); `Held` gains
   `literal_mode` and `body_mode` (still 24); `Scratch::seal` is the
   `Work`; `Storage::reserve` reserves `seal.pending` once, by the node
@@ -14390,7 +14531,11 @@ What the slice is, so that you can check what you applied:
   group frame closes by `close_group`. `Replay::statement` takes the
   two modes and has, in both arms that take a function literal
   without a closed row, `debug_assert!(quiet, "a function literal
-  without a closed row outside a quiet walk")`.
+  without a closed row outside a quiet walk")`. `replay` counts, in
+  the loop over the scope rows at its start (which now runs in an
+  active unit too) and in the one at its end, the closed rows a header
+  names whose literal has no owner; the difference is
+  `Sealed::seal_dropped_literals`.
 - lam_compile.rs. The backend in use flattens where it did (the call
   is written out where `finish_lowered_output` was called); the gate's
   `before` is its program after that pass; the new side calls
@@ -14413,14 +14558,20 @@ two depths). After commit 2, in names.rs:
 `the_heads_of_a_returned_sequence_are_sealed_with_their_tests_entered`,
 `a_function_literal_in_a_branch_the_seal_drops_is_not_entered`,
 `the_seal_offers_each_statement_once_at_any_width_and_depth`,
-`the_seal_splices_ten_thousand_nested_blocks_into_one_list`; in
-oracle_tests.rs
-`a_global_in_a_branch_the_seal_makes_a_list_of_is_covered_by_the_list_around_it`
+`the_seal_splices_ten_thousand_nested_blocks_into_one_list`,
+`a_branch_a_rule_rewrites_prints_as_the_pass_prints_it`,
+`the_statement_written_for_a_located_conditional_has_its_location`;
+in oracle_tests.rs
+`a_global_in_a_branch_the_seal_makes_a_list_of_is_covered_by_the_list_around_it`,
+`a_global_in_a_branch_of_a_conditional_used_for_its_effect_is_covered_by_the_list_around_it`
 and
-`a_global_in_a_branch_of_a_conditional_used_for_its_effect_is_covered_by_the_list_around_it`.
-Each hand-built test is judged by the flatten pass on the same tree
-(`Unit::sealed`), but the two step tests, whose trees are too deep for
-the recursive export (`Unit::sealed_deep`: the sealed tree validates).
+`a_located_conditional_gives_its_location_to_the_if_the_seal_writes`.
+A hand-built test is judged twice by `Unit::sealed`: the sealed tree
+prints as the flatten pass prints the tree as built, and both print
+the same after the passes that follow the flatten pass
+(`bir_passes_oracle`). The two step tests and the location test are
+not: their trees are too deep for the recursive export, or what they
+read is not text (`Unit::sealed_deep`: the sealed tree validates).
 The four allocation pins of unit.rs read 86, 104, 86, 156: one more a
 fresh unit, the `reserve_exact` of the work stack (decision 14). If
 you see other numbers, stop and report them; do not write the numbers
@@ -14433,11 +14584,17 @@ paste the failing lines in the pull request:
   offer the statement a second time: `let seal::Outcome::Final {
   statement, .. } = seal::step(&mut *self.js, &mut *self.bir,
   statement, mode, &mut self.scratch.seal) else { unreachable!() };`.
-  Eleven tests of `--lib bir::lower` fail, all in `names` (the eleven
-  of commit 2), `the_seal_offers_each_statement_once_at_any_width_and_depth`
-  among them.
+  Eleven tests of `--lib bir::lower` fail, all in `names` (those of
+  commit 2 that read `seal_offered`),
+  `the_seal_offers_each_statement_once_at_any_width_and_depth` among
+  them.
 - In `seal::unentered`, return `mode`: one test fails,
   `the_heads_of_a_returned_sequence_are_sealed_with_their_tests_entered`.
+
+A third, if you want to see the location held: in `seal::located`,
+write `let _ = (loc, &mut statement);` for the `if let`: two fail,
+`the_statement_written_for_a_located_conditional_has_its_location`
+and `a_located_conditional_gives_its_location_to_the_if_the_seal_writes`.
 
 Where the common blocks and this task disagree, the task wins: (1) the
 allocation pins move as said and `Frame` is 24 bytes; no other
@@ -14450,9 +14607,27 @@ self-test's line, not the totals line: it reads 33 files after commit
 the like are used in tests only; (6) "a changed expected value in a
 test of the lowering": the tests named above change as said and no
 other; (7) the fragment is one bullet, not one line; (8) the size:
-commit 1 is 746 changed lines, accepted by the design (THREE_TREES
+commit 1 is 804 changed lines, accepted by the design (THREE_TREES
 11.4, "T6u: the seal", decision 16); (9) the build is two comments,
-not one.
+not one; (10) the external-shadow tests of oracle_tests.rs change in
+these lines and in no other: in `shadow_rule`, `new_text(build, None,
+&[1])` becomes `new_text(build, None, &[])` and `&[1, 3, 4, 5, 6]`
+becomes `&[3, 4, 5, 6]`; the same list loses its 1 in
+`the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide`,
+`an_imported_module_shadows_the_global_of_its_name_everywhere`,
+`a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global_of_its_name`,
+`shadow_after_substitution` and
+`an_assigned_element_the_substitution_pass_binds_shadows_the_global`
+(one call each, with the comment above it where it names the passes);
+`new_text_assigning` loses its arm `1 => flatten(program)` and the
+import it used; `step_a` and
+`a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_it`
+read `shadow(bridge_j::export_js(..))` without `flatten(..)`;
+`export_coercion_consumes_the_export_tuple_occurrence` gives
+`pair.before[0]` to `apply_external_shadow_pass` without flattening
+it again. That is the posted build. An expected text, a count or an
+assertion of any of these tests changed, or any other line of an
+external-shadow test, is the failure the list below names.
 
 Commits, in order; each compiles and passes the three filters alone:
 
@@ -14474,7 +14649,9 @@ then 0. In src/bir/lower/names.rs: `grep -c 'seal::step'` 0, then 3
 0, then 3; `grep -c set_literal_body_adopting` 0, then 1; `grep -c 'a
 function literal without a closed row outside a quiet walk'` 0, then
 2. `grep -c 'mod seal' src/bir/lower/mod.rs`: 0, then 1. `grep -c
-'js.own(' src/bir/lower/seal.rs`: 2. `grep -c apply_js_flatten_pass
+'js.own(' src/bir/lower/seal.rs`: 2; `grep -c 'js.location('` and
+`grep -c locate_stmt` there: 1 and 1. `grep -c seal_dropped_literals
+src/bir/lower/names.rs`: 0, then 4. `grep -c apply_js_flatten_pass
 src/bir/lower/oracle_tests.rs`: 8, then 4. The row's search (the test
 module cut off with `sed -E '/^mod tests|^#\[cfg\(test\)\]$/q'
 src/bir/lower/F.rs`, then `grep -cE
@@ -14482,19 +14659,19 @@ src/bir/lower/F.rs`, then `grep -cE
 names.rs, mod.rs, unit.rs and globals.rs, and 0 for every other
 non-test file of src/bir/lower, before and after.
 
-Counts you must see: after commit 1 the three filters 596, 131, 85,
-after commit 2 609, 131, 85, none ignored; the allocation pins 86,
+Counts you must see: after commit 1 the three filters 597, 131, 85,
+after commit 2 613, 131, 85, none ignored; the allocation pins 86,
 104, 86, 156; `cargo clippy --manifest-path compiler-rust/Cargo.toml
 --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo
 doc --no-deps` (from compiler-rust) clean after each commit; from
 compiler-rust `python3 ../scripts/check_lowering_cost_docs.py --base
-origin/ocaml-to-rust-rewrite` ends `changed/new=25;
+origin/ocaml-to-rust-rewrite` ends `changed/new=27;
 missing/generic=0`; the self-test prints `count_lowering_ids
 self-test ok: 33 files, 0 transition calls`. `git diff --numstat` of
 commit 1: 4 and 0 for export.rs, 3 and 0 for ffi_args.rs, 5 and 2 for
-globals.rs, 6 and 0 for mod.rs, 169 and 47 for names.rs, 22 and 20
-for oracle_tests.rs, 412 and 0 for seal.rs, 10 and 5 for unit.rs, 18
-and 23 for lam_compile.rs. Of commit 2: 381 and 0 for names.rs, 58
+globals.rs, 6 and 0 for mod.rs, 194 and 59 for names.rs, 22 and 20
+for oracle_tests.rs, 433 and 0 for seal.rs, 10 and 5 for unit.rs, 18
+and 23 for lam_compile.rs. Of commit 2: 489 and 0 for names.rs, 81
 and 0 for oracle_tests.rs.
 
 Gates of the pull request, beside those of the common blocks: CI
@@ -14507,28 +14684,33 @@ then build: runtime `statements` 1,934 then 2,286, `descended` 5,462
 then 5,293, `name_replay_steps` 8,315 then 8,498, `global_steps`
 2,729 then 2,729, `globals_qualified` 0 then 0, `seal_offered` 2,303,
 the rules F1 to F6 and F7 with F8 7, 0, 5, 0, 166, 7, 3, `seal_dropped`
-0, `seal_groups` 0; `tests/tests` `statements` 22,236 then 24,037,
+0, `seal_groups` 0, `seal_dropped_literals` 0; `tests/tests` `statements` 22,236 then 24,037,
 `descended` 72,139 then 71,186, `name_replay_steps` 107,807 then
 108,655, `global_steps` 26,076 then 26,091, `globals_qualified` 31
 then 31, `seal_offered` 24,203, the rules 8, 3, 42, 0, 841, 99, 58,
-`seal_dropped` 0, `seal_groups` 2. Report CI's numbers and the rule
-counts of the fixtures, which the design turn did not run. Stop and
+`seal_dropped` 0, `seal_groups` 2, `seal_dropped_literals` 0. Report
+CI's numbers and the rule counts of the fixtures, which the design
+turn did not run, and `seal_dropped_literals` on each of the three
+corpora. If it is not zero on a corpus, a unit of it has the form of
+decision 12: find the unit (its report has the counter), write in the
+pull request the unit, the source form and the two name texts (the
+JavaScript the backend in use prints for the function and the names
+the naming log gives it, from the unit's naming differences), and
+stop: the fix is not this task's. Stop and
 report, without changing code to hide it: a unit that is not
 identical; a naming log difference (a unit where the seal drops a
 function literal reads one: decision 12; name the unit and the
 source form); `scopes` or `reserved` different from the base's on a
 unit; the debug assertion "a function literal without a closed row
-outside a quiet walk" firing (name the unit); the debug assertion "a
-conditional with a source location at the seal" firing. The parity
-jobs green. `Instruction count` read and reported. The body lists the
+outside a quiet walk" firing (name the unit). The parity jobs green. `Instruction count` read and reported. The body lists the
 allocation pins and the size that moved, every test changed or added
 (the lists above), and that no attribute was added but
 `#[serde(flatten)]` on `SwitchStats::sealed` and the `derive`s of
 seal.rs.
 
 Run by the design turn, in a copy that was not pushed: the three
-filters at 609, 131, 85 (596 after commit 1); clippy and `cargo doc`
-clean on both commits; the cost check at `changed/new=25;
+filters at 613, 131, 85 (597 after commit 1); clippy and `cargo doc`
+clean on both commits; the cost check at `changed/new=27;
 missing/generic=0`; the self-test at zero; the breaks above; a
 check-mode debug build of the runtime and of `tests/tests` before and
 after, with the lowering stage identical on the same units (113 of
@@ -14557,7 +14739,8 @@ dropped because no corpus unit reaches it (F4, F7); an expected text
 of a hand-built test written from what the seal prints where the
 flatten pass prints otherwise; an allocation count or a step count
 written from what the test prints without the reason; an `allow`; a
-test ignored; an external-shadow test of oracle_tests.rs changed.
+test ignored; an external-shadow test of oracle_tests.rs changed in
+any line but those of (10) above.
 ```
 
 ## 12. Risks and what was not measured
