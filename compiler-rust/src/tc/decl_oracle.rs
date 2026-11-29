@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn the_seeds_reach_both_verdicts() {
         let verdicts: Vec<Verdict> = (0..60).map(|seed| old_judge(&source(&generate(seed)))).collect();
-        assert!(verdicts.iter().any(|verdict| *verdict == Verdict::Rejected));
+        assert!(verdicts.contains(&Verdict::Rejected));
         assert!(verdicts.iter().any(|verdict| matches!(verdict, Verdict::Accepted(_))));
     }
 

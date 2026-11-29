@@ -1,0 +1,655 @@
+//! Tests of slice R5a (CHECKER_REWRITE "R5a as designed").
+//!
+//! The first part runs today on the old checker and pins what an
+//! annotation is translated to: the annotations of [`ANNOTATIONS`], each
+//! with the line of the canonical signature that shows the type of
+//! `external v: <annotation> = "v"`. The old checker is driven as the R4
+//! tests drive it (`r4_tests::old_checker`).
+//!
+//! The second part is the acceptance tests of R5a-1, ignored until the
+//! slice is built. Each names the `todo!` slices it reaches. The new
+//! checker's side writes its type table by hand, as the kernel's tests
+//! do: the predefined types through `Decls::predefine`, and the two
+//! abstract types of [`PRELUDE`] as rows and binders.
+
+use super::decl::Decls;
+use super::expand::{LOCAL, TypeInfo, TypeTable};
+use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
+use super::r4_tests::{Program, old_checker};
+use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Resolved, Scopes};
+use super::steps;
+use super::unify::Checker;
+use super::walk::typetexp::{Annot, AnnotState, Policy};
+use super::{Declined, Stop};
+use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parser::ast::StructureItemDesc;
+use crate::parser::{Parser, module};
+use std::fmt::Write;
+
+/// The declarations every annotation of the tests may name, beside the
+/// predefined types: an abstract type of one parameter and one of two.
+const PRELUDE: &str = "type k<'a>\ntype p<'a, 'b>\n";
+
+/// An annotation and the canonical line of `external v: <annotation> =
+/// "v"` after [`PRELUDE`], as today's checker prints it (observed;
+/// `old_checker_annotations_are_pinned` keeps it observed). In the
+/// canonical form `&n(..)` numbers a node that is not a variable and `'n`
+/// a variable, each in the order first met; `'n:a` is a variable named
+/// `a`.
+const ANNOTATIONS: [(&str, &str); 14] = [
+    // A constructor without arguments (typetexp.ml:355-391).
+    ("int", "value v: &0(int)"),
+    // A tuple (350-354).
+    ("(int, string)", "value v: &0(tuple(&1(int), &2(string)))"),
+    // One arrow node of two parameters; `'a` is one node at both uses
+    // (304-321: the second use finds `used_variables`).
+    ("(int, 'a) => array<'a>", "value v: &0((&1(int), '0:a) => &2(array<'0:a>))"),
+    // `_` is a new variable each time (296-303), and one `_` stands for
+    // both parameters of `p`, translated once per parameter (359-363):
+    // `'1` and `'2` are two nodes.
+    ("k<_> => p<_>", "value v: &0((&1(k<'0>)) => &2(p<'1, '2>))"),
+    ("p<'a, k<'a>>", "value v: &0(p<'0:a, &1(k<'0:a>)>)"),
+    // A labelled and an optional parameter: the optional one's type is
+    // `option` around it (326-331).
+    (
+        "(~x: int, ~y: string=?) => unit",
+        "value v: &0((~x:&1(int), ?y:&2(option<&3(string)>)) => &4(unit))",
+    ),
+    ("_ => _", "value v: &0(('0) => '1)"),
+    ("('a, 'b, 'a)", "value v: &0(tuple('0:a, '1:b, '0:a))"),
+    // An arrow in the result of an arrow is its own node.
+    (
+        "int => (string => float)",
+        "value v: &0((&1(int)) => &2((&3(string)) => &4(float)))",
+    ),
+    (
+        "option<list<result<int, 'e>>>",
+        "value v: &0(option<&1(list<&2(result<&3(int), '0:e>)>)>)",
+    ),
+    ("unit => unit", "value v: &0((&1(unit)) => &2(unit))"),
+    // An arrow as a parameter, and a tuple inside a constructor.
+    (
+        "(int => string, k<(int, 'a)>) => 'a",
+        "value v: &0((&1((&2(int)) => &3(string)), &4(k<&5(tuple(&6(int), '0:a))>)) => '0:a)",
+    ),
+    ("p<int, _>", "value v: &0(p<&1(int), '0>)"),
+    ("array<array<bool>>", "value v: &0(array<&1(array<&2(bool)>)>)"),
+];
+
+/// Annotations today's checker rejects, each with the arm of OCaml that
+/// raises (compiler/ml/typetexp.ml). The new checker stops with
+/// `Stop::Error` on each.
+const REJECTED: [&str; 5] = [
+    // `Type_arity_mismatch` (364-369).
+    "k<int, int>",
+    "int<int>",
+    "p<int>",
+    // `Unbound_type_constructor` (98-102).
+    "missing",
+    // `Invalid_variable_name` (308-309).
+    "k<'_a>",
+];
+
+/// Annotations R5a-1 declines, with the variant (CHECKER_REWRITE 10.5).
+const DECLINED: [(&str, Declined); 6] = [
+    ("{\"x\": int}", Declined::ObjectType),
+    ("[#a | #b]", Declined::PolyVariantType),
+    ("int as 'a", Declined::AliasType),
+    ("M.t", Declined::TypePath),
+    ("module(S)", Declined::PackageType),
+    ("(@as(\"x\") int) => int", Declined::TypeAttribute),
+];
+
+fn external(annotation: &str) -> String {
+    format!("{PRELUDE}external v: {annotation} = \"v\"\n")
+}
+
+/// The line `value v: ..` of today's checker for an annotation, or `None`
+/// when it rejects the program.
+fn old_line(annotation: &str) -> Option<String> {
+    let text = external(annotation);
+    match super::decl_oracle::old_judge(&text) {
+        super::decl_oracle::Verdict::Rejected => None,
+        super::decl_oracle::Verdict::Accepted(signature) => Some(
+            signature
+                .lines()
+                .find(|line| line.starts_with("value v: "))
+                .expect("the external's line")
+                .to_string(),
+        ),
+    }
+}
+
+/// Runs today. Every line of [`ANNOTATIONS`] is what today's checker
+/// prints, through both drivers of it the tests have.
+#[test]
+fn old_checker_annotations_are_pinned() {
+    for (annotation, line) in ANNOTATIONS {
+        assert_eq!(old_line(annotation).as_deref(), Some(line), "{annotation}");
+    }
+    let source: &'static str = Box::leak(external(ANNOTATIONS[2].0).into_boxed_str());
+    let old = old_checker(&Program {
+        deps: &[],
+        source,
+        lines: &[],
+        warnings: &[],
+    });
+    assert!(old.signature.lines().any(|line| line == ANNOTATIONS[2].1));
+}
+
+/// Runs today. Today's checker rejects every program of [`REJECTED`].
+#[test]
+fn old_checker_rejects_the_rejected_annotations() {
+    for annotation in REJECTED {
+        assert_eq!(old_line(annotation), None, "{annotation}");
+    }
+}
+
+/// The new checker's side: a checker, scopes with the predefined types
+/// in scope 0 and the types of [`PRELUDE`] in scope 1.
+struct World {
+    c: Checker,
+    scopes: Scopes,
+    decls: Decls,
+    st: AnnotState,
+}
+
+fn world() -> World {
+    let mut w = World {
+        c: Checker::new(Graph::default(), TypeTable::default()),
+        scopes: Scopes::new(),
+        decls: Decls::default(),
+        st: AnnotState::default(),
+    };
+    w.scopes.enter();
+    w.decls.predefine(&mut w.c, &mut w.scopes, &mut w.st);
+    w.scopes.enter();
+    for (name, arity) in [("k", 1), ("p", 2)] {
+        let type_index = w.c.types.rows.len() as u32;
+        w.c.types.rows.push(TypeInfo {
+            manifest: NONE,
+            scope: 0,
+            newtype: NONE,
+            arity,
+            flags: LOCAL,
+            reserved: 0,
+        });
+        let name = w.scopes.names.intern(name);
+        let binder =
+            w.scopes
+                .binders
+                .push(Key::new(name, Namespace::Type), type_index, NONE, BinderKind::Type);
+        w.scopes.bind(binder);
+    }
+    w
+}
+
+/// Parse `external v: <annotation> = "v"` alone: the arena and the
+/// annotation's node.
+fn parse(annotation: &str) -> (ParseArena, CoreTypeIdx) {
+    let text = format!("external v: {annotation} = \"v\"\n");
+    let mut parser = Parser::new("Case.res", &text);
+    let structure = module::parse_structure(&mut parser);
+    let root = match &structure[0].pstr_desc {
+        StructureItemDesc::Pstr_primitive(description) => description.pval_type,
+        other => panic!("not an external: {other:?}"),
+    };
+    (parser.into_arena(), root)
+}
+
+fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+    Annot {
+        c: &mut w.c,
+        scopes: &mut w.scopes,
+        arena,
+        st: &mut w.st,
+    }
+    .transl_type(root, policy)
+}
+
+/// The canonical form of a node of the new graph, in the syntax of
+/// today's canonical signature for the nodes R5a-1 makes.
+fn canon(w: &mut World, root: Ty) -> String {
+    fn go(w: &mut World, ty: Ty, out: &mut String, vars: &mut Vec<Ty>, nodes: &mut u32) {
+        let ty = w.c.g.repr(ty);
+        let node = w.c.g.nodes[ty.0 as usize];
+        if node.tag() == VAR {
+            let index = vars.iter().position(|&seen| seen == ty).unwrap_or_else(|| {
+                vars.push(ty);
+                vars.len() - 1
+            });
+            let _ = write!(out, "'{index}");
+            if node.a != NONE {
+                let _ = write!(out, ":{}", w.scopes.names.text(super::name_table::Name(node.a)));
+            }
+            return;
+        }
+        let _ = write!(out, "&{nodes}(");
+        *nodes += 1;
+        let arity = node.arity();
+        match node.tag() {
+            CONSTR => {
+                let name = (0..w.scopes.binders.len())
+                    .find(|&binder| {
+                        w.scopes.binders.kind[binder as usize] == BinderKind::Type
+                            && w.scopes.binders.payload[binder as usize] == node.a
+                    })
+                    .map(|binder| Key(w.scopes.binders.key[binder as usize]).name())
+                    .expect("a type with a binder");
+                out.push_str(&w.scopes.names.text(name).to_string());
+                assert_eq!(w.c.g.lists[node.b as usize], Ty(NONE), "an empty memo slot");
+                if arity != 0 {
+                    out.push('<');
+                    for at in 0..arity {
+                        if at != 0 {
+                            out.push_str(", ");
+                        }
+                        let arg = w.c.g.lists[(node.b + 1 + at) as usize];
+                        go(w, arg, out, vars, nodes);
+                    }
+                    out.push('>');
+                }
+            }
+            TUPLE => {
+                out.push_str("tuple(");
+                for at in 0..arity {
+                    if at != 0 {
+                        out.push_str(", ");
+                    }
+                    let element = w.c.g.lists[(node.b + at) as usize];
+                    go(w, element, out, vars, nodes);
+                }
+                out.push(')');
+            }
+            ARROW => {
+                out.push('(');
+                for at in 0..arity {
+                    if at != 0 {
+                        out.push_str(", ");
+                    }
+                    let param = w.c.g.params[(node.b + at) as usize];
+                    if param.label != NONE {
+                        out.push(if param.label & 1 != 0 { '?' } else { '~' });
+                        let name = super::name_table::Name(param.label >> 1);
+                        out.push_str(&w.scopes.names.text(name).to_string());
+                        out.push(':');
+                    }
+                    go(w, param.ty, out, vars, nodes);
+                }
+                out.push_str(") => ");
+                go(w, Ty(node.a), out, vars, nodes);
+            }
+            other => panic!("a node R5a-1 does not make: tag {other}"),
+        }
+        out.push(')');
+    }
+    let mut out = String::from("value v: ");
+    go(w, root, &mut out, &mut Vec::new(), &mut 0);
+    out
+}
+
+/// R5a-1. Reaches `Decls::predefine`, `Annot::transl_type`,
+/// `Annot::find_type`, `TypeVars::used`, `TypeVars::add_used`,
+/// `StrNames::name` (all R5a-1) and no other slice.
+///
+/// Every annotation of [`ANNOTATIONS`] is translated to the type today's
+/// checker gives it, read LIVE from today's checker beside the pinned
+/// line. Arms: `_`, a variable (new and used), an arrow (plain, labelled,
+/// optional, grouped), a tuple, a constructor (nullary, with arguments,
+/// with the repeated `_`).
+#[test]
+#[ignore = "R5a-1 build"]
+fn annotations_agree_with_todays_checker() {
+    for (annotation, line) in ANNOTATIONS {
+        let mut w = world();
+        let (arena, root) = parse(annotation);
+        let ty = translate(&mut w, &arena, root, Policy::Extensible).expect(annotation);
+        assert_eq!(canon(&mut w, ty), line, "{annotation}");
+        assert_eq!(old_line(annotation).as_deref(), Some(line), "{annotation}");
+        assert!(w.st.frames.is_empty() && w.st.values.is_empty(), "{annotation}");
+    }
+}
+
+/// R5a-1. Reaches the same bodies as `annotations_agree_with_todays_
+/// checker`, and no other slice.
+///
+/// Every node is made at the current level, a variable holds its name
+/// and its serial, and the row of every annotation node is written: for
+/// `(int, 'a) => array<'a>` the root's row is the arrow, the row of the
+/// constructor `array` holds the `Resolved` of the binder of `array`
+/// whose payload is the node's type index, and the two uses of `'a` have
+/// one node in their rows.
+#[test]
+#[ignore = "R5a-1 build"]
+fn rows_levels_and_names() {
+    let mut w = world();
+    w.c.g.begin_def();
+    let level = w.c.g.level;
+    let (arena, root) = parse("(int, 'a) => array<'a>");
+    let first = w.c.g.nodes.len();
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert!(w.c.g.nodes[first..].iter().all(|node| node.level == level));
+    assert_eq!(w.st.rows[root.0 as usize].ty, ty);
+    assert_eq!(w.st.rows[root.0 as usize].resolved, NONE);
+    let arrow = w.c.g.nodes[ty.0 as usize];
+    assert_eq!((arrow.tag(), arrow.arity()), (ARROW, 2));
+    let result = w.c.g.nodes[arrow.a as usize];
+    assert_eq!((result.tag(), result.arity()), (CONSTR, 1));
+    let a = w.c.g.params[(arrow.b + 1) as usize].ty;
+    assert_eq!(w.c.g.lists[(result.b + 1) as usize], a);
+    let var = w.c.g.nodes[a.0 as usize];
+    assert_eq!(var.tag(), VAR);
+    assert_eq!(w.scopes.names.text(super::name_table::Name(var.a)), "a");
+    assert_eq!(var.b, a.0, "the serial of a variable is its index when made");
+    // The rows: exactly one row holds the arrow's result, and it names
+    // the binder of `array`.
+    let rows: Vec<_> = w.st.rows.iter().filter(|row| row.ty == Ty(arrow.a)).collect();
+    assert_eq!(rows.len(), 1);
+    let ResolvedKind::Binder(binder) = Resolved(rows[0].resolved).kind() else {
+        panic!("a binder")
+    };
+    assert_eq!(w.scopes.binders.payload[binder.0 as usize], result.a);
+    // Two rows hold `'a`: its two uses.
+    assert_eq!(w.st.rows.iter().filter(|row| row.ty == a).count(), 2);
+    // The used variable is kept for the item, at the location of its
+    // first use, until it is forgotten.
+    assert_eq!(w.st.vars.used.len(), 1);
+    assert_eq!(w.st.vars.used[0].ty, a);
+    let name = w.st.vars.used[0].name;
+    assert_eq!(w.st.vars.used(name), a);
+    w.st.vars.forget_used();
+    assert_eq!(w.st.vars.used(name), Ty(NONE));
+    assert!(w.st.vars.used.is_empty());
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// A variable an item used is one node across two annotations of the
+/// item (`used_variables` lives until it is emptied, typetexp.ml:738),
+/// and a new node after `forget_used`.
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_used_variable_lives_until_it_is_forgotten() {
+    let mut w = world();
+    let (arena1, root1) = parse("'a");
+    let (arena2, root2) = parse("k<'a>");
+    let first = translate(&mut w, &arena1, root1, Policy::Extensible).unwrap();
+    w.st.strs.reset();
+    let second = translate(&mut w, &arena2, root2, Policy::Extensible).unwrap();
+    let node = w.c.g.nodes[second.0 as usize];
+    assert_eq!(w.c.g.lists[(node.b + 1) as usize], first);
+    w.st.vars.forget_used();
+    // `arena2` is still the arena of the strings: no reset.
+    let third = translate(&mut w, &arena2, root2, Policy::Extensible).unwrap();
+    let node = w.c.g.nodes[third.0 as usize];
+    assert_ne!(w.c.g.lists[(node.b + 1) as usize], first);
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// `_` under `Policy::Fixed` is an error (typetexp.ml:300-302); a named
+/// variable is not (304-321 has no test of the policy for `Fixed`).
+#[test]
+#[ignore = "R5a-1 build"]
+fn the_fixed_policy_refuses_only_the_anonymous_variable() {
+    let mut w = world();
+    let (arena, root) = parse("k<_>");
+    assert_eq!(translate(&mut w, &arena, root, Policy::Fixed), Err(Stop::Error));
+    assert!(w.st.frames.is_empty() && w.st.values.is_empty());
+    w.st.strs.reset();
+    let (arena, root) = parse("k<'a>");
+    assert!(translate(&mut w, &arena, root, Policy::Fixed).is_ok());
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// Every annotation of [`REJECTED`] stops with `Stop::Error`, and today's
+/// checker rejects it (live). The arity is tested before an argument is
+/// translated (typetexp.ml:364-369 stands before 370): `k<int, missing>`
+/// makes no node.
+#[test]
+#[ignore = "R5a-1 build"]
+fn errors_stop_the_unit() {
+    for annotation in REJECTED {
+        let mut w = world();
+        let (arena, root) = parse(annotation);
+        assert_eq!(
+            translate(&mut w, &arena, root, Policy::Extensible),
+            Err(Stop::Error),
+            "{annotation}"
+        );
+        assert_eq!(old_line(annotation), None, "{annotation}");
+        assert!(w.st.frames.is_empty() && w.st.values.is_empty(), "{annotation}");
+    }
+    let mut w = world();
+    let (arena, root) = parse("k<int, missing>");
+    let nodes = w.c.g.nodes.len();
+    assert_eq!(translate(&mut w, &arena, root, Policy::Extensible), Err(Stop::Error));
+    assert_eq!(w.c.g.nodes.len(), nodes);
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// Every annotation of [`DECLINED`] stops with its variant when the node
+/// is entered, and `Policy::Univars` with `PolyType`.
+#[test]
+#[ignore = "R5a-1 build"]
+fn unbuilt_annotations_decline() {
+    for (annotation, reason) in DECLINED {
+        let mut w = world();
+        let (arena, root) = parse(annotation);
+        assert_eq!(
+            translate(&mut w, &arena, root, Policy::Extensible),
+            Err(Stop::Declined(reason)),
+            "{annotation}"
+        );
+    }
+    let mut w = world();
+    let (arena, root) = parse("int");
+    assert_eq!(
+        translate(&mut w, &arena, root, Policy::Univars),
+        Err(Stop::Declined(Declined::PolyType))
+    );
+}
+
+/// R5a-1. Reaches `Decls::predefine` and no other slice.
+///
+/// The predefined types have the type indices of `decl::PREDEFINED`, in
+/// order, each bound by its name in scope 0 with its arity, `PREDEF`,
+/// `LOCAL` and `DATATYPE` as the table says; `AnnotState::option` is the
+/// index of `option`.
+#[test]
+#[ignore = "R5a-1 build"]
+fn the_predefined_types_are_rows_and_binders() {
+    use super::expand::{DATATYPE, PREDEF};
+    let mut w = world();
+    assert_eq!(w.decls.first, super::decl::PREDEFINED.len() as u32);
+    for (index, (name, arity, datatype)) in super::decl::PREDEFINED.iter().enumerate() {
+        let info = w.c.types.info(index as u32);
+        assert_eq!(info.arity, *arity, "{name}");
+        assert_eq!(info.reserved & PREDEF, PREDEF, "{name}");
+        assert_eq!(info.flags & LOCAL, LOCAL, "{name}");
+        assert_eq!(info.flags & DATATYPE != 0, *datatype, "{name}");
+        let key = Key::new(w.scopes.names.intern(name), Namespace::Type);
+        let found = w.scopes.find(key).expect(name);
+        let ResolvedKind::Binder(binder) = found.item.kind() else {
+            panic!("a binder")
+        };
+        assert_eq!(w.scopes.binders.payload[binder.0 as usize], index as u32);
+        if *name == "option" {
+            assert_eq!(w.st.option, index as u32);
+        }
+    }
+}
+
+/// The steps of translating one annotation in a new world.
+fn steps_of(annotation: &str) -> u64 {
+    let mut w = world();
+    let (arena, root) = parse(annotation);
+    let mut result = Err(Stop::Error);
+    let steps = steps::scope(|| result = translate(&mut w, &arena, root, Policy::Extensible));
+    result.expect("the annotation translates");
+    steps
+}
+
+/// The relation every step test asserts between 1,000 and 10,000
+/// elements: linear, and counted at all.
+fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+    let (small, large) = (steps_of(&make(1_000)), steps_of(&make(10_000)));
+    assert!(small >= 1_000, "{shape}: {small} steps at 1,000");
+    assert!(large <= 11 * small, "{shape}: {small} at 1,000, {large} at 10,000");
+    assert!(
+        large <= per_element * 10_000 + 100,
+        "{shape}: {large} steps at 10,000, more than {per_element} an element"
+    );
+}
+
+/// R5a-1. Reaches the same bodies as `annotations_agree_with_todays_
+/// checker`, and no other slice.
+///
+/// The loop over the components of a tuple: `(int, int, ..)` of n
+/// components. At most 4 steps a component, the price of a constructor
+/// without arguments: its node, `Scopes::find`, `Scopes::use_found`,
+/// `Scopes::mark` (measured on the prototype: 40,001 at 10,000).
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_tuple_of_ten_thousand() {
+    linear("tuple", |n| format!("({})", vec!["int"; n].join(", ")), 4);
+}
+
+/// R5a-1. Same bodies. The loop over the parameters of one arrow:
+/// `(int, int, ..) => int` of n parameters, one arrow node; 4 steps a
+/// parameter as in `a_tuple_of_ten_thousand` (measured: 40,005).
+#[test]
+#[ignore = "R5a-1 build"]
+fn an_arrow_of_ten_thousand_parameters() {
+    linear("arrow", |n| format!("({}) => int", vec!["int"; n].join(", ")), 4);
+}
+
+/// R5a-1. Same bodies. The two stacks, 10,000 deep: `k<k<..k<int>..>>`.
+/// The translation runs on a thread of 2 MB of stack (the standard of
+/// 6.0): a recursive translation overflows it. The PARSE of the text runs
+/// outside that thread, on a large stack: the parser is recursive and is
+/// not what this test measures.
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_constructor_nested_ten_thousand_deep() {
+    let steps_at = |n: usize| {
+        let annotation = format!("{}int{}", "k<".repeat(n), ">".repeat(n));
+        let (arena, root) = std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || parse(&annotation))
+            .unwrap()
+            .join()
+            .unwrap();
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let mut w = world();
+                let mut result = Err(Stop::Error);
+                let steps =
+                    steps::scope(|| result = translate(&mut w, &arena, root, Policy::Extensible));
+                result.expect("the annotation translates");
+                steps
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let (small, large) = (steps_at(1_000), steps_at(10_000));
+    assert!(small >= 1_000, "{small} steps at 1,000");
+    assert!(large <= 11 * small, "{small} at 1,000, {large} at 10,000");
+    // 5 a level: the 4 of a constructor and the level test of its
+    // argument (measured on the prototype: 50,004 at 10,000).
+    assert!(large <= 5 * 10_000 + 100, "{large} steps at 10,000");
+}
+
+/// R5a-1. Same bodies. The lookup of a used variable: `('a, 'a, ..)` of n
+/// uses of one variable is one variable node and 1 step a use, where a
+/// scan of the used variables would be quadratic in
+/// `distinct_variables_are_linear`.
+#[test]
+#[ignore = "R5a-1 build"]
+fn ten_thousand_uses_of_one_variable() {
+    linear("uses", |n| format!("({})", vec!["'a"; n].join(", ")), 2);
+}
+
+/// R5a-1. Same bodies. n DISTINCT variables in one tuple: the head table
+/// by `Name` answers each in one load, 1 step a variable. A
+/// `TypeVars::used` that scans its rows is quadratic: seen to fail here
+/// (a scanning body that counts a step a row gave 50 million steps at
+/// 10,000). The structure is read too: after the translation every used
+/// variable's head is its own row, and forgetting takes each head back.
+#[test]
+#[ignore = "R5a-1 build"]
+fn distinct_variables_are_linear() {
+    let distinct = |n: usize| {
+        format!(
+            "({})",
+            (0..n).map(|i| format!("'v{i}")).collect::<Vec<_>>().join(", ")
+        )
+    };
+    linear("distinct variables", distinct, 2);
+    let n = 10_000;
+    let annotation = distinct(n);
+    let mut w = world();
+    let (arena, root) = parse(&annotation);
+    translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert_eq!(w.st.vars.used.len(), n);
+    for (row, used) in w.st.vars.used.iter().enumerate() {
+        assert_eq!(w.st.vars.heads[used.name.0 as usize], row as u32);
+    }
+    let steps = steps::scope(|| w.st.vars.forget_used());
+    assert!(steps <= n as u64 + 1);
+    assert!(w.st.vars.heads.iter().all(|&head| head == NONE));
+}
+
+/// Every ignored test of this file names its slice as `R5a-<n> build`,
+/// and its doc comment names no slice after its own: the slices are one
+/// line (CHECKER_REWRITE 10.7), so "after" is a greater number. The
+/// number of ignored tests is not pinned: each slice removes its own.
+#[test]
+fn ignored_tests_name_the_slices_they_reach() {
+    let lines: Vec<&str> = include_str!("r5a_tests.rs").lines().collect();
+    let slice_of = |text: &str| -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("R5a-") {
+            let digits: String = rest[at + 4..].chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(number) = digits.parse() {
+                found.push(number);
+            }
+            rest = &rest[at + 4..];
+        }
+        found
+    };
+    // The scanner is checked on a line of its own.
+    assert_eq!(slice_of("reaches R5a-2 and R5a-10"), [2, 10]);
+    for (at, line) in lines.iter().enumerate() {
+        let line = line.trim_start();
+        if !line.starts_with("#[ignore") {
+            continue;
+        }
+        let own = line
+            .strip_prefix("#[ignore = \"R5a-")
+            .and_then(|rest| rest.strip_suffix(" build\"]"))
+            .and_then(|number| number.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("line {}: an ignore that names no slice", at + 1));
+        // The doc comment above: the lines back to the first that is not
+        // a doc comment or an attribute.
+        let mut doc = at;
+        while doc > 0 && {
+            let above = lines[doc - 1].trim_start();
+            above.starts_with("///") || above.starts_with("#[")
+        } {
+            doc -= 1;
+        }
+        let named: Vec<u32> = lines[doc..at].iter().flat_map(|line| slice_of(line)).collect();
+        assert!(named.contains(&own), "line {}: the doc does not name R5a-{own}", at + 1);
+        assert!(
+            named.iter().all(|&slice| slice <= own),
+            "line {}: a test of R5a-{own} names a later slice",
+            at + 1
+        );
+    }
+}

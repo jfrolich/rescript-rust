@@ -120,6 +120,9 @@ mod r3_tests;
 // assertions only.
 #[cfg(all(test, debug_assertions))]
 mod r4_tests;
-// The R5a oracle of generated declaration groups.
+// The R5a oracle of generated declaration groups, and the R5a tests (which
+// read today's checker through the helpers of the R4 tests).
 #[cfg(test)]
 mod decl_oracle;
+#[cfg(all(test, debug_assertions))]
+mod r5a_tests;
