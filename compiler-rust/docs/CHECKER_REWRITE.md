@@ -11473,7 +11473,7 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    group is unified, parameter by parameter, with distinct new
    variables, and its expansion while the group is translated is the
    stub's variable; after step 8 that variable is linked to a
-   constructor node of the type itself; it is an open question (10.8,
+   constructor node of the type itself; it is an open question (10.9,
    question 2) and no slice before R5a-3 reads a stub: R5a-1 and R5a-2
    decline a use of a type whose row has no final form
    (`Declined::NotBuilt` until R5a-3).
@@ -11567,7 +11567,7 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
     written (typetexp.ml:751-756), `parse_arity` (`Ctype.get_arity`,
     typedecl.ml:1916-1925), `Null_arity_external` at
     `pval_type.ptyp_loc` for an intrinsic of arity 0 whose name does
-    not start with `%` or `#` (1964-1969: with arm (iii)'s names this
+    not start with `%` or `#` (1970-1975: with arm (iii)'s names this
     is the name `?..`), and the binder with its unused warning
     (`Warnings.Unused_value_declaration`, 1991, which is R4's `arm` of
     a `BinderKind::External` binder). Arms (i) and (ii) decline with
@@ -11668,15 +11668,15 @@ was declined for the feature before the error could be met, "R5b" and
 
 | Detected by | Constructors |
 |---|---|
-| R5a-1 | `Unbound_type_variable` for `_` under `Fixed` (typetexp.ml:300-302, at `styp.ptyp_loc`), `Invalid_variable_name` (308-309, at `styp.ptyp_loc`), `Unbound_type_constructor` (at `lid.loc`, typetexp.ml:98-102), `Type_arity_mismatch` (364-369, at `styp.ptyp_loc`), `Type_mismatch` of a parameter (383-386, at the ARGUMENT's `sty.ptyp_loc`; of `enforce_constraints` at `styp.ptyp_loc`, 388-390) |
-| R5a-2 | `Alias_type_mismatch` (404-407, at `styp.ptyp_loc`), `Unbound_type_variable` of `globalize_used_variables` (721-722, at the location of the variable's first use), its `Type_mismatch` (731-732), `Cannot_quantify`, `Unbound_module`, `Access_functor_as_structure`, `Cannot_scrape_alias`, `Illegal_reference_to_recursive_module` (through `Scopes::lookup_path`; a recursive module declines in R5b's pre-scan) |
+| R5a-1 | `Unbound_type_variable` for `_` under `Fixed` (typetexp.ml:300-302, at `styp.ptyp_loc`), `Invalid_variable_name` (306-307, at `styp.ptyp_loc`), `Unbound_type_constructor` (at `lid.loc`, typetexp.ml:98-102), `Type_arity_mismatch` (366-371, at `styp.ptyp_loc`), `Type_mismatch` of a parameter (383-386, at the ARGUMENT's `sty.ptyp_loc`; of `enforce_constraints` at `styp.ptyp_loc`, 387-389) |
+| R5a-2 | `Alias_type_mismatch` (404-407, at `styp.ptyp_loc`), `Unbound_type_variable` of `globalize_used_variables` (721-722, at the location of the variable's first use), its `Type_mismatch` (733), `Cannot_quantify`, `Unbound_module`, `Access_functor_as_structure`, `Cannot_scrape_alias`, `Illegal_reference_to_recursive_module` (through `Scopes::lookup_path`; a recursive module declines in R5b's pre-scan) |
 | R5a-3 | `Repeated_parameter` (168, at the parameter's `ptyp_loc`), `Recursive_abbrev` of `cyclic_abbrev` (773-778, at `sdecl.ptype_loc`, step 5 of 10.3), `Type_clash` (`update_type`, at the declaration's `ptype_loc`, typedecl.ml:119) |
 | R5a-4 | `Duplicate_label` inside one record (176, 683) |
 | R5a-5 | `Duplicate_constructor` inside one variant (487-488, at `sdecl.ptype_loc`) |
 | R5a-6 | `Recursive_abbrev` and `Cycle_in_def` of `check_well_founded` (942-943), `Parameters_differ`, `Unbound_type_var` (at `sdecl.ptype_loc`, 1619-1625) |
 | R5a-7 | `Bad_variance`, `Varying_anonymous`, `Bad_immediate_attribute` |
 | R5a-8 | `Inconsistent_constraint` (757-763, inside `transl_declaration`), `Constraint_failed` (819) and `Unavailable_type_constructor` of `check_constraints_rec` (817), `Multiple_constraints_on_type`; the `Unavailable_type_constructor` of `check_coherence` (924) is behind `Reexport` |
-| R5a-9 | `Null_arity_external` (at `pval_type.ptyp_loc`, typedecl.ml:1964-1969), for an intrinsic only; an external the resolver rewrites declines before it (`FfiExternal`, decision 11) |
+| R5a-9 | `Null_arity_external` (at `pval_type.ptyp_loc`, typedecl.ml:1970-1975), for an intrinsic only; an external the resolver rewrites declines before it (`FfiExternal`, decision 11) |
 | pre-scan (R5a-10) | `Nonrec_gadt`, `Bad_fixed_type`, `Bad_unboxed_attribute`, `Definition_mismatch`, `Object_spread_with_record_field`, `Variant_runtime_representation_mismatch`, `Variant_spread_fail`, `Unbound_type_var_ext`, `Cannot_extend_private_type`, `Not_extensible_type`, `Extension_mismatch`, `Rebind_wrong_type`, `Rebind_mismatch`, `Rebind_private`, `Present_has_conjunction`, `Present_has_no_type`, `Constructor_mismatch`, `Not_a_variant`, `Method_mismatch`, `Opened_object`, `Not_an_object`, `Unbound_type_constructor_2` |
 | R5b | `Unbound_value`, `Unbound_constructor`, `Unbound_label`, `Unbound_modtype` |
 
@@ -11808,7 +11808,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
 
   | Slice | Stage | Accepted by both | A group today's checker refuses |
   |---|---|---|---|
-  | R5a-3 | `Shapes` | `type tN Trec..`, `params [..] arity=N Public`, `manifest ..`, `abstract` | compared only for `generate_head_cycle` (both must refuse); for a uniform seed NOT JUDGED: its refusal is R5a-6's |
+  | R5a-3 | `Shapes` | `type tN Trec..`, `params [..] arity=N Public`, `manifest ..`, `abstract` | as written by the second turn: compared only for `generate_head_cycle` (both must refuse); for a uniform seed NOT JUDGED: its refusal is R5a-6's. WRONG for a head cycle of two or more members, which OCaml refuses at R5a-6's step too: item 1 of 10.11 |
   | R5a-4 | `Shapes` | the same and `record RecordRegular`, the `label ..` lines | the same |
   | R5a-5 | `Shapes` | the same and the `variant ..` line with its layout, the `constructor ..` and `args ..` lines | the same |
   | R5a-6 | `WellFounded` | the same | every refusal: both must refuse |
@@ -12083,8 +12083,12 @@ name after its arguments are translated; writing CoreTypeRow rows in a
 second pass; translating a declined node's children before declining;
 changing a bound, an expected line or an #[ignore] reason of
 r5a_tests.rs other than removing your seventeen #[ignore] lines;
-filling or clearing TypeVars::heads whole; calling
-into src/types from src/tc.
+filling or clearing TypeVars::heads whole; a StrNames::name that
+hashes a text on every call (a text is interned once and answered by
+its index after); a StrNames::reset that does nothing; an expect or an
+unwrap anywhere but in the driver loop on the frame or the root's node
+the loop itself has just established (each with a message, as the
+second prototype has them); calling into src/types from src/tc.
 
 Gates, with their real output in the pull request body: cargo build and
 cargo test --lib tc:: for compiler-rust (run the whole filter once, its
@@ -12100,3 +12104,97 @@ R5a-1: the annotation core". Push after every commit. If git push or gh
 answers HTTP 401: commit locally, end the turn and say exactly what is
 local and where; a new turn with a new token begins with the push.
 ```
+
+### 10.11 Corrections after the review of the first design turn
+
+The review read both turns of pull request 430 (two first passes and
+the final reviewer's own reading), and put programs to the OCaml
+compiler and to today's Rust checker. What was built is kept: the rows,
+the skeleton, the tests and the prompt of R5a-1 stand. These are
+decided or owed; each has a `State:` line.
+
+1. *A head cycle of two or more members is not refused where 10.3 and
+   10.6 say.* Programs, each file alone, OCaml and today's Rust checker
+   agreeing on every one: `type rec t0 = t0` is refused with "The type
+   abbreviation t0 is cyclic" (`Recursive_abbrev`, raised by
+   `transl_declaration` through `Ctype.cyclic_abbrev`, typedecl.ml
+   773-778); `type rec t0 = t1 and t1 = t0`, the same of three members,
+   and `type rec t0<'a> = t1<'a> and t1<'a> = t0<'a>` are refused with
+   "The definition of t0 contains a cycle" (`Cycle_in_def`, raised by
+   `check_well_founded`, typedecl.ml 933-946, which is R5a-6's step);
+   `type rec t0 = array<t0>` and `type rec t0 = t1 and t1 = array<t0>`
+   with "The type abbreviation t0 is cyclic", which by reading is
+   `check_well_founded`'s `Recursive_abbrev` (942) and not
+   `cyclic_abbrev`'s: `cyclic_abbrev` (ctype.ml 4259-4274) answers true
+   only when the manifest's head is the type itself or an expansion
+   leads back to a node it has seen, and the expansion of another
+   member of the group, while the group is translated, is that member's
+   stub variable, no constructor. So of the groups
+   `generate_head_cycle` draws, R5a-3 refuses the one-member cycle
+   only.
+   `State:` owed to the design turn of R5a-3, which writes the new
+   side's judge: `agree` at `Stage::Shapes` judges a refusal for a head
+   cycle of ONE member only; `generate_head_cycle` gets a class of its
+   own for that, with the count of seeds judged asserted not zero; the
+   rows of 10.3 (step 5a) and 10.6 are corrected there. Until then the
+   table of 10.6 carries a pointer here.
+2. *Nothing writes `PLAIN_PARAMS` on a stub's row.* 10.1 says a stub's
+   row has the bit (its parameters are distinct generic variables,
+   `enter_type`), and only `predefine` and `install` write it;
+   `install` runs after the group is generalized. As written, a use of
+   a type of the group inside the group would decline.
+   `State:` owed to the design turn of R5a-3: `Decls::enter` writes the
+   bit on every row it enters, with a test. The same turn records why
+   `unify` (the stub's road, typetexp.ml 374-380) and `unify_var` do
+   the same for a fresh instance of a variable parameter: `occur_univar`
+   meets no universal variable (an annotation's are `Tvar`s until
+   `globalize`), and the list of universal pairs `unify` empties is
+   empty there (no annotation is translated inside a unification).
+3. *Decision 11 lacks three things `transl_value_decl` does after the
+   resolution*: `Primitive.make ~from_constructor` and the `Val_prim`
+   description (typedecl.ml 1969, 1984); `Val_reg` for an external of a
+   signature under `no_cross_module_inline` (1982-1983); the
+   `warning_scope` of the external's attributes (2005-2007).
+   `Null_arity_external` is at 1970-1975 (corrected above).
+   `State:` owed to the design turn of R5a-9.
+4. *The table of decision 1 lacks the graph's level.* `Decls::enter`
+   raises it (`begin_def`); a unit declined before the group's
+   `end_def` leaves it raised, and `Graph::clear_instances` does not
+   put it back. A decline while a speculation is open would meet the
+   assertion of `clear_instances`.
+   `State:` owed to the design turn of R5a-3 (the level) and of R5a-2
+   (a speculation of `globalize` closed before a decline can leave).
+5. *The oracle.* A decline of the new side cannot be expressed
+   (`Verdict` has two answers); the `shape` line of the canonical text
+   is neither compared nor named as cut; the list of what the generator
+   cannot draw lost `@unboxed`, `private`, GADT constructors and types
+   of other units.
+   `State:` owed to the design turn of R5a-3 (the first two) and noted
+   (the third: all four decline, 10.5).
+6. *An invalid name of a type variable.* Put to both compilers: OCaml
+   drops the name (`validate_name`, typetexp.ml 224-231): `let h = (x:
+   '\"1a"): '\"1a" => x` then `let k: string = (h: '\"2b" =>
+   '\"2b")` prints "This has type: 'a => 'a"; today's Rust checker
+   printed "'2b => '2b"; two uses of one such name in one annotation
+   are one variable on both.
+   `State:` the test of R5a-1 and the prototype follow OCaml and are
+   right. Today's checker is corrected by a pull request of its own.
+7. *Items that had no owner.* `check_manifest_annotation` (typedecl.ml
+   1650-1653): R5a-8's design turn, with the constraints. The two
+   hashes the parse tree imposes (open question 3): a parser task on
+   the project's queue, measured when R5a-10 runs units. The
+   application's count of declaration-only units (open question 5):
+   taken when R5a-10's design turn needs it; the two corpora counted
+   already show the check judges little.
+8. *The prompt of R5a-1.* Two wrong bodies no test catches are now in
+   its failure list, and where an `expect` may stand is said.
+   `State:` done in pull request 430 (its reviewer commit).
+9. *Citations.* Four lines of 10.4 and decision 11 and one section
+   number were wrong. `State:` done in pull request 430 (its reviewer
+   commit).
+10. *What the review did not rerun.* The filters, clippy and `cargo
+    doc` (CI's on the head before the reviewer commit: 417 tests of
+    the new checker passed, 18 ignored; 3,262 library tests passed, 42
+    ignored); the designer's runs of the two prototypes; the breaks the
+    strengthened tests were seen to fail on (the second first pass
+    read each against the second prototype).
