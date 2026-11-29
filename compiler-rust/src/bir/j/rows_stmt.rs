@@ -545,6 +545,7 @@ impl JsStmt for Rows {
         let block = Self::body_block(a, s, index);
         Self::adopt_list(a, block, body);
         Self::write_block(a, block, body);
+        a.repair_block(block);
     }
     // PROBE-ADD 3 (T6u).
     fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: ListId) {
@@ -552,6 +553,7 @@ impl JsStmt for Rows {
         let block = Self::literal_block(a, header);
         Self::adopt_list(a, block, body);
         Self::write_block(a, block, body);
+        a.repair_block(block);
     }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);

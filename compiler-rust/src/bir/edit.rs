@@ -1269,6 +1269,14 @@ impl Bir {
         self.parents[child.index()] = Some(block);
     }
 
+    /// PROBE (T6u, not to merge): the facts of `block` computed again
+    /// after it was written over a list the seal changed
+    /// (`Rows::set_body_adopting`), and of its owners while they change
+    /// (`repair`). O(depth) at most.
+    pub(crate) fn repair_block(&mut self, block: NodeId) {
+        self.repair(block);
+    }
+
     /// The use weight of a slot: 1, doubled for each switch default above it
     /// that today's counts visit twice.
     pub fn weight_of(&mut self, node: NodeId) -> u32 {

@@ -607,8 +607,11 @@ pub trait JsStmt: Js {
     // that each statement is the block's own). Rows: `set_body`, and each
     // statement of the list that has no owner is adopted by the block
     // (`Bir::adopt_statement`: its use weight made the block's, its
-    // parent set): one read per statement and one store per adopted one.
-    // An implementation that owns its nodes: `set_body`, the same moves.
+    // parent set): one read per statement and one store per adopted one;
+    // then the block's facts are computed again (`Bir::repair`: its
+    // statements' flags, and its owners' while they change, O(depth)). An
+    // implementation that owns its nodes: `set_body`, the same moves, and
+    // the facts of the statement's row from its statements' rows.
     /// PROBE-ADD 2 (T6u): [`JsStmt::set_body`] of a list whose statements
     /// are the block's own or owned by the caller ([`JsStmt::own`], or
     /// made since the list was taken). One step, one read per statement

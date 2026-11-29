@@ -16,7 +16,7 @@
 //! ([`Js::kind`], [`Js::has`], [`Js::operand`]): O(1) each.
 use super::js::{Js, Pools};
 use super::js_stmt::JsStmt;
-use crate::emit::row::Kind;
+use crate::emit::row::{Kind, flag};
 
 /// What the walk does to the statements of a list (and of the lists and
 /// literals below it). One byte.
@@ -137,6 +137,61 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             part(js, a, head, Mode::Entered, work);
             Outcome::Replaced
         }
+        // F3 `Exp(Cond)`: an `if`; a branch without effect (the lowering's
+        // `PURE`) is dropped and released, the test negated when only the
+        // else-branch is left; the test alone, or nothing, when both go
+        // (js_pass_flatten.ml:54-61). The test is not entered.
+        (Kind::Exp, Some(Kind::Cond)) => {
+            work.sealed.seal_f3 += 1;
+            let value = take(js, a, statement, work);
+            let (test, yes, no) = conditional(js, a, value);
+            let keep_yes = !pure(js, a, &yes);
+            let keep_no = !pure(js, a, &no);
+            for (kept, branch) in [(keep_yes, yes), (keep_no, no)] {
+                if kept {
+                    let statement = exp_of(js, a, branch);
+                    work.pending.push(Pending { statement, mode });
+                } else {
+                    js.release(a, branch);
+                }
+            }
+            // The kept branches wait on the work stack, the else-branch on
+            // top: they become the lists of the `if`.
+            let no = if keep_no { Some(work.pending.pop().expect("the else-branch").statement) } else { None };
+            let yes = if keep_yes { Some(work.pending.pop().expect("the then-branch").statement) } else { None };
+            let written = match (yes, no) {
+                (None, None) if pure(js, a, &test) => {
+                    work.sealed.seal_dropped += 1;
+                    js.release(a, test);
+                    return Outcome::Replaced;
+                }
+                (None, None) => {
+                    let statement = js.exp(a, test);
+                    // Mapped as a statement when the pass maps the result
+                    // again (F6's heads).
+                    if mode == Mode::Entered {
+                        work.pending.push(Pending { statement, mode });
+                        return Outcome::Replaced;
+                    }
+                    return Outcome::Final { statement, literals: Mode::Off, bodies: mode };
+                }
+                (None, Some(no)) => {
+                    let test = js.not(a, test);
+                    let yes = js.list(a, 1, std::iter::once(no));
+                    let no = js.list(a, 0, std::iter::empty());
+                    js.if_plain(a, test, yes, no)
+                }
+                (Some(yes), no) => {
+                    let yes = js.list(a, 1, std::iter::once(yes));
+                    let no = match no {
+                        Some(no) => js.list(a, 1, std::iter::once(no)),
+                        None => js.list(a, 0, std::iter::empty()),
+                    };
+                    js.if_plain(a, test, yes, no)
+                }
+            };
+            Outcome::Final { statement: written, literals: unentered(mode), bodies: mode }
+        }
         // F7 and F8: a block statement in a list is spliced into it; its
         // statements are offered to the rules again, in order (a block of
         // one is that statement, js_pass_flatten.ml:97-98; the others
@@ -165,18 +220,53 @@ fn take<B: JsStmt>(js: &mut B, a: &mut Pools, mut statement: B::S, work: &mut Wo
     js.take_value(a, statement)
 }
 
-/// `value` as an expression statement offered to the rules in `mode`,
-/// pushed on the work stack; a number or `undefined` is dropped, as the
-/// pass's statement constructor makes it an empty block
-/// (`js_ir::build::stmt::exp`). One step.
+/// Whether `e` is what the pass's statement constructor makes an empty
+/// block of (`js_ir::build::stmt::exp`, `expression_stmt_is_trivial`): a
+/// number or `undefined`. O(1).
+fn trivial<B: Js>(js: &B, a: &Pools, e: &B::E) -> bool {
+    matches!(js.kind(a, B::of(e)), Kind::Number | Kind::Undefined)
+}
+
+/// A part of a sequence (F1, F4, F6) as an expression statement offered
+/// to the rules in `mode`, pushed on the work stack. A trivial part is the
+/// empty block of the pass's constructor: in a list sealed once it stays
+/// (F1 splices its result one level only, and the printer writes the
+/// block as an empty line), so it is pushed as final (`Mode::Off`); where
+/// the pass maps the result again (`Mode::Entered`) that map splices it
+/// away, so it is released. One step.
 fn part<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E, mode: Mode, work: &mut Work<B::S>) {
-    if matches!(js.kind(a, B::of(&value)), Kind::Number | Kind::Undefined) {
-        work.sealed.seal_dropped += 1;
+    if trivial(js, a, &value) {
         js.release(a, value);
+        if mode == Mode::Entered {
+            work.sealed.seal_dropped += 1;
+            return;
+        }
+        let empty = js.list(a, 0, std::iter::empty());
+        let statement = js.explicit_block(a, empty);
+        work.pending.push(Pending { statement, mode: Mode::Off });
         return;
     }
     let statement = js.exp(a, value);
     work.pending.push(Pending { statement, mode });
+}
+
+/// `value` as the pass's statement constructor writes it
+/// (`js_ir::build::stmt::exp`): of a sequence with a trivial side, the
+/// other side, again while there is one. O(1) a side dropped
+/// (`Js::keep_operand`).
+fn exp_of<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::S {
+    while js.kind(a, B::of(&value)) == Kind::Seq {
+        let (first, second) = (js.operand(a, B::of(&value), 0), js.operand(a, B::of(&value), 1));
+        let keep = if matches!(js.kind(a, first), Kind::Number | Kind::Undefined) {
+            1
+        } else if matches!(js.kind(a, second), Kind::Number | Kind::Undefined) {
+            0
+        } else {
+            break;
+        };
+        value = js.keep_operand(a, value, keep);
+    }
+    js.exp(a, value)
 }
 
 /// The two operands of a sequence, taken apart. One step and two
@@ -187,6 +277,12 @@ fn sequence<B: Js>(js: &mut B, a: &mut Pools, value: B::E) -> (B::E, B::E) {
     let first = js.pop();
     let second = js.pop();
     (first, second)
+}
+
+/// Whether `e` has no effect: the lowering's `PURE` flag (the pass asks
+/// `expression_has_no_side_effects`). O(1).
+fn pure<B: Js>(js: &B, a: &Pools, e: &B::E) -> bool {
+    js.has(a, B::of(e), flag::PURE)
 }
 
 /// The mode of the literals in the test of an `if` that F3 or F5 wrote in
