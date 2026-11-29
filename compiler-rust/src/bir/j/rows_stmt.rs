@@ -561,6 +561,10 @@ impl JsStmt for Rows {
     }
     #[inline]
     fn own(&mut self, a: &mut Pools, s: &mut S) {
+        // The statement keeps the use counts it was built with wherever
+        // it goes back: every weight is 1 without a weighted switch, and
+        // an arena of level J has none (`Bir::adopt_block_list`).
+        debug_assert_eq!(a.weighted_switches, 0, "a statement owned in an arena with a weighted switch");
         if a.parents[s.0.index()].is_some() {
             a.detach(s.0);
         }

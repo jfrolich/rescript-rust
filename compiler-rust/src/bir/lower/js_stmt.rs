@@ -650,11 +650,17 @@ pub trait JsStmt: Js {
     /// says "may hold": a walk that asks finds nothing below a flag that
     /// stayed on).
     ///
+    /// Precondition: the statements adopted use no variable from the
+    /// other side of a function or a loop than where the use was built
+    /// (a rule makes them of the parts of a statement of this list): no
+    /// capture is computed. On rows the arena holds no weighted switch,
+    /// which an arena the lowering writes never does, so no use is
+    /// counted again (`Bir::adopt_block_list`).
+    ///
     /// One step, and one per statement adopted. On rows one read per
-    /// statement of the list, one store per statement adopted, the use
-    /// weight of the list's slot read once, and `Bir::repair` of the
-    /// block: its statements' flags, then one owner at a time while a
-    /// fact changes. On an implementation that owns its nodes the moves
+    /// statement of the list, one store per statement adopted, and
+    /// `Bir::repair` of the block: its statements' flags, then one owner
+    /// at a time while a fact changes. On an implementation that owns its nodes the moves
     /// of [`JsStmt::set_body`] and one store. Allocates nothing on rows;
     /// on such an implementation the list's vector grows when the list is
     /// longer than the one taken. Panics when `index` is not below

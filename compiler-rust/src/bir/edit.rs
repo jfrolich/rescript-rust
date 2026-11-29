@@ -1259,26 +1259,35 @@ impl Bir {
     /// is the block's own already (a debug build checks it). Returns the
     /// number of statements adopted.
     ///
-    /// One read per entry and one store per statement adopted; the weight
-    /// of the block's slot is read once (O(1) in a unit without a
-    /// weighted switch, else one step per ancestor), and a statement
-    /// that carries another weight has its uses recounted, one step per
-    /// node of it. Then `repair`: the block's facts from its statements,
-    /// and its owners' while a fact changes. Allocates nothing.
+    /// Precondition: the arena holds no weighted switch (a debug build
+    /// checks it). Every use weight is then 1, so a statement adopted
+    /// into any slot keeps the counts its uses were taken with, and
+    /// nothing is recounted and no weight is stored. It holds wherever
+    /// the lowering's interface is used: only a `Switch` of level L is
+    /// weighted (`is_weighted_switch`), the lowering reads those from its
+    /// source arena and writes statements of level J into an arena of
+    /// its own, and a JavaScript program imported into rows has none. A
+    /// caller in an arena that can hold one needs [`Self::replace`],
+    /// which recounts and stores the slot's weight.
+    ///
+    /// Precondition, not checked here (`validate` reports it): a variable
+    /// an adopted statement uses is not carried across a function or a
+    /// loop by the adoption. No capture flag is computed, as
+    /// [`Self::replace`] computes it for a tree it attaches: the
+    /// statements the flatten rules make are made of the parts of a
+    /// statement of the same list.
+    ///
+    /// One read per entry and one store per statement adopted. Then
+    /// `repair`: the block's facts from its statements, and its owners'
+    /// while a fact changes. Allocates nothing.
     pub(crate) fn adopt_block_list(&mut self, block: NodeId) -> u32 {
+        debug_assert_eq!(self.weighted_switches, 0, "a statement list adopted in an arena with a weighted switch");
         let list = self.node(block).block_list_id().expect("a statement list of a statement is a block");
-        let slot = if self.bulk { 1 } else { self.weight(block) };
         let mut adopted = 0;
         for i in 0..self.lists.get(list).len() {
             let child = self.lists.get(list)[i];
             match self.parents[child.index()] {
                 None => {
-                    if !self.bulk {
-                        let weight = self.weight(child);
-                        if weight != slot {
-                            self.adjust_counts(child, i64::from(slot) - i64::from(weight));
-                        }
-                    }
                     self.parents[child.index()] = Some(block);
                     adopted += 1;
                 }
