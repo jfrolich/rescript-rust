@@ -12126,6 +12126,14 @@ first run; `cargo test --lib tc::r5a2_tests -- --include-ignored` read
 today's checker were added. The 2 failures are the tests of R5a-1 that
 10.12.4 names. Every ignored test of `r5a2_tests.rs` ran against it.
 
+A SECOND prototype (`// R5A-PROTOTYPE R5a-2, second`, a later comment
+of the same pull request) is the same bodies rebuilt on the BUILT
+bodies of R5a-1, after trunk gained them: one diff against the merge
+commit of that pull request's branch, applied alone. With it `cargo
+test --lib tc::r5a -- --include-ignored` read 49 passed, 2 failed (the
+same two). It is the one to read. The breaks of the table below were
+run against the first.
+
 Changed before they passed: the prototype's polymorphic arm lowered
 the finished type to the binder's own level (the test
 `a_polymorphic_type_binds_the_variables_that_occur` failed: left 2,
@@ -12183,10 +12191,11 @@ Not run: the five commits of the prompt were not each built and
 tested alone; their order was checked by reading, for every test, the
 functions it calls.
 
-**What of the prototype the slice may not copy.** It may be read. (1)
-The marker comments. (2) Its bodies lean on the second prototype of
-R5a-1, which R5a-1's builder was free to write otherwise; each place
-is listed in the prompt. Everything else of it is within the prompt.
+**What of the prototypes the slice may not copy.** They may be read.
+(1) The marker comments. (2) The second prototype's `new_var` calls a
+new `var_at` and its test of a binder variable's name is written out
+again beside the variable arm's: the slice shares one helper for each.
+Everything else of the second prototype is within the prompt.
 
 ```text
 Task R5a-2a: the variables of type annotations in the new checker.
@@ -12215,9 +12224,10 @@ Graph::begin_def, end_def, children (level.rs), Checker::generalize,
 Checker::copy, Checker::lower, Checker::link_memorized (expand.rs),
 Graph::copy_begin, copy_ref, copy_drain (template.rs), Extras::univar
 and ExtraDescriptor (rows.rs, segment.rs). You may read the prototype
-(the pull request comment that starts "// R5A-PROTOTYPE R5a-2"); you
-WRITE your bodies and do not apply it: it stands on the prototype of
-R5a-1, not on R5a-1's build.
+(the pull request comment that starts "// R5A-PROTOTYPE R5a-2,
+second": it stands on R5a-1's build; the first one stands on R5a-1's
+prototype and is superseded); you WRITE your bodies and do not apply
+it.
 
 Your functions, and only these, all in src/tc/walk/typetexp.rs:
 TypeVars::reset, Annot::unify_params, Annot::globalize,
@@ -12233,38 +12243,37 @@ body, nothing of src/tc/decl.rs, and no test except the three edits of
 "Tests of R5a-1" below. If a signature, a cost or a test cannot be
 met, STOP and report a reproduction.
 
-Where the prototype leans on the prototype of R5a-1; read R5a-1's
-BUILT code at each and write yours to it:
-- its helper names and its split into a driver loop, a function that
-  enters a node, one that gives a frame's next child and one that
-  leaves a frame;
+What your code meets in R5a-1's build (the second prototype shows
+each place):
+- the driver loop is Annot::walk, with enter, child and leave; the
+  variable maker is new_var; arrow_params is shared;
 - a frame's results are the slots of AnnotState::values from
-  Frame::base on, and the driver cuts the stack back to base and
-  pushes the answer when the frame is left. The alias arm pushes its
-  variable, and for a new alias the alias's Name, ABOVE base when the
-  node is entered, below the child's result, and tells "new" from
-  "found" by the number of slots (3 or 2). If R5a-1's build counts a
-  frame's children by its slots, keep that count right for the alias
-  and the polymorphic frame; do not grow Frame (12 bytes, pinned);
-- the function that gives the next child answers None after the one
-  child of an alias and of a polymorphic type;
+  Frame::base on, and walk cuts the stack back to base and pushes the
+  answer when the frame is left. The alias arm pushes its variable,
+  and for a new alias the alias's Name, ABOVE base when the node is
+  entered, below the child's result, and tells "new" from "found" by
+  the number of slots (3 or 2). Do not grow Frame (12 bytes, pinned);
+- child answers None after the one child of an alias and of a
+  polymorphic type;
 - the copy of a used variable's node when it is generic, which the
-  variable arm has inline, is also the alias arm's instance;
-- the constructor arm stops with Declined::NotBuilt for a type
-  without PLAIN_PARAMS before an argument is translated: you take
-  that stop out; when the frame is left a type with the bit lowers
-  its arguments as before and a type without it makes its node and
-  calls unify_params (the prototype loads the TypeInfo row again
-  there: one load, allowed);
-- the way out on Err empties the two stacks: you add the level and
-  the universal variables (10.12, decision 21);
-- the name test of validate_name, which the variable arm has, is
-  also the test for a binder's variables.
+  variable arm has inline, is also the alias arm's instance: one
+  helper for both;
+- enter stops with Declined::NotBuilt for a type without PLAIN_PARAMS
+  before an argument is translated: you take that stop out; in leave
+  a type with the bit lowers its arguments as before and a type
+  without it makes its node and calls unify_params (one more load of
+  the TypeInfo row there: allowed);
+- transl_type's way out on Err empties the two stacks: you add the
+  level and the universal variables (10.12, decision 21);
+- the rule of validate_name is inline in the variable arm, behind the
+  refusal of a leading underscore, as a test for an ASCII letter. A
+  binder's variable has no such refusal before it (typetexp.ml:548):
+  its test is `_` or an ASCII letter. One helper for both, with the
+  whole rule.
 
 End state, as facts a search can check (run from compiler-rust/;
-"before" was run on the head of the design turn, where R5a-1 is not
-built: on your head search 3 and 4 may print lines of R5a-1's build
-before you start, and the "after" is what counts):
+"before" was run on the head of the design turn, which holds R5a-1's
+build):
 1. rg -c 'todo!\("R5a-2"\)' src/tc/walk/typetexp.rs
    before: 8. After: no output.
 2. rg -c '#\[ignore = "R5a-2 build"\]' src/tc/r5a2_tests.rs src/tc/r5a_tests.rs
@@ -12273,20 +12282,21 @@ before you start, and the "after" is what counts):
 3. rg -n 'R5A-PROTOTYPE|unreachable!|fn .*-> Vec<|\.clone\(\)|format!|Box::new|HashMap' src/tc/walk/typetexp.rs
    before: no output. After: no output.
 4. rg -n 'Declined::AliasType|PLAIN_PARAMS == 0' src/tc/walk/typetexp.rs
-   before: no output (R5a-1 is not built there). After: no output:
-   nothing of the walk answers AliasType, and no test of the bit
-   declines.
+   before: lines 622 and 635. After: no output: nothing of the walk
+   answers AliasType, and no test of the bit declines.
 5. rg -n 'Declined::PolyType' src/tc/walk/typetexp.rs
-   after: the answer for Policy::Univars (10.12, decision 20), the
-   decline of globalize (decision 16), and doc comments; no arm of a
-   Ptyp_poly node.
+   before: lines 388 (a doc comment), 493 (Policy::Univars) and 637
+   (the Ptyp_poly arm). After: the answer for Policy::Univars (10.12,
+   decision 20), the decline of globalize (decision 16), and doc
+   comments; no arm of a Ptyp_poly node.
 6. rg -n 'fn a_type_without_plain_parameters_is_declined|"int as .a", Declined::AliasType' src/tc/r5a_tests.rs
-   before: two lines (579 and 97 on the head of the design turn).
+   before: two lines (571 and 97 on the head of the design turn).
    After: no output.
 7. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a2_tests
    before: 6 passed, 23 ignored. After: 29 passed, 0 ignored.
 8. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
-   Run it on trunk before you start and write the three numbers down.
+   Run it on trunk before you start and write the three numbers down
+   (the design turn's head: see the pull request for CI's count).
    After: passed is trunk's plus 23, ignored is trunk's minus 24, 0
    failed (23 tests of r5a2_tests.rs and 1 of r5a_tests.rs stop being
    ignored and pass; 1 passing test of r5a_tests.rs is deleted).
@@ -12337,8 +12347,8 @@ report which test needs which later body.
    a_type_without_plain_parameters_is_declined goes. In src/tc/mod.rs
    the attribute on `walk` keeps dead_code (transl_type_scheme,
    declared and add_declared have no caller before R5a-3 and R5a-9)
-   and loses unused_variables if R5a-1 left it; change nothing else
-   there.
+   and loses unused_variables if it is still there; change nothing
+   else there.
 
 The engineering standard of 6.0 applies. For this slice in particular:
 - Name each loop of your bodies in the pull request body with the step
@@ -12856,6 +12866,7 @@ instances of `unify_params`. No new struct or enum: `UsedVar` and
 
 #### 10.12.4 What the tests of R5a-1 pin that R5a-2a removes
 
+(Written before R5a-1 was merged; it holds on its build too.)
 `r5a_tests::a_type_without_plain_parameters_is_declined` asserts
 `Declined::NotBuilt` for a type without `PLAIN_PARAMS`, and the row
 `("int as 'a", Declined::AliasType)` of `r5a_tests::DECLINED` asserts
