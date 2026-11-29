@@ -83,7 +83,11 @@ pub struct TypeVars {
 impl TypeVars {
     /// `used_variables () := Tbl.empty` (compiler/ml/typetexp.ml:738,
     /// 746): forget every used variable. O(variables the item used), 1
-    /// step each: one head taken back. No allocation. (R5a-1)
+    /// step each: one head taken back per row of `used`, then `used`
+    /// cleared. `heads` is as long as the worker's name table and is
+    /// NOT cleared or filled whole: that would cost the table's length
+    /// per item and no step test would see it (a fill counts no step).
+    /// No allocation. (R5a-1)
     pub fn forget_used(&mut self) {
         todo!("R5a-1")
     }

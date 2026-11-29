@@ -22,7 +22,7 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState, Policy};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
-use crate::parser::ast::StructureItemDesc;
+use crate::parser::ast::{CoreTypeDesc, StructureItemDesc};
 use crate::parser::{Parser, module};
 use std::fmt::Write;
 
@@ -456,18 +456,32 @@ fn unbuilt_annotations_decline() {
 ///
 /// The predefined types have the type indices of `decl::PREDEFINED`, in
 /// order, each bound by its name in scope 0 with its arity, `PREDEF`,
-/// `LOCAL` and `DATATYPE` as the table says; `AnnotState::option` is the
+/// `PLAIN_PARAMS`, `LOCAL` and `DATATYPE` as the table says; `AnnotState::option` is the
 /// index of `option`.
 #[test]
 #[ignore = "R5a-1 build"]
 fn the_predefined_types_are_rows_and_binders() {
     use super::expand::{DATATYPE, PREDEF};
+    // The binders are bound in the scope that is current at the call
+    // (scope 0 here), and no scope is entered or left: 18 log entries in
+    // one active scope. A body that enters a scope of its own fails
+    // (seen: 2 active scopes).
+    let mut c = Checker::new(Graph::default(), TypeTable::default());
+    let mut scopes = Scopes::new();
+    let mut st = AnnotState::default();
+    let scope = scopes.enter();
+    Decls::default().predefine(&mut c, &mut scopes, &mut st);
+    assert_eq!(scopes.current, scope);
+    assert_eq!(scopes.entered.len(), 1);
+    assert_eq!(scopes.log.len(), super::decl::PREDEFINED.len());
+    assert_eq!(scopes.binders.len() as usize, super::decl::PREDEFINED.len());
     let mut w = world();
     assert_eq!(w.decls.first, super::decl::PREDEFINED.len() as u32);
     for (index, (name, arity, datatype)) in super::decl::PREDEFINED.iter().enumerate() {
         let info = w.c.types.info(index as u32);
         assert_eq!(info.arity, *arity, "{name}");
         assert_eq!(info.reserved & PREDEF, PREDEF, "{name}");
+        assert_eq!(info.reserved & PLAIN_PARAMS, PLAIN_PARAMS, "{name}");
         assert_eq!(info.flags & LOCAL, LOCAL, "{name}");
         assert_eq!(info.flags & DATATYPE != 0, *datatype, "{name}");
         let key = Key::new(w.scopes.names.intern(name), Namespace::Type);
@@ -605,6 +619,116 @@ fn arguments_of_shared_parameters_are_unified() {
     assert_eq!(w.c.g.nodes[second.0 as usize].tag(), CONSTR);
 }
 
+/// R5a-1. Reaches the same bodies as `annotations_agree_with_todays_
+/// checker`, and no other slice.
+///
+/// The level test of an argument (decision 5: `update_level env
+/// t1.level t2` of `unify_var`, ctype.ml:2748-2765). `'a` is first used
+/// one level deeper than the annotation `k<'a>` that uses it again:
+/// the constructor arm lowers it to the annotation's level. Without the
+/// `Checker::lower` calls the variable stays one level too high (seen:
+/// left 2, right 1).
+#[test]
+#[ignore = "R5a-1 build"]
+fn an_argument_is_lowered_to_the_annotations_level() {
+    let mut w = world();
+    let outer = w.c.g.level;
+    w.c.g.begin_def();
+    let (arena, root) = parse("'a");
+    let a = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert_eq!(w.c.g.nodes[a.0 as usize].level, outer + 1);
+    w.c.g.end_def();
+    w.st.strs.reset();
+    let (arena, root) = parse("k<'a>");
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    let node = w.c.g.nodes[ty.0 as usize];
+    assert_eq!(w.c.g.lists[(node.b + 1) as usize], a);
+    assert_eq!(w.c.g.nodes[a.0 as usize].level, outer);
+    assert_eq!(node.level, outer);
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// What a use of a type leaves in the scopes (`find_type`,
+/// typetexp.ml:98-107): the binder is marked used (`Env.lookup_type`),
+/// and a deprecated type raises one warning ROW at the constructor's
+/// name (`check_deprecated .. loc`, 105-106, with `lid.loc`), which is
+/// not the whole annotation's location for `k<int>`. Without
+/// `Scopes::mark` the used bit stays clear; without `Scopes::use_found`
+/// no row is raised (both seen).
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_use_marks_the_type_and_warns_when_it_is_deprecated() {
+    use super::scope::{DEPRECATED, USED, WarningKind};
+    let mut w = world();
+    let key = Key::new(w.scopes.names.intern("k"), Namespace::Type);
+    let found = w.scopes.find(key).unwrap();
+    let ResolvedKind::Binder(binder) = found.item.kind() else {
+        panic!("a binder")
+    };
+    w.scopes.binders.used[binder.0 as usize] |= DEPRECATED;
+    assert_eq!(w.scopes.binders.used[binder.0 as usize] & USED, 0);
+    let (arena, root) = parse("k<int>");
+    translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert_eq!(w.scopes.binders.used[binder.0 as usize] & USED, USED);
+    assert_eq!(w.scopes.warnings.len(), 1);
+    let warning = w.scopes.warnings[0];
+    assert_eq!(warning.kind, WarningKind::Deprecated);
+    assert_eq!(warning.a, found.item.0);
+    let CoreTypeDesc::Ptyp_constr((lid, _)) = &arena.get_core_type(root).ptyp_desc else {
+        panic!("a constructor")
+    };
+    assert_eq!(warning.loc, lid.loc.0);
+    assert_ne!(warning.loc, arena.get_core_type(root).ptyp_loc.0);
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// A used variable keeps the location of its FIRST use
+/// (`Tbl.add name (v, styp.ptyp_loc)`, typetexp.ml:316-317, runs only
+/// when the name is new): for `('a, 'a)` it is the first component's.
+/// A body that stores the location again at the second use fails (seen).
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_used_variable_keeps_its_first_location() {
+    let mut w = world();
+    let (arena, root) = parse("('a, 'a)");
+    translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    let CoreTypeDesc::Ptyp_tuple(list) = &arena.get_core_type(root).ptyp_desc else {
+        panic!("a tuple")
+    };
+    let components = arena.type_list(*list);
+    let (first, second) = (
+        arena.get_core_type(components[0]).ptyp_loc.0,
+        arena.get_core_type(components[1]).ptyp_loc.0,
+    );
+    assert_ne!(first, second);
+    assert_eq!(w.st.vars.used.len(), 1);
+    assert_eq!(w.st.vars.used[0].loc, first);
+}
+
+/// R5a-1. Reaches the same bodies, and no other slice.
+///
+/// `validate_name` (typetexp.ml:224-231): a variable whose name starts
+/// with neither `_` nor an ASCII letter is made WITHOUT a name
+/// (`newvar ?name:(validate_name name)`), and is still found by its name
+/// at its next use (`Tbl.add name`, 316-317, has the name as written).
+/// A source program can write one: `'\"1a"` parses to a variable named
+/// `1a` (observed with the parser of this repository). Today's checker
+/// is NOT the judge here: it prints `'0:1a`, keeping the name
+/// (observed), where OCaml's lines drop it; this was not put to the
+/// OCaml compiler.
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_variable_with_an_invalid_name_has_no_name() {
+    let mut w = world();
+    let (arena, root) = parse("'\\\"1a\" => '\\\"1a\"");
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert_eq!(canon(&mut w, ty), "value v: &0(('0) => '0)");
+    assert_eq!(w.st.vars.used.len(), 1);
+    assert_eq!(w.scopes.names.text(w.st.vars.used[0].name), "1a");
+}
+
 /// The steps of translating one annotation in a new world.
 fn steps_of(annotation: &str) -> u64 {
     let mut w = world();
@@ -688,13 +812,25 @@ fn a_constructor_nested_ten_thousand_deep() {
 }
 
 /// R5a-1. Same bodies. The lookup of a used variable: `('a, 'a, ..)` of n
-/// uses of one variable is one variable node and 1 step a use, where a
-/// scan of the used variables would be quadratic in
-/// `distinct_variables_are_linear`.
+/// uses of one variable is ONE variable node (the n list slots of the
+/// tuple are one handle) and 1 step a use: the use is entered, and the
+/// lookup is a load. Seen to fail on a body that enters every child
+/// twice (20,001 steps at 10,000).
 #[test]
 #[ignore = "R5a-1 build"]
 fn ten_thousand_uses_of_one_variable() {
-    linear("uses", |n| format!("({})", vec!["'a"; n].join(", ")), 2);
+    linear("uses", |n| format!("({})", vec!["'a"; n].join(", ")), 1);
+    let mut w = world();
+    let (arena, root) = parse(&format!("({})", vec!["'a"; 10_000].join(", ")));
+    let first = w.c.g.nodes.len();
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    let made = &w.c.g.nodes[first..];
+    assert_eq!(made.iter().filter(|node| node.tag() == VAR).count(), 1);
+    assert_eq!(made.len(), 2, "one variable and one tuple");
+    let tuple = w.c.g.nodes[ty.0 as usize];
+    let slots = &w.c.g.lists[tuple.b as usize..(tuple.b + tuple.arity()) as usize];
+    assert_eq!(slots.len(), 10_000);
+    assert!(slots.iter().all(|&slot| slot == slots[0]));
 }
 
 /// R5a-1. Same bodies. n DISTINCT variables in one tuple: the head table
