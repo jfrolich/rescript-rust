@@ -2876,3 +2876,84 @@ fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_an
         assert_eq!(more[0], more[1], "the allocations of the decision rise with the unit");
     }
 }
+
+/// `run = c => { let location = ext(); return c ? ext(<global location>) :
+/// ext(location) }`: the seal's F5 writes the returned conditional as an
+/// `if`, so the reference to the global stands in a list of its own when
+/// the walk decides it. That list binds nothing, and the declaration of
+/// the function's list covers it as it covered the `return`: the
+/// reference is qualified, as the backend in use qualifies it after its
+/// flatten pass.
+#[test]
+fn a_global_in_a_branch_the_seal_makes_a_list_of_is_covered_by_the_list_around_it() {
+    use crate::lambda::LamLoc;
+    let build = |a: &mut LamArena| {
+        let (c, local) = (Ident::new("c", 12, IdentFlags::NONE), Ident::new("location", 14, IdentFlags::NONE));
+        let global = js_global(a, "location");
+        let yes = ext_call(a, &[global]);
+        let read = a.var(local);
+        let no = ext_call(a, &[read]);
+        let test = a.var(c);
+        let chosen = a.if_(test, yes, no);
+        let value = ext_call(a, &[]);
+        let body = a.let_(LetKind::Strict, local, value, chosen);
+        a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
+    };
+    // The lowering writes one `return` of a conditional: the `if` is the
+    // seal's.
+    assert!(legacy_text(build, &[]).contains("  return c ? ext(location) : ext(location$1);\n"), "{}", legacy_text(build, &[]));
+    let (text, marked) = shadow_rule(build);
+    assert_eq!(marked, 1);
+    assert!(text.contains("  if (c) {\n    return ext(globalThis.location);\n  } else {\n    return ext(location);\n  }\n"), "{text}");
+}
+
+/// `run = c => { let location = ext(); ignore(c ? ext(<global location>)
+/// : ext(location)); return 3 }`: the same for the seal's F3, which writes
+/// a conditional used for its effect as an `if`.
+#[test]
+fn a_global_in_a_branch_of_a_conditional_used_for_its_effect_is_covered_by_the_list_around_it() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive;
+    let build = |a: &mut LamArena| {
+        let (c, local) = (Ident::new("c", 12, IdentFlags::NONE), Ident::new("location", 14, IdentFlags::NONE));
+        let global = js_global(a, "location");
+        let yes = ext_call(a, &[global]);
+        let read = a.var(local);
+        let no = ext_call(a, &[read]);
+        let test = a.var(c);
+        let chosen = a.if_(test, yes, no);
+        let ignored = a.prim_raw(Primitive::Pignore, &[chosen], LamLoc::NONE);
+        let three = a.const_(C::Int { i: 3, comment: None });
+        let rest = a.seq_raw(ignored, three);
+        let value = ext_call(a, &[]);
+        let body = a.let_(LetKind::Strict, local, value, rest);
+        a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
+    };
+    assert!(legacy_text(build, &[]).contains("  c ? ext(location) : ext(location$1);\n"), "{}", legacy_text(build, &[]));
+    let (text, marked) = shadow_rule(build);
+    assert_eq!(marked, 1);
+    assert!(text.contains("  if (c) {\n    ext(globalThis.location);\n  } else {\n    ext(location);\n  }\n  return 3;\n"), "{text}");
+}
+
+/// `min(2, 3)`, `max(2, 3)` and `min(7, 3)`, located, in every context:
+/// the primitive of two literals compiles to the conditional `2 < 3 ? 2 :
+/// 3`, which carries the primitive's location on both sides (C:1930,
+/// `prim.rs`). Returned it is the conditional of an F5: the `if` the pass
+/// writes takes the conditional's location (`j.expr_loc(expr)`), and so
+/// does the seal's. The mappings are compared (`compare_mapped`); a seal
+/// that leaves the `if` without the location gives no mapping where the
+/// pass gives one.
+#[test]
+fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
+    use crate::lambda::LamLocTable;
+    use crate::lambda::lam_primitive::Primitive;
+    for (primitive, both) in [(Primitive::Pintmin, false), (Primitive::Pintmax, false), (Primitive::Pintmin, true)] {
+        let mut locations = LamLocTable::located(Default::default());
+        let loc = locations.intern(crate::location::Location::new(Default::default(), 4, 12));
+        let mut a = LamArena::new();
+        let x = a.const_(C::Int { i: if both { 7 } else { 2 }, comment: None });
+        let other = a.const_(C::Int { i: 3, comment: None });
+        let root = a.prim_raw(primitive, &[x, other], loc);
+        compare_mapped(a, root, &locations);
+    }
+}
