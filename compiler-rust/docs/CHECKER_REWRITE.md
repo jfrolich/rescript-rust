@@ -11198,3 +11198,414 @@ These bind the builders of R4 and the designers of R5.
     `use_modules` with a test; nothing reads `read_items` before that.
     A use of an imported member costs two steps, the use and the read it
     logs; a name that is asked again costs two as well.
+
+## 10. R5a as designed
+
+Section 6.6 gave R5a as one slice of eight commits. It is replaced by this
+section: ten build slices, a skeleton (`src/tc/decl.rs`,
+`src/tc/walk/typetexp.rs`, every unbuilt body `todo!("R5a-n")`), an oracle
+frame (`src/tc/decl_oracle.rs`) and acceptance tests
+(`src/tc/r5a_tests.rs`). A builder fills bodies in. It does not change a
+signature, a stated cost or a test; when one cannot be met it stops and
+reports a reproduction.
+
+What this section rests on, plainly. Read in OCaml in the design turn:
+`transl_type_decl` (typedecl.ml:1488-1682), `enter_type` (67-103),
+`update_type` (105-119), `is_fixed_type` (122-136), `generalize_decl`
+(794-799), and of typetexp.ml `find_type` (98-107), `transl_type_param`
+(233-264), `transl_type_aux` through the alias arm (284-420),
+`globalize_used_variables` to `transl_type_scheme` (705-756), and
+`enforce_constraints` (ctype.ml:1333-1342). Everything else of typedecl.ml
+and typetexp.ml was NOT read in the design turn; rows of the tables below
+that rest on the inventory (`R5A_INVENTORY.md` of the branch
+`checker-r5a-inventory`) say "inventory". A slice whose prompt is not in
+10.6 yet has its OCaml lines read by the design turn that writes its
+prompt, before its tests are written.
+
+### 10.1 The data
+
+Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
+
+| Row | Bytes | One per | Layout |
+|---|---:|---|---|
+| `DeclRow` | 32 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`, `variance: u32` (first of `arity` bytes in `Decls::variance`) |
+| `MemberRow` | 16 | constructor, label | `name: Name`, `scheme: u32` (a row of `Decls::schemes`), `tag_or_pos: u32`, `flags: u32` (mutable, optional, the number of arguments from bit 8, "has an opened row") |
+| `Template` | 16 | scheme of a member, of a manifest | the kernel's; a member's is the template of the tuple `(parameters.., arguments.., result)`, a manifest's of `(parameters.., body)` (the form `expand::Manifest` already reads) |
+| `CoreTypeRow` | 8 | type annotation node | `ty: Ty`, `resolved: u32` (the `Resolved` of a constructor's path; none for every other node) |
+| `UsedVar` | 12 | type variable an item names | `name: Name`, `ty: Ty`, `loc: u32` |
+| `Frame` | 12 | annotation node being translated | `node: u32`, `next: u32` (the child to do next), `base: u32` (where its children's results start on the value stack) |
+
+The task text's "`TypeDecl` (32 bytes)" is confirmed, with two changes of
+what the 32 bytes hold against 3.2. (1) `path` is `name`: a declaration of
+the unit being checked is named by its binder and its type index; a path
+is made at publication only. (2) `manifest` and `params` are nodes of the
+unit's graph while the group is checked, and the templates are captured
+once, after `generalize_decl`: a template of nodes that are still being
+unified would be captured twice. The row is named `DeclRow` because
+`segment::TypeDecl` exists with a published layout.
+
+**Where each lives.** All of them in the worker's context, in pools that
+`Decls::reset` and `Annot` truncate between units; nothing is in a segment
+until the unit is published (R5a-9). `CoreTypeRow`s are one `Vec` indexed
+by `CoreTypeIdx`, sized once per unit from the parse arena.
+
+**How the kernel finds a declaration of the unit being checked.** By type
+index and never by path: a constructor node's `a` is a row of
+`expand::TypeTable`. Type indices of a unit are dense: the predefined
+types first, in the order of `decl::PREDEFINED` (`Decls::predefine`, once
+per worker, frozen with scope 0), then the unit's declarations in the
+order entered, then the types of other units in the order first named
+(R5a-2). The binder of a type (`BinderKind::Type`) holds the type index as
+its payload, so an annotation resolves a name with one `Scopes::find` and
+reads `TypeTable::info` with one load. `Decls::row_of(type_index)` is
+`type_index - Decls::first` for a local type: one subtraction.
+
+**Who fills `TypeTable`, and when** (the "R5a decides" of 8.6):
+
+| When | Who | What is written |
+|---|---|---|
+| once per worker | `Decls::predefine` (R5a-1) | a row per predefined type: arity, `PREDEF` (`set_predefined`), `LOCAL` (`set_local`: a predefined type is a bare identifier, ctype.ml:1870-1872), `DATATYPE` for those `Predef` declares as variants or records |
+| a group is entered | `Decls::enter` (R5a-3) | a row per declaration: arity, `LOCAL`, no manifest. For a recursive group the row of a declaration with a manifest gets a manifest whose body is a variable of the graph (`Some (Ctype.newvar ())`, typedecl.ml:89-92), held in `Decls::stubs`, and `ABBREV`: see decision 6 |
+| after `generalize_decl` | `Decls::install` (R5a-3) | the final row: `DATATYPE` or the manifest's template, `ABBREV` or `PRIVATE`; `constrained_bits`; then `Decls::mark_group`, the pass of `mark_manifests` over the group's rows on the graph's own template pool (`INHERITS`, `OPEN_ROW`) |
+| after the fixpoint | `Decls::install_variance` (R5a-7) | `variances`, `occurs`, `injective_bits` |
+
+`TypeTable::mark_manifests` takes a `Segment` and reads its template
+pools; a unit being checked has its templates in `Graph::template_nodes`.
+No kernel body is changed for that: `Decls::mark_group` is the same pass
+over the other pool, and R5a-3's tests compare the two on a group that is
+published and read back.
+
+**The two bits.** "Row type of" (decision 135; `is_fixed_type`,
+typedecl.ml:122-136): `DeclRow::flags` bit `FIXED` on the declaration that
+has the row variable and bit `ROW_OF` on the `t#row` declaration entered
+before it (typedecl.ml:1490-1503 puts the row types FIRST in the group),
+whose `members` field holds the type index of the declaration it is the
+row of. No slice of R5a builds a fixed type (`Declined::PrivateRow`); the
+bits are laid out now so that R6b does not change the row. "Has an opened
+row" (decision 36): bit `MEMBER_OPEN_ROW` of `MemberRow::flags` and, for a
+value's template, a bit beside the binder (R5b); for a manifest it is the
+`OPEN_ROW` of `TypeInfo`, which exists.
+
+**Row fields.** No slice of R5a builds, copies or templates a row: an
+annotation with an object or a polymorphic variant declines the unit
+(`Declined::ObjectType`, `Declined::PolyVariantType`). The statement "which
+form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
+
+### 10.2 Decisions
+
+1. **A unit with a declaration or annotation error takes the old road.**
+   5.1 has it for every error. For R5a: every function of `decl.rs` and
+   `walk/typetexp.rs` that can meet an error returns `Result<_, Stop>`,
+   `Stop::Error` or `Stop::Declined(reason)`; no text, no location, no
+   type is kept for an error. The decision is taken before any effect:
+   a warning the new checker raises is a row of `Scopes::warnings`
+   (printed by nobody until the unit ends), a deprecation use is a row
+   there too, nothing is published before the last item, and a unit read
+   is logged in `Scopes::read_units` and dropped with the unit. So no
+   warning is printed twice and nothing is published. Until R8c every row
+   of 10.4 reads "detected by slice X, the unit takes the old road".
+2. **One declaration feature, one `Declined` variant**, found by a
+   pre-scan of the parse tree (`decl::scan_unit`, R5a-10) before the
+   first node is made: 10.5. A slice that meets a feature inside its
+   walk (the pre-scan is the last slice) returns the same variant.
+3. **Annotations come first in the cut.** A manifest, a field's type and
+   a constructor's argument are annotations; the first declaration slice
+   cannot be tested without `transl_type`. R5a-1 is the closed core of
+   `transl_type` with hand-written type tables, as the kernel's tests
+   write them.
+4. **The translation is one loop with two stacks**, no recursion: a
+   stack of `Frame` (12 bytes) and a stack of results (`Ty`). A node is
+   entered once and left once; its row is written when it is left. An
+   annotation 10,000 nodes deep costs the same per node as a wide one.
+5. **A variable parameter costs one level test, not a node.** OCaml
+   unifies each argument with a new instance of the declared parameter
+   (`instance_list decl.type_params`, then `unify_param`,
+   typetexp.ml:372-386). When the declared parameter is a variable the
+   instance is a new variable without a name (a copy drops names) at the
+   current level that nothing else holds, and `unify_var` of it with the
+   argument is: an occurrence test that cannot find it, `update_level` of
+   the argument to the current level, a link nobody reads
+   (ctype.ml:2748-2767). The new checker runs `Checker::lower(argument,
+   current level)` and makes no node. When `TypeTable::constrained` says
+   the parameter is not a variable, or the type is a stub of the group
+   being translated (decision 6), it does what OCaml does:
+   `Annot::unify_params` (R5a-2) instantiates the parameters and unifies,
+   then `enforce_constraints` (ctype.ml:1333-1342) runs as one expansion
+   whose result is dropped. **This is where the invariant of decision 84
+   is made**: every constructor node an annotation makes satisfies its
+   declaration's constraint when it is made. R5a-2's test
+   `a_constrained_parameter_binds_its_argument` is its witness: with
+   `type t<'a, 'b> = int constraint 'a = 'b`, the annotation
+   `c<'x, t<'x, k<'v>>>` is `c<k<'v>, t<k<'v>, k<'v>>>`.
+6. **A stub of a recursive group is an abbreviation whose body is a
+   node, not a template.** `enter_type` gives a declaration with a
+   manifest the manifest `newvar ()`, which is NOT generic, so
+   `unify_param` is `unify` for it (typetexp.ml:377-379) and an
+   expansion of the stub during the group's translation copies nothing:
+   `subst` instantiates a body that is not generic, which is the body
+   itself. The kernel has that form for an equation (a `NEWTYPE` row
+   whose manifest body is a node). R5a-3 decides, with the kernel's
+   reader of 8.9 in front of it, whether the stub reuses that arm or
+   `Decls::stubs` is read by a new arm; it is an open question (10.8,
+   question 2) and no slice before R5a-3 reads a stub: R5a-1 and R5a-2
+   decline a use of a type whose row has no final form
+   (`Declined::NotBuilt` until R5a-3).
+7. **No bound by number.** The fixpoint of variance and immediacy
+   (typedecl.ml:1383-1428) runs until nothing changes; it ends because
+   each round can only clear bits of a finite set of flags. The walks of
+   well-foundedness end by OCaml's own `visited` sets. R5a-6 and R5a-7
+   write that argument beside their loops and bound nothing.
+8. **`Tbl.iter` order is by name.** `used_variables` is a `Tbl` keyed by
+   the variable's name (typetexp.ml:707), so `globalize_used_variables`
+   visits the used variables in the order of their NAMES, not of first
+   use; which unbound variable is reported first is that order.
+   `TypeVars::used` is kept in order of first use (one push), and
+   R5a-2's `globalize` sorts the item's variables by text once (an item
+   has few) before it walks them; since an error only declines, the
+   order matters to R8c and is recorded here for it.
+9. **Names.** A name of the parse tree is a `StrIdx` of the unit's
+   arena; a name of the checker is a `Name` of the worker's table. The
+   join is `StrNames`, one `Name` per `StrIdx` in a dense table filled
+   at first use: one hash of the text per distinct string of a unit
+   (inside `NameTable::intern`: no index joins a unit's arena and a
+   worker's table), one load after that. This answers decisions 32 and
+   the name question of 8.6: field names come from the worker's table.
+10. **Packages.** R5b supplies `PackageDecls`: a package type needs
+    module types, and R5a has none. An annotation `module(S)` declines
+    the unit (`Declined::PackageType`) until R6d.
+11. **Externals.** `transl_value_decl` types the annotation with
+    `transl_type_scheme` (typetexp.ml:751-756) and reads the arity of the
+    arrow; the FFI attributes are processed by the frontend before the
+    checker. R5a-9 builds it; an external whose type is not an arrow and
+    has no arity is `Null_arity_external` (inventory; read by R5a-9's
+    design).
+
+### 10.3 The order of work of a group
+
+Beside `transl_type_decl` (typedecl.ml:1488-1682). "Rows" are the rows a
+step touches; cost is in steps per declaration (D), per member (M), per
+annotation node (N).
+
+| # | OCaml (lines) | The new checker | Rows | Cost |
+|---|---|---|---|---|
+| 1 | row types for fixed declarations; variant spreads expanded (1490-1511) | the pre-scan declined both (`PrivateRow`, `VariantSpread`): nothing | | 0 |
+| 2 | `Ident.create` each; `init_def`; `begin_def` (1514-1523) | `Decls::enter`: a `DeclRow`, a `TypeInfo` row, a binder each; `begin_def` | `DeclRow`, `TypeInfo` | 3 D |
+| 3 | `enter_type` each: `Nonrec_gadt` at the constructor (75); a nonrecursive group enters nothing (78-81) | in step 2: a nonrecursive group's binders are bound in step 7, not here | | in 2 |
+| 4 | the usage slots of a recursive group (1527-1546) | R4's `arm` of each binder; uses inside the group mark the binder as `Scopes::mark` does. Decided in R5a-3's design against env.ml | binder | 1 D |
+| 5 | `transl_declaration` each, in order, under the declaration's warning scope (1548-1555) | `Decls::translate`: parameters (`Repeated_parameter`), constraints, the kind's members, the manifest | `DeclRow`, `MemberRow`, nodes | 1 D + 2 M + N |
+| 6 | inline record types gathered; dummy constructor arguments of spreads (1556-1572) | declined (`InlineRecord`, `VariantSpread`) | | 0 |
+| 7 | `check_duplicates` (1575); `resolve_shapes` (1578); `Env.add_type ~check:true` each, last first (1580-1584) | `Decls::duplicates` over the group's members with a dense mark by `Name`; the group's binders bound (nonrecursive) | `MemberRow` | 1 M |
+| 8 | `update_type` each, recursive only (1586-1592) | `Decls::close_stubs`: unify each stub's variable with the declaration's manifest | stubs | 1 D |
+| 9 | `end_def`; `generalize_decl` each (1594-1595) | `end_def`; `generalize` of parameters, member types, manifest; then `Decls::install` captures the templates | all | N |
+| 10 | `check_well_founded_manifest` each; `check_well_founded_decl` each; `check_abbrev_recursion` each (1597-1614) | R5a-6, the three loops in this order | nodes | N |
+| 11 | `closed_type_decl` each (1616-1623) | R5a-6 | nodes | N |
+| 12 | variant layouts, tag conflicts (1626-1647) | R5a-5 for the plain layout; `@unboxed`, `@tag`, `@as` decline | `MemberRow` | 1 M |
+| 13 | `check_manifest_annotation`; `check_constraints` each (1648-1652) | R5a-8 | nodes | N |
+| 14 | `name_recursion` (1654-1658) | nothing: it names the row of a fixed type, which is declined | | 0 |
+| 15 | `compute_properties_fixpoint` (1668-1672) | R5a-7: variance and immediacy to their end, then the required variances and `@immediate` with every row final (1420-1427) | `variance` | N a round |
+| 16 | `check_abbrev` each: re-exportation (1674) | declined (`Reexport`) | | 0 |
+
+**Where the order differs, and why no error can tell.** Since decision 1
+makes every error a decline, the ORDER of two faults is not observable
+in R5a: the old checker reports. What is observable is the order of
+effects on the graph (levels, links, names) and of warnings: steps 2, 5,
+8, 9 run in OCaml's order, a declaration at a time, members in source
+order. Step 3 is folded into step 2 (it has no effect on the graph).
+Step 7's `check_duplicates` and the checks of steps 10 to 16 write
+nothing a later step reads except through the rows named. R8c, which
+makes the errors the new checker's own, must put `Nonrec_gadt` back
+before step 5 and keep 10 to 16 in this order; the table is its
+reference.
+
+### 10.4 Errors and warnings
+
+All 53 constructors of the inventory's table 9 (30 of typedecl.ml, 23 of
+typetexp.ml; the count is the table's: `awk '/^## 9/,0' R5A_INVENTORY.md
+| grep -c '^|[DT][0-9]'` prints 53). Each is DETECTED by the slice named
+and the unit takes the old road (decision 1); "pre-scan" means the unit
+was declined for the feature before the error could be met, "R5b" and
+"R6" that the construct is not R5a's.
+
+| Detected by | Constructors |
+|---|---|
+| R5a-1 | `Unbound_type_variable` for `_` under `Fixed` (typetexp.ml:300-302, at `styp.ptyp_loc`), `Invalid_variable_name` (308-309, at `styp.ptyp_loc`), `Unbound_type_constructor` (at `lid.loc`, typetexp.ml:98-102), `Type_arity_mismatch` (364-369, at `styp.ptyp_loc`), `Type_mismatch` of a parameter (383-386, at the ARGUMENT's `sty.ptyp_loc`; of `enforce_constraints` at `styp.ptyp_loc`, 388-390) |
+| R5a-2 | `Alias_type_mismatch` (404-407, at `styp.ptyp_loc`), `Unbound_type_variable` of `globalize_used_variables` (721-722, at the location of the variable's first use), its `Type_mismatch` (731-732), `Cannot_quantify`, `Unbound_module`, `Access_functor_as_structure`, `Cannot_scrape_alias`, `Illegal_reference_to_recursive_module` (through `Scopes::lookup_path`; a recursive module declines in R5b's pre-scan) |
+| R5a-3 | `Repeated_parameter`, `Type_clash` (`update_type`, at the declaration's `ptype_loc`, typedecl.ml:119) |
+| R5a-4 | `Duplicate_label` |
+| R5a-5 | `Duplicate_constructor` |
+| R5a-6 | `Recursive_abbrev`, `Cycle_in_def`, `Parameters_differ`, `Unbound_type_var` (at `sdecl.ptype_loc`, 1620), `Unavailable_type_constructor` |
+| R5a-7 | `Bad_variance`, `Varying_anonymous`, `Bad_immediate_attribute` |
+| R5a-8 | `Constraint_failed`, `Inconsistent_constraint`, `Multiple_constraints_on_type` |
+| R5a-9 | `Null_arity_external` |
+| pre-scan (R5a-10) | `Nonrec_gadt`, `Bad_fixed_type`, `Bad_unboxed_attribute`, `Definition_mismatch`, `Object_spread_with_record_field`, `Variant_runtime_representation_mismatch`, `Variant_spread_fail`, `Unbound_type_var_ext`, `Cannot_extend_private_type`, `Not_extensible_type`, `Extension_mismatch`, `Rebind_wrong_type`, `Rebind_mismatch`, `Rebind_private`, `Present_has_conjunction`, `Present_has_no_type`, `Constructor_mismatch`, `Not_a_variant`, `Method_mismatch`, `Opened_object`, `Not_an_object`, `Unbound_type_constructor_2` |
+| R5b | `Unbound_value`, `Unbound_constructor`, `Unbound_label`, `Unbound_modtype` |
+
+The locations in the R5a-1 and R5a-2 rows were read in the lines cited.
+The locations of the other rows are read by the design turn of their
+slice; they matter to R8c only.
+
+**Warnings.** A deprecated type used in an annotation
+(`check_deprecated`, typetexp.ml:105-106) is R4's `use_found` at the
+constructor's `lid.loc`; unused type, constructor and label are R4's
+`arm` and `finish`. Both are rows of `Scopes::warnings`. The warning
+scope of an attribute (`Builtin_attributes.warning_scope`, typetexp.ml:
+281, typedecl.ml:1553) changes which warnings are active for a node: an
+annotation or a declaration that carries a `@warning` attribute declines
+(`Declined::WarningAttribute`) until R5b builds the scope.
+
+### 10.5 What is declined
+
+`Declined` is a closed enum (`src/tc/mod.rs`); `Declined::name` gives the
+word the driver logs. The driver logs `tc-declined <name> <unit>`;
+`scripts/tc_coverage.py` accepts the reasons of its `REASONS` set, which
+this turn fills with every name below, and `tc_coverage.txt` gets a line
+`<corpus> <reason> <count>` per reason that occurs. `check_unit` still
+answers `NotBuilt` for every unit, so the file keeps its three lines; a
+new fixture of another session changes one count of one line, as today.
+
+| Variant | Syntax that reaches it | Taken by |
+|---|---|---|
+| `NotBuilt` | everything, until R5a-10 wires the pre-scan | R5a-10 |
+| `Expression` | a `let`, an expression item, a module, an open, an include, an exception: any item that is not a type declaration, an external or an attribute | R5b |
+| `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
+| `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
+| `ExtensibleType` | `type t = ..`, `type t += A` | R6e |
+| `Unboxed` | `@unboxed` on a declaration or a constructor | R6e |
+| `VariantRuntime` | `@tag`, `@as` on a constructor, `@unboxed` variants, any constructor attribute the layout reads | R6e |
+| `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
+| `RecordSpread` | `{...a, x: int}` in a record type | R6e |
+| `VariantSpread` | `A | ...b` in a variant type | R6e |
+| `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
+| `Constraint` | `constraint 'a = ...` on a declaration (until R5a-8) | R5a-8 |
+| `PrivateType` | `type t = private ...` that is not a row | R6f |
+| `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
+| `PolyVariantType` | `[#a | #b]` in an annotation | R6b |
+| `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
+| `PackageType` | `module(S)` in an annotation | R6d |
+| `ExtensionType` | `%ext` in an annotation | R6e |
+| `TypePath` | `M.t` in an annotation (until R5a-2) | R5a-2 |
+| `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
+| `LabelledArrow` | `(~x: int) => int`, `(~x: int=?) => int` in an annotation | R6a |
+| `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
+| `WarningAttribute` | `@warning` on an annotation or a declaration | R5b |
+| `DerivedItem` | a derived item (3.9) | R6g |
+| `DictType` | `dict<_>` record forms and the `dict{}` pattern type | R6e |
+
+### 10.6 The oracles
+
+**The count that decides.** Units whose items are all type declarations,
+externals or attributes, counted with the parser over every `.res` file
+(a test of the design turn that parsed each file with
+`parser::module::parse_structure` and matched the item kinds; not
+committed):
+
+| Corpus | `.res` files | declaration items only | type declarations only | files with a top-level type group | top-level type groups |
+|---|---:|---:|---:|---:|---:|
+| `packages/@rescript/runtime` | 113 | 37 | 6 | 94 | 518 |
+| `tests/tests/src` | 807 | 13 | 5 | 282 | 832 |
+
+The application was not counted in the design turn. The count is by item
+kind only: the features of 10.5 (labelled arrows in externals above all)
+decline most of the 37 and 13. So the check the task text asks for
+("the segment published for a declaration-only unit has the canonical
+text of the old one") judges a handful of units and almost none of the
+checks of 10.3. It is kept (R5a-9 wires it under `both`) and it is not
+the judge.
+
+**The judge: every top-level type group and external of the corpora, and
+generated groups.** `decl_oracle.rs`:
+
+- *Generated groups* (`decl_oracle::generate`): a seed gives a source
+  text of one recursive group of 1 to 6 declarations over the features
+  the slices build (abstract, abbreviation, record, variant, parameters,
+  the predefined types, references inside the group including cycles),
+  and both checkers get it: today's through
+  `driver::compile_source_in_process` (accepted or rejected, and the
+  canonical signature), the new one through `decl::check_source` (R5a-3
+  on). A case AGREES when both reject, or both accept with the same
+  canonical text. The frame is built in this turn: the generator, the
+  printer of a failing group (the source text IS the printed group),
+  `shrink` (drop a declaration, drop a member, replace a type by `int`,
+  while the difference stays), and the self-test
+  `a_wrong_judge_is_reported`: a judge that accepts every group is
+  reported on the first cyclic abbreviation the seeds make.
+- *Where today's checker is not the judge.* None is known for the
+  features the slices build after the fixes named in the task (the
+  fixpoint, cyclic abbreviations). A seed that differs is read against
+  the OCaml lines of its step in 10.3 before either side is followed,
+  and pinned in `OLD_DIFFERS_FROM_OCAML` with its cause.
+- *Per slice.* R5a-1 and R5a-2: hand-built annotations against the
+  canonical line today's checker prints for the same annotation
+  (`r5a_tests::ANNOTATIONS`, observed today by
+  `old_checker_annotations_are_pinned`). R5a-3 to R5a-8: the generated
+  groups, each slice adding its features to the generator's classes.
+  R5a-9: the externals of the corpora and the declaration-only units
+  under `both`. R5a-10: the ratchet.
+
+### 10.7 The cut
+
+| Slice | Builds | Files | Needs | Oracle | Step tests | Lines |
+|---|---|---|---|---|---|---:|
+| R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow without labels, a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable | 450 |
+| R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize`, `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
+| R5a-3 | A group entered, abstract types and abbreviations, parameters, stubs, `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups | a group of 10,000 | 600 |
+| R5a-4 | Records: label rows, schemes, duplicates, the representation | `decl.rs` | R5a-3 | generated groups | a record of 10,000 fields | 400 |
+| R5a-5 | Variants: constructor rows, schemes, duplicates, tags and the plain layout | `decl.rs` | R5a-3 | generated groups | a variant of 10,000 constructors | 450 |
+| R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups (cycles of 1, of 40, with parameters) | a chain of 10,000 abbreviations | 550 |
+| R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups | a group of 10,000 that needs 2 rounds | 600 |
+| R5a-8 | Constraints | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups | 10,000 constraints | 400 |
+| R5a-9 | Externals; a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
+| R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
+
+R5a-4 and R5a-5 can be built side by side after R5a-3 (different
+functions of one file; each prompt will name the other's). Everything
+else is one line. R5a deletes nothing: nothing of today's checker is
+replaced before R5c.
+
+### 10.8 Cost
+
+| Operation | Steps | A unit without it pays |
+|---|---|---|
+| translate an annotation node | 1 a node, plus 1 an arrow parameter and 1 a constructor argument's level test | nothing |
+| resolve a constructor's name | 1 `Scopes::find` (one head load, the open layers), 1 `TypeInfo` load | nothing |
+| a type variable's use | 1 load of `TypeVars::heads` by `Name` | nothing |
+| reset an item's variables | 1 a variable the item used | nothing |
+| enter a declaration | 3 (row, table row, binder) | nothing |
+| translate a member | 2 plus its annotation's nodes | nothing |
+| duplicates | 1 a member (a dense mark by `Name`) | nothing |
+| `install` | 1 a node generalized, 1 a node captured | nothing |
+| each check of 10.3, steps 10 to 15 | 1 a node visited; the fixpoint 1 a node a round | nothing |
+| publish | R5a-9 | nothing |
+
+At 10,000 members: at most 6 steps a member for a variant, a record and
+a group, as the task text has it (enter or member row 2 to 3,
+translation 1 a node, duplicates 1, install 1 to 2). No hashing where an
+index exists: the one hash is `NameTable::intern` per distinct string
+(decision 9), and `ParseArena::nary_arrow_args_slice`, a hash map of the
+parse arena keyed by the first parameter's node, read once per arrow
+with more than one parameter (10.9, question 3). No declaration is
+cloned: a `DeclRow` is 32 bytes read by index. No lookup by path: a type
+is its index.
+
+### 10.9 Open questions
+
+1. *Is the level test of decision 5 the whole effect of `unify_var` on a
+   new variable?* Recommended: yes; R5a-1's tests compare with today's
+   checker on annotations, and the review puts `(x: t<_>)` for a `t` with
+   a named parameter to both compilers (the printed type must keep `_`
+   anonymous).
+2. *The stub of decision 6: the `NEWTYPE` arm or a new one?* Recommended:
+   decide in R5a-3's design turn with the reader of 8.9 open; do not
+   reuse `NEWTYPE` if `non_aliasable` or `instantiable` would then answer
+   differently for a stub.
+3. *N-ary arrows are found by a hash map in the parse arena*
+   (`nary_arrow_args_by_first_type`). Recommended: a task for the parser
+   (store the list handle in the arrow node); R5a-1 calls the reader
+   that exists and its step test counts steps, not hashes.
+4. *Usage slots of a recursive group* (10.3, step 4) against R4's `arm`:
+   recommended to read env.ml's `set_type_used_callback` in R5a-3's
+   design turn; until then a recursive group whose types are all unused
+   is the case to put to both checkers.
+5. *The application's count of declaration-only units* was not taken.
+   Recommended: take it in the review with the census test of this turn
+   (in the pull request body).
