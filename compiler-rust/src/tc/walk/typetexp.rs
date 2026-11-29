@@ -79,8 +79,20 @@ pub struct TypeVars {
     pub declared_heads: Vec<u32>,
     /// `type_variables`, in the order declared. (R5a-2)
     pub declared: Vec<UsedVar>,
-    /// `univars`, innermost last. (R5a-2)
+    /// `univars`, innermost last. A row's `loc` is not a location: it
+    /// is the entry of `univar_heads` the row replaced, put back when
+    /// its binder is left. (R5a-2)
     pub univars: Vec<UsedVar>,
+    /// By [`Name`]: the row of `univars` a variable of that name finds
+    /// (`List.assoc name !univars`, compiler/ml/typetexp.ml:308: the
+    /// innermost binder, and in one binder the first of two variables
+    /// of one name), or [`NONE`]; a name beyond the end has none. Every
+    /// entry is [`NONE`] while `univars` is empty. (R5a-2)
+    pub univar_heads: Vec<u32>,
+    /// `global_level` (compiler/ml/ctype.ml:120, 157): the level of the
+    /// variables [`Annot::globalize`] makes. Written by
+    /// [`TypeVars::reset`]. (R5a-2)
+    pub global_level: u32,
 }
 
 impl TypeVars {
@@ -126,8 +138,15 @@ impl TypeVars {
     }
 
     /// `reset_type_variables` (compiler/ml/typetexp.ml:213-216) and the
-    /// used variables with it. O(variables of the item). (R5a-2)
-    pub fn reset(&mut self) {
+    /// used and universal variables with it: the head of every declared
+    /// variable is taken back row by row (1 step each;
+    /// `declared_heads` is never cleared or filled whole), then
+    /// [`TypeVars::forget_used`], then the heads of the universal
+    /// variables; `global_level` becomes `level + 1`
+    /// (`reset_global_level`, compiler/ml/ctype.ml:157), `level` being
+    /// the graph's current level. O(variables of the item). No
+    /// allocation. (R5a-2)
+    pub fn reset(&mut self, level: u32) {
         todo!("R5a-2")
     }
 }
@@ -324,45 +343,122 @@ impl Annot<'_> {
     /// The parameters of a constructor against its arguments, for a type
     /// whose row has no `expand::PLAIN_PARAMS` (a parameter that is not
     /// a variable, or two parameters that are one variable):
-    /// `instance_list decl.type_params` (ONE copy of all the parameters,
-    /// compiler/ml/ctype.ml:891-894, so parameters that are one node are
-    /// one instance), then `unify_param` an argument, in order
-    /// (compiler/ml/typetexp.ml:373-385: `unify_var` when the type has
-    /// no manifest or a generic one, else `unify`), then
-    /// `enforce_constraints` on the node (387-389; ctype.ml:1333-1342).
+    /// `instance_list decl.type_params` (ONE copy session of all the
+    /// parameters, compiler/ml/ctype.ml:891-894, so parameters that are
+    /// one node are one instance), then `Checker::unify_var` of each
+    /// instance with its argument, in order
+    /// (compiler/ml/typetexp.ml:373-385; the `unify` of 377-379 is for a
+    /// manifest that is not generic, which only a stub of a recursive
+    /// group has, and a stub's row has `PLAIN_PARAMS`: CHECKER_REWRITE
+    /// 10.12, decision 19), then `enforce_constraints` on the node
+    /// (387-389; ctype.ml:1333-1342): a second copy session of the
+    /// parameters at the node's level and `Checker::unify` of each
+    /// instance with its argument.
+    ///
     /// The declared parameters are the `arity` nodes of
     /// [`AnnotState::params`] from `AnnotState::params_of[type_index]`
-    /// on, generic. `args` is where the translated arguments start in
-    /// [`AnnotState::values`], `node` the constructor node. A clash is
+    /// on, generic; a type index without an entry is
+    /// `Declined::NotBuilt`. `args` is where the translated arguments
+    /// start in [`AnnotState::values`], `node` the constructor node,
+    /// which the caller has made (nothing can tell that it is made
+    /// before the unifications: CHECKER_REWRITE 10.2, decision 12). The
+    /// instances are pushed on [`AnnotState::values`] above the
+    /// arguments and taken off again on both ways out. A clash is
     /// `Stop::Error` (`Type_mismatch`, at the ARGUMENT's location for
-    /// `unify_param`). O(parameters) plus the copy and the unifications.
+    /// `unify_param`).
+    ///
+    /// Cost: two copies of the declared parameters (1 step a generic
+    /// node copied), 1 step a parameter in each of the two loops, and
+    /// the unifications. No allocation beyond the growth of the pools.
     /// (R5a-2)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
         todo!("R5a-2")
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
-    /// 705-734), both halves: the used variables in the increasing
-    /// order of their names' bytes (`Tbl.iter`; CHECKER_REWRITE 10.2,
-    /// decision 8); a variable whose unification with its new global
-    /// variable fails is skipped without an error (712-717).
-    /// O(v log v) for the v variables the item used. (R5a-2)
+    /// 705-734), both halves, one after the other.
+    ///
+    /// First half, over the used variables in the increasing order of
+    /// their names' bytes (`Tbl.iter`; CHECKER_REWRITE 10.2, decision 8;
+    /// `TypeVars::used` is sorted in place, and not at all when it has
+    /// one row or none): a new variable at `TypeVars::global_level` is
+    /// unified with the used variable's node inside ONE speculation
+    /// (`Graph::speculate`); when that fails the speculation is
+    /// restored (`Checker::restore`) and the answer is
+    /// `Declined::PolyType`: OCaml skips the variable silently
+    /// (712-717), which leaves a universal variable outside its binder
+    /// (CHECKER_REWRITE 10.12, decision 16). Then: the name is a
+    /// declared variable ([`Annot::declared`]): nothing more here; else
+    /// under `fixed`, when the used variable's node is still a
+    /// variable, `Stop::Error` (`Unbound_type_variable`, 721-722); else
+    /// a second new variable at the global level is entered with
+    /// [`Annot::add_declared`].
+    ///
+    /// Second half (727-733), over the same rows from the LAST to the
+    /// first (`r` is a list consed in the first half's order):
+    /// `Checker::unify` of the used variable's node (one node with the
+    /// first new variable by now) with the declared variable of its
+    /// name; a clash is `Stop::Error` (`Type_mismatch`). Then
+    /// [`TypeVars::forget_used`].
+    ///
+    /// Cost: O(v log v) comparisons of names for the v variables the
+    /// item used, each O(the shorter name); 1 step a variable in each
+    /// half, two nodes a variable at most, and the unifications. No
+    /// allocation: the second half reads the rows the first sorted.
+    /// (R5a-2)
     pub fn globalize(&mut self, fixed: bool) -> Result<(), Stop> {
         todo!("R5a-2")
     }
 
     /// `transl_simple_type env fixed styp` (compiler/ml/typetexp.ml:
-    /// 736-742), `make_fixed_univars` (741) included. O(1) plus
+    /// 736-742): the universal variables and the used variables are
+    /// emptied, the annotation translated ([`Policy::Fixed`] or
+    /// [`Policy::Extensible`]), then [`Annot::globalize`].
+    /// `make_fixed_univars` (741) writes only nodes of polymorphic
+    /// variants (677-702), and an annotation that has one declines:
+    /// nothing is done for it before R6b. O(1) plus
     /// [`Annot::transl_type`] and [`Annot::globalize`]. (R5a-2)
     pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
         todo!("R5a-2")
     }
 
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
-    /// the variables reset, the annotation translated one level up and
-    /// generalized. O(1) plus [`Annot::transl_simple_type`] and
+    /// [`TypeVars::reset`] at the current level, `begin_def`,
+    /// [`Annot::transl_simple_type`] without the fixed policy,
+    /// `end_def`, `Checker::generalize`. The level is given back on
+    /// `Err` too. O(1) plus [`Annot::transl_simple_type`] and
     /// `Checker::generalize`. (R5a-2)
     pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+        todo!("R5a-2")
+    }
+
+    /// `List.assoc name !(univars ())` (compiler/ml/typetexp.ml:308,
+    /// 398): the node of the universal variable `name` finds, or
+    /// `Ty(NONE)`. O(1): one test of `TypeVars::univars` for empty (all
+    /// an annotation outside a binder pays), then one bounds test and
+    /// two loads. (R5a-2)
+    #[inline]
+    pub fn univar(&self, name: Name) -> Ty {
+        todo!("R5a-2")
+    }
+
+    /// `Tbl.find name !(type_variables ())` (compiler/ml/typetexp.ml:
+    /// 719): the node of a declared variable (a parameter of the
+    /// declaration, a variable an earlier annotation of the item
+    /// globalized), or `Ty(NONE)`. O(1): one bounds test and two loads.
+    /// (R5a-2)
+    #[inline]
+    pub fn declared(&self, name: Name) -> Ty {
+        todo!("R5a-2")
+    }
+
+    /// `type_variables () := Tbl.add name v` (compiler/ml/typetexp.ml:
+    /// 254, 725). Amortized O(1): one row of `TypeVars::declared` and
+    /// one head; `declared_heads` grows to the name when it is beyond
+    /// the end. The name must have no row (`transl_type_param` raises
+    /// `Already_bound` first, 250-251; R5a-3 tests it with
+    /// [`Annot::declared`]). (R5a-2)
+    pub fn add_declared(&mut self, name: Name, ty: Ty, loc: u32) {
         todo!("R5a-2")
     }
 }

@@ -127,3 +127,5 @@ mod r4_tests;
 mod decl_oracle;
 #[cfg(all(test, debug_assertions))]
 mod r5a_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a2_tests;
