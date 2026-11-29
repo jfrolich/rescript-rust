@@ -11577,6 +11577,26 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
     resolver's result onto the new graph. The resolver's errors are
     not among the 53 constructors of 10.4.
 
+12. **Nothing can tell in which order two nodes of one arrow are
+    made** (second turn). OCaml makes the `option` node of an
+    optional parameter right after the parameter's own type
+    (typetexp.ml:321-352); the walk of R5a-1 may make it when the
+    arrow is left, after every parameter and the result. What could
+    tell: (i) the levels: every node of an annotation is made at the
+    current level in both orders; (ii) names: the `option` node has
+    none; (iii) links: none is made between the two orders; (iv) the
+    handle of a node (its index): printed by nothing; the canonical
+    text numbers nodes by first visit from the root, and the `to_old`
+    converter gives old identifiers in its own walk; (v) a variable's
+    serial (`Node::b`, the node count when it was made): read by no
+    function of `src/tc` (`rg -n 'serial' src/tc` outside the test
+    files prints one line of `rows.rs`, a local of a test helper, and
+    one of a comment), and the order of the serials of two variables
+    is the same in both orders. So the builder makes the node where
+    the prototype does, and the first version's demand ("when its
+    parameter's result is pushed") is withdrawn: it needed a read of
+    the parent's description on every result.
+
 ### 10.3 The order of work of a group
 
 Beside `transl_type_decl` (typedecl.ml:1488-1682). "Rows" are the rows a
@@ -11896,10 +11916,12 @@ is its index.
    identifier's `StrIdx` may be its own (decision 9), so the join to a
    `Name` may hash per occurrence. Recommended: a task for the parser
    (the list handle in the arrow node; a `Name`-ready index per distinct
-   text); R5a-1 calls the readers that exist, its step tests count
-   steps and not hashes, and its builder reports how many
-   `NameTable::intern` calls the runtime's externals cost per
-   identifier.
+   text); R5a-1 calls the readers that exist and its step tests count
+   steps and not hashes. The first version asked R5a-1's builder to
+   report the `intern` calls per identifier on the runtime's
+   externals; no harness for that exists and none is built here, so
+   the request is withdrawn and the measurement stays with the parser
+   task.
 4. *Usage slots of a recursive group* (10.3, step 4) against R4's `arm`:
    recommended to read env.ml's `set_type_used_callback` in R5a-3's
    design turn; until then a recursive group whose types are all unused
@@ -11913,43 +11935,50 @@ is its index.
 Each prompt is given verbatim after the common part of 6.0. `rg` is run
 from `compiler-rust/`.
 
-**What ran against a prototype.** All twelve ignored tests of R5a-1 ran
-against a throw-away body of the design turn and passed (`cargo test
---lib tc::r5a_tests -- --include-ignored`: 15 passed). Changed before
-they passed: the per-element bound of three step tests (the design had 3
-steps a constructor on paper; the prototype measured 4, and 5 with an
-argument: `Scopes::find`, `use_found` and `mark` are a step each), the
-deep test's parse moved to a thread with a large stack (the PARSER
-overflowed 2 MB at 10,000 nested constructors, the translation did not),
-and an assertion that every row of the table is written was dropped (an
-arena has annotation nodes the walk does not visit). Seen to fail: on a
-body that entered every constructor child twice, `a_tuple_of_ten_
-thousand` (80,001 steps), `an_arrow_of_ten_thousand_parameters` (80,009)
-and `a_constructor_nested_ten_thousand_deep` (90,004) failed their bound
-per element; on a `TypeVars::used` that scans its rows,
-`distinct_variables_are_linear` failed its relation (500,501 steps at
-1,000 and 50,005,001 at 10,000). `ten_thousand_uses_of_one_variable`
-fails with neither (one variable is one row to scan): it pins the 2
-steps a use only. The prototype is the comment of the pull request of
-the design turn that starts `// R5A-PROTOTYPE R5a-1`.
+**What ran against a prototype.** Two prototypes, both comments of the
+pull request of the design turns. The first (`// R5A-PROTOTYPE R5a-1`)
+ran the twelve tests of the first turn. The second (`// R5A-PROTOTYPE
+R5a-1, second`), built after the corrections of the second turn, is
+the one the tests of this head ran against: all seventeen ignored
+tests of R5a-1 passed (`cargo test --lib tc::r5a_tests --
+--include-ignored`: 21 passed, 1 failed, the failure being
+`arguments_of_shared_parameters_are_unified`, a test of R5a-2 that
+needs `Annot::unify_params`; it was not run against any body).
 
-**What the prototype did that the slice may not.** It may be read. Not
-to copy: (1) `type_index` reads the binder's payload through
-`CoreTypeRow::resolved` with `unreachable!` for an import; the slice
-keeps the arm total (`Declined::TypePath`). (2) `child` and `leave`
-match the node's description again and read the arena's table of
-grouped arrows on every step of an arrow's frame; that is the stated
-cost, but the slice must not add a third read. (3) The optional
-parameter's `option` node is made when the arrow is left, after every
-parameter was translated, where OCaml makes it right after its
-parameter (typetexp.ml:326-331). A variable's serial is the node count
-when it is made, so in the prototype's order a later parameter's
-variable has a serial one lower than in OCaml's order. No test of this
-turn shows a difference (the canonical text numbers variables by first
-visit), and nothing was found that reads a serial across two
-parameters; the slice still makes the `option` node when its
-parameter's result is pushed, as OCaml does, and says so in the
-function's comment.
+Changed before they passed, first turn: the per-element bound of three
+step tests (3 on paper, 4 measured, 5 with an argument), the deep
+test's parse moved to a thread with a large stack (the PARSER
+overflowed 2 MB at 10,000 nested constructors, the translation did
+not), and an assertion that every row of the table is written was
+dropped. Second turn: `ten_thousand_uses_of_one_variable` went from 2
+steps a use to 1 and asserts one variable node.
+
+Seen to fail, each on the prototype with one change:
+
+| Change to the body | Test that failed | What it printed |
+|---|---|---|
+| every constructor child entered twice (first turn) | `a_tuple_of_ten_thousand`, `an_arrow_of_ten_thousand_parameters`, `a_constructor_nested_ten_thousand_deep` | 80,001; 80,009; 90,004 steps |
+| `TypeVars::used` scans its rows (first turn) | `distinct_variables_are_linear` | 500,501 steps at 1,000 and 50,005,001 at 10,000 |
+| every variable child entered twice | `ten_thousand_uses_of_one_variable` | "uses: 20001 steps at 10,000, more than 1 an element" |
+| the `Checker::lower` calls of the constructor arm dropped | `an_argument_is_lowered_to_the_annotations_level` | left 2, right 1 (the level) |
+| `Scopes::mark(USED)` dropped | `a_use_marks_the_type_and_warns_when_it_is_deprecated` | left 0, right 1 (the used bit) |
+| `Scopes::use_found` dropped | the same test | left 0, right 1 (the warning rows) |
+| the location stored again at a later use | `a_used_variable_keeps_its_first_location` | left 4, right 3 (the location) |
+| `predefine` enters a scope of its own | `the_predefined_types_are_rows_and_binders` | left 1, right 0 (the current scope) |
+
+Not caught by any test, and said so: a `StrNames::name` that interns on
+every call (steps count no hash), a `StrNames::reset` that does nothing,
+and a `forget_used` that fills `heads` whole (its doc comment forbids
+it; a fill counts no step).
+
+**What of the prototypes the slice may not copy.** They may be read.
+(1) The marker comment `R5A-PROTOTYPE`. (2) `child` and `leave` match
+the node's description again and read the arena's table of grouped
+arrows on every step of an arrow's frame; that is the stated cost, and
+the slice must not add a third read. Everything else of the second
+prototype is within the prompt: its fallback arms are the totality
+rule of the prompt, and its `option` node is made where decision 12
+allows.
 
 #### R5a-1
 
@@ -11957,16 +11986,18 @@ function's comment.
 Task R5a-1: the closed core of type annotations in the new checker.
 
 Read first: AGENTS.md; CHECKER_REWRITE.md 6.0 and section 10 (10.1, 10.2
-decisions 1, 3, 4, 5, 9, 10.5, 10.8, 10.10); compiler/ml/typetexp.ml
-lines 98-107 (find_type), 209-221, 279-391 (transl_type through the
-constructor arm) and compiler/ml/ctype.ml 2748-2767 (unify_var), 584-640
+decisions 1, 3, 4, 5, 8 (its part on a variable's name), 9, 12, 10.5,
+10.8, 10.10); compiler/ml/typetexp.ml
+lines 98-107 (find_type), 209-231 (the variables and validate_name),
+279-390 (transl_type through the constructor arm) and compiler/ml/ctype.ml 2748-2767 (unify_var), 584-640
 (update_level); src/tc/walk/typetexp.rs and src/tc/decl.rs whole;
 src/tc/r5a_tests.rs whole; of the kernel: Checker::lower and
 Checker::copy (expand.rs), Scopes::find, use_found, mark (scope.rs,
 names.rs), NameTable::intern; ParseArena::get_core_type, type_list,
 nary_arrow_args_slice, get_longident, get_string (src/parse_arena.rs).
-You may read the prototype (the pull request comment that starts
-"// R5A-PROTOTYPE R5a-1"); 10.10 says what of it is not yours to copy.
+You may read the second prototype (the pull request comment that starts
+"// R5A-PROTOTYPE R5a-1, second"; the first one is superseded); 10.10
+says what of it is not yours to copy.
 
 Your functions, and only these: in src/tc/walk/typetexp.rs
 TypeVars::forget_used, TypeVars::used, TypeVars::add_used,
@@ -11985,28 +12016,30 @@ is what the search prints on the head you start from):
    before: src/tc/walk/typetexp.rs:7 and src/tc/decl.rs:1. After: no
    output.
 2. rg -c '#\[ignore = "R5a-1 build"\]' src/tc/r5a_tests.rs
-   before: 12. After: no output.
+   before: 17. After: no output. (One other ignore stays: "R5a-2
+   build".)
 3. rg -n 'R5A-PROTOTYPE|unreachable!|fn .*-> Vec<|\.clone\(\)|format!|Box::new|HashMap' src/tc/walk/typetexp.rs
    before: no output. After: no output.
 4. rg -c 'steps::tick' src/tc/walk/typetexp.rs
    before: no output. After: at least 2 (the node entered; a used
    variable forgotten).
 5. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
-   before: 413 passed, 0 failed, 12 ignored (seen on the head of the
-   design turn). After: 425 passed, 0 failed, 0 ignored.
+   before: 417 passed, 0 failed, 18 ignored (seen on the head of the
+   second design turn). After: 434 passed, 0 failed, 1 ignored (the
+   test of R5a-2).
 6. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a_tests
-   after: 15 passed, 0 ignored.
+   before: 4 passed, 18 ignored. After: 21 passed, 1 ignored.
 
 Commits, in this order, each compiling and passing `cargo test --lib
 tc::r5a_tests` and `tc::decl` alone:
 1. Decls::predefine, with the_predefined_types_are_rows_and_binders
    un-ignored. (No other ignored test passes yet: each calls
-   transl_type.)
+   transl_type.) It sets expand::PLAIN_PARAMS on every predefined row.
 2. TypeVars::forget_used, used, add_used; StrNames::name, reset. No
    test is un-ignored by this commit (they are reached through
    transl_type); add nothing.
 3. Annot::find_type and Annot::transl_type with their helpers; the
-   other eleven tests un-ignored. The module keeps
+   other sixteen tests of R5a-1 un-ignored. The module keeps
    #[allow(dead_code, unused_variables)] in src/tc/mod.rs: R5a-2's
    bodies are still todo!.
 
@@ -12022,11 +12055,26 @@ The engineering standard of 6.0 applies. For this slice in particular:
 - No recursion in transl_type or its helpers.
 - No Vec, String or Box per node; the only growth is of the pools named
   in the doc comments.
-- The optional parameter's option node is made when the parameter's
-  result is pushed (10.10).
-- Report, measured on the externals of packages/@rescript/runtime, how
-  many NameTable::intern calls StrNames::name makes per identifier
-  (10.9, question 3). Report only; change nothing for it.
+- Your helpers are total and never panic: a helper that reads a
+  frame's node matches the three descriptions that are frames (tuple,
+  constructor, arrow) and answers Err(Stop::Declined(Declined::
+  NotBuilt)) in one fallback arm for any other; the helper that reads a
+  constructor's type index from CoreTypeRow::resolved answers the same
+  for a Resolved that is not a binder. No unreachable!, no panic!, no
+  unwrap on those paths; they return Result. (No program reaches the
+  arms: enter pushes no other frame.)
+- The option node of an optional parameter is made when the arrow is
+  left, as the second prototype does (decision 12 says why nothing can
+  tell); say so in the function's comment.
+- A constructor's test for the lowering road is one bit:
+  info.reserved & expand::PLAIN_PARAMS on the TypeInfo row you loaded
+  for the arity. Without it: Err(Stop::Declined(Declined::NotBuilt)),
+  before any argument is translated. You do not read constrained_bits
+  and you do not count parameters: a type of more than 32 parameters
+  follows the same bit.
+- A new variable gets its name only when the name's first character is
+  `_` or an ASCII letter (validate_name); it is entered in the used
+  variables under the name as written either way.
 
 Shortcuts that count as failure: a recursive transl_type; a fresh
 variable made only to be unified with an argument (decision 5); a
@@ -12034,7 +12082,8 @@ HashMap from a name or a node to anything; resolving a constructor's
 name after its arguments are translated; writing CoreTypeRow rows in a
 second pass; translating a declined node's children before declining;
 changing a bound, an expected line or an #[ignore] reason of
-r5a_tests.rs other than removing your twelve #[ignore] lines; calling
+r5a_tests.rs other than removing your seventeen #[ignore] lines;
+filling or clearing TypeVars::heads whole; calling
 into src/types from src/tc.
 
 Gates, with their real output in the pull request body: cargo build and

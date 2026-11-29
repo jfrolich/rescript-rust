@@ -248,7 +248,7 @@ impl Decls {
     /// R5a-3, which reads them, and called here.
     ///
     /// O(1) per pool, plus `Scopes::reset` (O(bindings above the prefix
-    /// + reads of the unit)) and `TypeVars::reset` (O(variables of the
+    /// and reads of the unit)) and `TypeVars::reset` (O(variables of the
     /// last item)). No pool is freed. (R5a-3)
     pub fn reset(&mut self, c: &mut Checker, scopes: &mut Scopes, st: &mut AnnotState) {
         todo!("R5a-3")
