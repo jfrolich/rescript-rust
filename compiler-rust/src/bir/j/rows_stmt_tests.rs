@@ -1570,5 +1570,330 @@ mod replay {
                 assert_eq!(found_here(&mut b, statement, BOTH, &[]), on_rows);
             }
         }
+
+        type Built<'a> = crate::emit::builder::S<'a>;
+
+        /// [`arena`] with the variable 6, a third JavaScript global: a
+        /// form of three places has a global of its own in each.
+        fn wide_arena() -> Unit {
+            let mut u = arena();
+            assert_eq!(global(&mut u), VarId(6));
+            u
+        }
+
+        /// One form built on rows and on the builder: what `below` asked
+        /// for `want` gives on each side (the finds, their order and how
+        /// many), which is `expected` on both.
+        fn alike(
+            on_rows: fn(&mut Rows, &mut Unit) -> S,
+            on_builder: for<'a> fn(&mut Builder<'a>) -> Built<'a>,
+            want: u16,
+            expected: &[(bool, u32)],
+        ) {
+            let (mut r, mut u) = (Rows::default(), wide_arena());
+            let mut statement = on_rows(&mut r, &mut u);
+            let rows_found = found_on_rows(&mut r, &mut u, &mut statement, want, &[]);
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let statement = on_builder(&mut b);
+            let builder_found = found_here(&mut b, &statement, want, &[]);
+            assert_eq!((&rows_found[..], &builder_found[..]), (expected, expected));
+        }
+
+        /// A function literal of the next header over one `x;`, on rows.
+        fn literal(r: &mut Rows, u: &mut Unit) -> E {
+            function(r, u, None).0
+        }
+
+        /// The list of one `v0;` on the builder.
+        fn effect<'a>(b: &mut Builder<'a>) -> crate::emit::builder::List {
+            let mark = b.stage_mark();
+            let value = reference(b, 0);
+            let statement = b.exp(value);
+            b.stage(statement);
+            b.list(mark)
+        }
+
+        /// The function literal of `header` over one `v0;` on the builder.
+        fn built_literal<'a>(b: &mut Builder<'a>, header: u32) -> J<'a> {
+            let body = effect(b);
+            b.function(header, body)
+        }
+
+        /// `callee(...arguments)` on the builder.
+        fn built_call<'a>(b: &mut Builder<'a>, callee: J<'a>, arguments: Vec<J<'a>>) -> J<'a> {
+            let mark = b.mark();
+            for argument in arguments {
+                b.push(argument);
+            }
+            b.call(callee, mark, 0, false)
+        }
+
+        /// `(() => { x; });`: a function literal that is the whole value
+        /// of its statement, asked for alone: its header, once. Asked
+        /// for globals only, nothing.
+        #[test]
+        fn a_function_literal_alone() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let value = literal(r, u);
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let value = built_literal(b, 0);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_FUN, &[(true, 0)]);
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[]);
+        }
+
+        /// `x(f(() => { x; }));`: a function literal two levels below the
+        /// value of its statement.
+        #[test]
+        fn a_function_literal_two_levels_down() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let (outer, inner) = (r.var(&mut u.b, u.x), r.var(&mut u.b, u.f));
+                let value = literal(r, u);
+                let inner = call(r, u, inner, vec![value]);
+                let value = call(r, u, outer, vec![inner]);
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let (outer, inner) = (reference(b, 0), reference(b, 1));
+                let value = built_literal(b, 0);
+                let inner = built_call(b, inner, vec![value]);
+                let value = built_call(b, outer, vec![inner]);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_FUN, &[(true, 0)]);
+        }
+
+        /// `x(() => { x; }, g4, () => { x; });`: two function literals in
+        /// one statement come in operand order, which is the order they
+        /// print in and the order the naming replay names them in
+        /// (decision 24); with the globals asked for too, the global
+        /// comes between them.
+        #[test]
+        fn two_function_literals_in_one_statement_come_in_operand_order() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let callee = r.var(&mut u.b, u.x);
+                let first = literal(r, u);
+                let between = r.var(&mut u.b, VarId(4));
+                let second = literal(r, u);
+                let value = call(r, u, callee, vec![first, between, second]);
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let callee = reference(b, 0);
+                let first = built_literal(b, 0);
+                let between = reference(b, 4);
+                let second = built_literal(b, 1);
+                let value = built_call(b, callee, vec![first, between, second]);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_FUN, &[(true, 0), (true, 1)]);
+            alike(on_rows, on_builder, BOTH, &[(true, 0), (false, 4), (true, 1)]);
+        }
+
+        /// `g4.name = g5;`: the object of a member that is written, then
+        /// the value.
+        #[test]
+        fn an_assignment_to_a_member() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let object = r.var(&mut u.b, VarId(4));
+                let target = r.dot(&mut u.b, object, u.name, crate::js_ir::arena::FieldPos::NONE, false);
+                let value = r.var(&mut u.b, VarId(5));
+                let assignment = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Eq, target, value);
+                r.exp(&mut u.b, assignment)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let object = reference(b, 4);
+                let target = b.dot(object, "name", None, false);
+                let value = reference(b, 5);
+                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value).unwrap();
+                b.exp(assignment)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5)]);
+        }
+
+        /// `g4[g5] = g6;`: the object, the index, the value.
+        #[test]
+        fn an_assignment_to_an_index() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let (object, index) = (r.var(&mut u.b, VarId(4)), r.var(&mut u.b, VarId(5)));
+                let target = r.index(&mut u.b, object, index);
+                let value = r.var(&mut u.b, VarId(6));
+                let assignment = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Eq, target, value);
+                r.exp(&mut u.b, assignment)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let (object, index) = (reference(b, 4), reference(b, 5));
+                let target = b.index(object, index);
+                let value = reference(b, 6);
+                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value).unwrap();
+                b.exp(assignment)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5), (false, 6)]);
+        }
+
+        /// `g4 ? g5 : g6;`: the test, the value when it holds, the value
+        /// when it does not.
+        #[test]
+        fn a_conditional() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let (test, then) = (r.var(&mut u.b, VarId(4)), r.var(&mut u.b, VarId(5)));
+                let otherwise = r.var(&mut u.b, VarId(6));
+                let value = r.cond(&mut u.b, test, then, otherwise);
+                assert_eq!(r.kind(&u.b, Rows::of(&value)), Kind::Cond, "the rule kept the conditional");
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let (test, then, otherwise) = (reference(b, 4), reference(b, 5), reference(b, 6));
+                let value = b.cond(test, then, otherwise);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5), (false, 6)]);
+        }
+
+        /// `(g4, g5);`: a sequence, first then second.
+        #[test]
+        fn a_sequence() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let (first, second) = (r.var(&mut u.b, VarId(4)), r.var(&mut u.b, VarId(5)));
+                let value = r.seq(&mut u.b, first, second);
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let (first, second) = (reference(b, 4), reference(b, 5));
+                let value = b.seq(first, second);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5)]);
+        }
+
+        /// `new g4(g5, g6);`: the callee, then the arguments in order.
+        #[test]
+        fn a_construction() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let callee = r.var(&mut u.b, VarId(4));
+                let mark = r.mark();
+                for argument in [VarId(5), VarId(6)] {
+                    let argument = r.var(&mut u.b, argument);
+                    r.push(argument);
+                }
+                let value = r.new_(&mut u.b, callee, mark);
+                r.exp(&mut u.b, value)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let callee = reference(b, 4);
+                let mark = b.mark();
+                for argument in [5, 6] {
+                    let argument = reference(b, argument);
+                    b.push(argument);
+                }
+                let value = b.new_(callee, mark);
+                b.exp(value)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5), (false, 6)]);
+        }
+
+        /// `g4 == null;` written as the one test `is_nullish` builds: one
+        /// reference on both sides, where the pair `g4 === null || g4 ===
+        /// undefined` is two ([`a_global_tested_for_null_and_undefined`]).
+        #[test]
+        fn the_nullish_test_of_one_reference() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let value = r.var(&mut u.b, VarId(4));
+                let test = r.is_nullish(&mut u.b, value);
+                r.exp(&mut u.b, test)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let value = reference(b, 4);
+                let test = b.is_nullish(value);
+                b.exp(test)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
+        }
+
+        /// `name: while (g4) { x; }`: the test of a loop under a label.
+        #[test]
+        fn a_loop_with_a_label() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let test = r.var(&mut u.b, VarId(4));
+                let list = body(r, u);
+                r.while_(&mut u.b, test, list, Some(u.name))
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let test = reference(b, 4);
+                let list = effect(b);
+                b.while_(Some("name"), test, list)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
+        }
+
+        /// `return g4;` and `throw g5;`.
+        #[test]
+        fn a_return_and_a_throw() {
+            fn returned(r: &mut Rows, u: &mut Unit) -> S {
+                let value = r.var(&mut u.b, VarId(4));
+                r.return_(&mut u.b, value)
+            }
+            fn built_return<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let value = reference(b, 4);
+                b.return_(value)
+            }
+            fn thrown(r: &mut Rows, u: &mut Unit) -> S {
+                let value = r.var(&mut u.b, VarId(5));
+                r.throw(&mut u.b, value)
+            }
+            fn built_throw<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let value = reference(b, 5);
+                b.throw(value)
+            }
+            alike(returned, built_return, flag::HAS_GLOBAL, &[(false, 4)]);
+            alike(thrown, built_throw, flag::HAS_GLOBAL, &[(false, 5)]);
+        }
+
+        /// `let v2 = g4 + g5;`: the value of a declaration; the variable
+        /// it binds is no reference.
+        #[test]
+        fn a_declaration_with_a_value() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let (left, right) = (r.var(&mut u.b, VarId(4)), r.var(&mut u.b, VarId(5)));
+                let value = r.bin_plain(&mut u.b, crate::js_ir::BinOp::Plus, left, right);
+                r.declare(&mut u.b, LetKind::Strict, VarId(2), Some(value))
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let (left, right) = (reference(b, 4), reference(b, 5));
+                let value = b.bin(crate::js_ir::BinOp::Plus, left, right).unwrap();
+                b.declare(2, LetKind::Strict as u8, Some(value))
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5)]);
+        }
+
+        /// `if (g4) { x; } else { x; }`: the test of an `if`; a global in
+        /// one of its lists is the caller's to find (`body`), on both
+        /// sides.
+        #[test]
+        fn the_test_of_an_if() {
+            fn on_rows(r: &mut Rows, u: &mut Unit) -> S {
+                let test = r.var(&mut u.b, VarId(4));
+                let inside = r.var(&mut u.b, VarId(5));
+                let inside = r.exp(&mut u.b, inside);
+                let yes = r.list(&mut u.b, 1, std::iter::once(inside));
+                let no = body(r, u);
+                r.if_plain(&mut u.b, test, yes, no)
+            }
+            fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
+                let test = reference(b, 4);
+                let mark = b.stage_mark();
+                let inside = reference(b, 5);
+                let inside = b.exp(inside);
+                b.stage(inside);
+                let yes = b.list(mark);
+                let no = effect(b);
+                b.if_(test, yes, no)
+            }
+            alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
+        }
     }
 }
