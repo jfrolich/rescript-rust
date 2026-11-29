@@ -373,6 +373,7 @@ fn pure<B: Js>(js: &B, a: &Pools, e: &B::E) -> bool {
 
 /// The mode of the literals in the test of an `if` that F3 or F5 wrote in
 /// a list of `mode`: not entered, unless the pass maps the `if` again.
+/// O(1).
 fn unentered(mode: Mode) -> Mode {
     if mode == Mode::Entered { Mode::Entered } else { Mode::Off }
 }
