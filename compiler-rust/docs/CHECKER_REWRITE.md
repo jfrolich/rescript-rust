@@ -11668,35 +11668,90 @@ text of the old one") judges a handful of units and almost none of the
 checks of 10.3. It is kept (R5a-9 wires it under `both`) and it is not
 the judge.
 
-**The judge: every top-level type group and external of the corpora, and
-generated groups.** `decl_oracle.rs`:
+**The judge: generated groups, compared by a text of the oracle's own.**
+`decl_oracle.rs` (rewritten in the second turn: the first version
+compared the whole canonical text, which prints variance, immediacy
+and layouts that R5a-3 to R5a-6 do not compute).
 
-- *Generated groups* (`decl_oracle::generate`): a seed gives a source
-  text of one recursive group of 1 to 6 declarations over the features
-  the slices build (abstract, abbreviation, record, variant, parameters,
-  the predefined types, references inside the group including cycles),
-  and both checkers get it: today's through
-  `driver::compile_source_in_process` (accepted or rejected, and the
-  canonical signature), the new one through `decl::check_source` (R5a-3
-  on). A case AGREES when both reject, or both accept with the same
-  canonical text. The frame is built in this turn: the generator, the
-  printer of a failing group (the source text IS the printed group),
-  `shrink` (drop a declaration, drop a member, replace a type by `int`,
-  while the difference stays), and the self-test
-  `a_wrong_judge_is_reported`: a judge that accepts every group is
-  reported on the first cyclic abbreviation the seeds make.
-- *Where today's checker is not the judge.* None is known for the
-  features the slices build after the fixes named in the task (the
-  fixpoint, cyclic abbreviations). A seed that differs is read against
-  the OCaml lines of its step in 10.3 before either side is followed,
-  and pinned in `OLD_DIFFERS_FROM_OCAML` with its cause.
+- *The groups.* `generate(seed)`: one recursive group of 1 to 6
+  declarations of 0 to 2 parameters, each abstract, an abbreviation, a
+  record of 1 to 3 fields or a variant of 1 to 3 constructors of 0 to
+  2 arguments, over `int`, `string`, `array`, tuples of two, arrows
+  without labels, the declaration's own parameters and any declaration
+  of the group. `generate_head_cycle(seed)`: `t0 = t1`, ..,
+  `t<n-1> = t0` for n from 1 to 40, with a parameter passed along for
+  odd seeds: the cycle `cyclic_abbrev` refuses at step 5 of 10.3.
+  Counted on today's checker
+  (`decl_oracle::tests::the_seeds_reach_both_verdicts`): of the
+  uniform seeds 0 to 59 it refuses 2 (28 and 53), both cycles THROUGH
+  AN ARROW, which `check_well_founded` refuses (R5a-6), not
+  `cyclic_abbrev`; every refused group is cyclic by the test's own
+  reading of the group; all 80 head cycles are refused.
+- *The text both sides print* (`stage_text`): the item lines of the
+  canonical signature (after `== items`), and before R5a-7 without
+  what R5a-7 computes: the `variance [..]` line is dropped and the
+  `params [..] arity=N Public` line ends after the privacy word
+  (`immediate=..` and the representation word are cut). Today's side
+  is the canonical signature of today's checker, cut. The new side is
+  a printer of `Decls` rows in that syntax, test-only, in
+  `decl_oracle.rs`: it is NOT built in this turn (no `Decls` body
+  exists); R5a-3's design turn writes it (`new_judge`) with the
+  slice's tests, for the lines R5a-3 fills, and R5a-4, R5a-5 and
+  R5a-7 each add their lines. (`decl::check_source`, named by the
+  first version, does not exist; the entry is `decl_oracle::new_judge`,
+  a parse of the text, `Decls::enter` to `Decls::properties` as far as
+  the slice has them, and the printer.)
+- *What is compared, slice by slice* (`Stage`, `agree`):
+
+  | Slice | Stage | Accepted by both | A group today's checker refuses |
+  |---|---|---|---|
+  | R5a-3 | `Shapes` | `type tN Trec..`, `params [..] arity=N Public`, `manifest ..`, `abstract` | compared only for `generate_head_cycle` (both must refuse); for a uniform seed NOT JUDGED: its refusal is R5a-6's |
+  | R5a-4 | `Shapes` | the same and `record RecordRegular`, the `label ..` lines | the same |
+  | R5a-5 | `Shapes` | the same and the `variant ..` line with its layout, the `constructor ..` and `args ..` lines | the same |
+  | R5a-6 | `WellFounded` | the same | every refusal: both must refuse |
+  | R5a-7 | `Properties` | the whole item text: `immediate=`, the representation word, `variance [..]` | every refusal |
+  | R5a-8 | `Properties` | the whole item text, on groups with constraints (a generator class R5a-8's design turn adds) | every refusal |
+
+  Until its slice, a line of a later slice cannot be drawn wrong by the
+  new side because the group that has it is declined by the new side
+  (a record before R5a-4): a decline of the new side is `NotJudged`
+  too, and each slice's tests assert the NUMBER of seeds judged is not
+  zero for its class.
+- *The self-tests*, all passing today: a wrong ACCEPT is reported at
+  `WellFounded`, the reported group is cyclic and refused by today's
+  checker, and its text is strictly shorter than the seed's (the
+  shrinker shrank); the same judge is not reported at `Shapes` on
+  uniform seeds and is on a head cycle (which the shrinker cannot
+  shorten: every step breaks the cycle). A wrong REJECT is reported at
+  every stage, strictly shrunk. A wrong TEXT: a changed arity is
+  reported at every stage, a changed variance and a changed immediacy
+  only at `Properties`. `the_text_of_a_stage` pins the cut text of a
+  record and an abbreviation.
+- *What the generator cannot draw, and who adds it.* No nonrecursive
+  group and no second group in a unit (R5a-3's design turn: a
+  nonrecursive group enters nothing at step 3, and a second group
+  sees the first's final rows); no wrong arity, no unbound type name,
+  no unbound variable in a manifest, no repeated parameter (R5a-3:
+  each is an error of its steps); no duplicate member inside a
+  declaration or across the group (R5a-4 and R5a-5: the error and
+  warning 30; with `-a` no warning is compared at all, so warning 30
+  needs the warnings switched on for its class); no variance mark and
+  no `@immediate` (R5a-7); no constraint (R5a-8); of the predefined
+  types only `int`, `string`, `array` (R5a-3 adds `option`, `list`,
+  `result`, `unit`, `bool`); no mutable or optional field, no labelled
+  arrow in a member (R5a-4); depth at most 3.
+- *Where today's checker is not the judge.* None is known. A seed that
+  differs is read against the OCaml lines of its step in 10.3 before
+  either side is followed, and pinned in a list named
+  `OLD_DIFFERS_FROM_OCAML` with its cause. Today's side runs with
+  `nopervasives` and a fresh registry, not a build's whole setup, and
+  compares no error text and no location: those are R8c's.
 - *Per slice.* R5a-1 and R5a-2: hand-built annotations against the
   canonical line today's checker prints for the same annotation
   (`r5a_tests::ANNOTATIONS`, observed today by
-  `old_checker_annotations_are_pinned`). R5a-3 to R5a-8: the generated
-  groups, each slice adding its features to the generator's classes.
-  R5a-9: the externals of the corpora and the declaration-only units
-  under `both`. R5a-10: the ratchet.
+  `old_checker_annotations_are_pinned`). R5a-3 to R5a-8: the table
+  above. R5a-9: the intrinsic externals of the corpora and the
+  declaration-only units under `both`. R5a-10: the ratchet.
 
 ### 10.7 The cut
 
@@ -11704,12 +11759,12 @@ generated groups.** `decl_oracle.rs`:
 |---|---|---|---|---|---|---:|
 | R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow (labelled and optional parameters included), a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable, 10,000 distinct variables | 450 (the prototype added 329 lines; the margin is for doc comments) |
 | R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize`, `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
-| R5a-3 | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs, `cyclic_abbrev` (`Recursive_abbrev` at step 5: without it every cyclic seed of the oracle differs), `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups | a group of 10,000 | 600 |
-| R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups | a record of 10,000 fields | 400 |
-| R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups | a variant of 10,000 constructors | 450 |
-| R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups (cycles of 1, of 40, with parameters) | a chain of 10,000 abbreviations | 550 |
-| R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups | a group of 10,000 that needs 2 rounds | 600 |
-| R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints`, and a declaration without `PLAIN_PARAMS` from source (decision 5) | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups | 10,000 constraints | 400 |
+| R5a-3 | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs, `cyclic_abbrev` (`Recursive_abbrev` at step 5: without it every cyclic seed of the oracle differs), `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups at `Shapes` (10.6) | a group of 10,000; a head cycle of 10,000 | 600 |
+| R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups at `Shapes` | a record of 10,000 fields | 400 |
+| R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups at `Shapes` | a variant of 10,000 constructors | 450 |
+| R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups at `WellFounded` (cycles of 1, of 40, with parameters, through arrows) | a chain of 10,000 abbreviations | 550 |
+| R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
+| R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints`, and a declaration without `PLAIN_PARAMS` from source (decision 5) | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
 | R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
 | R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
 

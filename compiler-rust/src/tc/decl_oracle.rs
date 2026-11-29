@@ -351,24 +351,164 @@ pub(crate) fn shrink(group: &Group, differs: &dyn Fn(&Group) -> bool) -> Group {
     }
 }
 
-/// Run `judge` beside today's checker on the groups of `seeds`; the first
-/// difference is shrunk and returned as its source text with the two
-/// verdicts.
+/// Whether some abbreviation of the group reaches itself through the
+/// types of abbreviations (any position): the groups today's checker
+/// refuses among the generated ones.
+pub(crate) fn cyclic(group: &Group) -> bool {
+    fn reaches(group: &Group, ty: &T, target: usize, seen: &mut Vec<usize>) -> bool {
+        match ty {
+            T::Int | T::Str | T::Var(_) => false,
+            T::Ref(index, args) => {
+                if *index == target {
+                    return true;
+                }
+                if args.iter().any(|arg| reaches(group, arg, target, seen)) {
+                    return true;
+                }
+                if seen.contains(index) {
+                    return false;
+                }
+                seen.push(*index);
+                match &group.0[*index].body {
+                    Body::Abbreviation(body) => reaches(group, body, target, seen),
+                    _ => false,
+                }
+            }
+            T::Array(element) => reaches(group, element, target, seen),
+            T::Tuple(elements) => elements.iter().any(|e| reaches(group, e, target, seen)),
+            T::Arrow(param, result) => {
+                reaches(group, param, target, seen) || reaches(group, result, target, seen)
+            }
+        }
+    }
+    group.0.iter().enumerate().any(|(index, decl)| match &decl.body {
+        Body::Abbreviation(body) => reaches(group, body, index, &mut Vec::new()),
+        _ => false,
+    })
+}
+
+/// A group whose abbreviations name each other by their HEAD, the
+/// cycle `Ctype.cyclic_abbrev` refuses inside `transl_declaration`
+/// (compiler/ml/typedecl.ml:773-778): `t0 = t1`, .., `t<n-1> = t0`, of
+/// 1 to 40 declarations, with one parameter passed along when the seed
+/// is odd. The uniform seeds almost never draw it (their two rejected
+/// groups among the first 60 are cycles through an arrow, which
+/// `check_well_founded` refuses, R5a-6).
+pub(crate) fn generate_head_cycle(seed: u64) -> Group {
+    let count = 1 + (seed / 2 % 40) as usize;
+    let arity = (seed % 2) as u8;
+    Group(
+        (0..count)
+            .map(|index| {
+                let args = (0..arity).map(T::Var).collect();
+                Decl {
+                    arity,
+                    body: Body::Abbreviation(T::Ref((index + 1) % count, args)),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The slice whose bodies are being judged: what of a verdict is
+/// compared (CHECKER_REWRITE 10.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// R5a-3, R5a-4, R5a-5: kind, arity, parameters, manifest and
+    /// members of an accepted group; a rejection is compared only for a
+    /// group of [`generate_head_cycle`].
+    Shapes,
+    /// R5a-6: the same text, and every rejection.
+    WellFounded,
+    /// R5a-7 on: the whole canonical text (variance, immediacy and the
+    /// representation word included), and every rejection.
+    Properties,
+}
+
+/// The text of the oracle's own that both sides print: the item lines
+/// of a canonical signature (the part after `== items`; the `== printed`
+/// block repeats them in source syntax), and before
+/// [`Stage::Properties`] without what R5a-7 computes: the `variance`
+/// line of a declaration is dropped and its `params` line ends after
+/// the privacy word (`immediate=..` and the representation word are
+/// cut).
+pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
+    let items = match canonical.find("== items\n") {
+        Some(at) => &canonical[at + "== items\n".len()..],
+        None => canonical,
+    };
+    if stage >= Stage::Properties {
+        return items.to_string();
+    }
+    let mut out = String::with_capacity(items.len());
+    for line in items.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("variance [") {
+            continue;
+        }
+        match (trimmed.starts_with("params ["), line.find(" immediate=")) {
+            (true, Some(at)) => out.push_str(&line[..at]),
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// What a comparison of two verdicts says at a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agreement {
+    Same,
+    Differ,
+    /// Today's checker refuses the group for a check the slice under
+    /// test does not build: nothing is compared.
+    NotJudged,
+}
+
+/// Compare today's verdict with the new checker's for a group at a
+/// stage. `head_cycle` says the group came from [`generate_head_cycle`].
+pub(crate) fn agree(stage: Stage, head_cycle: bool, old: &Verdict, new: &Verdict) -> Agreement {
+    match (old, new) {
+        (Verdict::Rejected, _) if stage == Stage::Shapes && !head_cycle => Agreement::NotJudged,
+        (Verdict::Rejected, Verdict::Rejected) => Agreement::Same,
+        (Verdict::Accepted(old), Verdict::Accepted(new))
+            if stage_text(old, stage) == stage_text(new, stage) =>
+        {
+            Agreement::Same
+        }
+        _ => Agreement::Differ,
+    }
+}
+
+/// A reported difference: the seed, the shrunk group and the two
+/// verdicts on its text.
+pub(crate) struct Difference {
+    pub seed: u64,
+    pub group: Group,
+    pub old: Verdict,
+    pub new: Verdict,
+}
+
+/// Run `judge` beside today's checker on the groups `make` gives for
+/// `seeds`, at `stage`; the first difference is shrunk and returned.
 pub(crate) fn first_difference(
     seeds: std::ops::Range<u64>,
+    make: &dyn Fn(u64) -> Group,
+    head_cycle: bool,
+    stage: Stage,
     judge: &dyn Fn(&str) -> Verdict,
-) -> Option<(u64, String, Verdict, Verdict)> {
+) -> Option<Difference> {
     let differs = |group: &Group| {
         let text = source(group);
-        old_judge(&text) != judge(&text)
+        agree(stage, head_cycle, &old_judge(&text), &judge(&text)) == Agreement::Differ
     };
     for seed in seeds {
-        let group = generate(seed);
+        let group = make(seed);
         if differs(&group) {
-            let small = shrink(&group, &differs);
-            let text = source(&small);
+            let group = shrink(&group, &differs);
+            let text = source(&group);
             let (old, new) = (old_judge(&text), judge(&text));
-            return Some((seed, text, old, new));
+            return Some(Difference { seed, group, old, new });
         }
     }
     None
@@ -385,31 +525,121 @@ mod tests {
         assert!(source(&generate(7)).starts_with("type rec t0"));
     }
 
-    /// The seeds reach both verdicts of today's checker: a harness whose
-    /// groups are all accepted, or all rejected, judges nothing.
+    /// The seeds reach both verdicts of today's checker, every group it
+    /// refuses is cyclic, and every head cycle is refused: a harness
+    /// whose groups are all accepted, or all rejected, judges nothing.
     #[test]
     fn the_seeds_reach_both_verdicts() {
-        let verdicts: Vec<Verdict> = (0..60).map(|seed| old_judge(&source(&generate(seed)))).collect();
-        assert!(verdicts.contains(&Verdict::Rejected));
-        assert!(verdicts.iter().any(|verdict| matches!(verdict, Verdict::Accepted(_))));
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for seed in 0..60 {
+            let group = generate(seed);
+            match old_judge(&source(&group)) {
+                Verdict::Rejected => {
+                    rejected += 1;
+                    assert!(cyclic(&group), "{}", source(&group));
+                }
+                Verdict::Accepted(_) => accepted += 1,
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
+        for seed in 0..80 {
+            let group = generate_head_cycle(seed);
+            assert_eq!(old_judge(&source(&group)), Verdict::Rejected, "{}", source(&group));
+        }
     }
 
-    /// The self-test: a judge that is deliberately wrong (it accepts every
-    /// group with today's own text for an accepted one, and accepts the
-    /// rejected ones too) is reported, and the report is shrunk to a
-    /// group today's checker still rejects, no larger than the seed's.
+    /// The self-test, a wrong ACCEPT: a judge that accepts every group
+    /// (with today's own text for an accepted one) is reported at
+    /// [`Stage::WellFounded`]; the reported group is a cyclic
+    /// abbreviation today's checker refuses; and the shrinker shrank
+    /// it: its text is strictly shorter than the seed's (the seed's
+    /// group has declarations the cycle does not need).
     #[test]
-    fn a_wrong_judge_is_reported() {
+    fn a_wrong_accept_is_reported() {
         let wrong = |text: &str| match old_judge(text) {
             Verdict::Rejected => Verdict::Accepted(String::new()),
             accepted => accepted,
         };
-        let (seed, text, old, new) =
-            first_difference(0..60, &wrong).expect("a judge that accepts every group is reported");
-        assert_eq!(old, Verdict::Rejected, "{text}");
-        assert_eq!(new, Verdict::Accepted(String::new()));
-        assert!(text.len() <= source(&generate(seed)).len(), "{text}");
+        let found = first_difference(0..60, &generate, false, Stage::WellFounded, &wrong)
+            .expect("a judge that accepts every group is reported");
+        let text = source(&found.group);
+        assert_eq!(found.old, Verdict::Rejected, "{text}");
+        assert_eq!(found.new, Verdict::Accepted(String::new()));
+        assert!(cyclic(&found.group), "{text}");
+        assert!(text.len() < source(&generate(found.seed)).len(), "{text}");
+        // At the stage of R5a-3 the same judge is NOT reported on the
+        // uniform seeds (their rejections are not R5a-3's), and IS on a
+        // head cycle. The shrinker cannot shorten a head cycle (every
+        // step of `smaller` puts `int` where a link of the cycle was, and
+        // the group is then accepted), so the report is the seed's group.
+        assert!(first_difference(0..60, &generate, false, Stage::Shapes, &wrong).is_none());
+        let found = first_difference(9..10, &generate_head_cycle, true, Stage::Shapes, &wrong)
+            .expect("a head cycle that is accepted is reported");
+        assert_eq!(found.old, Verdict::Rejected);
+        assert_eq!(found.group, generate_head_cycle(9));
+        assert_eq!(found.group.0.len(), 5);
         // A right judge is not reported.
-        assert_eq!(first_difference(0..20, &old_judge), None);
+        assert!(first_difference(0..20, &generate, false, Stage::Properties, &old_judge).is_none());
+    }
+
+    /// The self-test, a wrong REJECT: a judge that refuses every group is
+    /// reported at every stage, on a group today's checker accepts,
+    /// shrunk to strictly less than the seed's text.
+    #[test]
+    fn a_wrong_reject_is_reported() {
+        let wrong = |_: &str| Verdict::Rejected;
+        for stage in [Stage::Shapes, Stage::WellFounded, Stage::Properties] {
+            let found = first_difference(0..60, &generate, false, stage, &wrong)
+                .expect("a judge that refuses every group is reported");
+            let text = source(&found.group);
+            assert!(matches!(found.old, Verdict::Accepted(_)), "{text}");
+            assert_eq!(found.new, Verdict::Rejected);
+            assert!(text.len() < source(&generate(found.seed)).len(), "{text}");
+        }
+    }
+
+    /// The self-test, a wrong TEXT: a judge that accepts what today's
+    /// checker accepts with one fact changed is reported or not by the
+    /// stage that compares the fact. A wrong arity is reported at every
+    /// stage; a wrong variance and a wrong immediacy only at
+    /// [`Stage::Properties`].
+    #[test]
+    fn a_wrong_text_is_reported() {
+        let changed = |from: &'static str, to: &'static str| {
+            move |text: &str| match old_judge(text) {
+                Verdict::Accepted(signature) => {
+                    assert!(signature.contains(from), "{signature}");
+                    Verdict::Accepted(signature.replace(from, to))
+                }
+                Verdict::Rejected => Verdict::Rejected,
+            }
+        };
+        let reported = |stage, judge: &dyn Fn(&str) -> Verdict| {
+            first_difference(0..10, &generate, false, stage, judge).is_some()
+        };
+        let arity = changed(" arity=", " arity=9");
+        let variance = changed("variance [", "variance [Variance(0), ");
+        let immediate = changed(" immediate=", " immediate=not-");
+        for stage in [Stage::Shapes, Stage::WellFounded, Stage::Properties] {
+            assert!(reported(stage, &arity), "{stage:?}");
+            assert_eq!(reported(stage, &variance), stage == Stage::Properties, "{stage:?}");
+            assert_eq!(reported(stage, &immediate), stage == Stage::Properties, "{stage:?}");
+        }
+    }
+
+    /// What [`stage_text`] keeps of a declaration before
+    /// [`Stage::Properties`], on a text of today's checker.
+    #[test]
+    fn the_text_of_a_stage() {
+        let Verdict::Accepted(signature) = old_judge("type rec t0<'p0> = {f0_0: 'p0}\nand t1 = t0<int>\n")
+        else {
+            panic!("accepted")
+        };
+        assert_eq!(
+            stage_text(&signature, Stage::Shapes),
+            "type t0 TrecFirst\n  params ['0:p0] arity=1 Public\n  record RecordRegular\n    label f0_0 runtime=None Immutable optional=false: '0:p0\ntype t1 TrecNext\n  params [] arity=0 Public\n  manifest &0(t0<&1(int)>)\n  abstract\n"
+        );
+        assert!(stage_text(&signature, Stage::Properties).contains("  variance ["));
     }
 }
