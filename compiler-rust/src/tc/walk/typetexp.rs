@@ -147,7 +147,29 @@ impl TypeVars {
     /// the graph's current level. O(variables of the item). No
     /// allocation. (R5a-2)
     pub fn reset(&mut self, level: u32) {
-        todo!("R5a-2")
+        for declared in &self.declared {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.declared_heads[declared.name.0 as usize] = NONE;
+        }
+        self.declared.clear();
+        self.forget_used();
+        self.drop_univars();
+        self.global_level = level + 1;
+    }
+
+    /// `univars () := []` (compiler/ml/typetexp.ml:737, 745): forget the
+    /// universal variables of every open binder. O(rows of `univars`), 1
+    /// step each: the head of each row's name taken back, then `univars`
+    /// cleared. Every head is [`NONE`] afterwards: a head that is not
+    /// names a row. No allocation.
+    fn drop_univars(&mut self) {
+        for univar in &self.univars {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.univar_heads[univar.name.0 as usize] = NONE;
+        }
+        self.univars.clear();
     }
 }
 
@@ -439,7 +461,14 @@ impl Annot<'_> {
     /// two loads. (R5a-2)
     #[inline]
     pub fn univar(&self, name: Name) -> Ty {
-        todo!("R5a-2")
+        let vars = &self.st.vars;
+        if vars.univars.is_empty() {
+            return Ty(NONE);
+        }
+        match vars.univar_heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => vars.univars[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `Tbl.find name !(type_variables ())` (compiler/ml/typetexp.ml:
@@ -449,7 +478,11 @@ impl Annot<'_> {
     /// (R5a-2)
     #[inline]
     pub fn declared(&self, name: Name) -> Ty {
-        todo!("R5a-2")
+        let vars = &self.st.vars;
+        match vars.declared_heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => vars.declared[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `type_variables () := Tbl.add name v` (compiler/ml/typetexp.ml:
@@ -459,7 +492,14 @@ impl Annot<'_> {
     /// `Already_bound` first, 250-251; R5a-3 tests it with
     /// [`Annot::declared`]). (R5a-2)
     pub fn add_declared(&mut self, name: Name, ty: Ty, loc: u32) {
-        todo!("R5a-2")
+        let vars = &mut self.st.vars;
+        let at = name.0 as usize;
+        if at >= vars.declared_heads.len() {
+            vars.declared_heads.resize(at + 1, NONE);
+        }
+        debug_assert_eq!(vars.declared_heads[at], NONE, "a declared variable is added once");
+        vars.declared_heads[at] = vars.declared.len() as u32;
+        vars.declared.push(UsedVar { name, ty, loc });
     }
 }
 

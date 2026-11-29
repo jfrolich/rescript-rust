@@ -1,0 +1,1 @@
+- Checker rewrite R5a-2a: the new checker translates aliases, universal variables, the parameters of a type without plain parameters and the variables of an item (`globalize_used_variables`, `transl_simple_type`, `transl_type_scheme`).
