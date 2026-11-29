@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/alias_self_reference_identity_abbreviation.res[0m:[2m3:17[0m
+
+  1 [2m│[0m type id<'a> = 'a
+  2 [2m│[0m external f: (id<'b> as 'b) => int = "f"
+  [1;31m3[0m [2m│[0m let k: string = [1;31mf[0m
+  4 [2m│[0m 
+
+  This has type: [1;31m'a => int[0m
+  But it's expected to have type: [1;33mstring[0m
