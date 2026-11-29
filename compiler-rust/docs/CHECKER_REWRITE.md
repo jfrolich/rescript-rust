@@ -11219,7 +11219,7 @@ What this section rests on, plainly. Read in OCaml in the design turn:
 and typetexp.ml was NOT read in the design turn; rows of the tables below
 that rest on the inventory (`R5A_INVENTORY.md` of the branch
 `checker-r5a-inventory`) say "inventory". A slice whose prompt is not in
-10.6 yet has its OCaml lines read by the design turn that writes its
+10.10 yet has its OCaml lines read by the design turn that writes its
 prompt, before its tests are written.
 
 ### 10.1 The data
@@ -11366,9 +11366,13 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
 9. **Names.** A name of the parse tree is a `StrIdx` of the unit's
    arena; a name of the checker is a `Name` of the worker's table. The
    join is `StrNames`, one `Name` per `StrIdx` in a dense table filled
-   at first use: one hash of the text per distinct string of a unit
-   (inside `NameTable::intern`: no index joins a unit's arena and a
-   worker's table), one load after that. This answers decisions 32 and
+   at first use: one hash of the text per `StrIdx` (inside
+   `NameTable::intern`: no index joins a unit's arena and a worker's
+   table), one load after that. The parser gives an identifier a
+   `StrIdx` of its own where marshalling needs identity
+   (`Interner::push_interned`, src/intern.rs), so "per `StrIdx`" can be
+   "per occurrence"; how often the table answers was not measured in
+   the design turn (10.9, question 3). This answers decisions 32 and
    the name question of 8.6: field names come from the worker's table.
 10. **Packages.** R5b supplies `PackageDecls`: a package type needs
     module types, and R5a has none. An annotation `module(S)` declines
@@ -11450,18 +11454,21 @@ constructor's `lid.loc`; unused type, constructor and label are R4's
 `arm` and `finish`. Both are rows of `Scopes::warnings`. The warning
 scope of an attribute (`Builtin_attributes.warning_scope`, typetexp.ml:
 281, typedecl.ml:1553) changes which warnings are active for a node: an
-annotation or a declaration that carries a `@warning` attribute declines
-(`Declined::WarningAttribute`) until R5b builds the scope.
+annotation node that carries any attribute declines
+(`Declined::TypeAttribute`), and so does a declaration with one
+(`Declined::RecordAttribute`), until R5b builds the scope.
 
 ### 10.5 What is declined
 
 `Declined` is a closed enum (`src/tc/mod.rs`); `Declined::name` gives the
 word the driver logs. The driver logs `tc-declined <name> <unit>`;
 `scripts/tc_coverage.py` accepts the reasons of its `REASONS` set, which
-this turn fills with every name below, and `tc_coverage.txt` gets a line
-`<corpus> <reason> <count>` per reason that occurs. `check_unit` still
-answers `NotBuilt` for every unit, so the file keeps its three lines; a
-new fixture of another session changes one count of one line, as today.
+R5a-10 fills with every name below (the script is not a file of the
+design turn), and `tc_coverage.txt` gets a line `<corpus> <reason>
+<count>` per reason that occurs. `check_unit` still answers `NotBuilt`
+for every unit, so the file keeps its three lines; a new fixture of
+another session changes one count of one line, as today
+(`tests/tests NotBuilt 860` becomes 861).
 
 | Variant | Syntax that reaches it | Taken by |
 |---|---|---|
@@ -11485,9 +11492,8 @@ new fixture of another session changes one count of one line, as today.
 | `ExtensionType` | `%ext` in an annotation | R6e |
 | `TypePath` | `M.t` in an annotation (until R5a-2) | R5a-2 |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
-| `LabelledArrow` | `(~x: int) => int`, `(~x: int=?) => int` in an annotation | R6a |
 | `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
-| `WarningAttribute` | `@warning` on an annotation or a declaration | R5b |
+| `TypeAttribute` | any attribute on an annotation node or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
 | `DerivedItem` | a derived item (3.9) | R6g |
 | `DictType` | `dict<_>` record forms and the `dict{}` pattern type | R6e |
 
@@ -11546,7 +11552,7 @@ generated groups.** `decl_oracle.rs`:
 
 | Slice | Builds | Files | Needs | Oracle | Step tests | Lines |
 |---|---|---|---|---|---|---:|
-| R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow without labels, a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable | 450 |
+| R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow (labelled and optional parameters included), a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable, 10,000 distinct variables | 450 (the prototype added 329 lines; the margin is for doc comments) |
 | R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize`, `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
 | R5a-3 | A group entered, abstract types and abbreviations, parameters, stubs, `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups | a group of 10,000 | 600 |
 | R5a-4 | Records: label rows, schemes, duplicates, the representation | `decl.rs` | R5a-3 | generated groups | a record of 10,000 fields | 400 |
@@ -11566,8 +11572,8 @@ replaced before R5c.
 
 | Operation | Steps | A unit without it pays |
 |---|---|---|
-| translate an annotation node | 1 a node, plus 1 an arrow parameter and 1 a constructor argument's level test | nothing |
-| resolve a constructor's name | 1 `Scopes::find` (one head load, the open layers), 1 `TypeInfo` load | nothing |
+| translate an annotation node | 1 a node entered, plus 1 a constructor argument's level test; an arrow reads the arena's table of grouped arrows once per step of its frame | nothing |
+| resolve a constructor's name | 3: `Scopes::find`, `Scopes::use_found`, `Scopes::mark`; then 1 `TypeInfo` load. So a constructor without arguments is 4 steps (measured on the prototype: a tuple of 10,000 `int` is 40,001) | nothing |
 | a type variable's use | 1 load of `TypeVars::heads` by `Name` | nothing |
 | reset an item's variables | 1 a variable the item used | nothing |
 | enter a declaration | 3 (row, table row, binder) | nothing |
@@ -11598,10 +11604,15 @@ is its index.
    decide in R5a-3's design turn with the reader of 8.9 open; do not
    reuse `NEWTYPE` if `non_aliasable` or `instantiable` would then answer
    differently for a stub.
-3. *N-ary arrows are found by a hash map in the parse arena*
-   (`nary_arrow_args_by_first_type`). Recommended: a task for the parser
-   (store the list handle in the arrow node); R5a-1 calls the reader
-   that exists and its step test counts steps, not hashes.
+3. *Two hashes the parse tree imposes.* N-ary arrows are found by a
+   hash map in the parse arena (`nary_arrow_args_by_first_type`), and an
+   identifier's `StrIdx` may be its own (decision 9), so the join to a
+   `Name` may hash per occurrence. Recommended: a task for the parser
+   (the list handle in the arrow node; a `Name`-ready index per distinct
+   text); R5a-1 calls the readers that exist, its step tests count
+   steps and not hashes, and its builder reports how many
+   `NameTable::intern` calls the runtime's externals cost per
+   identifier.
 4. *Usage slots of a recursive group* (10.3, step 4) against R4's `arm`:
    recommended to read env.ml's `set_type_used_callback` in R5a-3's
    design turn; until then a recursive group whose types are all unused
@@ -11609,3 +11620,147 @@ is its index.
 5. *The application's count of declaration-only units* was not taken.
    Recommended: take it in the review with the census test of this turn
    (in the pull request body).
+
+### 10.10 The build prompts
+
+Each prompt is given verbatim after the common part of 6.0. `rg` is run
+from `compiler-rust/`.
+
+**What ran against a prototype.** All twelve ignored tests of R5a-1 ran
+against a throw-away body of the design turn and passed (`cargo test
+--lib tc::r5a_tests -- --include-ignored`: 15 passed). Changed before
+they passed: the per-element bound of three step tests (the design had 3
+steps a constructor on paper; the prototype measured 4, and 5 with an
+argument: `Scopes::find`, `use_found` and `mark` are a step each), the
+deep test's parse moved to a thread with a large stack (the PARSER
+overflowed 2 MB at 10,000 nested constructors, the translation did not),
+and an assertion that every row of the table is written was dropped (an
+arena has annotation nodes the walk does not visit). Seen to fail: on a
+body that entered every constructor child twice, `a_tuple_of_ten_
+thousand` (80,001 steps), `an_arrow_of_ten_thousand_parameters` (80,009)
+and `a_constructor_nested_ten_thousand_deep` (90,004) failed their bound
+per element; on a `TypeVars::used` that scans its rows,
+`distinct_variables_are_linear` failed its relation (500,501 steps at
+1,000 and 50,005,001 at 10,000). `ten_thousand_uses_of_one_variable`
+fails with neither (one variable is one row to scan): it pins the 2
+steps a use only. The prototype is the comment of the pull request of
+the design turn that starts `// R5A-PROTOTYPE R5a-1`.
+
+**What the prototype did that the slice may not.** It may be read. Not
+to copy: (1) `type_index` reads the binder's payload through
+`CoreTypeRow::resolved` with `unreachable!` for an import; the slice
+keeps the arm total (`Declined::TypePath`). (2) `child` and `leave`
+match the node's description again and read the arena's table of
+grouped arrows on every step of an arrow's frame; that is the stated
+cost, but the slice must not add a third read. (3) The optional
+parameter's `option` node is made when the arrow is left, after every
+parameter was translated, where OCaml makes it right after its
+parameter (typetexp.ml:326-331). A variable's serial is the node count
+when it is made, so in the prototype's order a later parameter's
+variable has a serial one lower than in OCaml's order. No test of this
+turn shows a difference (the canonical text numbers variables by first
+visit), and nothing was found that reads a serial across two
+parameters; the slice still makes the `option` node when its
+parameter's result is pushed, as OCaml does, and says so in the
+function's comment.
+
+#### R5a-1
+
+```text
+Task R5a-1: the closed core of type annotations in the new checker.
+
+Read first: AGENTS.md; CHECKER_REWRITE.md 6.0 and section 10 (10.1, 10.2
+decisions 1, 3, 4, 5, 9, 10.5, 10.8, 10.10); compiler/ml/typetexp.ml
+lines 98-107 (find_type), 209-221, 279-391 (transl_type through the
+constructor arm) and compiler/ml/ctype.ml 2748-2767 (unify_var), 584-640
+(update_level); src/tc/walk/typetexp.rs and src/tc/decl.rs whole;
+src/tc/r5a_tests.rs whole; of the kernel: Checker::lower and
+Checker::copy (expand.rs), Scopes::find, use_found, mark (scope.rs,
+names.rs), NameTable::intern; ParseArena::get_core_type, type_list,
+nary_arrow_args_slice, get_longident, get_string (src/parse_arena.rs).
+You may read the prototype (the pull request comment that starts
+"// R5A-PROTOTYPE R5a-1"); 10.10 says what of it is not yours to copy.
+
+Your functions, and only these: in src/tc/walk/typetexp.rs
+TypeVars::forget_used, TypeVars::used, TypeVars::add_used,
+StrNames::name, StrNames::reset, Annot::transl_type, Annot::find_type,
+and private helpers of your own in that file; in src/tc/decl.rs
+Decls::predefine. Every other todo! is another slice's: TypeVars::reset,
+Annot::unify_params, globalize, transl_simple_type, transl_type_scheme
+are R5a-2's; the rest of decl.rs is R5a-3 to R5a-10. You change no
+signature, no stated cost, no doc comment of a function that is not
+yours, and no test. If a signature, a cost or a test cannot be met, STOP
+and report a reproduction.
+
+End state, as facts a search can check (run from compiler-rust/; "before"
+is what the search prints on the head you start from):
+1. rg -c 'todo!\("R5a-1"\)' src/tc/walk/typetexp.rs src/tc/decl.rs
+   before: src/tc/walk/typetexp.rs:7 and src/tc/decl.rs:1. After: no
+   output.
+2. rg -c '#\[ignore = "R5a-1 build"\]' src/tc/r5a_tests.rs
+   before: 12. After: no output.
+3. rg -n 'R5A-PROTOTYPE|unreachable!|fn .*-> Vec<|\.clone\(\)|format!|Box::new|HashMap' src/tc/walk/typetexp.rs
+   before: no output. After: no output.
+4. rg -c 'steps::tick' src/tc/walk/typetexp.rs
+   before: no output. After: at least 2 (the node entered; a used
+   variable forgotten).
+5. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
+   before: the count in the pull request body of the design turn, with
+   12 ignored. After: 12 more passed, 12 fewer ignored, none failed.
+6. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a_tests
+   after: 15 passed, 0 ignored.
+
+Commits, in this order, each compiling and passing `cargo test --lib
+tc::r5a_tests` and `tc::decl` alone:
+1. Decls::predefine, with the_predefined_types_are_rows_and_binders
+   un-ignored. (No other ignored test passes yet: each calls
+   transl_type.)
+2. TypeVars::forget_used, used, add_used; StrNames::name, reset. No
+   test is un-ignored by this commit (they are reached through
+   transl_type); add nothing.
+3. Annot::find_type and Annot::transl_type with their helpers; the
+   other eleven tests un-ignored. The module keeps
+   #[allow(dead_code, unused_variables)] in src/tc/mod.rs: R5a-2's
+   bodies are still todo!.
+
+The engineering standard of 6.0 applies. For this slice in particular:
+- Name each loop of your bodies in the pull request body with the step
+  test that runs it 10,000 times: the loop over frames
+  (a_constructor_nested_ten_thousand_deep), over a tuple's components
+  (a_tuple_of_ten_thousand), over an arrow's parameters
+  (an_arrow_of_ten_thousand_parameters), over a constructor's arguments
+  (a_constructor_nested_ten_thousand_deep has one argument a level: add
+  nothing, say so), over the used variables in forget_used
+  (distinct_variables_are_linear).
+- No recursion in transl_type or its helpers.
+- No Vec, String or Box per node; the only growth is of the pools named
+  in the doc comments.
+- The optional parameter's option node is made when the parameter's
+  result is pushed (10.10).
+- Report, measured on the externals of packages/@rescript/runtime, how
+  many NameTable::intern calls StrNames::name makes per identifier
+  (10.9, question 3). Report only; change nothing for it.
+
+Shortcuts that count as failure: a recursive transl_type; a fresh
+variable made only to be unified with an argument (decision 5); a
+HashMap from a name or a node to anything; resolving a constructor's
+name after its arguments are translated; writing CoreTypeRow rows in a
+second pass; translating a declined node's children before declining;
+changing a bound, an expected line or an #[ignore] reason of
+r5a_tests.rs other than removing your twelve #[ignore] lines; calling
+into src/types from src/tc.
+
+Gates, with their real output in the pull request body: cargo build and
+cargo test --lib tc:: for compiler-rust (run the whole filter once, its
+output to a file; it takes twenty minutes or more); cargo clippy
+--manifest-path compiler-rust/Cargo.toml --all-targets -- -D warnings;
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps from compiler-rust (a
+public doc comment must not link a private item); CI green, with
+`Instruction count` unchanged: nothing of a default build calls your
+code, and say so plainly.
+
+One pull request against ocaml-to-rust-rewrite, titled "Checker rewrite
+R5a-1: the annotation core". Push after every commit. If git push or gh
+answers HTTP 401: commit locally, end the turn and say exactly what is
+local and where; a new turn with a new token begins with the push.
+```

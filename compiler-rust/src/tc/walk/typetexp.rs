@@ -223,8 +223,10 @@ impl Annot<'_> {
     /// Cost: 1 step an annotation node entered (a repeated `_` counts
     /// each time), plus per arrow parameter one `Param` and one read of
     /// the arena's table of grouped arrows per step of the arrow's frame,
-    /// and per constructor one [`Annot::find_type`] and one level test an
-    /// argument. No recursion: an annotation 10,000 deep uses the two
+    /// and per constructor one [`Annot::find_type`] (3 steps) and one
+    /// level test an argument (1 step in `Checker::lower`): 4 steps a
+    /// constructor without arguments, 5 a constructor of one argument
+    /// nested in another. No recursion: an annotation 10,000 deep uses the two
     /// stacks. No allocation beyond the growth of the pools. (R5a-1)
     pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
         todo!("R5a-1")
@@ -232,13 +234,15 @@ impl Annot<'_> {
 
     /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107)
     /// for a name of one component: `Scopes::find` in the type
-    /// namespace, then `Scopes::use_found` at `loc` (usage, the
-    /// deprecation and shadowing warnings as rows of `Scopes::warnings`).
-    /// Answers the `Resolved` and the type index (the binder's payload).
-    /// No binding is `Stop::Error` (`Unbound_type_constructor`); a
-    /// resolution that is not a binder of this unit is
-    /// `Declined::TypePath` (R5a-2). O(1) plus the open layers: 1 step.
-    /// (R5a-1)
+    /// namespace, then `Scopes::use_found` at `loc` (the open's usage,
+    /// the deprecation and shadowing warnings as rows of
+    /// `Scopes::warnings`), then `Scopes::mark` of the binder with
+    /// `USED` (`Env.lookup_type` marks the type used). Answers the
+    /// `Resolved` and the type index (the binder's payload). No binding
+    /// is `Stop::Error` (`Unbound_type_constructor`); a resolution that
+    /// is not a type binder of this unit is `Declined::TypePath`
+    /// (R5a-2). O(1) plus the open layers: 3 steps, one in each of the
+    /// three calls. (R5a-1)
     pub fn find_type(&mut self, name: Name, loc: u32) -> Result<(u32, u32), Stop> {
         todo!("R5a-1")
     }
