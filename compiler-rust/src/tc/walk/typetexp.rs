@@ -165,6 +165,17 @@ pub struct AnnotState {
     /// The type index of `option` (`Predef.path_option`), written by
     /// `decl::Decls::predefine`.
     pub option: u32,
+    /// By type index: where the declared parameters of the type start in
+    /// `params`, or [`NONE`]; a type beyond the end has none. Written
+    /// only for a type whose row has no `expand::PLAIN_PARAMS`: by
+    /// `decl::Decls::install` for a declaration of the unit (first
+    /// reachable in R5a-8: before it a constraint declines) and by R5a-2
+    /// for a type of another unit. Read by [`Annot::unify_params`]: one
+    /// load. Here and not in `decl::Decls`, whose functions hold it
+    /// mutably while they call the annotation walk.
+    pub params_of: Vec<u32>,
+    /// The generic parameter nodes `params_of` names.
+    pub params: Vec<Ty>,
 }
 
 /// The translation of annotations, borrowed for an item: 40 bytes of
@@ -203,10 +214,13 @@ impl Annot<'_> {
     ///   parameters stands for each of them and is translated once per
     ///   parameter (359-363); another count than the type's arity is
     ///   `Stop::Error` (364-369), before any argument is translated;
-    ///   then the arguments in order; then, per argument,
-    ///   `Checker::lower` to the current level (CHECKER_REWRITE 10.2,
-    ///   decision 5; a clash is `Stop::Error`); then one constructor node
-    ///   with an empty memo slot.
+    ///   a type whose row has no `expand::PLAIN_PARAMS` stops here with
+    ///   `Declined::NotBuilt` (its road is [`Annot::unify_params`],
+    ///   R5a-2), before any argument is translated; then the arguments
+    ///   in order; then, per argument, `Checker::lower` to the current
+    ///   level (CHECKER_REWRITE 10.2, decision 5; a clash is
+    ///   `Stop::Error`); then one constructor node with an empty memo
+    ///   slot.
     ///
     /// Everything else stops with the `Declined` variant of
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
@@ -214,8 +228,9 @@ impl Annot<'_> {
     /// (`AliasType`), a path of more than one component (`TypePath`), an
     /// object, a polymorphic variant, a package, an extension, a node or
     /// a parameter with an attribute (`TypeAttribute`), and a constructor
-    /// whose type has a constrained parameter or no final row yet
-    /// (`NotBuilt`: R5a-2 and R5a-3).
+    /// whose type's row has no `expand::PLAIN_PARAMS` (`NotBuilt`: R5a-2).
+    /// The test is one bit of the `TypeInfo` row the arm has loaded for
+    /// the arity, whatever the number of parameters.
     ///
     /// On `Err` the two stacks are emptied; nodes and rows made so far
     /// stay (the unit is dropped).
@@ -247,13 +262,22 @@ impl Annot<'_> {
         todo!("R5a-1")
     }
 
-    /// The parameters of a constructor against its arguments when a
-    /// declared parameter is not a variable, or the type is a stub of the
-    /// group being translated: `instance_list decl.type_params`, then
-    /// `unify_param` an argument (compiler/ml/typetexp.ml:372-386), then
-    /// `enforce_constraints` on the node (388-390; ctype.ml:1333-1342).
-    /// `args` are the translated arguments, `node` the constructor node.
-    /// O(parameters) plus the unifications. (R5a-2)
+    /// The parameters of a constructor against its arguments, for a type
+    /// whose row has no `expand::PLAIN_PARAMS` (a parameter that is not
+    /// a variable, or two parameters that are one variable):
+    /// `instance_list decl.type_params` (ONE copy of all the parameters,
+    /// compiler/ml/ctype.ml:891-894, so parameters that are one node are
+    /// one instance), then `unify_param` an argument, in order
+    /// (compiler/ml/typetexp.ml:373-385: `unify_var` when the type has
+    /// no manifest or a generic one, else `unify`), then
+    /// `enforce_constraints` on the node (387-389; ctype.ml:1333-1342).
+    /// The declared parameters are the `arity` nodes of
+    /// [`AnnotState::params`] from `AnnotState::params_of[type_index]`
+    /// on, generic. `args` is where the translated arguments start in
+    /// [`AnnotState::values`], `node` the constructor node. A clash is
+    /// `Stop::Error` (`Type_mismatch`, at the ARGUMENT's location for
+    /// `unify_param`). O(parameters) plus the copy and the unifications.
+    /// (R5a-2)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
         todo!("R5a-2")
     }

@@ -11264,9 +11264,9 @@ reads `TypeTable::info` with one load. `Decls::row_of(type_index)` is
 
 | When | Who | What is written |
 |---|---|---|
-| once per worker | `Decls::predefine` (R5a-1) | a row per predefined type: arity, `PREDEF` (`set_predefined`), `LOCAL` (`set_local`: a predefined type is a bare identifier, ctype.ml:1870-1872), `DATATYPE` for those `Predef` declares as variants or records |
+| once per worker | `Decls::predefine` (R5a-1) | a row per predefined type: arity, `PREDEF` (`set_predefined`), `PLAIN_PARAMS` (decision 5), `LOCAL` (`set_local`: a predefined type is a bare identifier, ctype.ml:1870-1872), `DATATYPE` for those `Predef` declares as variants or records |
 | a group is entered | `Decls::enter` (R5a-3) | a row per declaration: arity, `LOCAL`, no manifest. For a recursive group the row of a declaration with a manifest gets a manifest whose body is a variable of the graph (`Some (Ctype.newvar ())`, typedecl.ml:89-92), held in `Decls::stubs`, and `ABBREV`: see decision 6 |
-| after `generalize_decl` | `Decls::install` (R5a-3) | the final row: `DATATYPE` or the manifest's template, `ABBREV` or `PRIVATE`; `constrained_bits`; then `Decls::mark_group`, the pass of `mark_manifests` over the group's rows on the graph's own template pool (`INHERITS`, `OPEN_ROW`) |
+| after `generalize_decl` | `Decls::install` (R5a-3) | the final row: `DATATYPE` or the manifest's template, `ABBREV` or `PRIVATE`; `constrained_bits`; `PLAIN_PARAMS`, or the parameter nodes in `AnnotState::params` for a declaration without it; then `Decls::mark_group`, the pass of `mark_manifests` over the group's rows on the graph's own template pool (`INHERITS`, `OPEN_ROW`) |
 | after the fixpoint | `Decls::install_variance` (R5a-7) | `variances`, `occurs`, `injective_bits` |
 
 `TypeTable::mark_manifests` takes a `Segment` and reads its template
@@ -11317,26 +11317,91 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    stack of `Frame` (12 bytes) and a stack of results (`Ty`). A node is
    entered once and left once; its row is written when it is left. An
    annotation 10,000 nodes deep costs the same per node as a wide one.
-5. **A variable parameter costs one level test, not a node.** OCaml
-   unifies each argument with a new instance of the declared parameter
-   (`instance_list decl.type_params`, then `unify_param`,
-   typetexp.ml:372-386). When the declared parameter is a variable the
-   instance is a new variable without a name (a copy drops names) at the
-   current level that nothing else holds, and `unify_var` of it with the
-   argument is: an occurrence test that cannot find it, `update_level` of
-   the argument to the current level, a link nobody reads
-   (ctype.ml:2748-2767). The new checker runs `Checker::lower(argument,
-   current level)` and makes no node. When `TypeTable::constrained` says
-   the parameter is not a variable, or the type is a stub of the group
-   being translated (decision 6), it does what OCaml does:
-   `Annot::unify_params` (R5a-2) instantiates the parameters and unifies,
-   then `enforce_constraints` (ctype.ml:1333-1342) runs as one expansion
-   whose result is dropped. **This is where the invariant of decision 84
-   is made**: every constructor node an annotation makes satisfies its
-   declaration's constraint when it is made. R5a-2's test
-   `a_constrained_parameter_binds_its_argument` is its witness: with
-   `type t<'a, 'b> = int constraint 'a = 'b`, the annotation
-   `c<'x, t<'x, k<'v>>>` is `c<k<'v>, t<k<'v>, k<'v>>>`.
+5. **A type whose parameters are pairwise distinct variables costs one
+   level test an argument, not a node; every other type instantiates
+   its parameters.** (Rewritten in the second turn: the first version
+   tested `TypeTable::constrained`, which is wrong for parameters that
+   share a variable.) OCaml unifies each argument with ONE instance of
+   all the declared parameters:
+
+   ```text
+   (* compiler/ml/typetexp.ml:372-385 *)
+       let args = List.map (transl_type env policy) stl in
+       let params = instance_list decl.type_params in
+       let unify_param =
+         match decl.type_manifest with
+         | None -> unify_var
+         | Some ty ->
+           if (repr ty).level = Btype.generic_level then unify_var else unify
+       in
+       List.iter2
+         (fun (sty, cty) ty' ->
+           try unify_param env ty' cty.ctyp_type
+           with Unify trace ->
+             raise (Error (sty.ptyp_loc, env, Type_mismatch (swap_list trace))))
+   (* compiler/ml/ctype.ml:891-894 *)
+   let instance_list env schl =
+     with_copy_session (fun () ->
+         let env = gadt_env env in
+         List.map (fun t -> copy ?env t) schl)
+   ```
+
+   One copy session: two parameters that are one variable are one
+   instance, and the second `unify_var` (ctype.ml:2748-2765) meets a
+   parameter already linked to the first argument and unifies the two
+   arguments. Evidence, each file alone through the released
+   OCaml-built compiler (run by the coordinator), and the same six
+   through today's checker in
+   `r5a_tests::old_checker_unifies_arguments_of_shared_parameters`:
+
+   | Program | OCaml |
+   |---|---|
+   | `type t<'a, 'b> = int constraint 'a = 'b` then `external v: t<int, string> = "v"` | refused at 2:20-25, "This type string should be an instance of type int" |
+   | the same type, `let f = (x: t<int, string>) => x` | refused at 2:20-25 |
+   | through `type u<'x, 'y> = t<'x, 'y>`, `(x: u<int, string>)` | refused at 3:20-25 |
+   | `t<int, int>` | accepted |
+   | a phantom `type t<'a, 'b> = int`, `t<int, string>` | accepted |
+   | `type t<'a> = 'b constraint 'a = list<'b>`, `t<int>` | refused at 2:15-17, "This type int should be an instance of type list<'a>" |
+
+   **The annotation's test** is one bit of the `TypeInfo` row the
+   constructor arm has loaded for the arity: `expand::PLAIN_PARAMS`
+   (bit 1 of `TypeInfo::reserved`; `TypeInfo` stays 16 bytes), "the
+   declared parameters are pairwise distinct variables". It is written
+   by `Decls::predefine` for the predefined types and by
+   `Decls::install` for a declaration of the unit, over ALL its
+   parameters (one pass with a mark by node): a type of more than 32
+   parameters reads by the same rule, there is no second rule. It is
+   NOT what `TypeTable::constrained` answers (that is `not (is_Tvar
+   (repr tv))` for the strict walk of `non_recursive_abbrev`,
+   ctype.ml:1517-1523, false for both parameters of the first
+   program), and `constrained` is unchanged. A row without the bit,
+   which is also every row `from_segment` made and the abstract row of
+   a type the table does not have, takes OCaml's road.
+   - *With the bit.* The instance of a parameter is a new variable
+     without a name (a copy drops names) at the current level that
+     nothing else holds; `unify_var` of it with the argument is an
+     occurrence test that cannot find it, `update_level` of the
+     argument to the current level, and a link nobody reads. `unify`
+     of it (the stub case) is the same three. `enforce_constraints`
+     (ctype.ml:1333-1342) is `subst` of the parameters against the
+     arguments with a fresh body: the same again. The new checker runs
+     `Checker::lower(argument, current level)` and makes no node.
+   - *Without the bit.* `Annot::unify_params` (R5a-2): one copy of
+     all the parameters (`AnnotState::params` from
+     `AnnotState::params_of[type index]`), `unify_var` or `unify` an
+     argument in order, then `enforce_constraints` as one expansion
+     whose result is dropped. Until R5a-2 the constructor declines
+     (`Declined::NotBuilt`), before an argument is translated.
+   **This is where the invariant of decision 84 is made**: every
+   constructor node an annotation makes satisfies its declaration's
+   constraint when it is made. Witnesses:
+   `r5a_tests::arguments_of_shared_parameters_are_unified` (R5a-2,
+   hand-written table: `t<int, string>` is an error, `t<'x, k<'v>>`
+   has its two arguments one node) and
+   `a_type_without_plain_parameters_is_declined` (R5a-1). The same
+   from source is first reachable in R5a-8, which builds constraints;
+   its design turn adds the six programs above as generated-group
+   classes.
 6. **A stub of a recursive group is an abbreviation whose body is a
    node, not a template.** `enter_type` gives a declaration with a
    manifest the manifest `newvar ()`, which is NOT generic, so
@@ -11595,11 +11660,9 @@ is its index.
 
 ### 10.9 Open questions
 
-1. *Is the level test of decision 5 the whole effect of `unify_var` on a
-   new variable?* Recommended: yes; R5a-1's tests compare with today's
-   checker on annotations, and the review puts `(x: t<_>)` for a `t` with
-   a named parameter to both compilers (the printed type must keep `_`
-   anonymous).
+1. *Closed in the second turn.* The level test of decision 5 is the
+   whole effect only for a type whose parameters are pairwise distinct
+   variables; decision 5 has the rule, the bit and the six programs.
 2. *The stub of decision 6: the `NEWTYPE` arm or a new one?* Recommended:
    decide in R5a-3's design turn with the reader of 8.9 open; do not
    reuse `NEWTYPE` if `non_aliasable` or `instantiable` would then answer

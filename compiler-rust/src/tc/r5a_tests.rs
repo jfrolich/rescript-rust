@@ -13,7 +13,7 @@
 //! abstract types of [`PRELUDE`] as rows and binders.
 
 use super::decl::Decls;
-use super::expand::{LOCAL, TypeInfo, TypeTable};
+use super::expand::{LOCAL, PLAIN_PARAMS, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
 use super::r4_tests::{Program, old_checker};
 use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Resolved, Scopes};
@@ -172,7 +172,7 @@ fn world() -> World {
             newtype: NONE,
             arity,
             flags: LOCAL,
-            reserved: 0,
+            reserved: PLAIN_PARAMS,
         });
         let name = w.scopes.names.intern(name);
         let binder =
@@ -480,6 +480,129 @@ fn the_predefined_types_are_rows_and_binders() {
             assert_eq!(w.st.option, index as u32);
         }
     }
+}
+
+/// Declare `name` by hand with two parameters that are ONE generic
+/// variable, as `type t<'a, 'b> = int constraint 'a = 'b` leaves them
+/// (both `type_params` are one `Tvar`; `TypeTable::constrained` is false
+/// for both, compiler/ml/ctype.ml:1517-1523): a row without
+/// `PLAIN_PARAMS` and the two parameter nodes in `AnnotState::params`.
+fn declare_shared(w: &mut World, name: &str) -> u32 {
+    let type_index = w.c.types.rows.len() as u32;
+    w.c.types.rows.push(TypeInfo {
+        manifest: NONE,
+        scope: 0,
+        newtype: NONE,
+        arity: 2,
+        flags: LOCAL,
+        reserved: 0,
+    });
+    let serial = w.c.g.nodes.len() as u32;
+    let shared = w.c.g.push(super::graph::Node {
+        head: VAR,
+        level: super::graph::GENERIC,
+        a: NONE,
+        b: serial,
+    });
+    w.st.params_of.resize(type_index as usize + 1, NONE);
+    w.st.params_of[type_index as usize] = w.st.params.len() as u32;
+    w.st.params.extend_from_slice(&[shared, shared]);
+    let name = w.scopes.names.intern(name);
+    let binder =
+        w.scopes
+            .binders
+            .push(Key::new(name, Namespace::Type), type_index, NONE, BinderKind::Type);
+    w.scopes.bind(binder);
+    type_index
+}
+
+/// The programs of decision 5 (CHECKER_REWRITE 10.2), each with what the
+/// OCaml compiler answers (run by the coordinator with the released
+/// compiler, each file alone) and, where it refuses, the location:
+/// the ARGUMENT's (`sty.ptyp_loc`, typetexp.ml:381-385).
+const SHARED_PARAMETERS: [(&str, bool); 6] = [
+    // Refused at 2:20-25: "This type string should be an instance of
+    // type int".
+    ("type t<'a, 'b> = int constraint 'a = 'b\nexternal v: t<int, string> = \"v\"\n", false),
+    // Refused at 2:20-25.
+    ("type t<'a, 'b> = int constraint 'a = 'b\nlet f = (x: t<int, string>) => x\n", false),
+    // Refused at 3:20-25, through an abbreviation.
+    (
+        "type t<'a, 'b> = int constraint 'a = 'b\ntype u<'x, 'y> = t<'x, 'y>\nlet f = (x: u<int, string>) => x\n",
+        false,
+    ),
+    ("type t<'a, 'b> = int constraint 'a = 'b\nexternal v: t<int, int> = \"v\"\n", true),
+    // A phantom type without the constraint.
+    ("type t<'a, 'b> = int\nexternal v: t<int, string> = \"v\"\n", true),
+    // Refused at 2:15-17: "This type int should be an instance of type
+    // list<'a>".
+    ("type t<'a> = 'b constraint 'a = list<'b>\nexternal v: t<int> = \"v\"\n", false),
+];
+
+/// Runs today. Today's checker accepts and refuses the programs of
+/// [`SHARED_PARAMETERS`] as OCaml does.
+#[test]
+fn old_checker_unifies_arguments_of_shared_parameters() {
+    for (program, accepted) in SHARED_PARAMETERS {
+        let verdict = super::decl_oracle::old_judge(program);
+        assert_eq!(
+            matches!(verdict, super::decl_oracle::Verdict::Accepted(_)),
+            accepted,
+            "{program}"
+        );
+    }
+}
+
+/// R5a-1. Reaches the same bodies as `annotations_agree_with_todays_
+/// checker`, and no other slice.
+///
+/// A type whose row has no `PLAIN_PARAMS` is not R5a-1's: the
+/// constructor stops with `Declined::NotBuilt` before an argument is
+/// translated (no node is made), where a body that only lowers the
+/// arguments would accept `t<int, string>`.
+#[test]
+#[ignore = "R5a-1 build"]
+fn a_type_without_plain_parameters_is_declined() {
+    let mut w = world();
+    declare_shared(&mut w, "t");
+    let (arena, root) = parse("t<int, string>");
+    let nodes = w.c.g.nodes.len();
+    assert_eq!(
+        translate(&mut w, &arena, root, Policy::Extensible),
+        Err(Stop::Declined(Declined::NotBuilt))
+    );
+    assert_eq!(w.c.g.nodes.len(), nodes);
+}
+
+/// R5a-2. Reaches `Annot::unify_params` (R5a-2) and the bodies of R5a-1.
+///
+/// Decision 5's shared case: with the two parameters of `t` one
+/// variable, `t<int, string>` is an error (the second `unify_var` meets
+/// a parameter already linked to `int`, ctype.ml:2748-2765; OCaml
+/// refuses at the second argument, 2:20-25 of the first program of
+/// [`SHARED_PARAMETERS`]), `t<int, int>` is `t<int, int>`, and `t<'x,
+/// k<'v>>` makes its two arguments one node: both list slots of the
+/// constructor resolve to the `k<'v>` node.
+#[test]
+#[ignore = "R5a-2 build"]
+fn arguments_of_shared_parameters_are_unified() {
+    let mut w = world();
+    declare_shared(&mut w, "t");
+    let (arena, root) = parse("t<int, string>");
+    assert_eq!(translate(&mut w, &arena, root, Policy::Extensible), Err(Stop::Error));
+    w.st.strs.reset();
+    let (arena, root) = parse("t<int, int>");
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    assert_eq!(canon(&mut w, ty), "value v: &0(t<&1(int), &2(int)>)");
+    w.st.strs.reset();
+    let (arena, root) = parse("t<'x, k<'v>>");
+    let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    let node = w.c.g.nodes[ty.0 as usize];
+    let first = w.c.g.lists[(node.b + 1) as usize];
+    let second = w.c.g.lists[(node.b + 2) as usize];
+    assert_eq!(w.c.g.repr(first), w.c.g.repr(second));
+    let second = w.c.g.repr(second);
+    assert_eq!(w.c.g.nodes[second.0 as usize].tag(), CONSTR);
 }
 
 /// The steps of translating one annotation in a new world.

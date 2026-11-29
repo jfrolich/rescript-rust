@@ -138,6 +138,8 @@ impl Decls {
     /// The predefined types of a worker, once: for each row of
     /// [`PREDEFINED`], in order, a row of `Checker::types` (the arity,
     /// `expand::DATATYPE` where the table says so,
+    /// `expand::PLAIN_PARAMS` (the parameters of every predefined type
+    /// are distinct `newgenvar ()`, compiler/ml/predef.ml:260-420),
     /// `TypeTable::set_predefined`, `TypeTable::set_local`) and a binder
     /// of kind `BinderKind::Type` with the type index as payload, bound in
     /// the current scope (scope 0, entered by the caller, frozen by the
@@ -195,8 +197,14 @@ impl Decls {
     /// Step 9: `end_def`, `generalize_decl` of each declaration
     /// (compiler/ml/typedecl.ml:794-799, 1594-1595), then the final
     /// `TypeInfo` rows with their templates and [`Decls::mark_group`].
-    /// 1 step a node generalized and 1 a node captured. (R5a-3)
-    pub fn install(&mut self, c: &mut Checker) {
+    /// `expand::PLAIN_PARAMS` is set on the row of a declaration whose
+    /// parameters, after `repr`, are variables no two of which are one
+    /// node (one pass over the parameters with a mark by node; all of
+    /// them, with no limit of 32); a declaration without it gets its
+    /// parameter nodes in `AnnotState::params` and its row of
+    /// `AnnotState::params_of`. 1 step a node generalized, 1 a node
+    /// captured, 1 a parameter. (R5a-3)
+    pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
         todo!("R5a-3")
     }
 
