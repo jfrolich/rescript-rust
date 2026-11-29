@@ -137,6 +137,17 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             part(js, a, head, Mode::Entered, work);
             Outcome::Replaced
         }
+        // F1 `Exp(Seq)`: one statement per part, in order, each offered
+        // again (js_pass_flatten.ml:43-47); a chain is split one operand a
+        // step.
+        (Kind::Exp, Some(Kind::Seq)) => {
+            work.sealed.seal_f1 += 1;
+            let value = take(js, a, statement, work);
+            let (first, second) = sequence(js, a, value);
+            part(js, a, second, mode, work);
+            part(js, a, first, mode, work);
+            Outcome::Replaced
+        }
         // F3 `Exp(Cond)`: an `if`; a branch without effect (the lowering's
         // `PURE`) is dropped and released, the test negated when only the
         // else-branch is left; the test alone, or nothing, when both go
