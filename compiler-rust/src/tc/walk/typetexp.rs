@@ -89,7 +89,12 @@ impl TypeVars {
     /// per item and no step test would see it (a fill counts no step).
     /// No allocation. (R5a-1)
     pub fn forget_used(&mut self) {
-        todo!("R5a-1")
+        for used in &self.used {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.heads[used.name.0 as usize] = NONE;
+        }
+        self.used.clear();
     }
 
     /// `Tbl.find name !(used_variables ())` (compiler/ml/typetexp.ml:310):
@@ -97,7 +102,10 @@ impl TypeVars {
     /// and two loads (the head, then the row). (R5a-1)
     #[inline]
     pub fn used(&self, name: Name) -> Ty {
-        todo!("R5a-1")
+        match self.heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => self.used[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `used_variables () := Tbl.add name (v, loc)`
@@ -105,7 +113,13 @@ impl TypeVars {
     /// head; `heads` grows to the name when it is beyond the end. The
     /// name must have no row. (R5a-1)
     pub fn add_used(&mut self, name: Name, ty: Ty, loc: u32) {
-        todo!("R5a-1")
+        let at = name.0 as usize;
+        if at >= self.heads.len() {
+            self.heads.resize(at + 1, NONE);
+        }
+        debug_assert_eq!(self.heads[at], NONE, "a used variable is added once");
+        self.heads[at] = self.used.len() as u32;
+        self.used.push(UsedVar { name, ty, loc });
     }
 
     /// `reset_type_variables` (compiler/ml/typetexp.ml:213-216) and the
@@ -132,12 +146,23 @@ impl StrNames {
     /// table) and one store. The table grows to the string's index.
     /// (R5a-1)
     pub fn name(&mut self, arena: &ParseArena, names: &mut NameTable, text: StrIdx) -> Name {
-        todo!("R5a-1")
+        let at = text.raw() as usize;
+        if let Some(&name) = self.by_str.get(at)
+            && name != NONE
+        {
+            return Name(name);
+        }
+        let name = names.intern(arena.get_string(text));
+        if at >= self.by_str.len() {
+            self.by_str.resize(at + 1, NONE);
+        }
+        self.by_str[at] = name.0;
+        name
     }
 
     /// O(1): forget the unit's strings, keeping the capacity. (R5a-1)
     pub fn reset(&mut self) {
-        todo!("R5a-1")
+        self.by_str.clear();
     }
 }
 
