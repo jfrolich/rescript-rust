@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_poly_let.res[0m:[2m1:32-41[0m
+
+  [1;31m1[0m [2m│[0m let f: '\"1a". '\"1a" => int = [1;31mx => x + 1[0m
+  2 [2m│[0m 
+
+  This definition has type [1;31mint => int[0m
+  which is less general than [1;33m'a. 'a => int[0m

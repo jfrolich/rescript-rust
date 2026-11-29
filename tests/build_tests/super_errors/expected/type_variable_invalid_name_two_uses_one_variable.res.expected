@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_two_uses_one_variable.res[0m:[2m2:14-16[0m
+
+  1 [2m│[0m external p: ('\"1a", '\"1a") => int = "p"
+  [1;31m2[0m [2m│[0m let q = p(1, [1;31m"s"[0m)
+  3 [2m│[0m 
+
+  This has type: [1;31mstring[0m
+  But this function argument is expecting: [1;33mint[0m
+  
+  You can convert [1;33mstring[0m to [1;33mint[0m with [1;33mInt.fromString[0m.
