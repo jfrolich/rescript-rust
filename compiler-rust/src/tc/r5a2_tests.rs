@@ -858,6 +858,33 @@ fn used_variables_are_globalized_in_the_order_of_their_names() {
 }
 
 /// R5a-2. Reaches `Annot::globalize`, `Annot::transl_simple_type`,
+/// `TypeVars::reset` (R5a-2) and the bodies of R5a-1; no later slice.
+///
+/// The global level is not the current one (`new_global_var`,
+/// compiler/ml/ctype.ml:213; `reset_global_level`, 157): with the
+/// variables reset at level 1 and the annotation `'x` translated two
+/// levels up, at level 3, its variable ends at level 2, lowered by the
+/// unification with the new global variable (typetexp.ml:709-713). And
+/// `transl_simple_type` empties the used variables first (738): `'q`,
+/// used by a translation before it, is not globalized.
+#[test]
+#[ignore = "R5a-2 build"]
+fn globalized_variables_are_at_the_global_level() {
+    let mut w = world();
+    w.st.vars.reset(1);
+    w.c.g.begin_def();
+    w.c.g.begin_def();
+    let (arena, root) = parse("'q");
+    translate(&mut w, &arena, root, Policy::Extensible).unwrap();
+    w.st.strs.reset();
+    let (arena, root) = parse("'x");
+    let x = annot(&mut w, &arena).transl_simple_type(root, false).unwrap();
+    let x = w.c.g.repr(x);
+    assert_eq!(w.c.g.nodes[x.0 as usize].level, 2);
+    assert_eq!(declared_names(&w), ["x"]);
+}
+
+/// R5a-2. Reaches `Annot::globalize`, `Annot::transl_simple_type`,
 /// `Annot::add_declared`, `TypeVars::reset` (R5a-2) and the bodies of
 /// R5a-1; no later slice.
 ///

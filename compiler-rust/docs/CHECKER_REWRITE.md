@@ -11861,7 +11861,8 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | Slice | Builds | Files | Needs | Oracle | Step tests | Lines |
 |---|---|---|---|---|---|---:|
 | R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow (labelled and optional parameters included), a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable, 10,000 distinct variables | 450 (the prototype added 329 lines; the margin is for doc comments) |
-| R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize` (in the order of the names' bytes, with the silent skip of decision 8), `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
+| R5a-2a | (R5a-2 was cut in two by its design turn, 10.12, decision 13.) `as`, `'a.` and universal variables, `globalize` (in the order of the names' bytes; a variable whose unification fails declines, decision 16), `transl_simple_type`, `transl_type_scheme`, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `r5a2_tests`: `ALIASES`, `FIELDS`, `PARAMETERS` against today's checker read live, the self-aliases against OCaml | 10,000 aliases, 10,000 uses of one alias, aliases nested 10,000 deep, 10,000 variables globalized, 10,000 universal variables, 10,000 shared parameters | 480 (the prototype changed 336 lines; the margin is for doc comments and the standard) |
+| R5a-2b | A path of several components and a type of another unit (10.12.5; on paper, its design turn builds the row of another unit's type first) | `walk/typetexp.rs`, `decl.rs` | R5a-2a | to be written | to be written | not known |
 | R5a-3 | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs, `cyclic_abbrev` (`Recursive_abbrev` at step 5: without it every cyclic seed of the oracle differs), `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups at `Shapes` (10.6) | a group of 10,000; a head cycle of 10,000 | 600 |
 | R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups at `Shapes` | a record of 10,000 fields | 400 |
 | R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups at `Shapes` | a variant of 10,000 constructors | 450 |
@@ -11871,7 +11872,8 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
 | R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
 
-R5a-4 and R5a-5 can be built side by side after R5a-3 (different
+R5a-3 needs R5a-2a only: a declaration's annotations name types of
+its own unit until R5a-2b. R5a-4 and R5a-5 can be built side by side after R5a-3 (different
 functions of one file; each prompt will name the other's). Everything
 else is one line. R5a deletes nothing: nothing of today's checker is
 replaced before R5c.
@@ -12105,6 +12107,270 @@ answers HTTP 401: commit locally, end the turn and say exactly what is
 local and where; a new turn with a new token begins with the push.
 ```
 
+#### R5a-2a
+
+R5a-2 was cut in two by its design turn (10.12, decision 13); this is
+the prompt of the first half. R5a-2b has no prompt yet.
+
+**What ran against a prototype.** The prototype of R5a-2a is a comment
+of the pull request "Checker rewrite R5a design turn 2: R5a-2 built
+once" that starts `// R5A-PROTOTYPE R5a-2`: one diff against that
+pull request's first commit WITH the second prototype of R5a-1 applied
+before it (the two were fetched back and applied in that order with
+`git apply --check`). With both applied, `cargo test --lib tc::r5a --
+--include-ignored` read 47 passed, 2 failed in the turn's first run and
+48 passed, 2 failed after one test was added
+(`globalized_variables_are_at_the_global_level`): all 28 tests of
+`r5a2_tests` pass, and the 2 failures are the tests of R5a-1 that
+10.12.4 names. Every ignored test of `r5a2_tests.rs` ran against it.
+
+Changed before they passed: the prototype's polymorphic arm lowered
+the finished type to the binder's own level (the test
+`a_polymorphic_type_binds_the_variables_that_occur` failed: left 2,
+right 1) and was corrected; five expectations written on paper were
+wrong and were replaced by what today's checker shows (a record field
+without a binder is not wrapped in a polymorphic type; `sh<int, int>`
+has its two `int` nodes linked; `type t<'a> = {x: int as 'a}` is
+accepted); the per-element bounds of the six step tests were set to
+what the prototype counted.
+
+**What of the prototype the slice may not copy.** It may be read. (1)
+The marker comments. (2) Its bodies lean on the second prototype of
+R5a-1, which R5a-1's builder was free to write otherwise; each place
+is listed in the prompt. Everything else of it is within the prompt.
+
+```text
+Task R5a-2a: the variables of type annotations in the new checker.
+
+Precondition: trunk holds R5a-1's build (no todo!("R5a-1") in
+src/tc/walk/typetexp.rs or src/tc/decl.rs) and the pull request
+"Checker rewrite R5a design turn 2: R5a-2 built once" (the file
+src/tc/r5a2_tests.rs exists). If either is missing, STOP and say so.
+
+Read first: AGENTS.md; CHECKER_REWRITE.md 6.0 and section 10 (10.1,
+10.2 decisions 1, 4, 5, 8, 9, 12; 10.5; 10.8; 10.10; 10.11 item 4;
+10.12 whole); compiler/ml/typetexp.ml lines 205-231 (the variable
+tables, validate_name), 281-320 (transl_type through the variable
+arm), 358-428 (the constructor arm and the alias arm), 545-571 (the
+polymorphic arm), 677-756 (make_fixed_univars,
+globalize_used_variables, transl_simple_type,
+transl_simple_type_delayed, transl_type_scheme); compiler/ml/ctype.ml
+120-162 (the levels), 509-520 (generalize), 879-894 (instance,
+instance_list), 1333-1342 (enforce_constraints), 1723-1776
+(deep_occur), 2216-2247 (unify1_var, the first arms of unify),
+2748-2767 (unify_var); src/tc/walk/typetexp.rs and
+src/tc/r5a2_tests.rs whole; of the kernel: Checker::unify_var,
+Checker::unify, Checker::restore, Checker::fresh_marks (unify.rs),
+Graph::speculate, Graph::keep, Graph::write (graph.rs),
+Graph::begin_def, end_def, children (level.rs), Checker::generalize,
+Checker::copy, Checker::lower, Checker::link_memorized (expand.rs),
+Graph::copy_begin, copy_ref, copy_drain (template.rs), Extras::univar
+and ExtraDescriptor (rows.rs, segment.rs). You may read the prototype
+(the pull request comment that starts "// R5A-PROTOTYPE R5a-2"); you
+WRITE your bodies and do not apply it: it stands on the prototype of
+R5a-1, not on R5a-1's build.
+
+Your functions, and only these, all in src/tc/walk/typetexp.rs:
+TypeVars::reset, Annot::unify_params, Annot::globalize,
+Annot::transl_simple_type, Annot::transl_type_scheme, Annot::univar,
+Annot::declared, Annot::add_declared (the eight todo!("R5a-2")), and,
+inside what R5a-1 built: the alias arm and the polymorphic arm of
+Annot::transl_type (entering, the one child, leaving), the lookup of
+the universal variables in its variable arm, its constructor arm's
+road for a type without PLAIN_PARAMS, its way out on Err, its doc
+comment, and private helpers of your own. You change no other
+signature, no stated cost of a function you do not own, no kernel
+body, nothing of src/tc/decl.rs, and no test except the three edits of
+"Tests of R5a-1" below. If a signature, a cost or a test cannot be
+met, STOP and report a reproduction.
+
+Where the prototype leans on the prototype of R5a-1; read R5a-1's
+BUILT code at each and write yours to it:
+- its helper names and its split into a driver loop, a function that
+  enters a node, one that gives a frame's next child and one that
+  leaves a frame;
+- a frame's results are the slots of AnnotState::values from
+  Frame::base on, and the driver cuts the stack back to base and
+  pushes the answer when the frame is left. The alias arm pushes its
+  variable, and for a new alias the alias's Name, ABOVE base when the
+  node is entered, below the child's result, and tells "new" from
+  "found" by the number of slots (3 or 2). If R5a-1's build counts a
+  frame's children by its slots, keep that count right for the alias
+  and the polymorphic frame; do not grow Frame (12 bytes, pinned);
+- the function that gives the next child answers None after the one
+  child of an alias and of a polymorphic type;
+- the copy of a used variable's node when it is generic, which the
+  variable arm has inline, is also the alias arm's instance;
+- the constructor arm stops with Declined::NotBuilt for a type
+  without PLAIN_PARAMS before an argument is translated: you take
+  that stop out; when the frame is left a type with the bit lowers
+  its arguments as before and a type without it makes its node and
+  calls unify_params (the prototype loads the TypeInfo row again
+  there: one load, allowed);
+- the way out on Err empties the two stacks: you add the level and
+  the universal variables (10.12, decision 21);
+- the name test of validate_name, which the variable arm has, is
+  also the test for a binder's variables.
+
+End state, as facts a search can check (run from compiler-rust/;
+"before" was run on the head of the design turn, where R5a-1 is not
+built: on your head search 3 and 4 may print lines of R5a-1's build
+before you start, and the "after" is what counts):
+1. rg -c 'todo!\("R5a-2"\)' src/tc/walk/typetexp.rs
+   before: 8. After: no output.
+2. rg -c '#\[ignore = "R5a-2 build"\]' src/tc/r5a2_tests.rs src/tc/r5a_tests.rs
+   before: src/tc/r5a2_tests.rs:23 and src/tc/r5a_tests.rs:1. After:
+   no output.
+3. rg -n 'R5A-PROTOTYPE|unreachable!|fn .*-> Vec<|\.clone\(\)|format!|Box::new|HashMap' src/tc/walk/typetexp.rs
+   before: no output. After: no output.
+4. rg -n 'Declined::AliasType|PLAIN_PARAMS == 0' src/tc/walk/typetexp.rs
+   before: no output (R5a-1 is not built there). After: no output:
+   nothing of the walk answers AliasType, and no test of the bit
+   declines.
+5. rg -n 'Declined::PolyType' src/tc/walk/typetexp.rs
+   after: the answer for Policy::Univars (10.12, decision 20), the
+   decline of globalize (decision 16), and doc comments; no arm of a
+   Ptyp_poly node.
+6. rg -n 'fn a_type_without_plain_parameters_is_declined|"int as .a", Declined::AliasType' src/tc/r5a_tests.rs
+   before: two lines (579 and 97 on the head of the design turn).
+   After: no output.
+7. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a2_tests
+   before: 5 passed, 23 ignored. After: 28 passed, 0 ignored.
+8. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
+   Run it on trunk before you start and write the three numbers down.
+   After: passed is trunk's plus 23, ignored is trunk's minus 24, 0
+   failed (23 tests of r5a2_tests.rs and 1 of r5a_tests.rs stop being
+   ignored and pass; 1 passing test of r5a_tests.rs is deleted).
+
+Tests of R5a-1 (three edits of src/tc/r5a_tests.rs, the only ones;
+10.12.4): delete the test a_type_without_plain_parameters_is_declined
+with its doc comment (commit 5); delete the row ("int as 'a",
+Declined::AliasType) of DECLINED and make the array's length 5 (commit
+2); delete the line #[ignore = "R5a-2 build"] of
+arguments_of_shared_parameters_are_unified (commit 5). Of
+src/tc/r5a2_tests.rs you delete the 23 ignore lines and nothing else.
+
+Commits, in this order, each compiling and passing `cargo test --lib
+tc::r5a` alone (the ignored tests it names un-ignored, the others
+still ignored):
+1. TypeVars::reset, Annot::univar, Annot::declared,
+   Annot::add_declared. No test is un-ignored (each is reached through
+   a later commit); add nothing.
+2. The alias arm, with the lookup of the universal variables in it and
+   in the variable arm. Un-ignored: aliases_agree_with_todays_checker,
+   an_alias_bound_to_two_types_is_an_error,
+   a_self_alias_is_refused_as_in_ocaml,
+   a_phantom_self_alias_is_a_type_that_names_itself,
+   an_alias_enters_its_variable_first_at_the_alias_location,
+   ten_thousand_aliases, ten_thousand_uses_of_one_alias,
+   aliases_nested_ten_thousand_deep. The row of DECLINED goes.
+3. The polymorphic arm and the way out on Err. Un-ignored:
+   a_polymorphic_type_binds_the_variables_that_occur,
+   a_universal_variable_hides_a_used_variable_inside_its_binder,
+   an_error_inside_a_binder_leaves_no_binder,
+   ten_thousand_universal_variables.
+4. Annot::globalize, Annot::transl_simple_type,
+   Annot::transl_type_scheme. Un-ignored:
+   polymorphic_fields_agree_with_todays_checker,
+   used_variables_are_globalized_in_the_order_of_their_names,
+   globalized_variables_are_at_the_global_level,
+   the_fixed_policy_refuses_a_variable_that_is_not_declared,
+   a_name_bound_to_two_types_by_two_annotations_is_an_error,
+   a_scheme_is_generalized, reset_forgets_the_declared_variables,
+   ten_thousand_variables_globalized.
+5. Annot::unify_params and the constructor arm's road to it.
+   Un-ignored: parameters_without_plain_params_agree_with_todays_checker,
+   the_declared_parameters_are_instantiated_not_bound,
+   ten_thousand_shared_parameters, and
+   r5a_tests::arguments_of_shared_parameters_are_unified; the test
+   a_type_without_plain_parameters_is_declined goes. In src/tc/mod.rs
+   the attribute on `walk` keeps dead_code (transl_type_scheme,
+   declared and add_declared have no caller before R5a-3 and R5a-9)
+   and loses unused_variables if R5a-1 left it; change nothing else
+   there.
+
+The engineering standard of 6.0 applies. For this slice in particular:
+- Name each loop of your bodies in the pull request body with the step
+  test that runs it 10,000 times: the frames of aliases
+  (ten_thousand_aliases, aliases_nested_ten_thousand_deep), the
+  binder's variables when entered, the marking walk of the body and
+  the loop that binds (ten_thousand_universal_variables), the two
+  loops of globalize and the loop of TypeVars::reset
+  (ten_thousand_variables_globalized), the copy session and the two
+  loops of unify_params (ten_thousand_shared_parameters). A loop you
+  add that none of these runs gets a step test of your own of the
+  same form (1,000 against 10,000, large <= 11 * small, small >=
+  1,000).
+- No recursion. No Vec, String or Box a node; the only growth is of
+  the pools named in the doc comments. The sort of globalize is in
+  place (no key vector) and is not run for one row or none.
+- The binder's variables that occur are found by ONE walk of the body
+  that marks (Checker::fresh_marks, Checker::marks, Graph::work,
+  Graph::children), not by Checker::deep_occur once a variable.
+- A universal variable is found by TypeVars::univar_heads; the heads
+  of a binder are written from its last variable to its first and put
+  back from the first to the last; Annot::univar tests
+  univars.is_empty() first and that is all an annotation outside a
+  binder pays.
+- An alias costs one NameTable::intern: the Name is kept in the slot
+  above the variable, not interned again when the frame is left.
+- The proxy of a new alias gets the alias's name without the test of
+  validate_name; a binder's variable gets its name with it.
+- The polymorphic node is made generic and then lowered to the level
+  AFTER end_def with Checker::lower; no variable is made for 570.
+- globalize opens one speculation a variable, keeps it on success, and
+  on failure restores it with Checker::restore and answers
+  Err(Stop::Declined(Declined::PolyType)); the second loop runs from
+  the last row to the first.
+- unify_params: one copy session for all the parameters (copy_begin,
+  a copy_ref each, copy_drain, then the pass Checker::copy runs after
+  its own session); unify_var in the first loop, a second session and
+  unify in the second; the instances leave the value stack on both
+  ways out.
+- The doc comment of Annot::transl_type: the sentences that say an
+  alias, a polymorphic type and a type without PLAIN_PARAMS stop are
+  replaced by the arms as 10.12 has them (decisions 14, 18, 19, 21),
+  and its cost paragraph gains the lines of 10.12.3 for an alias and
+  a binder.
+- Your helpers are total and never panic, as R5a-1's are.
+
+Not yours, of 10.11: items 1, 2, 3, 5 and 7 (the design turns of
+R5a-3, R5a-8 and R5a-9); of item 4 the level a group raises and the
+kernel's per-unit reset (R5a-3). A path of several components and a
+type of another unit keep declining with Declined::TypePath: R5a-2b.
+transl_simple_type_delayed, narrow and widen are R5b's.
+
+Shortcuts that count as failure: applying the prototype; a recursive
+walk; Checker::deep_occur once per variable of a binder; a scan of
+TypeVars::univars to find a name; interning an alias's text twice;
+entering the alias's variable after the aliased type is translated;
+taking the unification of the alias out, or naming the proxy before
+it; skipping a used variable whose unification fails (OCaml's silent
+skip) in place of the decline; leaving a speculation open on any way
+out; unifying the declared parameter nodes themselves; one copy
+session a parameter; leaving out the second loop of unify_params (no
+test fails without it: 10.12, decision 19 says why it stays); a new
+variable made only to lower the polymorphic node; a sort that
+allocates; growing Frame, UsedVar or CoreTypeRow; a HashMap; changing
+a bound, an expected line or a constant of r5a2_tests.rs; calling
+into src/types from src/tc.
+
+Gates, with their real output in the pull request body: cargo build
+and cargo test --lib tc:: for compiler-rust (the whole filter once,
+its output to a file; it takes twenty minutes or more); cargo clippy
+--manifest-path compiler-rust/Cargo.toml --all-targets -- -D warnings;
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps from compiler-rust (a
+public doc comment must not link a private item); CI green, with
+`Instruction count` unchanged: nothing of a default build calls your
+code, and say so plainly.
+
+One pull request against ocaml-to-rust-rewrite, titled "Checker
+rewrite R5a-2a: aliases, universal variables and the variables of an
+item". Push after every commit. If git push or gh answers HTTP 401:
+commit locally, end the turn and say exactly what is local and where;
+a new turn with a new token begins with the push.
+```
+
 ### 10.11 Corrections after the review of the first design turn
 
 The review read both turns of pull request 430 (two first passes and
@@ -12162,8 +12428,16 @@ decided or owed; each has a `State:` line.
    `end_def` leaves it raised, and `Graph::clear_instances` does not
    put it back. A decline while a speculation is open would meet the
    assertion of `clear_instances`.
-   `State:` owed to the design turn of R5a-3 (the level) and of R5a-2
-   (a speculation of `globalize` closed before a decline can leave).
+   `State:` owed to the design turn of R5a-3 (the level a group
+   raises). R5a-2's part is decided in the pull request "Checker
+   rewrite R5a design turn 2: R5a-2 built once" (10.12, decisions 16,
+   17 and 21): the one speculation of `globalize` is restored before
+   its decline leaves, and the test asserts a speculation depth of 0;
+   `transl_type` puts the level back on `Err` (its polymorphic arm
+   raises it) and `transl_type_scheme` gives its `begin_def` back;
+   `Checker::unexplained_failure`, which a clash outside a speculation
+   sets, is added to what the kernel's per-unit reset must clear
+   (still R5a-3's to name).
 5. *The oracle.* A decline of the new side cannot be expressed
    (`Verdict` has two answers); the `shape` line of the canonical text
    is neither compared nor named as cut; the list of what the generator
@@ -12198,3 +12472,423 @@ decided or owed; each has a `State:` line.
     ignored); the designer's runs of the two prototypes; the breaks the
     strengthened tests were seen to fail on (the second first pass
     read each against the second prototype).
+
+### 10.12 R5a-2 as designed
+
+The second design turn for R5a. It decides what 10.2 left open for
+slice R5a-2, cuts the slice in two, and builds the first half once.
+
+**What it rests on.** Read in OCaml, every line: compiler/ml/typetexp.ml
+63-136 (`narrow_unbound_lid_error`, `find_component`, `find_type` and
+the lookups beside it), 205-320 (the variable tables, `validate_name`,
+`transl_type_param`, `transl_type` through the variable arm), 321-428
+(arrow, tuple, constructor and alias arms), 545-588 (the polymorphic
+arm, the package arm, the extension arm), 677-756 (`make_fixed_univars`,
+`globalize_used_variables`, `transl_simple_type`,
+`transl_simple_type_delayed`, `transl_type_scheme`); compiler/ml/ctype.ml
+120-162 (the global level), 509-520 (`generalize`), 879-894 (`instance`,
+`instance_list`), 1333-1342 (`enforce_constraints`), 1384-1408
+(`occur_rec`), 1723-1776 (`deep_occur`), 2216-2247 (`unify1_var` and the
+first arms of `unify`), 2726-2733 (the outer `unify`), 2748-2767
+(`unify_var`). NOT read: `occur_univar`, `subst`, `update_level` and
+`unify2`/`unify3` in OCaml (their answers were taken from the kernel's
+functions, which ran); the object, variant and package arms of
+typetexp.ml (431-544, 572-586: they decline); compiler/ml/env.ml; the
+port of the alias and polymorphic arms in `src/types/typecore.rs`
+(today's checker was RUN on every program below instead: 10.12.6).
+Programs: the coordinator put the programs of 10.12.6 marked "OCaml" to
+the released OCaml-built compiler; this turn had no OCaml compiler and
+ran today's Rust checker on all of them
+(`r5a2_tests::old_checker_*`, four tests that run today).
+
+#### 10.12.1 Decisions
+
+13. **R5a-2 is cut in two.** R5a-2a: the alias arm, universal variables
+    and the polymorphic arm, `globalize`, `transl_simple_type`,
+    `transl_type_scheme`, `unify_params` with `enforce_constraints`.
+    Built once in this turn: the prototype changes 336 lines (314
+    added, 22 removed: `grep -c '^+'` and `grep -c '^-'` of the posted
+    diff, headers included), its tests are `src/tc/r5a2_tests.rs`, its
+    prompt is in 10.10. R5a-2b: a path of several components and a
+    type of another unit. On paper only (10.12.5): it needs a type of
+    another unit's segment as a row of the unit's own `TypeTable`,
+    which no function of the kernel makes today, and that was not
+    built or tried in this turn. Nothing of R5a-2a waits for it: until
+    R5a-2b a path of more than one component keeps declining
+    (`Declined::TypePath`), as R5a-1 has it.
+14. **The alias arm (typetexp.ml:394-428) is one frame with the
+    variable below the aliased type's result.** Beside the lines:
+
+    | OCaml | The new checker |
+    |---|---|
+    | 398: `List.assoc alias !(univars ())`, NO instance | `Annot::univar(name)`: the universal variable's node itself |
+    | 400: else `instance env (fst (Tbl.find alias !(used_variables ())))` | `TypeVars::used(name)`; a generic node is copied (`Checker::copy`), any other is itself. No node of the annotation being translated is generic there (below) |
+    | 409-411: else `let t = newvar ()`, entered in the used variables at `styp.ptyp_loc`, BEFORE `transl_type env policy st` | a variable without a name at the current level, `TypeVars::add_used(name, t, the ALIAS node's location)`, when the alias node is ENTERED |
+    | 402, 412: the aliased type | the frame's one child |
+    | 403, 413: `unify_var env t ty.ctyp_type`; `Unify` is `Alias_type_mismatch` at `styp.ptyp_loc` | `Checker::unify_var(t, ty)` when the frame is left; a clash is `Stop::Error` |
+    | 407: found branch answers `ty` | the aliased type's node |
+    | 417-426: new branch: `instance env t`, `px = Btype.proxy t`, a `Tvar None` or `Tunivar None` gets `Some alias`, logged; answers `t` | the instance (the node itself); its representative, when it is a variable without a name, is written with the alias's name by `Graph::write` (which logs inside a speculation; none is open); the answer is that node. `Btype.proxy` is the node itself for everything but an object and a variant, which decline. No `validate_name` |
+
+    *Levels.* `newvar` is at the current level, and so is every node
+    the aliased type makes; `unify_var` lowers the aliased type to the
+    variable's level (`update_level env t1.level t2`, ctype.ml:2758),
+    which is the same level unless the name was first used at a lower
+    one. *What `instance` copies:* nothing. A used variable's node is
+    generic only after a `generalize` reached it, and the one
+    `generalize` inside an annotation is the polymorphic arm's, over
+    its body; the alias arm takes its instance when its own frame is
+    left, before any enclosing binder is. The copy-if-generic test is
+    kept (one load) because R5b's expression walk holds used variables
+    across a generalization. *The name.* The alias's text is a string
+    of the parse tree (`Ptyp_alias` holds no `StrIdx`), so the arm
+    pays one `NameTable::intern` (one hash) an alias node; the `Name`
+    is kept on the value stack between entering and leaving, in a
+    slot above the variable, for a new alias only: so "new or found"
+    is the number of slots the frame holds (3 or 2) and `Frame` keeps
+    its 12 bytes. *The row.* The alias node's `CoreTypeRow::ty` is the
+    arm's answer. *The canonical text* prints the name as `'n:name`
+    (`(_ as 'a, 'a)` is `('0:a, '0:a)`).
+    Programs: 10.12.6, rows A1 to A10 and the clashes.
+15. **Who decides a self-alias: the kernel's `unify_var`, unchanged.**
+    Because the variable is entered first (409-411), `'b` inside
+    `array<'b> as 'b` IS the alias's variable, and `unify_var t
+    (array<t>)` takes `Tvar _, Tconstr _ when deep_occur t1 t2 ->
+    unify` (ctype.ml:2753), whose occurrence test refuses. The
+    kernel's `Checker::unify_var` (unify.rs) answers every program as
+    OCaml does: `array<'b> as 'b`, `(int, 'b) as 'b`, `('b => int) as
+    'b`, `option<'b> as 'b`, `array<array<'b>> as 'b` and `k<'b> as
+    'b` (an abstract `k`) are `Stop::Error`; `id<'b> as 'b` with `type
+    id<'a> = 'a` is a variable named `b`; `ph<'b> as 'b` with `type
+    ph<'a> = int` is a `ph` node whose argument is the node itself.
+    Tests: `a_self_alias_is_refused_as_in_ocaml`,
+    `a_phantom_self_alias_is_a_type_that_names_itself`; both passed
+    against the prototype with no change to the kernel.
+    *The type that names itself is HELD, not declined.* Seen on the
+    prototype: the test's canonical text ends on it (`&1(ph<@1>)`),
+    `Checker::generalize` ends (it stops at a generic node), and
+    `Checker::copy` gives one new node that names itself (the
+    forwarding row is written before the children are copied). NOT
+    tried: `Graph::capture` of such a type into a template and the
+    canonical text of a published segment; R5a-9, which publishes,
+    declines a scheme that names itself unless its design turn shows
+    both.
+    TODAY'S CHECKER DIFFERS from OCaml on every refused self-alias (it
+    accepts them) and on `id<'b> as 'b` (it prints `id<'a> => int`):
+    a branch of its own in its alias arm, being corrected by another
+    change. The tests follow OCaml and no test pins today's checker on
+    a self-alias.
+16. **A used variable whose globalization fails declines the unit**
+    (`Declined::PolyType`), where OCaml skips it silently
+    (typetexp.ml:711-717). The unification that fails is `unify env v
+    ty` of a new variable with the used variable's node: `Tvar _, _ ->
+    unify1_var` (ctype.ml:2244), which raises `Unify` from `occur`
+    (cannot: `v` is new), from `occur_univar env t2` (the node holds a
+    universal variable that is not bound inside it) or from
+    `update_level` (a type whose scope is above the global level:
+    none exists in R5a). The `with _` of 715 would also catch an
+    exception that is not `Unify`; by the lines read none is raised
+    there. So in R5a the skip is exactly "the used variable is, or
+    holds, a universal variable": `'a. ('a as 'b) => 'b`. OCaml
+    accepts that and can then leave the universal variable outside its
+    binder (`{"m": 'a. ('a as 'c) => int, "n": 'c}` prints `{"m": 'a.
+    'a => int, "n": 'a}`: the coordinator's program; today's checker
+    agrees, `OBJECT_PROGRAMS`). The new checker does not build that
+    type: a universal variable outside its binder is a node no
+    function of the kernel was designed for (`occur_univar`,
+    `enter_poly` and the template capture all assume the binder), and
+    the form is not written in the corpora (not counted: said, not
+    measured). Declining costs nothing on any other annotation: the
+    test is the `Err` of a unification the arm runs anyway. The
+    decline is taken with the speculation closed (decision 17).
+    `r5a2_tests::polymorphic_fields_agree_with_todays_checker` asserts
+    the decline for the one row of `FIELDS` that reaches it and that
+    `Graph::speculation_depth` is 0.
+17. **`globalize` is two loops over the used rows, no list between
+    them.** Decision 8 stands (the order of the names' bytes, by a
+    sort in place of `TypeVars::used`, skipped for one row or none).
+    - *The tables.* `type_variables` is `TypeVars::declared` with
+      `declared_heads` by `Name` (owner: the item; emptied by
+      `TypeVars::reset`, which is `reset_type_variables`, called by
+      `transl_type_scheme` here and by R5a-3 per declaration,
+      typedecl.ml:316, 420). `used_variables` is `TypeVars::used`
+      (emptied by `transl_simple_type` at entry, 738, and by
+      `globalize` at its end, 727). The global level is
+      `TypeVars::global_level`, `level + 1` at the reset
+      (`reset_global_level`, ctype.ml:157). `narrow` and `widen`
+      (typetexp.ml:218-222) are R5b's: they save and restore
+      `global_level` and `declared`, and nothing of R5a calls them.
+    - *First loop* (709-725), a row: a new variable `v` at the global
+      level; `Graph::speculate`; `Checker::unify(v, ty)`; on `Err`
+      `Checker::restore` and the decline of decision 16; on `Ok`
+      `Graph::keep`. The speculation is OCaml's snapshot; it is also
+      what keeps `Checker::unexplained_failure` clear (a failed
+      unification outside a speculation sets it, unify.rs) and what
+      10.11 item 4 asks: no speculation is open when the decline
+      leaves. Then the name is looked up in `declared`: found, nothing
+      more; not found under `fixed` with the node still a variable,
+      `Stop::Error` (`Unbound_type_variable`, 721-722, tested AFTER
+      the unification as in OCaml: a name an alias bound to a type is
+      no error); else a second new variable at the global level is
+      entered in `declared`.
+    - *Second loop* (728-733), the rows from the last to the first
+      (`r` is consed in the first loop's order and iterated from its
+      head): `Checker::unify(ty, the declared variable of the name)`;
+      `Err` is `Stop::Error` (`Type_mismatch`). OCaml unifies `v`, not
+      `ty`; after the first loop they are one node, and `unify` starts
+      from the representatives, so the pair `(loc, v, v2)` need not be
+      kept: `ty` is in the row and `v2` is one load by the name. The
+      ORDER is kept as OCaml's because it can show: two used names
+      that are one node (`'a as 'b`) unified with two declared
+      parameters of different names leave one variable whose name
+      depends on which pair is unified first.
+    - *`transl_simple_type_delayed`* (744-749) runs the first loop and
+      returns the second as a closure; its callers are the expression
+      walk (typecore.ml:1423, 1863, 3571). R5a-2 builds NOTHING of
+      it. R5b's design turn splits `globalize` at the line between
+      the loops and decides where the rows wait: an annotation
+      translated between the two halves empties `used`, so the delayed
+      half needs its own rows there.
+    - *`make_fixed_univars`* (677-703) writes only variant nodes whose
+      row ends in a universal variable; an annotation with a variant
+      declines, so R5a calls nothing for it. R6b adds it.
+18. **Universal variables live in `TypeVars::univars`, found through
+    `TypeVars::univar_heads`.** One `UsedVar` (12 bytes) per variable
+    of a binder that is open, innermost last; its `loc` field holds
+    the head it replaced (a universal variable has no location that
+    anything reads). `List.assoc name !univars` (308, 398) is the
+    innermost binder's first variable of that name: the heads of a
+    binder are written from its LAST variable to its first, and put
+    back from the first to the last when the binder is left. The list
+    is empty outside a binder, and `Annot::univar` tests that first:
+    an annotation without a binder pays that one branch at a variable
+    and at an alias, nothing else. A scan of the list would cost the
+    open variables at every use.
+    The polymorphic arm (545-571), beside the lines:
+
+    | OCaml | The new checker |
+    |---|---|
+    | 547-548: `begin_def ()`; a `newvar ~name ()` a variable (named through `validate_name`) | `Graph::begin_def`; a variable a name at the new level, a row of `univars` each; then the heads |
+    | 550-553: the body with the list extended; the list put back | the frame's one child; the heads put back, the rows kept until the binder is closed |
+    | 554-555: `end_def ()`; `generalize ty` | `Graph::end_def`; `Checker::generalize(body)`: it stops at a node at or below the current level and at a generic node, which is OCaml's test (ctype.ml:511) |
+    | 556-567: per variable of the list, in order: `v = Btype.proxy ty1`; `if deep_occur v ty`: a generic `Tvar` becomes `Tunivar name` and joins the list, anything else is `Cannot_quantify` at `styp.ptyp_loc`; a variable that does not occur is dropped | ONE walk of the body that marks every node it reaches (`Checker::marks`, a new generation; `Graph::work` as the stack), then per variable one load of its representative's mark. A marked generic variable is rewritten in place to a universal variable (`TUPLE \| EXTENDED`, a row of `Extras::univar` with its name, level generic) and its handle pushed after the body's; marked and anything else is `Stop::Error`; not marked is skipped |
+    | 569: `Btype.newgenty (Tpoly (ty, List.rev ty_list))`: the list in the binder's order | one extended node, descriptor `Poly`, generic: slot 0 the body, then the bound variables in the binder's order |
+    | 570: `unify_var env (newvar ()) ty'` | `Checker::lower(poly, the current level)`: decision 5's argument (a new variable that nothing holds is an occurrence test that cannot find it, `update_level` and a link nobody reads) |
+
+    *Why 570 is there.* `ty'` and its body are generic after 555 and
+    569. The annotation around it is not: a node of it that held a
+    generic child would have that child COPIED by the next `instance`
+    that reaches it and skipped by the enclosing `generalize`. The
+    unification with a new variable is `update_level env
+    !current_level ty'`: the whole polymorphic type comes down to the
+    level of the annotation around it, the universal variables with
+    it. Seen: `a_polymorphic_type_binds_the_variables_that_occur`
+    (node, body and bound variable at level 1; the prototype first
+    lowered to the binder's own level and failed there).
+    *`deep_occur` and its cost.* OCaml's is a walk without marks of at
+    most 256 nodes, then, when that did not decide, a walk that MARKS
+    every node (`ty.level <- pivot_level - ty.level`, ctype.ml:1758-
+    1772: a mark that stays for the walk, taken off by `unmark_type`;
+    not a path), once per variable of the list: variables × nodes of
+    the body at worst. The one walk here marks the same set (every
+    node reachable from the body, rows and objects included: `Graph::
+    children` takes every slot of an extended node) and answers every
+    variable from it: nodes of the body + variables. Nothing is
+    bounded by number. Who else is on the two structures: `marks` and
+    `work` are scratch of kernel walks that have returned
+    (`generalize` before, `lower` after); the translation's own two
+    stacks are `AnnotState`'s; no copy session is open across a step
+    of the translation (`instance_list` opens and drains its own).
+    *`Cannot_quantify`*: the variable is bound to a type (`'a. (int
+    as 'a) => int`: OCaml, "it is not a variable"), is one node with
+    an earlier variable of the list that is already universal (`'a
+    'b. ('a as 'b) => int`), or is not generic because it was unified
+    with a node of a lower level.
+    *What reaches the arm.* A polymorphic type stands in an object
+    field (declined in R5a) and a record field (R5a-4). `external v:
+    'a. 'a => 'a = "v"` is refused by today's checker (observed) and
+    a binder inside a binder is refused too (`type r = {m: 'a. ('b.
+    'b => 'a) => 'a}`, observed). So the tests reach the arm through
+    the parse tree of a record field: `type r = {m: <annotation>}` is
+    parsed and the field's node is translated
+    (`r5a2_tests::parse_field`); the expected line is the label line
+    of today's checker for that declaration. A binder inside a binder
+    is reached by NO test: said in the pull request.
+19. **`unify_params` always calls `unify_var`, and
+    `enforce_constraints` is kept as written.** `unify_param`
+    (typetexp.ml:374-379) is `unify` only for a manifest that is not
+    generic. Only a stub of a recursive group has one (decision 6),
+    and a stub's parameters are distinct `newgenvar ()`, so its row
+    has `PLAIN_PARAMS` (10.11 item 2) and never reaches
+    `unify_params`. Then 387-389: `enforce_constraints` is `subst` of
+    the declared parameters against the arguments with a new body
+    (ctype.ml:1333-1342), which is a SECOND instance of the
+    parameters unified with the arguments. After the first loop
+    succeeded the second cannot fail, by this argument: the arguments
+    are by then instances of the parameters' pattern, and a fresh
+    instance of a pattern unifies with any instance of it. That
+    argument was NOT put to OCaml as a program (a program would have
+    to show `Type_mismatch` at the whole constructor's location, 389,
+    and none was found), so the slice builds the second loop as OCaml
+    has it: two copy sessions a constructor of a type without
+    `PLAIN_PARAMS`, nothing for any other type. No test fails when the
+    second loop is dropped (the table of wrong bodies says so); open
+    question 2.
+    The copy is ONE session over all the parameters (`instance_list`,
+    ctype.ml:891-894): `Graph::copy_begin`, a `copy_ref` a parameter,
+    `copy_drain`, then the pass `Checker::copy` runs after its own
+    session (`link_memorized` when a memo is live or the graph has a
+    descriptor row). The kernel has no function for a session of
+    several roots outside `rows.rs`; the slice writes it as a private
+    helper from those parts and changes no kernel body.
+    Programs: decision 5's six, and 10.12.6 rows N1 to N8.
+20. **`Policy::Univars` has no caller.** `rg -n 'Univars' compiler/ml`
+    prints the type (typetexp.ml:278) and four tests of the policy
+    (298, 313, 540, 658); nothing passes it. `transl_type` keeps
+    answering `Declined::PolyType` for it, as R5a-1 built it; a
+    later slice deletes the variant when it deletes the last test of
+    it.
+21. **What an error leaves.** `transl_type` on `Err` empties its two
+    stacks (R5a-1) and, from R5a-2 on, puts the graph's level back to
+    what it was at entry (the polymorphic arm raised it) and empties
+    the universal variables with their heads. `transl_type_scheme`
+    gives its own `begin_def` back on `Err`. `globalize` leaves no
+    speculation open. What stays is what decision 1 lists (nodes,
+    rows, names) and, for a clash that is `Stop::Error` (an alias, a
+    parameter, the second loop of `globalize`),
+    `Checker::unexplained_failure`, set by a unification that failed
+    outside a speculation: it belongs to "the memos and scratch
+    tables of `Checker`" row of decision 1's table, emptied by the
+    kernel's per-unit reset that R5a-3's design turn names.
+    Tests: `an_error_inside_a_binder_leaves_no_binder`,
+    `a_scheme_is_generalized` (its last assertion).
+
+#### 10.12.2 Skeleton changes, each with its reason
+
+| Change | Reason |
+|---|---|
+| `TypeVars::reset(&mut self)` is `reset(&mut self, level: u32)` | `reset_type_variables` sets the global level from the current level (`reset_global_level`, ctype.ml:157), and `TypeVars` holds no graph |
+| new field `TypeVars::global_level` | `new_global_var` (ctype.ml:213); the first skeleton had nowhere to keep it |
+| new field `TypeVars::univar_heads`; the doc of `univars` says what a row's `loc` holds | decision 18: a lookup by index, not a scan |
+| new functions `Annot::univar`, `Annot::declared`, `Annot::add_declared`, bodies `todo!("R5a-2")`, placed after `transl_type_scheme` | the lookups `globalize` and the two arms need; `declared` and `add_declared` are also what R5a-3's `make_params` calls (`transl_type_param`, typetexp.ml:250-254) |
+| doc of `unify_params` | decision 19: always `unify_var`; the second copy session of `enforce_constraints`; who makes the node; the instances on the value stack; the stated cost |
+| doc of `globalize` | decisions 16 and 17: the decline, the two loops, no pending list; the stated cost says what a comparison of the sort costs |
+| doc of `transl_simple_type`, of `transl_type_scheme` | `make_fixed_univars` named as nothing before R6b; the level on `Err` |
+
+Not changed, though R5a-2a changes what they do: the doc comment of
+`Annot::transl_type` and its body's helpers are R5a-1's lines while
+R5a-1 is being built; the prompt of R5a-2a says which sentences of it
+the builder rewrites.
+
+#### 10.12.3 Cost
+
+| Operation | Steps | An annotation without it pays |
+|---|---|---|
+| an alias node | 1 (the node entered), one `NameTable::intern`, one `Checker::unify_var` (a new variable against a node without a child: no walk); measured 7 an element for `int as 'v<i>` in a tuple, 4 a level for aliases nested around one type | nothing: the arm is not entered |
+| a use of an alias's name | 1 and one link followed (measured 2) | nothing |
+| a variable or an alias inside or outside a binder | the test `univars.is_empty()` | that one branch |
+| a binder of u variables over a body of n nodes | 1 a variable entered, n for `generalize`, n for the one marking walk, 1 a variable to bind, n for the last lowering; measured 7 a variable for `'v0 .. . ('v0, ..)` | nothing |
+| `globalize` of v used variables | v log v comparisons of names for v > 1 (no step: a comparison is not a node), 1 a variable in each loop, two unifications of variables; measured 6 a variable with the translation | 2 loops of 0 or 1 row; no sort |
+| `unify_params` of a parameters | 2 copy sessions of the parameters, 1 a parameter in each loop, the unifications; measured 14 a parameter with the 4 of its argument `int` | nothing: one bit of the `TypeInfo` row decides (decision 5) |
+| `TypeVars::reset` | 1 a declared, used or universal variable of the item | 0 |
+
+"Measured" is the step count of the test of that name in
+`r5a2_tests.rs` on the prototype at 10,000 elements, divided by 10,000.
+No hash map; the one new hash is the alias's `intern`. No allocation a
+node: the value stack holds the alias's variable and name and the
+instances of `unify_params`. No new struct or enum: `UsedVar` and
+`Frame` keep their sizes (`walk::typetexp::tests::sizes`).
+
+#### 10.12.4 What the tests of R5a-1 pin that R5a-2a removes
+
+`r5a_tests::a_type_without_plain_parameters_is_declined` asserts
+`Declined::NotBuilt` for a type without `PLAIN_PARAMS`, and the row
+`("int as 'a", Declined::AliasType)` of `r5a_tests::DECLINED` asserts
+the alias decline. Both are R5a-1's end state and both end with
+R5a-2a: its builder deletes the first test (its successor is
+`r5a2_tests::parameters_without_plain_params_agree_with_todays_checker`)
+and that one row. With both prototypes applied these are the only two
+failures of `--lib tc::r5a -- --include-ignored` (47 passed, 2 failed).
+
+#### 10.12.5 R5a-2b on paper: paths and types of other units
+
+Read for it: typetexp.ml 63-107; `Scopes::lookup_path`, `PathError`
+and `ModuleShape` in `src/tc/names.rs`; the signatures (not the body)
+of `TypeTable::from_segment`, `Scopes::item`, `Scopes::import_table`.
+What is decided, and what is not.
+
+- *How `find_type` reaches the type.* `Env.lookup_type` of a path of
+  several components is `Scopes::lookup_path(Namespace::Type, path,
+  modules, source)`: 1 step a component, by index all the way (the
+  first component a binder or a unit by `Name`, each later one a
+  `Scopes::search` in the module's member table). Its answer is a
+  `Resolved`: a binder (a type of this unit inside a module of this
+  unit: R5b's, no module exists in R5a), or an import (a row of
+  `Scopes::imported_members`, which names the segment and the export
+  item: `Scopes::item`). Then `Scopes::use_modules` for the modules on
+  the way, `Scopes::use_found` at `lid.loc` for the deprecation
+  warning (`check_deprecated`, 105-106) and the use mark of an import
+  (`Scopes::read_item`).
+- *The unbound cases* (`narrow_unbound_lid_error`, 63-85, all at
+  `lid.loc`), from `PathError`: `UnboundModule` at a component is
+  `Unbound_module` of the path up to it; `Functor` is
+  `Access_functor_as_structure`; `Unbound` at the last is
+  `Unbound_type_constructor`; `Cannot_scrape_alias` (an alias to a
+  module that cannot be loaded) and
+  `Illegal_reference_to_recursive_module` have no `PathErrorKind`:
+  R5a-2b's design turn reads how `module_shape` answers them. All are
+  `Stop::Error`; `Unsupported` is `Declined::TypePath`.
+- *When the `DeclRow` slot and the `TypeInfo` row are written.* When
+  an annotation first names the type (10.1): a dense table by import
+  row gives the type index or none; the first time, a row is pushed
+  on `TypeTable::rows` and a `NO_DECL` slot on `Decls::rows`; after
+  that one load.
+- *NOT decided: what the row holds.* `TypeTable::from_segment` makes
+  a whole table from ONE segment, with that segment's own type
+  indices and template pools. A unit that names types of two other
+  units needs their rows in one table: the manifest's template of
+  another segment instantiated into this unit's graph with its type
+  indices translated, and the same for a type the manifest names in
+  turn. Which of these R4 or R3 already answer was not read. This is
+  the part R5a-2b's design turn builds first; until it does, R5a-2b
+  cannot be given a line count.
+- *What declines in R5a-2b:* a module that is abstract or a functor
+  application on the way (`Unsupported`), a type of another unit with
+  a constraint (its parameter nodes would have to be instantiated
+  from the segment into `AnnotState::params`), and whatever the
+  design turn finds it cannot translate.
+
+#### 10.12.6 The programs
+
+"OCaml" is the released OCaml-built compiler, each file alone, run by
+the coordinator; "today" is today's Rust checker, run by the tests
+`r5a2_tests::old_checker_*` on the head of this turn. Where only
+"today" is given the OCaml answer was not known to this turn and the
+program is listed in the pull request for the reviewer.
+
+| # | Program | OCaml | Today |
+|---|---|---|---|
+| A1 | `external f: (array<'a> as 'b, 'b) => 'a = "f"` | `(array<'a>, array<'a>) => 'a` | the same type |
+| A2 | `('a, int as 'a, string as 'a) => int` | refused at 1:29-40, "This alias is bound to type string but is used as an instance of type int" | refused |
+| A3 | `(array<'b> as 'b) => int` | refused at 1:14-28, "This alias is bound to type array<'a> but is used as an instance of type 'a", "The type variable 'a occurs inside array<'a>" | ACCEPTED: differs |
+| A4 | the same through a tuple, an arrow, an option, a record type | refused | ACCEPTED: differs |
+| A5 | `type id<'a> = 'a`, `(id<'b> as 'b) => int` | accepted, `'a => int` | accepted, `id<'a> => int`: differs |
+| A6 | `type p<'a> = int`, `(p<'b> as 'b) => int` | accepted, `(p<'a> as 'a) => int` | accepted, `p<'a> => int`: differs |
+| A7 | `(_ as '\"1a", '\"1a") => int` | the proxy is named `1a` | the same |
+| A8 | `(int as 'a, 'a) => 'a`, `('a, int as 'a) => 'a`, `('a as 'b, 'b) => 'a`, `(('a as 'b) as 'c, 'c) => 'b`, `((int, 'a) as 'b, 'b) => 'a`, `(int as 'a, string as 'b, ('a, 'b)) => int`, `(k<_> as 'a, p<'a, 'a>) => int`, `(_ as 'a, 'a) => int` | not known | the lines of `r5a2_tests::ALIASES` |
+| A9 | `(int as 'a, string as 'a) => int` | not known | refused |
+| A10 | `type k<'a>`, `(k<'b> as 'b) => int` | not known; by ctype.ml:2753 refused | ACCEPTED |
+| P1 | `external f: {"m": 'a. ('a as 'b) => 'b} => int = "f"` | accepted, `{"m": 'a. 'a => 'a} => int` | the same |
+| P2 | `{"m": 'a. ('a as 'c) => int, "n": 'c} => int` | accepted, `{"m": 'a. 'a => int, "n": 'a} => int` | the same |
+| P3 | `{"m": 'a. (int as 'a) => int} => int` | refused at 1:19-40, "The universal type variable 'a cannot be generalized: it is not a variable." | refused |
+| P4 | `{"m": 'a 'b. 'a => int} => int` | `'a. 'a => int` | the same |
+| P5 | `('a, {"m": 'a. 'a => 'a}) => 'a` | `('b, {"m": 'a. 'a => 'a}) => 'b` | the same |
+| P6 | `type t = {m: 'a. ('a as 'b) => 'b}` | accepted | accepted |
+| P7 | `type r = {m: <f>}` for the twelve `<f>` of `r5a2_tests::FIELDS` (seven accepted, five refused) | not known beyond P3, P4, P6 as record fields | the lines of `FIELDS` |
+| G1 | `type t = {x: ('b, 'a)}` | refused at 1:20, "Unbound type parameter 'a" | refused |
+| G2 | `type t = A(('zz, 'b, 'a))` | refused at 1:23, `'a` | refused |
+| G3 | `external f: ('a, 'a) => 'b = "f"`, `f(1, 2)`, `f("a", "b")` | both type | both type |
+| G4 | `type t<'a> = {x: int as 'a}` | not known | accepted, the parameter prints `int` |
+| G5 | `type t<'a> = {x: int as 'a, y: string as 'a}` | not known; by typetexp.ml:733 `Type_mismatch` | refused |
+| G6 | `type t<'a> = {x: int as 'a, y: int as 'a}`; `type t = {x: (int as 'c, 'c)}` | not known | accepted |
+| N1 | decision 5's six programs | 10.2 | agree |
+| N2 | `sh<'x, array<'v>>`, `(sh<'x, 'y>, 'x) => 'y`, `cl<list<int>>`, `cl<'x> => 'x`, `cl<_>` with `type sh<'a, 'b> = int constraint 'a = 'b` and `type cl<'a> = 'b constraint 'a = list<'b>` | not known | the lines of `r5a2_tests::PARAMETERS` (`(sh<'x, 'y>, 'x) => 'y` is one variable named `y`) |
