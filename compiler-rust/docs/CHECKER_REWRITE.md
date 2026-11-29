@@ -11411,7 +11411,22 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    itself. The kernel has that form for an equation (a `NEWTYPE` row
    whose manifest body is a node). R5a-3 decides, with the kernel's
    reader of 8.9 in front of it, whether the stub reuses that arm or
-   `Decls::stubs` is read by a new arm; it is an open question (10.8,
+   `Decls::stubs` is read by a new arm. *What `enter_type` enters,
+   as read (typedecl.ml:67-103):* nothing for a nonrecursive group
+   (after `Nonrec_gadt` at a constructor with a result type, 75),
+   except a `#row` name; else an ABSTRACT declaration with parameters
+   `Btype.newgenvar ()` (generic, pairwise distinct: the stub's row
+   has `PLAIN_PARAMS`, decision 5), `type_manifest = Some
+   (Ctype.newvar ())`, a NEW variable that is not generic, only when
+   the source has a manifest, `type_private` as written, variance
+   `Variance.full`, not immediate, `Boxed`, `Unstated`, the
+   declaration's attributes; added with `Env.add_type ~check:true`
+   (101), which arms the unused warning. *What `update_type` does
+   with it (105-119):* step 8 of 10.3. So a use of a stub inside the
+   group is unified, parameter by parameter, with distinct new
+   variables, and its expansion while the group is translated is the
+   stub's variable; after step 8 that variable is linked to a
+   constructor node of the type itself; it is an open question (10.8,
    question 2) and no slice before R5a-3 reads a stub: R5a-1 and R5a-2
    decline a use of a type whose row has no final form
    (`Declined::NotBuilt` until R5a-3).
@@ -11511,7 +11526,7 @@ annotation node (N).
 | 5 | `transl_declaration` each, in order, under the declaration's warning scope (1548-1555) | `Decls::translate`: parameters (`Repeated_parameter`), constraints, the kind's members, the manifest | `DeclRow`, `MemberRow`, nodes | 1 D + 2 M + N |
 | 6 | inline record types gathered; dummy constructor arguments of spreads (1556-1572) | declined (`InlineRecord`, `VariantSpread`) | | 0 |
 | 7 | `check_duplicates` (1575); `resolve_shapes` (1578); `Env.add_type ~check:true` each, last first (1580-1584) | `Decls::duplicates` over the group's members with a dense mark by `Name`; the group's binders bound (nonrecursive) | `MemberRow` | 1 M |
-| 8 | `update_type` each, recursive only (1586-1592) | `Decls::close_stubs`: unify each stub's variable with the declaration's manifest | stubs | 1 D |
+| 8 | `update_type` each, recursive only (1588-1593; 105-119): for a stub that has a manifest variable `ty`, unify `newconstr path (a new variable a parameter)` with `ty`, in the FINAL environment. It does NOT unify the stub's variable with the declaration's manifest: the variable becomes a constructor node of the type itself, which expands in the final environment | `Decls::close_stubs`: per stub with a variable, one constructor node of the declaration's type index over new variables at the current level, unified with the stub's variable, after the final rows of step 7 are in the table (corrected in the second turn) | stubs | 1 D + arity |
 | 9 | `end_def`; `generalize_decl` each (1594-1595) | `end_def`; `generalize` of parameters, member types, manifest; then `Decls::install` captures the templates | all | N |
 | 10 | `check_well_founded_manifest` each; `check_well_founded_decl` each; `check_abbrev_recursion` each (1597-1614) | R5a-6, the three loops in this order | nodes | N |
 | 11 | `closed_type_decl` each (1616-1623) | R5a-6 | nodes | N |

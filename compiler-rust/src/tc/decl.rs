@@ -188,8 +188,15 @@ impl Decls {
     }
 
     /// Step 8: `update_type` of each stub (compiler/ml/typedecl.ml:
-    /// 105-119, 1586-1592). 1 step a declaration plus the unifications.
-    /// (R5a-3)
+    /// 105-119, called at 1588-1593, recursive groups only), after the
+    /// group's final rows are in the table: for a row of
+    /// [`Decls::stubs`] that holds a variable, one constructor node of
+    /// the declaration's type index over `arity` new variables at the
+    /// current level (`Ctype.newconstr path params`, 111-118), unified
+    /// with the stub's variable. It does not touch the declaration's
+    /// manifest. A clash is `Stop::Error` (`Type_clash`, at
+    /// `ptype_loc`; OCaml's comment at 112-117 holds it dead). 1 step a
+    /// declaration and 1 a parameter, plus the unifications. (R5a-3)
     pub fn close_stubs(&mut self, c: &mut Checker) -> Result<(), Stop> {
         todo!("R5a-3")
     }
