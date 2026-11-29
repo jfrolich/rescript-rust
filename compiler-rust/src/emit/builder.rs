@@ -1976,6 +1976,52 @@ impl<'a> Builder<'a> {
         *slot = body;
     }
 
+    /// The statement `statement`, taken out of a list in flight, is the
+    /// caller's own (the lowering's `JsStmt::own`): it may be taken apart
+    /// or dropped, and what is made of it goes back with
+    /// [`Builder::set_body_adopting`]. The builder moved the statement out
+    /// of the pool when it was taken ([`Builder::take`]) and no node
+    /// names it, so nothing is done: the function is the place the
+    /// lowering's call lands, and says so. O(1); counts no step. (Named
+    /// `own_statement`: `Builder::own` is the reader of a statement's own
+    /// expression.)
+    pub fn own_statement(&mut self, statement: &mut S<'a>) {
+        debug_assert_eq!(self.rows[statement.stmt.node_id().index()], statement.row, "a statement in hand has the row of its node");
+    }
+
+    /// [`Builder::set_body`] for a list the caller changed (the
+    /// lowering's `JsStmt::set_body_adopting`): the statements of `list`
+    /// are those [`Builder::take_body`] gave that the caller put back and
+    /// statements made since, in any number. The row of `statement` gains
+    /// the `HAS_FUN`, `SEAL` and `HAS_GLOBAL` of the statements put back,
+    /// in the handle and in the table, and loses no flag: a flag of a
+    /// statement says "may hold", so a list that lost its last function
+    /// literal leaves a flag a descent follows and finds nothing under.
+    /// One step, and one step, one move of 24 bytes and one flag read per
+    /// statement; one store of the row. The node's vector grows in the
+    /// arena when the list is longer than the one taken. Panics as
+    /// [`Builder::set_body`] does.
+    pub fn set_body_adopting(&mut self, statement: &mut S<'a>, index: usize, list: List) {
+        let start = list.start as usize;
+        let mut flags = 0;
+        for slot in &self.pool[start..start + list.len()] {
+            flags |= slot.as_ref().expect("a statement taken twice").row.flags;
+        }
+        self.set_body(statement, index, list);
+        statement.row.flags |= flags & INHERITED;
+        self.rows[statement.stmt.node_id().index()] = statement.row;
+    }
+
+    /// [`Builder::set_literal_body`] for a list the caller changed (the
+    /// lowering's `JsStmt::set_literal_body_adopting`). The row of a
+    /// function literal has none of its body's flags
+    /// ([`Builder::function`]), so there is nothing to bring up to date:
+    /// the list is stored as [`Builder::set_literal_body`] stores it. One
+    /// step; O(1). Panics as it does.
+    pub fn set_literal_body_adopting(&mut self, header: u32, body: List) {
+        self.set_literal_body(header, body);
+    }
+
     /// The expression of the statement `stmt` itself, as apart from the
     /// statements of its lists: the value of an expression statement, a
     /// `return`, a `throw` and a declaration that has one; the test of an

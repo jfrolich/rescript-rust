@@ -1542,6 +1542,155 @@ mod replay {
         assert_eq!(reads[1], 10 * reads[0]);
     }
 
+    /// A statement taken out of a list a block still holds keeps the
+    /// block as its owner and cannot be released; once owned it is
+    /// detached, costs no step, and is released like any statement in
+    /// flight. A statement that has no owner stays as it is.
+    #[test]
+    fn a_statement_taken_out_of_a_list_is_released_once_it_is_owned() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let mut b = block(&mut r, &mut u, 3);
+        let before = listed(&u, &b, 0);
+        let list = r.body(&mut u.b, &mut b, 0);
+        let taken: Vec<S> = (0..3).map(|at| r.take_at(&mut u.b, list, at)).collect();
+        let [first, mut second, third] = <[S; 3]>::try_from(taken).expect("three statements");
+        assert_eq!(u.b.parents[second.0.index()], Some(b.0));
+        let steps = r.steps();
+        r.own(&mut u.b, &mut second);
+        assert_eq!(r.steps(), steps, "owning counts no step");
+        assert_eq!(u.b.parents[second.0.index()], None);
+        assert_eq!(r.stmt_id(&u.b, &second), before[1]);
+        // Owned twice, and a statement a constructor made: nothing to do.
+        r.own(&mut u.b, &mut second);
+        let x = r.var(&mut u.b, u.x);
+        let mut made = r.exp(&mut u.b, x);
+        r.own(&mut u.b, &mut made);
+        assert_eq!(u.b.parents[made.0.index()], None);
+        r.release_stmt(&mut u.b, second);
+        // The others are the block's still, and the list goes back with
+        // the statement made in place of the one released.
+        let rebuilt = r.list(&mut u.b, 3, [first, made, third].into_iter());
+        r.set_body_adopting(&mut u.b, &mut b, 0, rebuilt);
+        let after = listed(&u, &b, 0);
+        assert_eq!((after[0], after[2]), (before[0], before[2]));
+        assert_ne!(after[1], before[1]);
+    }
+
+    /// `callee();` over the variable `f`: a statement with an effect.
+    fn effect(r: &mut Rows, u: &mut Unit) -> S {
+        let callee = r.var(&mut u.b, u.f);
+        let value = call(r, u, callee, Vec::new());
+        r.exp(&mut u.b, value)
+    }
+
+    /// A list the caller changed is put back: the statements made since
+    /// it was taken get the block as their owner, those put back keep it,
+    /// and the block's facts are computed again (two pure statements made
+    /// a pure block; a call among them makes it one with an effect).
+    #[test]
+    fn a_changed_list_is_put_back_and_its_block_adopts_and_is_repaired() {
+        use crate::bir::NodeFlags;
+        let mut u = unit();
+        let mut r = Rows::default();
+        let mut b = block(&mut r, &mut u, 2);
+        assert!(u.b.node(b.0).flags().contains(NodeFlags::PURE));
+        // As the replay finds a unit: its construction finished, so the
+        // arena keeps the use counts and the validation reads them.
+        u.b.finish_bulk(b.0);
+        u.b.validate(Some(b.0)).expect("the block as built");
+        let list = r.body(&mut u.b, &mut b, 0);
+        let (first, mut second) = (r.take_at(&mut u.b, list, 0), r.take_at(&mut u.b, list, 1));
+        r.own(&mut u.b, &mut second);
+        r.release_stmt(&mut u.b, second);
+        let (called, last) = (effect(&mut r, &mut u), {
+            let x = r.var(&mut u.b, u.x);
+            r.exp(&mut u.b, x)
+        });
+        let expected = [first.0.0, called.0.0, last.0.0];
+        let rebuilt = r.list(&mut u.b, 3, [first, called, last].into_iter());
+        let steps = r.steps();
+        r.set_body_adopting(&mut u.b, &mut b, 0, rebuilt);
+        // One step, and one for each of the two statements adopted.
+        assert_eq!(r.steps() - steps, 1 + 2);
+        assert_eq!(listed(&u, &b, 0), expected);
+        for id in expected {
+            assert_eq!(u.b.parents[id as usize], Some(b.0));
+        }
+        assert!(!u.b.node(b.0).flags().contains(NodeFlags::PURE));
+        u.b.validate(Some(b.0)).expect("the block with its changed list");
+        assert_eq!((r.stmt_kind(&u.b, &b), r.bodies(&u.b, &b)), (Kind::Block, 1));
+    }
+
+    /// The changed body of a function literal is put back by its header,
+    /// its block adopting as a statement's list does.
+    #[test]
+    fn the_changed_body_of_a_function_literal_is_put_back_by_its_header() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        use crate::bir::NodeFlags;
+        let (declaration, header) = literal(&mut r, &mut u, 2);
+        let body = Rows::literal_block(&u.b, header);
+        assert!(u.b.node(body).flags().contains(NodeFlags::PURE));
+        // As the replay finds a unit: its construction finished, so the
+        // validation reads the facts and the use counts.
+        u.b.finish_bulk(declaration.0);
+        u.b.validate(Some(declaration.0)).expect("the literal as built");
+        let list = r.literal_body(&mut u.b, header);
+        let (first, mut second) = (r.take_at(&mut u.b, list, 0), r.take_at(&mut u.b, list, 1));
+        r.own(&mut u.b, &mut second);
+        r.release_stmt(&mut u.b, second);
+        // `x();`: a statement with an effect over the variable the body
+        // reads already (an adoption computes no capture).
+        let callee = r.var(&mut u.b, u.x);
+        let value = call(&mut r, &mut u, callee, Vec::new());
+        let called = r.exp(&mut u.b, value);
+        let expected = vec![first.0.0, called.0.0];
+        let rebuilt = r.list(&mut u.b, 2, [first, called].into_iter());
+        let steps = r.steps();
+        r.set_literal_body_adopting(&mut u.b, header, rebuilt);
+        assert_eq!(r.steps() - steps, 1 + 1);
+        assert_eq!(body_of(&u, header), expected);
+        assert_eq!(u.b.parents[expected[1] as usize], Some(body));
+        // The body's facts are computed again: two pure statements made a
+        // pure body, a call among them makes it one with an effect.
+        assert!(!u.b.node(body).flags().contains(NodeFlags::PURE));
+        u.b.validate(Some(declaration.0)).expect("the literal with its changed body");
+    }
+
+    /// A changed list put back costs one step a statement adopted, ten
+    /// times as many at ten times the width, and allocates nothing: every
+    /// statement of the list was made since the list was taken.
+    #[test]
+    fn a_changed_list_put_back_costs_one_step_a_statement_at_any_width() {
+        let mut steps = Vec::new();
+        for width in [1_000u32, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let mut b = block(&mut r, &mut u, width);
+            let list = r.body(&mut u.b, &mut b, 0);
+            for at in 0..width {
+                let mut taken = r.take_at(&mut u.b, list, at);
+                r.own(&mut u.b, &mut taken);
+                r.release_stmt(&mut u.b, taken);
+            }
+            let made: Vec<S> = (0..width)
+                .map(|_| {
+                    let x = r.var(&mut u.b, u.x);
+                    r.exp(&mut u.b, x)
+                })
+                .collect();
+            let rebuilt = r.list(&mut u.b, width, made.into_iter());
+            let before = r.steps();
+            let allocations = allocation_counter::measure(|| r.set_body_adopting(&mut u.b, &mut b, 0, rebuilt));
+            assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            steps.push(r.steps() - before);
+            assert_eq!(r.block_len(&u.b, &b), width);
+        }
+        assert!(steps[0] >= 1_000, "{steps:?}");
+        assert!(steps[1] <= 11 * steps[0], "{steps:?}");
+    }
+
     /// The two implementations of the lowering's interface, given the
     /// same statement, find the same things: each test builds one form on
     /// rows and through the builder (`emit::builder`) and compares what
@@ -1601,6 +1750,31 @@ mod replay {
         }
 
         const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
+
+        /// What each statement of `list` holds on rows, as the flags the
+        /// builder keeps for it (`HAS_FUN`, `HAS_GLOBAL`): what a descent
+        /// of the statement finds. The statements are taken and listed
+        /// again; returns the list to put back.
+        fn held_in(r: &mut Rows, u: &mut Unit, list: crate::bir::ListId) -> (Vec<u16>, crate::bir::ListId) {
+            let len = r.len(&u.b, list);
+            let mut held = Vec::new();
+            let mut statements = Vec::new();
+            for at in 0..len {
+                let mut statement = r.take_at(&mut u.b, list, at);
+                let found = found_on_rows(r, u, &mut statement, BOTH, &[]);
+                held.push(found.iter().fold(0, |all, (function, _)| all | if *function { flag::HAS_FUN } else { flag::HAS_GLOBAL }));
+                statements.push(statement);
+            }
+            (held, r.list(&mut u.b, len, statements.into_iter()))
+        }
+
+        /// [`held_in`] for the one list of the block `block`.
+        fn held_on_rows(r: &mut Rows, u: &mut Unit, block: &mut S) -> Vec<u16> {
+            let list = r.body(&mut u.b, block, 0);
+            let (held, list) = held_in(r, u, list);
+            r.set_body(&mut u.b, block, 0, list);
+            held
+        }
 
         /// `g4 = g5 + x;`: the variable an assignment writes.
         #[test]
@@ -1698,6 +1872,12 @@ mod replay {
             let statement = on_builder(&mut b);
             let builder_found = found_here(&mut b, &statement, want, &[]);
             assert_eq!((&rows_found[..], &builder_found[..]), (expected, expected));
+        }
+
+        /// `v0;` on rows.
+        fn body_statement(r: &mut Rows, u: &mut Unit) -> S {
+            let value = r.var(&mut u.b, VarId(0));
+            r.exp(&mut u.b, value)
         }
 
         /// A function literal of the next header over one `x;`, on rows.
@@ -2055,6 +2235,127 @@ mod replay {
                 b.if_(test, yes, no)
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
+        }
+
+        /// `{ v0; v0; }` with its second statement owned, dropped and
+        /// replaced by `return v1;`, and a third `v0;` made: the list is
+        /// put back as a changed list on both sides, and both give a
+        /// block of the same three kinds in the same order whose first
+        /// statement is the one that was taken.
+        #[test]
+        fn a_changed_list_put_back() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let statements = [body_statement(&mut r, &mut u), body_statement(&mut r, &mut u)];
+            let list = r.list(&mut u.b, 2, statements.into_iter());
+            let mut block = r.block_of(&mut u.b, list);
+            let list = r.body(&mut u.b, &mut block, 0);
+            let (first, mut second) = (r.take_at(&mut u.b, list, 0), r.take_at(&mut u.b, list, 1));
+            let kept = r.stmt_id(&u.b, &first);
+            r.own(&mut u.b, &mut second);
+            r.release_stmt(&mut u.b, second);
+            let value = r.var(&mut u.b, VarId(4));
+            let replaced = r.return_(&mut u.b, value);
+            let value = literal(&mut r, &mut u);
+            let last = r.exp(&mut u.b, value);
+            let rebuilt = r.list(&mut u.b, 3, [first, replaced, last].into_iter());
+            r.set_body_adopting(&mut u.b, &mut block, 0, rebuilt);
+            let on_rows: Vec<Kind> = (0..r.block_len(&u.b, &block)).map(|at| r.with_block_stmt(&u.b, &block, at, |s| r.stmt_kind(&u.b, s))).collect();
+            assert_eq!(r.with_block_stmt(&u.b, &block, 0, |s| r.stmt_id(&u.b, s)), kept);
+            let rows_hold = held_on_rows(&mut r, &mut u, &mut block);
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            b.reserve_literals(1);
+            let mark = b.stage_mark();
+            for _ in 0..2 {
+                let value = reference(&mut b, 0);
+                let statement = b.exp(value);
+                b.stage(statement);
+            }
+            let list = b.list(mark);
+            let mut block = b.block(list);
+            assert_eq!(block.row.flags & BOTH, 0);
+            let list = b.take_body(&mut block, 0);
+            let (first, mut second) = (b.take(list, 0), b.take(list, 1));
+            let kept = first.stmt.node_id();
+            b.own_statement(&mut second);
+            let value = reference(&mut b, 4);
+            let replaced = b.return_(value);
+            let value = built_literal(&mut b, 0);
+            let last = b.exp(value);
+            let mark = b.stage_mark();
+            for statement in [first, replaced, last] {
+                b.stage(statement);
+            }
+            let rebuilt = b.list(mark);
+            b.set_body_adopting(&mut block, 0, rebuilt);
+            let on_builder: Vec<Kind> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).kind).collect();
+            assert_eq!(b.block_statement(&block, 0).node_id(), kept);
+            assert_eq!((&on_rows[..], &on_builder[..]), (&[Kind::Exp, Kind::Return, Kind::Exp][..], &[Kind::Exp, Kind::Return, Kind::Exp][..]));
+            // What each statement holds, and the block over them: on rows
+            // what a descent finds, on the builder the flags a descent
+            // follows. The second holds a global, the third a function
+            // literal, the block both.
+            let builder_hold: Vec<u16> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).flags & BOTH).collect();
+            assert_eq!(rows_hold, [0, flag::HAS_GLOBAL, flag::HAS_FUN]);
+            assert_eq!(builder_hold, rows_hold);
+            assert_eq!(block.row.flags & BOTH, rows_hold.iter().fold(0, |all, held| all | held));
+            assert_eq!(b.statement_row(&block.stmt), block.row);
+        }
+
+        /// The body `v0; v0;` of a function literal with its second
+        /// statement owned, dropped and replaced by `return g4;`: put back
+        /// by the header as a changed list on both sides, and the body
+        /// taken again is the same two kinds on both.
+        #[test]
+        fn the_changed_body_of_a_function_literal_put_back() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let header = u.b.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+            let statements = [body_statement(&mut r, &mut u), body_statement(&mut r, &mut u)];
+            let list = r.list(&mut u.b, 2, statements.into_iter());
+            let function = r.function(&mut u.b, header, list);
+            let _holder = r.exp(&mut u.b, function);
+            let list = r.literal_body(&mut u.b, header);
+            let (first, mut second) = (r.take_at(&mut u.b, list, 0), r.take_at(&mut u.b, list, 1));
+            r.own(&mut u.b, &mut second);
+            r.release_stmt(&mut u.b, second);
+            let value = r.var(&mut u.b, VarId(4));
+            let replaced = r.return_(&mut u.b, value);
+            let rebuilt = r.list(&mut u.b, 2, [first, replaced].into_iter());
+            r.set_literal_body_adopting(&mut u.b, header, rebuilt);
+            let again = r.literal_body(&mut u.b, header);
+            let on_rows: Vec<Kind> = (0..r.len(&u.b, again)).map(|at| r.kind_at(&u.b, again, at)).collect();
+            let (rows_hold, again) = held_in(&mut r, &mut u, again);
+            r.set_literal_body(&mut u.b, header, again);
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let mark = b.stage_mark();
+            for _ in 0..2 {
+                let value = reference(&mut b, 0);
+                let statement = b.exp(value);
+                b.stage(statement);
+            }
+            let list = b.list(mark);
+            let _literal = b.function(header.0, list);
+            let list = b.literal_body(header.0);
+            let (first, mut second) = (b.take(list, 0), b.take(list, 1));
+            b.own_statement(&mut second);
+            let value = reference(&mut b, 4);
+            let replaced = b.return_(value);
+            let mark = b.stage_mark();
+            b.stage(first);
+            b.stage(replaced);
+            let rebuilt = b.list(mark);
+            b.set_literal_body_adopting(header.0, rebuilt);
+            let again = b.literal_body(header.0);
+            let on_builder: Vec<Kind> = (0..again.len()).map(|at| b.row_at(again, at).kind).collect();
+            assert_eq!((&on_rows[..], &on_builder[..]), (&[Kind::Exp, Kind::Return][..], &[Kind::Exp, Kind::Return][..]));
+            // What each statement of the body holds: on rows what a
+            // descent finds, on the builder the flags of its row.
+            let builder_hold: Vec<u16> = (0..again.len()).map(|at| b.row_at(again, at).flags & BOTH).collect();
+            assert_eq!(rows_hold, [0, flag::HAS_GLOBAL]);
+            assert_eq!(builder_hold, rows_hold);
         }
     }
 }

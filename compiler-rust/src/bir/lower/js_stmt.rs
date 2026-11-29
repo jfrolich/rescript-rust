@@ -614,6 +614,73 @@ pub trait JsStmt: Js {
     /// with [`JsStmt::with_stmt_at`] and [`JsStmt::with_block_stmt`] and
     /// recursed as deep as blocks nest.)
     fn declarations(&mut self, a: &Pools, list: Self::L, visit: impl FnMut(&Self, &Pools, &Self::S)) -> u32;
+    /// The statement `s`, taken out of a list in flight
+    /// ([`JsStmt::take_at`]) whose statements a statement or a function
+    /// literal still holds ([`JsStmt::body`], [`JsStmt::literal_body`]),
+    /// becomes the caller's own: it may be taken apart
+    /// ([`JsStmt::take_value`], [`JsStmt::unblock`]) or released
+    /// ([`JsStmt::release_stmt`]), which a statement taken out of such a
+    /// list may not be until it is owned. A statement that is the
+    /// caller's already (one a constructor made, one [`JsStmt::unblock`]
+    /// gave) stays as it is. An owned statement is not put back with
+    /// [`JsStmt::set_body`] or [`JsStmt::set_literal_body`]: the list
+    /// that holds it, or what was made of it, goes back with
+    /// [`JsStmt::set_body_adopting`] or
+    /// [`JsStmt::set_literal_body_adopting`]. `s` keeps its id.
+    ///
+    /// O(1); counts no step; allocates nothing. On rows a statement of
+    /// such a list keeps its block as owner while it is out: the link is
+    /// cut (`Bir::detach`, one store, and the statement's use weight is
+    /// pinned). An implementation that owns its nodes moved the statement
+    /// out of the list when it was taken: nothing is done. (THREE_TREES
+    /// 11.4, "T6u: the seal", decision 6: `seal.rs`, a statement a flatten
+    /// rule rewrites, before its value is taken or its block is spliced.)
+    fn own(&mut self, a: &mut Pools, s: &mut Self::S);
+    /// [`JsStmt::set_body`] for a list the caller changed: `body` becomes
+    /// list `index` of the statement `s`, in place of the one
+    /// [`JsStmt::body`] took, and its statements are those that call gave
+    /// that the caller put back, in any number, and statements that are
+    /// the caller's own (made since, owned with [`JsStmt::own`], given by
+    /// [`JsStmt::unblock`]), at any place. The list is consumed. The
+    /// facts `s` and the statements around it have of the list are
+    /// brought up to date: on rows the effect flags of the block and of
+    /// its owners while one changes; on an implementation that keeps
+    /// `HAS_FUN`, `SEAL` and `HAS_GLOBAL` with a statement, those of `s`
+    /// gain what the statements put back have and lose nothing (a flag
+    /// says "may hold": a walk that asks finds nothing below a flag that
+    /// stayed on).
+    ///
+    /// Precondition: the statements adopted use no variable from the
+    /// other side of a function or a loop than where the use was built
+    /// (a rule makes them of the parts of a statement of this list): no
+    /// capture is computed. On rows the arena holds no weighted switch,
+    /// which an arena the lowering writes never does, so no use is
+    /// counted again (`Bir::adopt_block_list`).
+    ///
+    /// One step, and one per statement adopted. On rows one read per
+    /// statement of the list, one store per statement adopted, and
+    /// `Bir::repair` of the block: its statements' flags, then one owner
+    /// at a time while a fact changes. On an implementation that owns its nodes the moves
+    /// of [`JsStmt::set_body`] and one store. Allocates nothing on rows;
+    /// on such an implementation the list's vector grows when the list is
+    /// longer than the one taken. Panics when `index` is not below
+    /// [`JsStmt::bodies`]. (THREE_TREES 11.4, "T6u: the seal", decision 7:
+    /// `names.rs`, `Replay::statements` and `Replay::give`, the rebuilt
+    /// list of a frame in which a flatten rule replaced a statement.)
+    fn set_body_adopting(&mut self, a: &mut Pools, s: &mut Self::S, index: u32, body: Self::L);
+    /// [`JsStmt::set_literal_body`] for a list the caller changed, as
+    /// [`JsStmt::set_body_adopting`] is [`JsStmt::set_body`] for one:
+    /// `body` becomes the body of the function literal of `header`. The
+    /// list is consumed. A function literal has no fact of its body (it
+    /// runs nothing, and who walks the body takes it by header), so on an
+    /// implementation that owns its nodes this is
+    /// [`JsStmt::set_literal_body`]; on rows the body's block adopts and
+    /// is repaired as a statement's list is. One step, and one per
+    /// statement adopted; the costs of [`JsStmt::set_body_adopting`].
+    /// Panics when no literal of `header` is live. (Decision 7:
+    /// `names.rs`, the rebuilt list of a literal's frame in which a
+    /// flatten rule replaced a statement.)
+    fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: Self::L);
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a
