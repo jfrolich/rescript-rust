@@ -459,7 +459,6 @@ fn unbuilt_annotations_decline() {
 /// `PLAIN_PARAMS`, `LOCAL` and `DATATYPE` as the table says; `AnnotState::option` is the
 /// index of `option`.
 #[test]
-#[ignore = "R5a-1 build"]
 fn the_predefined_types_are_rows_and_binders() {
     use super::expand::{DATATYPE, PREDEF};
     // The binders are bound in the scope that is current at the call
