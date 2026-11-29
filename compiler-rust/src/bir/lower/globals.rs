@@ -1,41 +1,48 @@
-//! The external-shadow decision (THREE_TREES 11.4, "T5 design"): which
-//! references to JavaScript globals print as `globalThis.name` because a
-//! binding around them prints with the global's name. The legacy pass is
-//! `lambda/js_pass_external_shadow.rs`; this takes the same decision once,
-//! when the unit's root block exists, from what the lowering recorded where
-//! it wrote it: a binder node per variable (`VarTable::binder`), a site per
-//! reference (`Scope::sites`), the parent of every node, and a count of live
-//! references per imported module. No statement body is read.
-use crate::bir::{Bir, NodeId, Op, VarId, View};
+//! The external-shadow decision (THREE_TREES 11.4, "T5 design" and "T6r:
+//! the naming replay behind the interface", decisions 10, 14 and 28 to
+//! 31): which references to JavaScript globals print as `globalThis.name`
+//! because a binding around them prints with the global's name. The
+//! legacy pass is `lambda/js_pass_external_shadow.rs`; this takes the same
+//! decision in the walk of the naming replay (`names::replay`), which is
+//! the legacy pass's own walk. `decide` builds the table of the referenced
+//! global names from what the lowering recorded by variable (the heads of
+//! the sites, the homes of the naming log, a count of live references per
+//! imported module) and says whether a binding or an import can print
+//! with one (`Globals::active`). The walk then keeps, per name, the number
+//! of the bindings of that name that cover the place it is at, and a
+//! reference its descent finds (`JsStmt::below`) is qualified when that
+//! number is not zero or an imported module prints with the name. No node
+//! is read by an id.
+use super::js::{Js, Pools};
+use super::js_stmt::JsStmt;
+use crate::bir::{Bir, VarId};
+use crate::emit::row::Kind;
 use crate::ident::Ident;
 use crate::name::Name;
-
-/// A binding whose scope covers its node's whole subtree, a walk that found
-/// one above, or a node above which there is none.
-const CLEAR: u32 = 1;
-const SHADOWED: u32 = 2;
-/// A `switch` whose cases declare the name: covers the case blocks, not the
-/// discriminant.
-const CASES: u32 = 3;
 
 /// One referenced global name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
-    /// The last binding that prints with the name, plus one; zero for none.
-    binding: u32,
+    /// The bindings that print with the name and cover the place the
+    /// replay's walk is at.
+    covering: u32,
     /// The last referenced global variable with the name, plus one.
     global: u32,
     /// An imported module with a live reference prints with the name.
     imported: bool,
 }
 
-/// A link of a row's chain: a binder node or a global variable, and the
-/// link before it plus one.
+/// A link of a row's chain of referenced global variables: the variable,
+/// and the link before it plus one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
     item: u32,
     next: u32,
 }
+
+/// In `Globals::of_var`: the variable is a referenced global of the row,
+/// not a binding that prints with its name.
+const GLOBAL: u32 = 1 << 31;
 
 /// The tables of the decision, kept on the lowering's scope so that a
 /// second unit of the same arena allocates nothing.
@@ -49,11 +56,25 @@ pub(crate) struct Globals {
     names: hashbrown::HashMap<Name, u32, ahash::RandomState>,
     rows: Vec<Row>,
     links: Vec<Link>,
-    /// Per node: `epoch << 2 | CLEAR, SHADOWED or CASES`. Allocated when the
-    /// first binding prints with a referenced global's name.
-    marks: Vec<u32>,
-    epoch: u32,
-    /// Variables read, bindings marked and ancestors read.
+    /// Per variable, in an active unit: its row plus one, with `GLOBAL`
+    /// for a referenced global; zero for a variable of no row. Empty in a
+    /// unit that is not active.
+    of_var: Vec<u32>,
+    /// A variable with a binder or a live import prints with a referenced
+    /// global's name, or a referenced global's name holds an underscore
+    /// (`underscored`): the replay's walk counts bindings and asks its
+    /// descent for the references to globals. False in almost every unit.
+    pub(crate) active: bool,
+    /// The rows of the bindings the walk has entered, innermost last.
+    covering: Vec<u32>,
+    /// Where the bindings of each open list and of each held statement of
+    /// the walk start in `covering`, innermost last.
+    opened: Vec<u32>,
+    /// Variables read, variables with a home looked up, imports read,
+    /// statements read for the declarations of a list, bindings entered
+    /// and left, the steps of `element_bindings`, and in an active unit
+    /// the nodes the replay's descent read (`Replayed::descended` counts
+    /// them too).
     pub(crate) steps: usize,
     /// References that print as `globalThis.name`.
     pub(crate) qualified: usize,
@@ -73,7 +94,7 @@ pub(crate) struct Globals {
 }
 
 /// `is_js_global` of the legacy pass.
-fn is_js_global(ident: &Ident) -> bool {
+pub(super) fn is_js_global(ident: &Ident) -> bool {
     crate::lambda::js_pass_external_shadow::is_js_global(ident)
 }
 
@@ -84,7 +105,7 @@ impl Globals {
         let next = self.rows.len() as u32;
         let row = *self.names.entry(name).or_insert(next);
         if row == next {
-            self.rows.push(Row { binding: 0, global: 0, imported: false });
+            self.rows.push(Row { covering: 0, global: 0, imported: false });
             if name.as_str().contains('_') {
                 self.underscored.push((name, row));
             }
@@ -97,26 +118,117 @@ impl Globals {
         self.links.push(Link { item, next: head });
         self.links.len() as u32
     }
+
+    /// Where the bindings entered from here on start: what `leave` takes.
+    /// Cost: O(1).
+    pub(crate) fn mark(&self) -> u32 {
+        self.covering.len() as u32
+    }
+
+    /// An open list or a held statement of the walk starts here: its
+    /// bindings are those entered until `close`. Cost: O(1), one push.
+    pub(crate) fn open(&mut self) {
+        self.opened.push(self.covering.len() as u32);
+    }
+
+    /// A held statement of the walk whose bindings start at `mark` (its
+    /// loop variable was entered before it was known to be held). Cost:
+    /// O(1), one push.
+    pub(crate) fn open_at(&mut self, mark: u32) {
+        self.opened.push(mark);
+    }
+
+    /// The innermost open list or held statement is done: its bindings
+    /// are left. Cost: one step per binding left.
+    pub(crate) fn close(&mut self) {
+        let mark = self.opened.pop().expect("an open list or statement");
+        self.leave(mark);
+    }
+
+    /// The walk enters the scope of `var`'s binding: when the variable
+    /// prints with a referenced global's name, one more binding of that
+    /// row covers the walk. Cost: O(1), one read of `of_var`; one step and
+    /// one push for a binding of a row.
+    pub(crate) fn enter(&mut self, var: VarId) {
+        let Some(&entry) = self.of_var.get(var.index()) else { return };
+        if entry == 0 || entry & GLOBAL != 0 {
+            return;
+        }
+        self.cover(entry - 1);
+    }
+
+    /// One more binding of `row` covers the walk. One step, one push.
+    fn cover(&mut self, row: u32) {
+        self.steps += 1;
+        self.rows[row as usize].covering += 1;
+        self.covering.push(row);
+    }
+
+    /// The walk leaves the scopes of the bindings entered since `mark`.
+    /// Cost: one step per binding left. A row's count cannot fall below
+    /// zero: each entry of `covering` was counted when it was pushed.
+    pub(crate) fn leave(&mut self, mark: u32) {
+        while self.covering.len() > mark as usize {
+            let row = self.covering.pop().expect("a binding entered");
+            self.steps += 1;
+            self.rows[row as usize].covering -= 1;
+        }
+    }
+
+    /// The decision for a reference to the global `var` at the place the
+    /// walk is at: a binding around it, or an imported module, prints
+    /// with its name. Cost: O(1), one read of `of_var` and one of the row.
+    pub(crate) fn qualifies(&mut self, var: VarId) -> bool {
+        let Some(&entry) = self.of_var.get(var.index()) else { return false };
+        if entry & GLOBAL == 0 {
+            return false;
+        }
+        let row = self.rows[((entry & !GLOBAL) - 1) as usize];
+        let qualified = row.covering != 0 || row.imported;
+        self.qualified += usize::from(qualified);
+        qualified
+    }
+
+    /// The walk enters `list`: the bindings its declarations bring cover
+    /// it, those of the block statements among its statements included
+    /// (`JsStmt::declarations`: the flatten pass splices such a block, and
+    /// the legacy pass counts its declarations in the list,
+    /// `add_declarations`). They are entered before a statement of the
+    /// list is walked, so a declaration after a reference in the same list
+    /// covers it. Cost: one step per statement read, `enter` per
+    /// declaration, and `element_bindings` per declaration when a
+    /// referenced global's name holds an underscore.
+    pub(crate) fn enter_list<B: JsStmt>(&mut self, js: &mut B, a: &Pools, idents: &[Ident], list: B::L) {
+        let read = js.declarations(a, list, |js, a, statement| {
+            let Some(var) = js.declared(a, statement) else { return };
+            self.enter(var);
+            if !self.underscored.is_empty() {
+                element_bindings(js, a, self, idents, var, statement);
+            }
+        });
+        self.steps += read as usize;
+    }
 }
 
-/// Decide every reference to a JavaScript global of the finished unit and
-/// set the bit of the ones the legacy pass would qualify
-/// (`Bir::qualify_global`). `idents` gives the identifier a variable prints
-/// as, by origin.
+/// Build the table of the decision for the finished unit: the rows of the
+/// referenced global names, and, when a binding or an import can print
+/// with one (`Globals::active`), the row of each variable the replay's
+/// walk reads (`of_var`). `idents` gives the identifier a variable prints
+/// as, by origin. The references are decided by the walk
+/// (`names::replay`), which runs next.
 ///
-/// Cost. A unit that references no JavaScript global: one read per variable
-/// (its site head). Otherwise also one read per variable with a binder and
-/// one lookup of its printed name, and one read per import; when a
-/// referenced global's name holds an underscore, the steps of
-/// `element_bindings` per declaration of a block. Only when a
-/// binding or a live import prints with a referenced global's name: one
-/// mark per such binding (plus one step per explicit block around a
-/// declaration), and per site of that name its ancestors up to the first
-/// marked node, each read at most twice per name (the second read marks it
-/// with the result), so the sites of one name cost at most two reads per
-/// node of the unit together. Nothing is allocated when the tables have
-/// their capacity. The tests of `oracle_tests.rs` assert that the steps
-/// are linear at 10,000 references and at 10,000 bindings.
+/// Cost. A unit that references no JavaScript global: one read per
+/// variable (its site head). Otherwise also one read per variable (its
+/// home in the naming log) and, for one that has a home, one lookup of its
+/// printed name, and one read per import. In an active unit the same
+/// reads again, one write per variable (`of_var`) and one per referenced
+/// global variable. Nothing is
+/// allocated when the tables have their capacity. The walk's part is
+/// `names::replay`'s: in an active unit one step per statement read where
+/// a list is entered, one per binding of a row entered and left, and the
+/// descent asked for the references to globals; nothing in a unit that is
+/// not active. The tests of `oracle_tests.rs` assert that the steps are
+/// linear at 10,000 references and at 10,000 bindings.
 pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
     let Some(mut scope) = bir.js_scope.take() else { return };
     let mut globals = std::mem::take(&mut scope.globals);
@@ -125,6 +237,10 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
     globals.links.clear();
     globals.raw.clear();
     globals.underscored.clear();
+    globals.of_var.clear();
+    globals.covering.clear();
+    globals.opened.clear();
+    globals.active = false;
     let ident = |bir: &Bir, var: usize| idents.get(bir.vars.j_origin[var].index()).copied();
     let variables = bir.vars.len();
     globals.steps += variables;
@@ -137,43 +253,50 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
             globals.raw.push(ident.name_atom());
         }
         if is_js_global(&ident) {
+            // What the descent gives as a reference to a global is a
+            // variable with the flag (`JsStmt::below`): a global without
+            // it would never be decided (decision 14).
+            debug_assert!(
+                bir.vars.flags(VarId(var as u32)).contains(crate::bir::VarFlags::JS_GLOBAL),
+                "a referenced JavaScript global without `VarFlags::JS_GLOBAL`"
+            );
             let row = globals.row(ident.name_atom());
             let head = globals.rows[row as usize].global;
             globals.rows[row as usize].global = globals.link(head, var as u32);
         }
     }
     if !globals.rows.is_empty() {
-        let bound = bindings(bir, &scope, &mut globals, idents);
-        if bound {
-            rows(bir, &scope, &mut globals);
+        globals.active = bindings(bir, &scope, &mut globals, idents) || !globals.underscored.is_empty();
+        if globals.active {
+            globals.of_var.resize(variables, 0);
+            let bound = bound(bir, &scope, &mut globals, idents);
+            // Room for every binding the walk can have entered at once: a
+            // variable is bound in one place, and an element of a block
+            // declaration is a node (`element_bindings`).
+            let room = if globals.underscored.is_empty() { bound } else { bir.nodes.len() };
+            globals.covering.reserve_exact(room);
         }
     }
     scope.globals = globals;
     bir.js_scope = Some(scope);
 }
 
-/// Step 2: chain every binder that prints with a referenced global's name
-/// to its row, and flag the rows an imported module binds. Returns whether
-/// any row is bound. One step per variable with a binder and per import;
-/// when a referenced global's name holds an underscore, also the steps of
-/// `element_bindings` for each declaration.
+/// Step 2: whether a variable with a binder or a live imported module
+/// prints with a referenced global's name; the rows an imported module
+/// binds are flagged. A variable has a binder when the naming log gave it
+/// a home (`Log::bind` where a binder is written, `Log::close` for a
+/// parameter): no binder node is read. A binder that was released since
+/// keeps its home, so the answer can be yes where nothing binds the name
+/// any more: the walk then counts no binding of it. One step and one
+/// lookup per variable with a home, up to the first that binds a row, and
+/// one step per import.
 fn bindings(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: &[Ident]) -> bool {
     use crate::js_ir::printer::convert_ident_atom;
     let mut bound = false;
     for var in 0..bir.vars.len() {
-        let Some(binder) = bir.vars.binder(VarId(var as u32)) else { continue };
-        globals.steps += 1;
-        let Some(ident) = idents.get(bir.vars.j_origin[var].index()) else { continue };
-        if ident.is_js() {
-            continue;
-        }
-        if let Some(&row) = globals.names.get(&convert_ident_atom(ident.name_atom())) {
-            let head = globals.rows[row as usize].binding;
-            globals.rows[row as usize].binding = globals.link(head, binder.0);
+        if binds(bir, scope, globals, idents, var).is_some() {
             bound = true;
-        }
-        if !globals.underscored.is_empty() {
-            bound |= element_bindings(bir, scope, globals, idents, VarId(var as u32), binder, ident);
+            break;
         }
     }
     for (import, module) in bir.pools.j_modules.iter().enumerate() {
@@ -189,69 +312,111 @@ fn bindings(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, ident
     bound
 }
 
-/// The variables the substitution pass declares for the elements of a
-/// block declaration, chained to the rows of the referenced globals they
-/// print as. The backend in use runs the external-shadow pass after that
-/// pass (lam_compile_main.ml:418-425), so they shadow a global of their
+/// The row of the referenced global name the variable `var` prints with,
+/// when it has a binder (a home in the naming log) and is no JavaScript
+/// identifier. Cost: O(1), one read of the home; one step and one lookup
+/// for a variable with one.
+fn binds(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: &[Ident], var: usize) -> Option<u32> {
+    if scope.names.home(VarId(var as u32)) == super::names::ScopeId::NONE {
+        return None;
+    }
+    globals.steps += 1;
+    let ident = idents.get(bir.vars.j_origin[var].index())?;
+    if ident.is_js() {
+        return None;
+    }
+    globals.names.get(&crate::js_ir::printer::convert_ident_atom(ident.name_atom())).copied()
+}
+
+/// The table the walk reads, in an active unit: per variable with a binder
+/// the row it prints as, per referenced global variable its row with
+/// `GLOBAL`. One step and one lookup per variable with a home, and one
+/// write per referenced global variable. Returns the number of
+/// variables that print with a referenced global's name.
+fn bound(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: &[Ident]) -> usize {
+    let mut bound = 0;
+    for var in 0..bir.vars.len() {
+        if let Some(row) = binds(bir, scope, globals, idents, var) {
+            globals.of_var[var] = row + 1;
+            bound += 1;
+        }
+    }
+    for row in 0..globals.rows.len() {
+        let mut at = globals.rows[row].global;
+        while at != 0 {
+            let Link { item, next } = globals.links[at as usize - 1];
+            at = next;
+            globals.of_var[item as usize] = GLOBAL | (row as u32 + 1);
+        }
+    }
+    bound
+}
+
+/// The variables the substitution pass declares for the elements of
+/// the block declaration `statement` of `var`, entered as bindings of
+/// the rows of the referenced globals they print as. The backend in
+/// use runs the external-shadow pass after that pass
+/// (lam_compile_main.ml:418-425), so they shadow a global of their
 /// name. The pass (js_pass_flatten_and_mark_dead.ml, `subst_map`; Rust
 /// `Substitute::statement`) binds `<binder>_<suffix>` before a live
-/// `Strict`, `StrictOpt` or `Alias` declaration of an immutable block of
-/// two or more elements (an alias of deep constants excepted) for each
-/// element that is not simple (`simple_element`). Its variables stand in a
-/// block statement beside the declaration, so they are in the
-/// declaration's scope: the declaration is chained. A live declaration is
-/// one the tail-call pass does not find dead: exported or built at least
-/// once (`close::decide`).
+/// `Strict`, `StrictOpt` or `Alias` declaration of an immutable block
+/// of two or more elements (an alias of deep constants excepted) for
+/// each element that is not simple (`simple_element`). Its variables
+/// stand in a block statement beside the declaration, so they are in
+/// the declaration's scope: they cover what the declaration covers. A
+/// live declaration is one the tail-call pass does not find dead:
+/// exported or built at least once (`close::decide`).
 ///
-/// Cost: O(1) for a binder that is not a block declaration; otherwise one
-/// step per element (twice for an alias, whose elements are read for deep
-/// constants first, one step per node of an element) and, per element that
-/// is not simple, O(binder name + suffix bytes) to spell its name into the
-/// kept buffers and one string comparison per underscored row. Nothing is
-/// allocated once the buffers have their capacity.
-fn element_bindings(
-    bir: &Bir,
-    scope: &super::scope::Scope,
-    globals: &mut Globals,
-    idents: &[Ident],
-    var: VarId,
-    binder: NodeId,
-    ident: &Ident,
-) -> bool {
+/// Cost: O(1) for a declaration that is not one of a block; otherwise
+/// one step per element (twice for an alias, whose elements are read
+/// for deep constants first, one step per node of an element) and, per
+/// element that is not simple, O(binder name + suffix bytes) to spell
+/// its name into the kept buffers and one string comparison per
+/// underscored row. Nothing is allocated once the buffers have their
+/// capacity (`deep_constant` apart).
+fn element_bindings<B: JsStmt>(js: &B, a: &Pools, globals: &mut Globals, idents: &[Ident], var: VarId, statement: &B::S) {
     use crate::lambda::TagInfo;
     use crate::lambda::lam_compat::LetKind;
-    let View::SDecl { value: Some(value), .. } = bir.view(binder) else { return false };
-    // The low two bits: the `LetKind` (`JsStmt::stmt_aux`).
-    let kind = bir.node(binder).aux() & 0b11;
+    if js.stmt_kind(a, statement) != Kind::Declare {
+        return;
+    }
+    let Some(value) = js.value_of(a, statement) else { return };
+    // The `LetKind` (`JsStmt::stmt_aux`).
+    let kind = u16::from(js.stmt_aux(a, statement));
     let alias = kind == LetKind::Alias as u16;
     if !(alias || kind == LetKind::Strict as u16 || kind == LetKind::StrictOpt as u16) {
-        return false;
+        return;
     }
-    // `aux` 0: an immutable block (`bridge_j::mutable`).
-    let View::JBlockLit { values, info } = bir.view(value) else { return false };
-    if bir.node(value).aux() != 0 {
-        return false;
+    // `aux` 0: an immutable block (`emit::row::Kind::BlockLit`).
+    if js.kind(a, value) != Kind::BlockLit || js.aux(a, value) != 0 {
+        return;
     }
-    let origin = bir.vars.j_origin[var.index()];
+    let origin = a.vars.j_origin[var.index()];
+    let Some(ident) = idents.get(origin.index()) else { return };
+    if ident.is_js() {
+        return;
+    }
+    let scope = a.js_scope.as_ref().expect("lowering scope");
     let exported = scope.facts.get(origin.index()).is_some_and(|facts| facts.state & super::scope::VarFacts::EXPORTED != 0);
     if !exported && scope.uses[var.index()].built == 0 {
-        return false;
+        return;
     }
-    let tag = bir.block_tag(info);
+    let Some(info) = js.info_of(a, value) else { return };
+    let tag = a.block_tag(info);
+    let elements = js.arity(a, value);
     let count = match tag {
         TagInfo::Record(_) | TagInfo::RecordInlined(_) => tag.logical_field_count(),
-        _ => values.len(),
+        _ => elements as usize,
     };
     if count < 2 {
-        return false;
+        return;
     }
-    if alias && values.iter().all(|&item| deep_constant(bir, item, &mut globals.steps)) {
-        return false;
+    if alias && (0..elements).all(|index| deep_constant(js, a, js.operand(a, value, index), &mut globals.steps)) {
+        return;
     }
-    let mut bound = false;
-    for (index, &item) in values.iter().enumerate() {
+    for index in 0..elements {
         globals.steps += 1;
-        if simple_element(bir, idents, item) {
+        if simple_element(js, a, idents, js.operand(a, value, index)) {
             continue;
         }
         let mut spelled = std::mem::take(&mut globals.spelled);
@@ -259,8 +424,8 @@ fn element_bindings(
         spelled.push_str(ident.name());
         spelled.push('_');
         let field = match tag {
-            TagInfo::Module(fields) => fields.get(index).map(String::as_str),
-            TagInfo::Record(record) => record.fields.get(index).map(|(field, _)| field.as_str()),
+            TagInfo::Module(fields) => fields.get(index as usize).map(String::as_str),
+            TagInfo::Record(record) => record.fields.get(index as usize).map(|(field, _)| field.as_str()),
             _ => None,
         };
         match field {
@@ -275,15 +440,12 @@ fn element_bindings(
         for at in 0..globals.underscored.len() {
             let (name, row) = globals.underscored[at];
             if name.as_str() == printed {
-                let head = globals.rows[row as usize].binding;
-                globals.rows[row as usize].binding = globals.link(head, binder.0);
-                bound = true;
+                globals.cover(row);
             }
         }
         globals.spelled = spelled;
         globals.printed = printed;
     }
-    bound
 }
 
 /// `is_simple_block_binding_item` of the substitution pass on a lowered
@@ -291,232 +453,57 @@ fn element_bindings(
 /// (`var_may_change`: not `ASSIGNED`, not a JavaScript global), a module
 /// member, a number, a string, a template without holes, a boolean or
 /// `undefined`. O(1).
-fn simple_element(bir: &Bir, idents: &[Ident], item: NodeId) -> bool {
-    match bir.view(item) {
-        View::Var { var } => {
-            !bir.vars.flags(var).contains(crate::bir::VarFlags::ASSIGNED)
-                && !idents.get(bir.vars.j_origin[var.index()].index()).is_some_and(is_js_global)
-        }
-        // `aux` 1: a template without holes (`bridge_j`).
-        View::JTemplate { .. } => bir.node(item).aux() == 1,
-        View::JQualified { .. } | View::JNumber { .. } | View::JStr { .. } | View::JBool | View::JUndefined => true,
+fn simple_element<B: Js>(js: &B, a: &Pools, idents: &[Ident], item: B::Ref<'_>) -> bool {
+    match js.kind(a, item) {
+        Kind::Var => js.var_of(a, item).is_some_and(|var| {
+            !a.vars.flags(var).contains(crate::bir::VarFlags::ASSIGNED)
+                && !idents.get(a.vars.j_origin[var.index()].index()).is_some_and(is_js_global)
+        }),
+        // `aux` 1: a template without holes (`emit::row::Kind::Template`).
+        Kind::Template => js.aux(a, item) == 1,
+        Kind::Qualified | Kind::Number | Kind::Str | Kind::Bool | Kind::Undefined => true,
         _ => false,
     }
 }
 
 /// `is_deep_constant_block_binding_item` of the substitution pass: a
 /// constant, or an optional or an immutable block of them. One step per
-/// node of the element it reads; a recursion as deep as the element's
-/// nesting of blocks and options.
-fn deep_constant(bir: &Bir, item: NodeId, steps: &mut usize) -> bool {
-    *steps += 1;
-    match bir.view(item) {
-        View::JTemplate { .. } => bir.node(item).aux() == 1,
-        View::JNumber { .. } | View::JStr { .. } | View::JBool | View::JUndefined => true,
-        View::JOptional { value } => deep_constant(bir, value, steps),
-        View::JBlockLit { values, .. } => bir.node(item).aux() == 0 && values.iter().all(|&value| deep_constant(bir, value, steps)),
-        _ => false,
-    }
-}
-
-/// Steps 3 and 4, one name at a time: mark the scope of each binding, then
-/// decide each site. Cost: nothing for a name without a binding or an
-/// import; otherwise one step per binding of the name (and one per
-/// explicit block around a declaration), and per live site of the name's
-/// globals its ancestors up to the first marked node, each read at most
-/// twice per name. `marks` is grown to the arena once.
-fn rows(bir: &mut Bir, scope: &super::scope::Scope, globals: &mut Globals) {
-    if globals.marks.len() < bir.nodes.len() {
-        globals.marks.resize(bir.nodes.len(), 0);
-    }
-    for row in 0..globals.rows.len() {
-        let Row { binding, global, imported } = globals.rows[row];
-        if binding == 0 && !imported {
-            continue;
-        }
-        globals.epoch += 1;
-        let epoch = globals.epoch;
-        let mut at = binding;
-        while at != 0 {
-            let Link { item, next } = globals.links[at as usize - 1];
-            at = next;
-            globals.steps += 1;
-            if let Some((node, kind)) = binding_scope(bir, NodeId(item), &mut globals.steps) {
-                globals.marks[node.index()] = epoch << 2 | kind;
+/// node of the element it reads, up to the first that is none. A loop
+/// over the options and blocks that are open, innermost last, each with
+/// the operand to read next: no recursion, and no allocation for an
+/// element that nests at most eight deep (a deeper one spills the stack
+/// once).
+fn deep_constant<'r, B: Js>(js: &B, a: &'r Pools, item: B::Ref<'r>, steps: &mut usize) -> bool {
+    let mut open: smallvec::SmallVec<[(B::Ref<'r>, u32); 8]> = smallvec::SmallVec::new();
+    let mut next = Some(item);
+    loop {
+        if let Some(item) = next.take() {
+            *steps += 1;
+            match js.kind(a, item) {
+                Kind::Template if js.aux(a, item) == 1 => {}
+                Kind::Number | Kind::Str | Kind::Bool | Kind::Undefined => {}
+                Kind::Optional => open.push((item, 0)),
+                Kind::BlockLit if js.aux(a, item) == 0 => open.push((item, 0)),
+                _ => return false,
             }
         }
-        let mut at = global;
-        while at != 0 {
-            let Link { item, next } = globals.links[at as usize - 1];
-            at = next;
-            let mut site = scope.site_heads[item as usize];
-            while site != 0 {
-                let super::scope::Site { node, next, .. } = scope.sites[site as usize - 1];
-                site = next;
-                if node == NodeId(u32::MAX) {
-                    continue;
-                }
-                if imported || shadowed(bir, globals, epoch, node) {
-                    bir.qualify_global(node);
-                    globals.qualified += 1;
-                }
-            }
+        let Some((parent, at)) = open.last_mut() else { return true };
+        if *at < js.arity(a, *parent) {
+            next = Some(js.operand(a, *parent, *at));
+            *at += 1;
+        } else {
+            open.pop();
         }
     }
-}
-
-/// The node whose subtree a binding covers, as the legacy pass reads the
-/// program after the flatten pass, and how it covers it. A declaration: its
-/// nearest enclosing block that is not an explicit block statement (the
-/// flatten pass splices those into the list they stand in), or the `switch`
-/// when that block is a case. A parameter: the function. A loop variable:
-/// the loop statement. A catch variable: the handler block. One step per
-/// explicit block around a declaration; constant otherwise.
-fn binding_scope(bir: &Bir, binder: NodeId, steps: &mut usize) -> Option<(NodeId, u32)> {
-    match bir.view(binder) {
-        View::SDecl { .. } | View::SRest { .. } => {
-            let mut block = bir.parents[binder.index()]?;
-            while bir.node(block).op() == Op::SBlock && bir.node(block).aux() != 0 {
-                *steps += 1;
-                block = bir.parents[block.index()]?;
-            }
-            match bir.parents[block.index()] {
-                Some(parent) if bir.node(parent).op() == Op::SSwitch => Some((parent, CASES)),
-                _ => Some((block, SHADOWED)),
-            }
-        }
-        View::JFun { .. } | View::SForRange { .. } | View::SForOf { .. } | View::SForAwaitOf { .. } => Some((binder, SHADOWED)),
-        View::STry { parts, exception: Some(_) } => Some((parts[1], SHADOWED)),
-        _ => None,
-    }
-}
-
-/// Whether a marked scope of `epoch` is above `site`. Reads the ancestors
-/// up to the first one marked in this epoch, then marks the ones it passed
-/// with the result. At a `switch` marked for its cases the walk stops only
-/// when it arrived from a case block.
-fn shadowed(bir: &Bir, globals: &mut Globals, epoch: u32, site: NodeId) -> bool {
-    let (mut node, mut from) = (site, site);
-    let (result, stop) = loop {
-        globals.steps += 1;
-        let mark = globals.marks[node.index()];
-        if mark >> 2 == epoch {
-            match mark & 3 {
-                CLEAR => break (false, Some(node)),
-                SHADOWED => break (true, Some(node)),
-                _ if from != node && bir.node(from).op() == Op::SBlock => break (true, Some(node)),
-                _ => {}
-            }
-        }
-        match bir.parents[node.index()] {
-            Some(parent) => (from, node) = (node, parent),
-            None => break (false, None),
-        }
-    };
-    let memo = epoch << 2 | if result { SHADOWED } else { CLEAR };
-    let mut node = Some(site);
-    while node != stop {
-        let at = node.expect("a node below the stop").index();
-        globals.steps += 1;
-        if globals.marks[at] >> 2 != epoch {
-            globals.marks[at] = memo;
-        }
-        node = bir.parents[at];
-    }
-    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bir::lower::scope::Scope;
-    use crate::ident::IdentFlags;
-    use crate::lambda::lam_compat::LetKind;
 
     #[test]
     fn row_sizes() {
         assert_eq!(std::mem::size_of::<Row>(), 12);
         assert_eq!(std::mem::size_of::<Link>(), 8);
-    }
-
-    /// An arena with the global `g` (variable 0) and its identifier table.
-    fn arena() -> (Bir, Vec<Ident>) {
-        let mut b = Bir::default();
-        b.begin_bulk();
-        b.js_scope = Some(Scope::new(0));
-        b.new_var_id(Name::new("g"), 0);
-        (b, vec![Ident::create_persistent("g")])
-    }
-    fn local(b: &mut Bir, idents: &mut Vec<Ident>, name: &str) -> VarId {
-        let var = b.new_var_id(Name::new(name), idents.len() as u32);
-        idents.push(Ident::new(name, idents.len() as i32, IdentFlags::NONE));
-        var
-    }
-    fn read(b: &mut Bir) -> NodeId {
-        b.new_node(View::Var { var: VarId(0) }, 0)
-    }
-    fn effect(b: &mut Bir, value: NodeId) -> NodeId {
-        b.new_node(View::SExp { value }, 0)
-    }
-    fn block(b: &mut Bir, statements: &[NodeId]) -> NodeId {
-        b.new_node(View::SBlock { statements }, 0)
-    }
-    fn declare(b: &mut Bir, var: VarId) -> NodeId {
-        let value = b.new_node(View::JNull, 0);
-        b.new_node(View::SDecl { var, value: Some(value) }, LetKind::Strict as u16)
-    }
-    fn qualified(b: &Bir, node: NodeId) -> bool {
-        b.global_qualified(node)
-    }
-    fn steps(b: &Bir) -> usize {
-        b.js_scope.as_ref().unwrap().globals.steps
-    }
-
-    #[test]
-    fn ten_thousand_block_declarations_cost_one_step_per_element() {
-        // `{ let t = [null, null]; ... (10,000 times); t_0' }` with the
-        // global `t_0`: the substitution pass would bind both elements of
-        // each block (`t_0`, `t_1`), so each declaration shadows `t_0`.
-        let mut b = Bir::default();
-        b.begin_bulk();
-        b.js_scope = Some(Scope::new(0));
-        b.new_var_id(Name::new("t_0"), 0);
-        let mut idents = vec![Ident::create_persistent("t_0")];
-        let mut statements = Vec::new();
-        for _ in 0..10_000 {
-            let var = local(&mut b, &mut idents, "t");
-            b.js_scope.as_mut().unwrap().uses[var.index()].built = 1;
-            let elements = [(); 2].map(|()| b.new_node(View::JNull, 0));
-            let info = b.js_info(crate::bir::JsPayload::Block(crate::lambda::TagInfo::Tuple));
-            let value = b.new_node(View::JBlockLit { values: &elements, info }, 0);
-            statements.push(b.new_node(View::SDecl { var, value: Some(value) }, LetKind::Strict as u16));
-        }
-        let site = read(&mut b);
-        statements.push(effect(&mut b, site));
-        block(&mut b, &statements);
-        decide(&mut b, &idents);
-        assert!(qualified(&b, site));
-        // 10,001 variables, 10,000 binders, 20,000 elements, 10,000 marks;
-        // the site: three reads up to the marked block and two marks.
-        assert_eq!(steps(&b), 10_001 + 10_000 + 20_000 + 10_000 + 5);
-        let allocations = allocation_counter::measure(|| decide(&mut b, &idents));
-        assert_eq!(allocations.count_total, 0, "{allocations:?}");
-    }
-
-    #[test]
-    fn a_second_decision_allocates_nothing() {
-        let (mut b, mut idents) = arena();
-        let mut statements = Vec::new();
-        for _ in 0..10_000 {
-            let var = local(&mut b, &mut idents, "g");
-            statements.push(declare(&mut b, var));
-            let value = read(&mut b);
-            statements.push(effect(&mut b, value));
-        }
-        block(&mut b, &statements);
-        decide(&mut b, &idents);
-        let allocations = allocation_counter::measure(|| decide(&mut b, &idents));
-        assert_eq!(allocations.count_total, 0, "{allocations:?}");
-        assert_eq!(b.js_scope.as_ref().unwrap().globals.qualified, 20_000);
     }
 }

@@ -605,6 +605,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            // A variable of the input that is a JavaScript global has the
+            // flag from here on, as one the lowering makes has it where it
+            // is made: a reference to it is one the external-shadow
+            // decision decides (THREE_TREES 11.4, "T6r", decision 30).
+            if input.idents.get(i).is_some_and(globals::is_js_global) {
+                arena.mark_js_global(var);
+            }
         }
         let mut scope = scope::Scope::with_capacity(arena.vars.len(), output_vars, arena.vars.funcs.len());
         scope.decisions.reserve_exact(output_vars);
