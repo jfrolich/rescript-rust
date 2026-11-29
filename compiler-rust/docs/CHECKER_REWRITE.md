@@ -11229,10 +11229,11 @@ Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
 | Row | Bytes | One per | Layout |
 |---|---:|---|---|
 | `DeclRow` | 32 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`, `variance: u32` (first of `arity` bytes in `Decls::variance`) |
-| `MemberRow` | 16 | constructor, label | `name: Name`, `scheme: u32` (a row of `Decls::schemes`), `tag_or_pos: u32`, `flags: u32` (mutable, optional, the number of arguments from bit 8, "has an opened row") |
+| `MemberRow` | 16 | constructor, label | `name: Name`, `scheme: u32` (a row of `Decls::schemes`), `tag_or_pos: u32`, `flags: u32` (as `decl.rs` has it: `MEMBER_MUTABLE` bit 0, `MEMBER_OPEN_ROW` bit 1, the number of a constructor's arguments from bit 8, `MEMBER_ARGS_SHIFT`; no optional bit: an optional field declines in R5a) |
 | `Template` | 16 | scheme of a member, of a manifest | the kernel's; a member's is the template of the tuple `(parameters.., arguments.., result)`, a manifest's of `(parameters.., body)` (the form `expand::Manifest` already reads) |
 | `CoreTypeRow` | 8 | type annotation node | `ty: Ty`, `resolved: u32` (the `Resolved` of a constructor's path; none for every other node) |
 | `UsedVar` | 12 | type variable an item names | `name: Name`, `ty: Ty`, `loc: u32` |
+| `DeclWarning` | 20 | warning 30 raised | `at` (its place among `Scopes::warnings`), `loc`, `name`, `first`, `second` (the two declarations; bit 31 a label) |
 | `Frame` | 12 | annotation node being translated | `node: u32`, `next: u32` (the child to do next), `base: u32` (where its children's results start on the value stack) |
 
 The task text's "`TypeDecl` (32 bytes)" is confirmed, with two changes of
@@ -11293,7 +11294,7 @@ asked it to decline one is taken out of `transl_type`'s doc comment.
 | once per worker | `Decls::predefine` (R5a-1) | a row per predefined type: arity, `PREDEF` (`set_predefined`), `PLAIN_PARAMS` (decision 5), `LOCAL` (`set_local`: a predefined type is a bare identifier, ctype.ml:1870-1872), `DATATYPE` for those `Predef` declares as variants or records |
 | a group is entered | `Decls::enter` (R5a-3) | a row per declaration: arity, `LOCAL`, no manifest. For a recursive group the row of a declaration with a manifest gets a manifest whose body is a variable of the graph (`Some (Ctype.newvar ())`, typedecl.ml:89-92), held in `Decls::stubs`, and `ABBREV`: see decision 6 |
 | after `generalize_decl` | `Decls::install` (R5a-3) | the final row: `DATATYPE` or the manifest's template, `ABBREV` or `PRIVATE`; `constrained_bits`; `PLAIN_PARAMS`, or the parameter nodes in `AnnotState::params` for a declaration without it; then `Decls::mark_group`, the pass of `mark_manifests` over the group's rows on the graph's own template pool (`INHERITS`, `OPEN_ROW`) |
-| after the fixpoint | `Decls::install_variance` (R5a-7) | `variances`, `occurs`, `injective_bits` |
+| after the fixpoint | `Decls::properties` (R5a-7) | `variances`, `occurs`, `injective_bits` |
 
 `TypeTable::mark_manifests` takes a `Segment` and reads its template
 pools; a unit being checked has its templates in `Graph::template_nodes`.
@@ -11481,14 +11482,33 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    each round can only clear bits of a finite set of flags. The walks of
    well-foundedness end by OCaml's own `visited` sets. R5a-6 and R5a-7
    write that argument beside their loops and bound nothing.
-8. **`Tbl.iter` order is by name.** `used_variables` is a `Tbl` keyed by
-   the variable's name (typetexp.ml:707), so `globalize_used_variables`
-   visits the used variables in the order of their NAMES, not of first
-   use; which unbound variable is reported first is that order.
-   `TypeVars::used` is kept in order of first use (one push), and
-   R5a-2's `globalize` sorts the item's variables by text once (an item
-   has few) before it walks them; since an error only declines, the
-   order matters to R8c and is recorded here for it.
+8. **`globalize_used_variables` visits the used variables in the
+   increasing order of their names' bytes, and skips one that does not
+   unify.** `used_variables` is a `Tbl` keyed by the variable's name;
+   `Tbl.iter` walks the tree left, node, right (compiler/ml/tbl.ml:
+   76-82) and the tree is ordered by `compare` on the string keys
+   (tbl.ml:57, 66), which for strings is the order of their bytes,
+   a shorter string before a longer one it is a prefix of. So the
+   order is by NAME, not by first use, and which unbound variable is
+   reported first is that order. For each variable it makes a new
+   global variable and unifies it with the used one under a snapshot;
+   when that unification fails it backtracks and goes on WITHOUT an
+   error and without an entry for the variable (typetexp.ml:712-717:
+   `with _ -> Btype.backtrack snap; false`). `TypeVars::used` is kept
+   in order of first use (one push), and R5a-2's `globalize` sorts
+   the item's variables by their bytes once (an item has few) before
+   it walks them, and has the silent skip.
+   **A variable's name** (second turn): `validate_name`
+   (typetexp.ml:224-231) drops the name of a variable whose first
+   character is neither `_` nor an ASCII letter; the variable is still
+   entered in `used_variables` under the name as written. A source
+   program can write one: `'\"1a"` parses to `Ptyp_var "1a"` with the
+   parser of this repository (observed in the second turn), and
+   today's checker keeps the name (`'0:1a` in its canonical text,
+   observed) where these lines drop it. Not put to the OCaml compiler:
+   reported in the pull request as a difference to confirm. R5a-1
+   follows the OCaml lines
+   (`r5a_tests::a_variable_with_an_invalid_name_has_no_name`).
 9. **Names.** A name of the parse tree is a `StrIdx` of the unit's
    arena; a name of the checker is a `Name` of the worker's table. The
    join is `StrNames`, one `Name` per `StrIdx` in a dense table filled
@@ -11618,9 +11638,10 @@ reference.
 
 ### 10.4 Errors and warnings
 
-All 53 constructors of the inventory's table 9 (30 of typedecl.ml, 23 of
-typetexp.ml; the count is the table's: `awk '/^## 9/,0' R5A_INVENTORY.md
-| grep -c '^|[DT][0-9]'` prints 53). Each is DETECTED by the slice named
+All 53 constructors: 29 of typedecl.ml and 24 of typetexp.ml (from
+`compiler/ml`: `sed -n 26,55p typedecl.ml | grep -c '^  | [A-Z]'` prints
+29 and `sed -n 29,52p typetexp.ml | grep -c '^  | [A-Z]'` prints 24;
+the first version had 30 and 23). Each is DETECTED by the slice named
 and the unit takes the old road (decision 1); "pre-scan" means the unit
 was declined for the feature before the error could be met, "R5b" and
 "R6" that the construct is not R5a's.
@@ -11643,7 +11664,23 @@ The locations in the R5a-1 and R5a-2 rows were read in the lines cited.
 The locations of the other rows are read by the design turn of their
 slice; they matter to R8c only.
 
-**Warnings.** A deprecated type used in an annotation
+**Not among the 53**, and each a `Stop::Error` or a decline all the
+same: `Location.raise_errorf` for a fixed argument outside an external
+(typetexp.ml:335; R5a-1, when the walk reaches the parameter);
+`Error_forward` for an extension node in an annotation (typetexp.ml:588;
+declined, `ExtensionType`); `Ast_untagged_variants.Error` from
+`check_manifest_annotation` (typedecl.ml:355-360) and from the layout
+steps (1628-1649; the attributes that reach them decline); the errors
+and warnings of the external resolver (decision 11; declined,
+`FfiExternal`).
+
+**Warnings.** Warning 30 (`Duplicate_definitions`, typedecl.ml:1451,
+1463; R5a-4 for labels, R5a-5 for constructors) is a `DeclWarning`
+row (10.3). `Unused_value_declaration` (typedecl.ml:1991) is R4's
+`arm` of an external's binder (R5a-9). `Unused_type_declaration`
+(1529) is R4's `arm` of a type's binder (R5a-3). `Constraint_on_gadt`
+(typedecl.ml:476) is behind `GadtConstructor`: declined with GADTs.
+typetexp.ml prints no warning of its own. A deprecated type used in an annotation
 (`check_deprecated`, typetexp.ml:105-106) is R4's `use_found` at the
 constructor's `lid.loc`; unused type, constructor and label are R4's
 `arm` and `finish`. Both are rows of `Scopes::warnings`. The warning
@@ -11804,7 +11841,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | Slice | Builds | Files | Needs | Oracle | Step tests | Lines |
 |---|---|---|---|---|---|---:|
 | R5a-1 | The closed core of `transl_type`: `_`, a variable, a tuple, an arrow (labelled and optional parameters included), a constructor named by one component with variable parameters; `TypeVars` (used variables); `StrNames`; `CoreTypeRow`; the predefined rows | `walk/typetexp.rs`, `decl.rs` (`predefine`) | R3, R4 | `ANNOTATIONS` | a tuple of 10,000, an arrow of 10,000 parameters, a constructor nested 10,000 deep, 10,000 uses of one variable, 10,000 distinct variables | 450 (the prototype added 329 lines; the margin is for doc comments) |
-| R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize`, `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
+| R5a-2 | The rest of annotations: `as`, `'a.` and universal variables, `globalize` (in the order of the names' bytes, with the silent skip of decision 8), `transl_simple_type`, `transl_type_scheme`, paths and types of other units, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `ANNOTATIONS`, decision 5's witness | 10,000 aliases, 10,000 variables globalized | 550 |
 | R5a-3 | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs, `cyclic_abbrev` (`Recursive_abbrev` at step 5: without it every cyclic seed of the oracle differs), `generalize_decl`, `install`, `mark_group` | `decl.rs` | R5a-2 | generated groups at `Shapes` (10.6) | a group of 10,000; a head cycle of 10,000 | 600 |
 | R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups at `Shapes` | a record of 10,000 fields | 400 |
 | R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups at `Shapes` | a variant of 10,000 constructors | 450 |

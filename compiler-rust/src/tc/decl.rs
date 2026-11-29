@@ -48,7 +48,8 @@ pub const ROW_OF: u8 = 8;
 /// `TypeInfo` is the stub of `enter_type` (compiler/ml/typedecl.ml:67-103).
 pub const STUB: u8 = 16;
 
-/// [`MemberRow::flags`]: a mutable label.
+/// [`MemberRow::flags`]: a mutable label. (An optional label declines in
+/// R5a, `Declined::RecordAttribute`: there is no bit for it yet.)
 pub const MEMBER_MUTABLE: u32 = 1;
 /// The scheme holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
 /// slice of R5a sets it: rows decline.
@@ -129,7 +130,8 @@ pub struct DeclWarning {
 
 /// The predefined types in the order of their type indices, with their
 /// arity and whether `Predef` declares them as a variant, a record or an
-/// open type (compiler/ml/predef.ml:260-420, `common_initial_env`).
+/// open type (compiler/ml/predef.ml:260-420, `common_initial_env`;
+/// `char` is added by `build_initial_env`, 445).
 pub const PREDEFINED: [(&str, u16, bool); 18] = [
     ("int", 0, false),
     ("char", 0, false),

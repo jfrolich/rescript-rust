@@ -24,7 +24,7 @@ use crate::parse_arena::{CoreTypeIdx, ParseArena};
 pub struct CoreTypeRow {
     /// The node the annotation was translated to (`ctyp_type`). For the
     /// one `_` that stands for every argument of a constructor
-    /// (compiler/ml/typetexp.ml:359-363) it is the last of them.
+    /// (compiler/ml/typetexp.ml:360-365) it is the last of them.
     pub ty: Ty,
     /// For a constructor: the `Resolved` of its path (`Ttyp_constr`'s
     /// path). [`NONE`] for every other node.
@@ -92,16 +92,16 @@ impl TypeVars {
         todo!("R5a-1")
     }
 
-    /// `Tbl.find name !(used_variables ())` (compiler/ml/typetexp.ml:312):
+    /// `Tbl.find name !(used_variables ())` (compiler/ml/typetexp.ml:310):
     /// the node of a used variable, or `Ty(NONE)`. O(1): one bounds test
-    /// and at most two loads. (R5a-1)
+    /// and two loads (the head, then the row). (R5a-1)
     #[inline]
     pub fn used(&self, name: Name) -> Ty {
         todo!("R5a-1")
     }
 
     /// `used_variables () := Tbl.add name (v, loc)`
-    /// (compiler/ml/typetexp.ml:318-319). Amortized O(1): one row and one
+    /// (compiler/ml/typetexp.ml:316-317). Amortized O(1): one row and one
     /// head; `heads` grows to the name when it is beyond the end. The
     /// name must have no row. (R5a-1)
     pub fn add_used(&mut self, name: Name, ty: Ty, loc: u32) {
@@ -200,24 +200,31 @@ impl Annot<'_> {
     ///
     /// - `_` (296-303): a new variable without a name; `Stop::Error`
     ///   under [`Policy::Fixed`].
-    /// - a variable (304-321): `Stop::Error` when the name starts with
+    /// - a variable (304-320): `Stop::Error` when the name starts with
     ///   `_`; the node of [`TypeVars::used`] when the item used the name
     ///   (a node that is generic is copied with `Checker::copy`,
-    ///   `instance env`); else a new variable with the name, added with
-    ///   [`TypeVars::add_used`] at the node's location.
-    /// - an arrow (322-349): the parameters in order, then the result;
+    ///   `instance env`); else a new variable, added with
+    ///   [`TypeVars::add_used`] under its name at the node's location.
+    ///   The new variable holds the name only when the name's first
+    ///   character is `_` or an ASCII letter (`validate_name`, 224-231;
+    ///   a source program can write another: `'\"1a"`); else it has no
+    ///   name and is still found by the name at its next use.
+    /// - an arrow (321-352): the parameters in order, then the result;
     ///   an optional parameter's type is a constructor node of
     ///   [`AnnotState::option`] around it; one `Param` a parameter, its
     ///   label `name << 1 | optional` with the [`Name`] of the label, or
     ///   [`NONE`]; one arrow node of all the parameters the parser
     ///   grouped (`ParseArena::nary_arrow_args_slice`). A fixed argument
-    ///   is `Stop::Error`.
-    /// - a tuple (350-354): the components in order, one node.
-    /// - a constructor (355-391): the type is found first
+    ///   is `Stop::Error` when the walk reaches it (`Location.raise_errorf`,
+    ///   335: not one of the 53 constructors). The `option` node of an
+    ///   optional parameter may be made when the arrow is left
+    ///   (CHECKER_REWRITE 10.2, decision 12).
+    /// - a tuple (353-357): the components in order, one node.
+    /// - a constructor (358-390): the type is found first
     ///   ([`Annot::find_type`]); one `_` for a type of two or more
     ///   parameters stands for each of them and is translated once per
-    ///   parameter (359-363); another count than the type's arity is
-    ///   `Stop::Error` (364-369), before any argument is translated;
+    ///   parameter (360-365); another count than the type's arity is
+    ///   `Stop::Error` (366-371), before any argument is translated;
     ///   a type whose row has no `expand::PLAIN_PARAMS` stops here with
     ///   `Declined::NotBuilt` (its road is [`Annot::unify_params`],
     ///   R5a-2), before any argument is translated; then the arguments
@@ -287,16 +294,18 @@ impl Annot<'_> {
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
-    /// 705-734), both halves: the used variables in the order of their
-    /// names' text (`Tbl.iter`; CHECKER_REWRITE 10.2, decision 8).
+    /// 705-734), both halves: the used variables in the increasing
+    /// order of their names' bytes (`Tbl.iter`; CHECKER_REWRITE 10.2,
+    /// decision 8); a variable whose unification with its new global
+    /// variable fails is skipped without an error (712-717).
     /// O(v log v) for the v variables the item used. (R5a-2)
     pub fn globalize(&mut self, fixed: bool) -> Result<(), Stop> {
         todo!("R5a-2")
     }
 
     /// `transl_simple_type env fixed styp` (compiler/ml/typetexp.ml:
-    /// 736-742). O(1) plus [`Annot::transl_type`] and
-    /// [`Annot::globalize`]. (R5a-2)
+    /// 736-742), `make_fixed_univars` (741) included. O(1) plus
+    /// [`Annot::transl_type`] and [`Annot::globalize`]. (R5a-2)
     pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
         todo!("R5a-2")
     }
