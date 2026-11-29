@@ -1442,13 +1442,6 @@ mod replay {
         assert_eq!(marked, 2);
     }
 
-    /// The two implementations of the lowering's interface, given the
-    /// same statement, find the same things: each test builds one form on
-    /// rows and through the builder (`emit::builder`) and compares what
-    /// the visitor of `below` was given, in order, and the set of
-    /// variables `references` gives. The variables are numbered alike:
-    /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
-    /// globals; on the builder the same numbers.
     /// `let var = x;`.
     fn declaration(r: &mut Rows, u: &mut Unit, var: VarId) -> S {
         let value = r.var(&mut u.b, u.x);
@@ -1549,6 +1542,13 @@ mod replay {
         assert_eq!(reads[1], 10 * reads[0]);
     }
 
+    /// The two implementations of the lowering's interface, given the
+    /// same statement, find the same things: each test builds one form on
+    /// rows and through the builder (`emit::builder`) and compares what
+    /// the visitor of `below` was given, in order, and the set of
+    /// variables `references` gives. The variables are numbered alike:
+    /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
+    /// globals; on the builder the same numbers.
     mod both {
         use super::*;
         use crate::emit::builder::tests::replay::{found_here, referenced};

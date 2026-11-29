@@ -7275,12 +7275,14 @@ or decided.
 8. *Document.* The `State:` lines of items 1, 2, 3 and 6 of the
    eleventh turn's list named no pull request or a commit that is not
    on trunk.
-   `State:` done in this commit.
+   `State:` done in pull request 424 (its reviewer commit).
 9. *What the review did not rerun.* The three filters, clippy and
    `cargo doc` (CI's, on the head before this commit: 595, 109, 78;
    3,249 library tests passed, 24 ignored); the designer's check-mode
    runs and its breaks; the fixtures corpus under T6r-e (the builder's
    CI runs it).
+   `State:` after design turn 13: the fixtures corpus ran in the CI of
+   pull request 425 with zero differences ("T6r-e as built", below).
 
 **Design turn 13: the two sides compared form by form, and T6r-f built
 once.** The fourth turn of the row. Its pull request (429) holds this
@@ -7476,11 +7478,15 @@ are a function literal alone, two levels down, and two in one
 statement; an assignment to a member and to an index; a conditional; a
 sequence; a `new`; the nullish test of one reference; a `while` with a
 label; a `return` and a `throw`; a declaration with a value; the test
-of an `if`. Each asserts what is found, in which order and how many
-nodes are read, on both sides. All passed as written: no form was
+of an `if`. Each asserts what is found and in which order, on both
+sides; the number of nodes read is not compared in these pairs and no
+list to qualify is passed (item 4 of the corrections after the review
+of the thirteenth turn, below). All passed as written: no form was
 found on which the sides differ, and the builder could build every
 one. Each was seen to fail once on a break of the builder's side
-(lines of `builder.rs` at commit 75ed013140): `function` without
+(lines of `builder.rs` as the second commit of pull request 429 has
+them, "Builder: an assignment target read by the walks is a reference
+to a variable, asserted"): `function` without
 `HAS_FUN` (1946), the three literal pairs; in `each_operand` the
 object of a member target not visited (1559), the target's expression
 dropped (1562), the consequent dropped (1548), a sequence cut to its
@@ -7492,6 +7498,88 @@ declaration (1997), an `if` (1998); `below` without its reversal
 operand flags masked to `SEAL` (951), the literal two levels down.
 `declarations` was seen to fail on each side with the block arm taken
 out (`rows_stmt.rs:551`, three tests; `builder.rs:2130`, two).
+
+**Corrections after the review of the thirteenth turn.** The review
+read the built code of pull request 429, the posted build of T6r-f
+against the pass of the backend in use
+(`lambda/js_pass_external_shadow.rs`) construct by construct, and its
+prompt, and measured the build. What was built is kept; these are
+decided or owed.
+
+1. *The cost of T6r-f, measured (item 1 of the twelfth turn's list).*
+   The posted build applied on the head of pull request 429, against
+   that head, on a 3,735-module application, ten alternating clean
+   builds a side with one worker: the check-mode extra moves by
+   +0.008% of the check build by means and +0.006% by medians. By its
+   counts the slice reads less (`descended` falls by 15% and 17%); by
+   instructions it is level with T6r-e, inside the spread of the
+   measurement.
+   `State:` accepted: "at or below T6r-e" is met within the
+   measurement. Row T6r ends at about +0.09% by means and +0.12% by
+   medians of the about +0.1% it was given, and phase C of T6 at
+   about +0.19% to +0.23% of its +0.3%; the reads of rows go at the
+   flip (decision 1).
+2. *Decision 30 is a correction, confirmed against the backend in
+   use.* That backend asks `is_js_global` of the identifier of EVERY
+   variable where the lowering reads the flag: `var_may_change`
+   (`lam_compile_arguments.rs`, the rule `delay_safe` follows), the
+   dotted-name rule beside it (`runs_no_code`), and the duplicable
+   rule of `lam_compile_external.rs` (`external_duplicable`). A
+   variable of the input without the flag made those three rules
+   answer for it as for a local; no unit of the three corpora has such
+   a variable where a rule asks, so check mode never showed it.
+   `State:` accepted as part of T6r-f. Owed to T6v's list of tests:
+   one oracle test through the lowering in which an input variable
+   that is a JavaScript global stands where each of the three rules
+   asks.
+3. *A function literal without a closed row.* The walk binds a
+   parameter by its home and finds a literal's body through its row.
+   Both hold for every literal a lowered unit can have, by reading:
+   the four sites that make a literal (`call.rs`, `expr.rs`,
+   `ffi_args.rs`, `import.rs`) each close its scope in the next
+   statement (`names::close` gives the parameters their home), and a
+   copy gets its row from `Log::copied` and its parameters their home
+   from `Log::bind` (`Bir::copy_subtree`). So the arm of the descent
+   that takes a literal without a closed row outside a quiet walk is
+   not reached, and a unit with a literal has a row past the first.
+   `State:` accepted for T6r-f as built. Owed to the turn that next
+   edits the replay (T6u): a debug assertion in that arm that the walk
+   is quiet, seen to hold on the three filters and the three corpora,
+   or the program that reaches it.
+4. *What the pairs of `replay::both` compare.* The finds and their
+   order. Not the number of nodes read (rows read every node of a
+   statement, the builder those its flags admit, so the two differ by
+   design), and not what is marked: no pair passes a list to qualify.
+   `State:` the text of this turn is corrected. Owed to T6v's list: a
+   pair that qualifies one of two references and compares what each
+   side marked; and the forms a `HAS_GLOBAL` descent can meet that
+   have no pair (an array, an object with a computed key, a template
+   and a string append, `typeof`, `in`, a unary operator, an index
+   read, the bounds of a range loop, the subject of a `for ... of`,
+   the discriminant of a `switch`).
+5. *Decision 34, one commit of 1,035 changed lines.* `State:`
+   accepted: the build is applied as posted and reviewed by comparing
+   trees, and the posted build was read against the pass of the
+   backend in use in this review.
+6. *`JsStmt::declarations`, two gaps of its tests.* No test on rows
+   makes a block with a hole (the builder's does), and no test on
+   either side has a record rest (a lowered unit has none until T4d).
+   `State:` owed to T4d, which gives the rest back, and to T6v for the
+   hole on rows.
+7. *`deep_constant`'s stack* is a local `SmallVec` of eight: an
+   element nested deeper allocates on each call. `State:` accepted
+   (it runs for block declarations in a unit with an underscored
+   global only); the cost note says so from T6u's turn on.
+8. *Document.* A commit of the branch was named by a hash that does
+   not exist; the prompt named `lower_with_resolver` where the seven
+   lines are in `State::with`, and `open` for two functions; items 8
+   and 9 of the twelfth turn's list had no line. `State:` done in
+   pull request 429 (its reviewer commit).
+9. *What the review did not rerun.* The three filters, clippy and
+   `cargo doc` (CI's, on the head before the reviewer commit: 595,
+   125, 81; 3,268 library tests passed, 24 ignored); the designer's
+   check-mode runs and breaks; the fixtures corpus under T6r-f (the
+   builder's CI runs it).
 
 ### 11.5 Worker prompt for T4b
 
@@ -13714,14 +13802,15 @@ globals.rs and adds two to oracle_tests.rs).
 Yours: src/bir/lower/globals.rs (all of it); in src/bir/lower/names.rs
 the two constants `QUIET` and `UNNAMED`, the doc comment and the body
 of `replay`, the struct `Replay`, `Replay::statements`, `advance`,
-`statement`, the new `open`, `header`, `unnamed_literal`,
+`statement`, the new `Replay::open`, `header`, `unnamed_literal`,
 `enter_function` and `enter_cases`, and in its tests the two step
-tests this task names; seven lines in `lower_with_resolver` of
+tests this task names; seven lines in `State::with` of
 src/bir/lower/mod.rs; the tests added at the end of
 src/bir/lower/oracle_tests.rs. Nothing else. You add no function to a
 trait and none to `Rows` or the builder. Not yours: src/bir/j and
 src/emit (the interface is on trunk); `scope.rs` and `close.rs`; the
-log's side of names.rs (`open`, `close`, `adopt`, `Log`); unit.rs (no
+log's side of names.rs (the free functions `open`, `close` and
+`adopt`, and `Log`); unit.rs (no
 pin moves); the legacy pass src/lambda/js_pass_external_shadow.rs.
 
 How to build it. Apply the posted build AS IT IS, from the repository
@@ -13788,7 +13877,7 @@ What the slice is, so that you can check what you applied:
   An unnamed literal (no closed row, or eta-reduced) is walked in an
   active unit with `Frame::leave == QUIET`: nothing named, nothing
   reserved, its statements counted.
-- mod.rs: where `lower_with_resolver` copies the input's variables,
+- mod.rs: where `State::with` copies the input's variables,
   one that `globals::is_js_global` gets `arena.mark_js_global(var)`.
 
 Tests. In globals.rs `row_sizes` stays (12 and 8) and the two tests
