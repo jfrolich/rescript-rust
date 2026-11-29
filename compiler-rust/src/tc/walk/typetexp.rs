@@ -9,13 +9,16 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
-use super::super::Stop;
-use super::super::graph::{NONE, Ty};
+use super::super::expand::PLAIN_PARAMS;
+use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
-use super::super::scope::Scopes;
+use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, USED};
 use super::super::unify::Checker;
+use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parser::ast::{ArgLabel, CoreTypeDesc, TypeArg};
+use crate::parser::longident::Longident;
 
 /// What the walk leaves for one annotation node, indexed by its
 /// `CoreTypeIdx` (CHECKER_REWRITE 3.2).
@@ -89,7 +92,12 @@ impl TypeVars {
     /// per item and no step test would see it (a fill counts no step).
     /// No allocation. (R5a-1)
     pub fn forget_used(&mut self) {
-        todo!("R5a-1")
+        for used in &self.used {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.heads[used.name.0 as usize] = NONE;
+        }
+        self.used.clear();
     }
 
     /// `Tbl.find name !(used_variables ())` (compiler/ml/typetexp.ml:310):
@@ -97,7 +105,10 @@ impl TypeVars {
     /// and two loads (the head, then the row). (R5a-1)
     #[inline]
     pub fn used(&self, name: Name) -> Ty {
-        todo!("R5a-1")
+        match self.heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => self.used[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `used_variables () := Tbl.add name (v, loc)`
@@ -105,7 +116,13 @@ impl TypeVars {
     /// head; `heads` grows to the name when it is beyond the end. The
     /// name must have no row. (R5a-1)
     pub fn add_used(&mut self, name: Name, ty: Ty, loc: u32) {
-        todo!("R5a-1")
+        let at = name.0 as usize;
+        if at >= self.heads.len() {
+            self.heads.resize(at + 1, NONE);
+        }
+        debug_assert_eq!(self.heads[at], NONE, "a used variable is added once");
+        self.heads[at] = self.used.len() as u32;
+        self.used.push(UsedVar { name, ty, loc });
     }
 
     /// `reset_type_variables` (compiler/ml/typetexp.ml:213-216) and the
@@ -132,12 +149,23 @@ impl StrNames {
     /// table) and one store. The table grows to the string's index.
     /// (R5a-1)
     pub fn name(&mut self, arena: &ParseArena, names: &mut NameTable, text: StrIdx) -> Name {
-        todo!("R5a-1")
+        let at = text.raw() as usize;
+        if let Some(&name) = self.by_str.get(at)
+            && name != NONE
+        {
+            return Name(name);
+        }
+        let name = names.intern(arena.get_string(text));
+        if at >= self.by_str.len() {
+            self.by_str.resize(at + 1, NONE);
+        }
+        self.by_str[at] = name.0;
+        name
     }
 
     /// O(1): forget the unit's strings, keeping the capacity. (R5a-1)
     pub fn reset(&mut self) {
-        todo!("R5a-1")
+        self.by_str.clear();
     }
 }
 
@@ -255,7 +283,12 @@ impl Annot<'_> {
     /// nested in another. No recursion: an annotation 10,000 deep uses the two
     /// stacks. No allocation beyond the growth of the pools. (R5a-1)
     pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
-        todo!("R5a-1")
+        let result = self.walk(root, policy);
+        if result.is_err() {
+            self.st.frames.clear();
+            self.st.values.clear();
+        }
+        result
     }
 
     /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107)
@@ -270,7 +303,22 @@ impl Annot<'_> {
     /// (R5a-2). O(1) plus the open layers: 3 steps, one in each of the
     /// three calls. (R5a-1)
     pub fn find_type(&mut self, name: Name, loc: u32) -> Result<(u32, u32), Stop> {
-        todo!("R5a-1")
+        let key = Key::new(name, Namespace::Type);
+        let Some(found) = self.scopes.find(key) else {
+            return Err(Stop::Error);
+        };
+        // What the open hides is not read here: `find_type` reports
+        // nothing of it (the shadowing warning is a row of `use_found`).
+        self.scopes.use_found(found, key, loc);
+        match found.item.kind() {
+            ResolvedKind::Binder(binder)
+                if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
+            {
+                self.scopes.mark(binder, USED);
+                Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
+            }
+            _ => Err(Stop::Declined(Declined::TypePath)),
+        }
     }
 
     /// The parameters of a constructor against its arguments, for a type
@@ -316,6 +364,334 @@ impl Annot<'_> {
     /// `Checker::generalize`. (R5a-2)
     pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
         todo!("R5a-2")
+    }
+}
+
+/// What the helpers of [`Annot::transl_type`] answer for a frame whose
+/// node is not a tuple, a constructor or an arrow, and for a
+/// constructor's row whose `Resolved` is not a binder. `Annot::enter`
+/// pushes no such frame and writes no such row, so no program reaches
+/// it; the helpers stay total without a panic.
+const NOT_A_FRAME: Stop = Stop::Declined(Declined::NotBuilt);
+
+/// The parameters of an arrow node's description: the list the parser
+/// grouped (one read of the arena's table of grouped arrows,
+/// `ParseArena::nary_arrow_args_slice`), or the one parameter. O(1)
+/// plus that read; no step.
+fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] {
+    arena
+        .nary_arrow_args_slice(first)
+        .unwrap_or(std::slice::from_ref(first))
+}
+
+impl Annot<'_> {
+    /// The loop of [`Annot::transl_type`]: the root entered, then while a
+    /// frame is on the stack its next child entered or, when it has none
+    /// left, the frame left and its node pushed in place of its
+    /// children's results. O(nodes entered) iterations, each the cost of
+    /// [`Annot::child`] and [`Annot::enter`] or of [`Annot::leave`]; no
+    /// recursion. The loop over frames is what
+    /// `a_constructor_nested_ten_thousand_deep` runs 10,000 deep.
+    fn walk(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+        if policy == Policy::Univars {
+            return Err(Stop::Declined(Declined::PolyType));
+        }
+        self.enter(root, policy)?;
+        while let Some(&frame) = self.st.frames.last() {
+            match self.child(frame)? {
+                Some(child) => {
+                    self.st.frames.last_mut().expect("the frame just read").next += 1;
+                    self.enter(child, policy)?;
+                }
+                None => {
+                    self.st.frames.pop();
+                    let ty = self.leave(frame)?;
+                    self.st.rows[frame.node as usize].ty = ty;
+                    self.st.values.truncate(frame.base as usize);
+                    self.st.values.push(ty);
+                }
+            }
+        }
+        Ok(self.st.values.pop().expect("the root's node"))
+    }
+
+    /// Write the row of `node`, growing [`AnnotState::rows`] to it when it
+    /// is beyond the end. Amortized O(1), no step.
+    fn set_row(&mut self, node: CoreTypeIdx, row: CoreTypeRow) {
+        let at = node.0 as usize;
+        if at >= self.st.rows.len() {
+            self.st.rows.resize(at + 1, NO_ROW);
+        }
+        self.st.rows[at] = row;
+    }
+
+    /// `newvar ?name ()` (compiler/ml/ctype.ml `newvar`): a variable at
+    /// the current level whose serial is its index, named by the [`Name`]
+    /// in `name` or by none ([`NONE`]). O(1): one node.
+    fn new_var(&mut self, name: u32) -> Ty {
+        let serial = self.c.g.nodes.len() as u32;
+        let level = self.c.g.level;
+        self.c.g.push(Node {
+            head: VAR,
+            level,
+            a: name,
+            b: serial,
+        })
+    }
+
+    /// Push the frame of a tuple, a constructor or an arrow whose children
+    /// start at the top of [`AnnotState::values`]. Amortized O(1).
+    fn push_frame(&mut self, node: CoreTypeIdx) {
+        self.st.frames.push(Frame {
+            node: node.0,
+            next: 0,
+            base: self.st.values.len() as u32,
+        });
+    }
+
+    /// Enter annotation node `node` (1 step): a leaf (`_`, a variable)
+    /// is translated, its row written and its node pushed on
+    /// [`AnnotState::values`]; a tuple, an arrow or a constructor gets
+    /// its row (a constructor's with its `Resolved`, found here before
+    /// any argument) and a frame. Every other description, and a node
+    /// with an attribute, declines here, before its children. O(1) plus,
+    /// for a variable, one [`StrNames::name`] and one
+    /// [`TypeVars::used`] (and `Checker::copy` of a generic node), for a
+    /// constructor one [`StrNames::name`] and [`Annot::find_type`] (3
+    /// steps) and one `TypeInfo` load.
+    fn enter(&mut self, node: CoreTypeIdx, policy: Policy) -> Result<(), Stop> {
+        #[cfg(test)]
+        super::super::steps::tick();
+        let arena = self.arena;
+        let core = arena.get_core_type(node);
+        // `Builtin_attributes.warning_scope` (typetexp.ml:281-282) is not
+        // built: CHECKER_REWRITE 10.4.
+        if !core.ptyp_attributes.is_empty() {
+            return Err(Stop::Declined(Declined::TypeAttribute));
+        }
+        let leaf = match &core.ptyp_desc {
+            // typetexp.ml:296-303.
+            CoreTypeDesc::Ptyp_any => {
+                if policy == Policy::Fixed {
+                    return Err(Stop::Error);
+                }
+                self.new_var(NONE)
+            }
+            // typetexp.ml:304-320.
+            CoreTypeDesc::Ptyp_var(text) => {
+                let spelled = arena.get_string(*text);
+                if spelled.starts_with('_') {
+                    return Err(Stop::Error);
+                }
+                let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
+                let used = self.st.vars.used(name);
+                if used.0 != NONE {
+                    // `instance env`: a node that is not generic is
+                    // itself (`copy`, compiler/ml/ctype.ml:744-797).
+                    let repr = self.c.g.repr(used);
+                    if self.c.g.nodes[repr.0 as usize].level == GENERIC {
+                        self.c.copy(used)
+                    } else {
+                        used
+                    }
+                } else {
+                    // `newvar ~name` drops a name that `validate_name`
+                    // refuses (typetexp.ml:224-231, 231): its first
+                    // character is `_` (refused above) or an ASCII letter.
+                    // The used variable has the name as written (316-317).
+                    let named = spelled.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+                    let ty = self.new_var(if named { name.0 } else { NONE });
+                    self.st.vars.add_used(name, ty, core.ptyp_loc.0);
+                    ty
+                }
+            }
+            // typetexp.ml:358-371: the type found first, then the count.
+            CoreTypeDesc::Ptyp_constr((lid, list)) => {
+                let Longident::Lident(text) = arena.get_longident(lid.txt) else {
+                    return Err(Stop::Declined(Declined::TypePath));
+                };
+                let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
+                let (resolved, type_index) = self.find_type(name, lid.loc.0)?;
+                let info = self.c.types.info(type_index);
+                let arity = u32::from(info.arity);
+                let args = arena.type_list(*list);
+                let repeated = arity > 1
+                    && args.len() == 1
+                    && matches!(arena.get_core_type(args[0]).ptyp_desc, CoreTypeDesc::Ptyp_any);
+                if !repeated && args.len() != arity as usize {
+                    return Err(Stop::Error);
+                }
+                // CHECKER_REWRITE 10.2, decision 5: without the bit the
+                // road is `Annot::unify_params` (R5a-2).
+                if info.reserved & PLAIN_PARAMS == 0 {
+                    return Err(Stop::Declined(Declined::NotBuilt));
+                }
+                self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
+                self.push_frame(node);
+                return Ok(());
+            }
+            CoreTypeDesc::Ptyp_tuple(_) | CoreTypeDesc::Ptyp_arrow(_) => {
+                self.set_row(node, NO_ROW);
+                self.push_frame(node);
+                return Ok(());
+            }
+            CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
+            CoreTypeDesc::Ptyp_alias(_) => return Err(Stop::Declined(Declined::AliasType)),
+            CoreTypeDesc::Ptyp_variant(_) => return Err(Stop::Declined(Declined::PolyVariantType)),
+            CoreTypeDesc::Ptyp_poly(_) => return Err(Stop::Declined(Declined::PolyType)),
+            CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
+            CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
+        };
+        self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
+        self.st.values.push(leaf);
+        Ok(())
+    }
+
+    /// The type index of a constructor's frame: the payload of the binder
+    /// its row's `Resolved` names. O(1): two loads.
+    fn type_index(&self, node: u32) -> Result<u32, Stop> {
+        match Resolved(self.st.rows[node as usize].resolved).kind() {
+            ResolvedKind::Binder(binder) => Ok(self.scopes.binders.payload[binder.0 as usize]),
+            _ => Err(NOT_A_FRAME),
+        }
+    }
+
+    /// The child of `frame` to enter next, or `None` when it has none
+    /// left: a tuple's components in order (typetexp.ml:353-357), a
+    /// constructor's arguments in order with the one `_` of a type of two
+    /// or more parameters given once per parameter (360-365), an arrow's
+    /// parameters in order and then its result (321-352). A fixed
+    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) and a
+    /// parameter with an attribute declines (`TypeAttribute`), both when
+    /// the walk reaches them. O(1): for an arrow one read of the arena's
+    /// table of grouped arrows; for a repeated `_` one `TypeInfo` load.
+    fn child(&self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
+        let arena = self.arena;
+        let next = frame.next as usize;
+        Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+            CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
+            CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
+                // One `_`: as many times as the type has parameters (the
+                // arity was checked when the node was entered).
+                [any] if matches!(arena.get_core_type(*any).ptyp_desc, CoreTypeDesc::Ptyp_any) => {
+                    let arity = usize::from(self.c.types.info(self.type_index(frame.node)?).arity);
+                    (next < arity).then_some(*any)
+                }
+                args => args.get(next).copied(),
+            },
+            CoreTypeDesc::Ptyp_arrow(arrow) => {
+                let (first, ret, _) = &**arrow;
+                let params = arrow_params(arena, first);
+                match params.get(next) {
+                    Some(param) => {
+                        if param.fixed.is_some() {
+                            return Err(Stop::Error);
+                        }
+                        if !param.attrs.is_empty() {
+                            return Err(Stop::Declined(Declined::TypeAttribute));
+                        }
+                        Some(param.typ)
+                    }
+                    None => (next == params.len()).then_some(*ret),
+                }
+            }
+            _ => return Err(NOT_A_FRAME),
+        })
+    }
+
+    /// Leave `frame`, whose children's nodes are the top of
+    /// [`AnnotState::values`] from its `base`: the node of a tuple, of a
+    /// constructor (each argument first lowered to the current level with
+    /// `Checker::lower`, 1 step each and a clash `Stop::Error`; then a
+    /// list with an empty memo slot), or of an arrow (one `Param` a
+    /// parameter, its label the [`Name`] of the label shifted left with
+    /// the optional bit). The `option` node of an optional parameter is
+    /// made here, when the arrow is left, and not right after the
+    /// parameter's type as OCaml makes it (typetexp.ml:326-331): nothing
+    /// can tell the two orders apart (CHECKER_REWRITE 10.2, decision 12).
+    /// O(children): one list slot or one `Param` each, one more node an
+    /// optional parameter, one `StrNames::name` a label, and for an arrow
+    /// one read of the arena's table of grouped arrows; no allocation
+    /// beyond the growth of the graph's pools. The loops are those of
+    /// `a_tuple_of_ten_thousand` (a tuple's components),
+    /// `an_arrow_of_ten_thousand_parameters` (an arrow's parameters) and
+    /// `a_constructor_nested_ten_thousand_deep` (a constructor's
+    /// arguments, one a level).
+    fn leave(&mut self, frame: Frame) -> Result<Ty, Stop> {
+        let arena = self.arena;
+        let level = self.c.g.level;
+        let base = frame.base as usize;
+        let count = (self.st.values.len() - base) as u32;
+        Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+            CoreTypeDesc::Ptyp_tuple(_) => {
+                let b = self.c.g.lists.len() as u32;
+                self.c.g.lists.extend_from_slice(&self.st.values[base..]);
+                self.c.g.push(Node {
+                    head: TUPLE | count << 8,
+                    level,
+                    a: 0,
+                    b,
+                })
+            }
+            // typetexp.ml:372-385 for a type with `PLAIN_PARAMS`: the
+            // instance of each parameter is a fresh variable, and
+            // `unify_var` of it with the argument is `update_level`
+            // (compiler/ml/ctype.ml:2748-2767, 584-640). No node is made
+            // for the instance (CHECKER_REWRITE 10.2, decision 5).
+            CoreTypeDesc::Ptyp_constr(_) => {
+                let type_index = self.type_index(frame.node)?;
+                for at in base..self.st.values.len() {
+                    let arg = self.st.values[at];
+                    self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+                }
+                let b = self.c.g.lists.len() as u32;
+                self.c.g.lists.push(Ty(NONE));
+                self.c.g.lists.extend_from_slice(&self.st.values[base..]);
+                self.c.g.push(Node {
+                    head: CONSTR | count << 8,
+                    level,
+                    a: type_index,
+                    b,
+                })
+            }
+            CoreTypeDesc::Ptyp_arrow(arrow) => {
+                let (first, _, _) = &**arrow;
+                let params = arrow_params(arena, first);
+                let b = self.c.g.params.len() as u32;
+                for (at, param) in params.iter().enumerate() {
+                    let mut ty = self.st.values[base + at];
+                    let (label, loc) = match &param.lbl {
+                        ArgLabel::Nolabel => (NONE, NONE),
+                        ArgLabel::Labelled(label) => {
+                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
+                            (name.0 << 1, label.loc.0)
+                        }
+                        ArgLabel::Optional(label) => {
+                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
+                            let list = self.c.g.lists.len() as u32;
+                            self.c.g.lists.push(Ty(NONE));
+                            self.c.g.lists.push(ty);
+                            ty = self.c.g.push(Node {
+                                head: CONSTR | 1 << 8,
+                                level,
+                                a: self.st.option,
+                                b: list,
+                            });
+                            (name.0 << 1 | 1, label.loc.0)
+                        }
+                    };
+                    self.c.g.params.push(Param { ty, label, loc });
+                }
+                let result = self.st.values[base + params.len()];
+                self.c.g.push(Node {
+                    head: ARROW | (params.len() as u32) << 8,
+                    level,
+                    a: result.0,
+                    b,
+                })
+            }
+            _ => return Err(NOT_A_FRAME),
+        })
     }
 }
 

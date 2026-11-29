@@ -1,0 +1,1 @@
+- Checker rewrite R5a-1: the new checker translates the closed core of type annotations (variables, `_`, tuples, arrows, constructors of one component) and enters the predefined types.
