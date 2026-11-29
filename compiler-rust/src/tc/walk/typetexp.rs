@@ -266,14 +266,15 @@ impl Annot<'_> {
     /// the node of annotation `root`, every node made at the current
     /// level, the row of every annotation node written.
     ///
-    /// The arms R5a-1 builds, each as OCaml has it:
+    /// The arms, each as OCaml has it:
     ///
     /// - `_` (296-303): a new variable without a name; `Stop::Error`
     ///   under [`Policy::Fixed`].
     /// - a variable (304-320): `Stop::Error` when the name starts with
-    ///   `_`; the node of [`TypeVars::used`] when the item used the name
-    ///   (a node that is generic is copied with `Checker::copy`,
-    ///   `instance env`); else a new variable, added with
+    ///   `_`; the node of [`Annot::univar`] when a binder that is open
+    ///   has the name, else of [`TypeVars::used`] when the item used the
+    ///   name (either one, when it is generic, copied with
+    ///   `Checker::copy`, `instance env`); else a new variable, added with
     ///   [`TypeVars::add_used`] under its name at the node's location.
     ///   The new variable holds the name only when the name's first
     ///   character is `_` or an ASCII letter (`validate_name`, 224-231;
@@ -295,26 +296,50 @@ impl Annot<'_> {
     ///   parameters stands for each of them and is translated once per
     ///   parameter (360-365); another count than the type's arity is
     ///   `Stop::Error` (366-371), before any argument is translated;
-    ///   a type whose row has no `expand::PLAIN_PARAMS` stops here with
-    ///   `Declined::NotBuilt` (its road is [`Annot::unify_params`],
-    ///   R5a-2), before any argument is translated; then the arguments
-    ///   in order; then, per argument, `Checker::lower` to the current
-    ///   level (CHECKER_REWRITE 10.2, decision 5; a clash is
-    ///   `Stop::Error`); then one constructor node with an empty memo
-    ///   slot.
+    ///   then the arguments in order. For a type whose row has
+    ///   `expand::PLAIN_PARAMS` (one bit of the `TypeInfo` row, loaded
+    ///   again when the node is left), per argument `Checker::lower` to
+    ///   the current level (CHECKER_REWRITE 10.2, decision 5; a clash is
+    ///   `Stop::Error`), then one constructor node with an empty memo
+    ///   slot; for any other type the node, then
+    ///   [`Annot::unify_params`] (372-389; 10.12, decision 19).
+    /// - an alias (394-428; 10.12, decision 14): when the node is
+    ///   entered, the alias's variable is the universal variable of its
+    ///   name (no instance, 398), or the instance of the used variable
+    ///   (400), or a new variable without a name entered with
+    ///   [`TypeVars::add_used`] at the ALIAS node's location (409-411),
+    ///   before the aliased type; then the aliased type, the frame's one
+    ///   child; when the frame is left, `Checker::unify_var` of the
+    ///   variable with the aliased type's node (a clash, a self-alias
+    ///   the occurrence test refuses included, is `Stop::Error`,
+    ///   `Alias_type_mismatch`). A used name answers the aliased type's
+    ///   node; a new alias answers its variable and gives the
+    ///   representative, when it is a variable without a name, the
+    ///   alias's name as written (417-426, no `validate_name`).
+    /// - a polymorphic type (545-571; 10.12, decision 18): when the node
+    ///   is entered, `Graph::begin_def` and a variable a name of the
+    ///   binder (named when `validate_name` keeps it), each a row of
+    ///   [`TypeVars::univars`] found through [`TypeVars::univar_heads`];
+    ///   then the body, the frame's one child; when the frame is left
+    ///   the heads put back, `Graph::end_def`, `Checker::generalize` of
+    ///   the body, one marking walk of the body for the `deep_occur` of
+    ///   every variable of the binder, each variable that occurs made a
+    ///   universal variable (one that is not a generic variable is
+    ///   `Stop::Error`, `Cannot_quantify`), one generic `Poly` node of
+    ///   the body and the bound variables, lowered to the current level.
     ///
     /// Everything else stops with the `Declined` variant of
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
-    /// [`Policy::Univars`] and a polymorphic type (`PolyType`), an alias
-    /// (`AliasType`), a path of more than one component (`TypePath`), an
-    /// object, a polymorphic variant, a package, an extension, a node or
-    /// a parameter with an attribute (`TypeAttribute`), and a constructor
-    /// whose type's row has no `expand::PLAIN_PARAMS` (`NotBuilt`: R5a-2).
-    /// The test is one bit of the `TypeInfo` row the arm has loaded for
-    /// the arity, whatever the number of parameters.
+    /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path of
+    /// more than one component (`TypePath`), an object, a polymorphic
+    /// variant, a package, an extension, and a node or a parameter with
+    /// an attribute (`TypeAttribute`).
     ///
-    /// On `Err` the two stacks are emptied; nodes and rows made so far
-    /// stay (the unit is dropped).
+    /// On `Err` the two stacks are emptied, the graph's level is put back
+    /// to what it was at entry (a binder raised it) and the universal
+    /// variables of the binders still open are dropped with their heads
+    /// (10.12, decision 21); nodes and rows made so far stay (the unit is
+    /// dropped).
     ///
     /// Cost: 1 step an annotation node entered (a repeated `_` counts
     /// each time), plus per arrow parameter one `Param` and one read of
@@ -322,8 +347,17 @@ impl Annot<'_> {
     /// and per constructor one [`Annot::find_type`] (3 steps) and one
     /// level test an argument (1 step in `Checker::lower`): 4 steps a
     /// constructor without arguments, 5 a constructor of one argument
-    /// nested in another. No recursion: an annotation 10,000 deep uses the two
-    /// stacks. No allocation beyond the growth of the pools. (R5a-1)
+    /// nested in another. An alias: 1 step entered, one
+    /// `NameTable::intern` and one `Checker::unify_var` (a new variable
+    /// against a node without a child walks nothing); a use of an
+    /// alias's name: 1 step and one link followed. A variable or an alias
+    /// inside or outside a binder pays the test `univars.is_empty()`. A
+    /// binder of u variables over a body of n nodes: 1 step a variable
+    /// entered, n for `generalize`, n for the marking walk, 1 a variable
+    /// to bind, n for the last lowering. A constructor of a type without
+    /// `PLAIN_PARAMS`: [`Annot::unify_params`]. No recursion: an
+    /// annotation 10,000 deep uses the two stacks. No allocation beyond
+    /// the growth of the pools. (R5a-1, R5a-2)
     pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
         let level = self.c.g.level;
         let result = self.walk(root, policy);
@@ -380,8 +414,9 @@ impl Annot<'_> {
     /// group has, and a stub's row has `PLAIN_PARAMS`: CHECKER_REWRITE
     /// 10.12, decision 19), then `enforce_constraints` on the node
     /// (387-389; ctype.ml:1333-1342): a second copy session of the
-    /// parameters at the node's level and `Checker::unify` of each
-    /// instance with its argument.
+    /// parameters at the node's level and `Checker::unify_var` of each
+    /// instance with its argument (`subst`'s `!unify'`, ctype.ml:1129-1130,
+    /// which is `unify_var`, 2767).
     ///
     /// The declared parameters are the `arity` nodes of
     /// [`AnnotState::params`] from `AnnotState::params_of[type_index]`
@@ -400,7 +435,25 @@ impl Annot<'_> {
     /// the unifications. No allocation beyond the growth of the pools.
     /// (R5a-2)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
-        todo!("R5a-2")
+        let start = match self.st.params_of.get(type_index as usize) {
+            Some(&start) if start != NONE => start,
+            _ => return Err(Stop::Declined(Declined::NotBuilt)),
+        };
+        let arity = u32::from(self.c.types.info(type_index).arity);
+        let mark = self.st.values.len();
+        // typetexp.ml:373-385: `instance_list decl.type_params`, then
+        // `unify_var` of each instance with its argument.
+        let result = self.unify_instances(start, arity, args);
+        self.st.values.truncate(mark);
+        result?;
+        // `enforce_constraints` (ctype.ml:1333-1342): `subst` at the
+        // node's level (1115-1116), whose `!unify'` is `unify_var`
+        // (1129-1130, 2767).
+        let level = std::mem::replace(&mut self.c.g.level, self.c.g.nodes[node.0 as usize].level);
+        let result = self.unify_instances(start, arity, args);
+        self.c.g.level = level;
+        self.st.values.truncate(mark);
+        result
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
@@ -694,11 +747,6 @@ impl Annot<'_> {
                 if !repeated && args.len() != arity as usize {
                     return Err(Stop::Error);
                 }
-                // CHECKER_REWRITE 10.2, decision 5: without the bit the
-                // road is `Annot::unify_params` (R5a-2).
-                if info.reserved & PLAIN_PARAMS == 0 {
-                    return Err(Stop::Declined(Declined::NotBuilt));
-                }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
                 self.push_frame(node);
                 return Ok(());
@@ -874,21 +922,31 @@ impl Annot<'_> {
             // `unify_var` of it with the argument is `update_level`
             // (compiler/ml/ctype.ml:2748-2767, 584-640). No node is made
             // for the instance (CHECKER_REWRITE 10.2, decision 5).
+            // Without the bit (CHECKER_REWRITE 10.2, decision 5) the node
+            // is made and then `Annot::unify_params` runs (typetexp.ml:
+            // 373-389).
             CoreTypeDesc::Ptyp_constr(_) => {
                 let type_index = self.type_index(frame.node)?;
-                for at in base..self.st.values.len() {
-                    let arg = self.st.values[at];
-                    self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+                let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
+                if plain {
+                    for at in base..self.st.values.len() {
+                        let arg = self.st.values[at];
+                        self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+                    }
                 }
                 let b = self.c.g.lists.len() as u32;
                 self.c.g.lists.push(Ty(NONE));
                 self.c.g.lists.extend_from_slice(&self.st.values[base..]);
-                self.c.g.push(Node {
+                let constr = self.c.g.push(Node {
                     head: CONSTR | count << 8,
                     level,
                     a: type_index,
                     b,
-                })
+                });
+                if !plain {
+                    self.unify_params(type_index, base as u32, constr)?;
+                }
+                constr
             }
             CoreTypeDesc::Ptyp_arrow(arrow) => {
                 let (first, _, _) = &**arrow;
@@ -1095,6 +1153,43 @@ impl Annot<'_> {
             let used = self.st.vars.used[row];
             let declared = self.declared(used.name);
             self.c.unify(used.ty, declared).map_err(|_clash| Stop::Error)?;
+        }
+        Ok(())
+    }
+
+    /// One loop of [`Annot::unify_params`]: `instance_list` of the
+    /// `arity` declared parameters from `start` (compiler/ml/ctype.ml:
+    /// 891-894: ONE copy session, `Graph::copy_begin`, a
+    /// `Graph::copy_ref` a parameter, `Graph::copy_drain`, then the pass
+    /// `Checker::copy` runs after its own session), the instances pushed
+    /// on [`AnnotState::values`]; then `Checker::unify_var` of each
+    /// instance with the argument at `args + i` of the value stack, a
+    /// clash `Stop::Error`. The caller takes the instances off. Cost: 1
+    /// step a generic node copied, 1 step a parameter, and the
+    /// unifications; no allocation beyond the growth of the pools.
+    fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Stop> {
+        let first = self.c.g.nodes.len();
+        let mark = self.st.values.len();
+        self.c.g.copy_begin();
+        for at in start..start + arity {
+            let param = self.st.params[at as usize];
+            let copy = self.c.g.copy_ref(param);
+            self.st.values.push(copy);
+        }
+        self.c.g.copy_drain();
+        // `Checker::copy` after `Graph::copy` (expand.rs).
+        let cells = !self.c.extras.descriptors.is_empty();
+        if self.c.memo.live != 0 || cells {
+            self.c.extras.copying = true;
+            self.c.link_memorized(first, NONE, cells);
+            self.c.extras.copying = false;
+        }
+        for at in 0..arity as usize {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let param = self.st.values[mark + at];
+            let arg = self.st.values[args as usize + at];
+            self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
         }
         Ok(())
     }

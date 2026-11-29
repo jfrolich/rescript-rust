@@ -559,26 +559,6 @@ fn old_checker_unifies_arguments_of_shared_parameters() {
     }
 }
 
-/// R5a-1. Reaches the same bodies as `annotations_agree_with_todays_
-/// checker`, and no other slice.
-///
-/// A type whose row has no `PLAIN_PARAMS` is not R5a-1's: the
-/// constructor stops with `Declined::NotBuilt` before an argument is
-/// translated (no node is made), where a body that only lowers the
-/// arguments would accept `t<int, string>`.
-#[test]
-fn a_type_without_plain_parameters_is_declined() {
-    let mut w = world();
-    declare_shared(&mut w, "t");
-    let (arena, root) = parse("t<int, string>");
-    let nodes = w.c.g.nodes.len();
-    assert_eq!(
-        translate(&mut w, &arena, root, Policy::Extensible),
-        Err(Stop::Declined(Declined::NotBuilt))
-    );
-    assert_eq!(w.c.g.nodes.len(), nodes);
-}
-
 /// R5a-2. Reaches `Annot::unify_params` (R5a-2) and the bodies of R5a-1.
 ///
 /// Decision 5's shared case: with the two parameters of `t` one
@@ -589,7 +569,6 @@ fn a_type_without_plain_parameters_is_declined() {
 /// k<'v>>` makes its two arguments one node: both list slots of the
 /// constructor resolve to the `k<'v>` node.
 #[test]
-#[ignore = "R5a-2 build"]
 fn arguments_of_shared_parameters_are_unified() {
     let mut w = world();
     declare_shared(&mut w, "t");

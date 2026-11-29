@@ -1041,7 +1041,6 @@ fn reset_forgets_the_declared_variables() {
 /// that is the same instance unifies the two arguments; an instance
 /// that is not a variable is unified (`cl`).
 #[test]
-#[ignore = "R5a-2 build"]
 fn parameters_without_plain_params_agree_with_todays_checker() {
     for (annotation, line) in PARAMETERS {
         let mut w = world();
@@ -1070,7 +1069,6 @@ fn parameters_without_plain_params_agree_with_todays_checker() {
 /// (`update_level env t1.level t2`, 2758): `'x`, first used one level
 /// deeper, is at the annotation's level afterwards.
 #[test]
-#[ignore = "R5a-2 build"]
 fn the_declared_parameters_are_instantiated_not_bound() {
     let mut w = world();
     let (arena, root) = parse("sh<int, int>");
@@ -1263,7 +1261,6 @@ fn ten_thousand_universal_variables() {
 /// two `int` nodes after the first (measured on the prototype: 139,995
 /// at 10,000).
 #[test]
-#[ignore = "R5a-2 build"]
 fn ten_thousand_shared_parameters() {
     let steps_at = |n: usize| {
         let mut w = world();
