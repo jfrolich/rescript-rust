@@ -679,7 +679,7 @@ impl LambdaCompiler {
     /// The six JS passes, for the same tests.
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_lowered_output(deps, &AHashSet::new())
+        self.finish_lowered_output::<false>(deps, &AHashSet::new()).0
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -892,9 +892,9 @@ impl LambdaCompiler {
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
             // PROBE (T6u): `before` is the legacy program after its flatten
-            // pass, as "The order of the flip" moves it at T6u.
-            let before = if CHECK { Some(apply_js_flatten_pass(deps.clone())) } else { None };
-            let deps = self.finish_lowered_output(deps, &possible_required_modules);
+            // pass, as "The order of the flip" moves it at T6u; the copy is
+            // taken in `finish_lowered_output`, in check mode only.
+            let (deps, before) = self.finish_lowered_output::<CHECK>(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
                     let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, qualified, names } = candidate;
@@ -922,28 +922,25 @@ impl LambdaCompiler {
                     // which references to JavaScript globals are shadowed;
                     // the new side writes them and runs no external-shadow
                     // pass.
+                    // PROBE (T6u): the flatten rules ran in the replay's walk
+                    // (`bir/lower/seal.rs`): the new side runs no flatten
+                    // pass.
                     let mut shadowed = new_before.clone();
                     crate::bir::bridge_j::qualify(&mut shadowed, &qualified);
-                    let flattened = {
-                        let _phase = info_span!("compiler.js_pass_flatten").entered();
-                        crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass_counted(shadowed, &mut stats.flatten)
-                    };
                     // "T4c design": the lowering's step A against the
                     // tail-call pass on the program that pass receives.
                     // Counted in the report; the pass decides.
                     let reclosed = stats.decisions.decision_reclosed;
-                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &flattened.program);
+                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &shadowed.program);
                     stats.decisions.decision_reclosed = reclosed;
                     let new_after = self.finish_flattened_output(
-                        flattened,
+                        shadowed,
                         &possible_required_modules,
                         ExternalShadow::Decided,
                     );
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
-                        // PROBE (T6u) step 2: the seal runs in the replay and the
-                        // pass still runs behind it, on both points.
-                        before: [before.expect("check capture"), apply_js_flatten_pass(new_before)],
+                        before: [before.expect("check capture"), new_before],
                         after: [deps.clone(), new_after],
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))
@@ -1033,16 +1030,19 @@ impl LambdaCompiler {
     }
 
     /// C:828–881: the six JS passes and dependency tail, shared by both lowerings.
-    fn finish_lowered_output(
+    /// PROBE (T6u): with `CHECK`, also a copy of the program after the
+    /// flatten pass, check mode's `before`.
+    fn finish_lowered_output<const CHECK: bool>(
         &mut self,
         mut deps: DepsProgram,
         possible_required_modules: &AHashSet<ModuleId>,
-    ) -> DepsProgram {
+    ) -> (DepsProgram, Option<DepsProgram>) {
         deps = {
             let _phase = info_span!("compiler.js_pass_flatten").entered();
             apply_js_flatten_pass(deps)
         };
-        self.finish_flattened_output(deps, possible_required_modules, ExternalShadow::Pass)
+        let flattened = if CHECK { Some(deps.clone()) } else { None };
+        (self.finish_flattened_output(deps, possible_required_modules, ExternalShadow::Pass), flattened)
     }
 
     /// The passes after the flatten step, and the dependency tail. The new

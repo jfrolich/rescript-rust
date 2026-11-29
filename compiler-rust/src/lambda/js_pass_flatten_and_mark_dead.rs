@@ -31,18 +31,6 @@ pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
     deps
 }
 
-/// PROBE-COUNT (T6u probe): [`apply_js_flatten_pass`] that counts, per arm
-/// of `Flatten::statement`, the statements it rewrites. Check mode only
-/// (the new side of `compile_deps_program_with_lower_check`).
-pub(crate) fn apply_js_flatten_pass_counted(mut deps: DepsProgram, counts: &mut FlattenCounts) -> DepsProgram {
-    let program = &mut deps.program;
-    let block = std::mem::take(&mut program.block);
-    let mut flatten = Flatten::<true> { counts: *counts };
-    program.block = flatten.block_items(&mut program.arena, &block);
-    *counts = flatten.counts;
-    deps
-}
-
 /// PROBE-COUNT (T6u probe): what each arm of `Flatten::statement` rewrote
 /// on the new side of check mode. The rules are F1 to F8 of THREE_TREES
 /// 11.4, "T6 design" (e).
