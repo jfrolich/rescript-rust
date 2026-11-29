@@ -2735,18 +2735,27 @@ pub(crate) mod replay {
         for adopting in [true, false] {
             let list = effects(&mut b, 2);
             let mut block = b.block(list);
-            assert_eq!(block.row.flags & flag::HAS_FUN, 0);
+            const INHERITED: u16 = flag::HAS_FUN | flag::SEAL | flag::HAS_GLOBAL;
+            assert_eq!(block.row.flags & INHERITED, 0);
             let list = b.take_body(&mut block, 0);
             let (first, mut second) = (b.take(list, 0), b.take(list, 1));
             b.own_statement(&mut second);
+            // Three statements made since, each the one carrier of one
+            // inherited flag: a function literal, a reference to a
+            // global, a sequence that is not in print form.
             let body = effects(&mut b, 1);
             let literal = b.function(u32::from(adopting), body);
             let literal = b.exp(literal);
-            let value = b.reference(0, 0);
-            let last = b.exp(value);
-            let expected = [first.stmt.node_id().index(), literal.stmt.node_id().index(), last.stmt.node_id().index()];
+            let global = b.reference(1, var::GLOBAL);
+            let global = b.exp(global);
+            let (one, two, three) = (b.reference(0, 0), b.reference(0, 0), b.reference(0, 0));
+            let inner = b.seq(two, three);
+            let chain = b.seq(one, inner);
+            let chain = b.exp(chain);
+            assert_eq!([literal.row.flags & INHERITED, global.row.flags & INHERITED, chain.row.flags & INHERITED], [flag::HAS_FUN, flag::HAS_GLOBAL, flag::SEAL]);
+            let expected = [first.stmt.node_id().index(), literal.stmt.node_id().index(), global.stmt.node_id().index(), chain.stmt.node_id().index()];
             let mark = b.stage_mark();
-            for statement in [first, literal, last] {
+            for statement in [first, literal, global, chain] {
                 b.stage(statement);
             }
             let rebuilt = b.list(mark);
@@ -2757,9 +2766,11 @@ pub(crate) mod replay {
                 b.set_body(&mut block, 0, rebuilt);
             }
             // One step, and one a statement moved.
-            assert_eq!(b.steps - steps, 1 + 3);
+            assert_eq!(b.steps - steps, 1 + 4);
             assert_eq!(listed(&mut block, 0), expected);
-            assert_eq!(block.row.flags & flag::HAS_FUN != 0, adopting);
+            // Every inherited flag is taken over, each from its one
+            // carrier; the plain form takes none.
+            assert_eq!(block.row.flags & INHERITED, if adopting { INHERITED } else { 0 });
             assert_eq!(b.statement_row(&block.stmt), block.row);
             assert_eq!(block.row.kind, Kind::Block);
         }
