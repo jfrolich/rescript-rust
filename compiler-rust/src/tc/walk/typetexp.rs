@@ -620,16 +620,15 @@ impl Annot<'_> {
                     return Err(Stop::Error);
                 }
                 let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
-                let used = self.st.vars.used(name);
-                if used.0 != NONE {
-                    // `instance env`: a node that is not generic is
-                    // itself (`copy`, compiler/ml/ctype.ml:744-797).
-                    let repr = self.c.g.repr(used);
-                    if self.c.g.nodes[repr.0 as usize].level == GENERIC {
-                        self.c.copy(used)
-                    } else {
-                        used
-                    }
+                // A universal variable first, then a used one (308-310).
+                let universal = self.univar(name);
+                let found = if universal.0 != NONE {
+                    universal
+                } else {
+                    self.st.vars.used(name)
+                };
+                if found.0 != NONE {
+                    self.instance(found)
                 } else {
                     // `newvar ~name` drops a name that `validate_name`
                     // refuses (typetexp.ml:224-231, 231): its first
@@ -672,7 +671,39 @@ impl Annot<'_> {
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
-            CoreTypeDesc::Ptyp_alias(_) => return Err(Stop::Declined(Declined::AliasType)),
+            // typetexp.ml:394-428 up to the aliased type: the alias's
+            // variable is found or made BEFORE the aliased type is
+            // translated (409-411), so the aliased type's uses of the name
+            // are that variable. It goes on the value stack above `base`,
+            // and for a new alias its `Name` above it: the frame's leave
+            // tells the two branches apart by its count of slots.
+            CoreTypeDesc::Ptyp_alias(alias) => {
+                let name = self.scopes.names.intern(&alias.1);
+                // 398: a universal variable is taken as it is, no instance.
+                let universal = self.univar(name);
+                let (var, new) = if universal.0 != NONE {
+                    (universal, false)
+                } else {
+                    let used = self.st.vars.used(name);
+                    if used.0 != NONE {
+                        // 400: `instance env` of the used variable's node.
+                        (self.instance(used), false)
+                    } else {
+                        // 409-411: a variable without a name, entered at the
+                        // alias node's location.
+                        let var = self.new_var(NONE);
+                        self.st.vars.add_used(name, var, core.ptyp_loc.0);
+                        (var, true)
+                    }
+                };
+                self.set_row(node, NO_ROW);
+                self.push_frame(node);
+                self.st.values.push(var);
+                if new {
+                    self.st.values.push(Ty(name.0));
+                }
+                return Ok(());
+            }
             CoreTypeDesc::Ptyp_variant(_) => return Err(Stop::Declined(Declined::PolyVariantType)),
             CoreTypeDesc::Ptyp_poly(_) => return Err(Stop::Declined(Declined::PolyType)),
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
@@ -705,6 +736,7 @@ impl Annot<'_> {
         let arena = self.arena;
         let next = frame.next as usize;
         Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+            CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
             CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
             CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
                 // One `_`: as many times as the type has parameters (the
@@ -826,8 +858,52 @@ impl Annot<'_> {
                     b,
                 })
             }
+            // typetexp.ml:402-427 after the aliased type: the slots are
+            // the variable, for a new alias its `Name`, then the aliased
+            // type's node.
+            CoreTypeDesc::Ptyp_alias(_) => {
+                let var = self.st.values[base];
+                let ty = self.st.values[self.st.values.len() - 1];
+                // 403, 413: a clash is `Alias_type_mismatch`.
+                self.c.unify_var(var, ty).map_err(|_clash| Stop::Error)?;
+                if count == 2 {
+                    // 407: the used name's branch answers the aliased type.
+                    ty
+                } else {
+                    // 417-426: `instance env t`, and its proxy, when it is
+                    // a variable without a name, takes the alias's name as
+                    // written (no `validate_name`). `Btype.proxy` is the
+                    // node itself but for an object or a variant, which
+                    // decline. A `Tunivar None` proxy (424) needs a
+                    // universal variable of a closed binder reached by a
+                    // later part of the same annotation, which only an
+                    // object can hold: it declines in R5a.
+                    let name = self.st.values[base + 1].0;
+                    let var = self.instance(var);
+                    let proxy = self.c.g.repr(var);
+                    let found = self.c.g.nodes[proxy.0 as usize];
+                    if found.tag() == VAR && found.a == NONE {
+                        self.c.g.write(proxy, Node { a: name, ..found });
+                    }
+                    var
+                }
+            }
             _ => return Err(NOT_A_FRAME),
         })
+    }
+
+    /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:
+    /// 879-887): a generic node is copied with `Checker::copy`, any
+    /// other is itself (`copy`, 744-797). The variable arm and the alias
+    /// arm share it. O(1) plus the representative's links, and the copy
+    /// of a generic node.
+    fn instance(&mut self, ty: Ty) -> Ty {
+        let repr = self.c.g.repr(ty);
+        if self.c.g.nodes[repr.0 as usize].level == GENERIC {
+            self.c.copy(ty)
+        } else {
+            ty
+        }
     }
 }
 

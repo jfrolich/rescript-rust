@@ -91,10 +91,9 @@ const REJECTED: [&str; 5] = [
 ];
 
 /// Annotations R5a-1 declines, with the variant (CHECKER_REWRITE 10.5).
-const DECLINED: [(&str, Declined); 6] = [
+const DECLINED: [(&str, Declined); 5] = [
     ("{\"x\": int}", Declined::ObjectType),
     ("[#a | #b]", Declined::PolyVariantType),
-    ("int as 'a", Declined::AliasType),
     ("M.t", Declined::TypePath),
     ("module(S)", Declined::PackageType),
     ("(@as(\"x\") int) => int", Declined::TypeAttribute),

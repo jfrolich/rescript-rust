@@ -561,7 +561,6 @@ fn value_line(w: &mut World, root: Ty) -> String {
 /// new (second branch), the proxy named or not, an alias inside an
 /// alias, an alias used again as an argument.
 #[test]
-#[ignore = "R5a-2 build"]
 fn aliases_agree_with_todays_checker() {
     for (annotation, line) in ALIASES {
         let mut w = world();
@@ -580,7 +579,6 @@ fn aliases_agree_with_todays_checker() {
 /// and leaves the two stacks empty. A body that does not unify the
 /// alias's variable with the aliased type accepts both.
 #[test]
-#[ignore = "R5a-2 build"]
 fn an_alias_bound_to_two_types_is_an_error() {
     for annotation in ALIAS_CLASHES {
         let mut w = world();
@@ -605,7 +603,6 @@ fn an_alias_bound_to_two_types_is_an_error() {
 /// deep_occur t1 t2 -> unify`, ctype.ml:2753, and `unify` expands):
 /// `id<'b> as 'b` is a variable named `b` (OCaml prints `'a => int`).
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_self_alias_is_refused_as_in_ocaml() {
     for annotation in SELF_ALIASES_OCAML_REFUSES {
         let mut w = world();
@@ -631,7 +628,6 @@ fn a_self_alias_is_refused_as_in_ocaml() {
 /// ends on it (`@1`), `Checker::generalize` and `Checker::copy` end on
 /// it, and the copy is again one node that names itself.
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_phantom_self_alias_is_a_type_that_names_itself() {
     let mut w = world();
     w.c.g.begin_def();
@@ -654,7 +650,6 @@ fn a_phantom_self_alias_is_a_type_that_names_itself() {
 /// of the alias node holds the aliased type's node; every node is at
 /// the current level; and no node is made for the second use of `'b`.
 #[test]
-#[ignore = "R5a-2 build"]
 fn an_alias_enters_its_variable_first_at_the_alias_location() {
     let mut w = world();
     w.c.g.begin_def();
@@ -1141,7 +1136,6 @@ fn extensible(w: &mut World, arena: &ParseArena, root: CoreTypeIdx) {
 /// reading the variable back follows its link (measured on the
 /// prototype: 70,001 at 10,000).
 #[test]
-#[ignore = "R5a-2 build"]
 fn ten_thousand_aliases() {
     let make = |n: usize| format!("({})", (0..n).map(|i| format!("int as 'v{i}")).collect::<Vec<_>>().join(", "));
     linear("aliases", make, extensible, 7);
@@ -1155,7 +1149,6 @@ fn ten_thousand_aliases() {
 /// no node, where a body that takes an instance or unifies at every
 /// use pays the aliased type each time.
 #[test]
-#[ignore = "R5a-2 build"]
 fn ten_thousand_uses_of_one_alias() {
     let make = |n: usize| format!("(k<int> as 'a, {})", vec!["'a"; n].join(", "));
     linear("uses of an alias", make, extensible, 2);
@@ -1184,7 +1177,6 @@ fn ten_thousand_uses_of_one_alias() {
 /// followed to the node inside). The parse runs on a thread with a large stack (the
 /// parser recurses; the translation does not).
 #[test]
-#[ignore = "R5a-2 build"]
 fn aliases_nested_ten_thousand_deep() {
     let steps_at = |n: usize| {
         let mut annotation = String::from("int");
