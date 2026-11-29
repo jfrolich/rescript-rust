@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_record_spread.res[0m:[2m2:1-28[0m
+
+  1 [2m│[0m type a<'\"1a"> = {x: '\"1a"}
+  [1;31m2[0m [2m│[0m [1;31mtype b = {...a<int>, y: int}[0m
+  3 [2m│[0m let v: b = {x: "s", y: 1}
+  4 [2m│[0m 
+
+  A type variable is unbound in this type declaration.
+In field x: 'a the variable 'a is unbound

@@ -3154,6 +3154,22 @@ fn cannot_scrape_alias_type_constructor_error(
     }
 }
 
+/// The name the variable made for the type variable `name` of an annotation
+/// carries: OCaml's `validate_name` (compiler/ml/typetexp.ml:224-228), which
+/// the `newvar` and `new_global_var` of that file (typetexp.ml:230-231) apply
+/// to every variable they make. A name that is empty or does not start with
+/// `_` or an ASCII letter is dropped, and the variable is printed with a
+/// generated name. Only the variable loses it: the tables of used and bound
+/// variables stay keyed by the source name.
+///
+/// Cost: one byte read, plus interning the name when it is kept.
+pub(crate) fn annotation_variable_name(name: &str) -> Option<crate::name::Name> {
+    match name.as_bytes().first() {
+        Some(b'_' | b'a'..=b'z' | b'A'..=b'Z') => Some(crate::name::Name::new(name)),
+        _ => None,
+    }
+}
+
 /// Inner function for type translation.
 fn transl_type_inner(
     tctx: &mut TypeCheckContext<'_>,
@@ -3206,7 +3222,7 @@ fn transl_type_inner(
             } else if let Some(&existing) = tctx.used_variables.get(&name_str) {
                 crate::types::ctype::instance_in(ctx, env, existing)
             } else {
-                let v = ctx.new_var(Some(crate::name::Name::new(&name_str)));
+                let v = ctx.new_var(annotation_variable_name(&name_str));
                 tctx.used_variables.insert(name_str.clone(), v);
                 tctx.used_variable_locs.insert(name_str.clone(), loc);
                 v
@@ -3433,49 +3449,34 @@ fn transl_type_inner(
 
                 let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, inner)?;
 
-                // Keep compile coverage for recursive self-alias object types
-                // (for example `type x = {...} as 'self`) until unify_var-style
-                // recursive alias handling is fully ported.
-                if crate::types::occurs(ctx, alias_ty, inner_ty) {
-                    tctx.used_variables.remove(&name_str);
-                    let fallback_alias_ty = ctx.new_var(Some(crate::name::Name::new(&name_str)));
-                    crate::types::unify(ctx, &mut tctx.unify_state, fallback_alias_ty, inner_ty)
-                        .map_err(|_| TypeCoreError::PatternTypeClash {
-                            loc: Some(loc),
-                            trace: vec![(fallback_alias_ty, inner_ty)],
-                            env: tctx
-                                .unify_state
-                                .env()
-                                .map(|env| tctx.type_ctx.store_typed_env(env)),
-                        })?;
-                    (inner_ctyp, inner_ty)
-                } else {
-                    crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
-                        .map_err(|err| TypeCoreError::AliasTypeMismatch {
-                            loc,
-                            trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
-                        })?;
+                // compiler/ml/typetexp.ml:413-416: whether the alias may name
+                // itself is decided by `unify_var`'s occurs check, which stops
+                // at objects and variant rows and retries a constructor after
+                // expanding it (compiler/ml/ctype.ml:1384-1408).
+                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
+                    .map_err(|err| TypeCoreError::AliasTypeMismatch {
+                        loc,
+                        trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
+                    })?;
 
-                    let instantiated = crate::types::ctype::instance_in(ctx, env, alias_ty);
-                    let proxy = crate::types::btype::proxy(ctx, instantiated);
-                    let rename_desc = {
-                        let proxy_desc = ctx.get_desc(proxy);
-                        match &*proxy_desc {
-                            TypeDesc::Tvar(None) => {
-                                Some(TypeDesc::Tvar(
-                                    Some(name_str.as_str().into())))
-                            }
-                            TypeDesc::Tunivar(None) => {
-                                Some(TypeDesc::Tunivar(Some(name_str.as_str().into())))
-                            }
-                            _ => None,
+                let instantiated = crate::types::ctype::instance_in(ctx, env, alias_ty);
+                let proxy = crate::types::btype::proxy(ctx, instantiated);
+                let rename_desc = {
+                    let proxy_desc = ctx.get_desc(proxy);
+                    match &*proxy_desc {
+                        TypeDesc::Tvar(None) => {
+                            Some(TypeDesc::Tvar(Some(name_str.as_str().into())))
                         }
-                    };
-                    if let Some(desc) = rename_desc {
-                        ctx.set_desc(proxy, desc);
+                        TypeDesc::Tunivar(None) => {
+                            Some(TypeDesc::Tunivar(Some(name_str.as_str().into())))
+                        }
+                        _ => None,
                     }
-                    (inner_ctyp, instantiated)
+                };
+                if let Some(desc) = rename_desc {
+                    ctx.set_desc(proxy, desc);
                 }
+                (inner_ctyp, instantiated)
             };
 
             let ctyp = TypedCoreType {
@@ -3509,7 +3510,7 @@ fn transl_type_inner(
             let new_univars: Vec<(String, TypeExprRef)> = var_names
                 .iter()
                 .map(|name| {
-                    let v = ctx.new_var(Some(crate::name::Name::new(name)));
+                    let v = ctx.new_var(annotation_variable_name(name));
                     (name.clone(), v)
                 })
                 .collect();
@@ -30494,6 +30495,57 @@ mod tests {
         assert_eq!(ctx.get_level(shared), 5);
         assert_eq!(ctx.get_level(low), 2);
         assert_eq!(ctx.get_level(root), 5);
+    }
+
+    /// typetexp.ml:224-228: a variable keeps its name only when the name
+    /// starts with `_` or an ASCII letter.
+    #[test]
+    fn annotation_variable_name_keeps_only_strict_identifiers() {
+        for (name, kept) in [
+            ("", false),
+            ("_", true),
+            ("_1", true),
+            ("a", true),
+            ("Z", true),
+            ("1a", false),
+            ("\u{e9}", false),
+            ("'", false),
+        ] {
+            let named = annotation_variable_name(name);
+            assert_eq!(named.map(|n| n.as_str()), kept.then_some(name), "{name:?}");
+        }
+    }
+
+    /// typetexp.ml:408-416: a fresh alias is unified with its type by
+    /// `unify_var`, whose occurs check refuses `('b, 'b) as 'b`.
+    #[test]
+    fn alias_occurring_in_its_tuple_is_refused() {
+        use crate::parser::ast::{CoreType, CoreTypeDesc};
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let mut arena = ParseArena::new();
+        let name = arena.push_string("b");
+        let var = |arena: &mut ParseArena| {
+            arena.push_core_type(CoreType {
+                ptyp_desc: CoreTypeDesc::Ptyp_var(name),
+                ptyp_loc: Default::default(),
+                ptyp_attributes: Default::default(),
+            })
+        };
+        let items = [var(&mut arena), var(&mut arena)];
+        let items = arena.push_type_list(&items);
+        let tuple = arena.push_core_type(CoreType {
+            ptyp_desc: CoreTypeDesc::Ptyp_tuple(items),
+            ptyp_loc: Default::default(),
+            ptyp_attributes: Default::default(),
+        });
+        let alias = CoreType {
+            ptyp_desc: CoreTypeDesc::Ptyp_alias(Box::new((tuple, "b".into()))),
+            ptyp_loc: Default::default(),
+            ptyp_attributes: Default::default(),
+        };
+        let mut tctx = TypeCheckContext::new(&ctx, &arena);
+        let result = transl_type_inner(&mut tctx, &Env::empty(), &alias);
+        assert!(matches!(result, Err(TypeCoreError::AliasTypeMismatch { .. })));
     }
 
     /// typetexp.ml:419-426 names every unnamed proxy, including an instance
