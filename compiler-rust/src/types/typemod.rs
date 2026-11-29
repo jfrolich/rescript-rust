@@ -26,8 +26,8 @@ use crate::types::env::Env;
 use crate::types::path::PathView;
 use crate::types::type_expr::{LOWEST_LEVEL, TypeExprRef};
 use crate::types::typecore::{
-    TypeCheckContext, TypeCoreError, resolve_type_constructor_path, transl_type, transl_type_fixed,
-    type_binding, type_exp, type_expression,
+    TypeCheckContext, TypeCoreError, annotation_variable_name, resolve_type_constructor_path,
+    transl_type, transl_type_fixed, type_binding, type_exp, type_expression,
 };
 use crate::types::typedtree::{
     EnvRef, Expression, IncludeDeclaration, IncludeDescription, ModuleBinding, ModuleCoercion,
@@ -246,7 +246,7 @@ fn translate_type_declaration_params<'a>(
                                 loc: core_type.ptyp_loc,
                             });
                         }
-                        let type_ref = ctx.new_global_var(Some(name.into()));
+                        let type_ref = ctx.new_global_var(annotation_variable_name(name));
                         tctx.type_variables.insert(name.to_string(), type_ref);
                         Ok((
                             typed_param(
@@ -12011,7 +12011,7 @@ fn translate_module_type_to_decl_with_typed_hint<'a>(
                                                 loc: param_ty.ptyp_loc,
                                             });
                                         }
-                                        tctx.type_ctx.new_var(Some(crate::name::Name::new(name)))
+                                        tctx.type_ctx.new_var(annotation_variable_name(name))
                                     }
                                     _ => {
                                         let (_typed_param, param_ref) =
@@ -17996,7 +17996,7 @@ fn type_structure_item<'a>(
                                     loc: core_type.ptyp_loc,
                                 });
                             }
-                            let type_ref = ctx.new_var(Some(crate::name::Name::new(name)));
+                            let type_ref = ctx.new_var(annotation_variable_name(name));
                             (
                                 TypedCoreType {
                                     ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
@@ -20434,7 +20434,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                                 loc: core_type.ptyp_loc,
                             });
                         }
-                        let type_ref = ctx.new_var(Some(crate::name::Name::new(name)));
+                        let type_ref = ctx.new_var(annotation_variable_name(name));
                         (
                             TypedCoreType {
                                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name.to_string())),
