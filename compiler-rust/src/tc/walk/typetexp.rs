@@ -435,7 +435,11 @@ impl Annot<'_> {
     /// allocation: the second half reads the rows the first sorted.
     /// (R5a-2)
     pub fn globalize(&mut self, fixed: bool) -> Result<(), Stop> {
-        todo!("R5a-2")
+        let result = self.globalize_rows(fixed);
+        // On every way out: the sort left `TypeVars::heads` naming rows
+        // by their old order, and `forget_used` goes by the names.
+        self.st.vars.forget_used();
+        result
     }
 
     /// `transl_simple_type env fixed styp` (compiler/ml/typetexp.ml:
@@ -447,7 +451,13 @@ impl Annot<'_> {
     /// nothing is done for it before R6b. O(1) plus
     /// [`Annot::transl_type`] and [`Annot::globalize`]. (R5a-2)
     pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
-        todo!("R5a-2")
+        // 737-738.
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let ty = self.transl_type(root, policy)?;
+        self.globalize(fixed)?;
+        Ok(ty)
     }
 
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
@@ -457,7 +467,13 @@ impl Annot<'_> {
     /// `Err` too. O(1) plus [`Annot::transl_simple_type`] and
     /// `Checker::generalize`. (R5a-2)
     pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
-        todo!("R5a-2")
+        self.st.vars.reset(self.c.g.level);
+        self.c.g.begin_def();
+        let result = self.transl_simple_type(root, false);
+        self.c.g.end_def();
+        let ty = result?;
+        self.c.generalize(ty);
+        Ok(ty)
     }
 
     /// `List.assoc name !(univars ())` (compiler/ml/typetexp.ml:308,
@@ -581,8 +597,16 @@ impl Annot<'_> {
     /// the current level whose serial is its index, named by the [`Name`]
     /// in `name` or by none ([`NONE`]). O(1): one node.
     fn new_var(&mut self, name: u32) -> Ty {
-        let serial = self.c.g.nodes.len() as u32;
         let level = self.c.g.level;
+        self.var_at(name, level)
+    }
+
+    /// A variable at `level` whose serial is its index, named by the
+    /// [`Name`] in `name` or by none ([`NONE`]): [`Annot::new_var`], and
+    /// `new_global_var ()` (compiler/ml/ctype.ml:213) at
+    /// `TypeVars::global_level`. O(1): one node.
+    fn var_at(&mut self, name: u32, level: u32) -> Ty {
+        let serial = self.c.g.nodes.len() as u32;
         self.c.g.push(Node {
             head: VAR,
             level,
@@ -1017,6 +1041,62 @@ impl Annot<'_> {
         let level = self.c.g.level;
         self.c.lower(poly, level).map_err(|_clash| Stop::Error)?;
         Ok(poly)
+    }
+
+    /// The two loops of [`Annot::globalize`] (typetexp.ml:707-733), without
+    /// its last `TypeVars::forget_used`. The rows are sorted in place by
+    /// their names' bytes when there are two or more (`Tbl.iter`;
+    /// CHECKER_REWRITE 10.2, decision 8; `sort_unstable_by` allocates
+    /// nothing, and no two rows have one name). First loop, a row in that
+    /// order: a new global variable unified with the row's node inside
+    /// one speculation, kept on success and restored on failure
+    /// (`Declined::PolyType`, 10.12 decision 16); then the declared
+    /// variable of the name, or under `fixed` with the node still a
+    /// variable `Stop::Error` (721-722), or a second new global variable
+    /// entered as declared (723-725). Second loop, the rows from the last
+    /// to the first (`!r`, consed in the first loop's order): the row's
+    /// node unified with the declared variable of its name, a clash
+    /// `Stop::Error` (731). Cost: [`Annot::globalize`]'s; 1 step a row in
+    /// each loop.
+    fn globalize_rows(&mut self, fixed: bool) -> Result<(), Stop> {
+        if self.st.vars.used.len() > 1 {
+            let names = &self.scopes.names;
+            self.st
+                .vars
+                .used
+                .sort_unstable_by(|left, right| names.text(left.name).as_bytes().cmp(names.text(right.name).as_bytes()));
+        }
+        let global = self.st.vars.global_level;
+        for row in 0..self.st.vars.used.len() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let used = self.st.vars.used[row];
+            // 709-717: `unify env v ty` under a snapshot.
+            let var = self.var_at(NONE, global);
+            let token = self.c.g.speculate();
+            if self.c.unify(var, used.ty).is_err() {
+                self.c.restore(token);
+                return Err(Stop::Declined(Declined::PolyType));
+            }
+            self.c.g.keep(token);
+            if self.declared(used.name).0 != NONE {
+                continue;
+            }
+            let repr = self.c.g.repr(used.ty);
+            if fixed && self.c.g.nodes[repr.0 as usize].tag() == VAR {
+                return Err(Stop::Error);
+            }
+            let declared = self.var_at(NONE, global);
+            self.add_declared(used.name, declared, used.loc);
+        }
+        for row in (0..self.st.vars.used.len()).rev() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let used = self.st.vars.used[row];
+            let declared = self.declared(used.name);
+            self.c.unify(used.ty, declared).map_err(|_clash| Stop::Error)?;
+        }
+        Ok(())
     }
 
     /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:

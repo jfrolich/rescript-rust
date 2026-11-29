@@ -711,7 +711,6 @@ fn field_type(w: &mut World, annotation: &str, declared: &[&str]) -> Result<Ty, 
 /// variable when `globalize` meets it and its unification is skipped,
 /// typetexp.ml:712-717).
 #[test]
-#[ignore = "R5a-2 build"]
 fn polymorphic_fields_agree_with_todays_checker() {
     for (annotation, line) in FIELDS {
         let mut w = world();
@@ -842,7 +841,6 @@ fn declared_names(w: &World) -> Vec<&str> {
 /// afterwards; a second annotation of the item finds `'b` and is one
 /// node with the first's.
 #[test]
-#[ignore = "R5a-2 build"]
 fn used_variables_are_globalized_in_the_order_of_their_names() {
     let mut w = world();
     let level = w.c.g.level;
@@ -885,7 +883,6 @@ fn used_variables_are_globalized_in_the_order_of_their_names() {
 /// `transl_simple_type` empties the used variables first (738): `'q`,
 /// used by a translation before it, is not globalized.
 #[test]
-#[ignore = "R5a-2 build"]
 fn globalized_variables_are_at_the_global_level() {
     let mut w = world();
     w.st.vars.reset(1);
@@ -913,7 +910,6 @@ fn globalized_variables_are_at_the_global_level() {
 /// by an alias is no error (`fixed && is_Tvar (repr ty)`): `(int as 'c,
 /// 'c)` passes under the fixed policy and enters `c`.
 #[test]
-#[ignore = "R5a-2 build"]
 fn the_fixed_policy_refuses_a_variable_that_is_not_declared() {
     let mut w = world();
     assert_eq!(field_type(&mut w, "('b, 'a)", &[]), Err(Stop::Error));
@@ -945,7 +941,6 @@ fn the_fixed_policy_refuses_a_variable_that_is_not_declared() {
 /// today's checker and `.. y: int as 'a}` accepted:
 /// `old_checker_globalize_programs_are_pinned`).
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_name_bound_to_two_types_by_two_annotations_is_an_error() {
     let mut w = world();
     let level = w.c.g.level;
@@ -974,7 +969,6 @@ fn a_name_bound_to_two_types_by_two_annotations_is_an_error() {
 /// type); the variables of the item before are forgotten (`'a` of an
 /// earlier scheme is not this one's). An error gives the level back.
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_scheme_is_generalized() {
     let mut w = world();
     let level = w.c.g.level;
@@ -1021,7 +1015,6 @@ fn a_scheme_is_generalized() {
 /// whole), the used variables with them, and the global level is one
 /// above the level given (`reset_global_level`, ctype.ml:157).
 #[test]
-#[ignore = "R5a-2 build"]
 fn reset_forgets_the_declared_variables() {
     let mut w = world();
     let (arena, root) = parse("('x, 'y)");
@@ -1214,7 +1207,6 @@ fn aliases_nested_ten_thousand_deep() {
 /// declared names come out increasing. Measured on the prototype:
 /// 60,001 at 10,000.
 #[test]
-#[ignore = "R5a-2 build"]
 fn ten_thousand_variables_globalized() {
     let make = |n: usize| format!("({})", (0..n).rev().map(|i| format!("'v{i:05}")).collect::<Vec<_>>().join(", "));
     let run = |w: &mut World, arena: &ParseArena, root: CoreTypeIdx| {
