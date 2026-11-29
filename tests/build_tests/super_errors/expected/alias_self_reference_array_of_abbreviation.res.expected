@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/alias_self_reference_array_of_abbreviation.res[0m:[2m2:14-32[0m
+
+  1 [2m│[0m type id<'a> = 'a
+  [1;31m2[0m [2m│[0m external f: ([1;31marray<id<'b>> as 'b[0m) => int = "f"
+  3 [2m│[0m let k: string = f
+  4 [2m│[0m 
+
+  This alias is bound to type array<id<'a>>
+  but is used as an instance of type 'a
+  The type variable 'a occurs inside array<id<'a>>

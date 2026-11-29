@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/alias_self_reference_type_declaration.res[0m:[2m1:18-32[0m
+
+  [1;31m1[0m [2m│[0m type t<'b> = {x: [1;31marray<'b> as 'b[0m}
+  2 [2m│[0m 
+
+  This alias is bound to type array<'a> but is used as an instance of type 'a
+  The type variable 'a occurs inside array<'a>
