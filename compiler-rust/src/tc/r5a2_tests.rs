@@ -82,12 +82,13 @@ const ALIAS_CLASHES: [&str; 2] = ["('a, int as 'a, string as 'a) => int", "(int 
 /// the aliased type is translated (409-411), so `'b` inside is the
 /// variable itself, and `unify_var` (compiler/ml/ctype.ml:2748-2765)
 /// takes `Tvar _, Tconstr _ when deep_occur t1 t2 -> unify` or `occur`.
-/// TODAY'S CHECKER DIFFERS: it accepts each of them (a branch of its own
-/// in its alias arm; reported, and being corrected by another change),
-/// so no test pins today's checker on them. The first five were put to
-/// OCaml by the coordinator; `k<'b> as 'b` (an abstract type) follows
-/// from the same lines and is listed in the pull request as a program to
-/// run.
+/// Today's checker accepted each of them until its alias arm was
+/// corrected (the pull request "An alias that names itself below a
+/// constructor is refused, as in OCaml"); since then it refuses them
+/// too, and `old_checker_self_aliases_are_pinned` keeps that observed.
+/// The first five were put to OCaml by the coordinator; `k<'b> as 'b`
+/// (an abstract type) follows from the same lines and is listed in the
+/// pull request as a program to run.
 const SELF_ALIASES_OCAML_REFUSES: [&str; 6] = [
     "(array<'b> as 'b) => int",
     "((int, 'b) as 'b) => int",
@@ -215,6 +216,31 @@ fn old_checker_aliases_are_pinned() {
         assert_eq!(old_judge(&external(annotation)), Verdict::Rejected, "{annotation}");
     }
 }
+
+/// Runs today. Today's checker refuses every program of
+/// [`SELF_ALIASES_OCAML_REFUSES`], and through an abbreviation it
+/// answers as OCAML does (the coordinator's run: `id<'b> as 'b` prints
+/// `'a => int`, `p<'b> as 'b` with a phantom `p` prints `(p<'a> as 'a)
+/// => int`).
+#[test]
+fn old_checker_self_aliases_are_pinned() {
+    for annotation in SELF_ALIASES_OCAML_REFUSES {
+        assert_eq!(old_judge(&external(annotation)), Verdict::Rejected, "{annotation}");
+    }
+    assert_eq!(
+        old_line(&external("(id<'b> as 'b) => int"), "value v: ").as_deref(),
+        Some(SELF_ALIAS_IDENTITY)
+    );
+    assert_eq!(
+        old_line(&external("(ph<'b> as 'b) => int"), "value v: ").as_deref(),
+        Some(SELF_ALIAS_PHANTOM)
+    );
+}
+
+/// `(id<'b> as 'b) => int` and `(ph<'b> as 'b) => int` in the canonical
+/// text (observed on today's checker).
+const SELF_ALIAS_IDENTITY: &str = "&0(('0:b) => &1(int))";
+const SELF_ALIAS_PHANTOM: &str = "&0((&1(ph<@1>)) => &2(int))";
 
 /// Runs today. Every row of [`FIELDS`] and of [`OBJECT_PROGRAMS`] is
 /// what today's checker answers.
@@ -572,13 +598,12 @@ fn an_alias_bound_to_two_types_is_an_error() {
 /// aliased type is translated (typetexp.ml:409-411), so `'b` inside
 /// `array<'b> as 'b` is that variable and `unify_var` refuses the
 /// binding: every program of [`SELF_ALIASES_OCAML_REFUSES`] is
-/// `Stop::Error`, as OCaml answers and today's checker does not. A body
+/// `Stop::Error`, as OCaml and today's checker answer. A body
 /// that enters the variable after the aliased type accepts them all.
 ///
 /// Through an abbreviation `unify_var` goes on (`Tvar _, Tconstr _ when
 /// deep_occur t1 t2 -> unify`, ctype.ml:2753, and `unify` expands):
-/// `id<'b> as 'b` is a variable named `b` (OCaml prints `'a => int`,
-/// today's checker `id<'a> => int`).
+/// `id<'b> as 'b` is a variable named `b` (OCaml prints `'a => int`).
 #[test]
 #[ignore = "R5a-2 build"]
 fn a_self_alias_is_refused_as_in_ocaml() {
@@ -590,7 +615,7 @@ fn a_self_alias_is_refused_as_in_ocaml() {
     let mut w = world();
     let (arena, root) = parse("(id<'b> as 'b) => int");
     let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
-    assert_eq!(value_line(&mut w, ty), "value v: &0(('0:b) => &1(int))");
+    assert_eq!(canon(&mut w, ty), SELF_ALIAS_IDENTITY);
 }
 
 /// R5a-2. Reaches the alias arm of `Annot::transl_type` (R5a-2), the
@@ -612,12 +637,12 @@ fn a_phantom_self_alias_is_a_type_that_names_itself() {
     w.c.g.begin_def();
     let (arena, root) = parse("(ph<'b> as 'b) => int");
     let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
-    assert_eq!(value_line(&mut w, ty), "value v: &0((&1(ph<@1>)) => &2(int))");
+    assert_eq!(canon(&mut w, ty), SELF_ALIAS_PHANTOM);
     w.c.g.end_def();
     w.c.generalize(ty);
     let copy = w.c.copy(ty);
     assert_ne!(copy, ty);
-    assert_eq!(value_line(&mut w, copy), "value v: &0((&1(ph<@1>)) => &2(int))");
+    assert_eq!(canon(&mut w, copy), SELF_ALIAS_PHANTOM);
 }
 
 /// R5a-2. Reaches the alias arm of `Annot::transl_type` (R5a-2) and the

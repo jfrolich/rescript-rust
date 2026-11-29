@@ -12117,11 +12117,13 @@ of the pull request "Checker rewrite R5a design turn 2: R5a-2 built
 once" that starts `// R5A-PROTOTYPE R5a-2`: one diff against that
 pull request's first commit WITH the second prototype of R5a-1 applied
 before it (the two were fetched back and applied in that order with
-`git apply --check`). With both applied, `cargo test --lib tc::r5a --
---include-ignored` read 47 passed, 2 failed in the turn's first run and
-48 passed, 2 failed after one test was added
-(`globalized_variables_are_at_the_global_level`): all 28 tests of
-`r5a2_tests` pass, and the 2 failures are the tests of R5a-1 that
+`git apply --check`; `walk/typetexp.rs` and `decl.rs` did not change
+on the branch after that commit). With both applied, `cargo test --lib
+tc::r5a -- --include-ignored` read 47 passed, 2 failed in the turn's
+first run; `cargo test --lib tc::r5a2_tests -- --include-ignored` read
+29 passed, 0 failed on the turn's head, after one ignored test
+(`globalized_variables_are_at_the_global_level`) and one pin of
+today's checker were added. The 2 failures are the tests of R5a-1 that
 10.12.4 names. Every ignored test of `r5a2_tests.rs` ran against it.
 
 Changed before they passed: the prototype's polymorphic arm lowered
@@ -12133,6 +12135,53 @@ without a binder is not wrapped in a polymorphic type; `sh<int, int>`
 has its two `int` nodes linked; `type t<'a> = {x: int as 'a}` is
 accepted); the per-element bounds of the six step tests were set to
 what the prototype counted.
+
+Seen to fail, each on the prototype with one change (`cargo test --lib
+tc::r5a2_tests -- --include-ignored`, the tests that failed):
+
+| Change to the body | Tests that failed |
+|---|---|
+| alias: the variable is not entered before the aliased type | `a_self_alias_is_refused_as_in_ocaml`, `a_phantom_self_alias_is_a_type_that_names_itself`, `aliases_agree_with_todays_checker`, `an_alias_enters_its_variable_first_at_the_alias_location` and five more |
+| alias: no `unify_var` | `an_alias_bound_to_two_types_is_an_error`, `aliases_agree_with_todays_checker` and six more |
+| alias: the proxy is never named | `aliases_agree_with_todays_checker` (`('0, '0)` for `('0:a, '0:a)`), `a_self_alias_is_refused_as_in_ocaml` |
+| alias: the proxy's name goes through `validate_name` | `aliases_agree_with_todays_checker` |
+| binder: the type is not lowered at the end | `a_polymorphic_type_binds_the_variables_that_occur` (left 100000000, right 1) |
+| binder: every variable of the list is bound | the same, `polymorphic_fields_agree_with_todays_checker` |
+| binder: `deep_occur` once a variable | `ten_thousand_universal_variables` (the relation of 1,000 to 10,000) |
+| binder: the heads are not put back | `ten_thousand_universal_variables` (the heads are read) |
+| binder: no `end_def`; no `generalize` | `a_polymorphic_type_binds_the_variables_that_occur`, `a_universal_variable_hides_a_used_variable_inside_its_binder`, `polymorphic_fields_agree_with_todays_checker`, `ten_thousand_universal_variables` |
+| binder: a bound name that is no generic variable is dropped silently | `polymorphic_fields_agree_with_todays_checker` (left Ok, right Err(Error)) |
+| `univar` never finds | the four binder tests |
+| variable arm: the used variables before the universal ones | `a_universal_variable_hides_a_used_variable_inside_its_binder` |
+| `globalize`: no sort | `used_variables_are_globalized_in_the_order_of_their_names` (left zz, b, a), `ten_thousand_variables_globalized` |
+| `globalize`: the failed unification skipped silently; the speculation left open | `polymorphic_fields_agree_with_todays_checker` (the second: left 1, right 0) |
+| `globalize`: no test of the fixed policy; the test also refuses a name bound to a type | `the_fixed_policy_refuses_a_variable_that_is_not_declared` |
+| `globalize`: no second loop | `a_name_bound_to_two_types_by_two_annotations_is_an_error`, `used_variables_are_globalized_in_the_order_of_their_names`, `the_fixed_policy_refuses_a_variable_that_is_not_declared` |
+| `globalize`: the used variables not forgotten | `used_variables_are_globalized_in_the_order_of_their_names`, `ten_thousand_variables_globalized` |
+| `globalize`: the new variables at the current level | `globalized_variables_are_at_the_global_level` (left 3, right 2) |
+| `transl_simple_type`: no `globalize`; the used variables not emptied first; always the extensible policy | eight tests; `globalized_variables_are_at_the_global_level` (left q, x); `polymorphic_fields_agree_with_todays_checker` |
+| `transl_type_scheme`: no `generalize`; no reset; the level kept on an error | `a_scheme_is_generalized`, each at its own assertion |
+| `unify_params`: one copy session a parameter | `parameters_without_plain_params_agree_with_todays_checker` (`sh<int, string>` accepted) |
+| `unify_params`: the declared parameters themselves unified | `the_declared_parameters_are_instantiated_not_bound` |
+| constructor arm: a type without `PLAIN_PARAMS` only lowers | `parameters_without_plain_params_agree_with_todays_checker` |
+| `reset`: the heads not taken back; the global level is the level given | `reset_forgets_the_declared_variables`, `a_scheme_is_generalized` and, for the level, two more |
+| `declared` never finds | seven tests |
+| `transl_type` on `Err`: the level not put back; the universal variables not dropped | `an_error_inside_a_binder_leaves_no_binder`, `polymorphic_fields_agree_with_todays_checker` |
+
+Not caught by any test, and said so: `enforce_constraints` (the second
+loop of `unify_params`) left out, which decision 19 argues cannot
+show; the instances of `unify_params` left on the value stack (the
+driver cuts the stack back when the frame is left); the heads of a
+binder written in source order, so that the LAST of two variables of
+one name is found (the other does not occur and is dropped: the same
+text); an instance of a new alias taken by `Checker::copy` without the
+test for generic (the same node). Not run as a break because steps do
+not count them: a `univar` that scans the list, an alias interned
+twice, a sort that allocates.
+
+Not run: the five commits of the prompt were not each built and
+tested alone; their order was checked by reading, for every test, the
+functions it calls.
 
 **What of the prototype the slice may not copy.** It may be read. (1)
 The marker comments. (2) Its bodies lean on the second prototype of
@@ -12235,7 +12284,7 @@ before you start, and the "after" is what counts):
    before: two lines (579 and 97 on the head of the design turn).
    After: no output.
 7. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a2_tests
-   before: 5 passed, 23 ignored. After: 28 passed, 0 ignored.
+   before: 6 passed, 23 ignored. After: 29 passed, 0 ignored.
 8. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
    Run it on trunk before you start and write the three numbers down.
    After: passed is trunk's plus 23, ignored is trunk's minus 24, 0
@@ -12252,7 +12301,9 @@ src/tc/r5a2_tests.rs you delete the 23 ignore lines and nothing else.
 
 Commits, in this order, each compiling and passing `cargo test --lib
 tc::r5a` alone (the ignored tests it names un-ignored, the others
-still ignored):
+still ignored). The order was checked by reading what each test calls,
+not by building each commit: if a commit cannot pass alone, STOP and
+report which test needs which later body.
 1. TypeVars::reset, Annot::univar, Annot::declared,
    Annot::add_declared. No test is un-ignored (each is reached through
    a later commit); add nothing.
@@ -12349,7 +12400,9 @@ it; skipping a used variable whose unification fails (OCaml's silent
 skip) in place of the decline; leaving a speculation open on any way
 out; unifying the declared parameter nodes themselves; one copy
 session a parameter; leaving out the second loop of unify_params (no
-test fails without it: 10.12, decision 19 says why it stays); a new
+test fails without it: 10.12, decision 19 says why it stays); writing
+a binder's heads in source order (no test fails: the first of two
+variables of one name must be the one found); a new
 variable made only to lower the polymorphic node; a sort that
 allocates; growing Frame, UsedVar or CoreTypeRow; a HashMap; changing
 a bound, an expected line or a constant of r5a2_tests.rs; calling
@@ -12499,7 +12552,7 @@ port of the alias and polymorphic arms in `src/types/typecore.rs`
 Programs: the coordinator put the programs of 10.12.6 marked "OCaml" to
 the released OCaml-built compiler; this turn had no OCaml compiler and
 ran today's Rust checker on all of them
-(`r5a2_tests::old_checker_*`, four tests that run today).
+(`r5a2_tests::old_checker_*`, five tests that run today).
 
 #### 10.12.1 Decisions
 
@@ -12572,16 +12625,19 @@ ran today's Rust checker on all of them
     canonical text of a published segment; R5a-9, which publishes,
     declines a scheme that names itself unless its design turn shows
     both.
-    TODAY'S CHECKER DIFFERS from OCaml on every refused self-alias (it
-    accepts them) and on `id<'b> as 'b` (it prints `id<'a> => int`):
-    a branch of its own in its alias arm, being corrected by another
-    change. The tests follow OCaml and no test pins today's checker on
-    a self-alias.
+    Today's checker differed from OCaml on every one of these when
+    the turn began (a branch of its own in its alias arm); the pull
+    request "An alias that names itself below a constructor is
+    refused, as in OCaml" corrected it, this branch merged it, and
+    `r5a2_tests::old_checker_self_aliases_are_pinned` now observes
+    today's checker on all eight: it refuses the six, and its
+    canonical lines for `id<'b> as 'b` and `ph<'b> as 'b` are the two
+    the new checker's tests expect, character for character.
 16. **A used variable whose globalization fails declines the unit**
     (`Declined::PolyType`), where OCaml skips it silently
     (typetexp.ml:711-717). The unification that fails is `unify env v
     ty` of a new variable with the used variable's node: `Tvar _, _ ->
-    unify1_var` (ctype.ml:2244), which raises `Unify` from `occur`
+    unify1_var` (ctype.ml:2242), which raises `Unify` from `occur`
     (cannot: `v` is new), from `occur_univar env t2` (the node holds a
     universal variable that is not bound inside it) or from
     `update_level` (a type whose scope is above the global level:
@@ -12869,14 +12925,14 @@ program is listed in the pull request for the reviewer.
 |---|---|---|---|
 | A1 | `external f: (array<'a> as 'b, 'b) => 'a = "f"` | `(array<'a>, array<'a>) => 'a` | the same type |
 | A2 | `('a, int as 'a, string as 'a) => int` | refused at 1:29-40, "This alias is bound to type string but is used as an instance of type int" | refused |
-| A3 | `(array<'b> as 'b) => int` | refused at 1:14-28, "This alias is bound to type array<'a> but is used as an instance of type 'a", "The type variable 'a occurs inside array<'a>" | ACCEPTED: differs |
-| A4 | the same through a tuple, an arrow, an option, a record type | refused | ACCEPTED: differs |
-| A5 | `type id<'a> = 'a`, `(id<'b> as 'b) => int` | accepted, `'a => int` | accepted, `id<'a> => int`: differs |
-| A6 | `type p<'a> = int`, `(p<'b> as 'b) => int` | accepted, `(p<'a> as 'a) => int` | accepted, `p<'a> => int`: differs |
+| A3 | `(array<'b> as 'b) => int` | refused at 1:14-28, "This alias is bound to type array<'a> but is used as an instance of type 'a", "The type variable 'a occurs inside array<'a>" | refused (accepted before the correction named in decision 15) |
+| A4 | the same through a tuple, an arrow, an option, a record type | refused | refused (tuple, arrow, option and a nested array observed) |
+| A5 | `type id<'a> = 'a`, `(id<'b> as 'b) => int` | accepted, `'a => int` | accepted, a variable |
+| A6 | `type p<'a> = int`, `(p<'b> as 'b) => int` | accepted, `(p<'a> as 'a) => int` | accepted, a `p` node whose argument is itself |
 | A7 | `(_ as '\"1a", '\"1a") => int` | the proxy is named `1a` | the same |
 | A8 | `(int as 'a, 'a) => 'a`, `('a, int as 'a) => 'a`, `('a as 'b, 'b) => 'a`, `(('a as 'b) as 'c, 'c) => 'b`, `((int, 'a) as 'b, 'b) => 'a`, `(int as 'a, string as 'b, ('a, 'b)) => int`, `(k<_> as 'a, p<'a, 'a>) => int`, `(_ as 'a, 'a) => int` | not known | the lines of `r5a2_tests::ALIASES` |
 | A9 | `(int as 'a, string as 'a) => int` | not known | refused |
-| A10 | `type k<'a>`, `(k<'b> as 'b) => int` | not known; by ctype.ml:2753 refused | ACCEPTED |
+| A10 | `type k<'a>`, `(k<'b> as 'b) => int` | not known; by ctype.ml:2753 refused | refused |
 | P1 | `external f: {"m": 'a. ('a as 'b) => 'b} => int = "f"` | accepted, `{"m": 'a. 'a => 'a} => int` | the same |
 | P2 | `{"m": 'a. ('a as 'c) => int, "n": 'c} => int` | accepted, `{"m": 'a. 'a => int, "n": 'a} => int` | the same |
 | P3 | `{"m": 'a. (int as 'a) => int} => int` | refused at 1:19-40, "The universal type variable 'a cannot be generalized: it is not a variable." | refused |
