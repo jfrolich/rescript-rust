@@ -236,7 +236,7 @@ fn canon(w: &mut World, root: Ty) -> String {
                     })
                     .map(|binder| Key(w.scopes.binders.key[binder as usize]).name())
                     .expect("a type with a binder");
-                out.push_str(&w.scopes.names.text(name).to_string());
+                out.push_str(w.scopes.names.text(name));
                 assert_eq!(w.c.g.lists[node.b as usize], Ty(NONE), "an empty memo slot");
                 if arity != 0 {
                     out.push('<');
@@ -271,7 +271,7 @@ fn canon(w: &mut World, root: Ty) -> String {
                     if param.label != NONE {
                         out.push(if param.label & 1 != 0 { '?' } else { '~' });
                         let name = super::name_table::Name(param.label >> 1);
-                        out.push_str(&w.scopes.names.text(name).to_string());
+                        out.push_str(w.scopes.names.text(name));
                         out.push(':');
                     }
                     go(w, param.ty, out, vars, nodes);
