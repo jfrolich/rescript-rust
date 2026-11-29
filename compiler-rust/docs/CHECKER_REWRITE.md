@@ -11442,12 +11442,59 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
 10. **Packages.** R5b supplies `PackageDecls`: a package type needs
     module types, and R5a has none. An annotation `module(S)` declines
     the unit (`Declined::PackageType`) until R6d.
-11. **Externals.** `transl_value_decl` types the annotation with
-    `transl_type_scheme` (typetexp.ml:751-756) and reads the arity of the
-    arrow; the FFI attributes are processed by the frontend before the
-    checker. R5a-9 builds it; an external whose type is not an arrow and
-    has no arity is `Null_arity_external` (inventory; read by R5a-9's
-    design).
+11. **Externals: the FFI is resolved inside the checker, and R5a-9
+    takes only the externals the resolver leaves as written.**
+    (Rewritten in the second turn: the first version said the frontend
+    processes the FFI attributes before the checker. It does not.)
+
+    ```text
+    (* compiler/ml/typedecl.ml:1928-1942 *)
+    let transl_value_decl env loc valdecl =
+      let pval_type, pval_attributes, prim =
+        match valdecl.pval_prim with
+        | None -> (valdecl.pval_type, valdecl.pval_attributes, None)
+        | Some txt ->
+          let {Primitive.resolved_type; resolved_attributes; resolved_name; resolved_kind} =
+            !Primitive.resolve_external valdecl txt
+          in
+          (resolved_type, resolved_attributes, Some (resolved_name, resolved_kind))
+      in
+      let cty = Typetexp.transl_type_scheme env pval_type in
+    (* compiler/frontend/ppx_entry.ml:30 *)
+    let () = Primitive.resolve_external := Ast_external.resolve
+    ```
+
+    `Ast_external.resolve` (compiler/frontend/ast_external.ml:29-64)
+    has three arms. (i) The primitive is the inline-constant name
+    (`#rescript-inline`): the type as written, NO attributes, kind
+    `Kind_inline_const`; or `Location.raise_errorf` at `pval_loc`
+    ("is reserved for @inline constants"). (ii) An FFI external
+    (`Ast_attributes.is_ffi_external`, ast_attributes.ml:72-75: one of
+    the external attributes `get`, `set`, `val`, `module`, `send`,
+    `new`, ..., OR a primitive name whose first character is not `#`,
+    `?` or `%`): `Ast_external_process.resolve` REWRITES the type and
+    the attributes, raises its own errors (50 raise and warning sites
+    in ast_external_process.ml by `grep -c
+    "raise_errorf\|Bs_syntaxerr.err\|Location.prerr_warning\|Bs_warnings"`;
+    not read in the design turns) and
+    `Bs_ast_invariant.emit_external_warnings_on_resolved_external`
+    warns on unused attributes. (iii) Everything else, an intrinsic
+    (`external id: 'a => 'a = "%identity"`): the type and the
+    attributes as written, kind `Kind_intrinsic`.
+
+    R5a-9 takes arm (iii) only: `transl_type_scheme` of the type as
+    written (typetexp.ml:751-756), `parse_arity` (`Ctype.get_arity`,
+    typedecl.ml:1916-1925), `Null_arity_external` at
+    `pval_type.ptyp_loc` for an intrinsic of arity 0 whose name does
+    not start with `%` or `#` (1964-1969: with arm (iii)'s names this
+    is the name `?..`), and the binder with its unused warning
+    (`Warnings.Unused_value_declaration`, 1991, which is R4's `arm` of
+    a `BinderKind::External` binder). Arms (i) and (ii) decline with
+    `Declined::FfiExternal`: an external with an FFI attribute, with a
+    name that is not `%..`, `#..` or `?..`, or the inline-constant
+    primitive. That is most externals of the corpora; R6e ports the
+    resolver's result onto the new graph. The resolver's errors are
+    not among the 53 constructors of 10.4.
 
 ### 10.3 The order of work of a group
 
@@ -11505,7 +11552,7 @@ was declined for the feature before the error could be met, "R5b" and
 | R5a-6 | `Recursive_abbrev`, `Cycle_in_def`, `Parameters_differ`, `Unbound_type_var` (at `sdecl.ptype_loc`, 1620), `Unavailable_type_constructor` |
 | R5a-7 | `Bad_variance`, `Varying_anonymous`, `Bad_immediate_attribute` |
 | R5a-8 | `Constraint_failed`, `Inconsistent_constraint`, `Multiple_constraints_on_type` |
-| R5a-9 | `Null_arity_external` |
+| R5a-9 | `Null_arity_external` (at `pval_type.ptyp_loc`, typedecl.ml:1964-1969), for an intrinsic only; an external the resolver rewrites declines before it (`FfiExternal`, decision 11) |
 | pre-scan (R5a-10) | `Nonrec_gadt`, `Bad_fixed_type`, `Bad_unboxed_attribute`, `Definition_mismatch`, `Object_spread_with_record_field`, `Variant_runtime_representation_mismatch`, `Variant_spread_fail`, `Unbound_type_var_ext`, `Cannot_extend_private_type`, `Not_extensible_type`, `Extension_mismatch`, `Rebind_wrong_type`, `Rebind_mismatch`, `Rebind_private`, `Present_has_conjunction`, `Present_has_no_type`, `Constructor_mismatch`, `Not_a_variant`, `Method_mismatch`, `Opened_object`, `Not_an_object`, `Unbound_type_constructor_2` |
 | R5b | `Unbound_value`, `Unbound_constructor`, `Unbound_label`, `Unbound_modtype` |
 
@@ -11559,6 +11606,7 @@ another session changes one count of one line, as today
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
 | `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
 | `TypeAttribute` | any attribute on an annotation node or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
+| `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 | `DictType` | `dict<_>` record forms and the `dict{}` pattern type | R6e |
 
@@ -11625,7 +11673,7 @@ generated groups.** `decl_oracle.rs`:
 | R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups (cycles of 1, of 40, with parameters) | a chain of 10,000 abbreviations | 550 |
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups | 10,000 constraints | 400 |
-| R5a-9 | Externals; a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
+| R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
 | R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
 
 R5a-4 and R5a-5 can be built side by side after R5a-3 (different

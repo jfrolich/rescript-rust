@@ -36,6 +36,7 @@ pub(crate) enum Declined {
     AliasType,
     RecordAttribute,
     TypeAttribute,
+    FfiExternal,
     DerivedItem,
     DictType,
 }
