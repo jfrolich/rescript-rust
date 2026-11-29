@@ -2832,4 +2832,59 @@ mod tests {
         // (20,001, 20,001): the seal splices every block.
         assert_eq!((first.moves, first.statements), (10_000, 10_000));
     }
+
+    /// PROBE (T6u): the seal in the walk costs a number of steps linear in
+    /// the statements, and a warm walk allocates nothing. A list of `n`
+    /// expression statements `v, v;` (F1): each is taken, split into two
+    /// statements, and each part offered once more and staged. At 1,000
+    /// and at 10,000; the second unit of each size is walked with the
+    /// scratch, the tables and the rows of the first, its list pool given
+    /// room for the rebuilt list (the rows' pool is append-only, which is
+    /// the rows' cost and not the seal's).
+    #[test]
+    fn the_seal_splits_ten_thousand_sequences_in_linear_steps_and_allocates_nothing_warm() {
+        let unit = |n: usize| {
+            let mut u = Unit::new();
+            let v = u.local("v");
+            let statements: Vec<NodeId> = (0..n)
+                .map(|_| {
+                    let (first, second) = (u.read(&[v]), u.read(&[v]));
+                    let sequence = u.b.new_node(View::JSeq { first, second }, 0);
+                    u.effect(sequence)
+                })
+                .collect();
+            let root = u.block(&statements);
+            (u, root)
+        };
+        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+        let run = |n: usize| {
+            let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::<Rows>::default(), Printed::default());
+            let mut rows = Rows::default();
+            let (mut u, root) = unit(n);
+            let replayed = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
+            let sealed = scratch.seal.sealed;
+            let steps = replayed.steps() as u64 + sealed.seal_offered as u64 + rows.steps();
+            // Each statement split once, each part staged once.
+            assert_eq!(sealed.seal_f1, n);
+            assert_eq!(sealed.seal_offered, 3 * n);
+            assert_eq!((replayed.statements, replayed.moves), (2 * n, 2 * n));
+            let (mut u, root) = unit(n);
+            u.b.lists.reserve_test_growth(2 * n + 1);
+            // The arena's own release storage (its free slots and the
+            // stack of a release) is warmed once, as in a unit that has
+            // released a node before its replay.
+            let warm = u.b.new_node(View::JNull, 0);
+            u.b.release(warm);
+            let allocations = allocation_counter::measure(|| {
+                let warm = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
+                assert_eq!(warm, replayed);
+            });
+            assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            steps
+        };
+        let (small, large) = (run(1_000), run(10_000));
+        println!("seal steps: 1,000 statements {small}, 10,000 statements {large}");
+        assert!(small >= 1_000, "{small}");
+        assert!(large <= 11 * small, "{small} {large}");
+    }
 }

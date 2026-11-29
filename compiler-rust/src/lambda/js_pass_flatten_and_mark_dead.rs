@@ -31,52 +31,6 @@ pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
     deps
 }
 
-/// PROBE-COUNT (T6u probe): what each arm of `Flatten::statement` rewrote
-/// on the new side of check mode. The rules are F1 to F8 of THREE_TREES
-/// 11.4, "T6 design" (e).
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
-pub(crate) struct FlattenCounts {
-    /// F1 `Exp(Seq)`.
-    pub flatten_f1: usize,
-    /// F1: a part the statement constructor made an empty block (a number
-    /// or `undefined`).
-    pub flatten_f1_empty_parts: usize,
-    /// F2 `Exp` of a block literal.
-    pub flatten_f2: usize,
-    /// F3 `Exp(Cond)`, by what was kept: both branches, the then-branch
-    /// alone, the else-branch alone (the test negated), the test alone,
-    /// nothing.
-    pub flatten_f3: usize,
-    pub flatten_f3_both: usize,
-    pub flatten_f3_then: usize,
-    pub flatten_f3_else: usize,
-    pub flatten_f3_test: usize,
-    pub flatten_f3_nothing: usize,
-    /// F4 `Exp(target = Seq)`.
-    pub flatten_f4: usize,
-    /// F5 `Return(Cond)`.
-    pub flatten_f5: usize,
-    /// F6 `Return(Seq)`.
-    pub flatten_f6: usize,
-    /// F7 a block of one statement.
-    pub flatten_f7: usize,
-    /// F8 a block statement of another length in a list, spliced.
-    pub flatten_f8: usize,
-    /// F3 or F5 whose statement has a comment, and whose conditional has
-    /// a location: what the `if` written takes.
-    pub flatten_f35_comment: usize,
-    pub flatten_f35_located: usize,
-    /// F3 or F5 whose test holds a function literal (the test is not
-    /// entered).
-    pub flatten_f35_test_literal: usize,
-    /// Statements no rule rewrote: an expression statement or a `return`
-    /// whose value is mapped, and every other statement (its children
-    /// mapped).
-    pub flatten_exp_other: usize,
-    pub flatten_return_other: usize,
-    pub flatten_other: usize,
-}
-
 /// `assignable` are the variables some `Lassign` assigns: an element of a
 /// block that is one of them or a JS global is bound before the block instead
 /// of replacing a later read of the block's field
@@ -863,40 +817,14 @@ fn update_used_stats(info: &mut IdentInfo, status: UsedStats) {
 
 // ---- js_pass_flatten ------------------------------------------------------
 
-/// `js_pass_flatten.ml`. `COUNT` (T6u probe) counts the arms in `counts`.
-struct Flatten<const COUNT: bool> {
-    counts: FlattenCounts,
-}
+/// `js_pass_flatten.ml`.
+struct Flatten;
 
 fn flatten_block(j: &mut JsArena, block: &[Stmt]) -> Block {
-    Flatten::<false> { counts: FlattenCounts::default() }.block_items(j, block)
+    Flatten.block_items(j, block)
 }
 
-/// Whether a function literal is at or below `expr` (PROBE-COUNT, check
-/// mode only). One step per node.
-fn holds_function(j: &JsArena, expr: Expr) -> bool {
-    let mut stack = vec![expr];
-    while let Some(e) = stack.pop() {
-        if matches!(j.ek(e), ExprKind::Fun(_)) {
-            return true;
-        }
-        crate::js_ir::walk::each_child(j, e, |child| stack.push(child));
-    }
-    false
-}
-
-impl<const COUNT: bool> Flatten<COUNT> {
-    /// PROBE-COUNT: the facts of an `if` that F3 or F5 writes.
-    fn count_if(&mut self, j: &JsArena, cold: crate::js_ir::arena::Cold, cond: Expr, test: Expr) {
-        if COUNT {
-            self.counts.flatten_f35_comment += usize::from(cold.comment.is_some());
-            self.counts.flatten_f35_located += usize::from(j.expr_loc(cond).is_some());
-            self.counts.flatten_f35_test_literal += usize::from(holds_function(j, test));
-        }
-    }
-}
-
-impl<const COUNT: bool> Mapper for Flatten<COUNT> {
+impl Mapper for Flatten {
     fn block(&mut self, j: &mut JsArena, block: StmtList) -> StmtList {
         crate::js_ir::walk::map_block_with_items(self, j, block)
     }
@@ -904,9 +832,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
     fn block_items(&mut self, j: &mut JsArena, block: &[Stmt]) -> Vec<Stmt> {
         let mut flattened = Vec::new();
         for stmt in block {
-            if COUNT && let StmtKind::Block(inner) = j.sk(*stmt) && j.stmts(inner).len() != 1 {
-                self.counts.flatten_f8 += 1;
-            }
             let stmt = self.statement(j, *stmt);
             match j.sk(stmt) {
                 StmtKind::Block(inner) => flattened.extend_from_slice(j.stmts(inner)),
@@ -921,9 +846,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
         match j.sk(stmt) {
             StmtKind::Exp(expr) => match j.ek(expr) {
                 ExprKind::Seq(_, _) => {
-                    if COUNT {
-                        self.counts.flatten_f1 += 1;
-                    }
                     let block = flatten_sequence_statements(self, j, expr);
                     // OCaml uses `S.block` here, not a raw `Block`
                     // (compiler/core/js_pass_flatten.ml:43-47), so a single
@@ -931,9 +853,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                     S::block(&block, j)
                 }
                 ExprKind::CamlBlock(args, _, _) => {
-                    if COUNT {
-                        self.counts.flatten_f2 += 1;
-                    }
                     let args = j.expr_vec(args);
                     let block: Vec<Stmt> = args
                         .into_iter()
@@ -962,20 +881,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                     };
                     let ifso = branch(self, j, consequent);
                     let ifnot = branch(self, j, alternate);
-                    if COUNT {
-                        self.counts.flatten_f3 += 1;
-                        let pure = crate::js_ir::build::expression_has_no_side_effects(j, test);
-                        match (ifso.is_empty(), ifnot.is_empty()) {
-                            (true, true) if pure => self.counts.flatten_f3_nothing += 1,
-                            (true, true) => self.counts.flatten_f3_test += 1,
-                            (true, false) => self.counts.flatten_f3_else += 1,
-                            (false, true) => self.counts.flatten_f3_then += 1,
-                            (false, false) => self.counts.flatten_f3_both += 1,
-                        }
-                        if !(ifso.is_empty() && ifnot.is_empty()) {
-                            self.count_if(j, cold, expr, test);
-                        }
-                    }
                     let kind = match (ifso.is_empty(), ifnot.is_empty()) {
                         (true, true) => {
                             if crate::js_ir::build::expression_has_no_side_effects(j, test) {
@@ -1006,9 +911,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                 ExprKind::Bin(BinOp::Eq, target, value)
                     if matches!(j.ek(value), ExprKind::Seq(_, _)) =>
                 {
-                    if COUNT {
-                        self.counts.flatten_f4 += 1;
-                    }
                     let mut exprs = Vec::new();
                     flatten_sequence_expressions(j, value, &mut exprs);
                     let last = exprs
@@ -1029,9 +931,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                     S::block(&block, j)
                 }
                 _ => {
-                    if COUNT {
-                        self.counts.flatten_exp_other += 1;
-                    }
                     let e = self.expression(j, expr);
                     j.rekind_stmt(stmt, StmtKind::Exp(e))
                 }
@@ -1040,10 +939,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                 ExprKind::Cond(test, consequent, alternate) => {
                     // Same predicate preservation as OCaml's Return(Cond)
                     // flatten arm (compiler/core/js_pass_flatten.ml:79-86).
-                    if COUNT {
-                        self.counts.flatten_f5 += 1;
-                        self.count_if(j, cold, expr, test);
-                    }
                     let c = S::return_(consequent, j);
                     let c = self.statement(j, c);
                     let a = S::return_(alternate, j);
@@ -1059,9 +954,6 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                     )
                 }
                 ExprKind::Seq(_, _) => {
-                    if COUNT {
-                        self.counts.flatten_f6 += 1;
-                    }
                     let mut exprs = Vec::new();
                     flatten_sequence_expressions(j, expr, &mut exprs);
                     let last = exprs
@@ -1085,31 +977,20 @@ impl<const COUNT: bool> Mapper for Flatten<COUNT> {
                     map_statement_children(self, j, block)
                 }
                 _ => {
-                    if COUNT {
-                        self.counts.flatten_return_other += 1;
-                    }
                     let e = self.expression(j, expr);
                     j.rekind_stmt(stmt, StmtKind::Return(e))
                 }
             },
             StmtKind::Block(block) if j.stmts(block).len() == 1 => {
-                if COUNT {
-                    self.counts.flatten_f7 += 1;
-                }
                 let inner = j.stmts(block)[0];
                 self.statement(j, inner)
             }
-            _ => {
-                if COUNT && !matches!(j.sk(stmt), StmtKind::Block(_)) {
-                    self.counts.flatten_other += 1;
-                }
-                map_statement_children(self, j, stmt)
-            }
+            _ => map_statement_children(self, j, stmt),
         }
     }
 }
 
-fn flatten_sequence_statements<const COUNT: bool>(f: &mut Flatten<COUNT>, j: &mut JsArena, expr: Expr) -> Block {
+fn flatten_sequence_statements(f: &mut Flatten, j: &mut JsArena, expr: Expr) -> Block {
     let mut exprs = Vec::new();
     flatten_sequence_expressions(j, expr, &mut exprs);
     exprs

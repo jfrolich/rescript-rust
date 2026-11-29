@@ -387,3 +387,21 @@ fn conditional<B: Js>(js: &mut B, a: &mut Pools, value: B::E) -> (B::E, B::E, B:
     let no = js.pop();
     (test, yes, no)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PROBE (T6u): the size of every type the seal adds, with the
+    /// statement of rows (4 bytes).
+    #[test]
+    fn sizes() {
+        type S = crate::bir::j::rows_stmt::S;
+        assert_eq!(std::mem::size_of::<Mode>(), 1);
+        assert_eq!(std::mem::size_of::<Pending<S>>(), 8);
+        assert_eq!(std::mem::size_of::<Marks>(), 12);
+        assert_eq!(std::mem::size_of::<Outcome<S>>(), 8);
+        assert_eq!(std::mem::size_of::<Sealed>(), 80);
+        assert_eq!(std::mem::size_of::<Work<S>>(), 128);
+    }
+}
