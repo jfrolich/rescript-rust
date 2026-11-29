@@ -68,6 +68,21 @@ pub const LOCAL: u8 = 128;
 /// with [`TypeTable::set_predefined`] (R5a; the tests of R3h):
 /// [`TypeTable::from_segment`] does not set it. Read by R3h.
 pub const PREDEF: u8 = 1;
+/// [`TypeInfo::reserved`]: the declared parameters of the type are
+/// pairwise distinct variables, so an instance of them
+/// (`instance_list decl.type_params`, compiler/ml/ctype.ml:891-894)
+/// binds no argument to another and to no structure. Set by the caller
+/// that owns the table (`decl::Decls::predefine`, `decl::Decls::install`;
+/// R5a), over ALL parameters of the declaration, with no limit of 32.
+/// Not set by [`TypeTable::from_segment`], and absent from the abstract
+/// row of a type the table does not have: a type without the bit takes
+/// the road that instantiates the parameters (`Annot::unify_params` of
+/// `walk/typetexp.rs`). Not what [`TypeTable::constrained`] answers:
+/// `type t<'a, 'b> = int constraint 'a = 'b` has two parameters that
+/// are one variable, so no parameter is constrained and the bit is
+/// clear (CHECKER_REWRITE 10.2, decision 5). Read by the annotation
+/// walk only, on the row it has loaded.
+pub const PLAIN_PARAMS: u8 = 2;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -88,7 +103,8 @@ pub struct TypeInfo {
     pub newtype: u32,
     pub arity: u16,
     pub flags: u8,
-    /// Bit 0 is [`PREDEF`]; the other bits are zero. The name is the
+    /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`]; the other bits are
+    /// zero. The name is the
     /// one the field had while it held nothing: rows are built by it
     /// outside this module (benches/tc_kernel.rs).
     pub reserved: u8,

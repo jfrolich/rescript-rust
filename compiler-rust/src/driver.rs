@@ -524,7 +524,7 @@ fn checker_results_agree<T: PartialEq>(
     old: impl FnOnce() -> T,
 ) -> bool {
     match new {
-        Err(crate::tc::Declined::NotBuilt) => true,
+        Err(_) => true,
         Ok(new) => new == old(),
     }
 }

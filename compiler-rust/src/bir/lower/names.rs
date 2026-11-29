@@ -715,6 +715,15 @@ struct Held<S> {
     bodies: u32,
 }
 
+/// `Frame::leave` of the body of a function literal walked for the
+/// external-shadow decision alone (`Replay::unnamed_literal`): nothing
+/// below it is named.
+const QUIET: u32 = u32::MAX - 1;
+
+/// In `Scratch::literals`: the header of a function literal the names do
+/// not enter, in place of a row.
+const UNNAMED: u32 = 1 << 31;
+
 /// Storage the replay reuses between units.
 pub(crate) struct Scratch<B: JsStmt> {
     frames: Vec<Frame<B::L>>,
@@ -723,8 +732,10 @@ pub(crate) struct Scratch<B: JsStmt> {
     /// The statements taken from the open lists, waiting for their list to
     /// be rebuilt (`JsStmt::list`).
     staged: Vec<B::S>,
-    /// The rows of the function literals of the held statements, in the
-    /// order the descent found them (`JsStmt::below`: operand order).
+    /// The function literals of the held statements, in the order the
+    /// descent found them (`JsStmt::below`: operand order): the row of a
+    /// literal the names enter, the header with `UNNAMED` of one walked
+    /// for the external-shadow decision alone.
     literals: Vec<u32>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
@@ -822,8 +833,10 @@ impl Replayed {
     }
 }
 
-/// Assign the printed names of the unit whose root block is `root`
-/// (`State::finish`, after `globals::decide`; the log is the arena's).
+/// Assign the printed names of the unit whose root block is `root`, and
+/// take its external-shadow decision (`State::finish`, after
+/// `globals::decide` built the table of the referenced global names; the
+/// log and the table are the arena's).
 ///
 /// The program, in the pass's order: the imports (`Tables::add_module`),
 /// the reservations, the statements of `root`, the exports. The walk keeps
@@ -859,6 +872,31 @@ impl Replayed {
 /// `unnamed_references`), and one read per row and per parameter of a row
 /// with `ETA`. Nothing is allocated once
 /// `scratch`, `tables` and `printed` have held a unit of this size.
+///
+/// The descent ends early: before the walk the closed rows a header
+/// names are counted, one read a row, and once the walk has found that
+/// many literals no later statement can hold one (a header has one
+/// literal: `Bir::bind` and `Builder::function` assert it), so the rest
+/// of the unit is not descended.
+///
+/// The external-shadow decision (THREE_TREES 11.4, "T6r", decisions 10
+/// and 28 to 31), in a unit where a binding can print with a referenced
+/// global's name (`Globals::active`), is the legacy pass's walk
+/// (`js_pass_external_shadow.rs`, `Scope`): the bindings that cover the
+/// place the walk is at are counted per name, entered where their scope
+/// opens and left where it closes. A list: its declarations and those of
+/// the blocks spliced into it (`Globals::enter_list`), before its first
+/// statement. A function literal: its parameters, with its body's list.
+/// A loop: its variable, for the whole statement. A handler: its catch
+/// variable. A `switch`: the declarations of every case, for all its
+/// cases and not for its scrutinee. The descent is then asked for the
+/// references to globals too, and each is decided where it is found
+/// (`Globals::qualifies`). There every function literal is walked, also
+/// one the names do not enter (without a closed row, or eta-reduced):
+/// its references print (`Replay::unnamed_literal`). Cost, in such a
+/// unit only: one step per statement read where a list is entered, one
+/// per binding entered and left, and the descent in a unit without a
+/// function too.
 pub(crate) fn replay<B: JsStmt>(
     js: &mut B,
     bir: &mut Pools,
@@ -869,6 +907,7 @@ pub(crate) fn replay<B: JsStmt>(
     printed: &mut Printed,
 ) -> Replayed {
     let log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
+    let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
     let variables = bir.vars.len();
     let imports = bir.pools.j_modules.len();
     tables.begin(variables + imports, program.raw);
@@ -879,11 +918,38 @@ pub(crate) fn replay<B: JsStmt>(
     printed.finishes.clear();
     // A unit without a function has only the program's row: no statement
     // is descended for a literal.
-    let want = if log.rows.len() > 1 { flag::HAS_FUN } else { 0 };
+    let mut want = if log.rows.len() > 1 { flag::HAS_FUN } else { 0 };
+    // The literals the descent can find: the closed rows a header names.
+    // When the last is found the descent has nothing left to look for. An
+    // active unit descends every statement for its references to globals.
+    let mut unfound = 0;
+    if globals.active {
+        want |= flag::HAS_GLOBAL;
+    } else {
+        for (row, info) in log.rows.iter().enumerate().skip(1) {
+            unfound += u32::from(info.flags & ScopeRow::CLOSED != 0 && log.scope(info.function) == Some(ScopeId(row as u32)));
+        }
+        if unfound == 0 {
+            want = 0;
+        }
+    }
     if want != 0 {
         js.reserve_below(bir);
     }
-    let mut replay = Replay { js: &mut *js, bir: &mut *bir, idents, log: &log, tables, scratch, printed, want, done: Replayed::default() };
+    let mut replay = Replay {
+        js: &mut *js,
+        bir: &mut *bir,
+        idents,
+        log: &log,
+        globals: &mut globals,
+        tables,
+        scratch,
+        printed,
+        want,
+        unfound,
+        quiet: 0,
+        done: Replayed::default(),
+    };
     for &import in program.imports {
         replay.name_import(import);
     }
@@ -930,7 +996,9 @@ pub(crate) fn replay<B: JsStmt>(
     }
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
-    bir.js_scope.as_mut().expect("lowering scope").names = log;
+    let scope = bir.js_scope.as_mut().expect("lowering scope");
+    scope.names = log;
+    scope.globals = globals;
     done
 }
 
@@ -948,12 +1016,21 @@ struct Replay<'a, 'b, B: JsStmt> {
     bir: &'b mut Pools,
     idents: &'a [crate::ident::Ident],
     log: &'a Log,
+    /// The tables of the external-shadow decision, taken out of the scope.
+    globals: &'b mut super::globals::Globals,
     tables: &'b mut Tables,
     scratch: &'b mut Scratch<B>,
     printed: &'b mut Printed,
-    /// What the descent of a statement is asked for: `flag::HAS_FUN` in a
-    /// unit whose log has a function's row, nothing otherwise.
+    /// What the descent of a statement is asked for: `flag::HAS_FUN` while
+    /// a literal with a closed row is still to be found, `flag::HAS_GLOBAL`
+    /// in an active unit, nothing otherwise.
     want: u16,
+    /// The closed rows whose literal the descent has not found yet, in a
+    /// unit that is not active.
+    unfound: u32,
+    /// The open `QUIET` frames: not zero below a literal the names do not
+    /// enter.
+    quiet: u32,
     done: Replayed,
 }
 
@@ -969,7 +1046,10 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.staged.clear();
         self.scratch.literals.clear();
         let list = self.js.body(self.bir, root, 0);
-        self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+        self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+        if self.globals.active {
+            self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+        }
         while let Some(&frame) = self.scratch.frames.last() {
             let len = self.js.len(self.bir, frame.list);
             if frame.at < len {
@@ -980,7 +1060,12 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 continue;
             }
             self.scratch.frames.pop();
-            if frame.leave != ScopeId::NONE.0 {
+            if self.globals.active {
+                self.globals.close();
+            }
+            if frame.leave == QUIET {
+                self.quiet -= 1;
+            } else if frame.leave != ScopeId::NONE.0 {
                 self.tables.leave();
             }
             self.done.moves += len as usize;
@@ -995,6 +1080,22 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
     }
 
+    /// Open the frame of a list; in an active unit the bindings entered
+    /// from here on are the list's, left when the frame is done. Cost:
+    /// O(1), one push, two in an active unit.
+    fn open(&mut self, frame: Frame<B::L>) {
+        self.scratch.frames.push(frame);
+        if self.globals.active {
+            self.globals.open();
+        }
+    }
+
+    /// The header of the literal an entry of `Scratch::literals` stands
+    /// for. Cost: O(1).
+    fn header(&self, entry: u32) -> FuncId {
+        if entry & UNNAMED != 0 { FuncId(entry & !UNNAMED) } else { self.log.rows[entry as usize].function }
+    }
+
     /// The list a frame rebuilt, given back to the statement it was taken
     /// from: a literal's body or one of its lists. Then the statement's next
     /// literal or list is opened (`advance`). Cost: O(1), one write, then
@@ -1003,7 +1104,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let held = self.scratch.held.last_mut().expect("a frame's statement");
         let slot = held.next - 1;
         if slot < held.literals {
-            let header = self.log.rows[self.scratch.literals[(held.first + slot) as usize] as usize].function;
+            let entry = self.scratch.literals[(held.first + slot) as usize];
+            let header = self.header(entry);
             self.js.set_literal_body(self.bir, header, rebuilt);
         } else {
             self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
@@ -1018,9 +1120,10 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         loop {
             let held = self.scratch.held.last_mut().expect("a held statement");
             if held.next < held.literals {
-                let row = self.scratch.literals[(held.first + held.next) as usize];
+                let entry = self.scratch.literals[(held.first + held.next) as usize];
                 held.next += 1;
-                if self.literal(row) {
+                let opened = if entry & UNNAMED != 0 { self.unnamed_literal(FuncId(entry & !UNNAMED)) } else { self.literal(entry) };
+                if opened {
                     return;
                 }
                 continue;
@@ -1028,18 +1131,37 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let body = held.next - held.literals;
             if body < held.bodies {
                 held.next += 1;
-                if held.kind == Kind::Try && body == 1 {
-                    let catch = self.js.binder(self.bir, &held.statement);
-                    if let Some(var) = catch {
-                        self.name(var);
-                    }
+                let kind = held.kind;
+                let catch = if kind == Kind::Try && body == 1 { self.js.binder(self.bir, &held.statement) } else { None };
+                if let Some(var) = catch
+                    && self.quiet == 0
+                {
+                    self.name(var);
+                }
+                if self.globals.active && kind == Kind::Switch && body == 0 {
+                    self.enter_cases();
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
                 let list = self.js.body(self.bir, &mut held.statement, body);
-                self.scratch.frames.push(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                if self.globals.active {
+                    // A catch variable covers its handler. The
+                    // declarations of a list cover it; those of a block
+                    // statement were entered with the list it stands in,
+                    // and those of a case with the whole `switch`.
+                    if let Some(var) = catch {
+                        self.globals.enter(var);
+                    }
+                    if !matches!(kind, Kind::Block | Kind::Switch) {
+                        self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+                    }
+                }
                 return;
             }
             let Held { statement, first, .. } = self.scratch.held.pop().expect("a held statement");
+            if self.globals.active {
+                self.globals.close();
+            }
             self.scratch.literals.truncate(first as usize);
             self.scratch.staged.push(statement);
             return;
@@ -1055,7 +1177,16 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// and one per literal found, one push.
     fn statement(&mut self, mut statement: B::S) {
         let kind = self.js.stmt_kind(self.bir, &statement);
+        let quiet = self.quiet != 0;
         match kind {
+            // Below a literal the names do not enter nothing is named; a
+            // declaration that is not printed is not walked there either.
+            _ if quiet => {
+                if kind == Kind::Declare && self.declaration(&statement) == Declaration::Omit {
+                    self.scratch.staged.push(statement);
+                    return;
+                }
+            }
             Kind::Declare => match self.declaration(&statement) {
                 // Not printed: nothing below it is named.
                 Declaration::Omit => {
@@ -1088,24 +1219,63 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         // No unit of the lowering has a rest declaration (THREE_TREES 11.4,
         // "T6r", decision 12).
         debug_assert!(kind != Kind::Rest, "a rest declaration in a lowered unit");
+        let active = self.globals.active;
+        // A loop's variable covers the whole statement, its own
+        // expressions included.
+        let cover = self.globals.mark();
+        if active
+            && matches!(kind, Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf)
+            && let Some(var) = self.js.binder(self.bir, &statement)
+        {
+            self.globals.enter(var);
+        }
         let first = self.scratch.literals.len();
-        let (log, found) = (self.log, &mut self.scratch.literals);
-        let read = self.js.below(self.bir, &mut statement, self.want, |below| {
-            if let Below::Function(header) = below
-                && let Some(scope) = log.scope(header)
-                && log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0
-            {
-                found.push(scope.0);
+        let (log, found, globals) = (self.log, &mut self.scratch.literals, &mut *self.globals);
+        let mut named = 0;
+        let read = self.js.below(self.bir, &mut statement, self.want, |below| match below {
+            Below::Function(header) => {
+                match log.scope(header) {
+                    Some(scope) if !quiet && log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0 => {
+                        found.push(scope.0);
+                        named += 1;
+                    }
+                    // Not named, and walked all the same where the
+                    // references to globals are decided.
+                    _ if active => found.push(UNNAMED | header.0),
+                    _ => {}
+                }
+                false
             }
-            false
+            Below::Global(var) => globals.qualifies(var),
         });
         let literals = index(self.scratch.literals.len() - first);
         self.done.descended += read as usize;
-        self.done.scopes += literals as usize;
+        self.done.scopes += named as usize;
+        if active {
+            // What the decision costs here: the descent is asked for the
+            // references to globals in every statement.
+            self.globals.steps += read as usize;
+        }
+        if named != 0 && !active {
+            // A header has one literal, so a row is found once and the
+            // count cannot pass zero.
+            self.unfound = self.unfound.checked_sub(named).expect("a function literal found twice");
+            if self.unfound == 0 {
+                self.want = 0;
+            }
+        }
         let bodies = self.js.bodies(self.bir, &statement);
         if literals == 0 && bodies == 0 {
+            if active {
+                self.globals.leave(cover);
+            }
             self.scratch.staged.push(statement);
             return;
+        }
+        if active {
+            // The statement's bindings start at `cover`: `open` would
+            // start them after the loop variable.
+            self.globals.open_at(cover);
         }
         self.scratch.held.push(Held { statement, kind, next: 0, first: index(first), literals, bodies });
         self.advance();
@@ -1212,7 +1382,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.tables.enter(&self.scratch.reservation);
         if eta {
             self.tables.leave();
-            return false;
+            return self.unnamed_literal(header);
         }
         let function = self.bir.function(info.function);
         let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
@@ -1223,8 +1393,57 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             self.name(self.bir.function_parameter(info.function, i));
         }
         let list = self.js.literal_body(self.bir, header);
-        self.scratch.frames.push(Frame { list, at: 0, leave: row });
+        self.open(Frame { list, at: 0, leave: row });
+        if self.globals.active {
+            self.enter_function(header, list);
+        }
         true
+    }
+
+    /// The body of a function literal the names do not enter (one
+    /// without a closed row, one the printer eta-reduces, one below
+    /// either), walked in an active unit for the external-shadow decision
+    /// alone: its references print. A `QUIET` frame, under which nothing
+    /// is named. Returns whether a frame was opened: never in a unit that
+    /// is not active. Cost: O(1) and `enter_function`.
+    fn unnamed_literal(&mut self, header: FuncId) -> bool {
+        if !self.globals.active {
+            return false;
+        }
+        let list = self.js.literal_body(self.bir, header);
+        self.open(Frame { list, at: 0, leave: QUIET });
+        self.quiet += 1;
+        self.enter_function(header, list);
+        true
+    }
+
+    /// The bindings of the function literal `header` whose body `list`
+    /// was just opened: its parameters and the declarations of the body.
+    /// Cost: one `Globals::enter` per parameter and `Globals::enter_list`.
+    fn enter_function(&mut self, header: FuncId, list: B::L) {
+        for i in 0..self.bir.function(header).params.len() {
+            let param = self.bir.function_parameter(header, i);
+            self.globals.enter(param);
+        }
+        self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+    }
+
+    /// The declarations of every case of the held `switch`, entered
+    /// before its first case is walked: a declaration in one case covers
+    /// all of them and not the scrutinee (the legacy pass,
+    /// `add_switch_declarations`). They belong to the statement and are
+    /// left when it is staged. The list of each case is taken and put
+    /// back to be read. Cost: one `body` and one `set_body` per case, and
+    /// `Globals::enter_list` of each.
+    fn enter_cases(&mut self) {
+        let cases = self.scratch.held.last().expect("a held switch").bodies;
+        for case in 0..cases {
+            let held = self.scratch.held.last_mut().expect("a held switch");
+            let list = self.js.body(self.bir, &mut held.statement, case);
+            self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+            let held = self.scratch.held.last_mut().expect("a held switch");
+            self.js.set_body(self.bir, &mut held.statement, case, list);
+        }
     }
 
     /// Reserve one entry of a literal's reservation and keep it for
@@ -2614,13 +2833,18 @@ mod tests {
         // node of the statements once: the literal of a declaration, and
         // the array and the reference of each statement of its body.
         assert_eq!(large.descended - small.descended, 5 * 9_000);
-        // The steps are the four counts, and those at 10,000 are ten times
-        // those at 1,000 less nine times the constant (the first
-        // declaration: the statement and its value).
+        // The steps are the four counts: eleven a function, and a
+        // constant at both sizes. The first declaration adds two (the
+        // statement and its value); the body of the last function takes
+        // four away, the array and the reference of each of its two
+        // statements: the unit's last literal is found at its
+        // declaration, and nothing after it is descended. So the steps
+        // are two short of eleven a function, and those at 10,000 are
+        // ten times those at 1,000 and nine times that more.
         assert_eq!(large.steps(), large.statements + large.scopes + large.reserved + large.descended);
-        let constant = small.steps() - (large.steps() - small.steps()) / 9;
-        assert_eq!(constant, 2);
-        assert_eq!(large.steps(), 10 * small.steps() - 9 * constant);
+        let short = 11 * 1_000 - small.steps();
+        assert_eq!(short, 2);
+        assert_eq!(large.steps(), 10 * small.steps() + 9 * short);
     }
 
     #[test]
@@ -2642,12 +2866,13 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_literals_on_one_spine_are_found_in_at_most_three_reads_a_node() {
+    fn ten_thousand_literals_on_one_spine_are_found_in_one_read_a_node() {
         // `[f1, [f2, [f3, ...]]]` in one statement: literal `k` is `k`
         // arrays below its statement. The spine has two nodes a literal
-        // (the literal and its array); finding the literals reads each at
-        // most three times (the descent of the statement reads each
-        // once; rows read the value of each body's `return` too).
+        // (the literal and its array) and the `null` that ends it; the
+        // descent of the statement reads each once. It finds every
+        // literal of the unit there, so no body's `return` is descended
+        // after it.
         let run = |count: usize| {
             let mut u = Unit::new();
             let mut literals = Vec::new();
@@ -2666,9 +2891,9 @@ mod tests {
             u.names(&[statement], &[]).1
         };
         let (small, large) = (run(1_000), run(10_000));
-        assert!(large.descended >= 10_000, "{}", large.descended);
-        assert!(large.descended <= 3 * 2 * 10_000, "{}", large.descended);
-        assert!(large.descended <= 10 * small.descended + 8, "{} -> {}", small.descended, large.descended);
+        // Two nodes a literal and the `null`, each read once: a replay
+        // that descended the statement twice would read 40,002.
+        assert_eq!((small.descended, large.descended), (2 * 1_000 + 1, 2 * 10_000 + 1));
         // The rest of the replay: the statement and each body's `return`,
         // one row a literal, nothing reserved.
         assert_eq!((large.statements, large.scopes, large.reserved), (10_001, 10_000, 0));

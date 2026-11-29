@@ -6,9 +6,50 @@ pub(crate) mod steps;
 use std::convert::Infallible;
 
 /// Closed set of reasons a unit must take the old road, before any effects.
+/// One variant per feature a slice does not build (CHECKER_REWRITE.md 10.5,
+/// which gives the syntax that reaches each and the slice that takes it).
+/// The driver logs the variant's name as `Debug` prints it.
+// Only `NotBuilt` is made until the slices of R5a build their walks.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Declined {
     NotBuilt,
+    Expression,
+    GadtConstructor,
+    PrivateRow,
+    ExtensibleType,
+    Unboxed,
+    VariantRuntime,
+    InlineRecord,
+    RecordSpread,
+    VariantSpread,
+    Reexport,
+    Constraint,
+    PrivateType,
+    ObjectType,
+    PolyVariantType,
+    PolyType,
+    PackageType,
+    ExtensionType,
+    TypePath,
+    AliasType,
+    RecordAttribute,
+    TypeAttribute,
+    FfiExternal,
+    DerivedItem,
+    DictType,
+}
+
+/// Why a function of the new checker did not finish: the unit has a
+/// feature that is not built, or it has an error. Either way the unit
+/// takes the old road and today's checker reports (CHECKER_REWRITE.md
+/// 10.2, decision 1); nothing is kept for the error.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Declined(Declined),
+    Error,
 }
 
 /// O(1), with no allocations, warnings, writes or publication.
@@ -24,7 +65,8 @@ mod tests {
     #[test]
     fn not_built_cannot_publish() {
         assert_eq!(check_unit(), Err(Declined::NotBuilt));
-        assert_eq!(std::mem::size_of::<Declined>(), 0);
+        assert_eq!(std::mem::size_of::<Declined>(), 1);
+        assert_eq!(std::mem::size_of::<Stop>(), 1);
     }
 }
 
@@ -55,6 +97,13 @@ pub mod name_table;
 pub mod names;
 pub mod scope;
 
+// R5a skeleton: bodies are `todo!`. Each build slice removes the allowance
+// from the module it completes (CHECKER_REWRITE.md, "R5a as designed").
+#[allow(dead_code, unused_variables)]
+pub(crate) mod decl;
+#[allow(dead_code, unused_variables)]
+pub(crate) mod walk;
+
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
 #[cfg(debug_assertions)]
@@ -72,3 +121,9 @@ mod r3_tests;
 // assertions only.
 #[cfg(all(test, debug_assertions))]
 mod r4_tests;
+// The R5a oracle of generated declaration groups, and the R5a tests (which
+// read today's checker through the helpers of the R4 tests).
+#[cfg(test)]
+mod decl_oracle;
+#[cfg(all(test, debug_assertions))]
+mod r5a_tests;
