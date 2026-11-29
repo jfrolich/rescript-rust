@@ -7222,6 +7222,8 @@ or decided.
    statement holds a literal.
    `State:` owed to the turn that builds T6r-f: counted on the runtime
    and on `tests/tests`, and built only if the count says it saves.
+   `State:` after design turn 13: counted (15% and 18% of `descended`,
+   no header found twice) and built into T6r-f (decision 28).
 3. *Owed before the flip (T6s): the two sides compared form by form.*
    `replay::both` builds four forms on both sides (an assignment to an
    identifier, a nullish pair on one global, a call with a unit
@@ -7235,6 +7237,8 @@ or decided.
    `State:` owed; the turn that builds T6r-f adds the pair of a
    function literal and of each form its `HAS_GLOBAL` walk can meet,
    the rest goes on T6v's list.
+   `State:` after design turn 13: done on trunk, thirteen pairs
+   (pull request 429); no form differed.
 4. *Owed to T6v: a substitution into a nullish pair.* The lowering
    counts two uses of the tested variable and the builder holds one
    node for the two, so `Builder::substitute` can answer one where
@@ -7242,11 +7246,14 @@ or decided.
    program was built for it).
    `State:` owed: a test on both sides first, then the count made
    alike.
+   `State:` after design turn 13: owed to T6v, unchanged.
 5. *Owed, one line: `Builder::assigned`.* It gives the target's id
    without reading that the target's row is a `Var`; `references`
    would report a named target as variable 0. Every identifier target
    comes from `JsStmt::assign` with a variable today.
    `State:` owed to the turn that builds T6r-f: a debug assertion.
+   `State:` after design turn 13: done on trunk (decision 27, pull
+   request 429).
 6. *Owed to the build of T6r-f: the spine test's bound.*
    `ten_thousand_literals_on_one_spine_...` bounds `descended` by
    `3 * 2 * 10_000` after T6r-e; a replay that descends every
@@ -7255,21 +7262,324 @@ or decided.
    and fails for it, so the property is held by one test.
    `State:` owed: the spine test's bound as the count it is. Not in
    T6r-e's build, which is applied as posted.
+   `State:` after design turn 13: in T6r-f's build, as an equality
+   (two reads a literal and one: 2,001 and 20,001); not on trunk
+   before it, where no expected value of a test changes.
 7. *Owed to T6v: operand positions no flag test fills.* The object
    and the index of an assignment to an index; the nullish `bin` by
    operand; a `new` with more than one argument; `copy_leaf` and
    `copy_members`; the body list of `function`; a `dot` whose key is
    no identifier.
    `State:` owed.
+   `State:` after design turn 13: owed to T6v, unchanged.
 8. *Document.* The `State:` lines of items 1, 2, 3 and 6 of the
    eleventh turn's list named no pull request or a commit that is not
    on trunk.
-   `State:` done in this commit.
+   `State:` done in pull request 424 (its reviewer commit).
 9. *What the review did not rerun.* The three filters, clippy and
    `cargo doc` (CI's, on the head before this commit: 595, 109, 78;
    3,249 library tests passed, 24 ignored); the designer's check-mode
    runs and its breaks; the fixtures corpus under T6r-e (the builder's
    CI runs it).
+   `State:` after design turn 13: the fixtures corpus ran in the CI of
+   pull request 425 with zero differences ("T6r-e as built", below).
+
+**Design turn 13: the two sides compared form by form, and T6r-f built
+once.** The fourth turn of the row. Its pull request (429) holds this
+text, tests, one debug assertion and one function of the interface;
+`names.rs`, `globals.rs`, `mod.rs`, `scope.rs` and `close.rs` are as
+trunk has them.
+
+**T6r-e as built** (pull request 425, merged as bc17708aaf). The
+builder's first commit is the posted build applied with `git apply`:
+its `git diff --numstat` is the design turn's (104 and 165 for
+`names.rs`, 2 and 3 for `oracle_tests.rs`, 4 and 4 for `unit.rs`), and
+the second commit is the one line of `scripts/test_backend_coverage.py`
+the prompt gave. Filters 595, 109 and 78 before and after; the pins
+85, 103, 85, 155; `size_of::<Replayed>()` 48. CI's `Backend bridge
+coverage` had zero differences on the runtime, on `tests/tests` and on
+the fixtures corpus, which the design turn had not run: fixtures
+`descended` 63,093 where `ancestors` was 5,138, `moves` and
+`statements` 16,388, `scopes` 3,608, `reserved` 5,716, the naming log
+against the pass 616 compared with a sum of 0. Runtime and
+`tests/tests` read what the design turn's sandbox read (6,422 and
+86,424). `Instruction count`: +0.026% and +0.028% on two runs of the
+default build, which does not reach the code.
+
+**Decision 27: `Builder::assigned` asserts what it reads** (item 5 of
+the twelfth turn's corrections). `assigned` gives the id in the
+target's row; `below` and `references` read it as a variable. A debug
+assertion now says the row is a `Kind::Var`. It holds because an
+identifier target is made at these sites and nowhere else, each with
+`js.var` of a variable: `JsStmt::assign` called from `assign.rs:19`,
+`cond.rs:595`, `cond.rs:897`, `cond.rs:906`, `exit.rs:563`,
+`mod.rs:1152` and `tail.rs:71`. The `BinOp::Eq` built through `bin` at
+`external.rs:221`, `444`, `465`, `prim_block.rs:200`, `prim.rs:342`
+and `674` has a member or an index for its target, which `assigned`
+does not answer for. Test:
+`an_assignment_to_a_name_is_refused_by_the_walks_that_read_its_target`
+(`should_panic`, debug builds). Cost: one read of a row in debug
+builds, nothing in release.
+
+**Decision 28: the descent ends when the last literal is found** (item
+2). Counted on trunk first. A unit's closed rows that a header names
+were 336 on the runtime and 4,662 on `tests/tests`, equal to `scopes`
+on both, and no header was found twice on either. That a header has
+one literal is read, not assumed: `Bir::bind` asserts "function header
+already owned", `copy_subtree` gives a copied literal a header of its
+own, and `Builder::function` asserts the same. The reads after a
+unit's last literal were 960 of 6,422 (15%) and 15,444 of 86,424
+(18%). Built into T6r-f: `replay` counts the rows (one read a row),
+`Replay::unfound` falls by the literals a statement gives, and at zero
+`want` loses `HAS_FUN`. Measured alone on the build: `descended` 5,462
+and 70,980, every other count equal, on every unit. It saves nothing
+in a unit whose last statement holds a literal, and nothing in a unit
+where the decision is active (`want` keeps `HAS_GLOBAL`).
+
+**Decision 29: `JsStmt::declarations`** (an interface correction the
+build of T6r-f showed necessary; on trunk in this turn). The legacy
+pass adds to a scope the declarations of a list and of every block
+statement in it (`add_declarations`), and the lowering makes such
+blocks as deep as conditionals with statements in their tests nest
+(`cond.rs::block_statement`, `untagged.rs`). The probe read them by
+recursion through `with_stmt_at` and `with_block_stmt`, which is a
+recursion as deep as the blocks. `declarations(a, list, visit) -> u32`
+gives each declaration (and record rest) of the list and of the blocks
+spliced into it, in order, with its own stack: on rows `Rows::work`
+above what it holds, on the builder `spare`. Cost: one read a
+statement of the list and of the blocks, no allocation once the stack
+has held that many. A block's hole (`take_block_stmt`) is no statement
+of it on either side. Tests on each side (the declarations and their
+order; one read a statement at 1,000 and 10,000, in depth and in
+width) and one pair in `replay::both`. No caller on trunk until T6r-f.
+
+**Decision 30: a variable of the input that is a JavaScript global has
+`VarFlags::JS_GLOBAL`** (decision 14's assertion, found false by the
+build). Variables the lowering makes are marked where they are made
+(`external.rs`, `import.rs`, `jsx.rs`, `untagged.rs`); variables of
+the lowering's input were not, so the assertion "every `is_js_global`
+variable has the flag" failed in 18 tests of the lowering. T6r-f
+marks them where the lowering copies the input's variables
+(`mod.rs`, 7 lines). Measured alone on the build: no count moves and
+the lowering stage is identical on the same units, so no rule that
+reads the flag (`DELAY_SAFE`, `runs_no_code`) decided otherwise on
+either corpus. A review should confirm it: it is the one change of
+T6r-f outside the naming replay.
+
+**Decision 31: `Globals::active` is decided from the naming log.** The
+old `decide` read a variable's binder node. T6r-f reads
+`scope.names.home(var)`: a variable binds a name when the log gave it
+a home. A variable whose binder was released keeps its home, so a unit
+can be active with nothing bound; the walk then counts no binding and
+qualifies nothing. `tests/tests` has 19 active units where 8 had a
+bound global; the runtime has none.
+
+**Decision 32: in an active unit every function literal is walked.**
+A literal without a closed row, and one the printer eta-reduces, are
+not named by the replay, but the references in them print. The replay
+walks them with a quiet frame (`QUIET`: nothing is named, nothing
+reserved) and counts them in `statements` and `moves`: four units of
+`tests/tests` gain 11 statements between them, `moves` still equal to
+`statements` on every unit.
+
+**Decision 33: a switch enters the declarations of all its cases
+before the first** and they do not cover the discriminant, as
+`add_switch_declarations` of the legacy pass. `deep_constant` is a
+loop with its own small stack, not a recursion.
+
+**Decision 34: T6r-f is one commit of code, and it is over the size
+mark.** 1,035 changed lines (globals.rs 309 and 322, names.rs 269 and
+44, mod.rs 7, oracle_tests.rs 84), about 820 of them outside tests.
+The old pass and the walk cannot stand beside each other in
+`globals.rs` without one of them dead, and the posted build is one
+diff applied as it is, so the commit is not cut. The design turn
+measured it in three steps (decision 28 alone, 66 lines; decision 30
+alone, 8 lines; the rest), each compiling and passing the three
+filters. A review should confirm the size is accepted, or ask for the
+first two steps as a slice of their own.
+
+**The counts, before T6r-f and after.** Debug build, check mode, one
+sandbox; the lowering stage identical on the same units before and
+after (113 of 113; 806 of 807), the naming log against the pass 0
+differences (112 and 805 compared), `unnamed_references` 0, `moves`
+equal to `statements` on every unit, `globals_qualified` equal on
+every unit (0 on the runtime; 31 on `tests/tests`).
+
+| Count | Runtime before | after | `tests/tests` before | after |
+|---|---|---|---|---|
+| `descended` | 6,422 | 5,462 | 86,424 | 72,139 |
+| `name_replay_steps` | 9,275 | 8,315 | 122,081 | 107,807 |
+| `global_steps` | 2,729 | 2,729 | 22,232 | 26,076 |
+| `statements`, `moves` | 1,934 | 1,934 | 22,225 | 22,236 |
+| `scopes` | 336 | 336 | 4,662 | 4,662 |
+| `reserved` | 583 | 583 | 8,770 | 8,770 |
+
+`global_steps` rises in the 19 active units only, and there it counts
+the descent's reads a second time (`descended` has them too). The two
+step counts together fall from 12,004 to 11,044 and from 144,313 to
+133,883: T6r-f comes out below T6r-e by counts, with the saving of
+decision 28 built in. The four allocation pins do not move (85, 103,
+85, 155): none of the four units references a global a binding
+shadows, and `Globals` reserves `of_var` and `covering` in active
+units only. What was counted and not built: 68% of the statements of
+the runtime and 70% of `tests/tests` have neither a literal nor a body
+(the three sites of decision 26); skipping their moves needs an
+in-place form of the interface and stands in the way of a step before
+the naming in `Replay::statements` (T6u), so it is left. What the
+deleted pass read: in the 8 units with a bound global, 549 steps over
+rows by sites; elsewhere one read a variable, which the walk's
+`decide` still does.
+
+**What T6r-f leaves T4g.** The decision is taken where the replay
+walks the finished tree: a binding counts from the list it is declared
+in (`enter_list`), a reference is decided when the descent gives it.
+The two tests that hold today's order (the decision before the
+tail-call pass moves a declaration:
+`the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide`
+and
+`a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_leaves_it_plain`)
+pass unchanged on the build. T4g has to make the tree the walk reads
+the one after the tail-call rule, and rewrite those two tests against
+the order 1, 3, 4, 5, 2, 6; it changes nothing in `Globals`.
+
+**State of what is owed**, after design turn 13.
+
+- T6r-f. `State:` built once in a throw-away copy on commit 9c592a22a4
+  of pull request 429's branch, posted there (the comment that starts
+  `// T6X-THROWAWAY T6r-f`), fetched back and applied; prompt in 11.9
+  ("Task T6r-f:"). Not on trunk. It needs pull request 429 merged
+  (`JsStmt::declarations`).
+- Item 5 of the eleventh turn's corrections (the builder: a second
+  `take_body`, a released literal's slot, the copy of a literal, a
+  substitution that enters one, a labelled `while` in `S::value`).
+  `State:` owed to T6v, unchanged.
+- Item 4 of the eleventh turn's corrections (the record rest).
+  `State:` owed to T4d, unchanged.
+- `Js::jsx_head` on the builder. `State:` owed to T6v, unchanged.
+  `jsx_element` on the builder. `State:` owed to T6d, unchanged.
+- The external-shadow decision after the tail-call pass. `State:` owed
+  to T4g, with its two tests rewritten against the order 1, 3, 4, 5,
+  2, 6 (the paragraph above).
+- The seal's form of a marked assignment target (`globalThis.name =
+  value`). `State:` owed to T6e, unchanged; no unit has one.
+- A step before the naming in `Replay::statements` (T6u). `State:`
+  nothing built; the walk of T6r-f takes and puts back one statement
+  at a time, so the place is still there.
+
+**Changes of design turn 13 to what trunk had.** Built code:
+`Builder::assigned` has a debug assertion (27);
+`JsStmt::declarations` with its body on rows and on the builder (29).
+No test that existed on trunk has a changed expected value, no pinned
+number moves, no attribute is added to built code (the one new
+`should_panic` test is under `cfg(debug_assertions)`). Tests added:
+`--lib bir::lower` 595 to 595, `--lib bir::j` 109 to 125, `--lib
+emit::builder` 78 to 81. The thirteen pairs of `replay::both` (item 3)
+are a function literal alone, two levels down, and two in one
+statement; an assignment to a member and to an index; a conditional; a
+sequence; a `new`; the nullish test of one reference; a `while` with a
+label; a `return` and a `throw`; a declaration with a value; the test
+of an `if`. Each asserts what is found and in which order, on both
+sides; the number of nodes read is not compared in these pairs and no
+list to qualify is passed (item 4 of the corrections after the review
+of the thirteenth turn, below). All passed as written: no form was
+found on which the sides differ, and the builder could build every
+one. Each was seen to fail once on a break of the builder's side
+(lines of `builder.rs` as the second commit of pull request 429 has
+them, "Builder: an assignment target read by the walks is a reference
+to a variable, asserted"): `function` without
+`HAS_FUN` (1946), the three literal pairs; in `each_operand` the
+object of a member target not visited (1559), the target's expression
+dropped (1562), the consequent dropped (1548), a sequence cut to its
+first operand (1551), the arguments of `new` dropped (1575);
+`is_nullish` without `HAS_GLOBAL` (619); `own` answering nothing for a
+labelled statement (1990), a `return` (1995), a `throw` (1996), a
+declaration (1997), an `if` (1998); `below` without its reversal
+(2082), which fails the seven pairs that hold an order; a call's
+operand flags masked to `SEAL` (951), the literal two levels down.
+`declarations` was seen to fail on each side with the block arm taken
+out (`rows_stmt.rs:551`, three tests; `builder.rs:2130`, two).
+
+**Corrections after the review of the thirteenth turn.** The review
+read the built code of pull request 429, the posted build of T6r-f
+against the pass of the backend in use
+(`lambda/js_pass_external_shadow.rs`) construct by construct, and its
+prompt, and measured the build. What was built is kept; these are
+decided or owed.
+
+1. *The cost of T6r-f, measured (item 1 of the twelfth turn's list).*
+   The posted build applied on the head of pull request 429, against
+   that head, on a 3,735-module application, ten alternating clean
+   builds a side with one worker: the check-mode extra moves by
+   +0.008% of the check build by means and +0.006% by medians. By its
+   counts the slice reads less (`descended` falls by 15% and 17%); by
+   instructions it is level with T6r-e, inside the spread of the
+   measurement.
+   `State:` accepted: "at or below T6r-e" is met within the
+   measurement. Row T6r ends at about +0.09% by means and +0.12% by
+   medians of the about +0.1% it was given, and phase C of T6 at
+   about +0.19% to +0.23% of its +0.3%; the reads of rows go at the
+   flip (decision 1).
+2. *Decision 30 is a correction, confirmed against the backend in
+   use.* That backend asks `is_js_global` of the identifier of EVERY
+   variable where the lowering reads the flag: `var_may_change`
+   (`lam_compile_arguments.rs`, the rule `delay_safe` follows), the
+   dotted-name rule beside it (`runs_no_code`), and the duplicable
+   rule of `lam_compile_external.rs` (`external_duplicable`). A
+   variable of the input without the flag made those three rules
+   answer for it as for a local; no unit of the three corpora has such
+   a variable where a rule asks, so check mode never showed it.
+   `State:` accepted as part of T6r-f. Owed to T6v's list of tests:
+   one oracle test through the lowering in which an input variable
+   that is a JavaScript global stands where each of the three rules
+   asks.
+3. *A function literal without a closed row.* The walk binds a
+   parameter by its home and finds a literal's body through its row.
+   Both hold for every literal a lowered unit can have, by reading:
+   the four sites that make a literal (`call.rs`, `expr.rs`,
+   `ffi_args.rs`, `import.rs`) each close its scope in the next
+   statement (`names::close` gives the parameters their home), and a
+   copy gets its row from `Log::copied` and its parameters their home
+   from `Log::bind` (`Bir::copy_subtree`). So the arm of the descent
+   that takes a literal without a closed row outside a quiet walk is
+   not reached, and a unit with a literal has a row past the first.
+   `State:` accepted for T6r-f as built. Owed to the turn that next
+   edits the replay (T6u): a debug assertion in that arm that the walk
+   is quiet, seen to hold on the three filters and the three corpora,
+   or the program that reaches it.
+4. *What the pairs of `replay::both` compare.* The finds and their
+   order. Not the number of nodes read (rows read every node of a
+   statement, the builder those its flags admit, so the two differ by
+   design), and not what is marked: no pair passes a list to qualify.
+   `State:` the text of this turn is corrected. Owed to T6v's list: a
+   pair that qualifies one of two references and compares what each
+   side marked; and the forms a `HAS_GLOBAL` descent can meet that
+   have no pair (an array, an object with a computed key, a template
+   and a string append, `typeof`, `in`, a unary operator, an index
+   read, the bounds of a range loop, the subject of a `for ... of`,
+   the discriminant of a `switch`).
+5. *Decision 34, one commit of 1,035 changed lines.* `State:`
+   accepted: the build is applied as posted and reviewed by comparing
+   trees, and the posted build was read against the pass of the
+   backend in use in this review.
+6. *`JsStmt::declarations`, two gaps of its tests.* No test on rows
+   makes a block with a hole (the builder's does), and no test on
+   either side has a record rest (a lowered unit has none until T4d).
+   `State:` owed to T4d, which gives the rest back, and to T6v for the
+   hole on rows.
+7. *`deep_constant`'s stack* is a local `SmallVec` of eight: an
+   element nested deeper allocates on each call. `State:` accepted
+   (it runs for block declarations in a unit with an underscored
+   global only); the cost note says so from T6u's turn on.
+8. *Document.* A commit of the branch was named by a hash that does
+   not exist; the prompt named `lower_with_resolver` where the seven
+   lines are in `State::with`, and `open` for two functions; items 8
+   and 9 of the twelfth turn's list had no line. `State:` done in
+   pull request 429 (its reviewer commit).
+9. *What the review did not rerun.* The three filters, clippy and
+   `cargo doc` (CI's, on the head before the reviewer commit: 595,
+   125, 81; 3,268 library tests passed, 24 ignored); the designer's
+   check-mode runs and breaks; the fixtures corpus under T6r-f (the
+   builder's CI runs it).
 
 ### 11.5 Worker prompt for T4b
 
@@ -13247,8 +13557,8 @@ to T6x-a4; read also 11.4 "T6r: the naming replay behind the
 interface", decisions 1, 2, 14 and 22 to 26, and "T6r-e as built").
 Written from a throw-away build that ran (pull request 424; the diff is
 the comment there that starts `// T6X-THROWAWAY T6r-e`, built on the
-commit 6e6744da7d of that pull request's branch). No prompt exists for
-T6r-f: it was not built.
+commit 6e6744da7d of that pull request's branch). T6r-e is merged
+(pull request 425); the prompt for T6r-f follows it.
 
 ```text
 Task T6r-e: the naming replay finds the function literals of a
@@ -13460,6 +13770,254 @@ or `is_statement` kept beside the descent, `#[cfg(test)]` or not; an
 `ambiguous_orders` left anywhere under src; `Tables::reserve` changed;
 an allocation count written from what the test prints without the
 reason; an `allow`; a test added, deleted or ignored.
+```
+
+Written from a throw-away build that ran (pull request 429; the diff is
+the comment there that starts `// T6X-THROWAWAY T6r-f`, built on the
+commit 9c592a22a4 of that pull request's branch).
+
+```text
+Task T6r-f: the external-shadow decision is taken in the walk of the
+naming replay, by counts on entry and exit, and the pass over binder
+nodes and sites goes; the descent of a statement ends when the unit's
+last function literal is found. One slice, one pull request against
+ocaml-to-rust-rewrite, titled "Three trees T6r-f: the external-shadow
+decision in the replay's walk". Changelog fragment:
+changes/three-trees-t6r-f.internal.md, one bullet starting with "- "
+(continuation lines indented by two spaces).
+
+Precondition, check it first and stop with a report if it fails. From
+compiler-rust: `grep -c 'fn declarations' src/bir/lower/js_stmt.rs`
+prints 1 (pull request 429 is merged); the three filters (`cargo test
+--manifest-path compiler-rust/Cargo.toml --lib bir::lower`, `--lib
+bir::j`, `--lib emit::builder`) read 595, 125 and 81, none ignored;
+`python3 ../scripts/count_lowering_ids.py --self-test` prints
+`count_lowering_ids self-test ok: 32 files, 0 transition calls`; the
+four allocation pins of src/bir/lower/unit.rs read 85, 103, 85, 155.
+These are the counts on the head the slice was built on. If trunk
+moved, the base is what trunk gives: say both numbers, and expect the
+filters to end where they started (the slice deletes two tests of
+globals.rs and adds two to oracle_tests.rs).
+
+Yours: src/bir/lower/globals.rs (all of it); in src/bir/lower/names.rs
+the two constants `QUIET` and `UNNAMED`, the doc comment and the body
+of `replay`, the struct `Replay`, `Replay::statements`, `advance`,
+`statement`, the new `Replay::open`, `header`, `unnamed_literal`,
+`enter_function` and `enter_cases`, and in its tests the two step
+tests this task names; seven lines in `State::with` of
+src/bir/lower/mod.rs; the tests added at the end of
+src/bir/lower/oracle_tests.rs. Nothing else. You add no function to a
+trait and none to `Rows` or the builder. Not yours: src/bir/j and
+src/emit (the interface is on trunk); `scope.rs` and `close.rs`; the
+log's side of names.rs (the free functions `open`, `close` and
+`adopt`, and `Log`); unit.rs (no
+pin moves); the legacy pass src/lambda/js_pass_external_shadow.rs.
+
+How to build it. Apply the posted build AS IT IS, from the repository
+root: save the fenced diff of the comment to a file and run `git apply`
+on it (the first line, `// T6X-THROWAWAY T6r-f`, is not part of the
+diff: `git apply` passes over it; the diff has two lines of context a
+hunk). If it does not apply, stop and report the hunk: do not write
+the hunk by hand. Do not rewrap, reword or reformat a doc comment or a
+line of it, and do not run a formatter over a file. You may read the
+posted build and nothing of the probe.
+
+What the slice is, so that you can check what you applied:
+
+- globals.rs. `Row { covering, global, imported }` (12 bytes) is one
+  printed name a referenced global has; `Link` (8 bytes) chains the
+  global variables of a row. `Globals::decide` reads each variable's
+  site head once; in a unit that references a global it reads each
+  variable's home in the naming log (`scope.names.home(var) !=
+  ScopeId::NONE`, not `vars.binder`) up to the first that binds a
+  row's name, and each import; `active = bound ||
+  !underscored.is_empty()`; in an active unit `of_var` is sized once
+  and `covering` reserved once. It has the debug assertion that an
+  `is_js_global` variable has `VarFlags::JS_GLOBAL`. The walk calls
+  `enter(var)` / `cover(row)` (a binding counts on its row),
+  `leave(mark)` (the bindings since `mark` stop counting),
+  `qualifies(var)` (`row.covering != 0 || row.imported`), and
+  `enter_list(js, a, idents, list)`:
+
+      let read = js.declarations(a, list, |js, a, statement| {
+          let Some(var) = js.declared(a, statement) else { return };
+          self.enter(var);
+          if !self.underscored.is_empty() {
+              element_bindings(js, a, self, idents, var, statement);
+          }
+      });
+      self.steps += read as usize;
+
+  `element_bindings`, `simple_element` and `deep_constant` read the
+  statement through `Js` and `JsStmt` only; `deep_constant` is a loop.
+  `shadowed`, `binding_scope`, the marks and the epoch are gone.
+- names.rs, `replay`: the scope's `globals` are taken out for the walk
+  and put back. `want` is `HAS_GLOBAL` when the decision is active;
+  otherwise `unfound` counts the closed rows a header names (`CLOSED`
+  and `log.scope(info.function) == Some(row)`), and `want` is
+  `HAS_FUN` only when it is not zero. `reserve_below` is asked when
+  `want != 0`, as before.
+- names.rs, `Replay::statement`: one descent, `self.js.below(self.bir,
+  &mut statement, self.want, ..)`. `Below::Function(header)` with a
+  closed row pushes the row; without one, in an active unit, it pushes
+  `UNNAMED | header`. `Below::Global(var) => globals.qualifies(var)`.
+  After it:
+
+      self.unfound = self.unfound.checked_sub(named).expect("a function literal found twice");
+      if self.unfound == 0 { self.want = 0; }
+
+  (in a unit that is not active: an active unit keeps `HAS_GLOBAL`).
+  A loop variable (`ForRange`, `ForOf`, `ForAwaitOf`) covers its body.
+- names.rs, the walk: a list other than a `Block` and a `Switch` is
+  entered with `enter_list` where its frame opens; a `Switch` enters
+  the lists of all its cases before the first (`enter_cases`, by
+  `body` and `set_body`), not covering the discriminant; a catch
+  variable and a function's parameters are entered after the frame
+  opened; a frame that pops calls `leave` with the mark it opened at.
+  An unnamed literal (no closed row, or eta-reduced) is walked in an
+  active unit with `Frame::leave == QUIET`: nothing named, nothing
+  reserved, its statements counted.
+- mod.rs: where `State::with` copies the input's variables,
+  one that `globals::is_js_global` gets `arena.mark_js_global(var)`.
+
+Tests. In globals.rs `row_sizes` stays (12 and 8) and the two tests
+that called the deleted pass go
+(`ten_thousand_block_declarations_cost_one_step_per_element`,
+`a_second_decision_allocates_nothing`); in their place, through the
+lowering, at the end of oracle_tests.rs:
+`ten_thousand_block_declarations_are_decided_in_linear_steps` and
+`the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_and_references`.
+No other test of oracle_tests.rs changes: the external-shadow tests
+pass as they are. In names.rs two step tests change, and no other:
+`the_replay_is_linear_in_statements_and_rows` (the steps are two short
+of eleven a function: the body of the last function is not descended;
+`large.steps() == 10 * small.steps() + 9 * short`), and
+`ten_thousand_literals_on_one_spine_are_found_in_at_most_three_reads_a_node`
+becomes `..._are_found_in_one_read_a_node` with the equality
+`(small.descended, large.descended) == (2 * 1_000 + 1, 2 * 10_000 +
+1)`: two nodes a literal and the `null`, each read once. The four
+allocation pins of unit.rs stay 85, 103, 85, 155: none of the four
+units has a global a binding shadows, and the decision's tables are
+reserved in active units only. If you see other numbers, stop and
+report them; do not write the numbers you see.
+
+Two breaks, each applied once, alone, and undone (never commit one);
+paste the failing lines in the pull request:
+
+- In `Replay::statement`, write `Below::Global(_) => false,` for the
+  arm that calls `globals.qualifies`: 18 tests of `--lib bir::lower`
+  fail, all in `oracle_tests` (among them
+  `a_parameter_shadows_the_global_in_the_function_and_not_beside_it`
+  and `an_imported_module_shadows_the_global_of_its_name_everywhere`).
+- In `Globals::leave`, take out `self.rows[row as usize].covering -=
+  1;`: three fail,
+  `a_parameter_shadows_the_global_in_the_function_and_not_beside_it`,
+  `a_loop_variable_shadows_the_global_in_the_loop` and
+  `a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_leaves_it_plain`.
+
+A third, if you want to see the early end held: `if self.unfound <=
+1` for `== 0` fails 13 tests, `the_replay_is_linear_in_statements_and_rows`
+among them.
+
+Where the common blocks and this task disagree, the task wins: (1) no
+allocation count and no `size_of` moves; (2) `Instruction count` is
+read and reported, not held to a figure: the default build does not
+reach the lowering; (3) the check-mode figure is not yours: the
+coordinator measures it on the application, and you change no code to
+move it; (4) paste the self-test's line, not the totals line; (5) you
+wrap nothing: `B::stmt_from_node` and the like are not used; (6) "a
+walk over an expression" is `JsStmt::below`, and over a list
+`JsStmt::declarations`, the interface's; (7) "a changed expected value
+in a test of the lowering": the tests named above change as said and
+no other; (8) the fragment is one bullet, not one line; (9) the size:
+this slice is 1,035 changed lines in one commit, accepted by the
+design (THREE_TREES 11.4, decision 34).
+
+Commits, in order; each compiles and passes the three filters alone:
+
+1. globals.rs, names.rs, mod.rs and oracle_tests.rs: the posted build,
+   applied. It cannot be cut: the walk calls what `globals.rs` gains,
+   and the pass it loses is what the deleted tests call.
+2. The changelog fragment.
+
+End-state searches, from compiler-rust, run by the design turn on the
+head the slice was built on and on the build. Before, then after. The
+row's search (the test module cut off with `sed -E '/^mod
+tests|^#\[cfg\(test\)\]$/q' src/bir/lower/F.rs`, then `grep -cE
+'View::J|Op::J|View::S[A-Z]|Op::S[A-Z]|parents\['`): globals.rs 19,
+then 0, and 0 for every other non-test file of src/bir/lower before
+and after (the test files js_stmt_tests.rs 35, js_tests.rs 47 and
+oracle_tests.rs 1 stay). In src/bir/lower/globals.rs: `grep -c 'fn
+shadowed'` 1, then 0; `grep -c 'fn binding_scope'` 1, then 0; `grep -c
+'epoch'` 12, then 0; `grep -c 'vars.binder'` 1, then 0; `grep -c
+'scope.names.home'` 0, then 1; `grep -c 'js.declarations('` 0, then 1;
+`grep -c 'debug_assert'` 0, then 1. In src/bir/lower/names.rs: `grep
+-c 'globals.qualifies'` 0, then 1; `grep -c 'enter_list'` 0, then 7;
+`grep -c 'unfound'` 0, then 7; `grep -c 'QUIET'` 0, then 5; `grep -c
+'UNNAMED'` 0, then 5; `grep -c 'js.below('` 1, then 1 (one descent a
+statement). `grep -c 'mark_js_global' src/bir/lower/mod.rs`: 0, then
+1.
+
+Counts you must see after commit 1: the three filters 595, 125, 81,
+none ignored; the allocation pins 85, 103, 85, 155 and
+`size_of::<Rows>()` 416; `cargo clippy --manifest-path
+compiler-rust/Cargo.toml --all-targets -- -D warnings` and
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` (from compiler-rust)
+clean; from compiler-rust `python3 ../scripts/check_lowering_cost_docs.py
+--base origin/ocaml-to-rust-rewrite` ends `missing/generic=0`; the
+self-test's line unchanged. `git diff --numstat` of commit 1: 309 and
+322 for globals.rs, 7 and 0 for mod.rs, 269 and 44 for names.rs, 84
+and 0 for oracle_tests.rs.
+
+Gates of the pull request, beside those of the common blocks: CI
+`Backend bridge coverage` at zero differences, and in its output, for
+the runtime, `tests/tests` and the fixtures: `moves` equal to
+`statements`; `scopes` and `reserved` equal to the base's;
+`globals_qualified` equal to the base's (paste both lines);
+`unnamed_references` 0; the naming log against the pass summing to 0.
+On the design turn's sandbox, base then build: runtime `descended`
+6,422 then 5,462, `name_replay_steps` 9,275 then 8,315, `global_steps`
+2,729 then 2,729, `statements` 1,934 then 1,934, `globals_qualified` 0
+then 0; `tests/tests` `descended` 86,424 then 72,139,
+`name_replay_steps` 122,081 then 107,807, `global_steps` 22,232 then
+26,076, `statements` 22,225 then 22,236 (four units walk literals
+without a closed row: decision 32), `globals_qualified` 31 then 31.
+Report CI's numbers; if `globals_qualified` differs from the base's on
+any corpus, or `descended` rises on the runtime or on `tests/tests`,
+stop and report. The fixtures were not run by the design turn: report
+what CI reads. The parity jobs green. `Instruction count` read and
+reported. The body lists that no allocation count moved, every test
+changed (the list above) and that no attribute was added.
+
+Run by the design turn, in a copy that was not pushed: the three
+filters at 595, 125, 81; clippy and `cargo doc` clean; the cost check
+at `changed/new=29; missing/generic=0`; the self-test at zero; the
+breaks above; a check-mode debug build of the runtime and of
+`tests/tests` before and after, with the lowering stage identical on
+the same units (113 of 113; 806 of 807), the naming log against the
+pass 0 differences, and `globals_qualified`, `scopes`, `reserved` and
+`unnamed_references` equal on every unit. Not run: the parity suites,
+`Instruction count`, the fixtures corpus, the 3,735-module
+application.
+
+If `git push` or `gh` answers HTTP 401: commit locally, write in your
+final message exactly which commits are local, and end the turn at
+once.
+
+Shortcuts that count as failure, beside the common lists: the posted
+build retyped, rewrapped or reformatted instead of applied; a second
+descent of a statement (one for literals and one for globals); a node
+read in the walk or in `globals.rs` (`bir.view`, `bir.nodes[..]`,
+`bir.parents[..]`, a `View` or an `Op` matched); a binder node read to
+decide what binds (`vars.binder`); a recursion over blocks or over a
+constant's elements; a table of the decision allocated per statement,
+per list or per function; the old pass kept beside the walk,
+`#[cfg(test)]` or not; the debug assertion on `VarFlags::JS_GLOBAL`
+weakened or removed instead of the flag set; a legacy count written
+into a test without its derivation; an allocation count or a step
+count written from what the test prints without the reason; an
+`allow`; a test ignored, or an external-shadow test of oracle_tests.rs
+changed.
 ```
 
 ## 12. Risks and what was not measured

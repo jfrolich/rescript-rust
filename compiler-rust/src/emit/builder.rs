@@ -1719,13 +1719,23 @@ impl<'a> Builder<'a> {
     /// this id, before the assigned value, as rows read the `Var` child of
     /// the assignment. O(1): two comparisons for a node that is no
     /// assignment, the node and its target for one that is.
+    ///
+    /// The target's row is a `Var`, asserted in a debug build: the walks
+    /// read its payload as a variable, and the payload of a `Named` row
+    /// is zero, so a named target would be reported as variable 0. Every
+    /// assignment to an identifier of the lowering is made by
+    /// `JsStmt::assign` from a variable (THREE_TREES 11.4, "T6r",
+    /// decision 27, lists the sites); [`Builder::bin`] itself takes any
+    /// identifier.
     fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
         if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
             return None;
         }
         let Expression::AssignmentExpression(node) = expr else { return None };
         let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
-        Some(target.node_id.get().index() as u32)
+        let id = target.node_id.get().index();
+        debug_assert!(self.rows[id].kind == Kind::Var, "an assignment to an identifier that is no reference to a variable");
+        Some(id as u32)
     }
 
     /// What `x === null || x === undefined` on one variable tests, when
@@ -2084,6 +2094,46 @@ impl<'a> Builder<'a> {
     /// there (it is kept between units); counts no step.
     pub fn reserve_below(&mut self) {
         self.spare.reserve_exact(self.rows.len());
+    }
+
+    /// The declarations the list in flight `list` binds once the blocks
+    /// among its statements are spliced into it (the lowering's
+    /// `JsStmt::declarations`): each `Declare` and each `Rest` of the
+    /// list and of the block statements among its statements, to any
+    /// depth of blocks in blocks, given to `visit` with its row, in the
+    /// order of print. The lists of any other statement are not read,
+    /// and no expression is. A hole of a block
+    /// ([`Builder::take_from_block`]) is passed over. Returns the number
+    /// of statements read.
+    ///
+    /// One read per statement of the list and of the blocks spliced into
+    /// it: the row of a statement of the list is in its handle, that of
+    /// a statement of a block in the table. Counts no step. No
+    /// recursion: the work stack is the builder's kept storage
+    /// ([`recycle`]), and nothing is allocated once it has the room
+    /// ([`Builder::reserve_below`]: a statement has a row, so a list has
+    /// at most as many as the table). `visit` holds the builder by shared
+    /// reference: it can start no walk. Panics on a statement of the
+    /// list that was taken.
+    pub fn declarations(&mut self, list: List, mut visit: impl FnMut(&Self, &Statement<'a>, Row)) -> u32 {
+        let mut work: Vec<&Statement<'a>> = recycle(std::mem::take(&mut self.spare));
+        for index in (0..list.len()).rev() {
+            work.push(&self.statement_at(list, index).stmt);
+        }
+        let mut read = 0;
+        while let Some(stmt) = work.pop() {
+            read += 1;
+            let row = self.statement_row(stmt);
+            match (row.kind, stmt) {
+                (Kind::Declare | Kind::Rest, _) => visit(self, stmt, row),
+                (Kind::Block, Statement::BlockStatement(node)) => {
+                    work.extend(node.body.iter().rev().filter(|inner| !matches!(inner, Statement::EmptyStatement(_))));
+                }
+                _ => {}
+            }
+        }
+        self.spare = recycle(work);
+        read
     }
 }
 

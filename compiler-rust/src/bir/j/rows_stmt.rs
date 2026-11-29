@@ -71,6 +71,7 @@
 //! | `set_literal_body` | T6r | that block written again over the pool list given, as `set_body`; one step |
 //! | `below` | T6r | a walk on `Rows::work`, above what it holds, of the children of the statement that are no statements and of everything below them: a `JFun` is given by its header and not entered, a `Var` of a variable with `VarFlags::JS_GLOBAL` is given and, when `visit` says so, `Bir::qualify_global`ed; every other node has its children pushed, the last first; every node is read, whatever `want` is |
 //! | `reserve_below` | T6r | `Rows::work` gets room for one entry per node of the arena above what it holds: at most one allocation |
+//! | `declarations` | T6r | a walk on `Rows::work`, above what it holds, of the entries of the pool list and of the `statements` of every `SBlock` among them, to any depth: an `SDecl` or an `SRest` is given to `visit`, an `SBlock` has its entries pushed, the last first (an entry whose parent is not the block, a hole, is not); every other statement is read and left |
 //! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SDecl`, `SRest`, `SForOf`, `SForAwaitOf`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
 //! | `if_blocks` | T6n | `Bir::new_node(View::SIf { condition, then_, else_: Some(else_) }, 0)` over the two blocks; one step |
@@ -532,6 +533,28 @@ impl JsStmt for Rows {
     fn reserve_below(&mut self, a: &Pools) {
         // Above what the stack holds: a walk under way keeps its nodes.
         self.work.reserve_exact(a.nodes.len());
+    }
+    fn declarations(&mut self, a: &Pools, list: ListId, mut visit: impl FnMut(&Self, &Pools, &S)) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let mut work = std::mem::take(&mut self.work);
+        let base = work.len();
+        work.extend(a.lists.get(list).iter().rev());
+        let mut read = 0;
+        while work.len() > base {
+            let node = work.pop().expect("a pending statement");
+            read += 1;
+            match a.view(node) {
+                View::SDecl { .. } | View::SRest { .. } => visit(self, a, &S(node)),
+                // A hole of the block (`take_block_stmt`) is no statement
+                // of it.
+                View::SBlock { statements } => {
+                    work.extend(statements.iter().rev().filter(|statement| a.parents[statement.index()] == Some(node)));
+                }
+                _ => {}
+            }
+        }
+        self.work = work;
+        read
     }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);
