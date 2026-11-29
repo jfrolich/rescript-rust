@@ -1542,13 +1542,6 @@ mod replay {
         assert_eq!(reads[1], 10 * reads[0]);
     }
 
-    /// The two implementations of the lowering's interface, given the
-    /// same statement, find the same things: each test builds one form on
-    /// rows and through the builder (`emit::builder`) and compares what
-    /// the visitor of `below` was given, in order, and the set of
-    /// variables `references` gives. The variables are numbered alike:
-    /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
-    /// globals; on the builder the same numbers.
     /// A statement taken out of a list a block still holds keeps the
     /// block as its owner and cannot be released; once owned it is
     /// detached, costs no step, and is released like any statement in
@@ -1684,6 +1677,13 @@ mod replay {
         assert!(steps[1] <= 11 * steps[0], "{steps:?}");
     }
 
+    /// The two implementations of the lowering's interface, given the
+    /// same statement, find the same things: each test builds one form on
+    /// rows and through the builder (`emit::builder`) and compares what
+    /// the visitor of `below` was given, in order, and the set of
+    /// variables `references` gives. The variables are numbered alike:
+    /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
+    /// globals; on the builder the same numbers.
     mod both {
         use super::*;
         use crate::emit::builder::tests::replay::{found_here, referenced};
