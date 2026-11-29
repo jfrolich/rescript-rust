@@ -13,6 +13,7 @@ use super::super::expand::PLAIN_PARAMS;
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, USED};
+use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
@@ -147,7 +148,25 @@ impl TypeVars {
     /// the graph's current level. O(variables of the item). No
     /// allocation. (R5a-2)
     pub fn reset(&mut self, level: u32) {
-        todo!("R5a-2")
+        // R5A-PROTOTYPE R5a-2
+        for row in 0..self.declared.len() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let name = self.declared[row].name;
+            self.declared_heads[name.0 as usize] = NONE;
+        }
+        self.declared.clear();
+        self.forget_used();
+        self.drop_univars();
+        self.global_level = level + 1;
+    }
+
+    fn drop_univars(&mut self) {
+        for row in 0..self.univars.len() {
+            let name = self.univars[row].name;
+            self.univar_heads[name.0 as usize] = NONE;
+        }
+        self.univars.clear();
     }
 }
 
@@ -302,10 +321,14 @@ impl Annot<'_> {
     /// nested in another. No recursion: an annotation 10,000 deep uses the two
     /// stacks. No allocation beyond the growth of the pools. (R5a-1)
     pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+        // R5A-PROTOTYPE R5a-2
+        let level = self.c.g.level;
         let result = self.walk(root, policy);
         if result.is_err() {
             self.st.frames.clear();
             self.st.values.clear();
+            self.c.g.level = level;
+            self.st.vars.drop_univars();
         }
         result
     }
@@ -372,7 +395,42 @@ impl Annot<'_> {
     /// the unifications. No allocation beyond the growth of the pools.
     /// (R5a-2)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
-        todo!("R5a-2")
+        let arity = u32::from(self.c.types.info(type_index).arity);
+        let start = match self.st.params_of.get(type_index as usize) {
+            Some(&start) if start != NONE => start,
+            _ => return Err(Stop::Declined(Declined::NotBuilt)),
+        };
+        let mark = self.st.values.len();
+        // `instance_list decl.type_params`, then `unify_var` an argument.
+        self.instance_list(start, arity);
+        for at in 0..arity as usize {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let param = self.st.values[mark + at];
+            let arg = self.st.values[args as usize + at];
+            if self.c.unify_var(param, arg).is_err() {
+                self.st.values.truncate(mark);
+                return Err(Stop::Error);
+            }
+        }
+        self.st.values.truncate(mark);
+        // `enforce_constraints` (ctype.ml:1333-1342): `subst` at the
+        // node's level with a new body.
+        let level = std::mem::replace(&mut self.c.g.level, self.c.g.nodes[node.0 as usize].level);
+        self.instance_list(start, arity);
+        self.c.g.level = level;
+        for at in 0..arity as usize {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let param = self.st.values[mark + at];
+            let arg = self.st.values[args as usize + at];
+            if self.c.unify(param, arg).is_err() {
+                self.st.values.truncate(mark);
+                return Err(Stop::Error);
+            }
+        }
+        self.st.values.truncate(mark);
+        Ok(())
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
@@ -407,7 +465,45 @@ impl Annot<'_> {
     /// allocation: the second half reads the rows the first sorted.
     /// (R5a-2)
     pub fn globalize(&mut self, fixed: bool) -> Result<(), Stop> {
-        todo!("R5a-2")
+        if self.st.vars.used.len() > 1 {
+            let names = &self.scopes.names;
+            self.st
+                .vars
+                .used
+                .sort_unstable_by(|l, r| names.text(l.name).as_bytes().cmp(names.text(r.name).as_bytes()));
+        }
+        let global = self.st.vars.global_level;
+        for row in 0..self.st.vars.used.len() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let used = self.st.vars.used[row];
+            let v = self.var_at(NONE, global);
+            let token = self.c.g.speculate();
+            if self.c.unify(v, used.ty).is_err() {
+                self.c.restore(token);
+                return Err(Stop::Declined(Declined::PolyType));
+            }
+            self.c.g.keep(token);
+            if self.declared(used.name).0 == NONE {
+                let repr = self.c.g.repr(used.ty);
+                if fixed && self.c.g.nodes[repr.0 as usize].tag() == VAR {
+                    return Err(Stop::Error);
+                }
+                let v2 = self.var_at(NONE, global);
+                self.add_declared(used.name, v2, used.loc);
+            }
+        }
+        for row in (0..self.st.vars.used.len()).rev() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let used = self.st.vars.used[row];
+            let v2 = self.declared(used.name);
+            if self.c.unify(used.ty, v2).is_err() {
+                return Err(Stop::Error);
+            }
+        }
+        self.st.vars.forget_used();
+        Ok(())
     }
 
     /// `transl_simple_type env fixed styp` (compiler/ml/typetexp.ml:
@@ -419,7 +515,11 @@ impl Annot<'_> {
     /// nothing is done for it before R6b. O(1) plus
     /// [`Annot::transl_type`] and [`Annot::globalize`]. (R5a-2)
     pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
-        todo!("R5a-2")
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let ty = self.transl_type(root, if fixed { Policy::Fixed } else { Policy::Extensible })?;
+        self.globalize(fixed)?;
+        Ok(ty)
     }
 
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
@@ -429,7 +529,13 @@ impl Annot<'_> {
     /// `Err` too. O(1) plus [`Annot::transl_simple_type`] and
     /// `Checker::generalize`. (R5a-2)
     pub fn transl_type_scheme(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
-        todo!("R5a-2")
+        self.st.vars.reset(self.c.g.level);
+        self.c.g.begin_def();
+        let result = self.transl_simple_type(root, false);
+        self.c.g.end_def();
+        let ty = result?;
+        self.c.generalize(ty);
+        Ok(ty)
     }
 
     /// `List.assoc name !(univars ())` (compiler/ml/typetexp.ml:308,
@@ -439,7 +545,14 @@ impl Annot<'_> {
     /// two loads. (R5a-2)
     #[inline]
     pub fn univar(&self, name: Name) -> Ty {
-        todo!("R5a-2")
+        let vars = &self.st.vars;
+        if vars.univars.is_empty() {
+            return Ty(NONE);
+        }
+        match vars.univar_heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => vars.univars[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `Tbl.find name !(type_variables ())` (compiler/ml/typetexp.ml:
@@ -449,7 +562,11 @@ impl Annot<'_> {
     /// (R5a-2)
     #[inline]
     pub fn declared(&self, name: Name) -> Ty {
-        todo!("R5a-2")
+        let vars = &self.st.vars;
+        match vars.declared_heads.get(name.0 as usize) {
+            Some(&row) if row != NONE => vars.declared[row as usize].ty,
+            _ => Ty(NONE),
+        }
     }
 
     /// `type_variables () := Tbl.add name v` (compiler/ml/typetexp.ml:
@@ -459,7 +576,13 @@ impl Annot<'_> {
     /// `Already_bound` first, 250-251; R5a-3 tests it with
     /// [`Annot::declared`]). (R5a-2)
     pub fn add_declared(&mut self, name: Name, ty: Ty, loc: u32) {
-        todo!("R5a-2")
+        let vars = &mut self.st.vars;
+        let at = name.0 as usize;
+        if at >= vars.declared_heads.len() {
+            vars.declared_heads.resize(at + 1, NONE);
+        }
+        vars.declared_heads[at] = vars.declared.len() as u32;
+        vars.declared.push(UsedVar { name, ty, loc });
     }
 }
 
@@ -525,8 +648,41 @@ impl Annot<'_> {
     /// the current level whose serial is its index, named by the [`Name`]
     /// in `name` or by none ([`NONE`]). O(1): one node.
     fn new_var(&mut self, name: u32) -> Ty {
-        let serial = self.c.g.nodes.len() as u32;
         let level = self.c.g.level;
+        self.var_at(name, level)
+    }
+
+    /// `instance env t` of a used variable's node.
+    fn instance(&mut self, ty: Ty) -> Ty {
+        let repr = self.c.g.repr(ty);
+        if self.c.g.nodes[repr.0 as usize].level == GENERIC {
+            self.c.copy(ty)
+        } else {
+            ty
+        }
+    }
+
+    /// `instance_list` of `arity` parameters from `start`: pushed on
+    /// `values`.
+    fn instance_list(&mut self, start: u32, arity: u32) {
+        let first = self.c.g.nodes.len();
+        self.c.g.copy_begin();
+        for at in 0..arity {
+            let param = self.st.params[(start + at) as usize];
+            let copy = self.c.g.copy_ref(param);
+            self.st.values.push(copy);
+        }
+        self.c.g.copy_drain();
+        let cells = !self.c.extras.descriptors.is_empty();
+        if self.c.memo.live != 0 || cells {
+            self.c.extras.copying = true;
+            self.c.link_memorized(first, NONE, cells);
+            self.c.extras.copying = false;
+        }
+    }
+
+    fn var_at(&mut self, name: u32, level: u32) -> Ty {
+        let serial = self.c.g.nodes.len() as u32;
         self.c.g.push(Node {
             head: VAR,
             level,
@@ -580,7 +736,8 @@ impl Annot<'_> {
                     return Err(Stop::Error);
                 }
                 let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
-                let used = self.st.vars.used(name);
+                let universal = self.univar(name);
+                let used = if universal.0 != NONE { universal } else { self.st.vars.used(name) };
                 if used.0 != NONE {
                     // `instance env`: a node that is not generic is
                     // itself (`copy`, compiler/ml/ctype.ml:744-797).
@@ -619,9 +776,6 @@ impl Annot<'_> {
                 }
                 // CHECKER_REWRITE 10.2, decision 5: without the bit the
                 // road is `Annot::unify_params` (R5a-2).
-                if info.reserved & PLAIN_PARAMS == 0 {
-                    return Err(Stop::Declined(Declined::NotBuilt));
-                }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
                 self.push_frame(node);
                 return Ok(());
@@ -632,9 +786,58 @@ impl Annot<'_> {
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
-            CoreTypeDesc::Ptyp_alias(_) => return Err(Stop::Declined(Declined::AliasType)),
+            CoreTypeDesc::Ptyp_alias(inner) => {
+                // typetexp.ml:394-428, before the aliased type.
+                let name = self.scopes.names.intern(&inner.1);
+                let mut t = self.univar(name);
+                let mut new = false;
+                if t.0 == NONE {
+                    let used = self.st.vars.used(name);
+                    if used.0 == NONE {
+                        t = self.new_var(NONE);
+                        self.st.vars.add_used(name, t, core.ptyp_loc.0);
+                        new = true;
+                    } else {
+                        t = self.instance(used);
+                    }
+                }
+                self.set_row(node, NO_ROW);
+                self.push_frame(node);
+                // Below the aliased type's result: the variable, and for
+                // a new one the alias's name (a `Name` in a slot).
+                self.st.values.push(t);
+                if new {
+                    self.st.values.push(Ty(name.0));
+                }
+                return Ok(());
+            }
             CoreTypeDesc::Ptyp_variant(_) => return Err(Stop::Declined(Declined::PolyVariantType)),
-            CoreTypeDesc::Ptyp_poly(_) => return Err(Stop::Declined(Declined::PolyType)),
+            CoreTypeDesc::Ptyp_poly(inner) => {
+                // typetexp.ml:545-549.
+                self.c.g.begin_def();
+                let first = self.st.vars.univars.len();
+                for var in &inner.0 {
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    let name = self.st.strs.name(arena, &mut self.scopes.names, var.txt);
+                    let first_byte = arena.get_string(var.txt).as_bytes().first().copied();
+                    let named = first_byte.is_some_and(|c| c == b'_' || c.is_ascii_alphabetic());
+                    let ty = self.new_var(if named { name.0 } else { NONE });
+                    self.st.vars.univars.push(UsedVar { name, ty, loc: NONE });
+                }
+                let vars = &mut self.st.vars;
+                for row in (first..vars.univars.len()).rev() {
+                    let at = vars.univars[row].name.0 as usize;
+                    if at >= vars.univar_heads.len() {
+                        vars.univar_heads.resize(at + 1, NONE);
+                    }
+                    vars.univars[row].loc = vars.univar_heads[at];
+                    vars.univar_heads[at] = row as u32;
+                }
+                self.set_row(node, NO_ROW);
+                self.push_frame(node);
+                return Ok(());
+            }
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
             CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
         };
@@ -665,6 +868,8 @@ impl Annot<'_> {
         let arena = self.arena;
         let next = frame.next as usize;
         Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
+            CoreTypeDesc::Ptyp_alias(inner) => (next == 0).then_some(inner.0),
+            CoreTypeDesc::Ptyp_poly(inner) => (next == 0).then_some(inner.1),
             CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
             CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
                 // One `_`: as many times as the type has parameters (the
@@ -736,19 +941,26 @@ impl Annot<'_> {
             // for the instance (CHECKER_REWRITE 10.2, decision 5).
             CoreTypeDesc::Ptyp_constr(_) => {
                 let type_index = self.type_index(frame.node)?;
-                for at in base..self.st.values.len() {
-                    let arg = self.st.values[at];
-                    self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+                let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
+                if plain {
+                    for at in base..self.st.values.len() {
+                        let arg = self.st.values[at];
+                        self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+                    }
                 }
                 let b = self.c.g.lists.len() as u32;
                 self.c.g.lists.push(Ty(NONE));
                 self.c.g.lists.extend_from_slice(&self.st.values[base..]);
-                self.c.g.push(Node {
+                let constr = self.c.g.push(Node {
                     head: CONSTR | count << 8,
                     level,
                     a: type_index,
                     b,
-                })
+                });
+                if !plain {
+                    self.unify_params(type_index, base as u32, constr)?;
+                }
+                constr
             }
             CoreTypeDesc::Ptyp_arrow(arrow) => {
                 let (first, _, _) = &**arrow;
@@ -785,6 +997,87 @@ impl Annot<'_> {
                     a: result.0,
                     b,
                 })
+            }
+            CoreTypeDesc::Ptyp_alias(_) => {
+                // typetexp.ml:402-427, after the aliased type.
+                let t = self.st.values[base];
+                let ty = self.st.values[base + count as usize - 1];
+                if self.c.unify_var(t, ty).is_err() {
+                    return Err(Stop::Error);
+                }
+                if count == 2 {
+                    ty
+                } else {
+                    let name = self.st.values[base + 1].0;
+                    let t = self.instance(t);
+                    let proxy = self.c.g.repr(t);
+                    let found = self.c.g.nodes[proxy.0 as usize];
+                    if found.tag() == VAR && found.a == NONE {
+                        self.c.g.write(proxy, Node { a: name, ..found });
+                    }
+                    t
+                }
+            }
+            CoreTypeDesc::Ptyp_poly(inner) => {
+                // typetexp.ml:550-571.
+                let body = self.st.values[base];
+                let first = self.st.vars.univars.len() - inner.0.len();
+                let vars = &mut self.st.vars;
+                for row in first..vars.univars.len() {
+                    let at = vars.univars[row].name.0 as usize;
+                    vars.univar_heads[at] = vars.univars[row].loc;
+                }
+                self.c.g.end_def();
+                self.c.generalize(body);
+                // `deep_occur v ty` for every variable of the list: one walk.
+                let generation = self.c.fresh_marks();
+                self.c.g.work.clear();
+                self.c.g.work.push(body);
+                while let Some(ty) = self.c.g.work.pop() {
+                    let ty = self.c.g.repr(ty);
+                    if self.c.marks[ty.0 as usize] == generation {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    self.c.marks[ty.0 as usize] = generation;
+                    let reached = self.c.g.nodes[ty.0 as usize];
+                    self.c.g.children(reached, false);
+                }
+                let b = self.c.g.lists.len() as u32;
+                self.c.g.lists.push(body);
+                let mut bound = 0;
+                for row in first..self.st.vars.univars.len() {
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    let v = self.c.g.repr(self.st.vars.univars[row].ty);
+                    if self.c.marks[v.0 as usize] != generation {
+                        continue;
+                    }
+                    let found = self.c.g.nodes[v.0 as usize];
+                    if found.tag() != VAR || found.level != GENERIC {
+                        return Err(Stop::Error);
+                    }
+                    let a = self.c.extras.univar(found.a);
+                    self.c.g.write(v, Node { head: TUPLE | EXTENDED, level: GENERIC, a, b: 0 });
+                    self.c.g.lists.push(v);
+                    bound += 1;
+                }
+                self.st.vars.univars.truncate(first);
+                let a = self.c.extras.descriptors.len() as u32;
+                self.c.extras.descriptors.push(ExtraDescriptor::Poly);
+                let poly = self.c.g.push(Node {
+                    head: TUPLE | EXTENDED | (bound + 1) << 8,
+                    level: GENERIC,
+                    a,
+                    b,
+                });
+                // `unify_var env (newvar ()) ty'` (571).
+                let level = self.c.g.level;
+                if self.c.lower(poly, level).is_err() {
+                    return Err(Stop::Error);
+                }
+                poly
             }
             _ => return Err(NOT_A_FRAME),
         })
