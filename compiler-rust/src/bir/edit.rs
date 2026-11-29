@@ -1251,6 +1251,44 @@ impl Bir {
         self.parents[node.index()] = None;
     }
 
+    /// The entries of the pool list of the block `block` that have no
+    /// parent become its statements, and the block's facts are computed
+    /// again: what a block needs after its row was written over a list
+    /// that holds statements made or detached since the list was taken
+    /// (`JsStmt::set_body_adopting` on rows). An entry that has a parent
+    /// is the block's own already (a debug build checks it). Returns the
+    /// number of statements adopted.
+    ///
+    /// One read per entry and one store per statement adopted; the weight
+    /// of the block's slot is read once (O(1) in a unit without a
+    /// weighted switch, else one step per ancestor), and a statement
+    /// that carries another weight has its uses recounted, one step per
+    /// node of it. Then `repair`: the block's facts from its statements,
+    /// and its owners' while a fact changes. Allocates nothing.
+    pub(crate) fn adopt_block_list(&mut self, block: NodeId) -> u32 {
+        let list = self.node(block).block_list_id().expect("a statement list of a statement is a block");
+        let slot = if self.bulk { 1 } else { self.weight(block) };
+        let mut adopted = 0;
+        for i in 0..self.lists.get(list).len() {
+            let child = self.lists.get(list)[i];
+            match self.parents[child.index()] {
+                None => {
+                    if !self.bulk {
+                        let weight = self.weight(child);
+                        if weight != slot {
+                            self.adjust_counts(child, i64::from(slot) - i64::from(weight));
+                        }
+                    }
+                    self.parents[child.index()] = Some(block);
+                    adopted += 1;
+                }
+                Some(owner) => debug_assert_eq!(owner, block, "a statement put back into a list it was not taken from"),
+            }
+        }
+        self.repair(block);
+        adopted
+    }
+
     /// The use weight of a slot: 1, doubled for each switch default above it
     /// that today's counts visit twice.
     pub fn weight_of(&mut self, node: NodeId) -> u32 {

@@ -2693,6 +2693,136 @@ pub(crate) mod replay {
         assert!(b.path.is_empty() && b.depths.is_empty());
     }
 
+    /// A statement taken out of a list is the caller's on the builder:
+    /// `own_statement` counts no step and leaves the statement, its row
+    /// and the pool as they were, and the statement can then be dropped
+    /// while another takes its place.
+    #[test]
+    fn a_statement_taken_out_of_a_list_is_the_callers_own() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let list = effects(&mut b, 2);
+        let mut block = b.block(list);
+        let list = b.take_body(&mut block, 0);
+        let (first, mut second) = (b.take(list, 0), b.take(list, 1));
+        let (steps, slots, row, id) = (b.steps, b.pool.len(), second.row, second.stmt.node_id());
+        b.own_statement(&mut second);
+        assert_eq!((b.steps, b.pool.len(), second.row, second.stmt.node_id()), (steps, slots, row, id));
+        assert_eq!(b.statement_row(&second.stmt), row);
+        // The owned statement is dropped: `return v1;` stands in its place.
+        let kept = first.stmt.node_id().index();
+        let value = b.reference(1, 0);
+        let replaced = b.return_(value);
+        let made = replaced.stmt.node_id().index();
+        let mark = b.stage_mark();
+        b.stage(first);
+        b.stage(replaced);
+        let rebuilt = b.list(mark);
+        b.set_body_adopting(&mut block, 0, rebuilt);
+        assert_eq!(listed(&mut block, 0), [kept, made]);
+    }
+
+    /// A list the caller changed is put back with its statements in
+    /// order, a longer list too, and the statement gains the inherited
+    /// flags of what was put into it, in the handle and in the table:
+    /// here the `HAS_FUN` of a function literal. `set_body` writes no
+    /// row, so the same list put back with it leaves the flag off.
+    #[test]
+    fn a_changed_list_is_put_back_and_its_statement_gains_the_flags_of_its_statements() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        b.reserve_literals(4);
+        for adopting in [true, false] {
+            let list = effects(&mut b, 2);
+            let mut block = b.block(list);
+            assert_eq!(block.row.flags & flag::HAS_FUN, 0);
+            let list = b.take_body(&mut block, 0);
+            let (first, mut second) = (b.take(list, 0), b.take(list, 1));
+            b.own_statement(&mut second);
+            let body = effects(&mut b, 1);
+            let literal = b.function(u32::from(adopting), body);
+            let literal = b.exp(literal);
+            let value = b.reference(0, 0);
+            let last = b.exp(value);
+            let expected = [first.stmt.node_id().index(), literal.stmt.node_id().index(), last.stmt.node_id().index()];
+            let mark = b.stage_mark();
+            for statement in [first, literal, last] {
+                b.stage(statement);
+            }
+            let rebuilt = b.list(mark);
+            let steps = b.steps;
+            if adopting {
+                b.set_body_adopting(&mut block, 0, rebuilt);
+            } else {
+                b.set_body(&mut block, 0, rebuilt);
+            }
+            // One step, and one a statement moved.
+            assert_eq!(b.steps - steps, 1 + 3);
+            assert_eq!(listed(&mut block, 0), expected);
+            assert_eq!(block.row.flags & flag::HAS_FUN != 0, adopting);
+            assert_eq!(b.statement_row(&block.stmt), block.row);
+            assert_eq!(block.row.kind, Kind::Block);
+        }
+    }
+
+    /// A changed list put back costs one step and one move a statement:
+    /// ten times as many at ten times the width, every statement of the
+    /// list made since the list was taken.
+    #[test]
+    fn a_changed_list_put_back_costs_one_step_a_statement_at_any_width() {
+        let mut steps = Vec::new();
+        for width in [1_000usize, 10_000] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let list = effects(&mut b, width);
+            let mut block = b.block(list);
+            let list = b.take_body(&mut block, 0);
+            for at in 0..width {
+                let mut taken = b.take(list, at);
+                b.own_statement(&mut taken);
+            }
+            let rebuilt = effects(&mut b, width);
+            let before = b.steps;
+            b.set_body_adopting(&mut block, 0, rebuilt);
+            steps.push(b.steps - before);
+            assert_eq!(b.block_len(&block), width);
+        }
+        assert!(steps[0] >= 1_000, "{steps:?}");
+        assert!(steps[1] <= 11 * steps[0], "{steps:?}");
+    }
+
+    /// The changed body of a function literal is put back by its header:
+    /// what is there afterwards is the list given, a statement made since
+    /// the body was taken among its statements.
+    #[test]
+    fn the_changed_body_of_a_function_literal_is_put_back_by_its_header() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        b.reserve_literals(4);
+        let body = effects(&mut b, 2);
+        let literal = b.function(3, body);
+        let row = literal.row;
+        let list = b.literal_body(3);
+        let (first, mut second) = (b.take(list, 0), b.take(list, 1));
+        b.own_statement(&mut second);
+        let value = b.reference(1, 0);
+        let replaced = b.return_(value);
+        let expected = [first.stmt.node_id().index(), replaced.stmt.node_id().index()];
+        let mark = b.stage_mark();
+        b.stage(first);
+        b.stage(replaced);
+        let rebuilt = b.list(mark);
+        let steps = b.steps;
+        b.set_literal_body_adopting(3, rebuilt);
+        assert_eq!(b.steps - steps, 1);
+        let again = b.literal_body(3);
+        assert_eq!((again, &ids(&b, again)[..]), (rebuilt, &expected[..]));
+        assert_eq!([b.row_at(again, 0).kind, b.row_at(again, 1).kind], [Kind::Exp, Kind::Return]);
+        b.set_literal_body(3, again);
+        // The literal's row has none of its body's facts: it is as built.
+        assert_eq!(b.row(&literal.expr), row);
+    }
+
     /// What [`found`] gives as (is a literal, header or variable): the
     /// form the tests of `bir::j` compare the two implementations in
     /// (`rows_stmt_tests.rs`, `replay::both`).

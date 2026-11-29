@@ -72,6 +72,9 @@
 //! | `below` | T6r | a walk on `Rows::work`, above what it holds, of the children of the statement that are no statements and of everything below them: a `JFun` is given by its header and not entered, a `Var` of a variable with `VarFlags::JS_GLOBAL` is given and, when `visit` says so, `Bir::qualify_global`ed; every other node has its children pushed, the last first; every node is read, whatever `want` is |
 //! | `reserve_below` | T6r | `Rows::work` gets room for one entry per node of the arena above what it holds: at most one allocation |
 //! | `declarations` | T6r | a walk on `Rows::work`, above what it holds, of the entries of the pool list and of the `statements` of every `SBlock` among them, to any depth: an `SDecl` or an `SRest` is given to `visit`, an `SBlock` has its entries pushed, the last first (an entry whose parent is not the block, a hole, is not); every other statement is read and left |
+//! | `own` | T6u | `Bir::detach` of the row when it has a parent: the link to its block is cut and its use weight pinned; nothing for a row without a parent; no step |
+//! | `set_body_adopting` | T6u | the block that is list `index` written again over the pool list given, as `set_body`; then `Bir::adopt_block_list`: each entry without a parent gets the block as its parent (its uses recounted when it carries another weight than the block's slot), and the block is `repair`ed; one step and one per entry adopted |
+//! | `set_literal_body_adopting` | T6u | the same for the `SBlock` that is the `body` of the `JFun` of the header |
 //! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SDecl`, `SRest`, `SForOf`, `SForAwaitOf`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
 //! | `if_blocks` | T6n | `Bir::new_node(View::SIf { condition, then_, else_: Some(else_) }, 0)` over the two blocks; one step |
@@ -555,6 +558,22 @@ impl JsStmt for Rows {
         }
         self.work = work;
         read
+    }
+    #[inline]
+    fn own(&mut self, a: &mut Pools, s: &mut S) {
+        if a.parents[s.0.index()].is_some() {
+            a.detach(s.0);
+        }
+    }
+    fn set_body_adopting(&mut self, a: &mut Pools, s: &mut S, index: u32, body: ListId) {
+        let block = Self::body_block(a, s, index);
+        Self::write_block(a, block, body);
+        self.steps += 1 + u64::from(a.adopt_block_list(block));
+    }
+    fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: ListId) {
+        let block = Self::literal_block(a, header);
+        Self::write_block(a, block, body);
+        self.steps += 1 + u64::from(a.adopt_block_list(block));
     }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);
