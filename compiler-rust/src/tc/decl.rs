@@ -89,6 +89,26 @@ pub struct MemberRow {
     pub flags: u32,
 }
 
+/// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
+/// 1451, 1463): two declarations of one group have a constructor, or a
+/// label, of one name. A row, printed by nobody before the unit's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeclWarning {
+    /// `Scopes::warnings.len()` when it was raised: its place among the
+    /// unit's warnings.
+    pub at: u32,
+    /// The second member's location (`pcd_loc`, `pld_loc`).
+    pub loc: u32,
+    /// The member's name.
+    pub name: Name,
+    /// The row of the declaration that had the name first.
+    pub first: u32,
+    /// The row of the declaration that has it again; bit 31 is set for a
+    /// label and clear for a constructor.
+    pub second: u32,
+}
+
 /// The predefined types in the order of their type indices, with their
 /// arity and whether `Predef` declares them as a variant, a record or an
 /// open type (compiler/ml/predef.ml:260-420, `common_initial_env`).
@@ -132,6 +152,17 @@ pub struct Decls {
     /// The first row of the group being translated; `rows.len()` when
     /// none is.
     pub group: u32,
+    /// Warning 30 of the unit so far, in the order raised.
+    pub warnings: Vec<DeclWarning>,
+    /// By [`Name`]: the row of the declaration of the group that first
+    /// had a constructor of that name, or `NONE`; a name beyond the end
+    /// has none. Empty of entries between groups.
+    pub first_constructor: Vec<u32>,
+    /// The same for labels.
+    pub first_label: Vec<u32>,
+    /// By node: the generation of [`Decls::cyclic_abbrev`] that met it.
+    pub cycle_marks: Vec<u32>,
+    pub cycle_generation: u32,
 }
 
 impl Decls {
@@ -165,7 +196,7 @@ impl Decls {
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
-    /// 1514-1546, `enter_type` 67-103): a [`DeclRow`], a `TypeInfo` row
+    /// 1514-1548, `enter_type` 67-103): a [`DeclRow`], a `TypeInfo` row
     /// and a binder per declaration, `begin_def`; the binders of a
     /// recursive group are bound. 3 steps a declaration. (R5a-3)
     pub fn enter(&mut self, annot: &mut Annot<'_>, recursive: bool, group: &[TypeDeclaration]) -> Result<(), Stop> {
@@ -173,23 +204,60 @@ impl Decls {
     }
 
     /// Step 5: `transl_declaration` of declaration `row` of the group
-    /// (compiler/ml/typedecl.ml:1548-1555). 1 step, 2 a member, 1 an
-    /// annotation node. (R5a-3 for an abstract type and an abbreviation;
-    /// R5a-4 the labels; R5a-5 the constructors)
+    /// (compiler/ml/typedecl.ml:1549-1557), with its own errors in the
+    /// order it meets them: `Repeated_parameter` (168; R5a-3), a
+    /// constructor name twice in the declaration (487-488; R5a-5), a
+    /// label name twice (176, 683; R5a-4), `Inconsistent_constraint`
+    /// (757-763; R5a-8), then [`Decls::cyclic_abbrev`] of the manifest
+    /// (773-778; R5a-3). Each is `Stop::Error`. 1 step, 2 a member, 1 an
+    /// annotation node, plus the chain of `cyclic_abbrev`. (R5a-3 for an
+    /// abstract type and an abbreviation; R5a-4 the labels; R5a-5 the
+    /// constructors)
     pub fn translate(&mut self, annot: &mut Annot<'_>, row: u32, declaration: &TypeDeclaration) -> Result<(), Stop> {
         todo!("R5a-3")
     }
 
-    /// Step 7: `check_duplicates` (compiler/ml/typedecl.ml:1575) over the
-    /// members of the group, with a mark by [`Name`]; the binders of a
-    /// nonrecursive group are bound. 1 step a member. (R5a-4, R5a-5)
-    pub fn duplicates(&mut self, scopes: &mut Scopes) -> Result<(), Stop> {
+    /// Step 7: `check_duplicates` (compiler/ml/typedecl.ml:1441-1470,
+    /// called at 1577) over the members of the group. It raises nothing:
+    /// when a constructor (or a label) has the name of a constructor (a
+    /// label) of an EARLIER declaration of the group, or of an earlier
+    /// member of its own, OCaml prints warning 30 (`Duplicate_definitions`,
+    /// 1451, 1463) at the second member's location, and the name stays
+    /// with the first declaration. Here that is a [`DeclWarning`] pushed
+    /// on [`Decls::warnings`], with `scopes.warnings.len()` as its `at`;
+    /// nothing is printed (CHECKER_REWRITE 10.3, "Warnings and a later
+    /// decline"). The first declaration of a name is a dense table by
+    /// [`Name`] per kind ([`Decls::first_constructor`],
+    /// [`Decls::first_label`]), taken back member by member at the end:
+    /// 1 step a member, no hashing. (R5a-4 the labels, R5a-5 the
+    /// constructors)
+    pub fn duplicates(&mut self, scopes: &Scopes) {
         todo!("R5a-4")
     }
 
+    /// `Ctype.cyclic_abbrev env id ty` (compiler/ml/ctype.ml:4259-4274),
+    /// called at the end of `transl_declaration` for a declaration with
+    /// a manifest (compiler/ml/typedecl.ml:773-778; true is
+    /// `Recursive_abbrev` at `ptype_loc`): from `manifest`, while the
+    /// node is a constructor: true when its type index is `type_index`
+    /// or the node is on the path so far (`List.memq ty seen`, 4267);
+    /// else go on with `Checker::expand_once` in `ExpandMode::Opt`
+    /// (`expand_abbrev_opt`): no expansion is false, a clash is true. A
+    /// node that is not a constructor is false. The path is a mark by
+    /// node in [`Decls::cycle_marks`] with [`Decls::cycle_generation`]:
+    /// the chain never branches, so the nodes on the path are the nodes
+    /// marked. It is not `Checker::marks`, which `Checker::lower` holds
+    /// during an expansion. 1 step a link of the chain, plus the
+    /// expansions. (R5a-3)
+    pub fn cyclic_abbrev(&mut self, c: &mut Checker, type_index: u32, manifest: Ty) -> bool {
+        todo!("R5a-3")
+    }
+
     /// Step 8: `update_type` of each stub (compiler/ml/typedecl.ml:
-    /// 105-119, called at 1588-1593, recursive groups only), after the
-    /// group's final rows are in the table: for a row of
+    /// 105-119, called at 1588-1593, recursive groups only; OCaml runs it
+    /// in the environment that holds the declarations before they are
+    /// generalized, and what the table holds for them here is the open
+    /// part of CHECKER_REWRITE 10.2, decision 6): for a row of
     /// [`Decls::stubs`] that holds a variable, one constructor node of
     /// the declaration's type index over `arity` new variables at the
     /// current level (`Ctype.newconstr path params`, 111-118), unified
@@ -201,8 +269,8 @@ impl Decls {
         todo!("R5a-3")
     }
 
-    /// Step 9: `end_def`, `generalize_decl` of each declaration
-    /// (compiler/ml/typedecl.ml:794-799, 1594-1595), then the final
+    /// Step 11: `end_def`, `generalize_decl` of each declaration
+    /// (compiler/ml/typedecl.ml:794-799, 1595-1596), then the final
     /// `TypeInfo` rows with their templates and [`Decls::mark_group`].
     /// `expand::PLAIN_PARAMS` is set on the row of a declaration whose
     /// parameters, after `repr`, are variables no two of which are one
@@ -222,22 +290,29 @@ impl Decls {
         todo!("R5a-3")
     }
 
-    /// Steps 10 and 11: `check_well_founded_manifest`,
+    /// Steps 12 to 15: `check_well_founded_manifest`,
     /// `check_well_founded_decl`, `check_abbrev_recursion`,
     /// `closed_type_decl`, in that order (compiler/ml/typedecl.ml:
-    /// 1597-1623). 1 step a node visited. (R5a-6)
+    /// 1601-1625). 1 step a node visited. (R5a-6)
     pub fn well_founded(&mut self, c: &mut Checker) -> Result<(), Stop> {
         todo!("R5a-6")
     }
 
-    /// Step 13: `check_constraints` (compiler/ml/typedecl.ml:1648-1652).
-    /// (R5a-8)
+    /// Step 18: `check_constraints` of each declaration
+    /// (compiler/ml/typedecl.ml:1654; `check_constraints_rec` 806-822:
+    /// `Unavailable_type_constructor` 817, `Constraint_failed` 819).
+    /// Step 17, `check_manifest_annotation` (1650-1653), is not built in
+    /// R5a: it reads attributes that decline. 1 step a node visited
+    /// (OCaml's `visited` is a set that stays, typedecl.ml:808-810: a
+    /// mark, not a path), plus one `matches` a constructor. (R5a-8)
     pub fn constraints(&mut self, c: &mut Checker) -> Result<(), Stop> {
         todo!("R5a-8")
     }
 
-    /// Step 15: `compute_properties_fixpoint` (compiler/ml/typedecl.ml:
-    /// 1383-1428) to its end, then the required variances and
+    /// Steps 20 to 23: `compute_properties_fixpoint` (compiler/ml/
+    /// typedecl.ml:1383-1428, called at 1668-1672 on the environment
+    /// BEFORE the group, to which it adds the declarations itself each
+    /// round) to its end, then the required variances and
     /// `@immediate` with every row final; `TypeTable::variances`,
     /// `occurs` and `injective_bits` written. 1 step a node a round; no
     /// bound on the rounds (CHECKER_REWRITE 10.2, decision 7). (R5a-7)
@@ -263,6 +338,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 32);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
+        assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
     }
 
     /// The names of [`PREDEFINED`] are distinct: a type index names one
