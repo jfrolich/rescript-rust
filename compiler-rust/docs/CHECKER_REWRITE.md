@@ -11705,8 +11705,8 @@ is what the search prints on the head you start from):
    before: no output. After: at least 2 (the node entered; a used
    variable forgotten).
 5. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::
-   before: the count in the pull request body of the design turn, with
-   12 ignored. After: 12 more passed, 12 fewer ignored, none failed.
+   before: 413 passed, 0 failed, 12 ignored (seen on the head of the
+   design turn). After: 425 passed, 0 failed, 0 ignored.
 6. cargo test --manifest-path compiler-rust/Cargo.toml --lib tc::r5a_tests
    after: 15 passed, 0 ignored.
 
