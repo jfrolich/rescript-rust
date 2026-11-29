@@ -992,8 +992,18 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             // PROBE (T6u): what the rules made of the frame's last statement
             // is offered before the next statement of the list.
             if self.scratch.seal.pending.len() > marks.pending as usize {
-                let super::seal::Pending { statement, mode } = self.scratch.seal.pending.pop().expect("a pending statement");
-                self.seal(statement, mode);
+                let super::seal::Pending { statement, mode, group } = self.scratch.seal.pending.pop().expect("a pending statement");
+                let base = self.scratch.seal.pending.len();
+                if self.seal(statement, mode) && group {
+                    // What the rule made of a grouped part becomes one block
+                    // (`seal::Pending::group`): a frame of its own over the
+                    // statements it pushed, with no list.
+                    self.scratch.seal.sealed.seal_groups += 1;
+                    let len = self.js.len(self.bir, frame.list);
+                    let seal = &mut self.scratch.seal;
+                    seal.marks.push(super::seal::Marks { pending: index(base), staged: index(self.scratch.staged.len()), mode, changed: false, group: true });
+                    self.scratch.frames.push(Frame { list: frame.list, at: len, leave: ScopeId::NONE.0 });
+                }
                 continue;
             }
             let len = self.js.len(self.bir, frame.list);
@@ -1005,6 +1015,10 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             self.scratch.frames.pop();
             self.scratch.seal.marks.pop();
+            if marks.group {
+                self.close_group(marks);
+                continue;
+            }
             if frame.leave != ScopeId::NONE.0 {
                 self.tables.leave();
             }
@@ -1029,22 +1043,41 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// seals in `mode`. O(1), two pushes.
     fn open(&mut self, frame: Frame<B::L>, mode: super::seal::Mode) {
         let seal = &mut self.scratch.seal;
-        seal.marks.push(super::seal::Marks { pending: index(seal.pending.len()), staged: index(self.scratch.staged.len()), mode, changed: false });
+        seal.marks.push(super::seal::Marks { pending: index(seal.pending.len()), staged: index(self.scratch.staged.len()), mode, changed: false, group: false });
         self.scratch.frames.push(frame);
     }
 
     /// PROBE (T6u): offer `statement`, taken out of a list of `mode` or
     /// made by a rule, to the seal (`seal::step`); a statement no rule
-    /// applies to is reached (`statement`), one step. Cost: `seal::step`,
-    /// then `statement`.
-    fn seal(&mut self, statement: B::S, mode: super::seal::Mode) {
+    /// applies to is reached (`statement`), one step. Returns whether a
+    /// rule replaced it. Cost: `seal::step`, then `statement`.
+    fn seal(&mut self, statement: B::S, mode: super::seal::Mode) -> bool {
         match super::seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal) {
             super::seal::Outcome::Final { statement, literals, bodies } => {
                 self.done.statements += 1;
                 self.statement(statement, literals, bodies);
+                false
             }
-            super::seal::Outcome::Replaced => {}
+            super::seal::Outcome::Replaced => true,
         }
+    }
+
+    /// PROBE (T6u): the statements a group frame staged become one
+    /// statement of the list below it, as the pass's `S::block` makes one
+    /// of a rule's results: none an empty block, one itself, more an
+    /// explicit block over them. One step, and one move per statement.
+    fn close_group(&mut self, marks: super::seal::Marks) {
+        let start = marks.staged as usize;
+        let len = index(self.scratch.staged.len() - start);
+        if len == 1 {
+            return;
+        }
+        self.done.moves += len as usize;
+        self.done.statements += 1;
+        let Replay { js, bir, scratch, .. } = &mut *self;
+        let list = js.list(bir, len, scratch.staged.drain(start..));
+        let block = js.explicit_block(bir, list);
+        self.scratch.staged.push(block);
     }
 
     /// The list a frame rebuilt, given back to the statement it was taken

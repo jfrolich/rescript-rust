@@ -36,22 +36,31 @@ pub(crate) enum Mode {
 }
 
 /// A statement the rules made, waiting to be offered to them again.
+/// `group`: it is a part of a sequence or an element of a block literal
+/// in a list sealed once, so what a rule makes of it stays one block
+/// statement (the pass's F1, F2 and F4 splice their results one level
+/// only, and the printer writes a block's statements without the empty
+/// lines it puts between those of the top level).
 pub(crate) struct Pending<S> {
     pub(crate) statement: S,
     pub(crate) mode: Mode,
+    pub(crate) group: bool,
 }
 
 /// The seal's part of one open list of the replay: where its pending
 /// statements and its staged statements start, its mode, and whether a
 /// rule rewrote one of its statements (the list is then put back with
 /// `JsStmt::set_body_adopting`). Kept beside the replay's frame, one per
-/// frame. 12 bytes.
+/// frame. `group`: the frame is no list but the statements a rule made
+/// of a grouped part ([`Pending::group`]), which become one block when it
+/// closes. 12 bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Marks {
     pub(crate) pending: u32,
     pub(crate) staged: u32,
     pub(crate) mode: Mode,
     pub(crate) changed: bool,
+    pub(crate) group: bool,
 }
 
 /// What the seal did in one unit, per rule. Check mode reads it.
@@ -70,6 +79,9 @@ pub(crate) struct Sealed {
     /// Statements the rules dropped: a part without effect, an `Exp` of a
     /// conditional with nothing left.
     pub seal_dropped: usize,
+    /// Grouped parts a rule rewrote, each made one block statement
+    /// ([`Pending::group`]).
+    pub seal_groups: usize,
 }
 
 /// The seal's storage in the replay's scratch, reused between units.
@@ -133,7 +145,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             let value = take(js, a, statement, work);
             let (head, rest) = sequence(js, a, value);
             let rest = js.return_(a, rest);
-            work.pending.push(Pending { statement: rest, mode });
+            work.pending.push(Pending { statement: rest, mode, group: false });
             part(js, a, head, Mode::Entered, work);
             Outcome::Replaced
         }
@@ -146,6 +158,34 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             let (first, second) = sequence(js, a, value);
             part(js, a, second, mode, work);
             part(js, a, first, mode, work);
+            Outcome::Replaced
+        }
+        // F2 `Exp` of a block literal: one statement per element, in order
+        // (js_pass_flatten.ml:48-53), each as the pass's constructor makes
+        // it; a trivial element is the pass's empty block, which stays
+        // when the literal has two elements or more and the list is sealed
+        // once (its `S::block` of one statement splices it away).
+        (Kind::Exp, Some(Kind::BlockLit)) => {
+            work.sealed.seal_f2 += 1;
+            let value = take(js, a, statement, work);
+            let elements = js.unpack_rev(a, value);
+            let start = work.pending.len();
+            for _ in 0..elements {
+                let element = js.pop();
+                let element = strip(js, a, element);
+                if !trivial(js, a, &element) {
+                    work.pending.push(Pending { statement: js.exp(a, element), mode, group: mode == Mode::Seal });
+                    continue;
+                }
+                js.release(a, element);
+                if elements < 2 || mode == Mode::Entered {
+                    work.sealed.seal_dropped += 1;
+                    continue;
+                }
+                let empty = js.list(a, 0, std::iter::empty());
+                work.pending.push(Pending { statement: js.explicit_block(a, empty), mode: Mode::Off, group: false });
+            }
+            work.pending[start..].reverse();
             Outcome::Replaced
         }
         // F3 `Exp(Cond)`: an `if`; a branch without effect (the lowering's
@@ -161,7 +201,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             for (kept, branch) in [(keep_yes, yes), (keep_no, no)] {
                 if kept {
                     let statement = exp_of(js, a, branch);
-                    work.pending.push(Pending { statement, mode });
+                    work.pending.push(Pending { statement, mode, group: false });
                 } else {
                     js.release(a, branch);
                 }
@@ -181,7 +221,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
                     // Mapped as a statement when the pass maps the result
                     // again (F6's heads).
                     if mode == Mode::Entered {
-                        work.pending.push(Pending { statement, mode });
+                        work.pending.push(Pending { statement, mode, group: false });
                         return Outcome::Replaced;
                     }
                     return Outcome::Final { statement, literals: Mode::Off, bodies: mode };
@@ -214,7 +254,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             js.own(a, &mut statement);
             let start = work.pending.len();
             let pending = &mut work.pending;
-            js.unblock(a, statement, |inner| pending.push(Pending { statement: inner, mode }));
+            js.unblock(a, statement, |inner| pending.push(Pending { statement: inner, mode, group: false }));
             work.pending[start..].reverse();
             Outcome::Replaced
         }
@@ -254,18 +294,28 @@ fn part<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E, mode: Mode, work: &mu
         }
         let empty = js.list(a, 0, std::iter::empty());
         let statement = js.explicit_block(a, empty);
-        work.pending.push(Pending { statement, mode: Mode::Off });
+        work.pending.push(Pending { statement, mode: Mode::Off, group: false });
         return;
     }
+    // A sequence is the rest of the same split (the pass splits a chain
+    // whole); any other part is one the pass makes a statement of.
+    let group = mode == Mode::Seal && js.kind(a, B::of(&value)) != Kind::Seq;
     let statement = js.exp(a, value);
-    work.pending.push(Pending { statement, mode });
+    work.pending.push(Pending { statement, mode, group });
 }
 
 /// `value` as the pass's statement constructor writes it
 /// (`js_ir::build::stmt::exp`): of a sequence with a trivial side, the
 /// other side, again while there is one. O(1) a side dropped
 /// (`Js::keep_operand`).
-fn exp_of<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::S {
+fn exp_of<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E) -> B::S {
+    let value = strip(js, a, value);
+    js.exp(a, value)
+}
+
+/// What [`exp_of`] keeps of `value`: of a sequence with a trivial side,
+/// the other side, while there is one. O(1) a side dropped.
+fn strip<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::E {
     while js.kind(a, B::of(&value)) == Kind::Seq {
         let (first, second) = (js.operand(a, B::of(&value), 0), js.operand(a, B::of(&value), 1));
         let keep = if matches!(js.kind(a, first), Kind::Number | Kind::Undefined) {
@@ -277,7 +327,7 @@ fn exp_of<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::S {
         };
         value = js.keep_operand(a, value, keep);
     }
-    js.exp(a, value)
+    value
 }
 
 /// The two operands of a sequence, taken apart. One step and two

@@ -847,6 +847,10 @@ mod tests {
             modules: vec![],
             side_effect: None,
         };
+        // PROBE (T6u): the seal flattens the lowering's statements in the
+        // replay's walk; the legacy program is compared after its flatten
+        // pass, as check mode's `before`.
+        let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
         let print = |p: &JsDepsProgram| {
             crate::js_ir::print_deps_program_with_directives_and_options(
                 p,
