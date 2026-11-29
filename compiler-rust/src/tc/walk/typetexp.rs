@@ -13,6 +13,7 @@ use super::super::expand::PLAIN_PARAMS;
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, USED};
+use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
@@ -324,10 +325,15 @@ impl Annot<'_> {
     /// nested in another. No recursion: an annotation 10,000 deep uses the two
     /// stacks. No allocation beyond the growth of the pools. (R5a-1)
     pub fn transl_type(&mut self, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
+        let level = self.c.g.level;
         let result = self.walk(root, policy);
         if result.is_err() {
             self.st.frames.clear();
             self.st.values.clear();
+            // CHECKER_REWRITE 10.12, decision 21: the level a binder
+            // raised, and the binders still open.
+            self.c.g.level = level;
+            self.st.vars.drop_univars();
         }
         result
     }
@@ -510,6 +516,16 @@ impl Annot<'_> {
 /// it; the helpers stay total without a panic.
 const NOT_A_FRAME: Stop = Stop::Declined(Declined::NotBuilt);
 
+/// `validate_name` (compiler/ml/typetexp.ml:224-231): whether a variable
+/// written `text` keeps its name: its first byte is `_` or an ASCII
+/// letter (`strict_ident`). The variable arm refuses a leading `_` before
+/// it asks (308-309); a binder's variable does not (548). O(1).
+fn valid_name(text: &str) -> bool {
+    text.as_bytes()
+        .first()
+        .is_some_and(|&first| first == b'_' || first.is_ascii_alphabetic())
+}
+
 /// The parameters of an arrow node's description: the list the parser
 /// grouped (one read of the arena's table of grouped arrows,
 /// `ParseArena::nary_arrow_args_slice`), or the one parameter. O(1)
@@ -631,11 +647,9 @@ impl Annot<'_> {
                     self.instance(found)
                 } else {
                     // `newvar ~name` drops a name that `validate_name`
-                    // refuses (typetexp.ml:224-231, 231): its first
-                    // character is `_` (refused above) or an ASCII letter.
-                    // The used variable has the name as written (316-317).
-                    let named = spelled.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-                    let ty = self.new_var(if named { name.0 } else { NONE });
+                    // refuses (typetexp.ml:224-231, 231). The used variable
+                    // has the name as written (316-317).
+                    let ty = self.new_var(if valid_name(spelled) { name.0 } else { NONE });
                     self.st.vars.add_used(name, ty, core.ptyp_loc.0);
                     ty
                 }
@@ -705,7 +719,36 @@ impl Annot<'_> {
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_variant(_) => return Err(Stop::Declined(Declined::PolyVariantType)),
-            CoreTypeDesc::Ptyp_poly(_) => return Err(Stop::Declined(Declined::PolyType)),
+            // typetexp.ml:545-550 up to the body: `begin_def`, then a
+            // variable a name (through `validate_name`, 548), each a row of
+            // `univars`; then the heads, from the last variable to the
+            // first, so that the first of two variables of one name is the
+            // one found (`List.assoc`, 308).
+            CoreTypeDesc::Ptyp_poly(poly) => {
+                self.c.g.begin_def();
+                let first = self.st.vars.univars.len();
+                for var in &poly.0 {
+                    #[cfg(test)]
+                    super::super::steps::tick();
+                    let name = self.st.strs.name(arena, &mut self.scopes.names, var.txt);
+                    let named = valid_name(arena.get_string(var.txt));
+                    let ty = self.new_var(if named { name.0 } else { NONE });
+                    // `loc` is written with the head the row replaces below.
+                    self.st.vars.univars.push(UsedVar { name, ty, loc: NONE });
+                }
+                let vars = &mut self.st.vars;
+                for row in (first..vars.univars.len()).rev() {
+                    let at = vars.univars[row].name.0 as usize;
+                    if at >= vars.univar_heads.len() {
+                        vars.univar_heads.resize(at + 1, NONE);
+                    }
+                    vars.univars[row].loc = vars.univar_heads[at];
+                    vars.univar_heads[at] = row as u32;
+                }
+                self.set_row(node, NO_ROW);
+                self.push_frame(node);
+                return Ok(());
+            }
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
             CoreTypeDesc::Ptyp_extension(_) => return Err(Stop::Declined(Declined::ExtensionType)),
         };
@@ -737,6 +780,7 @@ impl Annot<'_> {
         let next = frame.next as usize;
         Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
             CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
+            CoreTypeDesc::Ptyp_poly(poly) => (next == 0).then_some(poly.1),
             CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
             CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
                 // One `_`: as many times as the type has parameters (the
@@ -888,8 +932,91 @@ impl Annot<'_> {
                     var
                 }
             }
+            CoreTypeDesc::Ptyp_poly(poly) => self.leave_poly(base, poly.0.len())?,
             _ => return Err(NOT_A_FRAME),
         })
+    }
+
+    /// typetexp.ml:550-571, the polymorphic arm after its body, whose
+    /// node is `values[base]`; the binder's `count` variables are the last
+    /// rows of `TypeVars::univars`. The heads are put back from the first
+    /// variable to the last (553), `end_def` and `Checker::generalize` of
+    /// the body (554-555); then `deep_occur v ty` for every variable of
+    /// the binder (560) is ONE walk of the body that marks every node it
+    /// reaches (`Checker::fresh_marks`, `Graph::work` as the stack), and
+    /// per variable one load of its representative's mark: a marked
+    /// generic variable becomes a universal variable in place (561-563),
+    /// marked and anything else is `Cannot_quantify` (`Stop::Error`,
+    /// 565), unmarked is dropped. One `Poly` node, generic, slot 0 the
+    /// body and then the bound variables in the binder's order (569),
+    /// lowered to the current level with `Checker::lower`: what
+    /// `unify_var env (newvar ()) ty'` (570) does, without the variable
+    /// nothing holds. Cost: 1 step a node of the body in the marking
+    /// walk, 1 step a variable of the binder, plus `generalize` and the
+    /// lowering (1 step a node each) and one `Extras::univar` a bound
+    /// variable; no allocation beyond the growth of the pools.
+    fn leave_poly(&mut self, base: usize, count: usize) -> Result<Ty, Stop> {
+        let body = self.st.values[base];
+        let vars = &mut self.st.vars;
+        let first = vars.univars.len() - count;
+        for univar in &vars.univars[first..] {
+            vars.univar_heads[univar.name.0 as usize] = univar.loc;
+        }
+        self.c.g.end_def();
+        self.c.generalize(body);
+        let generation = self.c.fresh_marks();
+        self.c.g.work.clear();
+        self.c.g.work.push(body);
+        while let Some(ty) = self.c.g.work.pop() {
+            let ty = self.c.g.repr(ty);
+            if self.c.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.c.marks[ty.0 as usize] = generation;
+            let reached = self.c.g.nodes[ty.0 as usize];
+            self.c.g.children(reached, false);
+        }
+        let b = self.c.g.lists.len() as u32;
+        self.c.g.lists.push(body);
+        let mut bound = 0;
+        for row in first..self.st.vars.univars.len() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let var = self.c.g.repr(self.st.vars.univars[row].ty);
+            if self.c.marks[var.0 as usize] != generation {
+                continue;
+            }
+            let found = self.c.g.nodes[var.0 as usize];
+            if found.tag() != VAR || found.level != GENERIC {
+                return Err(Stop::Error);
+            }
+            let a = self.c.extras.univar(found.a);
+            self.c.g.write(
+                var,
+                Node {
+                    head: TUPLE | EXTENDED,
+                    level: GENERIC,
+                    a,
+                    b: 0,
+                },
+            );
+            self.c.g.lists.push(var);
+            bound += 1;
+        }
+        self.st.vars.univars.truncate(first);
+        let a = self.c.extras.descriptors.len() as u32;
+        self.c.extras.descriptors.push(ExtraDescriptor::Poly);
+        let poly = self.c.g.push(Node {
+            head: TUPLE | EXTENDED | (bound + 1) << 8,
+            level: GENERIC,
+            a,
+            b,
+        });
+        let level = self.c.g.level;
+        self.c.lower(poly, level).map_err(|_clash| Stop::Error)?;
+        Ok(poly)
     }
 
     /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:
@@ -920,5 +1047,33 @@ mod tests {
         // Passed by `&mut self`; the value a call passes down is the node
         // and the policy, 5 bytes.
         assert!(std::mem::size_of::<(CoreTypeIdx, Policy)>() <= 16);
+    }
+
+    /// The loop of `TypeVars::drop_univars`, which `TypeVars::reset` and
+    /// the way out of `Annot::transl_type` on `Err` run: 1 step a
+    /// universal variable of the open binders, n of them at 1,000 and at
+    /// 10,000.
+    #[test]
+    fn ten_thousand_universal_variables_dropped() {
+        let steps_at = |n: u32| {
+            let mut vars = TypeVars::default();
+            vars.univar_heads.resize(n as usize, NONE);
+            for at in 0..n {
+                vars.univar_heads[at as usize] = at;
+                vars.univars.push(UsedVar {
+                    name: Name(at),
+                    ty: Ty(at),
+                    loc: NONE,
+                });
+            }
+            let steps = crate::tc::steps::scope(|| vars.reset(1));
+            assert!(vars.univars.is_empty());
+            assert!(vars.univar_heads.iter().all(|&head| head == NONE));
+            steps
+        };
+        let (small, large) = (steps_at(1_000), steps_at(10_000));
+        assert!(small >= 1_000, "{small} steps at 1,000");
+        assert!(large <= 11 * small, "{small} at 1,000, {large} at 10,000");
+        assert!(large <= 10_000 + 100, "{large} steps at 10,000");
     }
 }

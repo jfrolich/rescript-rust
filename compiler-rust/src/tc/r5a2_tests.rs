@@ -742,7 +742,6 @@ fn polymorphic_fields_agree_with_todays_checker() {
 /// variable was made (`Extras::univars`), named `a`, in slot 1 of the
 /// node; `'b`, which does not occur, is still a variable.
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_polymorphic_type_binds_the_variables_that_occur() {
     let mut w = world();
     let (arena, root) = parse_field("'a 'b. 'a => int");
@@ -780,7 +779,6 @@ fn a_polymorphic_type_binds_the_variables_that_occur() {
 /// `'a` again: the first and the third are one variable node, and the
 /// field's bound variable is another node.
 #[test]
-#[ignore = "R5a-2 build"]
 fn a_universal_variable_hides_a_used_variable_inside_its_binder() {
     let mut w = world();
     let (arena, root) = parse("'a");
@@ -808,7 +806,6 @@ fn a_universal_variable_hides_a_used_variable_inside_its_binder() {
 /// empty, and the next annotation of the worker translates: `'a` after
 /// it is a used variable, not the dead binder's.
 #[test]
-#[ignore = "R5a-2 build"]
 fn an_error_inside_a_binder_leaves_no_binder() {
     let mut w = world();
     w.c.g.begin_def();
@@ -1249,7 +1246,6 @@ fn ten_thousand_variables_globalized() {
 /// ty` as written, typetexp.ml:560) is quadratic and fails here.
 /// Measured on the prototype: 70,006 at 10,000.
 #[test]
-#[ignore = "R5a-2 build"]
 fn ten_thousand_universal_variables() {
     let make = |n: usize| {
         let names: Vec<String> = (0..n).map(|i| format!("'v{i}")).collect();
