@@ -634,8 +634,11 @@ fn a_reader_reads_what_the_lowering_reads_today() {
     r.push(text);
     let mut call = r.call(a, f, mark, u.call);
     assert!(!r.located(a, Rows::of(&call)));
+    assert_eq!(r.location(a, Rows::of(&call)), None);
     r.locate(a, &mut call, crate::lambda::LamLoc::NONE);
     assert!(r.located(a, Rows::of(&call)));
+    // Located with no position is located: the location read is that one.
+    assert_eq!(r.location(a, Rows::of(&call)), Some(crate::lambda::LamLoc::NONE));
     let root = Rows::of(&call);
     assert_eq!(r.id(a, root), Rows::node(Rows::from_node(root)).0);
     assert_eq!(r.kind(a, root), Kind::Call);
@@ -1186,4 +1189,29 @@ fn the_id_bound_is_above_every_id() {
     let x = r.var(&mut u.b, u.x);
     assert!(r.id(&u.b, Rows::of(&x)) < r.id_bound(&u.b));
     assert!(r.id(&u.b, Rows::of(&x)) >= before);
+}
+
+/// The location a node was given is the one read back, a comment added
+/// after it or not; a node with a comment and no location has none.
+#[test]
+fn the_location_of_a_node_is_the_one_it_was_given() {
+    let mut u = unit();
+    let mut r = Rows::default();
+    let a = &mut u.b;
+    let mut locations = crate::lambda::LamLocTable::located(Default::default());
+    let (first, second) = (
+        locations.intern(crate::location::Location::new(Default::default(), 4, 12)),
+        locations.intern(crate::location::Location::new(Default::default(), 20, 30)),
+    );
+    assert_ne!(first, second);
+    let (mut one, mut two, mut three) = (r.var(a, u.x), r.var(a, u.x), r.var(a, u.x));
+    r.locate(a, &mut one, first);
+    r.locate(a, &mut two, second);
+    let label = a.intern_text("note");
+    r.comment(a, &mut two, label);
+    r.comment(a, &mut three, label);
+    assert_eq!(
+        [r.location(a, Rows::of(&one)), r.location(a, Rows::of(&two)), r.location(a, Rows::of(&three))],
+        [Some(first), Some(second), None]
+    );
 }

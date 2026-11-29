@@ -319,6 +319,12 @@ impl Js for Rows {
     fn located(&self, a: &Pools, r: NodeId) -> bool {
         a.node(r).flags().contains(NodeFlags::JS_LOC_PRESENT)
     }
+    fn location(&self, a: &Pools, r: NodeId) -> Option<LamLoc> {
+        if !a.node(r).flags().contains(NodeFlags::JS_LOC_PRESENT) {
+            return None;
+        }
+        a.cold(r).map(|cold| cold.loc)
+    }
     fn runs_no_code(&self, a: &Pools, r: NodeId) -> bool {
         facts::runs_no_code(a, r)
     }

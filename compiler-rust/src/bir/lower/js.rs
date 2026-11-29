@@ -161,6 +161,12 @@ pub trait Js {
     fn operand<'r>(&self, a: &'r Pools, r: Self::Ref<'r>, index: u32) -> Self::Ref<'r>;
     /// Whether the node has a source location. O(1).
     fn located(&self, a: &Pools, r: Self::Ref<'_>) -> bool;
+    /// The source location of the node, or nothing when it has none
+    /// ([`Js::located`]); a node located with `LamLoc::NONE` gives that.
+    /// O(1): the node's flags, then its cold row. (THREE_TREES 11.4, "T6u:
+    /// the seal", decision 17: `seal.rs`, the `if` a flatten rule writes
+    /// takes the location of the conditional it is made of.)
+    fn location(&self, a: &Pools, r: Self::Ref<'_>) -> Option<LamLoc>;
     /// A:90 `runs_no_code`. One step per member of a chain of field reads
     /// with a position, to its base.
     fn runs_no_code(&self, a: &Pools, r: Self::Ref<'_>) -> bool;
