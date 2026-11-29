@@ -2095,6 +2095,46 @@ impl<'a> Builder<'a> {
     pub fn reserve_below(&mut self) {
         self.spare.reserve_exact(self.rows.len());
     }
+
+    /// The declarations the list in flight `list` binds once the blocks
+    /// among its statements are spliced into it (the lowering's
+    /// `JsStmt::declarations`): each `Declare` and each `Rest` of the
+    /// list and of the block statements among its statements, to any
+    /// depth of blocks in blocks, given to `visit` with its row, in the
+    /// order of print. The lists of any other statement are not read,
+    /// and no expression is. A hole of a block
+    /// ([`Builder::take_from_block`]) is passed over. Returns the number
+    /// of statements read.
+    ///
+    /// One read per statement of the list and of the blocks spliced into
+    /// it: the row of a statement of the list is in its handle, that of
+    /// a statement of a block in the table. Counts no step. No
+    /// recursion: the work stack is the builder's kept storage
+    /// ([`recycle`]), and nothing is allocated once it has the room
+    /// ([`Builder::reserve_below`]: a statement has a row, so a list has
+    /// at most as many as the table). `visit` holds the builder by shared
+    /// reference: it can start no walk. Panics on a statement of the
+    /// list that was taken.
+    pub fn declarations(&mut self, list: List, mut visit: impl FnMut(&Self, &Statement<'a>, Row)) -> u32 {
+        let mut work: Vec<&Statement<'a>> = recycle(std::mem::take(&mut self.spare));
+        for index in (0..list.len()).rev() {
+            work.push(&self.statement_at(list, index).stmt);
+        }
+        let mut read = 0;
+        while let Some(stmt) = work.pop() {
+            read += 1;
+            let row = self.statement_row(stmt);
+            match (row.kind, stmt) {
+                (Kind::Declare | Kind::Rest, _) => visit(self, stmt, row),
+                (Kind::Block, Statement::BlockStatement(node)) => {
+                    work.extend(node.body.iter().rev().filter(|inner| !matches!(inner, Statement::EmptyStatement(_))));
+                }
+                _ => {}
+            }
+        }
+        self.spare = recycle(work);
+        read
+    }
 }
 
 #[cfg(test)]

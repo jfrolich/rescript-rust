@@ -1449,6 +1449,106 @@ mod replay {
     /// variables `references` gives. The variables are numbered alike:
     /// on rows `u.x`, `u.f` and those made here, the last two JavaScript
     /// globals; on the builder the same numbers.
+    /// `let var = x;`.
+    fn declaration(r: &mut Rows, u: &mut Unit, var: VarId) -> S {
+        let value = r.var(&mut u.b, u.x);
+        r.declare(&mut u.b, LetKind::Strict, var, Some(value))
+    }
+
+    /// The variables `declarations` gives for `list`, and the statements
+    /// it read.
+    fn declared_in(r: &mut Rows, u: &Unit, list: crate::bir::ListId) -> (Vec<u32>, u32) {
+        let mut found = Vec::new();
+        let steps = r.steps();
+        let read = r.declarations(&u.b, list, |js, a, statement| {
+            found.push(js.declared(a, statement).expect("a declaration").0);
+        });
+        assert_eq!(r.steps(), steps, "a reader counts no step");
+        (found, read)
+    }
+
+    /// `x; let v2 = x; { let v3 = x; { let v4 = x; } x; } if (x) { let v5
+    /// = x; } else { x; } let v6 = x;`: the declarations of the list and
+    /// of the blocks among its statements, a block in a block too, in the
+    /// order of print; the lists of the `if` are scopes of their own and
+    /// are not read. Nine statements are read: five of the list, three of
+    /// the outer block, one of the inner. What the work stack held is
+    /// left.
+    #[test]
+    fn the_declarations_of_a_list_are_its_own_and_those_of_the_blocks_spliced_into_it() {
+        let (mut r, mut u) = (Rows::default(), unit());
+        let vars: Vec<VarId> = (0..5).map(|_| fresh(&mut u)).collect();
+        let innermost = declaration(&mut r, &mut u, vars[2]);
+        let innermost = r.list(&mut u.b, 1, std::iter::once(innermost));
+        let inner = [declaration(&mut r, &mut u, vars[1]), r.explicit_block(&mut u.b, innermost)];
+        let tail = body(&mut r, &mut u);
+        let tail = r.take_at(&mut u.b, tail, 0);
+        let inner = r.list(&mut u.b, 3, inner.into_iter().chain(std::iter::once(tail)));
+        let yes = declaration(&mut r, &mut u, vars[3]);
+        let yes = r.list(&mut u.b, 1, std::iter::once(yes));
+        let no = body(&mut r, &mut u);
+        let test = r.var(&mut u.b, u.x);
+        let first = r.var(&mut u.b, u.x);
+        let statements = [
+            r.exp(&mut u.b, first),
+            declaration(&mut r, &mut u, vars[0]),
+            r.explicit_block(&mut u.b, inner),
+            r.if_plain(&mut u.b, test, yes, no),
+            declaration(&mut r, &mut u, vars[4]),
+        ];
+        let list = r.list(&mut u.b, 5, statements.into_iter());
+        r.work.push(NodeId(0));
+        assert_eq!(declared_in(&mut r, &u, list), (vec![2, 3, 4, 6], 9));
+        assert_eq!(r.work, [NodeId(0)]);
+    }
+
+    /// `depth` blocks, each `{ let v = x; { ... } }`, beside `depth`
+    /// declarations in the list itself.
+    fn deep_and_wide_declarations(r: &mut Rows, u: &mut Unit, depth: u32) -> crate::bir::ListId {
+        let mut inner: Option<S> = None;
+        for _ in 0..depth {
+            let var = fresh(u);
+            let statements = [Some(declaration(r, u, var)), inner.take()];
+            let len = statements.iter().flatten().count() as u32;
+            let list = r.list(&mut u.b, len, statements.into_iter().flatten());
+            inner = Some(r.explicit_block(&mut u.b, list));
+        }
+        let mut statements = Vec::new();
+        for _ in 0..depth {
+            let var = fresh(u);
+            statements.push(declaration(r, u, var));
+        }
+        statements.extend(inner);
+        r.list(&mut u.b, depth + 1, statements.into_iter())
+    }
+
+    /// The declarations of a list cost one read a statement, at any
+    /// depth of blocks in blocks and at any width: 1,000 and 10,000
+    /// declarations in the list beside as many blocks nested in each
+    /// other, a declaration in each. Each declaration and each block is
+    /// read once; nothing is allocated once the stack has the room of
+    /// `reserve_below`, and the walk does not recurse (10,000 levels).
+    #[test]
+    fn the_declarations_of_a_list_cost_one_read_a_statement_at_any_depth_and_width() {
+        let mut reads = Vec::new();
+        for depth in [1_000u32, 10_000] {
+            let (mut r, mut u) = (Rows::default(), unit());
+            let list = deep_and_wide_declarations(&mut r, &mut u, depth);
+            r.reserve_below(&u.b);
+            let mut found = 0;
+            let mut read = 0;
+            let allocations = allocation_counter::measure(|| {
+                read = r.declarations(&u.b, list, |_, _, _| found += 1);
+            });
+            assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            // In the list `depth` declarations and one block; in each
+            // block one declaration, and one block in all but the last.
+            assert_eq!((found, read), (2 * depth, 3 * depth));
+            reads.push(read);
+        }
+        assert_eq!(reads[1], 10 * reads[0]);
+    }
+
     mod both {
         use super::*;
         use crate::emit::builder::tests::replay::{found_here, referenced};
@@ -1627,6 +1727,67 @@ mod replay {
                 b.push(argument);
             }
             b.call(callee, mark, 0, false)
+        }
+
+        /// `v0; let v2 = v0; { let v3 = v0; { let v1 = v0; } } if (v0) {
+        /// let v4 = v0; } else { v0; }`: the declarations a list binds are
+        /// the same variables in the same order on both sides, and both
+        /// read the same statements (four of the list, two of the outer
+        /// block, one of the inner).
+        #[test]
+        fn the_declarations_of_a_list_and_of_the_blocks_spliced_into_it() {
+            let (mut r, mut u) = (Rows::default(), arena());
+            let innermost = declaration(&mut r, &mut u, VarId(1));
+            let innermost = r.list(&mut u.b, 1, std::iter::once(innermost));
+            let inner = [declaration(&mut r, &mut u, VarId(3)), r.explicit_block(&mut u.b, innermost)];
+            let inner = r.list(&mut u.b, 2, inner.into_iter());
+            let yes = declaration(&mut r, &mut u, VarId(4));
+            let yes = r.list(&mut u.b, 1, std::iter::once(yes));
+            let no = body(&mut r, &mut u);
+            let (first, test) = (r.var(&mut u.b, u.x), r.var(&mut u.b, u.x));
+            let statements = [
+                r.exp(&mut u.b, first),
+                declaration(&mut r, &mut u, VarId(2)),
+                r.explicit_block(&mut u.b, inner),
+                r.if_plain(&mut u.b, test, yes, no),
+            ];
+            let list = r.list(&mut u.b, 4, statements.into_iter());
+            let on_rows = declared_in(&mut r, &u, list);
+            assert_eq!(on_rows, (vec![2, 3, 1], 7));
+
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let declare = |b: &mut Builder<'_>, variable: u32| {
+                let value = b.reference(0, 0);
+                let statement = b.declare(variable, LetKind::Strict as u8, Some(value));
+                b.stage(statement);
+            };
+            let innermost = b.stage_mark();
+            declare(&mut b, 1);
+            let innermost = b.list(innermost);
+            let inner = b.stage_mark();
+            declare(&mut b, 3);
+            let block = b.block(innermost);
+            b.stage(block);
+            let inner = b.list(inner);
+            let yes = b.stage_mark();
+            declare(&mut b, 4);
+            let yes = b.list(yes);
+            let no = effect(&mut b);
+            let mark = b.stage_mark();
+            let first = b.reference(0, 0);
+            let first = b.exp(first);
+            b.stage(first);
+            declare(&mut b, 2);
+            let block = b.block(inner);
+            b.stage(block);
+            let test = b.reference(0, 0);
+            let branch = b.if_(test, yes, no);
+            b.stage(branch);
+            let list = b.list(mark);
+            let mut found = Vec::new();
+            let read = b.declarations(list, |_, _, row| found.push(row.payload));
+            assert_eq!((found, read), on_rows);
         }
 
         /// `(() => { x; });`: a function literal that is the whole value

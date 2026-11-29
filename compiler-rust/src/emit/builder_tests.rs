@@ -2993,4 +2993,112 @@ pub(crate) mod replay {
         });
         assert!(grown.count_total > 0, "{grown:?}");
     }
+
+    /// Stage `let variable = v0;`.
+    fn stage_declaration<'a>(b: &mut Builder<'a>, variable: u32) {
+        let value = b.reference(0, 0);
+        let statement = b.declare(variable, 0, Some(value));
+        b.stage(statement);
+    }
+
+    /// `v0; let v2 = v0; { let v3 = v0; { let v4 = v0; } v0; } if (v0) {
+    /// let v5 = v0; } else { v0; } let v6 = v0;`: the declarations of the
+    /// list and of the blocks among its statements, a block in a block
+    /// too, in the order of print, each with the row that names its
+    /// variable; the lists of the `if` are not read. Nine statements are
+    /// read, as on rows (`bir::j`, the test of the same name), and a
+    /// hole of a block is passed over.
+    #[test]
+    fn the_declarations_of_a_list_are_its_own_and_those_of_the_blocks_spliced_into_it() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let innermost = b.stage_mark();
+        stage_declaration(&mut b, 4);
+        let innermost = b.list(innermost);
+        let inner = b.stage_mark();
+        stage_declaration(&mut b, 3);
+        let block = b.block(innermost);
+        b.stage(block);
+        let value = b.reference(0, 0);
+        let tail = b.exp(value);
+        b.stage(tail);
+        let inner = b.list(inner);
+        let yes = b.stage_mark();
+        stage_declaration(&mut b, 5);
+        let yes = b.list(yes);
+        let no = effects(&mut b, 1);
+        let mark = b.stage_mark();
+        let first = b.reference(0, 0);
+        let first = b.exp(first);
+        b.stage(first);
+        stage_declaration(&mut b, 2);
+        let block = b.block(inner);
+        b.stage(block);
+        let test = b.reference(0, 0);
+        let branch = b.if_(test, yes, no);
+        b.stage(branch);
+        stage_declaration(&mut b, 6);
+        let list = b.list(mark);
+        let steps = b.steps;
+        let mut found = Vec::new();
+        let read = b.declarations(list, |b, statement, row| {
+            assert_eq!(b.statement_row(statement), row);
+            assert_eq!(row.kind, Kind::Declare);
+            found.push(row.payload);
+        });
+        assert_eq!((found, read), (vec![2, 3, 4, 6], 9));
+        assert_eq!(b.steps, steps, "a reader counts no step");
+        // A statement taken out of the block leaves a hole, which is no
+        // statement of it.
+        let mut block = b.take(list, 2);
+        let taken = b.take_from_block(&mut block, 0);
+        assert_eq!(taken.row.payload, 3);
+        let mark = b.stage_mark();
+        b.stage(block);
+        let list = b.list(mark);
+        let mut found = Vec::new();
+        let read = b.declarations(list, |_, _, row| found.push(row.payload));
+        assert_eq!((found, read), (vec![4], 4));
+    }
+
+    /// The declarations of a list cost one read a statement at any depth
+    /// of blocks in blocks and at any width: 1,000 and 10,000
+    /// declarations in the list beside as many blocks nested in each
+    /// other, a declaration in each. Nothing is allocated once the stack
+    /// has the room of `reserve_below`, and the walk does not recurse.
+    #[test]
+    fn the_declarations_of_a_list_cost_one_read_a_statement_at_any_depth_and_width() {
+        let mut reads = Vec::new();
+        for depth in [1_000u32, 10_000] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let mut inner: Option<S<'_>> = None;
+            for _ in 0..depth {
+                let mark = b.stage_mark();
+                stage_declaration(&mut b, 2);
+                if let Some(block) = inner.take() {
+                    b.stage(block);
+                }
+                let list = b.list(mark);
+                inner = Some(b.block(list));
+            }
+            let mark = b.stage_mark();
+            for _ in 0..depth {
+                stage_declaration(&mut b, 3);
+            }
+            b.stage(inner.expect("a block"));
+            let list = b.list(mark);
+            b.reserve_below();
+            let (mut found, mut read) = (0, 0);
+            let allocations = allocation_counter::measure(|| {
+                read = b.declarations(list, |_, _, _| found += 1);
+            });
+            assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            // In the list `depth` declarations and one block; in each
+            // block one declaration, and one block in all but the last.
+            assert_eq!((found, read), (2 * depth, 3 * depth));
+            reads.push(read);
+        }
+        assert_eq!(reads[1], 10 * reads[0]);
+    }
 }

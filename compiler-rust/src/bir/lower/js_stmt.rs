@@ -586,6 +586,34 @@ pub trait JsStmt: Js {
     /// the walk; the probe sized the stack of its two descents to the
     /// arena in the same place.)
     fn reserve_below(&mut self, a: &Pools);
+    /// The declarations the list `list` binds once the blocks among its
+    /// statements are spliced into it: each `Declare` and each `Rest` of
+    /// the list and of the block statements among its statements, to any
+    /// depth of blocks in blocks, given to `visit` by reference with the
+    /// implementation and the pools, in the order of print. A block
+    /// statement that stands in a list is printed without braces (the
+    /// flatten pass splices it), so what it declares is declared in that
+    /// list. The lists of any other statement are not read (an `if`, a
+    /// loop, a `switch`, a `try`: each of their lists is a scope of its
+    /// own, asked for where the caller enters it), and no expression is.
+    /// The statements stay where they are, and a reference into one does
+    /// not outlive `visit`. A statement taken out of a block is passed
+    /// over. Returns the number of statements read.
+    ///
+    /// Cost: one read per statement of the list and of the blocks spliced
+    /// into it; counts no step (a reader; the caller counts the number
+    /// returned). The walk is the implementation's, over its own work
+    /// stack, above what that stack holds: no recursion on the depth of
+    /// blocks in blocks, and nothing allocated once the stack has the
+    /// room, which [`JsStmt::reserve_below`] gives it (a list has at most
+    /// as many statements as the unit has nodes). `visit` holds the
+    /// implementation by shared reference: it reads, and can start no
+    /// walk. (THREE_TREES 11.4, "T6r: the naming replay behind the
+    /// interface", decision 29: `globals.rs`, the bindings a list brings
+    /// when the replay's walk enters it (slice T6r-f); the probe read them
+    /// with [`JsStmt::with_stmt_at`] and [`JsStmt::with_block_stmt`] and
+    /// recursed as deep as blocks nest.)
+    fn declarations(&mut self, a: &Pools, list: Self::L, visit: impl FnMut(&Self, &Pools, &Self::S)) -> u32;
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a
