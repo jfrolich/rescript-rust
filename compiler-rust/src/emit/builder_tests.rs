@@ -2753,6 +2753,22 @@ pub(crate) mod replay {
         assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
     }
 
+    /// `name = v1;`: the builder makes an assignment to any identifier,
+    /// and the lowering makes one to a variable only (`JsStmt::assign`).
+    /// The walks that find references read the target's row as a
+    /// reference to a variable; a debug build refuses a target that is
+    /// none, which would be reported as variable 0.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "an assignment to an identifier that is no reference to a variable")]
+    fn an_assignment_to_a_name_is_refused_by_the_walks_that_read_its_target() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (target, value) = (b.named("name", false), b.reference(1, 0));
+        let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+        referenced(&mut b, &assignment);
+    }
+
     /// `g8 === null || g8 === undefined`, on a reference of row `known`.
     pub(crate) fn nullish<'a>(b: &mut Builder<'a>, variable: u32, known: u8) -> J<'a> {
         let (x, null) = (b.reference(variable, known), b.null());
