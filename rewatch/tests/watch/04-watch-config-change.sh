@@ -113,12 +113,17 @@ else
 fi
 
 # The rebuild after the restore also removes the outputs with the new suffix.
+# Installed packages are left out: one may use `.res.mjs` as its own suffix
+# (sury does) and keep its outputs whatever the root configuration says.
+suffixed_outputs() {
+  find . -name node_modules -prune -o -name '*.res.mjs' -print
+}
 suffixed_outputs_gone() {
-  [ -z "$(find . -name '*.res.mjs' -print -quit)" ]
+  [ -z "$(suffixed_outputs | head -n 1)" ]
 }
 if ! poll 30 suffixed_outputs_gone; then
   error "Outputs with the restored configuration's previous suffix were not removed"
-  find . -name '*.res.mjs'
+  suffixed_outputs
   git restore --worktree -- ./src/Test.res
   exit_watcher
   exit 1
