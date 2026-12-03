@@ -348,16 +348,14 @@ impl<'a> TailcallInlineState<'a> {
         args: crate::js_ir::arena::ExprList,
     ) -> Block {
         // OCaml re-transforms the stored, already transformed body at the
-        // call site (`compiler/core/js_pass_tailcall_inline.ml:186-192`).
+        // call site but binds the arguments as they are, so a function
+        // passed as an argument keeps the calls in its body
+        // (`compiler/core/js_pass_tailcall_inline.ml:186-192`).
         let body = j.block_vec(body);
         let processed_body = self.block_items(j, &body);
         let params = j.ident_slice(params).to_vec();
         let immutable_mask = immutable_param_mask(j, &params, &processed_body);
         let args = j.expr_vec(args);
-        let args: Vec<Expr> = args
-            .into_iter()
-            .map(|arg| self.expression(j, arg))
-            .collect();
         inline_tailcall_call(j, self.assignable, &immutable_mask, &params, args, processed_body)
     }
 }
