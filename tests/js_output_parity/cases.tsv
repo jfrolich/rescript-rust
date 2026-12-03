@@ -59,3 +59,4 @@ tests/js_output_parity/fixtures/argument_evaluation_order_patterns.res
 tests/js_output_parity/fixtures/self_tail_loop_labels.res
 tests/js_output_parity/fixtures/inherited_loop_labels.res
 tests/js_output_parity/fixtures/flatten_cond_predicate_closure.res	
+tests/js_output_parity/fixtures/tailcall_inline_closure_argument.res	
