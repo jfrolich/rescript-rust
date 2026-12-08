@@ -765,7 +765,9 @@ pub(super) fn build(
             identity_guards(arena, manifest, scope, &mut Vec::new(), &mut guards);
             let guarded = ManifestBinding { name: decl.ptype_name.txt, guards: &guards };
             let encoder = Spec::Type(manifest, EncodeContext::Optional);
-            binding(arena, guarded, ENCODER_FUNC_SUFFIX, Side::Encode, encoder, Attributes::new(), &mut scratch);
+            // Every codec allows warning 32, as `codec_binding` does.
+            let attributes = vec![unused_value_warning_attribute(arena)].into();
+            binding(arena, guarded, ENCODER_FUNC_SUFFIX, Side::Encode, encoder, attributes, &mut scratch);
             // `manifest_value_encoder`: only a top-level `option` encodes its
             // value differently from its optional form.
             let value_encoder = match default_option_inner_type(arena.get_core_type(manifest), arena) {
@@ -777,7 +779,8 @@ pub(super) fn build(
         }
         if settings.do_decode {
             let decoder = Spec::Type(manifest, EncodeContext::Optional);
-            binding(arena, ManifestBinding { name: decl.ptype_name.txt, guards: &[] }, DECODER_FUNC_SUFFIX, Side::Decode, decoder, Attributes::new(), &mut scratch);
+            let attributes = vec![unused_value_warning_attribute(arena)].into();
+            binding(arena, ManifestBinding { name: decl.ptype_name.txt, guards: &[] }, DECODER_FUNC_SUFFIX, Side::Decode, decoder, attributes, &mut scratch);
         }
     }
     arena.plans_mut().push_item(first)

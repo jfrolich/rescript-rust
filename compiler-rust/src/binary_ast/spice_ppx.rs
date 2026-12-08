@@ -3968,6 +3968,32 @@ fn polyvars_generate_codecs(
     Ok((encoder, decoder))
 }
 
+/// Where the codecs of a type declaration are declared. The OCaml ppx-spice
+/// names them with `mknoloc`, so reanalyze skipped them as ghost bindings and
+/// never reported an unused codec; here they are named in the declaration.
+/// reanalyze keys a declaration by its start and gives it the references made
+/// from inside its range, so the two ranges are disjoint and start where no
+/// other declaration does: the encoders (`t_encode` and `t_encodeJson`, one
+/// declaration, so using either keeps both) span the type's name, and the
+/// decoder is the empty range where the declaration starts, at `type`, or
+/// at the attributes of an `and` declaration, before the name.
+#[derive(Clone, Copy)]
+struct CodecLocs {
+    encoder: LocIdx,
+    decoder: LocIdx,
+}
+
+impl CodecLocs {
+    /// Cost: O(1); pushes one location.
+    fn of(decl: &TypeDeclaration, arena: &mut ParseArena) -> CodecLocs {
+        let declared = arena.get_location(decl.ptype_loc);
+        CodecLocs {
+            encoder: decl.ptype_name.loc,
+            decoder: arena.push_loc(declared.loc_start, declared.loc_start, declared.loc_ghost),
+        }
+    }
+}
+
 fn unused_value_warning_attribute(arena: &mut ParseArena) -> Attribute {
     let warning = expr_constant_literal(arena, "-32");
     let item = StructureItem {
@@ -3985,6 +4011,7 @@ fn unused_value_warning_attribute(arena: &mut ParseArena) -> Attribute {
 
 fn generate_codec_decls(
     type_name: &str,
+    locs: CodecLocs,
     param_names: &[String],
     mut value_encoder: Option<Expression>,
     codecs: (Option<Expression>, Option<Expression>),
@@ -4028,19 +4055,7 @@ fn generate_codec_decls(
             }
 
             let name = format!("{}{}", type_name, suffix);
-            let pat = pat_var_dynamic(arena, &name, arena.none_loc());
-            let attributes = if suffix == VALUE_ENCODER_FUNC_SUFFIX {
-                vec![unused_value_warning_attribute(arena)].into()
-            } else {
-                Attributes::new()
-            };
-            vbs.push(ValueBinding {
-                pvb_jsx_component: None,
-                pvb_pat: arena.push_pat(pat),
-                pvb_expr: arena.push_expr(expr),
-                pvb_attributes: attributes,
-                pvb_loc: arena.dummy_loc(),
-            });
+            vbs.push(codec_binding(&name, locs.encoder, expr, arena));
         }
     }
 
@@ -4071,17 +4086,27 @@ fn generate_codec_decls(
         }
 
         let name = format!("{}{}", type_name, DECODER_FUNC_SUFFIX);
-        let pat = pat_var_dynamic(arena, &name, arena.none_loc());
-        vbs.push(ValueBinding {
-            pvb_jsx_component: None,
-            pvb_pat: arena.push_pat(pat),
-            pvb_expr: arena.push_expr(expr),
-            pvb_attributes: Attributes::new(),
-            pvb_loc: arena.dummy_loc(),
-        });
+        vbs.push(codec_binding(&name, locs.decoder, expr, arena));
     }
 
     vbs
+}
+
+/// `let name = expr` at `loc`. A codec the module's interface hides would
+/// now warn as an unused value (32), which the generated code never did:
+/// every codec binding allows it, as the value encoder always has.
+fn codec_binding(name: &str, loc: LocIdx, expr: Expression, arena: &mut ParseArena) -> ValueBinding {
+    let name_idx = arena.push_string(name);
+    let pat_loc = arena.clone_loc(loc);
+    let pat = pat_var_idx_with_loc(arena, name_idx, pat_loc);
+    let attributes = vec![unused_value_warning_attribute(arena)].into();
+    ValueBinding {
+        pvb_jsx_component: None,
+        pvb_pat: arena.push_pat(pat),
+        pvb_expr: arena.push_expr(expr),
+        pvb_attributes: attributes,
+        pvb_loc: arena.clone_loc(loc),
+    }
 }
 
 /// utils.ml `get_default_option_inner_type`: the inner type of an
@@ -4207,6 +4232,7 @@ fn map_type_decl_structure(
     };
 
     let param_names = get_param_names(&decl.ptype_params, arena)?;
+    let locs = CodecLocs::of(decl, arena);
 
     match (&decl.ptype_manifest, &decl.ptype_kind) {
         (None, TypeKind::Ptype_abstract) => {
@@ -4221,6 +4247,7 @@ fn map_type_decl_structure(
                     let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
                     Ok(generate_codec_decls(
                         &type_name,
+                        locs,
                         &param_names,
                         None,
                         codecs,
@@ -4233,6 +4260,7 @@ fn map_type_decl_structure(
                     let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
                     Ok(generate_codec_decls(
                         &type_name,
+                        locs,
                         &param_names,
                         value_encoder,
                         codecs,
@@ -4248,6 +4276,7 @@ fn map_type_decl_structure(
             let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
             Ok(generate_codec_decls(
                 &type_name,
+                locs,
                 &param_names,
                 value_encoder,
                 codecs,
@@ -4259,6 +4288,7 @@ fn map_type_decl_structure(
             let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
             Ok(generate_codec_decls(
                 &type_name,
+                locs,
                 &param_names,
                 None,
                 codecs,
@@ -4270,6 +4300,7 @@ fn map_type_decl_structure(
             let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
             Ok(generate_codec_decls(
                 &type_name,
+                locs,
                 &param_names,
                 None,
                 codecs,
@@ -5738,6 +5769,7 @@ fn add_decoder_params(
 fn generate_sig_decls(
     settings: GeneratorSettings,
     type_name: &str,
+    locs: CodecLocs,
     param_names: &[String],
     optional_encoder: bool,
     arena: &mut ParseArena,
@@ -5769,19 +5801,7 @@ fn generate_sig_decls(
             let base = mk_type_arrow(value_type.clone(), result_type, arena);
             let ty = add_encoder_params(param_names, base, arena);
             let name = format!("{}{}", type_name, suffix);
-            let name_idx = arena.push_string(name);
-            let vd = ValueDescription {
-                pval_jsx_component: None,
-                pval_name: Located::new(name_idx, arena.none_loc()),
-                pval_type: arena.push_core_type(ty),
-                pval_prim: None,
-                pval_attributes: Attributes::new(),
-                pval_loc: arena.dummy_loc(),
-            };
-            decls.push(SignatureItem {
-                psig_desc: SignatureItemDesc::Psig_value(Box::new(vd)),
-                psig_loc: arena.dummy_loc(),
-            });
+            decls.push(codec_value_description(name, locs.encoder, ty, arena));
         }
     }
 
@@ -5793,22 +5813,31 @@ fn generate_sig_decls(
         );
         let ty = add_decoder_params(param_names, base, arena);
         let name = format!("{}{}", type_name, DECODER_FUNC_SUFFIX);
-        let name_idx = arena.push_string(name);
-        let vd = ValueDescription {
-            pval_jsx_component: None,
-            pval_name: Located::new(name_idx, arena.none_loc()),
-            pval_type: arena.push_core_type(ty),
-            pval_prim: None,
-            pval_attributes: Attributes::new(),
-            pval_loc: arena.dummy_loc(),
-        };
-        decls.push(SignatureItem {
-            psig_desc: SignatureItemDesc::Psig_value(Box::new(vd)),
-            psig_loc: arena.dummy_loc(),
-        });
+        decls.push(codec_value_description(name, locs.decoder, ty, arena));
     }
 
     decls
+}
+
+/// `let name: ty` at `loc` (see [`CodecLocs`]). The value's location in
+/// the signature is the item's (typedecl.ml:1883-1889). A signature value
+/// is checked for use too (a local module's signature), so it allows warning
+/// 32 like the binding.
+fn codec_value_description(name: String, loc: LocIdx, ty: CoreType, arena: &mut ParseArena) -> SignatureItem {
+    let name_idx = arena.push_string(name);
+    let attributes = vec![unused_value_warning_attribute(arena)].into();
+    let vd = ValueDescription {
+        pval_jsx_component: None,
+        pval_name: Located::new(name_idx, arena.clone_loc(loc)),
+        pval_type: arena.push_core_type(ty),
+        pval_prim: None,
+        pval_attributes: attributes,
+        pval_loc: arena.clone_loc(loc),
+    };
+    SignatureItem {
+        psig_desc: SignatureItemDesc::Psig_value(Box::new(vd)),
+        psig_loc: arena.clone_loc(loc),
+    }
 }
 
 fn map_signature_item_spice(
@@ -5833,9 +5862,11 @@ fn map_signature_item_spice(
                         }
                         None => false,
                     };
+                    let locs = CodecLocs::of(decl, arena);
                     generated.extend(generate_sig_decls(
                         settings,
                         &type_name,
+                        locs,
                         &param_names,
                         optional_encoder,
                         arena,

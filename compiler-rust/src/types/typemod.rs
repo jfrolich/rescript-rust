@@ -16203,15 +16203,20 @@ pub fn transl_signature<'a>(
                 // typedecl.ml:1918-1919: `Env.enter_value ~check:(fun s ->
                 // Unused_value_declaration s)`.
                 // `Types.val_loc` is the signature item loc passed by
-                // typemod.ml:755-757 (typedecl.ml:1883-1889).
-                tctx.add_value_usage_check(
-                    &name_str,
-                    arena.to_location(item.psig_loc),
-                    item.psig_loc,
-                    Warning::UnusedValueDeclaration {
-                        name: name_str.clone(),
-                    },
-                );
+                // typemod.ml:755-757 (typedecl.ml:1883-1889). The check is
+                // made in the value's warning scope (typedecl.ml:2005-2007),
+                // so `@warning("-32")` on the value turns it off.
+                with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
+                    tctx.add_value_usage_check(
+                        &name_str,
+                        arena.to_location(item.psig_loc),
+                        item.psig_loc,
+                        Warning::UnusedValueDeclaration {
+                            name: name_str.clone(),
+                        },
+                    );
+                    Ok::<(), TypeModError>(())
+                })?;
                 let val_prim = vd.pval_prim.clone();
                 let val_desc = tctx.typed.push_core_type(typed_ctype);
                 TSigDesc::Tsig_value(tctx.typed.push_value_description(
