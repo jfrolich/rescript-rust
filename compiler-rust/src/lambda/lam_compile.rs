@@ -676,10 +676,13 @@ impl LambdaCompiler {
         self.coerce_lowered_output(j, compiled, None)
     }
 
-    /// The six JS passes, for the same tests.
+    /// The JS passes after the flatten step, for the same tests: what
+    /// both sides of the gate run, the backend in use on its program
+    /// after its flatten pass and the new side on the lowering's program,
+    /// whose statements the seal flattened (`bir/lower/seal.rs`).
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_lowered_output(deps, &AHashSet::new())
+        self.finish_flattened_output(deps, &AHashSet::new(), ExternalShadow::Pass)
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -891,8 +894,16 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
+            // C:828: the flatten pass of the backend in use. The gate's
+            // `before` is its program after that pass: the lowering's
+            // program is flattened where its statements are sealed
+            // (`bir/lower/seal.rs`).
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_flatten").entered();
+                apply_js_flatten_pass(deps)
+            };
             let before = if CHECK { Some(deps.clone()) } else { None };
-            let deps = self.finish_lowered_output(deps, &possible_required_modules);
+            let deps = self.finish_flattened_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
                     let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, qualified, names } = candidate;
@@ -919,13 +930,10 @@ impl LambdaCompiler {
                     // THREE_TREES 11.4, "T5 design": the lowering decided
                     // which references to JavaScript globals are shadowed;
                     // the new side writes them and runs no external-shadow
-                    // pass.
-                    let mut shadowed = new_before.clone();
-                    crate::bir::bridge_j::qualify(&mut shadowed, &qualified);
-                    let flattened = {
-                        let _phase = info_span!("compiler.js_pass_flatten").entered();
-                        apply_js_flatten_pass(shadowed)
-                    };
+                    // pass. "T6u: the seal": its statements are flattened
+                    // by the seal, and it runs no flatten pass.
+                    let mut flattened = new_before.clone();
+                    crate::bir::bridge_j::qualify(&mut flattened, &qualified);
                     // "T4c design": the lowering's step A against the
                     // tail-call pass on the program that pass receives.
                     // Counted in the report; the pass decides.
@@ -1026,19 +1034,6 @@ impl LambdaCompiler {
         }
         let exports = resolve_export_aliases(&mut j, &block, exports);
         coerced_program(j, block, exports, name_reservations, side_effect)
-    }
-
-    /// C:828–881: the six JS passes and dependency tail, shared by both lowerings.
-    fn finish_lowered_output(
-        &mut self,
-        mut deps: DepsProgram,
-        possible_required_modules: &AHashSet<ModuleId>,
-    ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_flatten").entered();
-            apply_js_flatten_pass(deps)
-        };
-        self.finish_flattened_output(deps, possible_required_modules, ExternalShadow::Pass)
     }
 
     /// The passes after the flatten step, and the dependency tail. The new
