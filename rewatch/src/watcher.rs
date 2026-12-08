@@ -68,6 +68,19 @@ impl ReportedContents {
     }
 }
 
+/// Whether a source event found the file as the build last read it: with
+/// the modification time the build state holds for it. macOS FSEvents can
+/// deliver the event of a write made before the watcher started after its
+/// first build, which compiled that write. Only a time with sub-second
+/// digits proves it: a file system that keeps whole seconds gives an edit
+/// in the same second the same time.
+fn read_by_build(modified: std::time::SystemTime, known: std::time::SystemTime) -> bool {
+    modified == known
+        && modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() != 0)
+}
+
 type WatchPaths = Vec<(PathBuf, RecursiveMode)>;
 type StartupBuildResult = (
     BuildCommandState,
@@ -727,9 +740,13 @@ fn watch_loop(
                                     }
                                 };
                                 if let Some((last_modified, parse_dirty)) = file {
-                                    if let Ok(modified) =
-                                        canonicalized_path_buf.metadata().and_then(|x| x.modified())
-                                    {
+                                    let modified =
+                                        canonicalized_path_buf.metadata().and_then(|x| x.modified()).ok();
+                                    if modified.is_some_and(|modified| read_by_build(modified, *last_modified)) {
+                                        log::debug!("{path:?} is as the build read it");
+                                        continue;
+                                    }
+                                    if let Some(modified) = modified {
                                         *last_modified = modified;
                                     }
                                     *parse_dirty = true;
@@ -1184,6 +1201,16 @@ mod tests {
             deps_dirty: false,
             is_type_dev: false,
         }
+    }
+
+    #[test]
+    fn an_event_finding_the_time_the_build_read_is_not_an_edit() {
+        let read = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        assert!(read_by_build(read, read));
+        assert!(!read_by_build(read + Duration::from_nanos(1), read));
+        // Whole seconds may hide an edit made in the same second.
+        let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert!(!read_by_build(whole, whole));
     }
 
     #[test]
