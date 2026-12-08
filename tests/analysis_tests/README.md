@@ -86,3 +86,9 @@ of a check-only build that keeps source locations: `rescript-tools reanalyze
 locations out, so it is no watcher command. `tests-reanalyze/test-rust.sh`
 runs the three reports (dead code, exceptions, termination) and compares each
 with its snapshot, byte for byte.
+
+`tests-reanalyze/spice` is the exception: the dead code report on codecs of
+the built-in spice PPX, which the OCaml compiler does not have (its ppx-spice
+names codecs with ghost locations, which reanalyze skips). Its snapshot is the
+Rust report; regenerate it in that directory with
+`node ../../../../cli/rescript-tools.js reanalyze -config -ci > expected/deadcode.txt`.

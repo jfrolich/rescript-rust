@@ -142,12 +142,19 @@ pub fn tag_is_one_of_the_gentype_annotations(s: &str) -> bool {
     )
 }
 
-/// `Annotation.is_ocaml_suppress_dead_warning`.
+/// `Annotation.is_ocaml_suppress_dead_warning`. Only an attribute the
+/// author wrote counts: one a PPX generated has a ghost name, like the
+/// `@warning("-32")` the built-in spice PPX puts on every codec so the
+/// compiler does not warn about a codec the interface hides. It says
+/// nothing about whether the codec is used.
 pub fn is_ocaml_suppress_dead_warning<'a>(
     arena: &ParseArena,
     attributes: impl IntoIterator<Item = &'a Attribute>,
 ) -> bool {
-    match get_attribute_payload(arena, |x| x == "warning", attributes) {
+    let written = attributes
+        .into_iter()
+        .filter(|(name, _)| !arena.loc_ghost(name.loc));
+    match get_attribute_payload(arena, |x| x == "warning", written) {
         Some(AttributePayload::String(s)) => {
             s.contains("-32") || s.contains("-unused-value-declaration")
         }

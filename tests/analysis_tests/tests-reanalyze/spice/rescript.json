@@ -1,0 +1,22 @@
+{
+  "reanalyze": {
+    "analysis": ["dce"],
+    "suppress": ["src/spice"],
+    "unsuppress": [],
+    "transitive": true
+  },
+  "name": "@tests/reanalyze-spice",
+  "dependencies": [],
+  "sources": [
+    {
+      "dir": "src",
+      "subdirs": true
+    }
+  ],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false
+  },
+  "suffix": ".res.js",
+  "ppx-flags": ["ppx-spice"]
+}
