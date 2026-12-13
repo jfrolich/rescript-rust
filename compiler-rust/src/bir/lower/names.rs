@@ -33,6 +33,7 @@
 //! names are not printed yet.
 use super::js::{Found, Js, JsxHead, Pools};
 use super::js_stmt::{Below, JsStmt};
+use super::seal::{self, Marks, Mode};
 use crate::bir::{Bir, FuncId, ImportId, NodeId, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::emit::{Printed, Subject, Tables};
@@ -700,6 +701,8 @@ struct Frame<L> {
     at: u32,
     /// The scope row to leave when the frame is done, or `ScopeId::NONE`.
     leave: u32,
+    /// The seal's part of the frame (`seal::Marks`).
+    seal: Marks,
 }
 
 /// A statement taken out of its list whose function literals and lists
@@ -708,6 +711,9 @@ struct Frame<L> {
 struct Held<S> {
     statement: S,
     kind: Kind,
+    /// How the seal treats the bodies of its literals and its lists.
+    literal_mode: Mode,
+    body_mode: Mode,
     /// Literals and bodies opened so far.
     next: u32,
     first: u32,
@@ -741,6 +747,8 @@ pub(crate) struct Scratch<B: JsStmt> {
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
     spelling: String,
+    /// The seal's work stack and what it did in the last replay.
+    seal: seal::Work<B::S>,
 }
 impl<B: JsStmt> Default for Scratch<B> {
     /// Empty vectors. Cost: O(1), no allocation.
@@ -752,6 +760,7 @@ impl<B: JsStmt> Default for Scratch<B> {
             literals: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
+            seal: seal::Work::default(),
         }
     }
 }
@@ -782,7 +791,9 @@ impl<B: JsStmt> Storage<B> {
     /// storage costs a number of allocations that does not grow with the
     /// unit (LOWERING_ALLOCATION_SCALING.md lists them). The bounds: one
     /// staged statement per node, one literal per row, a reservation no
-    /// longer than the longest free list and its binder, one list entry per
+    /// longer than the longest free list and its binder, one statement the
+    /// seal has pending per node (a statement a rule makes holds a node
+    /// that was there), one list entry per
     /// import (the reservations of export coercion are pushed where the
     /// coercion makes them, `State::reserve_name`); for the tables
     /// (`Tables::size`) one group and one visible name per slot, and one
@@ -796,11 +807,18 @@ impl<B: JsStmt> Storage<B> {
         let longest = log.rows.iter().map(|row| row.free_len as usize).max().unwrap_or(0);
         let scratch = &mut self.scratch;
         scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
+        scratch.seal.pending.reserve_exact(bir.nodes.len().saturating_sub(scratch.seal.pending.len()));
         scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
         self.imports.reserve_exact(imports.saturating_sub(self.imports.len()));
         let slots = bir.vars.len() + imports;
         self.tables.size(slots, log.free.len() + rows + slots, rows);
+    }
+
+    /// What the seal did in the last replay. Cost: O(1), a copy of 88
+    /// bytes.
+    pub(crate) fn sealed(&self) -> seal::Sealed {
+        self.scratch.seal.sealed
     }
 }
 
@@ -922,16 +940,23 @@ pub(crate) fn replay<B: JsStmt>(
     // The literals the descent can find: the closed rows a header names.
     // When the last is found the descent has nothing left to look for. An
     // active unit descends every statement for its references to globals.
+    // Of those, the rows whose literal is released already: the seal
+    // releases more when it drops a branch that holds one, and the
+    // difference at the end is `Sealed::seal_dropped_literals`. One read
+    // a row.
     let mut unfound = 0;
+    let mut released = 0;
+    for (row, info) in log.rows.iter().enumerate().skip(1) {
+        if info.flags & ScopeRow::CLOSED != 0 && log.scope(info.function) == Some(ScopeId(row as u32)) {
+            unfound += 1;
+            released += usize::from(bir.func_owners.get(info.function.index()).copied().flatten().is_none());
+        }
+    }
     if globals.active {
         want |= flag::HAS_GLOBAL;
-    } else {
-        for (row, info) in log.rows.iter().enumerate().skip(1) {
-            unfound += u32::from(info.flags & ScopeRow::CLOSED != 0 && log.scope(info.function) == Some(ScopeId(row as u32)));
-        }
-        if unfound == 0 {
-            want = 0;
-        }
+        unfound = 0;
+    } else if unfound == 0 {
+        want = 0;
     }
     if want != 0 {
         js.reserve_below(bir);
@@ -977,12 +1002,16 @@ pub(crate) fn replay<B: JsStmt>(
         }
         // The parameters of the functions the printer eta-reduces, read
         // from the rows: one read per row and per such parameter, no node.
+        let mut released_now = 0;
         for (row, info) in log.rows.iter().enumerate().skip(1) {
-            if info.flags & ScopeRow::CLOSED == 0
-                || log.scope(info.function) != Some(ScopeId(row as u32))
-                || replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none()
-                || !replay.eta(*info)
-            {
+            if info.flags & ScopeRow::CLOSED == 0 || log.scope(info.function) != Some(ScopeId(row as u32)) {
+                continue;
+            }
+            if replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none() {
+                released_now += 1;
+                continue;
+            }
+            if !replay.eta(*info) {
                 continue;
             }
             for i in 0..replay.bir.function(info.function).params.len() {
@@ -993,6 +1022,8 @@ pub(crate) fn replay<B: JsStmt>(
                 }
             }
         }
+        // Only the seal releases a literal during the replay.
+        replay.scratch.seal.sealed.seal_dropped_literals = released_now - released;
     }
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
@@ -1045,49 +1076,126 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.held.clear();
         self.scratch.staged.clear();
         self.scratch.literals.clear();
+        self.scratch.seal.pending.clear();
+        self.scratch.seal.sealed = seal::Sealed::default();
         let list = self.js.body(self.bir, root, 0);
-        self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+        self.open(list, 0, ScopeId::NONE.0, Mode::Seal);
         if self.globals.active {
             self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
         }
         while let Some(&frame) = self.scratch.frames.last() {
+            // What the rules made of the frame's last statement is offered
+            // before the next statement of the list.
+            if self.scratch.seal.pending.len() > frame.seal.pending as usize {
+                let seal::Pending { statement, mode, group } = self.scratch.seal.pending.pop().expect("a pending statement");
+                let base = index(self.scratch.seal.pending.len());
+                if self.seal(statement, mode) && group {
+                    // What the rule made of a grouped part becomes one
+                    // block (`seal::Pending::group`): a frame of its own
+                    // over the statements the rule pushed, with no list.
+                    self.scratch.seal.sealed.seal_groups += 1;
+                    let len = self.js.len(self.bir, frame.list);
+                    self.open(frame.list, len, ScopeId::NONE.0, mode);
+                    let marks = &mut self.scratch.frames.last_mut().expect("the group's frame").seal;
+                    (marks.pending, marks.group) = (base, true);
+                }
+                continue;
+            }
             let len = self.js.len(self.bir, frame.list);
             if frame.at < len {
                 self.scratch.frames.last_mut().expect("the frame read").at += 1;
-                self.done.statements += 1;
                 let statement = self.js.take_at(self.bir, frame.list, frame.at);
-                self.statement(statement);
+                self.seal(statement, frame.seal.mode);
                 continue;
             }
             self.scratch.frames.pop();
             if self.globals.active {
                 self.globals.close();
             }
+            if frame.seal.group {
+                self.close_group(frame.seal);
+                continue;
+            }
             if frame.leave == QUIET {
                 self.quiet -= 1;
             } else if frame.leave != ScopeId::NONE.0 {
                 self.tables.leave();
             }
+            let start = frame.seal.staged as usize;
+            let len = index(self.scratch.staged.len() - start);
             self.done.moves += len as usize;
             let Replay { js, bir, scratch, .. } = &mut *self;
-            let start = scratch.staged.len() - len as usize;
             let rebuilt = js.list(bir, len, scratch.staged.drain(start..));
             if self.scratch.frames.is_empty() {
-                self.js.set_body(self.bir, root, 0, rebuilt);
+                if frame.seal.changed {
+                    self.js.set_body_adopting(self.bir, root, 0, rebuilt);
+                } else {
+                    self.js.set_body(self.bir, root, 0, rebuilt);
+                }
                 return;
             }
-            self.give(rebuilt);
+            self.give(rebuilt, frame.seal.changed);
         }
     }
 
-    /// Open the frame of a list; in an active unit the bindings entered
-    /// from here on are the list's, left when the frame is done. Cost:
-    /// O(1), one push, two in an active unit.
-    fn open(&mut self, frame: Frame<B::L>) {
-        self.scratch.frames.push(frame);
+    /// Open the frame of `list`, read from statement `at`, whose
+    /// statements the walk seals in `mode`; in an active unit the
+    /// bindings entered from here on are the list's, left when the frame
+    /// is done. Cost: O(1), one push, two in an active unit.
+    fn open(&mut self, list: B::L, at: u32, leave: u32, mode: Mode) {
+        let marks = Marks {
+            pending: index(self.scratch.seal.pending.len()),
+            staged: index(self.scratch.staged.len()),
+            mode,
+            changed: false,
+            group: false,
+        };
+        self.scratch.frames.push(Frame { list, at, leave, seal: marks });
         if self.globals.active {
             self.globals.open();
         }
+    }
+
+    /// Offer `statement`, taken out of a list of `mode` or made by a
+    /// rule, to the seal (`seal::step`); a statement that is final is
+    /// reached (`statement`), one step. A statement a rule wrote or
+    /// replaced marks the innermost frame changed. Returns whether a rule
+    /// replaced the statement by what it pushed on the work stack. Cost:
+    /// `seal::step`, then `statement`.
+    fn seal(&mut self, statement: B::S, mode: Mode) -> bool {
+        match seal::step(&mut *self.js, &mut *self.bir, statement, mode, &mut self.scratch.seal) {
+            seal::Outcome::Final { statement, literals, bodies, written } => {
+                if written {
+                    self.scratch.frames.last_mut().expect("an open list").seal.changed = true;
+                }
+                self.done.statements += 1;
+                self.statement(statement, literals, bodies);
+                false
+            }
+            seal::Outcome::Replaced => {
+                self.scratch.frames.last_mut().expect("an open list").seal.changed = true;
+                true
+            }
+        }
+    }
+
+    /// The statements a group frame staged become one statement of the
+    /// list below it, as the pass's `S::block` makes one of a rule's
+    /// results: one is itself, none an empty block, more a block over
+    /// them (it keeps its braces on rows, so no later walk splices it).
+    /// Cost: one step, and one move per statement.
+    fn close_group(&mut self, marks: Marks) {
+        let start = marks.staged as usize;
+        let len = index(self.scratch.staged.len() - start);
+        if len == 1 {
+            return;
+        }
+        self.done.moves += len as usize;
+        self.done.statements += 1;
+        let Replay { js, bir, scratch, .. } = &mut *self;
+        let list = js.list(bir, len, scratch.staged.drain(start..));
+        let block = js.explicit_block(bir, list);
+        self.scratch.staged.push(block);
     }
 
     /// The header of the literal an entry of `Scratch::literals` stands
@@ -1097,16 +1205,24 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     }
 
     /// The list a frame rebuilt, given back to the statement it was taken
-    /// from: a literal's body or one of its lists. Then the statement's next
-    /// literal or list is opened (`advance`). Cost: O(1), one write, then
-    /// `advance`.
-    fn give(&mut self, rebuilt: B::L) {
+    /// from: a literal's body or one of its lists, as a changed list
+    /// (`JsStmt::set_body_adopting`) when a rule of the seal replaced one
+    /// of its statements. Then the statement's next literal or list is
+    /// opened (`advance`). Cost: O(1), one write, then `advance`; for a
+    /// changed list one read per statement of it.
+    fn give(&mut self, rebuilt: B::L, changed: bool) {
         let held = self.scratch.held.last_mut().expect("a frame's statement");
         let slot = held.next - 1;
         if slot < held.literals {
             let entry = self.scratch.literals[(held.first + slot) as usize];
             let header = self.header(entry);
-            self.js.set_literal_body(self.bir, header, rebuilt);
+            if changed {
+                self.js.set_literal_body_adopting(self.bir, header, rebuilt);
+            } else {
+                self.js.set_literal_body(self.bir, header, rebuilt);
+            }
+        } else if changed {
+            self.js.set_body_adopting(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         } else {
             self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         }
@@ -1142,8 +1258,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                     self.enter_cases();
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
+                let mode = held.body_mode;
                 let list = self.js.body(self.bir, &mut held.statement, body);
-                self.open(Frame { list, at: 0, leave: ScopeId::NONE.0 });
+                self.open(list, 0, ScopeId::NONE.0, mode);
                 if self.globals.active {
                     // A catch variable covers its handler. The
                     // declarations of a list cover it; those of a block
@@ -1175,7 +1292,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// without one is not walked. Cost: one `Tables::add` per binder,
     /// `finish` for a range loop, one step per node the descent reads
     /// and one per literal found, one push.
-    fn statement(&mut self, mut statement: B::S) {
+    fn statement(&mut self, mut statement: B::S, literal_mode: Mode, body_mode: Mode) {
         let kind = self.js.stmt_kind(self.bir, &statement);
         let quiet = self.quiet != 0;
         match kind {
@@ -1240,9 +1357,15 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                         named += 1;
                     }
                     // Not named, and walked all the same where the
-                    // references to globals are decided.
-                    _ if active => found.push(UNNAMED | header.0),
-                    _ => {}
+                    // references to globals are decided. Outside a quiet
+                    // walk every literal has a closed row (THREE_TREES
+                    // 11.4, "T6r", corrections after the review of the
+                    // thirteenth turn, item 3).
+                    _ if active => {
+                        debug_assert!(quiet, "a function literal without a closed row outside a quiet walk");
+                        found.push(UNNAMED | header.0);
+                    }
+                    _ => debug_assert!(quiet, "a function literal without a closed row outside a quiet walk"),
                 }
                 false
             }
@@ -1277,7 +1400,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             // start them after the loop variable.
             self.globals.open_at(cover);
         }
-        self.scratch.held.push(Held { statement, kind, next: 0, first: index(first), literals, bodies });
+        self.scratch.held.push(Held { statement, kind, literal_mode, body_mode, next: 0, first: index(first), literals, bodies });
         self.advance();
     }
 
@@ -1392,8 +1515,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             self.name(self.bir.function_parameter(info.function, i));
         }
+        let mode = self.scratch.held.last().expect("a held statement").literal_mode;
         let list = self.js.literal_body(self.bir, header);
-        self.open(Frame { list, at: 0, leave: row });
+        self.open(list, 0, row, mode);
         if self.globals.active {
             self.enter_function(header, list);
         }
@@ -1410,8 +1534,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         if !self.globals.active {
             return false;
         }
+        let mode = self.scratch.held.last().expect("a held statement").literal_mode;
         let list = self.js.literal_body(self.bir, header);
-        self.open(Frame { list, at: 0, leave: QUIET });
+        self.open(list, 0, QUIET, mode);
         self.quiet += 1;
         self.enter_function(header, list);
         true
@@ -1554,7 +1679,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Open>(), 16);
         assert_eq!(std::mem::size_of::<Child>(), 12);
         assert_eq!(std::mem::size_of::<Place>(), 8);
-        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 12);
+        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 24);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
@@ -1736,6 +1861,80 @@ mod tests {
                 printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(),
                 printed.finishes.iter().map(|name| name.to_string()).collect(),
             )
+        }
+        /// `f()`: an expression with an effect.
+        fn call(&mut self, f: VarId) -> NodeId {
+            let callee = self.b.new_node(View::Var { var: f }, 0);
+            let info = self.b.js_info(crate::bir::JsPayload::Call(Default::default()));
+            self.b.new_node(View::JCall { callee, args: &[], info }, 0)
+        }
+        fn seq(&mut self, first: NodeId, second: NodeId) -> NodeId {
+            self.b.new_node(View::JSeq { first, second }, 0)
+        }
+        fn cond(&mut self, condition: NodeId, then_: NodeId, else_: NodeId) -> NodeId {
+            self.b.new_node(View::JCond { condition, then_, else_ }, 0)
+        }
+        fn var(&mut self, var: VarId) -> NodeId {
+            self.b.new_node(View::Var { var }, 0)
+        }
+        /// `{ statements }`: a block statement that stands in a list.
+        fn braces(&mut self, statements: &[NodeId]) -> NodeId {
+            self.b.new_node(View::SBlock { statements }, 1)
+        }
+        /// `[values]` as a block literal (a tuple).
+        fn tuple(&mut self, values: &[NodeId]) -> NodeId {
+            let info = self.b.js_info(crate::bir::JsPayload::Block(crate::lambda::lam_tag_info::TagInfo::Tuple));
+            self.b.new_node(View::JBlockLit { values, info }, crate::js_ir::op::MutableFlag::Immutable as u16)
+        }
+        /// The unit whose top-level statements are `statements`, as
+        /// JavaScript, twice: flattened by the pass of the backend in use
+        /// (the tree exported as built, then `apply_js_flatten_pass`) and
+        /// sealed by the replay's walk (the tree exported after `replay`).
+        /// The two texts are equal, and the sealed tree validates. Returns
+        /// the text, what the seal did and what the replay did.
+        fn sealed(mut self, statements: &[NodeId]) -> (String, seal::Sealed, Replayed) {
+            use crate::bir::bridge_j::{Imported, export_js};
+            let root = self.block(statements);
+            self.b.finish_bulk(root);
+            // The text, and the text after the passes that follow the
+            // flatten pass (`bir_passes_oracle`, what both sides of the
+            // gate run).
+            let print = |imported: &Imported, flatten: bool| {
+                let mut js = export_js(imported).expect("the tree exports");
+                if flatten {
+                    js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(js);
+                }
+                let text = crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false);
+                let js = crate::lambda::lam_compile::LambdaCompiler::new().bir_passes_oracle(js);
+                (text, crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false))
+            };
+            let imported = Imported::from_lowering(self.b, root, self.idents);
+            let expected = print(&imported, true);
+            let Imported { arena: mut b, idents, .. } = imported;
+            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+            let (mut scratch, mut printed) = (Scratch::default(), Printed::default());
+            let replayed = replay(&mut Rows::default(), &mut b, &mut Rows::stmt_from_node(root), &idents, &program, (&mut Tables::default(), &mut scratch), &mut printed);
+            b.validate(Some(root)).expect("the sealed tree is whole");
+            let sealed = scratch.seal.sealed;
+            let actual = print(&Imported::from_lowering(b, root, idents), false);
+            assert_eq!(actual.0, expected.0, "the seal against the flatten pass");
+            assert_eq!(actual.1, expected.1, "the seal against the flatten pass, after the passes that follow it");
+            (actual.0, sealed, replayed)
+        }
+        /// The unit whose top-level statements are `statements`, replayed
+        /// with nothing exported or printed (a tree too deep for the
+        /// recursive export and flatten pass of the backend in use): the
+        /// sealed tree validates. Returns the statements of the root list
+        /// after the walk, what the seal did and what the replay did.
+        fn sealed_deep(mut self, statements: &[NodeId]) -> (usize, seal::Sealed, Replayed) {
+            let root = self.block(statements);
+            self.b.finish_bulk(root);
+            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+            let (mut scratch, mut printed) = (Scratch::default(), Printed::default());
+            let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut scratch), &mut printed);
+            self.b.validate(Some(root)).expect("the sealed tree is whole");
+            let View::SBlock { statements } = self.b.view(root) else { panic!("the root list") };
+            (statements.len(), scratch.seal.sealed, replayed)
         }
         /// `let var = [reads]`.
         fn declare_read(&mut self, var: VarId, reads: &[VarId]) -> NodeId {
@@ -2901,31 +3100,40 @@ mod tests {
 
     #[test]
     fn ten_thousand_nested_lists_move_each_statement_once() {
-        // `{ v; { v; { v; ... } } }`, `depth` blocks deep, each a list of
-        // a statement and the next block: the walk keeps one frame an open
-        // list and one held block a level, takes each statement out of its
-        // list once and stages it once, whatever the depth (no recursion:
-        // a recursive walk would not return from 10,000 levels).
+        // `if (v) { v; if (v) { v; ... } }`, `depth` conditionals deep,
+        // each list a statement and the next conditional: the walk keeps
+        // one frame an open list and one held statement a level, takes
+        // each statement out of its list once and stages it once, whatever
+        // the depth (no recursion: a recursive walk would not return from
+        // 10,000 levels). The lists are those of conditionals, which stay
+        // lists: a block statement in a list is spliced into it by the
+        // seal (`the_seal_splices_ten_thousand_nested_blocks_into_one_list`).
+        let guarded = |u: &mut Unit, v: VarId, inner: Option<NodeId>| {
+            let value = u.read(&[v]);
+            let effect = u.effect(value);
+            let then_ = match inner {
+                Some(inner) => u.block(&[effect, inner]),
+                None => u.block(&[effect]),
+            };
+            let condition = u.var(v);
+            u.b.new_node(View::SIf { condition, then_, else_: None }, 0)
+        };
         let run = |depth: usize| {
             let mut u = Unit::new();
             let v = u.local("v");
-            let mut block: Option<NodeId> = None;
+            let mut nested: Option<NodeId> = None;
             for _ in 0..depth {
-                let value = u.read(&[v]);
-                let effect = u.effect(value);
-                block = Some(match block {
-                    Some(inner) => u.block(&[effect, inner]),
-                    None => u.block(&[effect]),
-                });
+                nested = Some(guarded(&mut u, v, nested));
             }
             let null = u.b.new_node(View::JNull, 0);
-            let statements = [u.declare(v, null), block.expect("a block")];
+            let statements = [u.declare(v, null), nested.expect("a conditional")];
             let (names, replayed) = u.names(&statements, &[]);
             assert_eq!(name(&names, v), Some("v"));
             replayed
         };
         let (small, large) = (run(1_000), run(10_000));
-        // A level: its statement and its block. One move a statement.
+        // A level: its statement and its conditional. One move a
+        // statement.
         assert_eq!(large.statements - small.statements, 2 * 9_000);
         assert_eq!((small.moves, large.moves), (small.statements, large.statements));
         // Every statement is in one list, and no list is walked twice: the
@@ -2934,13 +3142,12 @@ mod tests {
         // A warm walk as deep allocates nothing.
         let mut u = Unit::new();
         let v = u.local("v");
-        let mut block = u.block(&[]);
+        let value = u.read(&[v]);
+        let mut nested = u.effect(value);
         for _ in 0..10_000 {
-            let value = u.read(&[v]);
-            let effect = u.effect(value);
-            block = u.block(&[effect, block]);
+            nested = guarded(&mut u, v, Some(nested));
         }
-        let root = u.block(&[block]);
+        let root = u.block(&[nested]);
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
@@ -2950,8 +3157,425 @@ mod tests {
             assert_eq!(second, first);
         });
         assert_eq!(allocations.count_total, 0, "{allocations:?}");
-        // The effects, the blocks below the outermost (the empty one
-        // among them) and the outermost.
+        // The effects (the innermost among them) and the conditionals.
         assert_eq!((first.moves, first.statements), (20_001, 20_001));
+    }
+
+    // ---- The seal (THREE_TREES 11.4, "T6u: the seal") ----
+
+    /// The statements of a printed unit: the text without the three empty
+    /// lines before it and the comment that ends it.
+    fn statements_of(text: &str) -> &str {
+        let text = &text[..text.rfind("/*").expect("a printed unit")];
+        text.strip_prefix("\n\n\n").unwrap_or(text)
+    }
+
+    /// One form sealed (`Unit::sealed`: the text is the flatten pass's):
+    /// the statements printed, and what the seal did.
+    fn seal_of(build: impl FnOnce(&mut Unit) -> Vec<NodeId>) -> (String, seal::Sealed) {
+        let mut u = Unit::new();
+        let statements = build(&mut u);
+        let (text, sealed, replayed) = u.sealed(&statements);
+        assert_eq!(replayed.moves, replayed.statements);
+        assert_eq!(sealed.seal_dropped_literals, 0);
+        (statements_of(&text).to_string(), sealed)
+    }
+
+    /// What the seal did, in the order `(offered, [F1, F2, F3, F4, F5, F6,
+    /// F7 and F8], dropped, groups)`; no form but the one that says so
+    /// drops a function literal.
+    fn did(sealed: seal::Sealed) -> (usize, [usize; 7], usize, usize) {
+        let s = sealed;
+        (s.seal_offered, [s.seal_f1, s.seal_f2, s.seal_f3, s.seal_f4, s.seal_f5, s.seal_f6, s.seal_f78], s.seal_dropped, s.seal_groups)
+    }
+
+    fn one(b: &mut Bir) -> NodeId {
+        crate::bir::j::plain::int(b, 1)
+    }
+
+    #[test]
+    fn f1_a_sequence_used_for_its_effect_is_its_parts_in_the_list() {
+        // `(f(), g()), h();`: each part a statement of the list the
+        // sequence stood in, the nested sequence opened in its turn. Five
+        // statements offered: the sequence, its two parts, the two parts
+        // of the first.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
+            let (a, b, c) = (u.call(f), u.call(g), u.call(h));
+            let inner = u.seq(a, b);
+            let chain = u.seq(inner, c);
+            vec![u.effect(chain)]
+        });
+        assert_eq!(text, "f();\n\ng();\n\nh();\n\n");
+        assert_eq!(did(sealed), (5, [2, 0, 0, 0, 0, 0, 0], 0, 0));
+        // `f(), 1;`: a part with no effect is an empty block in the list
+        // (the pass's `S::exp`), which prints as the empty line after
+        // `f();`. It is not dropped: the pass maps the parts of F1 once.
+        let (text, sealed) = seal_of(|u| {
+            let f = u.local("f");
+            let a = u.call(f);
+            let one = one(&mut u.b);
+            let chain = u.seq(a, one);
+            vec![u.effect(chain)]
+        });
+        assert_eq!(text, "f();\n\n\n");
+        assert_eq!(did(sealed), (3, [1, 0, 0, 0, 0, 0, 0], 0, 0));
+        // `[f(), g()], h();`: a part that a rule makes several statements
+        // of is ONE statement of the list, a block that keeps its braces
+        // (the pass splices one level): the group frame.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
+            let (a, b, c) = (u.call(f), u.call(g), u.call(h));
+            let literal = u.tuple(&[a, b]);
+            let chain = u.seq(literal, c);
+            vec![u.effect(chain)]
+        });
+        assert_eq!(text, "f();\ng();\n\nh();\n\n");
+        assert_eq!(did(sealed), (5, [1, 1, 0, 0, 0, 0, 0], 0, 1));
+    }
+
+    #[test]
+    fn f2_a_block_literal_used_for_its_effect_is_its_elements() {
+        // `[f(), 1, g()];`: an element a statement, the one with no effect
+        // an empty block.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g) = (u.local("f"), u.local("g"));
+            let (a, b) = (u.call(f), u.call(g));
+            let one = one(&mut u.b);
+            let literal = u.tuple(&[a, one, b]);
+            vec![u.effect(literal)]
+        });
+        assert_eq!(text, "f();\n\n\ng();\n\n");
+        assert_eq!(did(sealed), (4, [0, 1, 0, 0, 0, 0, 0], 0, 0));
+        // `[1];`: nothing is left of the statement.
+        let (text, sealed) = seal_of(|u| {
+            let one = one(&mut u.b);
+            let literal = u.tuple(&[one]);
+            vec![u.effect(literal)]
+        });
+        assert_eq!(text, "");
+        assert_eq!(did(sealed), (1, [0, 1, 0, 0, 0, 0, 0], 1, 0));
+    }
+
+    #[test]
+    fn f3_a_conditional_used_for_its_effect_is_an_if_of_the_branches_with_an_effect() {
+        // `test ? yes : no;` by which of the three has an effect.
+        let shape = |yes: bool, no: bool, test: bool| {
+            let (text, sealed) = seal_of(|u| {
+                let (f, g, h, c, x) = (u.local("f"), u.local("g"), u.local("h"), u.local("c"), u.local("x"));
+                let condition = if test { u.call(h) } else { u.var(c) };
+                let then_ = if yes { u.call(f) } else { u.var(x) };
+                let else_ = if no { u.call(g) } else { u.var(x) };
+                let value = u.cond(condition, then_, else_);
+                vec![u.effect(value)]
+            });
+            (text, did(sealed))
+        };
+        let f3 = [0, 0, 1, 0, 0, 0, 0];
+        // Both branches: the `if`, then each branch offered in its list.
+        assert_eq!(shape(true, true, false), ("if (c) {\n  f();\n} else {\n  g();\n}\n\n".to_string(), (3, f3, 0, 0)));
+        assert_eq!(shape(true, false, false), ("if (c) {\n  f();\n}\n\n".to_string(), (2, f3, 0, 0)));
+        // Only the second: the test negated.
+        assert_eq!(shape(false, true, false), ("if (!c) {\n  g();\n}\n\n".to_string(), (2, f3, 0, 0)));
+        // Neither, and a test with an effect: the test is the statement.
+        assert_eq!(shape(false, false, true), ("h();\n\n".to_string(), (1, f3, 0, 0)));
+        // None of the three: nothing is left.
+        assert_eq!(shape(false, false, false), (String::new(), (1, f3, 1, 0)));
+    }
+
+    #[test]
+    fn f4_an_assignment_of_a_sequence_is_its_head_then_the_assignment() {
+        // `x = (f(), g());`. No unit of either corpus has the form (the
+        // lowering writes the head before the assignment where it builds
+        // one), eleven lowering tests do.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, x) = (u.local("f"), u.local("g"), u.local("x"));
+            let (a, b) = (u.call(f), u.call(g));
+            let value = u.seq(a, b);
+            let target = u.var(x);
+            let assignment = u.b.new_node(View::JBin { left: target, right: value }, crate::js_ir::BinOp::Eq as u16);
+            vec![u.effect(assignment)]
+        });
+        assert_eq!(text, "f();\n\nx = g();\n\n");
+        assert_eq!(did(sealed), (3, [0, 0, 0, 1, 0, 0, 0], 0, 0));
+    }
+
+    #[test]
+    fn f5_a_returned_conditional_is_an_if_of_returns() {
+        // `return c ? (d ? f() : g()) : h();`: the `return` of a branch is
+        // offered where the walk reaches the `if`'s list, so the nested
+        // conditional is opened too.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, h, c, d) = (u.local("f"), u.local("g"), u.local("h"), u.local("c"), u.local("d"));
+            let (a, b, e) = (u.call(f), u.call(g), u.call(h));
+            let (outer, inner) = (u.var(c), u.var(d));
+            let nested = u.cond(inner, a, b);
+            let value = u.cond(outer, nested, e);
+            vec![u.ret(value)]
+        });
+        assert_eq!(text, "if (c) {\n  if (d) {\n    return f();\n  } else {\n    return g();\n  }\n} else {\n  return h();\n}\n\n");
+        assert_eq!(did(sealed), (5, [0, 0, 0, 0, 2, 0, 0], 0, 0));
+    }
+
+    #[test]
+    fn f6_a_returned_sequence_is_its_heads_then_the_return() {
+        // `return ((f(), 1), g()), h();`: the heads are mapped twice by
+        // the pass, so the head with no effect is dropped, not kept as an
+        // empty block as F1 alone keeps it.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
+            let (a, b, c) = (u.call(f), u.call(g), u.call(h));
+            let one = one(&mut u.b);
+            let heads = u.seq(a, one);
+            let heads = u.seq(heads, b);
+            let value = u.seq(heads, c);
+            vec![u.ret(value)]
+        });
+        assert_eq!(text, "f();\n\ng();\n\nreturn h();\n\n");
+        assert_eq!(did(sealed), (6, [2, 0, 0, 0, 0, 1, 0], 1, 0));
+    }
+
+    #[test]
+    fn f7_and_f8_a_block_in_a_list_is_its_statements_in_the_list() {
+        // `{ f(); } { {} { g(); h(); } }`: a block of one statement (F7,
+        // which no lowering test and no unit of either corpus builds: the
+        // lowering makes a block statement only of more than one), an
+        // empty block and blocks of several (F8), nested.
+        let (text, sealed) = seal_of(|u| {
+            let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
+            let (a, b, c) = (u.call(f), u.call(g), u.call(h));
+            let (a, b, c) = (u.effect(a), u.effect(b), u.effect(c));
+            let one = u.braces(&[a]);
+            let empty = u.braces(&[]);
+            let inner = u.braces(&[b, c]);
+            let outer = u.braces(&[empty, inner]);
+            vec![one, outer]
+        });
+        assert_eq!(text, "f();\n\ng();\n\nh();\n\n");
+        assert_eq!(did(sealed), (7, [0, 0, 0, 0, 0, 0, 4], 0, 0));
+    }
+
+    #[test]
+    fn the_heads_of_a_returned_sequence_are_sealed_with_their_tests_entered() {
+        // `((() => { f(), g() })()) ? f() : g()`, alone and as the head of
+        // a returned sequence. Alone, the pass does not map the test of
+        // the `if` it writes: the literal's body keeps its sequence. As a
+        // head of F6 the result is mapped a second time, which enters the
+        // test: the body is two statements (`Mode::Entered`).
+        let form = |returned: bool| {
+            seal_of(|u| {
+                let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
+                let header = u.header(None, 0);
+                open(&mut u.b);
+                let (a, b) = (u.call(f), u.call(g));
+                let both = u.seq(a, b);
+                let body = u.effect(both);
+                let (literal, _) = u.function(header, &[body]);
+                let info = u.b.js_info(crate::bir::JsPayload::Call(Default::default()));
+                let test = u.b.new_node(View::JCall { callee: literal, args: &[], info }, 0);
+                let (yes, no) = (u.call(f), u.call(g));
+                let value = u.cond(test, yes, no);
+                if returned {
+                    let last = u.call(h);
+                    let value = u.seq(value, last);
+                    vec![u.ret(value)]
+                } else {
+                    vec![u.effect(value)]
+                }
+            })
+        };
+        let (text, sealed) = form(false);
+        assert_eq!(text, "if ((() => f(), g())()) {\n  f();\n} else {\n  g();\n}\n\n");
+        assert_eq!(did(sealed), (4, [0, 0, 1, 0, 0, 0, 0], 0, 0));
+        let (text, sealed) = form(true);
+        assert_eq!(text, "if ((() => {\n    f();\n    g();\n  })()) {\n  f();\n} else {\n  g();\n}\n\nreturn h();\n\n");
+        assert_eq!(did(sealed), (8, [1, 0, 1, 0, 0, 1, 0], 0, 0));
+    }
+
+    #[test]
+    fn a_function_literal_in_a_branch_the_seal_drops_is_not_entered() {
+        // `function F() { c ? (() => [y]) : f(); }`: F3 keeps the branch
+        // with an effect and drops the literal. The flatten pass drops it
+        // too, and the text is the pass's. The literal's row was closed
+        // while the unit was built, so `y` stays in the free list of `F`
+        // (three entries where the pass, on the flattened program, finds
+        // `c` and `f`): `F` reserves a name its body no longer reads.
+        let mut u = Unit::new();
+        let (y, c, f, big) = (u.local("y"), u.local("c"), u.local("f"), u.local("F"));
+        let (dy, dc, df) = (u.declare_read(y, &[]), u.declare_read(c, &[]), u.declare_read(f, &[]));
+        let outer = u.header(None, 0);
+        open(&mut u.b);
+        let inner = u.header(None, 0);
+        open(&mut u.b);
+        let read = u.read(&[y]);
+        let result = u.ret(read);
+        let (literal, _) = u.function(inner, &[result]);
+        let (test, call) = (u.var(c), u.call(f));
+        let value = u.cond(test, literal, call);
+        let statement = u.effect(value);
+        let (function, scope) = u.function(outer, &[statement]);
+        assert_eq!(u.free(scope).len(), 3);
+        let declare = u.declare(big, function);
+        let (text, sealed, replayed) = u.sealed(&[dy, dc, df, declare]);
+        assert!(text.contains("function F() {\n  if (!c) {\n    f();\n  }\n}\n"), "{text}");
+        assert_eq!(did(sealed), (6, [0, 0, 1, 0, 0, 0, 0], 0, 0));
+        // The counter check mode reports for the form.
+        assert_eq!(sealed.seal_dropped_literals, 1);
+        // One row read (that of `F`), its three free entries and its
+        // binder reserved; the row of the dropped literal is never read,
+        // and no reference is left unnamed.
+        assert_eq!((replayed.scopes, replayed.reserved, replayed.unnamed_references), (1, 4, 0));
+    }
+
+    #[test]
+    fn the_seal_offers_each_statement_once_at_any_width_and_depth() {
+        // `(((f(), f()), f()), ...);`, `count` calls in one statement: F1
+        // opens a sequence once and offers each part once, so `2 * count -
+        // 1` statements are offered (the sequences and the calls) and the
+        // work stack is never deeper than the chain. A body that offered a
+        // statement twice would read twice the number.
+        let chain = |count: usize| {
+            let (listed, sealed, replayed) = {
+                let mut u = Unit::new();
+                let f = u.local("f");
+                let mut value = u.call(f);
+                for _ in 1..count {
+                    let next = u.call(f);
+                    value = u.seq(value, next);
+                }
+                let statement = u.effect(value);
+                u.sealed_deep(&[statement])
+            };
+            assert_eq!((listed, replayed.statements, replayed.moves), (count, count, count));
+            (sealed.seal_offered, sealed.seal_f1, replayed.steps())
+        };
+        let (small, large) = (chain(1_000), chain(10_000));
+        assert_eq!((small.0, small.1), (2 * 1_000 - 1, 1_000 - 1));
+        assert_eq!((large.0, large.1), (2 * 10_000 - 1, 10_000 - 1));
+        assert!(small.2 >= 1_000 && large.2 <= 11 * small.2, "{small:?} {large:?}");
+        assert!(small.0 >= 1_000 && large.0 <= 11 * small.0, "{small:?} {large:?}");
+    }
+
+    #[test]
+    fn the_seal_splices_ten_thousand_nested_blocks_into_one_list() {
+        // `{ f(); { f(); { ... } } }`, `depth` blocks deep: every
+        // statement ends in the one list, each block is opened once (F8)
+        // and each statement offered once; no recursion.
+        let nested = |depth: usize| {
+            let mut u = Unit::new();
+            let f = u.local("f");
+            let call = u.call(f);
+            let mut block = u.effect(call);
+            for _ in 0..depth {
+                let call = u.call(f);
+                let effect = u.effect(call);
+                block = u.braces(&[effect, block]);
+            }
+            let (listed, sealed, replayed) = u.sealed_deep(&[block]);
+            assert_eq!((listed, replayed.statements, replayed.moves), (depth + 1, depth + 1, depth + 1));
+            (sealed.seal_offered, sealed.seal_f78, replayed.steps())
+        };
+        let (small, large) = (nested(1_000), nested(10_000));
+        assert_eq!((small.0, small.1), (2 * 1_000 + 1, 1_000));
+        assert_eq!((large.0, large.1), (2 * 10_000 + 1, 10_000));
+        assert!(small.2 >= 1_000 && large.2 <= 11 * small.2, "{small:?} {large:?}");
+    }
+    /// The branch of `c ? branch : h()` in four statements: 0 used for its
+    /// effect, 1 as the head of a returned sequence (`Mode::Entered`,
+    /// where the pass splices too), 2 returned, 3 returned after a head.
+    #[test]
+    fn a_branch_a_rule_rewrites_prints_as_the_pass_prints_it() {
+        // The lists of the `if` F3 and F5 write. The pass puts what a
+        // rule makes of a branch into the list as ONE block statement
+        // (`j.stmt_list(&ifso)`, `j.stmt_list(&[c])`); the seal seals the
+        // list like any other, so the parts are statements of the list
+        // itself. The printer writes a block in a list without braces,
+        // and no pass after the flatten pass reads the difference: each
+        // shape of a branch, in each of four statements, prints the same
+        // on both sides, as sealed and after the passes that follow
+        // (`Unit::sealed`, both judges). THREE_TREES 11.4, "T6u: the
+        // seal", decision 20.
+        type Build = fn(&mut Unit, [VarId; 7]) -> NodeId;
+        let branches: [(&str, Build, [&str; 4]); 9] = [
+            ("seq", |u, v| { let (a, b) = (u.call(v[0]), u.call(v[1])); u.seq(a, b) },
+                ["if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  f();\n  return g();\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  f();\n  return g();\n} else {\n  return h();\n}\n\n"]),
+            ("seq trivial", |u, v| { let a = u.call(v[0]); let one = one(&mut u.b); u.seq(a, one) },
+                ["if (c) {\n  f();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  f();\n  return 1;\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  f();\n  return 1;\n} else {\n  return h();\n}\n\n"]),
+            ("seq trivial mid", |u, v| { let (a, b) = (u.call(v[0]), u.call(v[1])); let one = one(&mut u.b); let s = u.seq(a, one); u.seq(s, b) },
+                ["if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  f();\n  return g();\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  f();\n  return g();\n} else {\n  return h();\n}\n\n"]),
+            ("lit trivial first", |u, v| { let a = u.call(v[0]); let one = one(&mut u.b); u.tuple(&[one, a]) },
+                ["if (c) {\n  f();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  return [\n    1,\n    f()\n  ];\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  return [\n    1,\n    f()\n  ];\n} else {\n  return h();\n}\n\n"]),
+            ("lit two", |u, v| { let (a, b) = (u.call(v[0]), u.call(v[1])); u.tuple(&[a, b]) },
+                ["if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n  g();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  return [\n    f(),\n    g()\n  ];\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  return [\n    f(),\n    g()\n  ];\n} else {\n  return h();\n}\n\n"]),
+            ("assign seq", |u, v| { let (a, b) = (u.call(v[0]), u.call(v[1])); let value = u.seq(a, b); let target = u.var(v[5]); u.b.new_node(View::JBin { left: target, right: value }, crate::js_ir::BinOp::Eq as u16) },
+                ["if (c) {\n  f();\n  x = g();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n  x = g();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  return x = (f(), g());\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  return x = (f(), g());\n} else {\n  return h();\n}\n\n"]),
+            ("cond", |u, v| { let (a, b, d) = (u.call(v[0]), u.call(v[1]), u.var(v[4])); u.cond(d, a, b) },
+                ["if (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n} else {\n  h();\n}\n\n", "if (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  if (d) {\n    return f();\n  } else {\n    return g();\n  }\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  if (d) {\n    return f();\n  } else {\n    return g();\n  }\n} else {\n  return h();\n}\n\n"]),
+            ("seq of lit", |u, v| { let (a, b, c) = (u.call(v[0]), u.call(v[1]), u.call(v[6])); let l = u.tuple(&[a, b]); u.seq(l, c) },
+                ["if (c) {\n  f();\n  g();\n  k();\n} else {\n  h();\n}\n\n", "if (c) {\n  f();\n  g();\n  k();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  f();\n  g();\n  return k();\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  f();\n  g();\n  return k();\n} else {\n  return h();\n}\n\n"]),
+            ("seq of cond", |u, v| { let (a, b, c, d) = (u.call(v[0]), u.call(v[1]), u.call(v[6]), u.var(v[4])); let k = u.cond(d, a, b); u.seq(k, c) },
+                ["if (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n  k();\n} else {\n  h();\n}\n\n", "if (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n  k();\n} else {\n  h();\n}\n\nreturn k();\n\n", "if (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n  return k();\n} else {\n  return h();\n}\n\n", "k();\n\nif (c) {\n  if (d) {\n    f();\n  } else {\n    g();\n  }\n  return k();\n} else {\n  return h();\n}\n\n"]),
+        ];
+        for (name, build, expected) in branches {
+            for (form, expected) in expected.into_iter().enumerate() {
+                let (text, _) = seal_of(|u| {
+                    let v = [u.local("f"), u.local("g"), u.local("h"), u.local("c"), u.local("d"), u.local("x"), u.local("k")];
+                    let branch = build(u, v);
+                    let (test, other) = (u.var(v[3]), u.call(v[2]));
+                    let value = u.cond(test, branch, other);
+                    match form {
+                        0 => vec![u.effect(value)],
+                        1 => {
+                            let last = u.call(v[6]);
+                            let value = u.seq(value, last);
+                            vec![u.ret(value)]
+                        }
+                        2 => vec![u.ret(value)],
+                        _ => {
+                            let first = u.call(v[6]);
+                            let value = u.seq(first, value);
+                            vec![u.ret(value)]
+                        }
+                    }
+                });
+                assert_eq!(text, expected, "{name}, statement {form}");
+            }
+        }
+    }
+    /// The statement a rule writes for a located conditional has the
+    /// conditional's location: the `if` of F3 and of F5, and the test
+    /// that is left alone when neither branch of an F3 has an effect.
+    #[test]
+    fn the_statement_written_for_a_located_conditional_has_its_location() {
+        use crate::bir::NodeFlags;
+        use crate::bir::lower::js::Js;
+        let mut locations = crate::lambda::LamLocTable::located(Default::default());
+        let loc = locations.intern(crate::location::Location::new(Default::default(), 4, 12));
+        for (form, kind) in [(0, crate::bir::Op::SIf), (1, crate::bir::Op::SIf), (2, crate::bir::Op::SExp)] {
+            for located in [true, false] {
+                let mut u = Unit::new();
+                let (f, g, c, x) = (u.local("f"), u.local("g"), u.local("c"), u.local("x"));
+                let (yes, no, test) = match form {
+                    2 => (u.var(x), u.var(x), u.call(c)),
+                    _ => (u.call(f), u.call(g), u.var(c)),
+                };
+                let value = u.cond(test, yes, no);
+                if located {
+                    let mut value = Rows::from_node(value);
+                    Rows::default().locate(&mut u.b, &mut value, loc);
+                }
+                let statement = if form == 1 { u.ret(value) } else { u.effect(value) };
+                let root = u.block(&[statement]);
+                u.b.finish_bulk(root);
+                let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+                replay(&mut Rows::default(), &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut Printed::default());
+                u.b.validate(Some(root)).expect("the sealed tree is whole");
+                let View::SBlock { statements } = u.b.view(root) else { panic!("the root list") };
+                let written = statements[0];
+                assert_eq!(u.b.node(written).op(), kind);
+                assert_eq!(u.b.node(written).flags().contains(NodeFlags::JS_LOC_PRESENT), located);
+                assert_eq!(u.b.cold(written).map(|cold| cold.loc), located.then_some(loc));
+            }
+        }
     }
 }
