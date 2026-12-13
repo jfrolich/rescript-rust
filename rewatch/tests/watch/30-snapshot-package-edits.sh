@@ -11,17 +11,21 @@ case "$REWATCH_EXECUTABLE" in
     ;;
 esac
 work=$(mktemp -d)
-mkdir -p "$work/project/src" "$work/project/node_modules/@rescript"
-cd "$work/project"
-cat > rescript.json <<'JSON'
-{"name":"snapshot-watch-test","sources":["src"],"dependencies":["@rescript/belt"],"package-specs":{"module":"esmodule","in-source":true},"suffix":".mjs"}
-JSON
-ln -s node_modules/@rescript/runtime runtime-link
 pid=''
 trap 'status=$?; if [[ $status != 0 ]]; then tail -n 100 "$work/"*.log; fi; if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
 for package in belt runtime touch; do
   for mode in snapshot off; do
     if [[ $package == touch && $mode == off ]]; then continue; fi
+    # Each round gets a project of its own. Rewriting the previous round's
+    # files just before the watcher starts lets macOS FSEvents fold this
+    # round's edit into the rewrite's event, which predates the watcher's
+    # event stream, so the watcher never sees the edit.
+    mkdir -p "$work/$package-$mode-project/src" "$work/$package-$mode-project/node_modules/@rescript"
+    cd "$work/$package-$mode-project"
+    cat > rescript.json <<'JSON'
+{"name":"snapshot-watch-test","sources":["src"],"dependencies":["@rescript/belt"],"package-specs":{"module":"esmodule","in-source":true},"suffix":".mjs"}
+JSON
+    ln -s node_modules/@rescript/runtime runtime-link
     for name in belt runtime; do
       target="node_modules/@rescript/$name"
       mkdir -p "$target"

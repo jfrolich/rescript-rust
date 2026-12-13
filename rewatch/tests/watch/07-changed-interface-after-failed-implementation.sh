@@ -77,9 +77,11 @@ cp "$compiler_log" failed.compiler.log
 
 # Keep timestamp-based freshness from masking a lost dirty bit. Both watcher
 # implementations must remember that Consumer was blocked by Provider's failed
-# implementation when the next rebuild reconstructs the build state.
-test -f lib/rescript/Consumer.cmt
-node -e 'const fs = require("fs"); const future = new Date(Date.now() + 60000); fs.utimesSync("lib/rescript/Consumer.cmt", future, future)'
+# implementation when the next rebuild reconstructs the build state. Only the
+# OCaml implementation writes typed artifacts; in-process builds keep none.
+if [ -f lib/rescript/Consumer.cmt ]; then
+  node -e 'const fs = require("fs"); const future = new Date(Date.now() + 60000); fs.utimesSync("lib/rescript/Consumer.cmt", future, future)'
+fi
 
 # An atomic replacement makes the watcher reinitialize its build state. The
 # blocked dependent must remain dirty through that full rebuild as well.
