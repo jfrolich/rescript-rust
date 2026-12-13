@@ -101,7 +101,7 @@ pub mod scope;
 // from the module it completes (CHECKER_REWRITE.md, "R5a as designed").
 #[allow(dead_code, unused_variables)]
 pub(crate) mod decl;
-#[allow(dead_code, unused_variables)]
+#[allow(dead_code)]
 pub(crate) mod walk;
 
 // The old environment's report of its bindings, opens and lookups, for the
