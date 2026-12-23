@@ -2864,7 +2864,7 @@ interface, revisited".)
 | T6a | `Row`, `J`, `Kind`, the table, leaves, operators, calls, members, with their flags | `emit/builder.rs`, `emit/builder_tests.rs` | - | T6k | 450 |
 | T6b | `S`, `List`, the staging stack; expression, `return`, `throw`, declaration, `if`, block, `while`, `break`, `continue`, `debugger`, in the form the rules read | the same two | T6a | T6c, T6k | 300 |
 | T6c (done, see "T6c: the shaped literals") | Shaped literals: array, object, block with `Shape`, optional, spread, `await`, template, tagged template, JSON, flat call, record rest; `throw` of an exception block | `emit/builder_shape.rs` | T6a | T6b, T6k | 600 |
-| T6d | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `Cargo.toml` uses `oxc_semantic` | T6b, T6c | T6g | 600 |
+| T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
 | T6e | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs` | T6d | T6g to T6j | 600 |
 | T6f | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
@@ -5120,9 +5120,9 @@ implementation keeps in a table indexed by it.
    mark is taken through `&self`, a reserved slot needs a placeholder of
    the handle type, and the builder has no use for it: it moves the
    callee into the element and the operands off its stack. The builder
-   has no JSX element: T6d owes the body (`emit/builder_program.rs`),
+   had no JSX element then: T6d built it (`emit/builder_jsx.rs`),
    which takes the callee as a handle beside the mark and moves nothing
-   twice. Costs one step and one per operand, the callee counted; the
+   twice (built in T6d: `Builder::jsx`, `emit/builder_jsx.rs`). Costs one step and one per operand, the callee counted; the
    test on rows reads 1,003 and 10,003 at 1,000 and 10,000 children.
    Probe site: `jsx.rs::compile_jsx` (commit cca7635c3 of the probe).
 
@@ -6209,7 +6209,7 @@ at. After pull request 402:
 | --- | --- | --- | --- |
 | `JsStmt::return_calls` | one read a conditional, a sequence and an end, on `Rows::work`; no allocation once the stack has the depth | the same reads; the stack's storage is kept (`recycle`); no allocation on a second walk as deep | `close::decide`, the `Return` arm (step 1) |
 | `Js::references` | one read a node outside literals, on `Rows::work` | one read a node, a node of a print form without a row counted; kept storage | `Log::adopt` (step 2, gap 2) |
-| `Js::jsx_head` | O(1): the owner and two comparisons | none: the builder has no owner column and no JSX element before T6v and T6d. T6v writes the fact beside the owner where the element is built | `Log::unprinted` (step 3, gap 4) |
+| `Js::jsx_head` | O(1): the owner and two comparisons | none: the builder has no owner column and no JSX element before T6d. T6v writes the fact beside the owner where the element is built | `Log::unprinted` (step 3, gap 4) |
 
 Each has a test on each side that has a body, at 1,000 and 10,000 with
 the step relation and an allocation count of zero for a second walk.
@@ -6358,8 +6358,8 @@ target is no reference) and its `aux` as a `ForRange`'s. The builder
 has a constructor for the declaration only: the loops, the `try`, the
 `switch` and the rest declaration are T6d's, and each writes the row
 these readers read. So the builder's tests of `binder` and `range_of`
-build those rows by hand: they show what the reader reads, not that a
-constructor writes it. `bodies`, `take_body` and `set_body` are tested
+built those rows by hand; since T6d the constructors write them, and the
+tests read those. `bodies`, `take_body` and `set_body` are tested
 on the three compound statements the builder constructs (a block, an
 `if`, a `while`, labelled or not) and panic on a statement no
 constructor makes, as `substitute` does.
@@ -6713,8 +6713,8 @@ nested blocks, the statements grow by two a level, `moves` equals
 - `Js::jsx_head` on the builder. `State:` owed to T6v, unchanged.
 - `jsx_element` on the builder, with the loops, `try`, `switch` and
   rest constructors the builder's readers of this turn were tested
-  against by rows built by hand (decision 13). `State:` owed to T6d,
-  unchanged.
+  against by rows built by hand (decision 13). `State:` built in T6d; no
+  hand-built row of them is left in a test.
 - The copy of a function literal on the builder and a substitution
   that enters one (decision 16), the form of a compound statement's
   list (decision 15), and a labelled `while` in the builder's
@@ -7155,7 +7155,7 @@ appended again, on the builder a move each way).
   slot, the copy of a literal, a substitution that enters one, a
   labelled `while` in `S::value`). `State:` owed to T6v, unchanged.
 - `Js::jsx_head` on the builder (T6v) and `jsx_element` on the builder
-  (T6d). `State:` unchanged.
+  (T6d). `State:` the first unchanged, the second built in T6d.
 - The external-shadow decision after the tail-call pass. `State:` owed
   to T4g, unchanged, with its two tests against the order 1, 3, 4, 5,
   2, 6.
@@ -7455,7 +7455,7 @@ the order 1, 3, 4, 5, 2, 6; it changes nothing in `Globals`.
 - Item 4 of the eleventh turn's corrections (the record rest).
   `State:` owed to T4d, unchanged.
 - `Js::jsx_head` on the builder. `State:` owed to T6v, unchanged.
-  `jsx_element` on the builder. `State:` owed to T6d, unchanged.
+  `jsx_element` on the builder. `State:` built in T6d (`Builder::jsx`).
 - The external-shadow decision after the tail-call pass. `State:` owed
   to T4g, with its two tests rewritten against the order 1, 3, 4, 5,
   2, 6 (the paragraph above).
@@ -8149,30 +8149,32 @@ node kept, and `Js::refill` is the constructor again with that id.
 
 #### T6d: statements, functions, JSX and the program
 
-Status: design; the build follows in the same pull request, for tests only:
-`emit/builder_program.rs` (statements, functions, raw JavaScript, JSX) and
-`emit/builder_file.rs` (the program and its text).
+Status: built, compiled for tests only until T6f:
+`emit/builder_program.rs` (statements, functions, raw JavaScript, imported
+values), `emit/builder_jsx.rs` (JSX) and `emit/builder_file.rs` (the program
+and its text). Where the build differs from the design as first written, this
+section says what the code does.
 
 **The functions.** All are of `Builder`. A constructor writes one node and
 one row and counts one step; "per" says what it counts beside that.
 
 | Function | Row: kind, `aux`, `payload` | Per |
 | --- | --- | --- |
-| `for_range(label, variable, Range { init, end, direction, finish }, body)` | `ForRange`, the kind of the bound, the variable; and a row for the loop's test: `Bin`, 0, `finish` (decision 1) | statement of the body |
-| `for_range_existing(label, target, range, body)` | `ForRangeExisting`, the kind of the bound, the target's variable plus one (0 for a name the unit does not bind); the row of the test | the same |
+| `for_range(label, variable, init, Bound { end, direction, finish }, body)` | `ForRange`, the kind of the bound, the variable; and a row for the loop's test: `Bin`, 0, `finish` (decision 1) | statement of the body |
+| `for_range_existing(label, target, bound, body)` | `ForRangeExisting`, the kind of the bound, the target's variable plus one (0 for a name the unit does not bind); the row of the test | the same |
 | `for_of(label, variable, iterable, body, awaited)` | `ForOf` or `ForAwaitOf`, 0, the variable | the same |
-| `switch(scrutinee, cases, actions, header, string)` | `Switch`, the string bit, `header` | case |
+| `switch(scrutinee, cases, actions, header, string)`, a case `Case { test, breaks }` | `Switch`, the string bit, `header` | case |
 | `try_(body, handler, finaliser)` | `Try`, 0, the exception variable plus one (0 without a handler) | statement of the lists |
 | `rest(variable, kind, fields, value)` | `Rest`, `aux` as `declare`, the variable | field |
 | `function(header, parameters, form, directive, body)` | `Fun`, `form` (`fun::{METHOD, ASYNC, RETURN_UNIT, DIRECTIVE}`), `header`: the key of the scope row and of the body's list | parameter |
-| `qualified(variable, kind, member, import)` | `Qualified`, 0, `import` | byte of the name |
+| `qualified(variable, module, member, import)` | `Qualified`, 0, `import` | byte of the name |
 | `raw(text, id, statement)` | `Raw`, the statement bit, the index of its `Raw` | byte of the text, which is classified by a parse |
-| `jsx(callee, mark, header, names, info)` | `Jsx`, `jsx::{CHILDREN, PRESERVE, FRAGMENT}`, `info` | operand, byte of the names |
+| `jsx(callee, mark, Element, keys, text, info)` | `Jsx`, `jsx::{CHILDREN, PRESERVE, FRAGMENT}`, `info` | operand, byte of the names |
 | `string(text, id)` (T6a, changed) | `Str`, 0, `id`: what J-E1, J-E2 and J-M12 read | byte |
 | `while_`, `break_`, `continue_` (T6b, changed) | unchanged; the label is an id (decision 2) | - |
 | `take_value(statement)`, `locate`, `locate_statement`, `finish_of`, `rest_fields` | readers and small edits | `rest_fields`: field |
 | `write_label`, `write_arrow`, `write_method`, `write_declaration`, `write_element` | print forms, called by the seal with its decision (decision 4) | statement or operand moved |
-| `program(body, format, imports, exports)`, `scoping(names)`, `print(..)` | - | import, export, statement, variable, byte |
+| `program(body, File)`, `scoping(names)`, `print(body, File, names, source_map)` | - | import, export, statement, variable, byte |
 
 `PURE` to `DUPLICABLE` are those of `bir/j/facts.rs`: all five for a
 `Qualified`, none for `Raw` and `Jsx`, those of a literal for a `Fun`. A
@@ -8189,7 +8191,8 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    otherwise. `finish_of` gives it to the replay when the bound is cached. A
    variable that is not used costs its entry in the name table. A first value
    that is a sequence, with a bound that is not cached, is refused: OCaml
-   prints `let i = a, b`, which declares `b`.
+   prints `let i = a, b`, which declares `b`. So is a loop over an existing
+   variable whose target is no identifier.
 2. *A label is an id until the unit is sealed.* `LabelIdentifier::node_id`
    holds the id (a label has no row, as the property of an optional field has
    none), and `write_label` writes the text the seal gives for it. Loops,
@@ -8214,7 +8217,7 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    nodes for the function forms are written here, by functions that are
    given the decision, because they move what the constructor wrote (the
    parameters, the directive). The marks for the seal: `form` in the row of a
-   `Fun`; the kind of a statement; `flag::JSX`; `Raw::omitted`.
+   `Fun`; the kind of a statement; `flag::JSX`; `is_omitted_raw`.
 5. *A method's `this`* is the first parameter: `function` writes the others,
    and `write_method` and `write_declaration` write `let self = this;` when
    the seal says the body uses it (known when the names are).
@@ -8224,18 +8227,25 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    statement, an arrow's body or an operand. That is said by who puts it
    there (`exp`, `write_arrow`; `take_value` takes it back), not read from a
    parent. It is never indented: OCaml writes the text as it is. The
-   placeholder cannot be chosen after the names, as today, so its prefix is
-   an identifier no ReScript name is converted to; an occurrence elsewhere
-   gives the file up, as today.
+   placeholder cannot be chosen after the names, as today, so it starts with
+   the bell (`raw::MARK`), which is in no name and which `oxc_codegen` escapes
+   in a string (it leaves most control characters as they are). A piece that
+   was dropped may be missing from the text. A raw statement that is only a
+   comment, at the start of a file, stands before the imports, as OCaml
+   prints it; today's emitter now does that too (`emit::program`).
 7. *A clause's `break`* is a statement without a row at the end of the case,
    and `take_body` and `set_body` leave it there: the lowering's list does
    not hold it (`ClauseMeta::should_break`).
 8. *A form that only a later operand makes impossible* (decision 1's
-   sequence) cannot be refused by `substitute`, which returns a count. It is
-   kept in `Builder::refused`, the first one, and `print` gives the unit up.
+   sequence) cannot be refused by `substitute`, which returns a count, and a
+   later operand can make it possible again. `Builder::commas` counts the
+   loops that have it, up and down, and `print` gives the unit up while it is
+   not zero: the result does not depend on the order of the build.
 9. *Names.* `scoping` makes one symbol and one reference per variable, in
    order, so an import, a binder, a reference and an export print the name of
    their variable.
+10. *A nullish test of an imported value* compares module and member
+   (`is_same_import`), not the import's id: two ids can name one value.
 
 **What moves out of `walk.rs`, `build.rs` and `program.rs`** to the
 constructors: `finish_binding`, `range_supported`, `switch_tag_supported`,
@@ -8249,6 +8259,34 @@ source map tokens, raw text) is shared, not copied. The seal's (T6e):
 `return_undefined`, `omitted_expression`, `else_omitted`, `else_if`,
 `tail_effect`, `arrow_function_body`'s caller, `chain_children`, and the levels
 of `Build::with_indent`.
+
+**How it is tested.** Every file `emit::program::emit` writes in a unit test
+is built by the builder too and compared, text and source map
+(`builder_file_tests.rs`), and so are the 1,165 files of `tests/tests` and the
+runtime where today's emitter does not give up. `builder_program_tests.rs`
+builds each form directly and through `substitute` and compares text, row and
+readers; `bir/j/rows_stmt_tests.rs` (`both`) compares rows and readers with
+those of rows.
+
+**Found for later slices.**
+
+- *T6e.* The driver `Walk` of `builder_file_tests.rs` takes the seal's
+  decisions, in the order the seal can take them: it is what the seal's
+  output is compared with. A dropped statement is left out before `list`;
+  `is_omitted_raw` says which raw literals are. A function under an identity
+  `Some` that is an arrow's body gets its parentheses from `write_arrow`.
+- *T6f.* `print` allocates its table of seen raw pieces and the name table,
+  once a unit. A directive and a raw text are parsed, and the parser and
+  codegen recurse on the nesting of the text, as for JSON (T6c, decision 7).
+  The comparison in `emit::program::emit` goes when the builder is the path.
+  The bell in a template beside a dropped raw piece of the same number would
+  be read as its place: `Build` has the same limit with its prefix.
+- *T6g.* A string literal's payload is the id of its text.
+- *T6v.* `for_range` takes a variable for the bound, always; the replay names
+  the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
+  `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.
+  `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
+  `locate_statement` take one and refuse what has no token.
 
 ### 11.5 Worker prompt for T4b
 
