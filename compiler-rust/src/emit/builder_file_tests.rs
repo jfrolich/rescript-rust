@@ -139,11 +139,19 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     fn bin(&mut self, op: BinOp, l: Expr, r: Expr) -> Result<J<'a>> {
         if let Some(target) = walk::nullish_target(self.a, op, l, r)? {
-            if !matches!(self.a.ek(target), ExprKind::Var(_) | ExprKind::Qualified(_)) {
+            let kept = self.expr(target, 3)?;
+            if !matches!(kept.row.kind, Kind::Var | Kind::Qualified) {
                 // Two uses of one node, which the lowering does not make.
-                let value = self.expr(target, 3)?;
-                return Ok(self.b.is_nullish(value));
+                return Ok(self.b.is_nullish(kept));
             }
+            // The spans of the two tests go with them.
+            let spans = self.spans.take();
+            let dropped = self.expr(target, 3)?;
+            self.spans = spans;
+            let (null, undefined) = (self.b.null(), self.b.undefined(false));
+            let left = self.b.bin(BinOp::EqEqEq, kept, null)?;
+            let right = self.b.bin(BinOp::EqEqEq, dropped, undefined)?;
+            return self.b.bin(op, left, right);
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor) {
             // The seal's flat chain.
             let mut pending = vec![r, l];
@@ -797,4 +805,84 @@ pub(in crate::emit) fn compare(
     let actual = built(program, resolver, directives, options, source_map);
     assert_eq!(actual.as_ref(), Ok(expected), "the builder's file is not today's");
     COMPARED.set(COMPARED.get() + 1);
+}
+
+/// Every source of `tests/tests` and of the runtime that today's emitter
+/// writes, with its functions, loops and JSX in all their combinations: as ES
+/// module and CommonJS, with JSX kept and called, and with a source map.
+/// Needs the reference build of both.
+#[test]
+fn the_files_of_the_corpora_are_those_of_today_s_emitter() {
+    use crate::driver::{CompilerOptions, compile_file_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    use crate::js_ir::source_map::SourceMapMode;
+    use std::path::{Path, PathBuf};
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "res") {
+                out.push(path);
+            }
+        }
+    }
+    let run = || {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let runtime = root.join("packages/@rescript/runtime");
+        let mut files = Vec::new();
+        sources(&root.join("tests/tests/src"), &mut files);
+        let library = std::fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path());
+        files.extend(library.filter(|path| path.extension().is_some_and(|extension| extension == "res")));
+        files.sort();
+        let directories: std::collections::BTreeSet<_> = files.iter().map(|path| path.parent().unwrap().to_path_buf()).collect();
+        let output = tempfile::tempdir().unwrap();
+        let stats = std::sync::Arc::new(PrinterStats::default());
+        let before = COMPARED.get();
+        for path in &files {
+            let library = path.parent() == Some(runtime.as_path());
+            let module = path.file_stem().unwrap().to_str().unwrap();
+            for (format, preserve, map) in [
+                (ModuleFormat::EsModule, true, SourceMapMode::None),
+                (ModuleFormat::CommonJs, false, SourceMapMode::None),
+                (ModuleFormat::EsModule, false, SourceMapMode::Hidden),
+            ] {
+                if format == ModuleFormat::CommonJs && !library {
+                    continue;
+                }
+                let options = CompilerOptions {
+                    js_printer: PrinterMode::Oxc(stats.clone()),
+                    runtime_path: Some(runtime.clone()),
+                    include_paths: [
+                        root.join("tests/tests/lib/rescript"),
+                        root.join("tests/dependencies/rescript-react/lib/rescript"),
+                        runtime.join("lib/rescript"),
+                    ]
+                    .into_iter()
+                    .chain(directories.iter().cloned())
+                    .collect(),
+                    source_filename: Some(path.to_string_lossy().into_owned()),
+                    source_map: map,
+                    output_path: Some(output.path().join(module).with_extension("mjs")),
+                    output_module_format: Some(format),
+                    module_name: Some(format!("{}{}", module[..1].to_ascii_uppercase(), &module[1..])),
+                    warning_specs: vec!["-a".into()],
+                    jsx_preserve: preserve,
+                    make_runtime: library,
+                    nopervasives: library,
+                    open_modules: if library { vec!["Pervasives".into()] } else { vec![] },
+                    no_version_header: library,
+                    experimental_let_unwrap: true,
+                    check_div_by_zero: !library,
+                    ..CompilerOptions::default()
+                };
+                compile_file_to_js_with_options(path, &options).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+            }
+        }
+        let coverage = stats.snapshot();
+        println!("{coverage:?}");
+        assert_eq!(COMPARED.get() - before, coverage.supported, "every file written is compared");
+        assert!(coverage.supported > 1_000);
+    };
+    std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
 }
