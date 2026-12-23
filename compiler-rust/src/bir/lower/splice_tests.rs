@@ -761,6 +761,24 @@ fn a_tail_call_in_an_argument_is_spliced_only_when_the_list_is_visited_again() {
     }
 }
 
+#[test]
+fn the_references_that_go_with_a_spliced_call_are_free_in_no_function() {
+    // `y => { let f = (p, q) => ext(p); return () => f(1, y) }`: the closure
+    // reads neither `f` nor `y` after the splice, so it reserves neither
+    // name.
+    let mut a = LamArena::new();
+    let (y, f, p, q) = (id("y", 40), id("f", 41), id("p", 42), id("q", 43));
+    let args = [int(&mut a, 1), a.var(y)];
+    let applied = call_of(&mut a, f, &args);
+    let closure = lambda(&mut a, &[], applied);
+    let body = ext_of(&mut a, &[p]);
+    let function = lambda(&mut a, &[p, q], body);
+    let body = a.let_(LetKind::Strict, f, function, closure);
+    let root = lambda(&mut a, &[y], body);
+    let (unit, root) = unit_of_function(a, root);
+    names_agree(unit, root, None, false);
+}
+
 /// `lowered_from` at 1,000 and at 10,000.
 fn at_two_sizes(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
     [1_000, 10_000].map(|count| {

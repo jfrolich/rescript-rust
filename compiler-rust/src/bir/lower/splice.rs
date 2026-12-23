@@ -285,10 +285,10 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
         seal::step(js, a, statement, mode, pending, self.sealed)
     }
 
-    /// Cost: O(1), one push.
+    /// The statements of a group are expression statements: it declares
+    /// nothing and ends in no `return`. Cost: O(1).
     fn group(&mut self) {
         self.sealed.seal_groups += 1;
-        self.plan.lists.push(NONE);
     }
 
     /// One entry for a declaration and for a `return` of a call. Cost: O(1),
@@ -413,18 +413,6 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             self.arguments(js, a, call, statements.last().expect("the tail call"));
         }
         changed
-    }
-
-    /// A block's list is one like any other; the block ends the list around
-    /// it, so no tail call does. O(1), or that of `close`.
-    fn close_group(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S], alone: bool) {
-        let last = if alone {
-            self.plan.lists.pop().expect("a group")
-        } else {
-            self.close(js, a, statements);
-            NONE
-        };
-        *self.plan.lists.last_mut().expect("an open list") = last;
     }
 }
 

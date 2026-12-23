@@ -111,11 +111,6 @@ pub(crate) trait Rules<B: JsStmt> {
     fn close(&mut self, _js: &mut B, _a: &mut Pools, _statements: &mut [B::S]) -> bool {
         false
     }
-    /// The statements of a group are done: when `alone`, the one there is
-    /// stands in the list around it; otherwise they are the list of a block
-    /// there.
-    /// Cost: that of `close`.
-    fn close_group(&mut self, _js: &mut B, _a: &mut Pools, _statements: &mut [B::S], _alone: bool) {}
 }
 
 /// One open list of the walk.
@@ -356,7 +351,6 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     fn close_group(&mut self, marks: Marks) {
         let start = marks.staged as usize;
         let len = (self.staged.len() - start) as u32;
-        self.rules.close_group(self.js, self.a, &mut self.staged[start..], len == 1);
         if len == 1 {
             return;
         }
