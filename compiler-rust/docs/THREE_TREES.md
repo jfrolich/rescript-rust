@@ -2920,7 +2920,7 @@ interface of phase C and land before the flip, so that check mode's
 comparison through the remaining legacy passes never stops?
 
 **The answer is (A): yes, in this order: T6k to T6r, T6u, T4g, T4d, T4e,
-T4f, T6v, T6s.** The flip (T6s) is the last slice that changes what check
+T4f, T6v, T6y, T6s.** The flip (T6s) is the last slice that changes what check
 mode runs, and at the flip the two texts compared are both final texts.
 Two things have to be true for that, and both are decided here:
 
@@ -3042,6 +3042,7 @@ through a `RESCRIPT_BACKEND=check` build.
 | T4e | Steps C and D | T4d | `after`: the new side runs P6; `before` after P5 |
 | T4f | The shake over rows | T4e, T6q | `before` and `after` are the same comparison: both final. The new side runs no legacy pass |
 | T6v | The builder behind the interface, compiled for tests: the second implementation of `Js`; every rule test of `bir/lower/oracle_tests.rs` runs on both and compares the two texts after `js_reformat::reformat` | T6a to T6j, T6r; each T4 slice that landed before it | The tests; check mode is not touched |
+| T6y | The source map of the builder's output, complete ("T6: the cut of the interface, revisited") | T6d | Mappings equal to those of the printer in use on every corpus with source maps on, or a list of accepted differences by kind |
 | T6s | The flip: check mode instantiates the lowering with the builder; `Bir` rows of J, `bir/j/`, `bridge_j.rs` and the first implementation of `Js` are deleted | all above | The legacy final text, reformatted once, against what `oxc_codegen` prints for the builder's program, and the mappings, on the corpora; `compare_decisions` |
 | T6t | Measurements, STATUS, the pins; the type parameter of the lowering is removed | T6s | - |
 
@@ -3438,6 +3439,7 @@ changed lines without tests.
 | T6u | `bir/lower/seal.rs`, `names.rs` (the call of the seal in `Replay::statements`), `lambda/lam_compile.rs` (the new side of `compile_deps_program_with_lower_check`), `bir/shadow.rs` (`prepare_lower`, `check_lower`) | F1 to F8; `JsStmt::seal` on `Rows` (the identity) | T6r | phases A, B | 450 | check mode only: needs the full output gate |
 | T4g, T4d, T4e, T4f | as their prompts will say | 11.4, "The order of the flip" | T6u, in this order | T6v | - | check mode only |
 | T6v | `bir/lower/js_oxc.rs`, `bir/lower/oracle_tests.rs`, `emit/builder.rs` (the `STRICT` flag of a statement) | `Oxc<'a>` and every function of `Js` and `JsStmt` on it | T6a to T6j, T6r | T6u, the T4 slices | 600 | no (compiled for tests) |
+| T6y | `emit/sourcemap.rs`, `emit/builder_program.rs` (`locate`, `locate_statement`, `write_*`), `emit/builder_file.rs` (`print`), `emit/raw.rs` | The source map of the builder's output: a position for a located node `oxc_codegen` writes no token for, statements without a start token, columns after raw JavaScript. See "T6y: what is known" | T6d | T6e | not estimated | no |
 | T6s | `bir/`, `emit/`, `lambda/lam_compile.rs`, `bir/shadow.rs` | The flip | all above | - | 300, and about 9,000 deleted | check mode; deletes code the default build links: full output gate |
 | T6t | docs, tests, `bir/lower` | Measurements on the four corpora, STATUS, `tests/backend_coverage.txt`, the allocation pins re-pinned with the builder's vectors named, the type parameter `B` removed | T6s | - | 100, and the mechanical removal | no |
 
@@ -3456,6 +3458,7 @@ changed lines without tests.
 | T6u | The call of `apply_js_flatten_pass` on the new side; `bridge_j::qualify`'s caller keeps its order |
 | T4g to T4f | The call of one legacy pass on the new side, each |
 | T6v | Nothing (it is the second implementation, for tests) |
+| T6y | The refusals of source maps in the builder, but the capacity |
 | T6s | `bir/bridge_j.rs`, the J opcodes of `bir/node.rs`, `bir/j/`, `Rows`, the J arms of `validate.rs` and `edit.rs`, `Printed::{modules, finishes}`, the legacy printing of the new side in `shadow.rs` |
 | T6t | The type parameter of `State` and of the output types |
 
@@ -3472,6 +3475,7 @@ changed lines without tests.
 | T6r (after T6r-f; each slice's own check is in "T6r: the naming replay behind the interface", the cut) | `rg -n 'View::J\|Op::J\|View::S[A-Z]\|Op::S[A-Z]\|parents\[' src/bir/lower` matches only inside `#[cfg(test)]` modules and `export.rs` has no `parents\[`; `rg -n 'ambiguous_orders\|fn prelude' src` is empty |
 | T6u | `rg -n 'apply_js_flatten_pass' src/lambda/lam_compile.rs` shows the legacy side (`finish_lowered_output`) only |
 | T6v | `rg -n 'impl.* JsStmt for' src` shows two implementations; the oracle tests run on both |
+| T6y | `rg -n 'Unsupported\("source map' src/emit/builder*.rs` is empty and `sourcemap.rs` has the capacity only; the mappings of every corpus with source maps on equal those of the printer in use, or the accepted differences are listed by kind |
 | T6s | As "T6: the cut" says for T6s, and `rg -n 'struct Rows' src` is empty |
 
 What is designed to the level of a build prompt in this turn: T6k
@@ -3479,6 +3483,30 @@ What is designed to the level of a build prompt in this turn: T6k
 files and end state fixed here; each gets its skeleton and tests from a
 design turn, T6l first. T6u, T6v and the T4 slices need a design turn
 each.
+
+**T6y: what is known.** Not designed. Measured with today's emitter on the 920
+sources of `tests/tests` and the runtime, one output each with a source map,
+with every refusal counted instead of taken; an output can have several.
+
+| Cause | Nodes | Outputs |
+| --- | ---: | ---: |
+| Located expression without a token of its own | 24,089 | see below |
+| Function written as an expression: today's emitter refuses every one, as its body can be written in another form | 1,967 | 336 |
+| Located statement without a start token: `throw` 598, expression 34, `switch` 3 | 635 | 111, 12, 3 |
+| Raw JavaScript: the text is put in after the map is made, so what follows on its line and below moves | 239 | 85 |
+| Clauses of a `switch`, which have positions of their own (counted by `switch`) | 219 | 73 |
+| Chain of string concatenation | 64 | 32 |
+| Declaration that is its eta form | 23 | 17 |
+
+The expressions, nodes and outputs: call 10,237 in 596; binary 3,769 in 379;
+member 3,128 in 296, computed 281 in 61; object 2,421 in 391; arrow function
+2,035 in 329; array 1,412 in 191; assignment 271 in 74; `new` 237 in 47; JSX
+element 92 in 6 and fragment 9 in 4; unary 89 in 24; template 74 in 26, tagged
+14 in 3; conditional 11 in 4; function 7 in 2; sequence 2 in 2. Most begin where
+their first operand does (call, member, binary), which is located itself or not.
+The driver `Walk` refuses the last three causes of the table as today's emitter
+does; the builder has no check of its own for them. T6v's owed item (the brace
+of an object literal, "T4g") is a mapping too.
 
 #### T6k: the skeleton
 
@@ -8295,6 +8323,50 @@ node kept, and `Js::refill` is the constructor again with that id.
   === null || x === undefined`, and `0 - x`, when the replacement is what
   completes them.
 
+#### T6: forms where OCaml's program does not run
+
+OCaml's text is the reference except here: for these it is no JavaScript, or it
+reads a variable that is declared nowhere. The new side writes the program that
+was meant, so the comparison at the flip differs in them. A difference that is
+not in this list is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+compiler from the source shown; `ext` and `later` are externals.
+
+1. *A function called above its declaration* (T4g, "What differs from the
+   pass"). OCaml writes `ext(k, 1)` in `f`, with `k` declared nowhere. The splice
+   drops no declaration that is read (its test holds another program of the
+   form).
+
+   ```rescript
+   let run = () => {
+     let h = k => { let _ = ext(k, 1); ext(k, k) }
+     let rec f = x => g(x) and g = y => { let _ = ext(f, y); h(() => y) }
+     ext(f, f)
+   }
+   ```
+2. *A dead record rest in an argument of a spliced call* (T4d). OCaml writes
+   `ext(a, 1)`, with `a` declared nowhere; the lowering writes `ext(s.a, 1)`.
+
+   ```rescript
+   let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x(), y()) }
+   switch n {
+   | 0 => run(() => { let {a: _, b: _, ...rest as rest} = s; ignore(rest); ext(s.a, 1) })
+   | _ => 0
+   }
+   ```
+3. *A range loop whose first value is a sequence, before a bound that is not
+   computed* (T6d). OCaml writes `for (let i = g(), 1; i <= n; ++i)`, which does
+   not parse; the builder writes `let i = (g(), 1)`: `g` runs once, before the
+   loop (`where_ocaml_writes_no_javascript_the_builder_does`).
+
+   ```rescript
+   let f = (g, n) => for i in {g(); 1} to n { g() }
+   ```
+
+The tag `@as(0x1.8) A(int)` is not one of them: OCaml writes `TAG: 1.5`, and so
+does the builder. The printer in use writes `TAG: 0x1.8` and `case 0x1.8`, which
+is no JavaScript: a defect of that printer, to be corrected before the flip, or
+the comparison differs there too.
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, compiled for tests only until T6f:
@@ -8339,9 +8411,9 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    of the loop's test, the one place of the node that has no row of its own
    otherwise. `finish_of` gives it to the replay when the bound is cached. A
    variable that is not used costs its entry in the name table. A first value
-   that is a sequence, with a bound that is not cached, is refused: OCaml
-   prints `let i = a, b`, which declares `b`. So is a loop over an existing
-   variable whose target is no identifier.
+   that is a sequence is in parentheses, `let i = (g(), 1)` ("T6: forms where
+   OCaml's program does not run"). A loop over an existing variable whose
+   target is no identifier is refused.
 2. *A label is an id until the unit is sealed.* `LabelIdentifier::node_id`
    holds the id (a label has no row, as the property of an optional field has
    none), and `write_label` writes the text the seal gives for it. Loops,
@@ -8393,15 +8465,10 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
 7. *A clause's `break`* is a statement without a row at the end of the case,
    and `take_body` and `set_body` leave it there: the lowering's list does
    not hold it (`ClauseMeta::should_break`).
-8. *A form that only a later operand makes impossible* (decision 1's
-   sequence) cannot be refused by `substitute`, which returns a count, and a
-   later operand can make it possible again. `Builder::commas` counts the
-   loops that have it, up and down, and `print` gives the unit up while it is
-   not zero: the result does not depend on the order of the build.
-9. *Names.* `scoping` makes one symbol and one reference per variable, in
+8. *Names.* `scoping` makes one symbol and one reference per variable, in
    order, so an import, a binder, a reference and an export print the name of
    their variable.
-10. *A nullish test of an imported value* compares module and member
+9. *A nullish test of an imported value* compares module and member
    (`is_same_import`), not the import's id: two ids can name one value.
 
 **What moves out of `walk.rs`, `build.rs` and `program.rs`** to the
@@ -8437,11 +8504,10 @@ not proved.
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
 | nullish comparison target equality | `bin` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
-| range initializer sequence without cached bound | `print` (`commas`) | `for i in {g(); 1} to n` | T6e. OCaml writes `let i = g(), 1`, which is no JavaScript; the tree can only hold `(g(), 1)`. To decide: accept that text, and delete `commas` |
 | JSX sequence container | `write_element` | two outputs of the corpus: `{(a, b)}` in kept JSX | T6e: `oxc_codegen` drops the parentheses, so it needs another form of the node |
 | non-string function directive | `function` | `@directive("use strict")` | T6e: OCaml writes the text as a statement, which raw JavaScript can hold |
-| block literal: float tag, float literal | `scalar`, `number` | `@as(0x1.8) A(int)`; a constant is normalized before | T6e: normalize the tag as a constant. OCaml writes `0x1.8`, which is no JavaScript |
-| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | No slice yet. T6s needs one before it: positions for nodes without a token, and columns after raw text |
+| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | T6y |
+| float literal | `scalar`, `number` | none: a tag is made a number as a constant is, `0x1.8` too, and the parser refuses what is no number | T6f asserts it |
 | standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
 | assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
 | non-decimal bigint | `number` | none: the parser refuses the literal | T6f asserts it |
