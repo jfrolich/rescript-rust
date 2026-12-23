@@ -409,6 +409,10 @@ enum MarkDeadInfo {
         used: bool,
         exported: bool,
     },
+    /// The variable of a field the record rest declared as this identifier
+    /// removes: a use of it is a use of the declaration, whose `ident_info`
+    /// it has in OCaml (js_pass_flatten_and_mark_dead.ml:92-100).
+    Field(Ident),
 }
 
 fn mark_dead_code(program: &mut Program) {
@@ -565,6 +569,22 @@ fn collect_mark_dead_states_variable(
                 },
             );
         }
+        Some(MarkDeadInfo::Field(_)) => {}
+    }
+    if let Some(value) = decl.value
+        && let ExprKind::RecordRest(fields, _) = a.ek(value)
+    {
+        for field in a.rest(fields).iter().filter_map(|field| field.ident) {
+            let used = match states.get(&field) {
+                None => false,
+                Some(MarkDeadInfo::Recursive) => true,
+                Some(_) => continue,
+            };
+            states.insert(field, MarkDeadInfo::Field(decl.ident));
+            if used {
+                mark_dead_ident_use(&decl.ident, states);
+            }
+        }
     }
 }
 
@@ -669,6 +689,11 @@ fn mark_dead_ident_use(id: &Ident, states: &mut HashMap<Ident, MarkDeadInfo>) {
         Some(MarkDeadInfo::Recursive) => {}
         Some(MarkDeadInfo::Info { used, .. }) => {
             *used = true;
+        }
+        Some(&mut MarkDeadInfo::Field(declared)) => {
+            if let Some(MarkDeadInfo::Info { used, .. }) = states.get_mut(&declared) {
+                *used = true;
+            }
         }
     }
 }
@@ -1020,6 +1045,36 @@ mod tests {
         mark_dead_code(&mut program);
         let StmtKind::Variable(v) = program.arena.sk(program.block[0]) else { panic!("a declaration") };
         assert_eq!(program.arena.var(v).ident_info.used_stats, UsedStats::Used);
+    }
+
+    /// `let {a: <a>, ...rest} = s;` with a use of `<a>` after it, before it,
+    /// or nowhere: the field's variable shares the `ident_info` of the
+    /// declaration (js_pass_flatten_and_mark_dead.ml:92-100).
+    #[test]
+    fn a_use_of_a_removed_field_is_a_use_of_its_rest() {
+        use crate::ident::IdentFlags;
+        use crate::js_ir::RecordRestField;
+        use crate::js_ir::build::{exp as E, stmt as S};
+        let status = |before: bool, after: bool| {
+            let mut j = JsArena::new();
+            let ident = |name: &str, stamp| Ident::new(name, stamp, IdentFlags::NONE);
+            let source = E::var(ident("s", 1), &mut j);
+            let fields = j.rest_id(vec![RecordRestField { label: "a".into(), ident: Some(ident("a", 2)) }]);
+            let value = j.expr(ExprKind::RecordRest(fields, source));
+            let rest = S::define(ident("rest", 3), Some(value), LetKind::Strict, &mut j);
+            let mut read = || {
+                let read = E::var(ident("a", 2), &mut j);
+                j.stmt(StmtKind::Exp(read))
+            };
+            let mut block = vec![rest];
+            if before { block.insert(0, read()) }
+            if after { block.push(read()) }
+            let mut program = Program { arena: j, block, exports: vec![], export_set: Default::default(), name_reservations: vec![] };
+            mark_dead_code(&mut program);
+            let StmtKind::Variable(v) = program.arena.sk(program.block[usize::from(before)]) else { panic!("a declaration") };
+            program.arena.var(v).ident_info.used_stats
+        };
+        assert_eq!([status(false, false), status(false, true), status(true, false)], [UsedStats::DeadNonPure, UsedStats::Used, UsedStats::Used]);
     }
 
     /// `let i = <start>; for (; i <= 3; ++i) { <effect> }`: the loop's first
