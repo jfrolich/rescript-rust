@@ -8020,8 +8020,13 @@ that can stand after the tail call, and whether F3 applies depends on where
 the function literal around it stands (`Mode::Off`), which only a walk from
 the top knows. The names need the opposite order: the reservation of a
 function is its free list, so what is spliced below it has to be known when
-the function is entered. The second walk does not look for a fact the first
-could have recorded: it reads lists that do not exist until B has decided.
+the function is entered. The second walk reads lists that do not exist until B
+has decided. Its descent for the function literals of a statement does repeat the first
+walk's: one read per expression node outside function literals, up to the last
+literal of the unit (`Sealed::seal_descended`, beside the replay's
+`Replayed::descended`; the substitution's are `Spliced::splice_descended`).
+Check mode only; on the builder a row says whether a literal is below it
+(`HAS_FUN`), so T6s removes both.
 The walk of A and that of C are one driver (`walk::run`) with other rules.
 
 **(a) Once per declaration.** `close::decide` ran where a run is copied, so
@@ -8062,11 +8067,15 @@ splice, so it sees the parameters that are gone and the declarations that
 arrived. The legacy order runs P2 after P5, so `before` is the legacy program
 after P1 and P3 and not, as the re-cut said, after P1, P2 and P3: the pass
 leaves dead declarations in the tree, which P2 would count as shadowing and P5
-removes first. The decision is compared by `after`.
+removes first. For the same reason `before` is taken with those declarations
+emptied (`empty_dead_declarations`, check mode only): the names their values
+read would number the others, `location$1` for `location` in
+`the_names_in_a_dead_function_do_not_number_those_that_stay`. The names are
+then compared exactly. The shadow decision is compared by `after`.
 
 **What the pass visits, and when.** The pass maps a spliced body again at the
 call, and binds the call's arguments as they are
-(`compiler/core/js_pass_tailcall_inline.ml:186-192`). So a tail call inside a
+(`compiler/core/js_pass_tailcall_inline.ml:261-266`). So a tail call inside a
 function that is an *argument* of a spliced call is not spliced, unless a
 later splice maps the body around it again. B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
@@ -8085,17 +8094,32 @@ it: `m` in `a_function_called_above_its_declaration_keeps_what_it_calls`. The
 backend in use then prints a call of a variable that is declared nowhere, and
 the OCaml compiler prints another program that fails on the same source. The
 splice makes no second copy and keeps the declaration, so such a unit differs
-in check mode. No unit of the corpora has the form. The same second mapping
+in check mode. It is reachable from source, no unit of the corpora has it, and
+it is the one form in which the splice was found to
+differ. The backend in use stays as it is there: OCaml's program throws too,
+so there is no output to match. The same second mapping
 removes a pair of functions that only call each other; the Lambda passes drop
 such a group before the lowering.
 
-**The substitution.** A parameter that no JavaScript assignment writes
-(`VarFacts::WRITTEN`) stands for a variable or a constant; the others are
-declared before the body with kind `Variable`. The pass looks for assignments
-in the body as it is at the splice; the flag also counts one that went with a
-dead function inside it, which is no difference, as only the loop of a function
-assigns its parameters. Chains (`a` into `b` into `c`, the parameter of one the
-argument of the next) are resolved once, with their links shortened, before
+Three more forms differed until the backend in use was corrected (#446), and
+the splice had OCaml's output in each: a function spliced inside a function
+literal in the head of a statement, a loop whose self call was folded away,
+and the locations of the clauses of a string `switch`.
+
+Two differences come from the lowering, without any splice, and are owed.
+T6v: the lowering maps the brace of an object literal in the source map, OCaml
+does not. The other has no slice, as no source reaches it: a `switch` on a
+literal in raw Lambda is folded by the lowering in use and printed whole by
+this one, but the Lambda passes build a `switch` through
+`LamArena::switch_with`, which picks the action of a constant itself.
+
+**The substitution.** A parameter stands for a variable or a constant, unless a
+self tail call of the function assigns it: then it is declared before the body with kind
+`Variable`. That is a fact of the loop's lowering, which makes such a
+parameter (`VarFlags::LOOP_PARAM`; `Js_fun_env.no_tailcall`), not a search for
+an assignment: a branch folded away takes the assignment with it, and the
+parameter stays one of the loop. Chains (`a` into `b` into `c`, the parameter
+of one the argument of the next) are resolved once, with their links shortened, before
 any body is read, and the outermost spliced bodies are then walked, so a body
 inside a body is rewritten once. The legacy substitution walks it once per
 level. A conditional statement whose test becomes known is its branch: the
