@@ -63,6 +63,11 @@ tests/js_output_parity/fixtures/tailcall_inline_closure_argument.res
 tests/js_output_parity/fixtures/tailcall_inline_facts.res	
 tests/js_output_parity/fixtures/tailcall_inline_source_map	
 tests/js_output_parity/fixtures/switch_branch_source_map	
+tests/js_output_parity/fixtures/commonjs_leading_comments.res	
+tests/js_output_parity/fixtures/commonjs_leading_comments_no_header.res	-bs-no-version-header
+tests/js_output_parity/fixtures/commonjs_only_comments.res	
+tests/js_output_parity/fixtures/commonjs_comment_then_directive.res	
+tests/js_output_parity/fixtures/commonjs_leading_comments_source_map	
 tests/js_output_parity/fixtures/record_rest_reads.res	
 tests/js_output_parity/fixtures/record_rest_jsx_reads.res	-bs-jsx 4
 tests/js_output_parity/fixtures/record_rest_source_map	
