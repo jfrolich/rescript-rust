@@ -668,7 +668,6 @@ impl Mapper for SubstituteInline {
                             tag_type: c.tag_type.clone(),
                             clause: crate::js_ir::arena::Clause {
                                 body,
-                                source_loc: None,
                                 ..c.clause
                             },
                         }
