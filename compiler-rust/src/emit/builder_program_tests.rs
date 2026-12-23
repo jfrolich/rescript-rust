@@ -590,11 +590,65 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
     // Dropped: the hole is not in the text, and that is no error.
     let mut b = Builder::new(&allocator);
     b.raw("x()", 0, true);
-    let kept = b.raw("\"\u{7}0$\"", 0, false);
-    let string = b.string("\u{7}0$", 0);
+    let hole = format!("{}0$", super::super::raw::MARK);
+    let kept = b.raw(&format!("\"{hole}\""), 0, false);
+    let string = b.string(&hole, 0);
     let sum = b.str_append(kept, string);
     let statement = b.declare(5, 0, Some(sum));
-    assert_eq!(text(&mut b, statement).unwrap(), "let v5 = \"\u{7}0$\" + \"\\x070$\";");
+    assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = \"{hole}\" + \"\\x070$\";"));
+}
+
+/// Raw JavaScript moves the columns after it, which a source map is not told:
+/// the unit is given up, as today. A span goes to the node a token is written
+/// for, through a `Some` that prints as its value.
+#[test]
+fn spans_go_to_what_has_a_token() {
+    use super::super::sourcemap::{Options, Spans};
+    use crate::js_ir::source_map::SourceMapMode;
+    use oxc_span::{GetSpan, Span};
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let path = std::path::Path::new("a.res");
+    let options = Options {
+        target: path,
+        source: path,
+        mode: SourceMapMode::Hidden,
+        sources_content: false,
+        source_root: "",
+        locations: Default::default(),
+    };
+    let spans = Spans::new(options.locations.clone(), path);
+    for (v, printed) in [(V::Raw, false), (V::Var, true)] {
+        let value = value(&mut b, v);
+        let statement = b.exp(value);
+        let mark = b.stage_mark();
+        b.stage(statement);
+        let list = b.list(mark);
+        let result = b.print(list, &File::default(), ["v0", "v1"].into_iter(), Some((&options, &spans)));
+        assert_eq!(result.is_ok(), printed, "{v:?}");
+        b.clear();
+    }
+
+    let span = Span::new(3, 4);
+    let mut located = value(&mut b, V::Some);
+    b.locate(&mut located, span).unwrap();
+    let Expression::ParenthesizedExpression(node) = &located.expr else { panic!("a `Some`") };
+    assert_eq!(node.expression.span(), span);
+    for v in [V::Dot, V::Seq] {
+        let mut value = value(&mut b, v);
+        assert_eq!(b.locate(&mut value, span), Err(Unsupported("source map: located compound expression")));
+    }
+    let mut literal = b.plain(0, List::EMPTY);
+    b.locate(&mut literal, span).unwrap();
+    let written = b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
+    assert_eq!(written, Err(Unsupported("source map: located compound expression")), "an arrow has no token");
+    let mut statement = b.declare(5, 0, Some(literal));
+    b.locate_statement(&mut statement, span).unwrap();
+    b.write_declaration(&mut statement.stmt, None, List::EMPTY);
+    assert_eq!(statement.stmt.span(), span, "the declaration has the statement's");
+    let value = b.reference(1, 0);
+    let mut statement = b.exp(value);
+    assert_eq!(b.locate_statement(&mut statement, span), Err(Unsupported("source map: statement without start token")));
 }
 
 /// The print forms of a function literal; the row and the id stay.

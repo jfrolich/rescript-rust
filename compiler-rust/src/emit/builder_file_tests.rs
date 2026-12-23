@@ -807,6 +807,54 @@ pub(in crate::emit) fn compare(
     COMPARED.set(COMPARED.get() + 1);
 }
 
+/// An element of every header: with and without a spread, a key and named
+/// props, of every kind of name JSX can and cannot write, with no children and
+/// with up to two, one of them alone or in an array, and as a fragment. JSX
+/// where today's emitter writes JSX, and its text, by [`compare`].
+#[test]
+fn an_element_of_every_header_is_that_of_today_s_emitter() {
+    use crate::emit::program::emit;
+    use crate::js_ir::arena::{JsProgram, JsxInfo};
+    let before = COMPARED.get();
+    let (mut kept, mut called) = (0, 0);
+    let names = [None, Some("a"), Some("data-x"), Some("\\\"aria-label"), Some("a b"), Some("Symbol")];
+    let children = [(None, false), (Some(0), true), (Some(0), false), (Some(1), false), (Some(1), true), (Some(2), true), (Some(2), false)];
+    for header in 0..names.len() * children.len() * 16 {
+        let (bits, rest) = (header % 16, header / 16);
+        let (name, (count, multi)) = (names[rest % names.len()], children[rest / names.len()]);
+        let mut a = JsArena::default();
+        let (callee, value) = (a.expr(ExprKind::Null), a.expr(ExprKind::Bool(true)));
+        let text = a.str("p");
+        let tag = a.expr(ExprKind::Str(text));
+        let props = match name {
+            None => vec![],
+            Some("Symbol") => vec![(PropName::Symbol, value)],
+            Some(name) => vec![(PropName::Lit(a.str(name)), value)],
+        };
+        let props = a.prop_list(&props);
+        let children = count.map(|count| a.expr_list(&vec![value; count]));
+        let [spread, key, fragment, preserve] = [0, 1, 2, 3].map(|bit| bits & 1 << bit != 0);
+        let element =
+            JsxInfo { callee, tag, spread: spread.then_some(value), props, children, key: key.then_some(value), multi, fragment };
+        let element = a.jsx_id(element);
+        let element = a.expr(ExprKind::Jsx(element));
+        let statement = a.stmt(StmtKind::Exp(element));
+        let program = JsDepsProgram { program: JsProgram::new_in(vec![statement], vec![], a), modules: vec![], side_effect: None };
+        let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        let options = FileOptions { debug: false, jsx_preserve: preserve, header: false };
+        match emit(&program, &resolver, &[], options, None, None) {
+            Ok((text, _)) if text.contains("null(") => called += 1,
+            Ok(_) => kept += 1,
+            // A key today's emitter does not write: the builder does.
+            Err(reason) => assert_eq!(name, Some("Symbol"), "{reason:?}"),
+        }
+    }
+    assert_eq!(COMPARED.get() - before, kept + called);
+    // JSX: preserved, one of the three names it can write (or none), and one of
+    // the four lists of children it can hold.
+    assert_eq!((kept, called), (3 * 4 * 8, 5 * 7 * 16 - 3 * 4 * 8));
+}
+
 /// Every source of `tests/tests` and of the runtime that today's emitter
 /// writes, with its functions, loops and JSX in all their combinations: as ES
 /// module and CommonJS, with JSX kept and called, and with a source map.
