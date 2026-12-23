@@ -3536,27 +3536,6 @@ fn op_precedence(op: BinOp) -> (u8, u8, u8) {
     }
 }
 
-/// Check if a string is a valid JavaScript identifier
-pub(crate) fn is_valid_js_ident(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {}
-        _ => return false,
-    }
-
-    for c in chars {
-        if !c.is_ascii_alphanumeric() && c != '_' && c != '$' {
-            return false;
-        }
-    }
-
-    !is_reserved_word(s)
-}
-
 pub(crate) fn property_access_uses_dot(s: &str) -> bool {
     let s = unwrap_uppercase_exotic(s);
     if s.is_empty() {
