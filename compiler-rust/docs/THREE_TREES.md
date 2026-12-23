@@ -8020,8 +8020,8 @@ mark. The doc comments say the rest.
 | `arity(expr)`, `operand(expr, index)` | readers, no step | O(1); a block's `operand` O(log of the operands left out) | - | - | - | - |
 
 `object`, `block_literal`, `template`, `tagged` and `json` return
-`Result`, as `bin` does; an `Err` gives the unit up and leaves the operand
-stack as it is.
+`Result`, as `bin` does; an `Err` gives the unit up: the operands may be
+dropped or left on the stack, and only `Builder::clear` may follow.
 
 **Decisions.**
 
@@ -8123,9 +8123,11 @@ node kept, and `Js::refill` is the constructor again with that id.
 - *T6e.* A function that is an arrow's body under an identity `Some` needs
   its `pife` bit, which codegen reads on the function node only.
   `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
-- *T6f.* A `Spread` that is no element or argument has no form: the
-  constructors that return `Result` refuse it, and the walk of the JS IR
-  refuses it elsewhere, as `Build::expr` does.
+- *T6f.* A `Spread` that is no element or argument has no form. Every
+  constructor that returns `Result` refuses it (`object`, `block_literal`,
+  `template`, `tagged`, `bin`); the others assert it in a debug build
+  (`attach`, `attach_statement`), so the walk of the JS IR refuses it
+  before it calls one, as `Build::expr` does.
 - *T6g.* The row of a string literal has no id of its text
   (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
   J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.

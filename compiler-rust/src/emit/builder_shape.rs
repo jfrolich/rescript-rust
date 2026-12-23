@@ -37,8 +37,9 @@
 //! which `oxc_codegen` prints as the value, in flight and in the tree: every
 //! operand is an `&Expression` whose `node_id` gives its row.
 //!
-//! A constructor that returns `Err` leaves its operands on the stack: the
-//! unit is given up ([`Builder::clear`]).
+//! A constructor that returns `Err` gives the unit up: what it took of its
+//! operands is dropped, the rest may stay on the stack, and only
+//! [`Builder::clear`] may follow.
 use super::builder::{Builder, INHERITED, J, Kind, Mark, PURITY, Row, flag, of_operand};
 use super::{Unsupported, literal, walk};
 use crate::lambda::TagInfo;
@@ -407,7 +408,9 @@ impl<'a> Builder<'a> {
     }
 
     /// `...value`, to be pushed as an operand of an array, a block that is an
-    /// array, a call or a `new`; it stands nowhere else. O(1).
+    /// array, a call or a `new`; it stands nowhere else: a constructor that
+    /// returns a `Result` refuses it, any other asserts it in a debug build.
+    /// O(1).
     pub fn spread(&mut self, value: J<'a>) -> J<'a> {
         let flags = of_operand(value.row, 0);
         self.around(
@@ -796,7 +799,8 @@ impl<'a> Builder<'a> {
     }
 
     /// The operands since `mark` as the values of a template of `segments`
-    /// segments: `Err` when these are not one more. One step per operand.
+    /// segments: `Err` when these are not one more, and for a spread. One
+    /// step per operand.
     fn values(
         &mut self,
         mark: Mark,
@@ -810,6 +814,9 @@ impl<'a> Builder<'a> {
         let mut values = ArenaVec::with_capacity_in(count, &self.ast);
         let mut facts = Facts::NONE;
         for operand in self.operands.drain(start..) {
+            if operand.row.kind == Kind::Spread {
+                return Err(Unsupported("standalone spread"));
+            }
             facts.add(operand.row);
             values.push(operand.expr);
         }
@@ -856,6 +863,9 @@ impl<'a> Builder<'a> {
         mark: Mark,
         info: u32,
     ) -> Result<J<'a>, Unsupported> {
+        if tag.row.kind == Kind::Spread {
+            return Err(Unsupported("standalone spread"));
+        }
         let (values, mut facts) = self.values(mark, segments.len())?;
         facts.add(tag.row);
         let flags = facts.of(PURITY);

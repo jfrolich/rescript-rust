@@ -1318,6 +1318,26 @@ fn what_has_no_form_is_refused() {
             "standalone spread",
         ),
         (
+            T::Template(vec!["a", "b"], vec![spread()]),
+            "standalone spread",
+        ),
+        (
+            T::Tagged(b(v(0)), vec!["a", "b"], vec![spread()]),
+            "standalone spread",
+        ),
+        (
+            T::Tagged(b(spread()), vec!["a"], vec![]),
+            "standalone spread",
+        ),
+        (
+            T::Bin(BinOp::Plus, b(v(1)), b(spread())),
+            "standalone spread",
+        ),
+        (
+            T::Bin(BinOp::Plus, b(spread()), b(v(1))),
+            "standalone spread",
+        ),
+        (
             T::Template(vec!["a", "b"], vec![]),
             "template segment count",
         ),
@@ -1331,6 +1351,44 @@ fn what_has_no_form_is_refused() {
         let mut b = Builder::new(&allocator);
         assert_eq!(built(&t, &mut b).err(), Some(Unsupported(reason)), "{t:?}");
     }
+}
+
+/// A constructor that cannot refuse a spread asserts that it is given none.
+#[test]
+#[cfg(debug_assertions)]
+fn a_spread_is_asserted_where_it_cannot_be_refused() {
+    let spread = || b(T::Spread(b(v(1))));
+    let build = |t: &T, statement: bool| {
+        let t = t.clone();
+        std::panic::catch_unwind(move || {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let value = built(&t, &mut b).unwrap();
+            if statement {
+                b.exp(value);
+            }
+        })
+        .map_err(|panic| panic.downcast_ref::<String>().cloned())
+    };
+    let refused = Err(Some("a spread that is no element or argument".to_string()));
+    for t in [
+        T::Some(spread(), true),
+        T::Some(spread(), false),
+        T::Await(spread()),
+        T::Spread(spread()),
+        T::Flat(spread(), b(v(1))),
+        T::Flat(b(v(1)), spread()),
+        T::Rest(vec!["a"], spread()),
+        T::Length(spread()),
+        T::Seq(b(v(1)), spread()),
+        T::Cond(b(v(1)), b(v(1)), spread()),
+        call(*spread(), vec![*spread()]),
+        T::New(spread(), vec![]),
+    ] {
+        assert_eq!(build(&t, false), refused, "{t:?}");
+    }
+    assert_eq!(build(&spread(), false), Ok(()));
+    assert_eq!(build(&spread(), true), refused);
 }
 
 /// `f()` says whether its one argument was the unit value.

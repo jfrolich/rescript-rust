@@ -322,6 +322,10 @@ pub(crate) enum Below {
     Global(u32),
 }
 
+/// What a debug build says of a [`Kind::Spread`] that is no element or
+/// argument.
+const MISPLACED_SPREAD: &str = "a spread that is no element or argument";
+
 /// The property of a member read, taken from the read it is copied from.
 enum Property<'a> {
     /// `object.name`.
@@ -393,14 +397,16 @@ impl<'a> Builder<'a> {
 
     /// Give `expr` the next `node_id`, push its row and count the step.
     /// O(1): one store into the node and one push onto the table. A debug
-    /// build reads the operands once ([`Builder::operands_have_rows`]):
-    /// each has a row, or is a leaf of the printed form. A JSON literal is
+    /// build reads the operands ([`Builder::operands_have_rows`],
+    /// [`Builder::spreads_are_written`]): each has a row, or is a leaf of
+    /// the printed form, and a spread stands where `...` is written. A JSON literal is
     /// one node of any size, whose parts have no row.
     pub(super) fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
         debug_assert!(
             row.kind == Kind::Json || Self::operands_have_rows(&expr),
             "an operand without a row that is no leaf of a printed form: the descent would stop at it"
         );
+        debug_assert!(row.kind == Kind::Json || self.spreads_are_written(&expr), "{MISPLACED_SPREAD}");
         expr.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -694,6 +700,9 @@ impl<'a> Builder<'a> {
     /// operand is a chain of the same operator is marked for the seal, which
     /// writes it in print form. O(1).
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> Result<J<'a>, Unsupported> {
+        if left.row.kind == Kind::Spread || right.row.kind == Kind::Spread {
+            return Err(Unsupported("standalone spread"));
+        }
         let mut flags = bin_flags(op, left.row, right.row);
         // A chain the lowering built right-nested is not in print form.
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor)
@@ -1028,6 +1037,10 @@ impl<'a> Builder<'a> {
     /// Give `stmt` the next `node_id`, push its row and count the step: the
     /// statement twin of [`Builder::attach`]. O(1).
     fn attach_statement(&mut self, stmt: Statement<'a>, row: Row) -> S<'a> {
+        debug_assert!(
+            Self::own(&stmt).is_none_or(|value| self.row(value).kind != Kind::Spread),
+            "{MISPLACED_SPREAD}"
+        );
         stmt.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -1748,6 +1761,24 @@ impl<'a> Builder<'a> {
         let mut all = true;
         Self::each_operand(expr, |operand| all &= operand.node_id() != NodeId::DUMMY || printed_leaf(operand));
         all
+    }
+
+    /// Whether every operand of `expr` that is a [`Kind::Spread`] is an
+    /// element or an argument, where `...` is written: anywhere else it
+    /// would print as the value it spreads. What [`Builder::attach`]
+    /// asserts in a debug build; the constructors that return a `Result`
+    /// refuse such an operand before. O(arity); no allocation.
+    fn spreads_are_written(&self, expr: &Expression<'a>) -> bool {
+        let arguments = |list: &ArenaVec<'a, Argument<'a>>| list.iter().filter(|a| a.is_spread()).count();
+        let written = match expr {
+            Expression::ArrayExpression(node) => node.elements.iter().filter(|e| e.is_spread()).count(),
+            Expression::CallExpression(node) => arguments(&node.arguments),
+            Expression::NewExpression(node) => arguments(&node.arguments),
+            _ => 0,
+        };
+        let mut held = 0;
+        Self::each_operand(expr, |operand| held += usize::from(self.row(operand).kind == Kind::Spread));
+        held == written
     }
 
     /// Every reference and every function literal at or below `e`, each
