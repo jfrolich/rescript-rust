@@ -184,6 +184,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let info = self.arena.js_info(JsPayload::Rest(crate::bir::RestSpan {
             start, len: excluded.len() as u32,
         }));
+        self.has_rest = true;
         self.js.record_rest(&mut self.arena, source, info)
     }
 }

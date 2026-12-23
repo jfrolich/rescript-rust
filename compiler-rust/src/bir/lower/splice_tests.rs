@@ -40,8 +40,27 @@ impl Gen<'_> {
             }
         }
     }
+    /// What a rest or a member read is of: mostly a variable in scope.
+    fn record(&mut self) -> Lam {
+        match self.values.len() as u64 {
+            count if count != 0 && self.next(8) != 0 => {
+                // Two of all, so that a read often meets a rest of its source.
+                let at = self.next(count.min(2)) as usize;
+                self.a.var(self.values[at])
+            }
+            _ => js_global(self.a, "location"),
+        }
+    }
+    fn label(&mut self) -> &'static str {
+        ["a", "b", "class", "__proto__", "a-b", "location"][self.next(6) as usize]
+    }
+    fn member(&mut self) -> Lam {
+        let (record, label) = (self.record(), self.label());
+        member(self.a, record, label)
+    }
     fn atom(&mut self) -> Lam {
-        match self.next(8) {
+        match self.next(11) {
+            8.. => self.member(),
             0 | 1 => self.constant(),
             2 if !self.mutable.is_empty() => {
                 let at = self.next(self.mutable.len() as u64) as usize;
@@ -158,7 +177,7 @@ impl Gen<'_> {
             return if self.next(2) == 0 { self.tail_call() } else { self.atom() };
         }
         let marks = (self.values.len(), self.mutable.len());
-        let body = match self.next(27) {
+        let body = match self.next(37) {
             0..=6 => {
                 let functions = self.functions.len();
                 let (value, arity) = self.function();
@@ -281,6 +300,25 @@ impl Gen<'_> {
                 let rest = self.body();
                 self.a.let_(LetKind::Strict, id, block, rest)
             }
+            27..=34 => {
+                let source = if self.next(8) == 0 { self.argument() } else { self.record() };
+                let labels: Vec<_> = (0..self.next(4)).map(|_| self.label()).collect();
+                let rest = rest_of(self.a, source, &labels);
+                if self.next(6) == 0 {
+                    rest
+                } else {
+                    let id = self.id(&["rest", "a", "location"]);
+                    self.values.push(id);
+                    let body = self.body();
+                    self.a.let_(LetKind::Strict, id, rest, body)
+                }
+            }
+            35 => {
+                let (record, label, value) = (self.record(), self.label(), self.atom());
+                let write = set_member(self.a, record, label, value);
+                let rest = self.body();
+                self.a.seq(write, rest)
+            }
             _ => self.tail_call(),
         };
         self.values.truncate(marks.0);
@@ -305,14 +343,22 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
     unit_of(a, root)
 }
 
+/// Whether the tail-call pass changed a random unit, whether the record-rest
+/// pass did, and whether that pass captures a read for a rest that is dead.
+struct Compared {
+    spliced: bool,
+    rested: bool,
+    dead_rest: bool,
+}
+
 /// What one random unit is compared on: the text of the backend in use
 /// after its flatten and tail-call passes, without what the second left dead
 /// (`before` in check mode), and after all passes; the names and free lists
 /// against the naming pass. With `copied`, the unit is the function twice,
 /// the second a copy that prints as the first. `None` for a unit with a
 /// value for its effect, which no source gives and the lowering drops; else
-/// whether the tail-call pass changed it.
-fn random_unit(seed: u64, copied: bool) -> Option<bool> {
+/// what the passes did to it.
+fn random_unit(seed: u64, copied: bool) -> Option<Compared> {
     let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32);
     let mut a = LamArena::new();
     let root = build(&mut a);
@@ -324,14 +370,16 @@ fn random_unit(seed: u64, copied: bool) -> Option<bool> {
     if raw.lines().any(|line| line.trim().strip_suffix(';').is_some_and(value)) {
         return None;
     }
-    let before = legacy(&[1, 3, 7]);
+    // 8: a rest that was dead before the pass captures no read here
+    // (THREE_TREES 11.4, "T4d: the record rest").
+    let before = legacy(&[1, 3, 8, 4, 7]);
     assert_eq!(new(&[]), before, "seed {seed}, copied: {copied}");
-    assert_eq!(new(&[2, 4, 5, 6]), legacy(&[1, 3, 4, 5, 2, 6]), "seed {seed}, copied: {copied}");
+    assert_eq!(new(&[2, 5, 6]), legacy(&[1, 3, 8, 4, 5, 2, 6]), "seed {seed}, copied: {copied}");
     if !copied {
         let (unit, root) = unit_of_function(a, root);
         names_agree(unit, root, None, false);
     }
-    Some(before != raw)
+    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: before != legacy(&[1, 3, 4, 7]) })
 }
 
 /// `f; f;` for the function `build` gives, one literal the backend in use
@@ -384,33 +432,54 @@ fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &a
 /// (`a_function_called_above_its_declaration_keeps_what_it_calls`).
 #[test]
 fn random_units_print_as_the_backend_in_use_prints_them() {
-    let mut changed = 0;
-    for seed in 0..2_000 {
-        changed += usize::from(random_unit(seed, false) == Some(true));
+    let (mut changed, mut rested, mut dead) = (0, 0, 0);
+    let seeds = std::env::var("SPLICE_SEEDS").ok().and_then(|seeds| seeds.parse().ok()).unwrap_or(2_000u64);
+    for seed in 0..seeds {
+        if let Some(unit) = random_unit(seed, false) {
+            changed += usize::from(unit.spliced);
+            rested += usize::from(unit.rested);
+            dead += usize::from(unit.dead_rest);
+        }
         if seed % 8 == 0 {
             random_unit(seed, true);
         }
     }
-    assert!(changed > 1_000, "{changed}");
+    println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} with a dead rest that captures a read in the backend in use");
+    assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize, "{changed} {rested}");
 }
 
-fn id(name: &str, stamp: i32) -> Ident {
+pub(super) fn id(name: &str, stamp: i32) -> Ident {
     Ident::new(name, stamp, IdentFlags::NONE)
 }
-fn int(a: &mut LamArena, i: i32) -> Lam {
+pub(super) fn int(a: &mut LamArena, i: i32) -> Lam {
     a.const_(C::Int { i, comment: None })
 }
+/// `record.label`.
+pub(super) fn member(a: &mut LamArena, record: Lam, label: &str) -> Lam {
+    use crate::lambda::{FieldDbgInfo, lam_primitive::Primitive};
+    a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Record { name: crate::name::Name::new(label) }), &[record], LamLoc::NONE)
+}
+/// `record.label = value`.
+pub(super) fn set_member(a: &mut LamArena, record: Lam, label: &str, value: Lam) -> Lam {
+    use crate::lambda::{SetFieldDbgInfo, lam_primitive::Primitive};
+    a.prim_raw(Primitive::Psetfield(0, SetFieldDbgInfo::RecordSet(crate::name::Name::new(label))), &[record, value], LamLoc::NONE)
+}
+/// `{...source}` without `labels`.
+pub(super) fn rest_of(a: &mut LamArena, source: Lam, labels: &[&str]) -> Lam {
+    let labels = labels.iter().map(|label| label.to_string()).collect();
+    a.prim_raw(crate::lambda::lam_primitive::Primitive::PrecordRest(labels), &[source], LamLoc::NONE)
+}
 /// `(params) => body`.
-fn lambda(a: &mut LamArena, params: &[Ident], body: Lam) -> Lam {
+pub(super) fn lambda(a: &mut LamArena, params: &[Ident], body: Lam) -> Lam {
     a.function_(params.len() as i32, params, body, Default::default(), LamLoc::NONE)
 }
 /// `ext(args)`, `args` variables.
-fn ext_of(a: &mut LamArena, args: &[Ident]) -> Lam {
+pub(super) fn ext_of(a: &mut LamArena, args: &[Ident]) -> Lam {
     let args: Vec<_> = args.iter().map(|&arg| a.var(arg)).collect();
     ext_call(a, &args)
 }
 /// `callee(args)`.
-fn call_of(a: &mut LamArena, callee: Ident, args: &[Lam]) -> Lam {
+pub(super) fn call_of(a: &mut LamArena, callee: Ident, args: &[Lam]) -> Lam {
     let callee = a.var(callee);
     call(a, callee, args)
 }
@@ -421,7 +490,7 @@ fn spliced_by(build: impl Fn(&mut LamArena) -> Lam) -> super::super::splice::Spl
     let root = build(&mut a);
     lowered_from(&a, root).switch_stats.splice
 }
-fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
+pub(super) fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
     let input = bridge::import_lambda(a, root).unwrap();
     let source_root = input.root;
     let mut state = State::new(input);
@@ -432,13 +501,13 @@ fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
 /// One rule through both pipelines: equal texts after the tail-call pass and
 /// after every pass. Returns the body the first prints for `run`, and how
 /// many calls took a function.
-fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
+pub(super) fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
     let text = new_text_assigning(build, None, &[], &assignable).0;
-    assert_eq!(text, legacy_text_assigning(build, &[1, 3, 7], &assignable));
-    assert_eq!(new_text_assigning(build, None, &[2, 4, 5, 6], &assignable).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
+    assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 7], &assignable));
+    assert_eq!(new_text_assigning(build, None, &[2, 5, 6], &assignable).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     let text = text.trim_start().split("\n\nexport").next().unwrap().to_string();
     (text, spliced_by(build).spliced)
 }
@@ -886,7 +955,7 @@ fn a_function_called_above_its_declaration_keeps_what_it_calls() {
     };
     let legacy = legacy_text(build, &[1, 3, 4, 5, 2, 6]);
     assert!(legacy.contains("() => m(x)") && !legacy.contains("let m = "), "{legacy}");
-    let (text, _) = new_text(build, None, &[2, 4, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 5, 6]);
     assert_eq!(spliced_by(build).spliced, 2);
     assert!(text.contains("() => m(x)") && text.contains("let m = "), "{text}");
 }
@@ -999,7 +1068,7 @@ fn the_references_that_go_with_a_spliced_call_are_free_in_no_function() {
 }
 
 /// `lowered_from` at 1,000 and at 10,000.
-fn at_two_sizes(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
+pub(super) fn at_two_sizes(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
     [1_000, 10_000].map(|count| {
         let mut a = LamArena::new();
         let root = build(&mut a, count);
@@ -1153,9 +1222,6 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
     // The second unit of the storage: the seal's record, the decision and the
     // substitution find every table and stack at its size. The arena's own
     // vectors are reserved, as they are the unit's.
-    use super::super::js_stmt::JsStmt;
-    use super::super::{names, splice};
-    use crate::bir::NodeId;
     let mut a = LamArena::new();
     let mut body = a.const_(C::JsNull);
     for i in 0..1_000 {
@@ -1172,11 +1238,23 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
         body = a.let_(LetKind::Strict, f, callee, rest);
     }
     let root = lambda(&mut a, &[], body);
+    assert_eq!(lowered_from(&a, root).switch_stats.splice.spliced, 1_000);
+    let allocations = warm_end(&a, root);
+    assert_eq!(allocations[1][..3], [0; 3]);
+}
+
+/// The allocations of the seal, the decision, the substitution and the
+/// record rest of the unit `root`, twice with one storage. The unit's own
+/// vectors are reserved but for the columns of its variables.
+pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 4]; 2] {
+    use super::super::js_stmt::JsStmt;
+    use super::super::{names, rest, splice};
+    use crate::bir::NodeId;
     let mut storage = names::Storage::default();
     let mut js = crate::bir::j::rows::Rows::default();
-    let mut allocations = [[0; 3]; 2];
+    let mut allocations = [[0; 4]; 2];
     for count in &mut allocations {
-        let input = bridge::import_lambda(&a, root).unwrap();
+        let input = bridge::import_lambda(a, root).unwrap();
         let source_root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::returning(), source_root).unwrap();
@@ -1205,13 +1283,17 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
         arena.func_owners.reserve(room);
         arena.vars.funcs.reserve(room);
         arena.js_scope.as_mut().unwrap().sites.reserve(room);
-        let names::Storage { walk, plan, sealed, scratch, .. } = &mut storage;
+        let has_rest = state.has_rest;
+        let names::Storage { walk, plan, sealed, scratch, rest: rests, .. } = &mut storage;
         *count = [
             allocation_counter::measure(|| splice::seal(&mut js, &mut state.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged))),
             allocation_counter::measure(|| plan.decide(&state.arena)),
-            allocation_counter::measure(|| splice::substitute(&mut js, &mut state.arena, plan, (walk, &mut scratch.staged))),
+            allocation_counter::measure(|| splice::substitute(&mut js, &mut state.arena, plan, (&mut *walk, &mut scratch.staged))),
+            allocation_counter::measure(|| if has_rest {
+                let fresh = rest::Fresh { idents: &mut state.idents, next_order: &mut state.next_order };
+                rest::materialize(&mut js, &mut state.arena, &mut block, plan, rests, fresh, (walk, &mut scratch.staged));
+            }),
         ].map(|info| info.count_total);
-        assert_eq!(plan.done.spliced, 1_000);
     }
-    assert_eq!(allocations[1], [0; 3]);
+    allocations
 }

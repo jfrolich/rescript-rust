@@ -515,7 +515,7 @@ impl Bir {
         }
         self.update_facts(id);
     }
-    fn unbind(&mut self, id: NodeId) {
+    pub(super) fn unbind(&mut self, id: NodeId) {
         if let View::Fun { header, .. } | View::JFun { header, .. } = self.view(id) {
             if self.func_owners[header.index()] == Some(id) {
                 self.func_owners[header.index()] = None;

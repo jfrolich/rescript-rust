@@ -685,6 +685,41 @@ pub trait JsStmt: Js {
     /// capacity. (js_pass_tailcall_inline.ml:59-118; `splice.rs`, the
     /// bodies that are spliced.)
     fn substitute_parameters(&mut self, a: &mut Pools, s: &mut Self::S, substitution: &super::splice::Substitution<Self::E>);
+    /// The statement's own expressions (as [`JsStmt::below`] defines them)
+    /// with `object.label` replaced by a reference to the variable `read`
+    /// gives for it, wherever `object` is a variable and `read` gives one:
+    /// the target of an assignment too, whose variable is then
+    /// `VarFlags::ASSIGNED`. `read` is given each such member once. The
+    /// reference has no location and no comment, and stands in the function
+    /// the reference to `object` was recorded in. A function literal is not
+    /// entered: the caller walks its body. What stood around a replaced read
+    /// is not simplified.
+    ///
+    /// Returns the nodes read, one step each; one step more per node
+    /// released. Nothing is allocated once the implementation's stack and
+    /// the node storage have their capacity. (js_pass_record_rest.ml:22-45;
+    /// `rest.rs`, the reads of the fields a rest removes.)
+    fn replace_members(&mut self, a: &mut Pools, s: &mut Self::S, read: impl FnMut(&mut Pools, VarId, StrId) -> Option<VarId>) -> u32;
+    /// The `Return` `s`, the caller's own, as two statements: the
+    /// declaration of `var` by its value and the `return` of `var`, which
+    /// has the location and the comment `s` had. The reference to `var` and
+    /// its binder are recorded in the innermost open function. Two steps.
+    /// Panics on any other statement. (js_pass_record_rest.ml:103-118;
+    /// `rest.rs`, a returned rest.)
+    fn declare_returned(&mut self, a: &mut Pools, s: Self::S, kind: LetKind, var: VarId) -> (Self::S, Self::S);
+    /// The `Declare` `s` of a record rest, the caller's own, as the pattern
+    /// `let {label: field, ...var} = source`: a [`Kind::Rest`]. The variables
+    /// of the fields are those of the rest's information
+    /// (`RestField::binding`), written before this call, one for each; they
+    /// and the declared variable are bound here, in the innermost open
+    /// function. The statement keeps its `LetKind`, its status, its location
+    /// and its comment, and the rest its own. One step and one per field.
+    /// Panics on any other statement. (`rest.rs`.)
+    fn rest_pattern(&mut self, a: &mut Pools, s: &mut Self::S);
+    /// The information of the rest a [`Kind::Rest`] declares: its fields and
+    /// their variables. O(1). Panics on any other statement. (`names.rs`:
+    /// the fields are named before the variable, naming.rs `stmt`.)
+    fn rest_info(&self, a: &Pools, s: &Self::S) -> crate::bir::JsId;
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a

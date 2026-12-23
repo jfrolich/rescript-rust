@@ -726,6 +726,8 @@ pub(crate) struct Storage<B: JsStmt> {
     /// The splice of the unit, and what the seal did.
     pub(crate) plan: Plan<B>,
     pub(crate) sealed: Sealed,
+    /// The record rests of the unit.
+    pub(crate) rest: super::rest::Storage,
     /// The imports the program names, in the order of the module list.
     pub(crate) imports: Vec<ImportId>,
     /// The reservations of export coercion as subjects, pushed where the
@@ -736,7 +738,7 @@ pub(crate) struct Storage<B: JsStmt> {
 impl<B: JsStmt> Default for Storage<B> {
     /// Empty tables and vectors. Cost: O(1), no allocation.
     fn default() -> Self {
-        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), imports: Vec::new(), reservations: Vec::new() }
+        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), rest: Default::default(), imports: Vec::new(), reservations: Vec::new() }
     }
 }
 impl<B: JsStmt> Storage<B> {
@@ -1197,6 +1199,20 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                     }
                 }
             },
+            // The fields before the variable (naming.rs `stmt`,
+            // `walk::rest_declaration`).
+            Kind::Rest => {
+                debug_assert_eq!(self.declaration(&statement), Declaration::Binding, "a rest has an effect and a dead one is no declaration");
+                let info = self.js.rest_info(self.bir, &statement);
+                let &crate::bir::JsPayload::Rest(fields) = self.bir.javascript(info) else { unreachable!("the information of a rest is its fields") };
+                for at in 0..fields.len as usize {
+                    if let Some(var) = self.bir.rest_fields(fields)[at].binding {
+                        self.name(var);
+                    }
+                }
+                let var = self.js.binder(self.bir, &statement).expect("a declaration binds");
+                self.name(var);
+            }
             Kind::ForRange => {
                 let var = self.js.binder(self.bir, &statement).expect("a range loop binds");
                 self.name(var);
@@ -1209,9 +1225,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             _ => {}
         }
-        // No unit of the lowering has a rest declaration (THREE_TREES 11.4,
-        // "T6r", decision 12).
-        debug_assert!(kind != Kind::Rest, "a rest declaration in a lowered unit");
         let active = self.globals.active;
         // A loop's variable covers the whole statement, its own
         // expressions included.
