@@ -3,6 +3,7 @@ use super::{
     Unsupported,
     build::{Allocate, Build},
     naming::Names,
+    walk,
 };
 use crate::js_ir::printer::js_export_name;
 use crate::js_ir::{ModuleFormat, ModulePathResolver, arena::JsDepsProgram, op::Kind};
@@ -36,7 +37,7 @@ pub(super) fn emit(
     directives: &[String],
     options: FileOptions,
     source_map: Option<&super::sourcemap::Options<'_>>,
-    audit: Option<&mut Vec<super::RawSegment>>,
+    mut audit: Option<&mut Vec<super::RawSegment>>,
 ) -> Result<(String, Option<String>), Unsupported> {
     let FileOptions { debug, jsx_preserve, header } = options;
     let p = &program.program;
@@ -78,6 +79,28 @@ pub(super) fn emit(
             "use strict",
             b,
         ));
+    }
+    // Comments that lead the block stand before the program, its directive
+    // and its imports.
+    let comments = p.block.iter().map_while(|s| walk::comment(&p.arena, *s));
+    let mut statements = &p.block[..];
+    for comment in comments {
+        if source_map.is_some() {
+            return Err(Unsupported("source map: verbatim raw JavaScript"));
+        }
+        let comment = super::literal::arena_raw(comment, &allocator);
+        let start = text.len();
+        push_comment(&mut text, comment);
+        let range = start..start + comment.len();
+        if let Some(audit) = audit.as_deref_mut() {
+            audit.push(super::RawSegment {
+                text: comment.into(),
+                text_range: range.clone(),
+                replacement_range: range,
+                placeholder: comment.into(),
+            });
+        }
+        statements = &statements[1..];
     }
     for module in &program.modules {
         if module.dynamic_import {
@@ -143,7 +166,7 @@ pub(super) fn emit(
             ));
         }
     }
-    let statements = build.block(&p.block, true)?;
+    let statements = build.block(statements, true)?;
     let no_statements = statements.is_empty();
     body.extend(statements);
     if commonjs {
@@ -237,6 +260,11 @@ pub(super) fn emit(
     )?;
     // S0's split-file comparison preserves this gap, not just the comment.
     // With no exports the legacy printer ensures two newlines before the trailer.
+    // After a program of no statement at all, not even an import, it is three
+    // blank lines: the comments and the directive end their own line.
+    if ast.body.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
     text.push_str(if p.exports.is_empty() {
         if no_statements { "\n\n\n" } else { "\n\n" }
     } else {
@@ -254,4 +282,12 @@ pub(super) fn emit(
         (Some(options), Some(builder)) => options.attach(text, builder),
         _ => (text, None),
     })
+}
+
+/// A comment of raw JavaScript that leads the program (OCaml
+/// `js_dump_program.ml:154`, `pp_deps_program`), on a line of its own after
+/// the preamble. O(bytes).
+pub(super) fn push_comment(text: &mut String, comment: &str) {
+    text.push_str(comment);
+    text.push('\n');
 }

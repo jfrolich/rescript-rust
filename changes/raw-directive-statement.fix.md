@@ -1,0 +1,1 @@
+- Keep a directive in `%%raw`, such as `'use asm'`, where it is written instead of moving it up as a comment.

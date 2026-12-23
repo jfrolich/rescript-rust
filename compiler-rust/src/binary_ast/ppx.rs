@@ -450,7 +450,8 @@ pub fn classify_js_exp(s: &str) -> JsExpClassification {
 }
 
 /// Classify a JavaScript statement fragment.
-/// This mirrors OCaml's `Classify_function.classify_stmt`.
+/// This mirrors OCaml's `Classify_function.classify_stmt`. Cost: one parse of
+/// `s`.
 pub fn classify_js_stmt(s: &str) -> JsStmtClassification {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -460,7 +461,13 @@ pub fn classify_js_stmt(s: &str) -> JsStmtClassification {
     let source_type = SourceType::default();
     let parser_return = Parser::new(&allocator, s, source_type).parse();
 
-    if parser_return.diagnostics.is_empty() && parser_return.program.body.is_empty() {
+    // Flow has a directive such as `'use asm'` among the statements; oxc keeps
+    // it apart (compiler/ml/classify_function.ml:107-111).
+    let program = &parser_return.program;
+    if parser_return.diagnostics.is_empty()
+        && program.directives.is_empty()
+        && program.body.is_empty()
+    {
         JsStmtClassification::JsStmtComment
     } else {
         JsStmtClassification::JsStmtUnknown
