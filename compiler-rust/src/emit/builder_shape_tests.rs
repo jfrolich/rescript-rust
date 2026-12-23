@@ -42,7 +42,8 @@ enum T {
     Cond(Box<T>, Box<T>, Box<T>),
     Seq(Box<T>, Box<T>),
     Length(Box<T>),
-    Plus(Box<T>, Box<T>),
+    Bin(BinOp, Box<T>, Box<T>),
+    New(Box<T>, Vec<T>),
     Array(Vec<T>, u8),
     Object(Vec<(K, T)>),
     Block(TagInfo, Vec<T>),
@@ -121,8 +122,12 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         }
         T::Cond(c, x, y) => ExprKind::Cond(legacy(c, a), legacy(x, a), legacy(y, a)),
         T::Seq(x, y) => ExprKind::Seq(legacy(x, a), legacy(y, a)),
+        T::New(f, args) => {
+            let (f, args) = (legacy(f, a), list(args, a));
+            ExprKind::New(f, Some(args))
+        }
         T::Length(x) => ExprKind::Length(legacy(x, a), crate::js_ir::op::LengthObject::Array),
-        T::Plus(x, y) => ExprKind::Bin(BinOp::Plus, legacy(x, a), legacy(y, a)),
+        T::Bin(op, x, y) => ExprKind::Bin(*op, legacy(x, a), legacy(y, a)),
         T::Array(items, aux) => ExprKind::Array(list(items, a), mutable(*aux)),
         T::Object(entries) => {
             let entries: Vec<_> = entries
@@ -197,6 +202,11 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
             let mark = pushed(args, b)?;
             b.call(f, mark, 0, false)
         }
+        T::New(f, args) => {
+            let f = built(f, b)?;
+            let mark = pushed(args, b)?;
+            b.new_(f, mark)
+        }
         T::Cond(c, x, y) => {
             let (c, x, y) = (built(c, b)?, built(x, b)?, built(y, b)?);
             b.cond(c, x, y)
@@ -209,9 +219,9 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
             let x = built(x, b)?;
             b.length(x)
         }
-        T::Plus(x, y) => {
+        T::Bin(op, x, y) => {
             let (x, y) = (built(x, b)?, built(y, b)?);
-            b.bin(BinOp::Plus, x, y)?
+            b.bin(*op, x, y)?
         }
         T::Array(items, aux) => {
             let mark = pushed(items, b)?;
@@ -342,13 +352,24 @@ fn rows(t: &T, b: &mut Bir, vars: &mut Vec<crate::bir::VarId>) -> Node {
             let (x, y) = (rows(x, b, vars), rows(y, b, vars));
             plain::seq(b, x, y)
         }
+        T::New(f, args) => {
+            let (callee, args) = (rows(f, b, vars), list(args, b, vars));
+            plain::node(
+                b,
+                View::JNew {
+                    callee,
+                    args: &args,
+                },
+                1,
+            )
+        }
         T::Length(x) => {
             let value = rows(x, b, vars);
             plain::node(b, View::JLength { value }, 0)
         }
-        T::Plus(x, y) => {
+        T::Bin(op, x, y) => {
             let (x, y) = (rows(x, b, vars), rows(y, b, vars));
-            plain::bin(b, BinOp::Plus, x, y)
+            plain::bin(b, *op, x, y)
         }
         T::Array(items, aux) => {
             let values = list(items, b, vars);
@@ -450,20 +471,34 @@ fn rows(t: &T, b: &mut Bir, vars: &mut Vec<crate::bir::VarId>) -> Node {
     }
 }
 
-/// `let v9 = <t>;`, or `throw <t>;`, as the legacy printer writes it after one
+/// The statement an expression is printed in.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Let,
+    Throw,
+    Exp,
+}
+
+/// `<t>` in the statement `place`, on variable `v9`, as the legacy printer writes it after one
 /// reformat, and as today's oxc printer writes it, if it has a rule.
-fn texts(t: &T, throw: bool, debug: bool) -> (String, Result<String, Unsupported>) {
+fn texts(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsupported>) {
+    let (legacy, today) = printed(t, place, debug);
+    (reformat(&legacy, mode()).unwrap(), today)
+}
+
+/// [`texts`] before the reformat, which refuses a text that is no program.
+fn printed(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsupported>) {
     let mut a = JsArena::default();
     let value = legacy(t, &mut a);
-    let kind = if throw {
-        StmtKind::Throw(value)
-    } else {
-        StmtKind::Variable(a.var_id(VarDecl {
+    let kind = match place {
+        Place::Throw => StmtKind::Throw(value),
+        Place::Exp => StmtKind::Exp(value),
+        Place::Let => StmtKind::Variable(a.var_id(VarDecl {
             ident: ident(9),
             value: Some(value),
             property: LetKind::Strict,
             ident_info: IdentInfo::default(),
-        }))
+        })),
     };
     let statement = a.stmt(kind);
     let program = JsDepsProgram {
@@ -493,18 +528,15 @@ fn texts(t: &T, throw: bool, debug: bool) -> (String, Result<String, Unsupported
         false,
     );
     let today = crate::emit::emit(&program, &resolver, &[], debug, false, false);
-    (
-        reformat(&framed(&printed), mode()).unwrap(),
-        today.map(|(text, _)| framed(&text)),
-    )
+    (framed(&printed), today.map(|(text, _)| framed(&text)))
 }
 
 /// `value` as [`texts`] frames it, printed from the builder's tree.
-fn program<'a>(b: &mut Builder<'a>, value: J<'a>, throw: bool) -> String {
-    let statement = if throw {
-        b.throw(value)
-    } else {
-        b.declare(9, LetKind::Strict as u8, Some(value))
+fn program<'a>(b: &mut Builder<'a>, value: J<'a>, place: Place) -> String {
+    let statement = match place {
+        Place::Throw => b.throw(value),
+        Place::Exp => b.exp(value),
+        Place::Let => b.declare(9, LetKind::Strict as u8, Some(value)),
     };
     text(b, statement)
 }
@@ -582,8 +614,8 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
 }
 
 /// What is asserted of every form. Returns the text.
-fn compare(t: &T, throw: bool, debug: bool, today_has_a_rule: bool) -> String {
-    let (expected, today) = texts(t, throw, debug);
+fn compare(t: &T, place: Place, debug: bool, today_has_a_rule: bool) -> String {
+    let (expected, today) = texts(t, place, debug);
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     b.debug = debug;
@@ -596,7 +628,7 @@ fn compare(t: &T, throw: bool, debug: bool, today_has_a_rule: bool) -> String {
     let mut arena = Bir::for_rows();
     let node = rows(t, &mut arena, &mut Vec::new());
     same_rows(&b, &value.expr, &arena, node, t);
-    let actual = program(&mut b, value, throw);
+    let actual = program(&mut b, value, place);
     assert_eq!(expected, actual, "{t:?}");
     match today {
         Ok(today) => assert_eq!(today, actual, "today's oxc printer: {t:?}"),
@@ -609,8 +641,10 @@ fn compare(t: &T, throw: bool, debug: bool, today_has_a_rule: bool) -> String {
 /// Every form in a declaration and in a `throw`, with and without the debug
 /// name.
 fn oracle(t: &T) {
-    for (throw, debug) in [(false, false), (false, true), (true, false), (true, true)] {
-        compare(t, throw, debug, true);
+    for place in [Place::Let, Place::Throw] {
+        for debug in [false, true] {
+            compare(t, place, debug, true);
+        }
     }
 }
 
@@ -632,6 +666,34 @@ fn values() -> Vec<T> {
         T::Seq(b(v(1)), b(v(2))),
         T::Cond(b(v(1)), b(v(2)), b(v(4))),
     ]
+}
+
+/// Operands that print with a unary operator in front, which the left side of
+/// `**` may not.
+fn negatives() -> Vec<T> {
+    vec![T::Await(b(v(1))), T::Json("-2"), T::Object(vec![])]
+}
+
+/// A form that begins a statement: an object there has parentheses, also
+/// under an identity `Some`. (A statement without an effect is dropped by
+/// the program, which is not the constructors'.)
+#[test]
+fn a_form_begins_an_expression_statement() {
+    let object = || T::Object(vec![(K::Name("a"), v(1))]);
+    let block = || T::Block(TagInfo::Extension, vec![v(1), v(2)]);
+    for t in [
+        T::Await(b(v(1))),
+        T::Flat(b(v(0)), b(v(1))),
+        T::Tagged(b(v(0)), vec!["a"], vec![]),
+        T::Some(b(effect()), true),
+        T::Array(vec![effect()], 0),
+        call(T::Length(b(object())), vec![]),
+        call(T::Length(b(block())), vec![]),
+        call(T::Length(b(T::Some(b(object()), true))), vec![]),
+        call(T::Length(b(T::Array(vec![v(1)], 0))), vec![]),
+    ] {
+        compare(&t, Place::Exp, false, true);
+    }
 }
 
 #[test]
@@ -727,17 +789,17 @@ fn a_spread_of_an_object_is_an_entry() {
 fn the_keys_today_s_oxc_printer_has_no_rule_or_another_for() {
     let symbol = T::Object(vec![(K::Name("a"), v(1)), (K::Symbol, T::Str("n"))]);
     assert_eq!(
-        texts(&symbol, false, false).1,
+        texts(&symbol, Place::Let, false).1,
         Err(Unsupported("symbol object key"))
     );
-    compare(&symbol, false, false, false);
+    compare(&symbol, Place::Let, false, false);
     let exotic = T::Object(vec![(K::Name("\\\"__proto__\""), v(1))]);
-    let (legacy, today) = texts(&exotic, false, false);
+    let (legacy, today) = texts(&exotic, Place::Let, false);
     assert_ne!(today.unwrap(), legacy);
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let value = built(&exotic, &mut b).unwrap();
-    assert_eq!(program(&mut b, value, false), legacy);
+    assert_eq!(program(&mut b, value, Place::Let), legacy);
 }
 
 /// The forms of a block by the variants of the tag information: a variant
@@ -1090,22 +1152,54 @@ fn a_thrown_exception_gets_its_stack_once() {
     assert_eq!(room(&again), (3, 3));
     // `throw` is where it happens, and only for the block itself.
     let some = T::Some(b_(block.clone()), true);
-    assert!(compare(&block, true, false, true).contains("new Error()"));
-    assert!(!compare(&some, true, false, true).contains("new Error()"));
-    assert!(!compare(&block, false, false, true).contains("new Error()"));
+    assert!(compare(&block, Place::Throw, false, true).contains("new Error()"));
+    assert!(!compare(&some, Place::Throw, false, true).contains("new Error()"));
+    assert!(!compare(&block, Place::Let, false, true).contains("new Error()"));
 }
 
 #[test]
 fn an_option_is_its_value_or_a_call_of_the_runtime() {
+    for callee in [v(1), effect(), T::Length(b(effect()))] {
+        oracle(&T::New(b(T::Some(b(callee), true)), vec![v(1)]));
+    }
     for identity in [true, false] {
         for value in values() {
+            oracle(&T::New(b(v(1)), vec![T::Some(b(value.clone()), identity)]));
             oracle(&T::Some(b(value.clone()), identity));
             oracle(&T::Length(b(T::Some(b(value.clone()), identity))));
-            oracle(&T::Plus(b(v(1)), b(T::Some(b(value.clone()), identity))));
+            oracle(&T::Bin(
+                BinOp::Plus,
+                b(v(1)),
+                b(T::Some(b(value.clone()), identity)),
+            ));
             oracle(&call(T::Some(b(value), identity), vec![UNIT]));
         }
         oracle(&T::Some(b(T::Some(b(UNIT), false)), identity));
         oracle(&T::Length(b(T::Some(b(T::Object(vec![])), identity))));
+    }
+}
+
+/// `oxc_codegen` reads the shape of the left operand of `**`; under a wrapper
+/// the precedence it hands down has to do. The oracle is today's oxc printer
+/// alone: the legacy one writes the text of a JSON literal at any level, and
+/// `-2 ** x` is no JavaScript.
+#[test]
+fn the_base_of_a_power_has_its_parentheses_through_an_option() {
+    for value in values().into_iter().chain(negatives()) {
+        let some = |t: T| T::Some(b(t), true);
+        for base in [value.clone(), some(value.clone()), some(some(value))] {
+            let t = T::Bin(BinOp::Pow, b(base), b(v(1)));
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let value = built(&t, &mut b).unwrap();
+            let actual = program(&mut b, value, Place::Let);
+            assert_eq!(
+                printed(&t, Place::Let, false).1,
+                Ok(actual.clone()),
+                "{t:?}"
+            );
+            assert_eq!(reformat(&actual, mode()).unwrap(), actual, "a program");
+        }
     }
 }
 
@@ -1180,18 +1274,18 @@ fn await_flat_calls_and_record_rests_print_as_both_printers_print_them() {
     }
 }
 
-/// OCaml (`js_dump.ml:600`) and the legacy printer write the source of a
+/// OCaml (`js_dump.ml:592`) and the legacy printer write the source of a
 /// record rest at level 0, so that of a comma only the first part is the
 /// argument: `rest(a, b)`. Today's oxc printer and the builder write a tree,
 /// whose argument is the comma.
 #[test]
 fn the_source_of_a_record_rest_is_one_argument() {
     let t = T::Array(vec![T::Rest(vec!["a"], b(T::Seq(b(v(1)), b(v(2)))))], 0);
-    let (legacy, today) = texts(&t, false, false);
+    let (legacy, today) = texts(&t, Place::Let, false);
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let value = built(&t, &mut b).unwrap();
-    let actual = program(&mut b, value, false);
+    let actual = program(&mut b, value, Place::Let);
     assert_eq!(today, Ok(actual.clone()));
     assert!(legacy.contains("(v1, v2)") && actual.contains("((v1, v2))"));
 }
@@ -1268,7 +1362,10 @@ fn a_copy_of_a_literal_without_operands_is_the_literal() {
         let copy = b.copy_leaf(&value.expr);
         assert_eq!(copy.row, value.row);
         assert_ne!(copy.expr.node_id(), value.expr.node_id());
-        assert_eq!(program(&mut b, copy, false), program(&mut b, value, false));
+        assert_eq!(
+            program(&mut b, copy, Place::Let),
+            program(&mut b, value, Place::Let)
+        );
     }
 }
 
