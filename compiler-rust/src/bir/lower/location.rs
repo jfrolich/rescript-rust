@@ -281,6 +281,36 @@ mod oracle_tests {
         }
     }
 
+    /// A sequence that ends in a conditional: with a pure arm that becomes a
+    /// statement, which must follow the head of the sequence.
+    #[test]
+    fn a_conditional_that_ends_a_branch_follows_its_head() {
+        for arms in 0..4 {
+            for branch in [false, true] {
+                let mut a = LamArena::new();
+                let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                let mut arm = |a: &mut LamArena, at: usize, effect: bool| {
+                    if effect {
+                        located_sequence(a, &mut locations, at, 1, true)
+                    } else {
+                        a.const_(Constant::Int { i: 1, comment: None })
+                    }
+                };
+                let then_ = arm(&mut a, 100, arms & 1 != 0);
+                let else_ = arm(&mut a, 200, arms & 2 != 0);
+                let head = arm(&mut a, 0, true);
+                let default = arm(&mut a, 300, true);
+                let conditional = a.if_raw(x, then_, else_);
+                let mut root = a.seq_raw(head, conditional);
+                if branch {
+                    root = a.string_switch(x, &[("a", root)], Some(default));
+                }
+                super::super::oracle_tests::compare_mapped(a, root, &locations);
+            }
+        }
+    }
+
     /// Two and three catches in one table, with located, equal and sequence
     /// handlers: the clauses of the dispatch follow the rule of a switch.
     #[test]
