@@ -48,6 +48,9 @@ pub(crate) struct Sealed {
     /// Counted by [`run`] from the arena's table of literals, before and
     /// after its walk.
     pub seal_dropped_literals: usize,
+    /// Nodes the walk read to find the function literals of the final
+    /// statements. One step each.
+    pub seal_descended: usize,
 }
 
 /// Offer `statement`, in a list of `mode`, to the rules F1 to F8. A rule
@@ -351,6 +354,6 @@ mod tests {
     /// The size of the counters the seal reports.
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Sealed>(), 88);
+        assert_eq!(std::mem::size_of::<Sealed>(), 96);
     }
 }

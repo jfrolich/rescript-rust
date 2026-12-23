@@ -55,7 +55,7 @@ enum Fate {
     /// It stays.
     Live,
     /// Dead with an effect: its value as a statement
-    /// (`DeadNonPure`, js_pass_tailcall_inline.ml:122-125).
+    /// (`DeadNonPure`, js_pass_tailcall_inline.ml:190-192).
     Effect,
     /// The pass marked it dead and visits its list no more: the printer
     /// writes nothing for it, between two line breaks. An empty block.
@@ -66,7 +66,7 @@ enum Fate {
 
 /// A function literal that is no method, not `async` and without a
 /// directive (`inline_function_decl_from_variable`), as the value of a
-/// `let` or as what a tail call calls. 28 bytes.
+/// `let` or as what a tail call calls. 32 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Callee {
     header: FuncId,
@@ -76,6 +76,8 @@ struct Callee {
     around: u32,
     /// The entries of its body.
     entries: (u32, u32),
+    /// The function literals below it.
+    literals: u32,
     /// The tail call it is spliced at.
     call: u32,
     /// Its statements are in the list of that call.
@@ -185,6 +187,9 @@ pub(crate) struct Spliced {
     pub splice_steps: usize,
     /// Statements the substitution was offered, one step each.
     pub splice_statements: usize,
+    /// Nodes the substitution's walk read to find function literals. One
+    /// step each.
+    pub splice_descended: usize,
 }
 
 /// The tables of one unit, reused by the next.
@@ -220,6 +225,11 @@ pub(crate) struct Plan<B: JsStmt> {
     /// The tail call entered last in each open list, `NONE` when its last
     /// statement is none.
     lists: smallvec::SmallVec<[u32; 16]>,
+    /// The literals the walk went into.
+    entered_literals: u32,
+    /// [`Rules::literals`] of the substitution: what [`open_list`] put in
+    /// place and took away since the walk asked.
+    moved_literals: isize,
     /// A list of the unit changes.
     changes: bool,
     pub(crate) done: Spliced,
@@ -244,6 +254,8 @@ impl<B: JsStmt> Default for Plan<B> {
             entered: Default::default(),
             literals: Default::default(),
             lists: Default::default(),
+            entered_literals: 0,
+            moved_literals: 0,
             changes: false,
             done: Spliced::default(),
         }
@@ -268,7 +280,7 @@ impl<B: JsStmt> Record<'_, B> {
     /// Cost: O(1), one push.
     fn callee(&mut self, header: FuncId, declaration: u32, start: u32) -> u32 {
         let around = self.around();
-        self.plan.callees.push(Callee { header, declaration, around, entries: (start, start), call: NONE, placed: false });
+        self.plan.callees.push(Callee { header, declaration, around, entries: (start, start), literals: 0, call: NONE, placed: false });
         index(self.plan.callees.len() - 1)
     }
 }
@@ -353,6 +365,10 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             Some(last) if last.header == header => index(self.plan.callees.len() - 1),
             _ => self.around(),
         };
+        self.plan.entered_literals += 1;
+        if callee != self.around() {
+            self.plan.callees[callee as usize].literals = self.plan.entered_literals;
+        }
         let log = &a.js_scope.as_ref().expect("lowering scope").names;
         self.plan.literals.push((callee, log.scope(header).expect("a function literal has a scope row").0));
     }
@@ -361,7 +377,9 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
     fn leave_literal(&mut self) {
         let (callee, _) = self.plan.literals.pop().expect("a literal entered");
         if callee != self.around() {
-            self.plan.callees[callee as usize].entries.1 = index(self.plan.entries.len());
+            let row = &mut self.plan.callees[callee as usize];
+            row.entries.1 = index(self.plan.entries.len());
+            row.literals = self.plan.entered_literals - row.literals;
         }
     }
 
@@ -493,6 +511,7 @@ pub(crate) fn seal<B: JsStmt>(
     plan.entered.clear();
     plan.literals.clear();
     plan.lists.clear();
+    plan.entered_literals = 0;
     plan.done = Spliced::default();
     a.js_scope.as_mut().expect("lowering scope").decisions.clear();
     let live = a.func_owners.iter().flatten().count();
@@ -501,7 +520,8 @@ pub(crate) fn seal<B: JsStmt>(
     }
     let list = js.body(a, root, 0);
     let mut rules = Record { plan: &mut *plan, sealed: &mut *sealed };
-    let (list, changed) = walk::run(js, a, &mut rules, list, Mode::Seal, live, stacks);
+    let (list, changed) = walk::run(js, a, &mut rules, list, Mode::Seal, live, (&mut *stacks.0, stacks.1));
+    sealed.seal_descended = stacks.0.descended;
     if changed {
         js.set_body_adopting(a, root, 0, list);
     } else {
@@ -564,7 +584,7 @@ impl<B: JsStmt> Plan<B> {
     /// entries.
     ///
     /// The pass maps a spliced body again at the call and binds the
-    /// arguments as they are (js_pass_tailcall_inline.ml:186-192): a tail
+    /// arguments as they are (js_pass_tailcall_inline.ml:261-266): a tail
     /// call inside a function that is an argument waits until a body around
     /// it is mapped again, and so does the removal of a declaration spliced
     /// after it was mapped. A declaration spliced before it was mapped (the
@@ -762,14 +782,15 @@ impl<B: JsStmt> Plan<B> {
 pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, stacks: (&mut Stacks<B>, &mut Vec<B::S>)) {
     if plan.done.spliced != 0 {
         plan.bind(a);
-        let live = a.func_owners.iter().flatten().count();
         for callee in 0..plan.callees.len() {
-            let Callee { header, call, .. } = plan.callees[callee];
+            let Callee { header, call, literals, .. } = plan.callees[callee];
             if call == NONE || plan.outer(call) != NONE || !plan.reached(a, call) {
                 continue;
             }
             let list = js.literal_body(a, header);
-            let (list, changed) = walk::run(js, a, &mut Substitute { plan: &mut *plan }, list, Mode::Off, live, (&mut *stacks.0, &mut *stacks.1));
+            plan.moved_literals = 0;
+            let (list, changed) = walk::run(js, a, &mut Substitute { plan: &mut *plan }, list, Mode::Off, literals as usize, (&mut *stacks.0, &mut *stacks.1));
+            plan.done.splice_descended += stacks.0.descended;
             if changed {
                 js.set_literal_body_adopting(a, header, list);
             } else {
@@ -799,7 +820,7 @@ pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B
 }
 
 /// The rules of the substitution's walk
-/// (`SubstituteInline`, js_pass_tailcall_inline.ml:59-118). An inner binder
+/// (`SubstituteInline`, js_pass_tailcall_inline.ml:62-97). An inner binder
 /// is a variable of its own, never the parameter, so nothing shadows one.
 struct Substitute<'a, B: JsStmt> {
     plan: &'a mut Plan<B>,
@@ -809,6 +830,11 @@ impl<B: JsStmt> Rules<B> for Substitute<'_, B> {
     /// Cost: that of [`open_list`].
     fn open(&mut self, js: &mut B, a: &mut Pools, list: B::L) -> (B::L, bool) {
         open_list(js, a, self.plan, list)
+    }
+
+    /// Cost: O(1).
+    fn literals(&mut self) -> isize {
+        std::mem::take(&mut self.plan.moved_literals)
     }
 
     /// The references of the statement's own expressions; an `if` whose
@@ -918,6 +944,10 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
                 out.push(js.declaration_value(a, statement));
                 continue;
             }
+            if callee != NONE {
+                // The literal goes, and what is below it with its statements.
+                plan.moved_literals -= 1 + plan.callees[callee as usize].literals as isize;
+            }
             if callee != NONE && !plan.callees[callee as usize].placed && plan.parked[callee as usize].is_none() {
                 let body = plan.statements(js, a, callee);
                 plan.parked[callee as usize] = Some(body);
@@ -1015,13 +1045,17 @@ impl<B: JsStmt> Plan<B> {
 
     /// Take the `return` of the call of `callee` apart: a declaration per
     /// parameter that is not replaced goes to `out`
-    /// (js_pass_tailcall_inline.ml:27-57, `inline_call`); returns the
+    /// (js_pass_tailcall_inline.ml:128-153, `inline_call`); returns the
     /// statements of the function. One step per argument and per node
     /// released.
     fn place(&mut self, js: &mut B, a: &mut Pools, statement: B::S, callee: u32, out: &mut Vec<B::S>) -> B::L {
         let body = self.statements(js, a, callee);
-        self.callees[callee as usize].placed = true;
-        let header = self.callees[callee as usize].header;
+        let row = &mut self.callees[callee as usize];
+        row.placed = true;
+        let header = row.header;
+        // A function called in place was counted where it stands: only its
+        // literal goes.
+        self.moved_literals += if row.declaration == NONE { -1 } else { row.literals as isize };
         let call = js.take_value(a, statement);
         let count = js.unpack_rev(a, call) - 1;
         let called = js.pop();
@@ -1042,7 +1076,7 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// Which parameters of the spliced functions are replaced
-    /// (`inline_call`, js_pass_tailcall_inline.ml:134-163): one no self tail
+    /// (`inline_call`, js_pass_tailcall_inline.ml:128-153): one no self tail
     /// call assigns (`VarFlags::LOOP_PARAM`), by the variable or the constant
     /// it is given. A parameter replaced by a
     /// parameter that is replaced itself is replaced by what that one is.
@@ -1127,7 +1161,7 @@ mod tests {
         use crate::bir::j::rows::E;
         assert_eq!(std::mem::size_of::<Entry>(), 8);
         assert_eq!(std::mem::size_of::<Declaration>(), 12);
-        assert_eq!(std::mem::size_of::<Callee>(), 28);
+        assert_eq!(std::mem::size_of::<Callee>(), 32);
         assert_eq!(std::mem::size_of::<Call>(), 24);
         assert_eq!(std::mem::size_of::<Argument<E>>(), 12);
         assert_eq!(std::mem::size_of::<Visit>(), 20);

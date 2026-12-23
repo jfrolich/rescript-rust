@@ -68,11 +68,13 @@ pub(crate) struct Stacks<B: JsStmt> {
     held: Vec<Held<B::S>>,
     /// The function literals of the held statements, in operand order.
     pub(super) literals: Vec<FuncId>,
+    /// Nodes the descents of the last [`run`] read ([`JsStmt::below`]).
+    pub(super) descended: usize,
 }
 impl<B: JsStmt> Default for Stacks<B> {
     /// Empty stacks. Cost: O(1), no allocation.
     fn default() -> Self {
-        Self { pending: Vec::new(), frames: Vec::new(), held: Vec::new(), literals: Vec::new() }
+        Self { pending: Vec::new(), frames: Vec::new(), held: Vec::new(), literals: Vec::new(), descended: 0 }
     }
 }
 
@@ -85,6 +87,12 @@ pub(crate) trait Rules<B: JsStmt> {
     /// Cost: O(1) unless the rules put another in its place.
     fn open(&mut self, _js: &mut B, _a: &mut Pools, list: B::L) -> (B::L, bool) {
         (list, false)
+    }
+    /// How many more function literals than the count [`run`] was given
+    /// stand below the lists the rules put in place since the last call.
+    /// Cost: O(1), called once per list opened and per statement offered.
+    fn literals(&mut self) -> isize {
+        0
     }
     /// Rewrite the statement in hand, or replace it by what is pushed on
     /// `pending`, the statement to be offered first on top.
@@ -140,13 +148,14 @@ struct Held<S> {
 /// everything below it. Returns the list to put back in its place and
 /// whether a statement of it was replaced (it is then put back with
 /// [`JsStmt::set_body_adopting`] or
-/// [`JsStmt::set_literal_body_adopting`]). `literals` is a bound of the
-/// live function literals below `list`: the descents for literals stop
-/// when as many were found.
+/// [`JsStmt::set_literal_body_adopting`]). `literals` is the number of the
+/// function literals below `list`, or more ([`Rules::literals`] corrects
+/// it): the descents for literals stop when as many were found.
 ///
 /// Cost: one step per statement taken out of a list or made by a rule
 /// (`Rules::step`), one move per statement staged, one per list and literal
-/// opened, and the nodes the descents read ([`JsStmt::below`]). Nothing is
+/// opened, and the nodes the descents read ([`JsStmt::below`]), counted in
+/// `Stacks::descended`. Nothing is
 /// allocated once `stacks` and `staged` have held as much.
 pub(crate) fn run<B: JsStmt, R: Rules<B>>(
     js: &mut B,
@@ -161,6 +170,7 @@ pub(crate) fn run<B: JsStmt, R: Rules<B>>(
     stacks.frames.clear();
     stacks.held.clear();
     stacks.literals.clear();
+    stacks.descended = 0;
     staged.clear();
     let mut walk = Walk { js, a, rules, stacks, staged, unfound: literals };
     walk.open_list(list, mode);
@@ -187,8 +197,15 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     /// Cost: that of `Rules::open`, one push.
     fn open_list(&mut self, list: B::L, mode: Mode) {
         let (list, changed) = self.rules.open(self.js, self.a, list);
+        self.recount();
         self.open(list, 0, mode);
         self.stacks.frames.last_mut().expect("the frame opened").marks.changed = changed;
+    }
+
+    /// Take the count of [`Rules::literals`] over.
+    /// Cost: O(1).
+    fn recount(&mut self) {
+        self.unfound = self.unfound.checked_add_signed(self.rules.literals()).expect("a function literal found twice");
     }
 
     /// Open the frame of `list`, read from statement `at`. One push.
@@ -256,6 +273,7 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     /// Cost: that of `Rules::step` and of [`Walk::enter`].
     fn offer(&mut self, statement: B::S, mode: Mode) -> bool {
         let outcome = self.rules.step(self.js, self.a, statement, mode, &mut self.stacks.pending);
+        self.recount();
         let marks = &mut self.stacks.frames.last_mut().expect("an open list").marks;
         match outcome {
             Outcome::Final { statement, literals, bodies, written } => {
@@ -278,12 +296,13 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
         let first = self.stacks.literals.len();
         if self.unfound != 0 {
             let found = &mut self.stacks.literals;
-            self.js.below(self.a, &mut statement, flag::HAS_FUN, |below| {
+            let read = self.js.below(self.a, &mut statement, flag::HAS_FUN, |below| {
                 if let Below::Function(header) = below {
                     found.push(header);
                 }
                 false
             });
+            self.stacks.descended += read as usize;
         }
         let literals = self.stacks.literals.len() - first;
         self.unfound = self.unfound.checked_sub(literals).expect("a function literal found twice");
