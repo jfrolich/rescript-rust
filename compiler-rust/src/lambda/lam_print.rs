@@ -595,7 +595,6 @@ fn format_raw_field_info(field_info: &FieldDbgInfo, f: &mut fmt::Formatter<'_>) 
         FieldDbgInfo::PolyVarContent => write!(f, "#"),
         FieldDbgInfo::Extension => write!(f, "ext"),
         FieldDbgInfo::Variant => write!(f, "var"),
-        FieldDbgInfo::VariantTag => write!(f, "tag"),
         FieldDbgInfo::Cons => write!(f, "cons"),
     }
 }
