@@ -1511,7 +1511,7 @@ fn a_statement_is_effect_free_when_everything_below_it_is() {
     assert!(one < 3 * 1_000 && ten < 3 * 10_000, "{one} {ten}");
 }
 
-/// What the close of a list reads of it (`close::decide`): each statement
+/// What the close of a list reads of it (`splice::Record::close`): each statement
 /// where it is, by position, through the readers of a statement in hand.
 /// The read finds the statement without reading a row: the rows read are
 /// those of the readers `read` calls, the same number for the first, the

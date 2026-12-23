@@ -2222,6 +2222,7 @@ mod statement_tests {
             let f = a.fun_id(FunInfo {
                 is_method: false,
                 params,
+                loop_params: None,
                 body,
                 return_unit: true,
                 async_: false,

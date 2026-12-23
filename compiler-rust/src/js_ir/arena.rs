@@ -400,6 +400,11 @@ pub struct FunInfo {
     pub is_method: bool,
     /// The parameters.
     pub params: IdentList,
+    /// The parameters a tail call of the function to itself assigns, in the
+    /// order of `params`: the copies the lowering of the loop makes
+    /// (`Js_fun_env.immutable_mask`, compiler/core/lam_compile.ml:1778).
+    /// `None` when there are none.
+    pub loop_params: Option<IdentList>,
     /// The function body.
     pub body: StmtList,
     /// Whether the function returns `unit`.
@@ -680,6 +685,7 @@ impl JsArena {
             funs: Table::new(FunInfo {
                 is_method: false,
                 params: IdentList(NonZeroU32::MIN),
+                loop_params: None,
                 body: empty_list,
                 return_unit: false,
                 async_: false,
@@ -1479,6 +1485,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<StmtKind>(), 16);
         assert_eq!(std::mem::size_of::<ExprNode>(), 20);
         assert_eq!(std::mem::size_of::<StmtNode>(), 20);
+        assert_eq!(std::mem::size_of::<FunInfo>(), 20);
         assert_eq!(std::mem::size_of::<Option<Expr>>(), 4);
     }
 

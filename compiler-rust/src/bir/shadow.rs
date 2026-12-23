@@ -947,6 +947,8 @@ pub(crate) struct LowerCandidate {
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
+    /// The program before the seal and the splice, without its exports.
+    pub unsealed: crate::js_ir::arena::JsDepsProgram,
     /// The references of `arena` the lowering decided to print as
     /// `globalThis.name` (`lower::globals`, `bridge_j::qualify`).
     pub qualified: Vec<crate::js_ir::arena::Expr>,
@@ -954,12 +956,11 @@ pub(crate) struct LowerCandidate {
     pub names: NameInput,
 }
 
-/// Step A's decisions (`lower::close`) against the legacy tail-call pass's
-/// on `program`, the program that pass receives on the new side (the
-/// lowering's references to shadowed globals qualified, then the flatten
-/// pass): the same identifiers on both sides, so the
+/// The splice's decisions (`lower::splice::Record`) against the legacy tail-call pass's
+/// on `program`, the program that pass would receive on the new side (the
+/// unit before its lists were sealed, then the flatten pass): the same identifiers on both sides, so the
 /// comparison is by declared identifier. A difference is a finding, counted
-/// in the report, not a failure of the gate: the legacy pass still decides.
+/// in the report; the texts are the gate.
 /// Check mode only. One hash lookup per row and per legacy identifier; the
 /// identifiers are those of the legacy JS IR, which has no dense index.
 pub(crate) fn compare_decisions(
@@ -1003,18 +1004,15 @@ pub(crate) fn compare_decisions(
 pub(crate) fn prepare_lower(
     arena: &LamArena,
     root: Lam,
-    locations: Option<&crate::lambda::LamLocTable>,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
+    options: super::lower::Options<'_>,
 ) -> Result<LowerCandidate, LowerFailure> {
+    use super::lower::Options;
     let (input, catch_only) = super::bridge::import_for_lowering(arena, root);
     let input = input.map_err(|reason| match reason.0 {
         "shared Lambda subtree with binder" | "shared Lambda expansion" => LowerFailure::Unsupported(reason, catch_only),
         _ => LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")),
     })?;
-    let lowered = super::lower::lower_with_resolver(input, locations, false, resolver, cross_module_inline, check_div_by_zero, jsx_preserve).map_err(|reason| LowerFailure::Unsupported(reason, false))?;
+    let lowered = super::lower::lower_with(input, Options { keep_unsealed: true, ..options }).map_err(|reason| LowerFailure::Unsupported(reason, false))?;
     lowered
         .program
         .arena
@@ -1030,7 +1028,7 @@ pub(crate) fn prepare_lower(
     if arena.node_count() <= 128 {
         let (direct, _) = super::bridge::import_for_lowering(arena, root);
         let direct = direct.map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct import: {e}")))?;
-        let direct = super::lower::lower_with_resolver(direct, locations, true, resolver, cross_module_inline, check_div_by_zero, jsx_preserve)
+        let direct = super::lower::lower_with(direct, Options { direct: true, ..options })
             .map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct lower: {e}")))?;
         let direct = super::bridge_j::export_js(&direct.program)
             .map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct export: {e}")))?;
@@ -1039,24 +1037,19 @@ pub(crate) fn prepare_lower(
             .map_err(LowerFailure::Error)?;
     }
     let scope = lowered.program.arena.js_scope.as_ref().expect("lowering scope");
-    // A statement the lowering moves out of a copied list is copied, and
-    // decided, again: the last decision of a variable is the one that stands.
-    let mut last = vec![u32::MAX; lowered.program.arena.vars.len()];
-    for (index, decision) in scope.decisions.iter().enumerate() {
-        last[decision.var.index()] = index as u32;
-    }
     let decisions: Vec<_> = scope
         .decisions
         .iter()
-        .enumerate()
-        .filter(|(index, decision)| last[decision.var.index()] == *index as u32)
-        .map(|(_, decision)| {
+        .map(|decision| {
             let origin = lowered.program.arena.vars.j_origin[decision.var.index()];
             (lowered.program.idents[origin.index()], *decision)
         })
         .collect();
-    let mut stats = lowered.switch_stats;
-    stats.decisions.decision_reclosed = scope.decisions.len() - decisions.len();
+    let stats = lowered.switch_stats;
+    let unsealed = lowered
+        .unsealed
+        .expect("check mode keeps the unsealed unit")
+        .map_err(|error| LowerFailure::Error(anyhow::anyhow!("lower export before the seal: {error}")))?;
     let bir = &lowered.program.arena;
     let names = NameInput {
         idents: (0..bir.vars.len())
@@ -1070,6 +1063,7 @@ pub(crate) fn prepare_lower(
     };
     Ok(LowerCandidate {
         decisions,
+        unsealed,
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
@@ -1183,7 +1177,7 @@ mod lower_tests {
         let body = arena.var(id);
         let binding = arena.let_(crate::lambda::lam_compat::LetKind::Strict, id, constant, body);
         let root = arena.seq_raw(binding, binding);
-        let result = prepare_lower(&arena, root, None, None, false, true, false);
+        let result = prepare_lower(&arena, root, Default::default());
         assert!(matches!(result, Err(LowerFailure::Unsupported(
             super::super::bridge::Unsupported("shared Lambda subtree with binder"), false
         ))));

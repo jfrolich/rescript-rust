@@ -9,8 +9,8 @@
 //! BACKEND_LOWERING 6 are not its work.
 //!
 //! Slices: T6a is the handle, the table, the leaves and the operators, calls
-//! and members; T6b is statements and statement lists. Until a slice is
-//! built its bodies are `todo!` and its tests are ignored by its name.
+//! and members; T6b is statements and statement lists; T6c, the literals
+//! whose form depends on their shape, is `emit/builder_shape.rs`.
 //!
 //! # The flags of a node
 //!
@@ -39,6 +39,8 @@
 //! | `New` | no | no | no | no |
 //! | `Fun` | yes (a literal runs nothing, whatever its body is) | yes | no | no |
 //!
+//! The kinds of T6c have their table in `emit/builder_shape.rs`.
+//!
 //! `HAS_FUN`, `SEAL` and `HAS_GLOBAL` hold for a node, and for a statement,
 //! when they hold for anything it is built from. `SEAL` is set where it
 //! starts: by [`Builder::bin`] for `&&`, `||` and `|` whose right operand is
@@ -47,6 +49,7 @@
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
+use super::builder_shape::{self as shape, Omitted, Shape};
 use super::{Unsupported, literal, walk};
 use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::normalize_float_literal_for_js_into;
@@ -73,15 +76,15 @@ const FLOAT_ZERO_TEXT: u32 = 1;
 
 /// `PURE` and `STRICT`, which a node of the table takes from its operands
 /// alike (except `Bin`'s `STRICT`).
-const PURITY: u16 = flag::PURE | flag::STRICT;
+pub(super) const PURITY: u16 = flag::PURE | flag::STRICT;
 
 /// `HAS_FUN`, `SEAL` and `HAS_GLOBAL`: what a node holds when an operand
 /// holds it.
-const INHERITED: u16 = flag::HAS_FUN | flag::SEAL | flag::HAS_GLOBAL;
+pub(super) const INHERITED: u16 = flag::HAS_FUN | flag::SEAL | flag::HAS_GLOBAL;
 
 /// The flags of a node with one operand whose `kept` flags hold when they
 /// hold for the operand. O(1).
-fn of_operand(operand: Row, kept: u16) -> u16 {
+pub(super) fn of_operand(operand: Row, kept: u16) -> u16 {
     operand.flags & (kept | INHERITED)
 }
 
@@ -169,7 +172,7 @@ pub(crate) struct J<'a> {
 
 /// The first operand of a list a constructor consumes ([`Builder::mark`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Mark(u32);
+pub(crate) struct Mark(pub(super) u32);
 
 /// A statement in flight, in the form the lowering's rules read (a `return`
 /// always has its value, an `if` always has both blocks): the print form is
@@ -231,19 +234,31 @@ pub(crate) struct Builder<'a> {
     pub ast: AstBuilder<'a>,
     /// The row of every node built, dense by `node_id`; entry 0 is unused
     /// (`NodeId::DUMMY`).
-    rows: Vec<Row>,
+    pub(super) rows: Vec<Row>,
     /// Operands of the list constructors, pushed by the caller.
-    operands: Vec<J<'a>>,
+    pub(super) operands: Vec<J<'a>>,
     /// Statements staged for the next [`Builder::list`].
     staged: Vec<S<'a>>,
     /// The statements of the lists in flight; `None` once taken.
     pool: Vec<Option<S<'a>>>,
     /// Unit operations: one per node built and one per operand of a list.
     pub steps: u64,
-    /// The normalized text of the float literal [`Builder::number`] reads,
-    /// cleared and reused: it grows to the longest literal of the builder's
-    /// life and allocates nothing after that.
-    float_text: String,
+    /// The text a constructor normalizes before it is copied into the arena:
+    /// a float or a bigint literal, a property name that is made (`_1`, a
+    /// module's field). Cleared and reused: it grows to the longest text of
+    /// the builder's life and allocates nothing after that.
+    pub(super) text: String,
+    /// The shape of each block literal, by the payload of its row
+    /// (`emit/builder_shape.rs`). 16 bytes a block literal.
+    pub(super) shapes: Vec<Shape>,
+    /// The operands the block literals do not print, run after run
+    /// ([`Shape`]). 4 bytes an operand omitted.
+    pub(super) omitted: Vec<Omitted>,
+    /// Constructors of variants print the name of the constructor under
+    /// `[Symbol.for("name")]` (`Build::debug`, the `-bs-g` flag): a fact of
+    /// the unit, set where the builder is made and kept by
+    /// [`Builder::clear`].
+    pub debug: bool,
     /// The member reads [`Builder::copy_members`] has still to write, the
     /// innermost last: the copied property of each with the `aux` and the
     /// payload of its row. Empty between calls and kept, so that a copy
@@ -268,9 +283,8 @@ pub(crate) struct Builder<'a> {
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
     literals: Vec<List>,
-    /// The allocation of the work stack of [`Builder::references`],
-    /// [`Builder::return_calls`] and [`Builder::below`], kept between
-    /// walks. Such a stack holds
+    /// The allocation of the work stack of [`Builder::references`] and
+    /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
     /// builder keeps the storage as words and each walk takes it as an
     /// empty vector of references ([`recycle`]). Always empty.
@@ -307,6 +321,10 @@ pub(crate) enum Below {
     Global(u32),
 }
 
+/// What a debug build says of a [`Kind::Spread`] that is no element or
+/// argument.
+const MISPLACED_SPREAD: &str = "a spread that is no element or argument";
+
 /// The property of a member read, taken from the read it is copied from.
 enum Property<'a> {
     /// `object.name`.
@@ -332,7 +350,10 @@ impl<'a> Builder<'a> {
             staged: Vec::new(),
             pool: Vec::new(),
             steps: 0,
-            float_text: String::new(),
+            text: String::new(),
+            shapes: Vec::new(),
+            omitted: Vec::new(),
+            debug: false,
             members: Vec::new(),
             aliases: Vec::new(),
             path: Vec::new(),
@@ -357,6 +378,8 @@ impl<'a> Builder<'a> {
         self.pool.clear();
         self.aliases.clear();
         self.literals.clear();
+        self.shapes.clear();
+        self.omitted.clear();
         self.steps = 0;
     }
 
@@ -373,13 +396,16 @@ impl<'a> Builder<'a> {
 
     /// Give `expr` the next `node_id`, push its row and count the step.
     /// O(1): one store into the node and one push onto the table. A debug
-    /// build reads the operands once ([`Builder::operands_have_rows`]):
-    /// each has a row, or is a leaf of the printed form.
-    fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
+    /// build reads the operands ([`Builder::operands_have_rows`],
+    /// [`Builder::spreads_are_written`]): each has a row, or is a leaf of
+    /// the printed form, and a spread stands where `...` is written. A JSON literal is
+    /// one node of any size, whose parts have no row.
+    pub(super) fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
         debug_assert!(
-            Self::operands_have_rows(&expr),
+            row.kind == Kind::Json || Self::operands_have_rows(&expr),
             "an operand without a row that is no leaf of a printed form: the descent would stop at it"
         );
+        debug_assert!(row.kind == Kind::Json || self.spreads_are_written(&expr), "{MISPLACED_SPREAD}");
         expr.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -388,12 +414,12 @@ impl<'a> Builder<'a> {
 
     /// `-value`, a node of the printed form without a row of its own (the
     /// row is that of the constructor that writes it). O(1).
-    fn negation(&self, value: Expression<'a>) -> Expression<'a> {
+    pub(super) fn negation(&self, value: Expression<'a>) -> Expression<'a> {
         Expression::new_unary_expression(SPAN, UnaryOperator::UnaryNegation, value, &self.ast)
     }
 
     /// The numeric literal `value` (not negative). O(1).
-    fn numeric(&self, value: f64) -> Expression<'a> {
+    pub(super) fn numeric(&self, value: f64) -> Expression<'a> {
         Expression::new_numeric_literal(SPAN, value, None, NumberBase::Decimal, &self.ast)
     }
 
@@ -526,43 +552,49 @@ impl<'a> Builder<'a> {
                 if !n.value.chars().all(|c| c.is_ascii_digit()) {
                     return Err(Unsupported("non-decimal bigint"));
                 }
-                let digits = self.ast.allocator().alloc_str(&n.value);
-                let literal = Expression::new_big_int_literal(
-                    SPAN,
-                    digits,
-                    None,
-                    BigintBase::Decimal,
-                    &self.ast,
-                );
                 let mut aux = num::BIGINT;
                 if n.value != "0" {
                     aux |= num::NONZERO;
                 }
-                let expr = if n.positive {
+                if n.positive {
                     aux |= num::POSITIVE;
-                    literal
-                } else {
-                    self.negation(literal)
-                };
+                }
+                let expr = self.bigint_literal(n.positive, &n.value);
                 Ok(self.attach(expr, row(aux, 0)))
             }
             Number::Float(f) => {
-                self.float_text.clear();
-                normalize_float_literal_for_js_into(&f.f, &mut self.float_text);
-                let value =
-                    self.float_text.parse::<f64>().map_err(|_| Unsupported("float literal"))?;
-                let literal = if value.is_nan() {
-                    Expression::new_identifier(SPAN, "NaN", &self.ast)
-                } else if value.is_infinite() {
-                    Expression::new_identifier(SPAN, "Infinity", &self.ast)
-                } else {
-                    self.numeric(value.abs())
-                };
-                let expr = if value.is_sign_negative() { self.negation(literal) } else { literal };
+                let expr = self.float_literal(&f.f)?;
                 let payload = if f.f == "0." { FLOAT_ZERO_TEXT } else { 0 };
                 Ok(self.attach(expr, row(num::FLOAT, payload)))
             }
         }
+    }
+
+    /// The bigint of `digits`, under a negation when it is not positive: the
+    /// printed form, without a row. O(length): copied into the arena.
+    pub(super) fn bigint_literal(&self, positive: bool, digits: &str) -> Expression<'a> {
+        let digits = self.ast.allocator().alloc_str(digits);
+        let literal =
+            Expression::new_big_int_literal(SPAN, digits, None, BigintBase::Decimal, &self.ast);
+        if positive { literal } else { self.negation(literal) }
+    }
+
+    /// The float spelled `text` in the source, as [`Builder::number`] prints
+    /// it: the printed form, without a row. A literal of digits that is too
+    /// large for a float (`1e400`) stays a number, as it is written; only one
+    /// spelled as the infinity is the name. O(length of the text).
+    pub(super) fn float_literal(&mut self, text: &str) -> Result<Expression<'a>, Unsupported> {
+        self.text.clear();
+        normalize_float_literal_for_js_into(text, &mut self.text);
+        let value = self.text.parse::<f64>().map_err(|_| Unsupported("float literal"))?;
+        let literal = if value.is_nan() {
+            Expression::new_identifier(SPAN, "NaN", &self.ast)
+        } else if value.is_infinite() && !self.text.contains(|c: char| c.is_ascii_digit()) {
+            Expression::new_identifier(SPAN, "Infinity", &self.ast)
+        } else {
+            self.numeric(value.abs())
+        };
+        Ok(if value.is_sign_negative() { self.negation(literal) } else { literal })
     }
 
     /// `!value`, as given (J-E8 is a rule, not this constructor). O(1).
@@ -667,6 +699,9 @@ impl<'a> Builder<'a> {
     /// operand is a chain of the same operator is marked for the seal, which
     /// writes it in print form. O(1).
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> Result<J<'a>, Unsupported> {
+        if left.row.kind == Kind::Spread || right.row.kind == Kind::Spread {
+            return Err(Unsupported("standalone spread"));
+        }
         let mut flags = bin_flags(op, left.row, right.row);
         // A chain the lowering built right-nested is not in print form.
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor)
@@ -820,16 +855,19 @@ impl<'a> Builder<'a> {
     /// stays where it is (the lowering's `Js::copy_leaf`). The row is the
     /// original's: a leaf has every flag from its constructor, and no
     /// function of the builder changes a row afterwards. O(1) but for a
-    /// string, a bigint and a name, whose text is copied into the arena:
-    /// O(length). Panics when `leaf` is not a `Var`, `Named`, `Number`,
-    /// `Str`, `Bool`, `Null` or `Undefined`.
+    /// string, a bigint, a name, a JSON literal and a template without
+    /// interpolation, whose text is copied into the arena: O(length). The
+    /// tree of a JSON literal is copied by recursion on its nesting, as
+    /// [`Builder::json`] parses it.
+    /// Panics when `leaf` is not a `Var`, `Named`, `Number`, `Str`, `Bool`,
+    /// `Null`, `Undefined`, `Json` or a `Template` without interpolation.
     pub fn copy_leaf(&mut self, leaf: &Expression<'a>) -> J<'a> {
         let row = self.row(leaf);
         assert!(
             matches!(
                 row.kind,
-                Kind::Var | Kind::Named | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined
-            ),
+                Kind::Var | Kind::Named | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined | Kind::Json
+            ) || (row.kind == Kind::Template && row.aux == 1),
             "a copy of a leaf that is a {:?}",
             row.kind
         );
@@ -932,7 +970,9 @@ impl<'a> Builder<'a> {
 
     /// `callee(arguments since mark)`. `info` is the lowering's call
     /// information; `pure` writes the pure annotation. A call is pure only
-    /// as `Array.isArray(x)` over a pure `x` (B:164). One step per
+    /// as `Array.isArray(x)` over a pure `x` (B:164). The row's `aux` is 1
+    /// when the one argument is the unit value, which is not printed: it is
+    /// what tells `f(())` from `f` without an argument. One step per
     /// argument.
     pub fn call(&mut self, callee: J<'a>, mark: Mark, info: u32, pure: bool) -> J<'a> {
         let start = mark.0 as usize;
@@ -951,7 +991,7 @@ impl<'a> Builder<'a> {
             flags |= operand.row.flags & INHERITED;
             argument_purity &= operand.row.flags;
             if !unit {
-                arguments.push(Argument::from(operand.expr));
+                arguments.push(shape::argument(operand, &self.ast));
             }
         }
         self.steps += count as u64;
@@ -961,7 +1001,7 @@ impl<'a> Builder<'a> {
         let mut node = CallExpression::new(SPAN, callee.expr, None, arguments, false, &self.ast);
         node.pure = pure;
         let expr = Expression::CallExpression(oxc_allocator::Box::new_in(node, &self.ast));
-        self.attach(expr, Row { flags, kind: Kind::Call, aux: 0, payload: info })
+        self.attach(expr, Row { flags, kind: Kind::Call, aux: u8::from(unit), payload: info })
     }
 
     /// `new callee(arguments since mark)`. One step per argument.
@@ -972,7 +1012,7 @@ impl<'a> Builder<'a> {
         let mut flags = callee.row.flags & INHERITED;
         for operand in self.operands.drain(start..) {
             flags |= operand.row.flags & INHERITED;
-            arguments.push(Argument::from(operand.expr));
+            arguments.push(shape::argument(operand, &self.ast));
         }
         self.steps += count as u64;
         let expr = Expression::new_new_expression(SPAN, callee.expr, None, arguments, &self.ast);
@@ -998,6 +1038,10 @@ impl<'a> Builder<'a> {
     /// Give `stmt` the next `node_id`, push its row and count the step: the
     /// statement twin of [`Builder::attach`]. O(1).
     fn attach_statement(&mut self, stmt: Statement<'a>, row: Row) -> S<'a> {
+        debug_assert!(
+            Self::own(&stmt).is_none_or(|value| self.row(value).kind != Kind::Spread),
+            "{MISPLACED_SPREAD}"
+        );
         stmt.set_node_id(NodeId::from_usize(self.rows.len()));
         self.rows.push(row);
         self.steps += 1;
@@ -1117,8 +1161,10 @@ impl<'a> Builder<'a> {
         self.attach_statement(stmt, row)
     }
 
-    /// `throw value;`. O(1).
+    /// `throw value;`; an exception block gets the field `Error: new
+    /// Error()` ([`Builder::with_stack`]). O(1).
     pub fn throw(&mut self, value: J<'a>) -> S<'a> {
+        let value = self.with_stack(value);
         let row = Self::statement(Kind::Throw, value.row.flags);
         let stmt = Statement::new_throw_statement(SPAN, value.expr, &self.ast);
         self.attach_statement(stmt, row)
@@ -1325,9 +1371,18 @@ impl<'a> Builder<'a> {
     /// statement from the reference up to `statement`, and into the
     /// handle's row.
     ///
+    /// Where the form of a node depends on whether its direct operand is
+    /// `undefined`, the node gets the form its constructor gives it, since
+    /// OCaml decides when it prints: an optional field of a block is left
+    /// out ([`Builder::leave_out`]), and the one argument of a call or of
+    /// `Primitive_option.some` is dropped when it is the unit value. These
+    /// references are replaced where their parent is read, so with fewer
+    /// `uses` than references they come before the others below it.
+    ///
     /// One step per node the walk reads, until the last reference
     /// replaced: O(nodes of the statement); and, for a replacement that
-    /// brings such a flag, one store per node above it (the path from the
+    /// brings such a flag, one store per node above it; for a block that
+    /// leaves a field out, one step per operand it leaves out then (the path from the
     /// statement to the node in hand is kept in [`Builder::path`], one
     /// entry a level). The work stack is one vector of the call (its
     /// references borrow the statement, so the builder cannot keep it):
@@ -1419,6 +1474,12 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            let row = self.row(expr);
+            if row.kind == Kind::Json {
+                continue;
+            }
+            // The nodes from here on are what `make` gives: not entered.
+            let made = self.rows.len();
             path.push(expr.node_id().index() as u32);
             match expr {
                 Expression::UnaryExpression(node) => work.push(Pending::Expression(&mut node.argument)),
@@ -1468,17 +1529,35 @@ impl<'a> Builder<'a> {
                 }
                 Expression::CallExpression(node) => {
                     let node = &mut **node;
+                    if matches!(row.kind, Kind::Call | Kind::Optional)
+                        && let [argument] = node.arguments.as_mut_slice()
+                        && self.is_reference(shape::argument_value(argument), variable)
+                    {
+                        self.steps += 1;
+                        let copy = make(self);
+                        added |= self.inherit(&path, copy.row);
+                        replaced += 1;
+                        if copy.row.kind == Kind::Undefined && copy.row.aux == 1 {
+                            node.arguments.clear();
+                            if row.kind == Kind::Call {
+                                self.rows[node.node_id.get().index()].aux = 1;
+                            }
+                        } else {
+                            *shape::argument_value_mut(argument) = copy.expr;
+                        }
+                        if replaced == uses {
+                            break;
+                        }
+                        work.push(Pending::Expression(&mut node.callee));
+                        continue;
+                    }
                     work.push(Pending::Expression(&mut node.callee));
-                    work.extend(node.arguments.iter_mut().map(|argument| {
-                        Pending::Expression(argument.as_expression_mut().expect("an argument that is an expression"))
-                    }));
+                    work.extend(node.arguments.iter_mut().map(|argument| Pending::Expression(shape::argument_value_mut(argument))));
                 }
                 Expression::NewExpression(node) => {
                     let node = &mut **node;
                     work.push(Pending::Expression(&mut node.callee));
-                    work.extend(node.arguments.iter_mut().map(|argument| {
-                        Pending::Expression(argument.as_expression_mut().expect("an argument that is an expression"))
-                    }));
+                    work.extend(node.arguments.iter_mut().map(|argument| Pending::Expression(shape::argument_value_mut(argument))));
                 }
                 Expression::Identifier(_)
                 | Expression::NullLiteral(_)
@@ -1486,6 +1565,48 @@ impl<'a> Builder<'a> {
                 | Expression::StringLiteral(_)
                 | Expression::NumericLiteral(_)
                 | Expression::BigIntLiteral(_) => {}
+                Expression::ParenthesizedExpression(node) => work.push(Pending::Expression(&mut node.expression)),
+                Expression::AwaitExpression(node) => work.push(Pending::Expression(&mut node.argument)),
+                Expression::ArrayExpression(node) => {
+                    work.extend(node.elements.iter_mut().map(|element| Pending::Expression(shape::element_value_mut(element))))
+                }
+                Expression::ObjectExpression(node) => {
+                    let node = &mut **node;
+                    let mut undefined = false;
+                    for field in node.properties.iter_mut().rev().filter(|field| shape::is_optional(field)) {
+                        let value = shape::property_value_mut(field);
+                        if replaced == uses || !self.is_reference(value, variable) {
+                            continue;
+                        }
+                        self.steps += 1;
+                        let copy = make(self);
+                        added |= self.inherit(&path, copy.row);
+                        replaced += 1;
+                        undefined |= copy.row.kind == Kind::Undefined;
+                        *value = copy.expr;
+                    }
+                    if undefined {
+                        self.leave_out(node);
+                    }
+                    if replaced == uses {
+                        break;
+                    }
+                    work.extend(
+                        node.properties
+                            .iter_mut()
+                            .map(shape::property_value_mut)
+                            .filter(|value| value.node_id().index() < made)
+                            .map(Pending::Expression),
+                    )
+                }
+                Expression::TemplateLiteral(node) => work.extend(node.expressions.iter_mut().map(Pending::Expression)),
+                Expression::TaggedTemplateExpression(node) => {
+                    let node = &mut **node;
+                    work.push(Pending::Expression(&mut node.tag));
+                    work.extend(node.quasi.expressions.iter_mut().map(Pending::Expression));
+                }
+                // The arrow a record rest calls: it holds no operand.
+                Expression::ArrowFunctionExpression(node) if node.node_id.get() == NodeId::DUMMY => {}
                 // The body of a function literal is a list by header, not
                 // below its node ([`Builder::function`]): the walk that
                 // enters it, as rows enter a `JFun`, is T6v's.
@@ -1530,6 +1651,9 @@ impl<'a> Builder<'a> {
     /// The operands of `expr`, each given to `each` in order. Nothing for
     /// a leaf, and nothing for the identifier an assignment writes, which
     /// is no expression ([`Builder::assigned`]). O(arity); no allocation.
+    /// A literal the printed form adds (the tag of a variant) is given like
+    /// an operand: it has no row. A JSON literal is not given to this
+    /// function: its parts are no operands, and its row's kind tells it.
     /// Panics on a node no constructor of the builder makes: the slice
     /// that adds a constructor adds its arm.
     fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
@@ -1567,16 +1691,27 @@ impl<'a> Builder<'a> {
                 each(&node.right);
             }
             Expression::CallExpression(node) => {
-                each(&node.callee);
+                if let Some(callee) = shape::callee(&node.callee) {
+                    each(callee);
+                }
                 for argument in &node.arguments {
-                    each(argument.as_expression().expect("an argument that is an expression"));
+                    each(shape::argument_value(argument));
                 }
             }
             Expression::NewExpression(node) => {
                 each(&node.callee);
                 for argument in &node.arguments {
-                    each(argument.as_expression().expect("an argument that is an expression"));
+                    each(shape::argument_value(argument));
                 }
+            }
+            Expression::ParenthesizedExpression(node) => each(&node.expression),
+            Expression::AwaitExpression(node) => each(&node.argument),
+            Expression::ArrayExpression(node) => node.elements.iter().map(shape::element_value).for_each(each),
+            Expression::ObjectExpression(node) => node.properties.iter().map(shape::property_value).for_each(each),
+            Expression::TemplateLiteral(node) => node.expressions.iter().for_each(each),
+            Expression::TaggedTemplateExpression(node) => {
+                each(&node.tag);
+                node.quasi.expressions.iter().for_each(each);
             }
             // A function literal has no operand: its body is a list by
             // header ([`Builder::function`]).
@@ -1595,7 +1730,7 @@ impl<'a> Builder<'a> {
     /// of a printed form: a literal the constructor writes beside its
     /// operands (the `null` of a nullish test, the key of a member read
     /// that is no identifier, the digits, `NaN` or `Infinity` under a
-    /// negative literal). A
+    /// negative literal, the tag of a variant). A
     /// node without a row reads the unused row 0, which has no flag, so
     /// the walks that are pruned by a flag ([`Builder::below`]) stop at
     /// it: an operand with `HAS_FUN` or `HAS_GLOBAL` wrapped in such a
@@ -1606,13 +1741,20 @@ impl<'a> Builder<'a> {
             match expr {
                 // An identifier without a row is `NaN` or `Infinity`.
                 Expression::NullLiteral(_)
+                | Expression::BooleanLiteral(_)
                 | Expression::NumericLiteral(_)
                 | Expression::BigIntLiteral(_)
                 | Expression::StringLiteral(_)
                 | Expression::Identifier(_) => true,
-                // A negative numeric key of a member read.
+                // A negative numeric key of a member read; the negative
+                // number a variant is tagged with.
                 Expression::UnaryExpression(node) => {
-                    node.operator == UnaryOperator::UnaryNegation && matches!(node.argument, Expression::NumericLiteral(_))
+                    node.operator == UnaryOperator::UnaryNegation
+                        && node.argument.node_id() == NodeId::DUMMY
+                        && matches!(
+                            node.argument,
+                            Expression::NumericLiteral(_) | Expression::BigIntLiteral(_) | Expression::Identifier(_)
+                        )
                 }
                 _ => false,
             }
@@ -1620,6 +1762,24 @@ impl<'a> Builder<'a> {
         let mut all = true;
         Self::each_operand(expr, |operand| all &= operand.node_id() != NodeId::DUMMY || printed_leaf(operand));
         all
+    }
+
+    /// Whether every operand of `expr` that is a [`Kind::Spread`] is an
+    /// element or an argument, where `...` is written: anywhere else it
+    /// would print as the value it spreads. What [`Builder::attach`]
+    /// asserts in a debug build; the constructors that return a `Result`
+    /// refuse such an operand before. O(arity); no allocation.
+    fn spreads_are_written(&self, expr: &Expression<'a>) -> bool {
+        let arguments = |list: &ArenaVec<'a, Argument<'a>>| list.iter().filter(|a| a.is_spread()).count();
+        let written = match expr {
+            Expression::ArrayExpression(node) => node.elements.iter().filter(|e| e.is_spread()).count(),
+            Expression::CallExpression(node) => arguments(&node.arguments),
+            Expression::NewExpression(node) => arguments(&node.arguments),
+            _ => 0,
+        };
+        let mut held = 0;
+        Self::each_operand(expr, |operand| held += usize::from(self.row(operand).kind == Kind::Spread));
+        held == written
     }
 
     /// Every reference and every function literal at or below `e`, each
@@ -1645,6 +1805,7 @@ impl<'a> Builder<'a> {
                 Kind::Var => visit(self, Reference::Var { variable: row.payload, id }),
                 Kind::Named => visit(self, Reference::Named { id }),
                 Kind::Fun => visit(self, Reference::Function(row.payload)),
+                Kind::Json => {}
                 _ => {
                     // The identifier an assignment writes is no operand
                     // of the node: it is read here, before the value.
@@ -1655,56 +1816,6 @@ impl<'a> Builder<'a> {
                     Self::operands_into(expr, &mut work);
                 }
             }
-        }
-        self.spare = recycle(work);
-        read
-    }
-
-    /// The calls the `return` that is statement `index` of `list` ends in
-    /// once the flatten pass has split its value (the lowering's
-    /// `JsStmt::return_calls`): both branches of a conditional, the last
-    /// operand of a sequence, a call whose callee is a reference to a
-    /// variable. `visit` is given the variable and the `node_id` of the
-    /// call, a then-branch before its else-branch; `last` says the
-    /// `return` ends its list, and a call that is the whole value or the
-    /// end of a sequence that is, is given only then. Returns the number
-    /// of nodes read: one per conditional and sequence between the value
-    /// and its calls and one per node they end in; a test, the head of a
-    /// sequence and the arguments of a call are not read. Counts no step.
-    /// The work stack is the builder's kept storage ([`recycle`]): nothing
-    /// is allocated once it has held a value whose conditionals nest as
-    /// deep. Panics on a statement that is not a `return`, and on one
-    /// taken out of the list.
-    pub fn return_calls(&mut self, list: List, index: usize, last: bool, mut visit: impl FnMut(u32, u32)) -> u32 {
-        let mut work: Vec<&Expression<'a>> = recycle(std::mem::take(&mut self.spare));
-        let Statement::ReturnStatement(statement) = &self.statement_at(list, index).stmt else {
-            panic!("not a return statement")
-        };
-        let mut read = 0;
-        let mut expr = statement.argument.as_ref().expect("a return with its value");
-        let mut site = last;
-        loop {
-            read += 1;
-            match (self.row(expr).kind, expr) {
-                (Kind::Cond, Expression::ConditionalExpression(node)) => {
-                    work.push(&node.alternate);
-                    work.push(&node.consequent);
-                }
-                (Kind::Seq, Expression::SequenceExpression(node)) => {
-                    expr = node.expressions.last().expect("a sequence of two");
-                    continue;
-                }
-                (Kind::Call, Expression::CallExpression(node)) if site => {
-                    let callee = self.row(&node.callee);
-                    if callee.kind == Kind::Var {
-                        visit(callee.payload, expr.node_id().index() as u32);
-                    }
-                }
-                _ => {}
-            }
-            let Some(next) = work.pop() else { break };
-            expr = next;
-            site = true;
         }
         self.spare = recycle(work);
         read

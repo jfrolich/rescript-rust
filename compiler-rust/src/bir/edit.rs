@@ -1489,20 +1489,6 @@ impl Bir {
                     let new = FuncId(index(self.vars.funcs.len()));
                     self.func_owners.push(None);
                     self.vars.funcs.push(FuncHeader { params, ..old });
-                    if self.js_scope.is_some() {
-                        // The copy's parameters are bound where the copy is
-                        // made, as its other binders are (`bind`): no scope
-                        // closes over a copy, so the open scope reads the
-                        // copy's sites as its own.
-                        let params: SmallVec<[VarId; 4]> =
-                            (0..old.params.len()).map(|i| self.function_parameter(new, i)).collect();
-                        if let Some(scope) = &mut self.js_scope {
-                            scope.names.copied(header, new);
-                            for var in params {
-                                scope.names.bind(var);
-                            }
-                        }
-                    }
                     funcs.insert(header, new);
                 }
                 View::Catch { header, .. } => {
@@ -1569,7 +1555,88 @@ impl Bir {
         }
         let result = nodes[&root];
         self.capture_moved(result);
+        if self.js_scope.is_some() && !funcs.touched.is_empty() {
+            self.scope_copy(result, stack);
+        }
         result
+    }
+
+    /// The scope rows of the function literals in the copy `root`, just
+    /// made, in the naming log of the lowering: each gets a row, and what
+    /// is bound or referenced below it is recorded there (`allocate` and
+    /// `bind` recorded all of it in the innermost open scope: a copy opens
+    /// none). One step per node of the copy; `stack` has the capacity the
+    /// copy's own walk gave it, plus one entry per nested literal.
+    fn scope_copy(&mut self, root: NodeId, stack: &mut Vec<NodeId>) {
+        /// The literal entered last is done.
+        const LEAVE: NodeId = NodeId(u32::MAX);
+        let mut scope = self.js_scope.take().expect("lowering scope");
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            if id == LEAVE {
+                scope.names.leave_copy();
+                continue;
+            }
+            scope.names.steps += 1;
+            match self.view(id) {
+                View::JFun { header, .. } => {
+                    scope.names.enter_copy(header);
+                    stack.push(LEAVE);
+                }
+                View::Var { .. } | View::JQualified { .. } => {
+                    scope.sites[self.site_of(id.0) as usize].row = scope.names.innermost();
+                }
+                _ => {}
+            }
+            let run = self.binder_run(id);
+            for slot in 0..run.len() {
+                if let Some(var) = run.at(self, slot) {
+                    scope.names.bind(var);
+                }
+            }
+            let view = self.view(id);
+            stack.extend((0..view.child_count()).map(|i| view.child_at(i)));
+        }
+        self.js_scope = Some(scope);
+    }
+
+    /// The function literal of `header` becomes one without parameters over
+    /// its body, which the caller emptied, with a header of its own: the
+    /// parameters are bound nowhere. O(parameters).
+    pub(crate) fn unbind_parameters(&mut self, header: FuncId) {
+        let literal = self.func_owners[header.index()].expect("a function literal that is not there");
+        let View::JFun { body, .. } = self.view(literal) else { unreachable!("the owner of a header is a function literal") };
+        self.unbind(literal);
+        let header = self.function_header_from(header, VarSpan::default());
+        let flags = self.nodes[literal.index()].flags();
+        self.nodes[literal.index()] = Node::pack(View::JFun { body, header }, 0, &mut self.lists);
+        self.nodes[literal.index()].set_flags(flags);
+        self.bind(literal);
+    }
+
+    /// The declaration `id` of `var`, whose value the caller detached,
+    /// written again without one. O(1), and `repair` while a fact changes.
+    pub(crate) fn without_initialiser(&mut self, id: NodeId, var: VarId) {
+        let node = self.nodes[id.index()];
+        self.nodes[id.index()] = Node::pack(View::SDecl { var, value: None }, node.aux(), &mut self.lists);
+        self.nodes[id.index()].set_flags(node.flags());
+        self.repair(id);
+    }
+
+    /// The scope row the reference `id` is recorded in. O(1).
+    pub(crate) fn site_row(&self, id: NodeId) -> u32 {
+        self.js_scope.as_ref().expect("lowering scope").sites[self.site_of(id.0) as usize].row
+    }
+    /// Record the reference `id` in the scope row `row`. O(1).
+    pub(crate) fn set_site_row(&mut self, id: NodeId, row: u32) {
+        let site = self.site_of(id.0) as usize;
+        self.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
+    }
+
+    /// The site of the reference with the id `id`. O(1).
+    pub(crate) fn site_of(&self, id: u32) -> u32 {
+        self.nodes[id as usize].site()
     }
 }
 

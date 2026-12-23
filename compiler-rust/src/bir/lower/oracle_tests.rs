@@ -117,11 +117,11 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 modules: vec![],
                 side_effect: None,
             };
-            // The seal flattens the lowering's statements in the replay's
-            // walk, so the legacy program is compared after its flatten
-            // pass. The lowering's program is not given to that pass: a
-            // second run of it splices the blocks its first run leaves.
+            // The lowering seals and splices its lists, so the legacy
+            // program is compared after its flatten and tail-call passes.
             let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
+            let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&arena, root);
+            let expected = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(expected, &assignable);
             for preserve in [false, true] {
             let print = |p: &JsDepsProgram| {
                 crate::js_ir::print_deps_program_with_directives_and_options(
@@ -894,14 +894,21 @@ fn legacy_text(build: impl Fn(&mut LamArena) -> Lam, order: &[u8]) -> String {
 /// `legacy_text` with `assignable`, the variables the module assigns, given
 /// to P3 and P5 as the backend in use gives them (`LambdaCompiler::assignable`).
 fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
-    use crate::lambda::js_shake::apply_js_shake_pass as shake;
     let mut a = LamArena::new();
     let root = build(&mut a);
     let exported = Ident::new("run", 900, IdentFlags::NONE);
     let mut compiler = LambdaCompiler::new();
     let compiled = compiler.bir_lower_oracle(&mut a, root, Cont::Declare(LetKind::Strict, VarId(0)), exported);
-    let mut program = JsDepsProgram { program: JsProgram::new_in(compiled.prelude, vec![exported], compiler.j), modules: vec![], side_effect: None };
+    let program = JsDepsProgram { program: JsProgram::new_in(compiled.prelude, vec![exported], compiler.j), modules: vec![], side_effect: None };
+    legacy_passes(program, order, assignable)
+}
+
+/// The text of `program` after the passes `order` of the backend in use, by
+/// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
+/// dead, as check mode does before it compares (`before`).
+fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
+    use crate::lambda::js_shake::apply_js_shake_pass as shake;
     for pass in order {
         program = match pass {
             1 => flatten(program),
@@ -910,6 +917,10 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => shake(program),
+            7 => {
+                crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut program.program);
+                program
+            }
             _ => unreachable!("pass number"),
         };
     }
@@ -976,7 +987,9 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     // run after every inlining, turn `let y = ext()` into `ext()`.
     let legacy = legacy_text(build, &[1, 3, 5, 6]);
     assert!(legacy.contains("  return () => {\n    ext();\n    return 1;\n  };\n"), "{legacy}");
-    // When the inner function's statements are complete, `y` has one use.
+    // The splice takes the use of `y`; its declaration stays (P5 makes it
+    // the statement `ext()`), and the text is the legacy one.
+    assert_eq!(new_text(build, None, &[2, 4, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -986,7 +999,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     let lowered = state.complete(Cx::value(), probed);
     let y = lowered.program.idents.iter().position(|ident| ident.name() == "y").unwrap();
     let uses = lowered.program.arena.js_scope.as_ref().unwrap().uses[y];
-    assert_eq!((uses.built, uses.remaining), (1, 1));
+    assert_eq!((uses.built, uses.remaining), (0, 0));
 }
 
 #[test]
@@ -1198,19 +1211,19 @@ fn flattening_after_a_site_in_a_returned_conditional_was_spliced_maps_its_predic
 }
 
 /// Step A's decisions for one Lambda (not simplified first) against the
-/// legacy tail-call pass on the same program, sealed, after P2: the comparison
+/// legacy tail-call pass on the same program after P1: the comparison
 /// counters, and `(name, status, inline, built)` per decided declaration.
 fn step_a(build: impl Fn(&mut LamArena) -> Lam) -> (DecisionStats, Vec<(String, crate::js_ir::op::UsedStats, bool, u32)>) {
     use crate::js_ir::op::UsedStats;
-    use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass as shadow;
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
     let source_root = input.root;
     let mut state = State::new(input);
+    state.keep_unsealed = true;
     let probed = state.probe(Cx::value(), source_root).unwrap();
     let lowered = state.complete(Cx::value(), probed);
-    let program = shadow(bridge_j::export_js(&lowered.program).unwrap());
+    let program = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(lowered.unsealed.unwrap().unwrap());
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
     let decisions: Vec<_> = scope.decisions.iter().map(|decision| (lowered.program.idents[decision.var.index()], *decision)).collect();
     let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
@@ -1368,11 +1381,11 @@ fn step_a_reads_the_export_set_at_the_top_level() {
 }
 
 #[test]
-fn ten_thousand_declarations_close_in_three_steps_each() {
+fn ten_thousand_declarations_are_recorded_in_linear_steps() {
     // A run of 10,000 declarations: `f_i = p => ext(p)` and
     // `g_i = () => f_i(1)`, alternating; every `f_i` has one use, the tail
-    // call of `g_i`. `close::decide` takes one step per declaration and two
-    // per function body (its `return` and the call it returns).
+    // call of `g_i`. One step per statement of a list, one per decision, one
+    // per tail call and one per argument recorded.
     use crate::lambda::LamLoc;
     let mut a = LamArena::new();
     let mut root = a.const_(C::JsNull);
@@ -1395,17 +1408,20 @@ fn ten_thousand_declarations_close_in_three_steps_each() {
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
     assert_eq!(scope.decisions.len(), 10_000);
     assert_eq!(scope.decisions.iter().filter(|decision| decision.inline()).count(), 5_000);
-    // 10,000 declarations and the sentinel statement, 10,000 bodies.
-    assert_eq!(lowered.switch_stats.close_steps, 10_001 + 2 * 10_000);
+    // 10,000 declarations and the sentinel, 10,000 bodies of one `return`;
+    // 10,000 decisions, 10,000 tail calls, 5,000 arguments (the callee of
+    // the other 5,000 is `ext`, which nothing binds).
+    assert_eq!(lowered.switch_stats.close_steps, 10_001 + 10_000 + 10_000 + 10_000 + 5_000);
 }
 
 #[test]
-fn a_pure_branch_the_flatten_pass_drops_takes_an_occurrence_built_still_counts() {
+fn a_pure_branch_the_flatten_rules_drop_takes_an_occurrence() {
     // THREE_TREES.md 11.4, "T4c design" (b), first hazard.
     // `c => { let x = ext(); ignore(c ? x : ext()); 3 }`: the lowering writes
     // the expression statement `c ? x : ext();`. P1 drops the branch `x`
     // (`if (!c) { ext(); }`), so P3 counts no use of `x` and makes the
-    // declaration an expression statement; `built` is still one.
+    // declaration an expression statement. The status is read where the
+    // seal closes the list, so the lowering counts zero too.
     use crate::js_ir::op::UsedStats;
     use crate::lambda::LamLoc;
     use crate::lambda::lam_primitive::Primitive;
@@ -1427,10 +1443,9 @@ fn a_pure_branch_the_flatten_pass_drops_takes_an_occurrence_built_still_counts()
     assert!(legacy_text(build, &[]).contains("  let x = ext();\n  c ? x : ext();\n  return 3;\n"));
     assert!(legacy_text(build, &[1, 2, 3, 4, 5, 6]).contains("  ext();\n  if (!c) {\n    ext();\n  }\n  return 3;\n"));
     let (stats, rows) = step_a(build);
-    // The lowering's decision, from `built`: used once (and not pure).
-    assert_eq!(rows, vec![("x".to_string(), UsedStats::Used, false, 1)]);
-    // The legacy pass counts zero after P1: one count and one status differ.
-    assert_eq!((stats.decision_count_differences, stats.decision_status_differences), (1, 1));
+    assert_eq!(rows, vec![("x".to_string(), UsedStats::DeadNonPure, false, 0)]);
+    agrees(&stats);
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3]));
 }
 
 #[test]
@@ -1438,12 +1453,11 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     // THREE_TREES.md 11.4, "T4c design" (b), second hazard.
     // `() => { let g = p => ext(p); g(1) }`, then the function value copied
     // as the J normaliser copies a repeated pure function (`copy_j`): the
-    // copy's `g` is a variable of its own that prints as the original. The
-    // run inside the function closed before the copy: `g` was decided an
-    // inline candidate with `built` one. P3 counts the identifier: two.
+    // copy's `g` is a variable of its own that prints as the original. P3
+    // counts the identifier: two uses, so neither call is spliced
+    // (`Plan::count_copies`).
     use crate::js_ir::op::UsedStats;
     use crate::lambda::LamLoc;
-    use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass as shadow;
     let mut a = LamArena::new();
     let (g, p) = (Ident::new("g", 10, IdentFlags::NONE), Ident::new("p", 11, IdentFlags::NONE));
     let (ext, read) = (a.var(Ident::new("ext", 13, IdentFlags::NONE)), a.var(p));
@@ -1456,6 +1470,7 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     let input = bridge::import_lambda(&a, root).unwrap();
     let source_root = input.root;
     let mut state = State::new(input);
+    state.keep_unsealed = true;
     let probed = state.probe(Cx::value(), source_root).unwrap();
     let out = state.realize(Cx::value(), probed);
     let row = crate::bir::lower::out::row_of(&state.arena, out.value.as_ref().unwrap());
@@ -1470,23 +1485,26 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     // Two variables print as `g`; each has one occurrence.
     assert_eq!(copies.len(), 2);
     assert!(copies.iter().all(|&var| scope.uses[var].built == 1));
-    // One decision, taken before the copy: an inline candidate.
+    // One decision per copy, neither an inline candidate.
     let decisions: Vec<_> = scope.decisions.iter().map(|decision| (lowered.program.idents[origin(decision.var.index())], *decision)).collect();
-    assert_eq!(decisions.len(), 1);
-    assert_eq!((decisions[0].1.status(), decisions[0].1.inline(), decisions[0].1.built()), (UsedStats::OncePure as u32, true, 1));
+    assert_eq!(decisions.len(), 2);
+    for (_, decision) in &decisions {
+        assert_eq!((decision.status(), decision.inline(), decision.built()), (UsedStats::Used as u32, false, 1));
+    }
+    assert_eq!(lowered.switch_stats.splice.spliced, 0);
     // The legacy pass on the same program: `g` is used twice, no candidate.
-    let program = shadow(bridge_j::export_js(&lowered.program).unwrap());
+    let program = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(lowered.unsealed.unwrap().unwrap());
     let legacy = crate::lambda::js_pass_tailcall_inline::decisions(&program.program);
     assert_eq!(legacy[&g], (UsedStats::Used, 2, false));
     let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
-    assert_eq!((stats.decision_count_differences, stats.decision_status_differences, stats.decision_inline, stats.decision_legacy_inline), (1, 1, 1, 0));
+    assert_eq!((stats.decision_count_differences, stats.decision_status_differences, stats.decision_inline, stats.decision_legacy_inline), (0, 0, 0, 0));
 }
 
 #[test]
-fn ten_thousand_return_sites_are_read_in_two_steps_each() {
+fn ten_thousand_return_sites_are_read_in_three_steps_each() {
     // One `return` of 10,000 nested conditionals, each with a call of its own
-    // callee in one branch: `JsStmt::return_calls` takes one step per
-    // conditional and one per call, and records every callee's site.
+    // callee in one branch. The seal makes each a list of its own, which is
+    // closed once.
     use crate::lambda::LamLoc;
     let mut a = LamArena::new();
     let callee = a.var(Ident::new("f", 1, IdentFlags::NONE));
@@ -1504,20 +1522,18 @@ fn ten_thousand_return_sites_are_read_in_two_steps_each() {
     let probed = state.probe(Cx::value(), source_root).unwrap();
     let lowered = state.complete(Cx::value(), probed);
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
-    let sites = scope.facts.iter().filter(|facts| facts.site != super::scope::VarFacts::NO_SITE).count();
-    assert_eq!(sites, 10_001);
-    // 10,000 conditionals and 10,001 calls, the `return`, the sentinel.
-    assert_eq!(lowered.switch_stats.close_steps, 10_000 + 10_001 + 2);
+    assert!(scope.decisions.is_empty());
+    // One `return` or `if` a list (F5 makes two lists of a conditional),
+    // the sentinel, and one read per recorded tail call.
+    assert_eq!(lowered.switch_stats.close_steps, 20_001 + 1 + 10_001);
     assert_eq!(lowered.switch_stats.statements_copied, 2);
 }
 
 #[test]
-fn a_declaration_is_decided_once_per_copy_of_its_statement() {
-    // `close::decide` runs where a list is copied, so a statement the
-    // lowering moves and copies again is decided again: the number of
-    // decisions is bounded by `StatementStack::copied`, not by the number of
-    // declarations. 10,000 nested `if c { let y = ext(); y } else { ... }`:
-    // every declaration is copied, and decided, once here.
+fn a_declaration_is_decided_once() {
+    // The status is read where the seal closes a list, and a list closes
+    // once, however often the lowering moved its statements. 10,000 nested
+    // `if c { let y = ext(); y } else { ... }`.
     use crate::lambda::LamLoc;
     let mut a = LamArena::new();
     let ext = Ident::new("ext", 6, IdentFlags::NONE);
@@ -1540,9 +1556,14 @@ fn a_declaration_is_decided_once_per_copy_of_its_statement() {
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
     let stats = lowered.switch_stats;
     assert_eq!(scope.decisions.len(), 10_000);
-    assert!(scope.decisions.len() <= stats.statements_copied);
-    // One step per copied statement and one per returned value.
-    assert!(stats.close_steps <= 2 * stats.statements_copied, "{} steps, {} copied", stats.close_steps, stats.statements_copied);
+    let mut decided: Vec<_> = scope.decisions.iter().map(|decision| decision.var).collect();
+    decided.sort_unstable_by_key(|var| var.0);
+    decided.dedup();
+    assert_eq!(decided.len(), 10_000);
+    // One step per statement where its list closes (three a level, the last
+    // `return` and the function's) and one per decision, however many times a
+    // statement was copied on the way.
+    assert_eq!(stats.close_steps, 3 * 10_000 + 2 + scope.decisions.len());
 }
 
 #[test]
@@ -1591,18 +1612,16 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 }
 
 /// The new side of the gate on the function `build` gives, bound to an
-/// exported `run`: lowered, the references the lowering marked written as
-/// `globalThis.name` (`bridge_j::qualify`), then the legacy passes `order`
-/// names (as `legacy_text`), printed. `order` never holds pass 1 or pass 2
-/// here: the new side's statements are flattened by the seal (THREE_TREES
-/// 11.4, "T6u: the seal") and it runs no external-shadow pass ("T5
-/// design").
+/// exported `run`: lowered, then the legacy passes `order` names (as
+/// `legacy_text`), printed. Pass 2 writes the references the lowering marked
+/// as `globalThis.name` (`bridge_j::qualify`), first as the gate does; the
+/// lowering has done passes 1 and 3.
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
     new_text_assigning(build, resolver, order, &Default::default())
 }
 
 /// `new_text` with `assignable` given to P3 and P5, as check mode gives the
-/// new side the backend in use's set (`finish_flattened_output`).
+/// new side the backend in use's set (`finish_spliced_output`).
 fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> (String, usize) {
     let mut a = LamArena::new();
     let root = build(&mut a);
@@ -1613,6 +1632,7 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
     let source_root = input.root;
     let mut state = State::new(input);
     state.resolver = resolver;
+    state.arena.js_scope.as_mut().unwrap().facts[var.index()].state |= super::scope::VarFacts::EXPORTED;
     let cx = Cx::declare(LetKind::Strict, var);
     let probed = state.probe(cx, source_root).unwrap();
     // As `bir_lower_oracle`: the statements, without a value.
@@ -1622,18 +1642,26 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
     let lowered = state.finish(list, out.finished, Default::default());
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
-    bridge_j::qualify(&mut program, &qualified);
-    let mut program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
+    if order.first() == Some(&2) {
+        bridge_j::qualify(&mut program, &qualified);
+    }
+    let program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
+    (new_passes(program, order, assignable), qualified.len())
+}
+
+/// The text of `program` after the passes `order` check mode still runs on
+/// the new side; 2 stands for the shadowed globals the caller qualified.
+fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     for pass in order {
         program = match pass {
-            3 => crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, assignable),
+            2 => program,
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => crate::lambda::js_shake::apply_js_shake_pass(program),
             _ => unreachable!("pass number"),
         };
     }
-    (crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false), qualified.len())
+    crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false)
 }
 
 /// The oracle form of one external-shadow rule: the new side without pass 2
@@ -1641,9 +1669,9 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
 /// and after all passes. Returns the final text and the number of
 /// references the lowering marked.
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
-    assert_eq!(new_text(build, None, &[]).0, legacy_text(build, &[1, 2]));
-    let (text, marked) = new_text(build, None, &[3, 4, 5, 6]);
-    assert_eq!(text, legacy_text(build, &[1, 2, 3, 4, 5, 6]));
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 2]));
+    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
+    assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
 
@@ -1657,11 +1685,12 @@ fn ext_call(a: &mut LamArena, args: &[Lam]) -> Lam {
 }
 
 #[test]
-fn the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide() {
-    // THREE_TREES.md 11.4, "T4c design" (c), first counterexample, on the
-    // new side: lowered and sealed, then P3, P4, P5, P6 and no P2. The parameter
-    // `location` is around the reference when the lowering decides, so the
-    // reference is qualified although P3 then removes the parameter.
+fn a_parameter_the_splice_replaces_shadows_no_global() {
+    // THREE_TREES.md 11.4, "T4c design" (c), first counterexample: `run = a
+    // => { let g = location => ext(location, <global location>); return
+    // g(a) }`. The parameter `location` is replaced by `a`, so nothing
+    // around the reference shadows it when it is decided, as in the legacy
+    // order.
     use crate::lambda::LamLoc;
     let build = |a: &mut LamArena| {
         let (g, p, arg) = (Ident::new("g", 10, IdentFlags::NONE), Ident::new("location", 11, IdentFlags::NONE), Ident::new("a", 12, IdentFlags::NONE));
@@ -1674,20 +1703,18 @@ fn the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide() {
         let inner = a.let_(LetKind::Strict, g, function, applied);
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, None, &[3, 4, 5, 6]);
-    assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, globalThis.location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
-    assert_eq!(marked, 1);
-    assert_eq!(text, legacy_text(build, &[1, 2, 3, 4, 5, 6]));
+    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
+    assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
+    assert_eq!(marked, 0);
+    assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
 }
 
 #[test]
-fn a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_leaves_it_plain() {
-    // The reverse case: `run = a => { let g = p => { let location = ext(p);
-    // ext(location, p) }; ext(<global location>); return g(a) }`. When the
-    // lowering decides, `let location` is in the callee's list and the
-    // caller's reference is not below it: plain. P3 then moves the
-    // declaration into the caller's list; the reference stays plain, as in
-    // the legacy order.
+fn a_declaration_the_splice_moves_into_the_list_of_a_global_reference_shadows_it() {
+    // The second counterexample: `run = a => { let g = p => { let location =
+    // ext(p); ext(location, p) }; ext(<global location>); return g(a) }`.
+    // The splice moves the declaration into the caller's list before the
+    // reference is decided: qualified, as in the legacy order.
     use crate::lambda::LamLoc;
     let build = |a: &mut LamArena| {
         let (g, p, arg, local) = (Ident::new("g", 10, IdentFlags::NONE), Ident::new("p", 11, IdentFlags::NONE), Ident::new("a", 12, IdentFlags::NONE), Ident::new("location", 14, IdentFlags::NONE));
@@ -1707,8 +1734,8 @@ fn a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_le
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
     let (text, marked) = shadow_rule(build);
-    assert_eq!(marked, 0);
-    assert_eq!(text, "\n\n\nfunction run(a) {\n  ext(location);\n  let location$1 = ext(a);\n  return ext(location$1, a);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
+    assert_eq!(marked, 1);
+    assert_eq!(text, "\n\n\nfunction run(a) {\n  ext(globalThis.location);\n  let location = ext(a);\n  return ext(location, a);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
 }
 
 #[test]
@@ -1837,19 +1864,18 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
         let body = ext_call(a, &[field, global]);
         a.function_(0, &[], body, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, Some(&resolver), &[3, 4, 5, 6]);
+    let (text, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
     assert_eq!(marked, 1);
     assert!(text.contains("return ext(Other.run, globalThis.Other);"), "{text}");
 }
 
 #[test]
-fn a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global_of_its_name() {
-    // THREE_TREES.md 11.4, "T5 design" (a), the hazard: `run = c => {
-    // ignore(c ? Other.run : ext()); return ext(<global Other>) }`. The
-    // lowering counts one live reference to the module `Other` and
-    // qualifies the global; P1 drops the pure branch `Other.run`, so the
-    // legacy external-shadow pass, after P1, sees no reference to the
-    // module and leaves the global plain. Both texts are pinned.
+fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_global_of_its_name() {
+    // THREE_TREES.md 11.4, "T5 design" (a): `run = c => { ignore(c ?
+    // Other.run : ext()); return ext(<global Other>) }`. F3 drops the pure
+    // branch `Other.run`, the one reference to the module, so the global
+    // is not shadowed. The decision reads the counts after the seal; before
+    // "T4g: the splice" it read them before and qualified the global.
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
     use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
@@ -1868,13 +1894,10 @@ fn a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global
         let body = a.seq_raw(ignored, result);
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
-    let (new, marked) = new_text(build, Some(&resolver), &[3, 4, 5, 6]);
-    let legacy = legacy_text(build, &[1, 2, 3, 4, 5, 6]);
-    assert_eq!(marked, 1);
-    // The new side: qualified.
-    assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(globalThis.Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
-    // The legacy side: the global stays plain.
-    assert_eq!(legacy, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
+    let (new, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
+    assert_eq!(marked, 0);
+    assert_eq!(new, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
 }
 
 /// THREE_TREES 11.4, "T5 part B as redesigned": the naming log of the unit
@@ -1948,12 +1971,21 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     Some((stats, lowered.switch_stats.replayed))
 }
 
+/// The export block `{ id }` that ends a unit.
+fn export_of(a: &mut LamArena, id: Ident) -> Lam {
+    use crate::lambda::lam_primitive::{Mutable, Primitive};
+    use crate::lambda::{LamLoc, TagInfo};
+    let reference = a.var(id);
+    a.prim_raw(Primitive::Pmakeblock(TagInfo::ModuleExport(vec![id]), Mutable::Immutable), &[reference], LamLoc::NONE)
+}
+
 /// `root` as a unit: a rule test's root reads variables it does not bind,
 /// which no unit does (the pass names such a variable where it is used;
 /// the replay names binders only, `names::replay`). The root becomes the
 /// body of `let unit = (free...) => root`, its free variables with a stamp
 /// (in `Ident`'s order) the parameters; a root without one is a unit as it
-/// is. Stamp zero (JavaScript globals, modules) stays free.
+/// is. Stamp zero (JavaScript globals, modules) stays free. The function is
+/// exported, or it would be dead.
 fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
     let mut free: Vec<Ident> = crate::lambda::lam_analysis::free_variables(&arena, root)
         .into_iter()
@@ -1965,16 +1997,16 @@ fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
     free.sort();
     let unit = Ident::new("unit", arena.ident_stamp_bound() + 2, IdentFlags::NONE);
     let function = arena.function_(free.len() as i32, &free, root, Default::default(), crate::lambda::LamLoc::NONE);
-    let end = arena.var(unit);
+    let end = export_of(&mut arena, unit);
     let closed = arena.let_(LetKind::Strict, unit, function, end);
     (arena, closed)
 }
 
-/// `root` lowered as a unit (`lower_with_resolver`), as `names_of` and
+/// `root` lowered as a unit (`lower_with`), as `names_of` and
 /// `adopted_nodes_of` read it.
 fn lower_for_names(arena: &LamArena, root: Lam, resolver: &crate::js_ir::ModulePathResolver, inline: bool, jsx_preserve: bool) -> Lowered {
     let input = bridge::import_for_lowering(arena, root).0.expect("lowering input");
-    lower_with_resolver(input, None, false, Some(resolver), inline, true, jsx_preserve).expect("the lowering supports the unit")
+    lower_with(input, Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() }).expect("the lowering supports the unit")
 }
 
 /// `Log::adopted_nodes` of `root` lowered as a unit: whether an input
@@ -2013,7 +2045,7 @@ fn the_naming_log_agrees_on_a_function_whose_unit_parameter_is_dropped() {
     let assignment = a.assign(mutable, null);
     let attr = crate::lambda::FunctionAttribute { one_unit_arg: true, ..Default::default() };
     let function = a.function_(1, &[unit], assignment, attr, LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let body = a.let_(LetKind::Strict, f, function, end);
     let initial = a.const_(C::JsNull);
     let root = a.let_(LetKind::Variable, mutable, initial, body);
@@ -2043,7 +2075,7 @@ fn the_naming_log_agrees_on_the_aliases_of_a_tail_call_loop() {
     let again = call(&mut a, callee, &[next, same]);
     let body = a.seq_raw(effect, again);
     let function = a.function_(2, &[i, acc], body, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.letrec(&[(f, function)], end);
     names_agree(a, root, None, false);
 }
@@ -2097,7 +2129,7 @@ fn the_naming_log_agrees_on_a_partial_application_whose_argument_reads_a_local()
         let arg = a.var(param);
         let applied = a.apply_raw(callee, &[arg], ApInfo { status, loc: LamLoc::NONE });
         let function = a.function_(1, &[param], applied, Default::default(), LamLoc::NONE);
-        let end = a.var(f);
+        let end = export_of(&mut a, f);
         let root = a.let_(LetKind::Strict, f, function, end);
         names_agree(a, root, Some(&resolver), false);
     }
@@ -2121,7 +2153,7 @@ fn the_naming_log_agrees_on_a_dispatch_function_whose_scrutinee_reads_a_local() 
     };
     let applied = a.prim_raw(P::PjsCall(Box::new(call)), &[arg], LamLoc::NONE);
     let function = a.function_(1, &[value], applied, Default::default(), LamLoc::NONE);
-    let end = a.var(g);
+    let end = export_of(&mut a, g);
     let root = a.let_(LetKind::Strict, g, function, end);
     names_agree(a, root, None, false);
 }
@@ -2146,7 +2178,7 @@ fn a_partial_application_whose_argument_reads_a_local_reaches_the_adoption() {
         let arg = a.var(param);
         let applied = a.apply_raw(callee, &[arg], ApInfo { status, loc: LamLoc::NONE });
         let function = a.function_(1, &[param], applied, Default::default(), LamLoc::NONE);
-        let end = a.var(f);
+        let end = export_of(&mut a, f);
         let root = a.let_(LetKind::Strict, f, function, end);
         let adopted = adopted_nodes_of(a, root, Some(&resolver));
         assert_eq!(adopted > 0, status == ApplyStatus::Na, "{status:?}: {adopted}");
@@ -2169,7 +2201,7 @@ fn a_dispatch_function_whose_scrutinee_reads_a_local_reaches_the_adoption() {
     };
     let applied = a.prim_raw(P::PjsCall(Box::new(call)), &[arg], LamLoc::NONE);
     let function = a.function_(1, &[value], applied, Default::default(), LamLoc::NONE);
-    let end = a.var(g);
+    let end = export_of(&mut a, g);
     let root = a.let_(LetKind::Strict, g, function, end);
     assert!(adopted_nodes_of(a, root, None) > 0);
 }
@@ -2187,7 +2219,7 @@ fn the_naming_log_agrees_on_a_function_the_printer_eta_reduces() {
     let arg = a.var(x);
     let applied = call(&mut a, callee, &[arg]);
     let function = a.function_(1, &[x], applied, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     let stats = names_agree(a, root, None, false);
     assert_eq!(stats.names_pass, 1);
@@ -2211,7 +2243,7 @@ fn the_naming_log_agrees_on_a_function_whose_module_reference_folds_away() {
     let zero = a.const_(C::Int { i: 0, comment: None });
     let equal = a.prim_raw(P::Pintcomp(Comparison::Eq), &[order, zero], LamLoc::NONE);
     let function = a.function_(2, &[left, right], equal, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     names_agree(a, root, None, false);
 }
@@ -2233,7 +2265,7 @@ fn the_naming_log_agrees_on_a_function_whose_option_wrapper_folds_away() {
     let some = a.prim_raw(P::Psome, &[module], LamLoc::NONE);
     let test = a.prim_raw(P::PisNotNone, &[some], LamLoc::NONE);
     let function = a.function_(1, &[value], test, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     names_agree(a, root, None, false);
 }
@@ -2261,7 +2293,7 @@ fn the_naming_log_agrees_on_the_order_of_a_free_list_with_a_javascript_name() {
     };
     let made = a.prim_raw(P::PjsCall(Box::new(call)), &[module], LamLoc::NONE);
     let function = a.function_(1, &[value], made, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     names_agree(a, root, None, false);
 }
@@ -2286,7 +2318,7 @@ fn the_naming_log_agrees_on_a_function_made_a_method_after_its_close() {
         let sum = a.prim_raw(P::Paddint, &[left, right], LamLoc::NONE);
         let function = a.function_(2, &[o, x], sum, Default::default(), LamLoc::NONE);
         let method = a.prim_raw(P::PjsFnMethod, &[function], LamLoc::NONE);
-        let end = a.var(m);
+        let end = export_of(&mut a, m);
         let root = a.let_(LetKind::Strict, m, method, end);
         let stats = names_agree(a, root, None, false);
         assert_eq!(stats.names_pass, if reads_this { 3 } else { 2 });
@@ -2310,7 +2342,7 @@ fn the_naming_log_agrees_on_a_method_with_the_shape_the_printer_eta_reduces() {
     let applied = call(&mut a, callee, &[first, second]);
     let function = a.function_(2, &[o, x], applied, Default::default(), LamLoc::NONE);
     let method = a.prim_raw(P::PjsFnMethod, &[function], LamLoc::NONE);
-    let end = a.var(m);
+    let end = export_of(&mut a, m);
     let root = a.let_(LetKind::Strict, m, method, end);
     let stats = names_agree(a, root, None, false);
     assert_eq!(stats.names_pass, 3);
@@ -2338,7 +2370,7 @@ fn the_naming_log_agrees_on_a_function_that_reads_one_module_through_two_imports
     let made = a.prim_raw(P::PinitMod, &[read], LamLoc::NONE);
     let applied = ext_call(&mut a, &[field, made]);
     let function = a.function_(1, &[value], applied, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     names_agree(a, root, Some(&resolver), false);
 }
@@ -2383,7 +2415,7 @@ fn the_naming_log_agrees_on_a_preserved_element_whose_runtime_callee_is_not_prin
             }
             let element = a.prim_raw(P::Pjsx(Box::new(jsx)), &args, LamLoc::NONE);
             let function = a.function_(1, &[label], element, Default::default(), LamLoc::NONE);
-            let end = a.var(f);
+            let end = export_of(&mut a, f);
             let root = a.let_(LetKind::Strict, f, function, end);
             names_agree_printing(a, root, None, false, jsx_preserve);
         }
@@ -2478,16 +2510,16 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
     let three = a.const_(C::Int { i: 3, comment: None });
     let body = a.seq_raw(ignored, three);
     let function = a.function_(1, &[c], body, Default::default(), LamLoc::NONE);
-    let end = a.var(f);
+    let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
     names_agree(a, root, None, false);
 }
 
 /// The new side, lowered, sealed and run through P3, P4, P5 and P6, against the
-/// backend in use, which runs P2 after P5 (`finish_flattened_output`:
+/// backend in use, which runs P2 after P5 (`finish_spliced_output`:
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
-    let (text, _) = new_text(build, None, &[3, 4, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 4, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2554,7 +2586,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
         a.function_(0, &[], variable, Default::default(), LamLoc::NONE)
     };
     let assignable = std::iter::once(x).collect();
-    let (text, _) = new_text_assigning(build, None, &[3, 4, 5, 6], &assignable);
+    let (text, _) = new_text_assigning(build, None, &[2, 4, 5, 6], &assignable);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -2679,7 +2711,7 @@ fn shadow_counts(count: usize, build: impl Fn(&mut LamArena, usize) -> Lam) -> (
     let ext = Ident::new("ext", 13, IdentFlags::NONE);
     let run = Ident::new("run", 900, IdentFlags::NONE);
     let function = a.function_(1, &[ext], body, Default::default(), LamLoc::NONE);
-    let end = a.var(run);
+    let end = export_of(&mut a, run);
     let root = a.let_(LetKind::Strict, run, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let stats = lower_for_names(&a, root, &resolver, false, false).switch_stats;
@@ -2856,16 +2888,16 @@ fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_an
         let ext = Ident::new("ext", 13, IdentFlags::NONE);
         let run = Ident::new("run", 900, IdentFlags::NONE);
         let function = a.function_(1, &[ext], body, Default::default(), LamLoc::NONE);
-        let end = a.var(run);
+        let end = export_of(&mut a, run);
         let root = a.let_(LetKind::Strict, run, function, end);
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
         // Both imports are outside the interval, as in `unit.rs`.
         let warm = bridge::import_for_lowering(&a, root).0.expect("lowering input");
         let input = bridge::import_for_lowering(&a, root).0.expect("lowering input");
-        drop(lower_with_resolver(warm, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+        drop(lower_with(warm, Options { resolver: Some(&resolver), ..Options::default() }).expect("the lowering supports the unit"));
         let mut lowered = None;
         let allocations = allocation_counter::measure(|| {
-            lowered = Some(lower_with_resolver(input, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+            lowered = Some(lower_with(input, Options { resolver: Some(&resolver), ..Options::default() }).expect("the lowering supports the unit"));
         });
         assert_eq!(lowered.expect("lowered").switch_stats.globals_qualified, qualified);
         allocations.count_total as i64
@@ -2957,3 +2989,6 @@ fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
         compare_mapped(a, root, &locations);
     }
 }
+
+#[path = "splice_tests.rs"]
+mod splice_tests;

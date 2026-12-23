@@ -21,6 +21,7 @@ pub(crate) fn test_fun(
     let f = j.fun_id(FunInfo {
         is_method,
         params,
+        loop_params: None,
         body,
         return_unit,
         async_,

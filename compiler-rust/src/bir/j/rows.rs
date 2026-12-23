@@ -99,7 +99,7 @@ pub struct Rows {
     /// allocates nothing in a warm unit.
     labels: Vec<(u32, u32)>,
     /// The statements and expressions `effect_free`, `substitute`,
-    /// `references`, `return_calls` and `below` have still to read, and
+    /// `references`, `below` and `substitute_parameters` have still to read, and
     /// the member reads `copy_members` has still to copy. A work stack of
     /// those
     /// walks, empty between calls and kept so
@@ -687,6 +687,12 @@ impl Js for Rows {
         };
         self.leaf(a, view, aux)
     }
+    fn copy_operand(&mut self, a: &mut Pools, r: NodeId, index: u32) -> E {
+        let operand = a.view(r).child_at(index as usize);
+        let mut copy = self.copy_leaf(a, operand);
+        self.copy_cold(a, operand, &mut copy);
+        copy
+    }
     fn copy_members(&mut self, a: &mut Pools, r: NodeId, mut made: impl FnMut(u32)) -> E {
         // The stack may hold the pending nodes of a walk that asked for
         // this copy (`JsStmt::substitute`): the reads go above them.
@@ -929,7 +935,7 @@ impl Rows {
 impl Rows {
     /// `plain::node` of `view` with `aux`, and its step. O(1).
     #[inline]
-    fn leaf(&mut self, a: &mut Pools, view: View<'_>, aux: u16) -> E {
+    pub(super) fn leaf(&mut self, a: &mut Pools, view: View<'_>, aux: u16) -> E {
         self.steps += 1;
         E(plain::node(a, view, aux))
     }
