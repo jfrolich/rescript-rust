@@ -74,7 +74,7 @@ pub(crate) enum Arrow<'a> {
     Value(J<'a>),
 }
 
-/// One piece of raw JavaScript. 72 bytes a piece in `Builder::raws`.
+/// One piece of raw JavaScript. 56 bytes a piece in `Builder::raws`.
 pub(super) struct Raw<'a> {
     /// The identifier the text pass replaces ([`raw::Piece`]).
     token: &'a str,
@@ -785,3 +785,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "builder_program_tests.rs"]
+mod tests;
