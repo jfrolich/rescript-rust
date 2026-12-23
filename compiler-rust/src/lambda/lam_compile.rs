@@ -1133,47 +1133,52 @@ impl LambdaCompiler {
         (self.source_map_enabled && self.mappable_loc(*loc)).then_some(*loc)
     }
 
+    /// `source_map_loc_of_lam` (lam_compile.ml:36-73): the location of the
+    /// first located node on the way down the first children of `lam`. Of a
+    /// switch only the first arm there is counts, located or not; only a
+    /// `let` has a second candidate. One step per node on the way, on an
+    /// explicit stack; one test with source maps off.
     pub(crate) fn source_loc_of_lam(&self, a: &LamArena, lam: Lam) -> Option<LamLoc> {
         if !self.source_map_enabled {
             return None;
         }
-        fn find(a: &LamArena, lam: Lam) -> Option<LamLoc> {
-            match a.view(lam) {
-                View::Apply { info, .. } => Some(info.loc),
-                View::Prim(_, _, loc) => Some(loc),
-                View::Function { func, .. } => Some(func.loc),
-                View::Let(_, _, value, body) => find(a, value).or_else(|| find(a, body)),
-                View::LetRec(_, _, body) | View::Sequence(_, body) => find(a, body),
-                View::If(_, then_, _) => find(a, then_),
+        let mut let_bodies = smallvec::SmallVec::<[Lam; 8]>::new();
+        let mut next = Some(lam);
+        let loc = loop {
+            let lam = next.or_else(|| let_bodies.pop())?;
+            next = match a.view(lam) {
+                View::Apply { info, .. } => break info.loc,
+                View::Prim(_, _, loc) => break loc,
+                View::Function { func, .. } => break func.loc,
+                View::Let(_, _, value, body) => {
+                    let_bodies.push(body);
+                    Some(value)
+                }
+                View::LetRec(_, _, body) | View::Sequence(_, body) => Some(body),
+                View::If(_, then_, _) => Some(then_),
                 View::StaticCatch(body, ..)
                 | View::TryWith(body, ..)
-                | View::TryFinally(body, _) => find(a, body),
-                View::StringSwitch(_, sw) => sw
-                    .actions
-                    .first()
-                    .and_then(|body| find(a, *body))
-                    .or_else(|| sw.default.and_then(|d| find(a, d))),
-                View::Switch(_, sw) => sw
-                    .actions
-                    .consts
-                    .first()
-                    .and_then(|body| find(a, *body))
-                    .or_else(|| sw.actions.blocks.first().and_then(|body| find(a, *body)))
-                    .or_else(|| sw.actions.fail.and_then(|f| find(a, f))),
-                View::StaticRaise(_, args) => args.first().and_then(|x| find(a, *x)),
+                | View::TryFinally(body, _) => Some(body),
+                View::StringSwitch(_, sw) => sw.actions.first().copied().or(sw.default),
+                View::Switch(_, sw) => {
+                    let arms = sw.actions;
+                    let first = arms.consts.first().or(arms.blocks.first());
+                    first.copied().or(arms.fail)
+                }
+                View::StaticRaise(_, args) => args.first().copied(),
                 View::While(_, body)
                 | View::For(_, _, _, _, body)
                 | View::ForOf(_, _, body)
                 | View::ForAwaitOf(_, _, body)
-                | View::Assign(_, body) => find(a, body),
+                | View::Assign(_, body) => Some(body),
                 View::Var(_)
                 | View::GlobalModule(_)
                 | View::Const(_)
                 | View::Break
                 | View::Continue => None,
-            }
-        }
-        find(a, lam).filter(|loc| self.mappable_loc(*loc))
+            };
+        };
+        Some(loc).filter(|loc| self.mappable_loc(*loc))
     }
 
     pub(crate) fn take_cmj_export_constants(&mut self) -> AHashMap<String, CmjExportConstant> {

@@ -242,9 +242,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
-                    // in the continuations that convert a value (1.4) too.
+                    // in the continuations that convert a value (1.4), and in
+                    // effect position, where a conditional still decides
+                    // whether its branches are values or effects.
                     Probed::Free(tail)
-                        if head.is_some() && !keeps_value && !self.statements.has_statements(first.stmts) =>
+                        if head.is_some()
+                            && !matches!(cx.cont, Cont::Value(_))
+                            && (!keeps_value || !self.free.is_conditional(&tail))
+                            && !self.statements.has_statements(first.stmts) =>
                     {
                         let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);

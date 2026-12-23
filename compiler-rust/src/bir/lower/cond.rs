@@ -655,7 +655,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // effect output leaves one block as its only statement.
             Probed::Out(out) => Some(out.stmts),
             Probed::Free(free) => {
-                let value = self.free_value(cx, free);
+                // The other branch has statements, so OCaml compiles this one
+                // again as an effect (compiler/core/lam_compile.ml:1663-1700).
+                let value = if self.free.is_conditional(&free) {
+                    self.free_value(cx, free)
+                } else {
+                    self.realize(cx, Probed::Free(free)).value.expect("free value")
+                };
                 if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
                     self.js.release(&mut self.arena, value);
                     return None;
@@ -671,40 +677,16 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// C: compile_effect_branch_output, on the output from `start` of the
     /// branch `source`: where OCaml has the values of a sequence in one comma
     /// expression (compiler/core/js_output.ml:127-137), so has the branch
-    /// that meets `if_statement`. Cost: O(1) when `source` is not a
-    /// sequence; else one step per part of it and `join_expressions`.
+    /// that meets `if_statement`. Whether a part is lowered to statements is
+    /// a flag of the source node. Cost: O(1), plus `join_expressions` for a
+    /// sequence.
     pub(super) fn join_effect_run(&mut self, source: NodeId, start: u32) {
-        if matches!(self.source.view(source), View::Seq { .. }) && self.is_expression_sequence(source) {
+        let node = self.source.node(source);
+        if !node.flags().contains(NodeFlags::HAS_STATEMENT)
+            && matches!(self.source.view(source), View::Seq { .. })
+        {
             self.join_expressions(start);
         }
-    }
-
-    /// Whether the parts of the sequence `source` are lowered to values and
-    /// not to statements. One step per part, on the reused stack; no part
-    /// is entered.
-    fn is_expression_sequence(&mut self, source: NodeId) -> bool {
-        let mut work = std::mem::take(&mut self.catch_work);
-        work.push(source);
-        let mut values = true;
-        while let Some(part) = work.pop() {
-            self.sequence_part_steps += 1;
-            match self.source.view(part) {
-                View::Seq { first, second } => work.extend([first, second]),
-                View::Apply { .. }
-                | View::Prim { .. }
-                | View::Fun { .. }
-                | View::Var { .. }
-                | View::Global { .. }
-                | View::Const { .. } => {}
-                _ => {
-                    values = false;
-                    break;
-                }
-            }
-        }
-        work.clear();
-        self.catch_work = work;
-        values
     }
 
     /// The expression statements from `start`, when there are several and

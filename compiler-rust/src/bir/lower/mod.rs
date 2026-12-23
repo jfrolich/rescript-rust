@@ -564,8 +564,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
-    /// Parts of a sequence read by `is_expression_sequence`.
-    sequence_part_steps: usize,
     /// `HAS_EXIT` reads that decided a flattening or a form.
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
@@ -733,7 +731,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
-            sequence_part_steps: 0,
             catch_flag_reads: 0,
             catch_walk_steps: 0,
             export_vars: input.export_vars,
@@ -1226,11 +1223,19 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     /// K2: C:4715 append_effect_output, where the value is kept: a comma,
     /// or the tail alone when the head has no effect. Cost: O(1), plus one
     /// step per node released when the head has no effect.
-    fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
+    ///
+    /// A store at the end keeps its location in effect position only: OCaml
+    /// compiles it as a value in the branches of a conditional it folds
+    /// (compiler/core/lam_compile.ml:1637-1662) and drops the location with
+    /// the unit value.
+    fn seq(&mut self, cx: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
         if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
         } else {
-            let value = second.value.take().expect("the tail of a kept sequence has a value");
+            let mut value = second.value.take().expect("the tail of a kept sequence has a value");
+            if matches!(cx.cont, Cont::Effect(_)) {
+                self.js.effect_value(&mut self.arena, &mut value);
+            }
             second.value = Some(self.js.seq_rule(&mut self.arena, first, value));
         }
         second

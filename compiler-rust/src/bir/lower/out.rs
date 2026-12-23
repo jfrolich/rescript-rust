@@ -765,6 +765,11 @@ impl<B: Js> FreePool<B> {
     }
     /// K2/K6: C:4715 append_effect_output / C:5144 compile_if_return_output.
     /// Explicit postorder stack: each Free is consumed once, even at depth 10k.
+    /// Whether the record is a conditional, which an effect continuation may
+    /// realize to statements; every other record gives a value there. O(1).
+    pub(super) fn is_conditional(&self, id: &FreeId) -> bool {
+        matches!(self.nodes[id.0 as usize], Some(Free::Cond { .. }))
+    }
     /// Cost: O(F + S + J): consumes F deferred occurrences with iterative postorder frames,
     /// transfers S statement slots and pays J normalization/release visits. A consumed Free
     /// is never realized again.

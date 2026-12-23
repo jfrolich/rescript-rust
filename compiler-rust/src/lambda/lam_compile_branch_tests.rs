@@ -78,17 +78,21 @@ fn only_a_sequence_of_expressions_is_joined() {
     assert_eq!(compiler.compile_effect_branch_output(&mut a, joined).block.len(), 1);
     let one = call(&mut a, LamLoc::NONE);
     assert_eq!(expression_sequence_len(&a, one), None);
-    // A conditional is a statement of its own (js_output.ml:127-137 finds no
-    // value to join).
-    let (test, then_, else_) = (
-        a.var(Ident::new("c", 2, IdentFlags::NONE)),
-        call(&mut a, LamLoc::NONE),
-        call(&mut a, LamLoc::NONE),
-    );
+    // A conditional is a value when its branches are (lam_compile.ml:1645-1657);
+    // a switch is a statement, and so is a conditional that holds one.
+    let test = a.var(Ident::new("c", 2, IdentFlags::NONE));
+    let (then_, else_) = (call(&mut a, LamLoc::NONE), call(&mut a, LamLoc::NONE));
     let conditional = a.if_raw(test, then_, else_);
-    let split = a.seq_raw(one, conditional);
-    assert_eq!(expression_sequence_len(&a, split), None);
-    assert_eq!(compiler.compile_effect_branch_output(&mut a, split).block.len(), 2);
+    let value = a.seq_raw(one, conditional);
+    assert_eq!(expression_sequence_len(&a, value), Some(5));
+    assert_eq!(compiler.compile_effect_branch_output(&mut a, value).block.len(), 1);
+    let switch = a.string_switch(test, &[("a", then_)], Some(else_));
+    let nested = a.if_raw(test, then_, switch);
+    for statement in [switch, nested] {
+        let split = a.seq_raw(one, statement);
+        assert_eq!(expression_sequence_len(&a, split), None);
+        assert_eq!(compiler.compile_effect_branch_output(&mut a, split).block.len(), 2);
+    }
 }
 
 #[test]
@@ -102,6 +106,28 @@ fn a_sequence_is_read_once_per_node_on_a_small_stack() {
                     let root = sequence(&mut a, n, right);
                     assert_eq!(expression_sequence_len(&a, root), Some(2 * n - 1));
                 }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn the_location_search_does_not_recurse() {
+    let (compiler, loc) = mapped();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            for n in [1_000, 10_000] {
+                let mut a = LamArena::new();
+                let x = a.var(Ident::new("x", 1, IdentFlags::NONE));
+                let mut root = call(&mut a, loc);
+                for _ in 0..n {
+                    root = a.if_raw(x, root, x);
+                    root = a.seq_raw(x, root);
+                }
+                assert_eq!(compiler.source_loc_of_lam(&a, root), Some(loc));
             }
         })
         .unwrap()

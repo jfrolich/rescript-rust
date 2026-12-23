@@ -814,6 +814,10 @@ impl Js for Rows {
         self.steps += 1;
         norm::jm0_remove_pure_subexpression(a, value.0).map(E)
     }
+    fn effect_value(&mut self, a: &mut Pools, value: &mut E) {
+        self.steps += 1;
+        norm::effect_value_location(a, value.0);
+    }
     fn seq_rule(&mut self, a: &mut Pools, first: E, second: E) -> E {
         self.steps += 1;
         E(norm::jm1_js_seq(a, first.0, second.0))

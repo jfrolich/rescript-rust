@@ -1541,6 +1541,14 @@ fn keep_assignment_location(b: &mut Bir, value: NodeId, first: NodeId, second: N
     }
 }
 
+/// O:397 on a value that is used for its effect, before J-M1 joins it to what
+/// precedes it. O(1).
+pub fn effect_value_location(b: &mut Bir, value: NodeId) {
+    if let View::JSeq { first, second } = b.view(value) {
+        keep_assignment_location(b, value, first, second);
+    }
+}
+
 /// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
 /// strictly pure values, and preserve assignment locations carried by unit pairs.
 #[cfg(test)]

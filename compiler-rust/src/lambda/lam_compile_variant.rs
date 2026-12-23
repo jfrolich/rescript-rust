@@ -53,8 +53,9 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
 
 /// The number of nodes of the sequence `lam`, or `None` when it is not a
 /// sequence or OCaml compiles a part of it to a statement and not to a value
-/// (`compile_lambda` with `EffectCall Not_tail`). One step per node counted,
-/// on an explicit stack; no part is entered.
+/// (`compile_lambda` with `EffectCall Not_tail`). A conditional is a value
+/// when both branches are (lam_compile.ml:1645-1657).
+/// One step per node counted, on an explicit stack; no other part is entered.
 fn expression_sequence_len(a: &LamArena, lam: Lam) -> Option<usize> {
     if !matches!(a.view(lam), View::Sequence(..)) {
         return None;
@@ -65,6 +66,7 @@ fn expression_sequence_len(a: &LamArena, lam: Lam) -> Option<usize> {
         nodes += 1;
         match a.view(part) {
             View::Sequence(first, second) => parts.extend([second, first]),
+            View::If(_, then_, else_) => parts.extend([else_, then_]),
             View::Apply { .. }
             | View::Prim(..)
             | View::Function { .. }
@@ -554,24 +556,25 @@ impl LambdaCompiler {
     /// the statement. The effect lowering splits the sequence itself, so
     /// this joins it.
     ///
-    /// Cost: that of `compile_effect_block_output`, and one look at `lam` for
-    /// a branch that is not a sequence; else one step per part of the
-    /// sequence and per statement of the block.
+    /// Cost: that of `compile_effect_block_output`, one step per leading
+    /// expression statement, and when there is nothing else one per part of
+    /// the sequence. The branches of a conditional in it are then values,
+    /// which are not compiled here, so no part is walked for two sequences.
     pub(crate) fn compile_effect_branch_output(
         &mut self,
         a: &mut LamArena,
         lam: Lam,
     ) -> BlockOutput {
         let output = self.compile_effect_block_output(a, lam);
-        if output.block.len() < 2 || expression_sequence_len(a, lam).is_none() {
+        if output.block.len() < 2
+            || !output.block.iter().all(|s| matches!(self.j.sk(*s), StmtKind::Exp(_)))
+            || expression_sequence_len(a, lam).is_none()
+        {
             return output;
         }
         let mut joined = None;
         for stmt in &output.block {
-            // An argument that needs statements of its own: not one value.
-            let StmtKind::Exp(e) = self.j.sk(*stmt) else {
-                return output;
-            };
+            let StmtKind::Exp(e) = self.j.sk(*stmt) else { unreachable!("checked above") };
             joined = Some(match joined {
                 Some(first) => js_seq(first, e, &mut self.j),
                 None => e,
