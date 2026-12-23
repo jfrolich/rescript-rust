@@ -67,21 +67,61 @@ impl Gen<'_> {
         let args: Vec<_> = (0..count).map(|_| self.argument()).collect();
         ext_call(self.a, &args)
     }
+    fn not(&mut self, value: Lam) -> Lam {
+        self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Pnot, &[value], LamLoc::NONE)
+    }
     fn test(&mut self) -> Lam {
-        let atom = self.atom();
-        if self.next(3) == 0 {
-            self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Pnot, &[atom], LamLoc::NONE)
-        } else {
-            atom
+        let test = if self.next(5) == 0 { self.effect() } else { self.atom() };
+        match self.next(6) {
+            0 | 1 => self.not(test),
+            2 => {
+                let once = self.not(test);
+                self.not(once)
+            }
+            _ => test,
         }
+    }
+    /// What a `switch` reads: no literal, which only the lowering in use
+    /// folds (no source gives one, THREE_TREES 11.4, "T4g: the splice").
+    fn scrutinee(&mut self) -> Lam {
+        if self.next(2) == 0 { return self.effect() }
+        match self.values.len() as u64 {
+            0 => self.effect(),
+            count => {
+                let at = self.next(count) as usize;
+                self.a.var(self.values[at])
+            }
+        }
+    }
+    fn block(&mut self) -> Lam {
+        use crate::lambda::lam_primitive::{Mutable, Primitive};
+        let count = 1 + self.next(2);
+        let items: Vec<_> = (0..count).map(|_| self.argument()).collect();
+        self.a.prim_raw(Primitive::Pmakeblock(crate::lambda::TagInfo::Tuple, Mutable::Immutable), &items, LamLoc::NONE)
     }
     fn function(&mut self) -> (Lam, usize) {
         let arity = self.next(3) as usize;
+        (self.function_of(arity, None), arity)
+    }
+    fn call_of(&mut self, callee: Ident, arity: usize) -> Lam {
+        let args: Vec<_> = (0..arity).map(|_| self.argument()).collect();
+        call_of(self.a, callee, &args)
+    }
+    /// A function, `itself` the name it can call. It mostly does so in a
+    /// branch of its own, which makes it a loop.
+    fn function_of(&mut self, arity: usize, itself: Option<Ident>) -> Lam {
         let params: Vec<_> = (0..arity).map(|_| self.id(&["p", "q", "location"])).collect();
         let (values, mutable) = (self.values.len(), self.mutable.len());
         self.values.extend(&params);
         let functions = self.functions.len();
-        let body = self.body();
+        self.functions.extend(itself.map(|id| (id, arity, 2)));
+        let body = match itself {
+            Some(id) if self.next(4) > 0 => {
+                let (test, again, rest) = (self.test(), self.call_of(id, arity), self.body());
+                self.a.if_raw(test, again, rest)
+            }
+            _ => self.body(),
+        };
         self.functions.truncate(functions);
         self.values.truncate(values);
         self.mutable.truncate(mutable);
@@ -92,10 +132,10 @@ impl Gen<'_> {
             _ => {}
         }
         let mut function = self.a.function_(arity as i32, &params, body, attr, LamLoc::NONE);
-        if arity > 0 && self.next(24) == 0 {
+        if itself.is_none() && arity > 0 && self.next(24) == 0 {
             function = self.a.prim_raw(crate::lambda::lam_primitive::Primitive::PjsFnMethod, &[function], LamLoc::NONE);
         }
-        (function, arity)
+        function
     }
     fn tail_call(&mut self) -> Lam {
         let live: Vec<_> = (0..self.functions.len()).filter(|&at| self.functions[at].2 > 0).collect();
@@ -118,7 +158,7 @@ impl Gen<'_> {
             return if self.next(2) == 0 { self.tail_call() } else { self.atom() };
         }
         let marks = (self.values.len(), self.mutable.len());
-        let body = match self.next(20) {
+        let body = match self.next(27) {
             0..=6 => {
                 let functions = self.functions.len();
                 let (value, arity) = self.function();
@@ -127,17 +167,25 @@ impl Gen<'_> {
                 self.functions.push((id, arity, uses));
                 let rest = self.body();
                 self.functions.truncate(functions);
-                self.a.let_(LetKind::Strict, id, value, rest)
+                let kind = if self.next(10) == 0 { LetKind::Variable } else { LetKind::Strict };
+                self.a.let_(kind, id, value, rest)
             }
-            7 => {
+            7 | 26 => {
                 let functions = self.functions.len();
                 let (f, g) = (self.id(&["f", "location"]), self.id(&["g"]));
                 let both = self.next(2) == 0;
-                self.functions.push((f, 1, 1));
-                let (first, _) = self.function();
+                let arity = self.next(3) as usize;
+                let first = self.function_of(arity, Some(f));
+                self.functions.push((f, arity, 1));
                 let (second, arity) = self.function();
                 if both { self.functions.push((g, arity, 1)) }
-                let rest = self.body();
+                let rest = if self.next(2) == 0 {
+                    self.functions[functions].2 = 0;
+                    let arity = self.functions[functions].1;
+                    self.call_of(f, arity)
+                } else {
+                    self.body()
+                };
                 self.functions.truncate(functions);
                 if both { self.a.letrec(&[(f, first), (g, second)], rest) } else { self.a.letrec(&[(f, first)], rest) }
             }
@@ -171,7 +219,9 @@ impl Gen<'_> {
             13..=15 => {
                 let test = self.test();
                 let (yes, no) = (self.body(), self.body());
-                self.a.if_(test, yes, no)
+                // Raw: the lowering folds a constant test, and an assignment
+                // of a loop can go with the branch.
+                self.a.if_raw(test, yes, no)
             }
             16 => {
                 let body = self.body();
@@ -198,6 +248,39 @@ impl Gen<'_> {
                 let rest = self.body();
                 self.a.seq(first, rest)
             }
+            19 => {
+                let (from, to) = (self.scrutinee(), self.scrutinee());
+                let i = self.id(&["i", "location"]);
+                self.values.push(i);
+                let effect = self.effect();
+                self.values.pop();
+                let looped = self.a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, effect);
+                let rest = self.body();
+                self.a.seq(looped, rest)
+            }
+            20 | 21 => {
+                use crate::lambda::{SwitchDispatch, SwitchKey};
+                let scrutinee = self.scrutinee();
+                let actions: Vec<_> = (0..4).map(|_| self.body()).collect();
+                let actions = self.a.add_list(&actions);
+                let info = self.a.add_switch(false, (0..3).map(SwitchKey::Int), false, std::iter::empty(), true, SwitchDispatch::Direct);
+                self.a.switch_raw(scrutinee, actions, info)
+            }
+            22 => {
+                let scrutinee = self.scrutinee();
+                let actions: Vec<_> = (0..4).map(|_| self.body()).collect();
+                let actions = self.a.add_list(&actions);
+                let info = self.a.add_str_switch(["a", "b", "c"], true);
+                self.a.string_switch_raw(scrutinee, actions, info)
+            }
+            23 => {
+                let block = self.block();
+                let id = self.id(&["t", "location"]);
+                let read = self.next(3) > 0;
+                if read { self.values.push(id) }
+                let rest = self.body();
+                self.a.let_(LetKind::Strict, id, block, rest)
+            }
             _ => self.tail_call(),
         };
         self.values.truncate(marks.0);
@@ -214,15 +297,6 @@ fn unit_from(a: &mut LamArena, seed: u64, fuel: i32) -> Lam {
     g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE)
 }
 
-/// `text` without the numbers of its names: the pass leaves the value of a
-/// declaration it marked dead in the tree until the pass that removes it,
-/// and the names it reads are reserved until then.
-fn unnumbered(text: &str) -> String {
-    let mut parts = text.split('$');
-    let first = parts.next().unwrap().to_string();
-    parts.fold(first, |text, part| text + part.trim_start_matches(|c: char| c.is_ascii_digit()))
-}
-
 /// `let run = root`, exported, as a unit.
 fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
     let run = Ident::new("run", 900, IdentFlags::NONE);
@@ -231,12 +305,78 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
     unit_of(a, root)
 }
 
+/// What one random unit is compared on: the text of the backend in use
+/// after its flatten and tail-call passes, without what the second left dead
+/// (`before` in check mode), and after all passes; the names and free lists
+/// against the naming pass. With `copied`, the unit is the function twice,
+/// the second a copy that prints as the first. `None` for a unit with a
+/// value for its effect, which no source gives and the lowering drops; else
+/// whether the tail-call pass changed it.
+fn random_unit(seed: u64, copied: bool) -> Option<bool> {
+    let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32);
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
+    let legacy = |order: &[u8]| if copied { legacy_copied(build, order, &assignable) } else { legacy_text_assigning(build, order, &assignable) };
+    let new = |order: &[u8]| if copied { new_copied(build, order, &assignable) } else { new_text_assigning(build, None, order, &assignable).0 };
+    let raw = legacy(&[1]);
+    let value = |line: &str| !matches!(line, "continue" | "break") && line.chars().all(|c| c.is_alphanumeric() || c == '$');
+    if raw.lines().any(|line| line.trim().strip_suffix(';').is_some_and(value)) {
+        return None;
+    }
+    let before = legacy(&[1, 3, 7]);
+    assert_eq!(new(&[]), before, "seed {seed}, copied: {copied}");
+    assert_eq!(new(&[2, 4, 5, 6]), legacy(&[1, 3, 4, 5, 2, 6]), "seed {seed}, copied: {copied}");
+    if !copied {
+        let (unit, root) = unit_of_function(a, root);
+        names_agree(unit, root, None, false);
+    }
+    Some(before != raw)
+}
+
+/// `f; f;` for the function `build` gives, one literal the backend in use
+/// shares.
+fn legacy_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let mut compiler = LambdaCompiler::new();
+    let compiled = compiler.bir_lower_oracle(&mut a, root, Cont::Value(Tail::No), id("unused", 901));
+    let mut block = compiled.prelude;
+    for _ in 0..2 {
+        block.push(compiler.j.stmt(crate::js_ir::arena::StmtKind::Exp(compiled.expr)));
+    }
+    legacy_passes(JsDepsProgram { program: JsProgram::new_in(block, vec![], compiler.j), modules: vec![], side_effect: None }, order, assignable)
+}
+
+/// `f; f;` with the second literal a copy, as the J normaliser copies a
+/// repeated pure function.
+fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let input = bridge::import_lambda(&a, root).unwrap();
+    let source_root = input.root;
+    let mut state = State::new(input);
+    let probed = state.probe(Cx::value(), source_root).unwrap();
+    let out = state.realize(Cx::value(), probed);
+    let row = crate::bir::lower::out::row_of(&state.arena, out.value.as_ref().unwrap());
+    let copy = crate::bir::j::logic::copy_j(&mut state.arena, row);
+    let statement = state.arena.new_node(View::SExp { value: copy }, 0);
+    state.statements.push(crate::bir::j::rows::Rows::stmt_from_node(statement));
+    let lowered = state.complete(Cx::value(), Probed::Out(out));
+    lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
+    let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
+    if order.first() == Some(&2) {
+        bridge_j::qualify(&mut program, &qualified);
+    }
+    new_passes(program, order, assignable)
+}
+
 /// Two thousand random units: functions used once, twice or never, called at
 /// a tail with too few, enough or too many arguments, that take functions,
-/// constants and variables, in conditionals, loops, handlers and each other.
-/// The text is the backend in use's after its flatten and tail-call passes
-/// and after all passes, the names and free lists are those of the naming
-/// pass, and the splice took a function in most units.
+/// constants and variables; in conditionals, loops, handlers, both switches
+/// and each other; functions that are loops, and function literals wherever
+/// an expression stands. Every eighth is compared once more with its
+/// function copied.
 ///
 /// One form is not made: a function called above its declaration. There the
 /// pass maps the function's old statements again after it spliced them and
@@ -246,23 +386,10 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
 fn random_units_print_as_the_backend_in_use_prints_them() {
     let mut changed = 0;
     for seed in 0..2_000 {
-        let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32);
-        let mut a = LamArena::new();
-        let root = build(&mut a);
-        let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
-        let raw = legacy_text_assigning(build, &[1], &assignable);
-        // A value for its effect: no unit has one, and the lowering drops it.
-        if raw.lines().any(|line| line.trim().strip_suffix(';').is_some_and(|line| line.chars().all(|c| c.is_alphanumeric() || c == '$'))) {
-            continue;
+        changed += usize::from(random_unit(seed, false) == Some(true));
+        if seed % 8 == 0 {
+            random_unit(seed, true);
         }
-        let before = legacy_text_assigning(build, &[1, 3], &assignable);
-        changed += usize::from(before != raw);
-        let new = new_text_assigning(build, None, &[], &assignable).0;
-        assert_eq!(unnumbered(&new), unnumbered(&before), "seed {seed}");
-        let after = legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable);
-        assert_eq!(new_text_assigning(build, None, &[2, 4, 5, 6], &assignable).0, after, "seed {seed}");
-        let (unit, root) = unit_of_function(a, root);
-        names_agree(unit, root, None, false);
     }
     assert!(changed > 1_000, "{changed}");
 }
@@ -310,7 +437,7 @@ fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
     let root = build(&mut a);
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
     let text = new_text_assigning(build, None, &[], &assignable).0;
-    assert_eq!(text, legacy_text_assigning(build, &[1, 3], &assignable));
+    assert_eq!(text, legacy_text_assigning(build, &[1, 3, 7], &assignable));
     assert_eq!(new_text_assigning(build, None, &[2, 4, 5, 6], &assignable).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     let text = text.trim_start().split("\n\nexport").next().unwrap().to_string();
     (text, spliced_by(build).spliced)
@@ -494,6 +621,79 @@ fn an_argument_that_is_assigned_or_global_is_declared() {
         a.let_(LetKind::Variable, m, zero, rest)
     }));
     assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let m = 0;\n  m = 1;\n  let p = m;\n  let q = location;\n  return ext(p, q, p);\n}", 1));
+}
+
+#[test]
+fn a_function_declared_as_a_variable_is_not_spliced() {
+    // `let f = p => ext(p, p); return f(1)`, `f` declared with the kind of a
+    // variable the source assigns (`property = Alias | StrictOpt | Strict`,
+    // js_pass_tailcall_inline.ml:253).
+    for (kind, expected) in [(LetKind::Strict, 1), (LetKind::Variable, 0)] {
+        let (text, spliced) = rule(|a| {
+            let (f, p) = (id("f", 100), id("p", 101));
+            let body = ext_of(a, &[p, p]);
+            let function = lambda(a, &[p], body);
+            let one = int(a, 1);
+            let applied = call_of(a, f, &[one]);
+            let body = a.let_(kind, f, function, applied);
+            lambda(a, &[], body)
+        });
+        assert_eq!((spliced, text.contains("return f(1);")), (expected, expected == 0), "{text}");
+    }
+}
+
+#[test]
+fn the_names_in_a_dead_function_do_not_number_those_that_stay() {
+    // `f = (flag, y) => { if (flag) { ext(<global location>); ext(<global
+    // location>) }; ext(y); ext(y) }; let location = ext(a); ext(location);
+    // return f(false, location)`. The pass keeps the old value of `f` until
+    // the next one, and the global it reads would make the local
+    // `location$1` in the comparison between the two: check mode empties the
+    // dead declaration first.
+    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+        let read = |a: &mut LamArena| {
+            let global = js_global(a, "location");
+            ext_call(a, &[global])
+        };
+        let (first, second) = (read(a), read(a));
+        let (test, both, unit) = (a.var(p), a.seq_raw(first, second), a.unit());
+        let guarded = a.if_raw(test, both, unit);
+        let (once, again) = (ext_of(a, &[q]), ext_of(a, &[q]));
+        let rest = a.seq_raw(once, again);
+        let body = a.seq_raw(guarded, rest);
+        lambda(a, &[p, q], body)
+    }, |a, f| {
+        let location = id("location", 150);
+        let (no, read) = (a.false_(), a.var(location));
+        let applied = call_of(a, f, &[no, read]);
+        let used = ext_of(a, &[location]);
+        let rest = a.seq_raw(used, applied);
+        let value = ext_of(a, &[id("a", 1)]);
+        a.let_(LetKind::Strict, location, value, rest)
+    }));
+    assert_eq!(spliced, 1);
+    assert!(text.contains("let location = ext(a);") && !text.contains('$'), "{text}");
+}
+
+#[test]
+fn a_branch_a_constant_keeps_is_spliced_into_before_it_is_placed() {
+    // `let g = q => ext(q, q); let f = (p, q) => p ? g(1) : 2; return f(true,
+    // 1)`: the branch that stays is the one statement `return g(1)`, which
+    // takes the place of the `if` without a list of its own.
+    let (g, r) = (id("g", 160), id("r", 161));
+    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+        let one = int(a, 1);
+        let (test, applied, two) = (a.var(p), call_of(a, g, &[one]), int(a, 2));
+        let body = a.if_raw(test, applied, two);
+        lambda(a, &[p, q], body)
+    }, |a, f| {
+        let args = [a.true_(), int(a, 1)];
+        let applied = call_of(a, f, &args);
+        let body = ext_of(a, &[r, r]);
+        let function = lambda(a, &[r], body);
+        a.let_(LetKind::Strict, g, function, applied)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  return ext(1, 1);\n}", 2));
 }
 
 #[test]
@@ -840,6 +1040,50 @@ fn ten_thousand_declarations_half_of_them_spliced_cost_linear_steps() {
 }
 
 #[test]
+fn the_descents_for_function_literals_stop_at_the_last_one() {
+    // `let f_i = p => { ext(() => ext(p)); ext(ext(p)); ext(ext(p)) }; let
+    // g_i = () => f_i(1); ext(g_i, g_i)`. The seal reads the nodes of every
+    // statement up to the last literal of the unit; the substitution those of
+    // a body up to its last one, and none of a body without one.
+    for literal in [true, false] {
+        let [small, large] = at_two_sizes(|a, count| {
+            let mut body = a.const_(C::JsNull);
+            for i in 0..count as i32 {
+                let (f, g, p) = (id("f", 3 * i + 100), id("g", 3 * i + 101), id("p", 3 * i + 102));
+                let used = ext_of(a, &[g, g]);
+                let rest = a.seq_raw(used, body);
+                let one = int(a, 1);
+                let applied = call_of(a, f, &[one]);
+                let caller = lambda(a, &[], applied);
+                let rest = a.let_(LetKind::Strict, g, caller, rest);
+                let mut result = ext_of(a, &[p]);
+                for _ in 0..2 {
+                    let inner = ext_of(a, &[p]);
+                    let effect = ext_call(a, &[inner]);
+                    result = a.seq_raw(effect, result);
+                }
+                if literal {
+                    let read = ext_of(a, &[p]);
+                    let closure = lambda(a, &[], read);
+                    let effect = ext_call(a, &[closure]);
+                    result = a.seq_raw(effect, result);
+                }
+                let callee = lambda(a, &[p], result);
+                body = a.let_(LetKind::Strict, f, callee, rest);
+            }
+            lambda(a, &[], body)
+        });
+        for (lowered, n) in [(&small, 1_000), (&large, 10_000)] {
+            let stats = &lowered.switch_stats;
+            assert_eq!(stats.splice.spliced, n);
+            // The six nodes left are those after the last literal, `g_n`.
+            assert_eq!(stats.sealed.seal_descended, if literal { 28 } else { 22 } * n - 6);
+            assert_eq!(stats.splice.splice_descended, if literal { 3 * n } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn ten_thousand_scopes_that_splice_into_each_other_are_rewritten_once() {
     // `f_n = p => { let f_(n-1) = ...; ext(p); return f_(n-1)(p) }`, each
     // declared in the next: every statement of the bodies ends in the
@@ -900,7 +1144,6 @@ fn ten_thousand_arguments_that_wait_are_visited_in_linear_steps() {
         lambda(a, &[], body)
     });
     let steps = [&small, &large].map(|l| (l.switch_stats.splice.splice_steps, l.switch_stats.splice.spliced));
-    println!("{steps:?}");
     assert_eq!((steps[0].1, steps[1].1), (2_000, 20_000));
     assert!(steps[1].0 <= 10 * steps[0].0, "{steps:?}");
 }
@@ -970,6 +1213,5 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
         ].map(|info| info.count_total);
         assert_eq!(plan.done.spliced, 1_000);
     }
-    println!("{allocations:?}");
     assert_eq!(allocations[1], [0; 3]);
 }

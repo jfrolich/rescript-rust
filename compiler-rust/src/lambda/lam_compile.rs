@@ -899,7 +899,14 @@ impl LambdaCompiler {
                 let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
                 apply_js_tailcall_inline_pass(deps, &self.assignable)
             };
-            let before = if CHECK { Some(deps.clone()) } else { None };
+            // The values of the declarations the pass marked dead go: their
+            // names would count in the numbers of the others until the next
+            // pass drops them.
+            let before = CHECK.then(|| {
+                let mut before = deps.clone();
+                crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut before.program);
+                before
+            });
             let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {

@@ -894,14 +894,21 @@ fn legacy_text(build: impl Fn(&mut LamArena) -> Lam, order: &[u8]) -> String {
 /// `legacy_text` with `assignable`, the variables the module assigns, given
 /// to P3 and P5 as the backend in use gives them (`LambdaCompiler::assignable`).
 fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
-    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
-    use crate::lambda::js_shake::apply_js_shake_pass as shake;
     let mut a = LamArena::new();
     let root = build(&mut a);
     let exported = Ident::new("run", 900, IdentFlags::NONE);
     let mut compiler = LambdaCompiler::new();
     let compiled = compiler.bir_lower_oracle(&mut a, root, Cont::Declare(LetKind::Strict, VarId(0)), exported);
-    let mut program = JsDepsProgram { program: JsProgram::new_in(compiled.prelude, vec![exported], compiler.j), modules: vec![], side_effect: None };
+    let program = JsDepsProgram { program: JsProgram::new_in(compiled.prelude, vec![exported], compiler.j), modules: vec![], side_effect: None };
+    legacy_passes(program, order, assignable)
+}
+
+/// The text of `program` after the passes `order` of the backend in use, by
+/// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
+/// dead, as check mode does before it compares (`before`).
+fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+    use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
+    use crate::lambda::js_shake::apply_js_shake_pass as shake;
     for pass in order {
         program = match pass {
             1 => flatten(program),
@@ -910,6 +917,10 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => shake(program),
+            7 => {
+                crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut program.program);
+                program
+            }
             _ => unreachable!("pass number"),
         };
     }
@@ -1549,7 +1560,10 @@ fn a_declaration_is_decided_once() {
     decided.sort_unstable_by_key(|var| var.0);
     decided.dedup();
     assert_eq!(decided.len(), 10_000);
-    println!("{} steps", stats.close_steps);
+    // One step per statement where its list closes (three a level, the last
+    // `return` and the function's) and one per decision, however many times a
+    // statement was copied on the way.
+    assert_eq!(stats.close_steps, 3 * 10_000 + 2 + scope.decisions.len());
 }
 
 #[test]
@@ -1631,7 +1645,13 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
     if order.first() == Some(&2) {
         bridge_j::qualify(&mut program, &qualified);
     }
-    let mut program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
+    let program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
+    (new_passes(program, order, assignable), qualified.len())
+}
+
+/// The text of `program` after the passes `order` check mode still runs on
+/// the new side; 2 stands for the shadowed globals the caller qualified.
+fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     for pass in order {
         program = match pass {
             2 => program,
@@ -1641,7 +1661,7 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
             _ => unreachable!("pass number"),
         };
     }
-    (crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false), qualified.len())
+    crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false)
 }
 
 /// The oracle form of one external-shadow rule: the new side without pass 2

@@ -62,6 +62,27 @@ pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, 
         .collect()
 }
 
+/// Put an empty block in the place of every declaration the pass marked dead
+/// and left in the tree: it prints as the declaration does, an empty line,
+/// and what stood in it reserves no name. The pass that follows removes both.
+/// For check mode, which compares the texts between the two passes; the
+/// default build never calls it. One walk of the program.
+pub(crate) fn empty_dead_declarations(program: &mut Program) {
+    struct Empty;
+    impl Mapper for Empty {
+        fn statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
+            if let StmtKind::Variable(v) = j.sk(stmt)
+                && j.var(v).ident_info.used_stats == UsedStats::DeadPure
+            {
+                let empty = j.stmt_list(&[]);
+                return j.stmt(StmtKind::Block(empty));
+            }
+            map_statement_children(self, j, stmt)
+        }
+    }
+    program.block = Empty.block_items(&mut program.arena, &program.block);
+}
+
 fn tailcall_inline_program(program: &mut Program, assignable: &HashSet<Ident>) {
     let mut inliner = TailcallInlineState::new(program, assignable);
     let block = std::mem::take(&mut program.block);
