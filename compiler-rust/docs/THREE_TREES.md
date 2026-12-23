@@ -2527,10 +2527,9 @@ indexed read.
 *The side pools are the lowering's own.* A payload is an id in a pool the
 lowering already has (`pools.javascript` for call information, object keys
 and templates; the constant pool; the text pool; `FuncId`). The builder
-adds one pool in T6c: `Shape` (16 bytes, blocks only: the lowering's id of
-the tag information, the element count, the number of leading properties
-the print form adds and where the bits of the omitted optional fields
-start).
+adds one pool in T6c: `Shape` (16 bytes, blocks only: what the print form
+adds to the operands and leaves out of them; as built in "T6c: the shaped
+literals").
 
 *Flags.* `PURE` (B:102), `STRICT` (E:15), `DELAY_SAFE` (A:28), `SUBEXPR`
 (E:146), `DUPLICABLE` (X:60), each computed from the operands' rows in
@@ -2557,7 +2556,7 @@ lowering's pool the payload names.
 | --- | --- | --- |
 | J-E1 `string_append` | an operand is a string literal; its text | handle (`Kind::Str`); pool (the payload is the text's id: the node's string is decoded for printing and two decoded halves do not concatenate to the decoded whole) |
 | | `(a ^ "b")`, `("c" ^ d)`: the inner operands | handle (`Kind::StrAppend`); node (left, right, by `unbox`); table (their kinds) |
-| J-E2 `length` | pure array or block literal and its element count; string literal; function literal | handle (`PURE`, kind); node (`elements.len()`) for an array, `Shape` for a block; pool (UTF-16 length of the text); the function's header through the payload |
+| J-E2 `length` | pure array or block literal and its element count; string literal; function literal | handle (`PURE`, kind); node (`elements.len()`) for an array, `Builder::arity` for a block (its properties, corrected by its `Shape`); pool (UTF-16 length of the text); the function's header through the payload |
 | J-E3 `is_null_or_undefined` | the kind | handle |
 | J-E4 `bin` | integer literals; `len` of a pure target against 0; `null`/`undefined`; optional block | handle (`Row::int`, kind, `PURE`); for the length's target: node, table |
 | J-E5, J-E6 | `x && x`: two variables are the same; `x && (x && r)`: the right operand's operands | handle (`Kind::Var`, payload); node of the right operand (left, right); table (their rows) |
@@ -2575,7 +2574,7 @@ lowering's pool the payload names.
 | J-M2 | `null`/`undefined`; strictly pure and cannot be nullish; two literals | handle (kind, `STRICT`, `Row::int`); node for a float literal's value |
 | J-M3 to J-M8, J-M10 | integer literals; an operand is `x >>> n`, `x \| 0` | handle (`Row::int`; `Kind::Bin` with `aux`); node (its right operand), table (`Row::int`) |
 | J-M9 `typeof` | number, length, string, array, boolean | handle (kind) |
-| J-M11 projection | a strictly pure array or block literal; element `i` | handle (`STRICT`, kind); node by `unbox`; for a block, `Shape` gives the print position of field `i` (the leading properties plus `i` minus the omitted optional fields before it: one popcount), an omitted field is a new `undefined` |
+| J-M11 projection | a strictly pure array or block literal; element `i` | handle (`STRICT`, kind); node by `unbox`; for a block, `Shape` gives the print position of field `i` (the leading properties plus `i` minus the omitted optional fields before it: a binary search among those left out), an omitted field is a new `undefined` |
 | J-M12 template | a value is a string or template literal | handle (kind); pool |
 | J-M13 div, mod | `len / 2`; a nonzero integer divisor; two literals | handle (`Kind::Length`, `Row::int`) |
 | J-M14 effects | a sequence; strictly pure parts; numbers and `undefined` | handle (`Kind::Seq`, `STRICT`, kind); node (the parts, by `unbox`) |
@@ -2864,7 +2863,7 @@ interface, revisited".)
 | --- | --- | --- | --- | --- | ---: |
 | T6a | `Row`, `J`, `Kind`, the table, leaves, operators, calls, members, with their flags | `emit/builder.rs`, `emit/builder_tests.rs` | - | T6k | 450 |
 | T6b | `S`, `List`, the staging stack; expression, `return`, `throw`, declaration, `if`, block, `while`, `break`, `continue`, `debugger`, in the form the rules read | the same two | T6a | T6c, T6k | 300 |
-| T6c | Shaped literals: array, object, block with `Shape`, optional, spread, `await`, template, tagged template, JSON, flat call, record rest; `throw` of an exception block | `emit/builder_shape.rs` | T6a | T6b, T6k | 600 |
+| T6c (done, see "T6c: the shaped literals") | Shaped literals: array, object, block with `Shape`, optional, spread, `await`, template, tagged template, JSON, flat call, record rest; `throw` of an exception block | `emit/builder_shape.rs` | T6a | T6b, T6k | 600 |
 | T6d | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `Cargo.toml` uses `oxc_semantic` | T6b, T6c | T6g | 600 |
 | T6e | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs` | T6d | T6g to T6j | 600 |
 | T6f | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
@@ -7995,6 +7994,158 @@ item of the coordinator's list.
    build counts the form; the fix is not designed.
 8. *Cost.* `State:` accepted by the coordinator as measured; the
    paragraph is in (g).
+
+#### T6c: the shaped literals
+
+Status: built, for tests only: `emit/builder_shape.rs` and
+`emit/builder_shape_tests.rs`. Until T6f nothing in the build calls it.
+
+**The functions.** All are of `Builder`; each writes one node and one row
+and counts one step, and a list constructor one more per operand since the
+mark, `record_rest` one more per label. The doc comments say the rest.
+
+| Function | Row: `aux`, `payload` | Cost beside the steps | `PURE`, `STRICT` | `DELAY_SAFE` | `SUBEXPR` | `DUPLICABLE` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `array(mark, mutability)` | mutability, 0 | - | all | all | all | no |
+| `object(mark, keys, text, info)` | 0, `info` | bytes of the keys | no `Spread`, and all | no spread of either kind, and all | no | no |
+| `block_literal(mark, tag, info, mutability)` | mutability, the index of its `Shape` | bytes of the names | all | all | no | no |
+| `optional(value, identity)` | identity, 0 | - | operand | operand | no | no |
+| `spread(value)`, `await_(value)` | 0, 0 | - | no | no | no | no |
+| `template(segments, mark, info)` | 1 without interpolation, `info` | bytes of the segments | all | all | without interpolation | yes |
+| `tagged(tag, segments, mark, info)` | 0, `info` | bytes of the segments | all, the tag too | no | no | no |
+| `json(text, info)` | 0, `info` | the text is parsed | yes | yes | yes | no |
+| `flat_call(callee, args)` | 0, 0 | - | no | no | no | no |
+| `record_rest(value, labels, info)` | 0, `info` | bytes of the labels | no | no | no | no |
+| `throw` (T6b) | - | one property and one `Shape` for an exception block | - | - | - | - |
+| `arity(expr)`, `operand(expr, index)` | readers, no step | O(1); a block's `operand` O(log of the operands left out) | - | - | - | - |
+
+`object`, `block_literal`, `template`, `tagged` and `json` return
+`Result`, as `bin` does; an `Err` gives the unit up: the operands may be
+dropped or left on the stack, and only `Builder::clear` may follow.
+
+**Decisions.**
+
+1. *The form is one function, `Form::of(tag, count)`, and one loop writes
+   it.* Today it is decided three times from the same tag information
+   (`walk::block_supported`, `walk::block_elements`, `Build::caml_block`).
+   The tag information is lent by the caller (`JsArena::tag`,
+   `Bir::block_tag`) and nothing of it is stored but its id.
+2. *`Shape` holds what differs between the operands and the properties*,
+   and not the form: the id of the tag information, how many properties
+   stand before the operands (the variant's tag) and after them (the debug
+   name, `Error`), whether the block is an exception, and the run of the
+   operands left out. It has no element count: that is the number of
+   properties less what was added plus what was left out. An operand is
+   left out when its field is optional and it is `undefined`; the entry
+   (4 bytes) is its index and whether it is the unit value, because
+   `f(r.x)` prints `f()` for the one and `f(undefined)` for the other.
+   Entries and not bits: a record may have a hundred optional fields of
+   which few are left out, or most, and a run without entries costs
+   nothing.
+3. *A `Shape` is never changed.* `throw` gives the block a new one, so a
+   copy of a block (T6e) may share its original's.
+4. *`Spread` and an identity `Some` are parenthesized expressions* with
+   the row of their kind. `oxc_codegen` prints such a node as what is in
+   it, wherever it stands (tests: under `**`, `new`, a member, a
+   call, a key and the start of a statement). So every operand is an `&Expression`
+   whose `node_id` gives its row, in flight and in the tree, and the
+   `...` is written by the list that takes the operand. `call` and `new_`
+   take one too.
+5. *An operand that is not written has no node*, so `operand` returns
+   `Operand`: a node, or `undefined` with its unit bit. 16 bytes, which is
+   what `Js::Ref` may be.
+6. *A `call` whose one argument is the unit value says so in `aux`.* T6a
+   dropped the argument and kept no trace of it, and T6g could not have
+   given it back.
+7. *A JSON literal is one node.* Its parts are parsed and have no row;
+   the walks stop at its kind. An exception to "no recursion in input
+   depth": `oxc_parser` recurses on the nesting of the text (1,000 nested
+   arrays overflow the stack of a test thread in a debug build), and so do
+   the copy of the tree and `oxc_codegen`. Today's printer makes the same
+   call (`Build::json`). T6f owns it, when the builder takes that path.
+8. *The debug name* (`[Symbol.for("name")]`) is asked for by
+   `Builder::debug`, a fact of the unit, not a parameter.
+9. *A substitution gives the form a direct build gives.* OCaml decides
+   when it prints whether an optional field and the one argument of a call
+   or of `Primitive_option.some` are written, and the export fold replaces
+   references in a tree that is built. So `Builder::substitute` decides
+   again where it reads the parent: a call drops the argument that became
+   the unit value and sets its `aux`; a block goes through `leave_out`,
+   which gives it a new `Shape` and a new run of the fields left out (one
+   step per entry). `substitute` has no tag information, so a written
+   optional field is marked: the `node_id` of its property, which has no
+   row, is `OPTIONAL`.
+10. *A polymorphic variant has one or two operands.* OCaml asserts two;
+   the legacy printer drops the rest of a longer one, which would leave
+   operands no `Shape` accounts for. `Err`.
+
+**Where the text is not today's oxc printer's.** The builder agrees with
+the legacy printer in each; the tests hold both texts.
+
+- A key spelled `\"__proto__"`: OCaml compares the name before it takes the
+  quotes off (`js_dump_property.ml`, `property_key`) and writes the plain
+  key. `Build`'s `Object` compares after and writes the computed one.
+- A `[Symbol.for("name")]` key: `Build` gives the file up.
+- `1e400`: `Build::number` writes `Infinity`; `Builder::number` did too.
+- A float tag with a separator, `@as(1_000.5)`: `Build` gives the file up;
+  the builder writes `1000.5`, as OCaml does.
+
+One text is not the legacy printer's: it writes the source of a record
+rest at level 0 (`js_dump.ml:592`), so `(a, b)` becomes two arguments and
+the rest is taken of `a`. The tree has one argument, as today's oxc
+printer. The one program tried has its comma moved out before (`g(),
+(({a: __unused0, ...__rest}) => __rest)(h)`).
+
+**What moved out of `walk.rs`, and what stays there until T6f.** Decided by
+the constructors now: `optional_argument`, `template_supported`,
+`block_supported`, `block_float_tag`, `block_elements`, and of
+`build.rs` `caml_block`, `block_property`, `block_tag`, `throw_value`,
+`record_rest`, `template`, `json`. All of them stay as they are while
+`emit/build.rs` and the naming pass call them; T6f deletes them from
+`build.rs`, and from `walk.rs` what the naming pass does not read (it
+reads the order of a block's operands and the refusals). `member_form`,
+`numeric_member`, `literal::module_field` and `literal::arena_string` are
+shared, not copied.
+
+**Taking a literal apart (T6g).** `Js::unpack_rev` moves the operands out
+of the arena vector of the node, last first: the elements as they are
+(`element.argument` of a spread is the `Spread` node), the values of the
+properties between `leading` and `trailing`, a new `undefined` for each
+entry of the run of `omitted`. The keys stay in the pool the payload names
+(for a block, `Shape::info`). `Js::take_operands` is the same with the
+node kept, and `Js::refill` is the constructor again with that id.
+`operand` reads each of these places, for every form, in the tests.
+
+**Found for later slices.**
+
+- *T6d.* The child test of JSX sees through an identity `Some`
+  (`JSXChild` of the element, not a container): read the row, then the
+  operand. The props of a runtime JSX call and the exports object write
+  their keys with `property_key`. `INHERITED` needs `flag::JSX`. The
+  pattern of a rest declaration is `record_rest`'s with the variables'
+  binders; `oxc_codegen` decides the shorthand itself, from the printed
+  names. Each constructor adds its arm to `each_operand` and to
+  `substitute`.
+- *T6e.* A function that is an arrow's body under an identity `Some` needs
+  its `pife` bit, which codegen reads on the function node only.
+  `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
+- *T6f.* A `Spread` that is no element or argument has no form. Every
+  constructor that returns `Result` refuses it (`object`, `block_literal`,
+  `template`, `tagged`, `bin`); the others assert it in a debug build
+  (`attach`, `attach_statement`), so the walk of the JS IR refuses it
+  before it calls one, as `Build::expr` does. The recursion of `json`
+  (decision 7).
+- *T6g.* The row of a string literal has no id of its text
+  (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
+  J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
+- *T6v.* `Js::operand` is specified as O(1) (`bir/lower/js.rs`); for a
+  block with fields left out the builder's is O(log of those): the doc
+  comment of the interface says so, or the callers that read every operand
+  walk the block once. `Js` returns `E` and not `Result`: the implementation keeps the
+  first `Unsupported` and gives the unit up at its end. Two forms of `bin`
+  also depend on an operand and are not decided again by `substitute`: `x
+  === null || x === undefined`, and `0 - x`, when the replacement is what
+  completes them.
 
 ### 11.5 Worker prompt for T4b
 
