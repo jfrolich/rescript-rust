@@ -8160,9 +8160,9 @@ end of its list, and below every statement on the way, each of its fields is
 *captured*: `(source, label)` is in a table, and a read is answered by one
 lookup. A later rest of the same source covers the entry and the end of its
 list gives it back, so a read belongs to the last rest before it whose list it
-stands in, as in the pass. The source of a rest is judged as it stands before
-the reads in it are replaced: after `{...s} without a`, the source of
-`{...s.a} without b` prints as `a` and captures nothing.
+stands in, as in the pass. A source that a rest above it turned into a variable
+(`{...s.a} without b` prints as `{...a} without b`) captures nothing: no read
+is of that variable.
 
 **Why not the recorded sites.** A site says which function a reference was
 built in, not where it stands: whether a read lies after a rest in its list and
@@ -8176,9 +8176,7 @@ whatever the number of rests.
 per node of its own expressions, and one lookup per member read of a variable;
 two per field. 10,000 rests in one list, each with a tail and a read, are
 linear (`ten_thousand_rests_of_one_list_do_not_read_its_tail_again`). The table
-is a hash map: a pair of an identifier and a label has no index. The key is the
-identifier and not the variable, as two references to one JavaScript global are
-two variables of the lowering.
+is a hash map: a pair of a variable and a label has no index.
 
 **(b) Kinds.** Every kind of statement and expression, function literals
 included; the target of an assignment too, as OCaml's `Js_record_map`. Only a

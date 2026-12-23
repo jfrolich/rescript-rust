@@ -2270,6 +2270,7 @@ mod tests {
         // passes after those, as the gate does.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
         let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
+        let before = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(before);
         let text = print(&before);
         assert_eq!(print(&new_before), text, "before the passes");
         let after = compiler.bir_passes_oracle(before);

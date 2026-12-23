@@ -58,10 +58,9 @@ struct Capture {
     row: u32,
 }
 
-/// A read as it is looked up. The identifier and not the variable: two
-/// variables of the lowering can stand for one JavaScript name, and the pass
-/// compares identifiers.
-type Read = (Ident, StrId);
+/// A read as it is looked up. The pass compares identifiers; a local, and
+/// a global (`State::global_value`), has one variable in the lowering.
+type Read = (VarId, StrId);
 
 /// A rest of an open list. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,8 +219,7 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
             let Storage { captures, spelling, done, .. } = &mut *self.storage;
             let fresh = &mut self.fresh;
             let read = js.replace_members(a, &mut statement, |a, object, label| {
-                let source = fresh.idents[a.vars.j_origin[object.index()].index()];
-                let &capture = captures.get(&(source, label))?;
+                let &capture = captures.get(&(object, label))?;
                 done.rest_reads += 1;
                 Some(variable(a, fresh, spelling, object, label, capture))
             });
@@ -284,7 +282,6 @@ impl<B: JsStmt> Materialize<'_, B> {
         storage.done.rest_fields += fields.len();
         storage.rests.push(Rest { at, info });
         let Some(source) = source else { return };
-        let source = self.fresh.idents[a.vars.j_origin[source.index()].index()];
         // The last first, so the first of two is the one that stays.
         for (index, field) in fields.enumerate().rev() {
             let read = (source, a.pools.rest_fields[field].name);
@@ -295,8 +292,9 @@ impl<B: JsStmt> Materialize<'_, B> {
 }
 
 /// The rest `statement` declares or returns, and its source when that is a
-/// variable: read before the reads in it are replaced, for the pass takes a
-/// source as it stands. O(1).
+/// variable. The pass takes a source as it stands before the rests above it
+/// rewrite it; one that a replaced read turned into a field's variable would
+/// capture nothing either, as no read is of such a variable. O(1).
 fn rest_of<B: JsStmt>(js: &B, a: &Pools, statement: &B::S) -> Option<(JsId, Option<VarId>)> {
     if !matches!(js.stmt_kind(a, statement), Kind::Declare | Kind::Return) {
         return None;

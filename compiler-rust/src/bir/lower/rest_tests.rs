@@ -175,8 +175,7 @@ fn a_source_that_is_no_variable_gives_every_field_an_unused_name() {
 #[test]
 fn a_source_the_rest_before_it_turned_into_a_variable_captures_nothing() {
     // `let r1 = {...s} without a; let r2 = {...s.a} without b; s.a.b`: the
-    // source of `r2` prints as `a`, and `a.b` stays: the pass reads the source
-    // before the rest above it rewrites it.
+    // source of `r2` prints as `a`, and `a.b` stays.
     let printed = lines(|a| {
         after_rest(a, |a, [s, _, rest]| {
             let second = id("second", 20);
@@ -288,8 +287,7 @@ fn a_record_that_is_rested_and_spread_is_read_whole() {
 }
 
 #[test]
-fn a_global_source_is_one_variable_however_often_it_is_named() {
-    // Each reference to a global has a variable of its own in the lowering.
+fn a_global_can_be_the_source() {
     let printed = lines(|a| {
         let rest = id("rest", 12);
         let source = js_global(a, "window");
