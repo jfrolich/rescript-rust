@@ -724,13 +724,12 @@ impl Decls {
     /// node (one pass over the parameters with a mark by node; all of
     /// them, with no limit of 32). A declaration without it gets its
     /// parameter nodes in `AnnotState::params` and its row of
-    /// `AnnotState::params_of`, and a bit of
-    /// `TypeTable::constrained_bits` for each parameter that is no
-    /// variable. An alias can make one without a `constraint` (`type
+    /// `AnnotState::params_of`, and when a parameter is no variable,
+    /// whatever its position, a row of `TypeTable::constrained_bits`. An alias can make one without a `constraint` (`type
     /// t<'a> = int as 'a`), and so can step 10. The memos are forgotten
     /// with the rows they were made from.
     ///
-    /// Cost: 1 step a declaration, 1 a node generalized, 1 a node and 1 a
+    /// Cost: 2 steps a declaration, 1 a node generalized, 1 a node and 1 a
     /// slot captured, 1 a parameter. (R5a-3)
     pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
         c.cleanup_abbrev();
@@ -747,6 +746,8 @@ impl Decls {
             }
         }
         for type_index in group {
+            #[cfg(test)]
+            super::steps::tick();
             let row = &mut self.rows[type_index as usize];
             row.flags &= !STUB;
             let row = *row;
@@ -759,9 +760,9 @@ impl Decls {
                 st.params_of[index] = st.params.len() as u32;
                 st.params.extend_from_slice(&self.params[params.clone()]);
             }
-            if constrained != 0 {
+            if let Some(bits) = constrained {
                 c.types.constrained_bits.resize(type_index as usize + 1, 0);
-                c.types.constrained_bits[type_index as usize] = constrained;
+                c.types.constrained_bits[type_index as usize] = bits;
             }
             if row.manifest.0 != NONE {
                 let slot = c.types.info(type_index).manifest;
@@ -772,8 +773,8 @@ impl Decls {
             }
         }
         self.mark_group(c);
-    }
         c.types.open_group = false;
+    }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
     /// group: `TypeTable::mark_rows` over the graph's own template pool.
@@ -903,19 +904,21 @@ fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 
 }
 
 /// What the parameters of a generalized declaration are: whether they are
-/// pairwise distinct variables, and a bit for each of the first 32 that is
-/// no variable. 1 step a parameter: a mark by node (`Checker::marks`, which
+/// pairwise distinct variables, and, when one of them is no variable, their
+/// row of `TypeTable::constrained_bits`: a bit for each of the first 32
+/// that is none (a parameter past the 32nd reads as constrained in a type
+/// that has a row, so the row is made for it too). 1 step a parameter: a mark by node (`Checker::marks`, which
 /// no walk holds here) finds a node met twice. (R5a-3)
-fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, u32) {
+fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u32>) {
     let generation = c.fresh_marks();
-    let (mut plain, mut constrained) = (true, 0);
+    let (mut plain, mut constrained) = (true, None);
     for (at, &param) in params.iter().enumerate() {
         #[cfg(test)]
         super::steps::tick();
         let param = c.g.repr(param);
         let variable = c.g.nodes[param.0 as usize].tag() == VAR;
-        if !variable && at < 32 {
-            constrained |= 1 << at;
+        if !variable {
+            *constrained.get_or_insert(0) |= 1u32.checked_shl(at as u32).unwrap_or(0);
         }
         plain &= variable && c.marks[param.0 as usize] != generation;
         c.marks[param.0 as usize] = generation;
