@@ -54,11 +54,11 @@ pub(super) fn emit_file(
     directives: &[String],
     options: FileOptions,
     source_map: Option<&super::sourcemap::Options<'_>>,
-    audit: Option<&mut Vec<super::RawSegment>>,
+    mut audit: Option<&mut Vec<super::RawSegment>>,
 ) -> Result<(String, Option<String>), Unsupported> {
     let FileOptions { debug, jsx_preserve, header } = options;
     let p = &program.program;
-    let text = preamble(directives, header);
+    let mut text = preamble(directives, header);
     if program.modules.is_empty()
         && program.side_effect.is_none()
         && p.block.is_empty()
@@ -86,9 +86,28 @@ pub(super) fn emit_file(
             b,
         ));
     }
-    // Comments that lead the block stand before the imports.
-    let comments = p.block.iter().take_while(|s| walk::is_comment(&p.arena, **s)).count();
-    body.extend(build.block(&p.block[..comments], true)?);
+    // Comments that lead the block stand before the program, its directive
+    // and its imports.
+    let comments = p.block.iter().map_while(|s| walk::comment(&p.arena, *s));
+    let mut statements = &p.block[..];
+    for comment in comments {
+        if source_map.is_some() {
+            return Err(Unsupported("source map: verbatim raw JavaScript"));
+        }
+        let comment = super::literal::arena_raw(comment, &allocator);
+        let start = text.len();
+        push_comment(&mut text, comment);
+        let range = start..start + comment.len();
+        if let Some(audit) = audit.as_deref_mut() {
+            audit.push(super::RawSegment {
+                text: comment.into(),
+                text_range: range.clone(),
+                replacement_range: range,
+                placeholder: comment.into(),
+            });
+        }
+        statements = &statements[1..];
+    }
     for module in &program.modules {
         if module.dynamic_import {
             continue;
@@ -153,8 +172,8 @@ pub(super) fn emit_file(
             ));
         }
     }
-    let statements = build.block(&p.block[comments..], true)?;
-    let no_statements = comments == 0 && statements.is_empty();
+    let statements = build.block(statements, true)?;
+    let no_statements = statements.is_empty();
     body.extend(statements);
     if commonjs {
         for id in &p.exports {
@@ -245,6 +264,14 @@ pub(super) fn preamble(directives: &[String], header: bool) -> String {
     text
 }
 
+/// A comment of raw JavaScript that leads the program (OCaml
+/// `js_dump_program.ml:154`, `pp_deps_program`), on a line of its own after
+/// the preamble. O(bytes).
+pub(super) fn push_comment(text: &mut String, comment: &str) {
+    text.push_str(comment);
+    text.push('\n');
+}
+
 /// The file of a program without anything to print, after its preamble.
 pub(super) fn empty(
     mut text: String,
@@ -259,7 +286,8 @@ pub(super) fn empty(
 
 /// What the end of a file depends on.
 pub(super) struct Tail<'t> {
-    /// A statement is printed beside the imports and exports.
+    /// A statement is printed beside the imports and exports, and the
+    /// comments that lead the file.
     pub statements: bool,
     pub exports: bool,
     pub side_effect: Option<&'t str>,
@@ -294,6 +322,11 @@ pub(super) fn write(
     fill(output.code.trim_end_matches('\n'), &mut text)?;
     // S0's split-file comparison preserves this gap, not just the comment.
     // With no exports the legacy printer ensures two newlines before the trailer.
+    // After a program of no statement at all, not even an import, it is three
+    // blank lines: the comments and the directive end their own line.
+    if ast.body.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
     text.push_str(match (tail.exports, tail.statements) {
         (true, _) => "\n",
         (false, true) => "\n\n",

@@ -4,7 +4,7 @@
 //! form of the module system, and the comment that says whether the module has
 //! effects. The text around the tree is that of `emit/program.rs`.
 use super::builder::{Builder, List};
-use super::program::{Tail, empty, preamble, write};
+use super::program::{Tail, empty, preamble, push_comment, write};
 use super::{Unsupported, literal, raw, sourcemap};
 use crate::js_ir::printer::js_export_name_cow;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -114,16 +114,17 @@ impl<'a> Builder<'a> {
 
     /// The program of the statements of `body`, in print form, between the
     /// imports and the exports of `file`. Comments of raw JavaScript that lead
-    /// the body stand before the imports (OCaml `js_dump_program.ml`,
-    /// `extract_file_comments`). One step per statement, import and
-    /// export, and the bytes of the names of an import and an export.
-    pub fn program(&mut self, body: List, file: &File<'_>) -> Program<'a> {
+    /// the body stand before all of it (OCaml `js_dump_program.ml:154`): they
+    /// are written to `text`, since a directive of the tree is printed first.
+    /// One step per statement, import, attribute of an import and export, and
+    /// the bytes of the names of an import and an export.
+    pub fn program(&mut self, body: List, file: &File<'_>, text: &mut String) -> Program<'a> {
         let mut statements = self.statements_of(body);
-        self.steps += (file.imports.len() + file.exports.len()) as u64;
-        let comments = statements.iter().take_while(|statement| self.is_comment(statement)).count();
+        self.steps += (file.imports.iter().map(|import| 1 + import.attributes.len()).sum::<usize>() + file.exports.len()) as u64;
+        let comments = statements.iter().map_while(|statement| self.comment(statement)).map(|comment| push_comment(text, comment)).count();
+        statements.drain(..comments);
         let exports = if file.commonjs { file.exports.len() + 1 } else { 1 };
         let mut all = ArenaVec::with_capacity_in(statements.len() + file.imports.len() + exports, &self.ast);
-        all.extend(statements.drain(..comments));
         all.extend(file.imports.iter().map(|import| if file.commonjs { self.require(import) } else { self.import(import) }));
         all.extend(statements);
         let mut directives = ArenaVec::new_in(&self.ast);
@@ -182,7 +183,7 @@ impl<'a> Builder<'a> {
         names: impl ExactSizeIterator<Item = &'n str>,
         source_map: Option<(&sourcemap::Options<'_>, &sourcemap::Spans)>,
     ) -> Result<(String, Option<String>), Unsupported> {
-        let text = preamble(file.directives, file.header);
+        let mut text = preamble(file.directives, file.header);
         if file.empty {
             return Ok(empty(text, source_map.map(|(options, _)| options)));
         }
@@ -192,8 +193,14 @@ impl<'a> Builder<'a> {
         if source_map.is_some() && !self.raws.is_empty() {
             return Err(Unsupported("source map: verbatim raw JavaScript"));
         }
-        let tail = Tail { statements: !body.is_empty(), exports: !file.exports.is_empty(), side_effect: file.side_effect };
-        let mut program = self.program(body, file);
+        let mut program = self.program(body, file, &mut text);
+        // Beside the imports, and what there is one of per export.
+        let exports = if file.commonjs { file.exports.len() } else { usize::from(!file.exports.is_empty()) };
+        let tail = Tail {
+            statements: program.body.len() > file.imports.len() + exports,
+            exports: exports > 0,
+            side_effect: file.side_effect,
+        };
         if let Some((_, spans)) = source_map {
             program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
         }

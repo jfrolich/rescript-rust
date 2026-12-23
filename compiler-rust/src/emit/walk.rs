@@ -372,11 +372,13 @@ pub(super) fn raw_wrapping(
     raw_class(&info.code, info.is_stmt).0.wrapping(context)
 }
 
-/// Whether a statement is raw JavaScript that is only a comment
-/// (`program_printer::split_leading_file_comments`).
-pub(super) fn is_comment(a: &JsArena, s: Stmt) -> bool {
-    matches!(a.sk(s), StmtKind::Exp(e) if matches!(a.ek(e), ExprKind::RawJsCode(id)
-        if a.raw(id).is_stmt && raw_class(&a.raw(id).code, true).0 == RawClass::Comment))
+/// The text of a statement that is raw JavaScript with nothing but a comment
+/// (OCaml `js_dump_program.ml:18`, `extract_block_comments`).
+pub(super) fn comment(a: &JsArena, s: Stmt) -> Option<&str> {
+    let StmtKind::Exp(e) = a.sk(s) else { return None };
+    let ExprKind::RawJsCode(id) = a.ek(e) else { return None };
+    let info = a.raw(id);
+    (info.is_stmt && raw_class(&info.code, true).0 == RawClass::Comment).then_some(&info.code)
 }
 
 /// `print_exp_statement_of`: only unit tails discard numbers/undefined and

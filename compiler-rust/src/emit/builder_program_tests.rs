@@ -974,7 +974,7 @@ fn a_wide_file_costs_its_imports_and_exports() {
             let body = effects(&mut b, 1);
             let (before, used) = (b.steps, allocator.used_bytes());
             let mut statements = 0;
-            let allocations = allocation_counter::measure(|| statements = b.program(body, &file).body.len());
+            let allocations = allocation_counter::measure(|| statements = b.program(body, &file, &mut String::new()).body.len());
             assert_eq!(allocations.count_total, 0, "{allocations:?}");
             assert_eq!(statements, n + 1 + if commonjs { n } else { 1 });
             steps.push(b.steps - before);

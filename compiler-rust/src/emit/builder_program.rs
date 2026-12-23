@@ -744,12 +744,13 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether `statement` is raw JavaScript that is only a comment: at the
-    /// start of a file it stands before the imports. O(1).
-    pub(super) fn is_comment(&self, statement: &Statement<'a>) -> bool {
-        let Statement::ExpressionStatement(node) = statement else { return false };
+    /// The text of `statement` when it is raw JavaScript that is only a
+    /// comment: at the start of a file it stands before the program. O(1).
+    pub(super) fn comment(&self, statement: &Statement<'a>) -> Option<&'a str> {
+        let Statement::ExpressionStatement(node) = statement else { return None };
         let row = self.row(&node.expression);
-        row.kind == Kind::Raw && self.raws[row.payload as usize].class == RawClass::Comment
+        let raw = (row.kind == Kind::Raw).then(|| &self.raws[row.payload as usize])?;
+        (raw.class == RawClass::Comment).then_some(raw.text)
     }
 
     /// Piece `index` as the text pass writes it. `Err` for a statement that
