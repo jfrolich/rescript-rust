@@ -212,7 +212,7 @@ Added after the audit; the row is kept by the pull request that changes it.
 
 | Slice | End state in the document | Code today | Status | Pull requests |
 | --- | --- | --- | --- | --- |
-| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-4 to R5a-10 are not started | #430, #435, #436, #438, and the one of R5a-3 |
+| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-4 to R5a-10 are not started | #430, #435, #436, #438, #444 |
 
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 

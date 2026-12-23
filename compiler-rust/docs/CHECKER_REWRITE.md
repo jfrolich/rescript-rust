@@ -4326,7 +4326,7 @@ skeleton; all three were the skeleton's, not the builder's.
 6. **In `Mode::Explain` a binding checks occurrence before it writes a
    level**, as `unify1_var` does (`occur` first, then `link_type`, then
    `update_level`, ctype.ml:2216-2225): two walks. The combined walk of
-   `Checker::binding_walk` is for `Mode::Success` and for a binding inside
+   `Checker::binding_scan` is for `Mode::Success` and for a binding inside
    a speculation whose owner restores, where what a failed walk lowered is
    either never observed or undone. In `Explain` a failed top-level
    unification undoes path compression only, so a level lowered before the
@@ -7338,7 +7338,7 @@ The design, so that it is not rediscovered:
 - *When.* `Mode::Success` only, and only at the end of a top-level
   `unify_distinct` (`depth == 0`) that linked at least one structure pair
   (a counter in `Checker`, reset at the top). `Mode::Explain` never
-  changes. The walk of a binding (`binding_walk`) stays: it lowers levels
+  changes. The walk of a binding (`binding_scan`) stays: it lowers levels
   in the same pass and is not what is quadratic.
 - *What it visits.* Every node reachable from the right node of the root
   pair without entering an object or a variant row (`stops_occurrence`,
@@ -7974,7 +7974,8 @@ clashes; it clashes through a constructor that is not contractive.
 Where it is decided: `occur_expanding` is reached only after the
 binding walk FOUND the variable (the success path of a binding never
 calls it). It loads `umode` once at its top and, in pattern mode, goes
-to `Checker::occur_pattern` (cold), which walks from the type as the
+to `Checker::occur_pattern` (cold; since R5a-3 one function with
+`occur_expanding`, 10.13, decision 31), which walks from the type as the
 lines above say and answers whether the variable is reached. The
 binding walk itself is unchanged in both modes, and the levels are
 lowered everywhere, also below a structure the occurrence test does not
@@ -9349,7 +9350,8 @@ found is the design's.
 7. OWED, the same hazard where it was before R3s. Four walks hold a
    generation of `marks` across an expansion (`occur_expanding`,
    `occur_pattern`, `non_recursive_abbrev`, `lower_args_walk`; the
-   table is in the pull request of R3s). The expansion of a type with
+   table is in the pull request of R3s; since R5a-3 the first two are
+   one, and see 10.13, decision 31, for why it ends in an open group). The expansion of a type with
    a constrained parameter unifies the parameter with its argument
    (`subst_plain`), and that unification can reach other takers of
    `fresh_marks` (`reaches`, `binding_scan`, the occurrence walks
@@ -11748,7 +11750,7 @@ another session changes one count of one line, as today
 | `TypePath` | `M.t` in an annotation (until R5a-2) | R5a-2 |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
 | `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
-| `TypeAttribute` | any attribute on an annotation node or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
+| `TypeAttribute` | any attribute on an annotation node, a declaration's type parameter included (`transl_type_param` opens a warning scope for it, typetexp.ml:266-270), or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 | `DictType` | `dict<_>` record forms and the `dict{}` pattern type | R6e |
@@ -11870,8 +11872,8 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-2a | (R5a-2 was cut in two by its design turn, 10.12, decision 13.) `as`, `'a.` and universal variables, `globalize` (in the order of the names' bytes; a variable whose unification fails declines, decision 16), `transl_simple_type`, `transl_type_scheme`, `unify_params` and `enforce_constraints` | `walk/typetexp.rs` | R5a-1 | `r5a2_tests`: `ALIASES`, `FIELDS`, `PARAMETERS` against today's checker read live, the self-aliases against OCaml | 10,000 aliases, 10,000 uses of one alias, aliases nested 10,000 deep, 10,000 variables globalized, 10,000 universal variables, 10,000 shared parameters | 480 (the prototype changed 336 lines; the margin is for doc comments and the standard) |
 | R5a-2b | A path of several components and a type of another unit (10.12.5; on paper, its design turn builds the row of another unit's type first) | `walk/typetexp.rs`, `decl.rs` | R5a-2a | to be written | to be written | not known |
 | R5a-3 (built, 10.13) | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs and their closing (`Type_clash`), the uses inside a group, `cyclic_abbrev` (`Recursive_abbrev` at step 5), `generalize_decl`, `install`, `mark_group`, the predefined types whole, the per-unit reset | `decl.rs`, `walk/typetexp.rs`, `names.rs`, `scope.rs`, `expand.rs`, `unify.rs` | R5a-2a | generated groups at `Shapes` (10.6), a table of programs with OCaml's answers | a group, a chain, a head cycle and a chain of groups of 10,000; the chain and the cycle under an alias; 10,000 parameters | 600 planned |
-| R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups at `Shapes` | a record of 10,000 fields | 400 |
-| R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups at `Shapes` | a variant of 10,000 constructors | 450 |
+| R5a-4 | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs` | R5a-3 | generated groups at `Shapes`. End state: of the seeds 0 to 1,999 of `generate` at least 590 judged (322 before the slice, and 271 have a record and no variant), and, because only 15 of those have an abbreviation and a record that name each other (9 accepted), a generator class of that shape with at least 200 units judged and 100 accepted by both; the counts asserted and printed | a record of 10,000 fields | 400 |
+| R5a-5 | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, tags and the plain layout | `decl.rs` | R5a-3 | generated groups at `Shapes`. End state: all 1,407 of the seeds 0 to 1,999 of `generate` that have a variant judged once R5a-4 is built too (`not_built` is 0), at least 110 of them with an abbreviation and a record or variant that name each other and at least 75 of those accepted by both (114 and 78 by today's checker); the counts asserted and printed | a variant of 10,000 constructors | 450 |
 | R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups at `WellFounded` (cycles of 1, of 40, with parameters, through arrows) | a chain of 10,000 abbreviations | 550 |
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints`, and a declaration without `PLAIN_PARAMS` from source (decision 5) | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
@@ -13066,6 +13068,52 @@ OCaml-built compiler, each program a file of its own. The numbers follow
 30. **`decl.rs` has no `todo!`.** The unbuilt functions of R5a-4 to
     R5a-10 are taken out with their signatures; 10.3 stays their design.
     The rows of 10.1 stay.
+31. **The occurrence test in an open group.** `occur_rec` raises for a
+    second reason than meeting the variable: a constructor met again on
+    its own path, which it then expands (ctype.ml:1393-1402). `type rec
+    t0<'p0> = (t1<'p0> as 'x, (('p0 as 'x), int) as 'x) and t1<'a> = 'a`
+    binds `'p0` to `t1<'p0>`, and the variable of `t1`'s stub is then
+    found only by that expansion: OCaml says "The type variable 'b
+    occurs inside ('a, int)". The kernel decided from the arguments and
+    accepted it, as the review found.
+    - *Where it can matter.* An expansion must hold a node that is not
+      reached from the constructor's arguments. An instance of a finished
+      abbreviation has none: its nodes are its arguments' or new ones.
+      From `enter` to `install` of a recursive group the bodies are the
+      stubs' variables, then the declarations' own nodes. So
+      `TypeTable::open_group` says that a group is open, and only then a
+      constructor with arguments met twice sends the pair to
+      `occur_expanding`. Outside one the walk is what it was, step for
+      step (`shared_types_are_walked_once_outside_a_group`).
+    - *A cycle does not need an open group, and can outlive one.* `type
+      t1<'a> = int`, then `type t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x)`, is
+      accepted by OCaml with a parameter that is its own argument. The
+      line above does not say that there is no cycle, but that no
+      expansion can add anything to what the walk of the arguments sees.
+      A cycle a recursive group leaves in a manifest is refused by
+      `check_well_founded` ("The definition of t0 contains a cycle").
+      `PROGRAMS` has both, and a later `'q` tied to a type that has the
+      cycle: refused when `'q` is an argument, accepted when it is not.
+    - *One walk.* In expression mode too the answer of a node depends on
+      the path once something on it was met again, so `occur_expanding`
+      now is the walk pattern mode had (8.9, decision 69).
+    - *The variable of `subst`.* OCaml memorizes a variable as the
+      expansion and unifies it with the body (ctype.ml:1118-1129), so an
+      expansion under way that leads back to itself through a structure
+      is an occurrence. In step 10 `Checker::stand_in` does the same; an
+      instance is new and cannot hold it.
+    - *It ends.* An expansion can take marks from the walk (8.11), which
+      then enters a node again. An expansion is memoized, so a
+      constructor node takes them once; one of the open group makes no
+      new node of the body, and one of a finished type is well founded,
+      so the nodes are finite.
+    - *Evidence.* 32,000 units were put to an OCaml built from
+      `compiler/` that stops after step 11. It refused 13 for an
+      occurrence that the new checker accepted; all 13 are in `PROGRAMS`
+      and refused now. Of the 10,986 units it accepts none is refused,
+      and all print as before. `TANGLED` has OCaml's verdict on units
+      with a cycle and an alias, one group of units for each kind of
+      refusal.
 
 **What no program can tell** (asked of R5a-2a's review):
 
@@ -13079,9 +13127,6 @@ OCaml-built compiler, each program a file of its own. The numbers follow
   a bound variable, and the binding is then `Cannot_quantify`).
 - *The second loop at the current level instead of the node's.* The
   constructor node is made at the current level in the same step.
-- *`TypeVars::reset` not dropping the universal variables.* Every way
-  out of `transl_type` leaves none, and OCaml's `reset_type_variables`
-  does not touch them either (typetexp.ml:213-216).
 
 - *A clash inside `cyclic_abbrev` read as "no cycle"* (ctype.ml:4271
   reads it as one). A constructor node satisfies its declaration's
@@ -13095,6 +13140,7 @@ forward order (`type t<'b, 'a> = (('a as 'b), 'b, 'a)` keeps the name
 
 **Owed.** Two declarations of one name in a unit ("Multiple definition of
 the type name", typemod.ml): the item walk (R5b). An attribute on a
-parameter declines (`TypeAttribute`), and the variance written on a
-parameter is not read: R5a-7. A declaration of more than 65,535
-parameters declines (`NotBuilt`): `TypeInfo::arity` is 16 bits.
+parameter declines (`TypeAttribute`): R5b, which builds the warning scope
+it opens (10.5). The variance written on a parameter is not read, and a
+declaration of more than 65,535 parameters declines (`NotBuilt`:
+`TypeInfo::arity` is 16 bits): R5a-7.
