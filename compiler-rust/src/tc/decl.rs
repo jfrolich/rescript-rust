@@ -1,10 +1,11 @@
-//! R5a skeleton: the type declarations of the unit being checked
-//! (`transl_type_decl`, compiler/ml/typedecl.ml:1488-1682). Bodies are
-//! built by slices R5a-1 (the predefined types) and R5a-3 to R5a-10
-//! (CHECKER_REWRITE.md, "R5a as designed"); every signature, size and
-//! stated cost here is fixed for the slices whose prompt is written
-//! (R5a-1); the design turn of a later slice may change that slice's own
-//! signatures before its tests are written.
+//! The type declarations of the unit being checked (`transl_type_decl`,
+//! compiler/ml/typedecl.ml:1488-1682). Built so far (CHECKER_REWRITE.md
+//! 10.7, 10.13): the predefined types (R5a-1) and the life of a group of
+//! abstract types and abbreviations (R5a-3): entered, translated,
+//! generalized, installed, and forgotten with its unit. The rows of
+//! members and warning 30 are laid out for R5a-4 and R5a-5, which fill
+//! them; the checks of a generalized group (steps 12 to 23 of 10.3) are
+//! R5a-6's to R5a-8's and are called from [`Decls::check_group`].
 //!
 //! A type of the unit is a *type index*: a row of `expand::TypeTable`,
 //! the payload of its binder and the `a` of its constructor nodes. The
@@ -13,15 +14,19 @@
 
 use super::Declined;
 use super::Stop;
-use super::expand::{DATATYPE, PLAIN_PARAMS, TypeInfo};
-use super::graph::{NONE, Ty};
+use super::expand::{
+    ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
+};
+use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::{BinderKind, Key, Namespace, Scopes};
+use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
 use super::template::Template;
-use super::unify::Checker;
+use super::unify::{Checker, Prefix};
 use super::walk::typetexp::{Annot, AnnotState};
-use crate::parse_arena::ParseArena;
-use crate::parser::ast::{Structure, TypeDeclaration};
+use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parser::ast::{
+    ClosedFlag, CoreTypeDesc, PrivateFlag, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
+};
 
 /// [`DeclRow::kind`].
 pub const ABSTRACT: u8 = 0;
@@ -129,29 +134,73 @@ pub struct DeclWarning {
     pub second: u32,
 }
 
-/// The predefined types in the order of their type indices, with their
-/// arity and whether `Predef` declares them as a variant, a record or an
-/// open type (compiler/ml/predef.ml:260-420, `common_initial_env`;
-/// `char` is added by `build_initial_env`, 445).
-pub const PREDEFINED: [(&str, u16, bool); 18] = [
-    ("int", 0, false),
-    ("char", 0, false),
-    ("float", 0, false),
-    ("bool", 0, true),
-    ("unit", 0, true),
-    ("exn", 0, true),
-    ("array", 1, false),
-    ("iterable", 1, false),
-    ("asyncIterable", 1, false),
-    ("list", 1, true),
-    ("option", 1, true),
-    ("result", 2, true),
-    ("dict", 1, false),
-    ("bigint", 0, false),
-    ("string", 0, false),
-    ("unknown", 0, true),
-    ("promise", 1, false),
-    ("taggedTemplate", 2, false),
+/// What `Predef` declares of one type (compiler/ml/predef.ml:215-445).
+/// Its layout, its members and its shape (`type_shape`,
+/// `type_representation`) are not here: the slices that read them add
+/// them (R5a-5 the members, R6e the runtime shapes).
+#[derive(Clone, Copy, Debug)]
+pub struct Predefined {
+    pub name: &'static str,
+    /// Its kind is a variant, a record or an open type.
+    pub datatype: bool,
+    /// `type_immediate`.
+    pub immediate: bool,
+    /// `type_variance`, one of each parameter: `Variance.t` as
+    /// `types/variance.rs` has it.
+    pub variance: &'static [u8],
+    /// The predefined type its manifest names, by name: `char` only.
+    pub manifest: Option<&'static str>,
+}
+
+/// `Variance.full`, `Variance.covariant` and `Variance.conjugate
+/// Variance.covariant` (compiler/ml/types.ml): `tests::variances` compares
+/// them with `types/variance.rs`.
+const FULL: u8 = 127;
+const COVARIANT: u8 = 1 | 8 | 16;
+const CONTRAVARIANT: u8 = 2 | 8 | 32;
+/// `Variance.Inj` in a stored variance.
+const INJECTIVE: u8 = 8;
+
+const fn predefined(
+    name: &'static str,
+    datatype: bool,
+    immediate: bool,
+    variance: &'static [u8],
+) -> Predefined {
+    Predefined {
+        name,
+        datatype,
+        immediate,
+        variance,
+        manifest: None,
+    }
+}
+
+/// The predefined types in the order of their type indices
+/// (`common_initial_env`, compiler/ml/predef.ml:215-438). `char` is an
+/// abbreviation of `int` (`build_initial_env`, 440-445).
+pub const PREDEFINED: [Predefined; 18] = [
+    predefined("int", false, true, &[]),
+    Predefined {
+        manifest: Some("int"),
+        ..predefined("char", false, false, &[])
+    },
+    predefined("float", false, false, &[]),
+    predefined("bool", true, true, &[]),
+    predefined("unit", true, true, &[]),
+    predefined("exn", true, false, &[]),
+    predefined("array", false, false, &[FULL]),
+    predefined("iterable", false, false, &[COVARIANT]),
+    predefined("asyncIterable", false, false, &[COVARIANT]),
+    predefined("list", true, false, &[COVARIANT]),
+    predefined("option", true, false, &[COVARIANT]),
+    predefined("result", true, false, &[COVARIANT, COVARIANT]),
+    predefined("dict", false, false, &[FULL]),
+    predefined("bigint", false, false, &[]),
+    predefined("string", false, false, &[]),
+    predefined("unknown", true, false, &[]),
+    predefined("promise", false, false, &[COVARIANT]),
+    predefined("taggedTemplate", false, false, &[CONTRAVARIANT, COVARIANT]),
 ];
 
 /// The declarations of the unit being checked: parallel pools, emptied
@@ -161,10 +210,13 @@ pub struct Decls {
     /// The number of predefined types: the length every table by type
     /// index is cut back to between units.
     pub first: u32,
+    /// The lengths of the checker's pools when the predefined types were
+    /// made: what [`Decls::reset`] hands to `Checker::reset`.
+    pub prefix: Prefix,
     /// By TYPE INDEX, parallel to `Checker::types.rows`: the row of a
     /// declaration of the unit, [`NO_DECL`] in the slot of a predefined
     /// type or of a type of another unit (which gets its type index when
-    /// an annotation first names it, R5a-2, in the middle of the unit's
+    /// an annotation first names it, R5a-2b, in the middle of the unit's
     /// own). A type index beyond the end is no declaration of the unit.
     /// A group's declarations are consecutive: all are entered before
     /// any annotation of the group is translated. The 32 bytes a slot
@@ -176,16 +228,19 @@ pub struct Decls {
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
+    /// (R5a-7)
     pub variance: Vec<u8>,
     /// Per declaration of the group being translated, from `group` on:
     /// the variable `enter_type` gave a declaration with a manifest, or
-    /// `Ty(NONE)`.
+    /// `Ty(NONE)`. Empty for a group that is not recursive.
     pub stubs: Vec<Ty>,
-    /// The type index of the first declaration of the group being
-    /// translated; `NONE` when none is.
+    /// The type index of the first declaration of the last group entered,
+    /// and the number of its declarations.
     pub group: u32,
-    /// The number of declarations of that group.
     pub group_len: u32,
+    /// The binder of the first declaration of that group; the others
+    /// follow it.
+    pub group_binder: u32,
     /// Warning 30 of the unit so far, in the order raised.
     pub warnings: Vec<DeclWarning>,
     /// By [`Name`]: the row of the declaration of the group that first
@@ -202,38 +257,76 @@ pub struct Decls {
 impl Decls {
     /// The predefined types of a worker, once: for each row of
     /// [`PREDEFINED`], in order, a row of `Checker::types` (the arity,
-    /// `expand::DATATYPE` where the table says so,
-    /// `expand::PLAIN_PARAMS` (the parameters of every predefined type
-    /// are distinct `newgenvar ()`, compiler/ml/predef.ml:260-420),
-    /// `TypeTable::set_predefined`, `TypeTable::set_local`) and a binder
-    /// of kind `BinderKind::Type` with the type index as payload, bound in
-    /// the current scope (scope 0, entered by the caller, frozen by the
-    /// caller afterwards); [`AnnotState::option`] and [`Decls::first`]
-    /// are written. `c.types.rows` must be empty. O(18): 2 steps a type
-    /// (`Binders::push`, `Scopes::bind`) and one `NameTable::intern`.
-    /// The members of the predefined variants are R5a-5's. (R5a-1)
+    /// `expand::DATATYPE` and `expand::IMMEDIATE_TYPE` where the table says
+    /// so, `expand::PREDEF`, `expand::LOCAL`, `expand::PLAIN_PARAMS`: the
+    /// parameters of every predefined type are distinct `newgenvar ()`,
+    /// compiler/ml/predef.ml:232-352), its variance in
+    /// `TypeTable::{variances, occurs, injective_bits}`, for `char` the
+    /// manifest `int` (440-445), and a binder of kind `BinderKind::Type`
+    /// with the type index as payload, bound in the current scope (scope 0,
+    /// entered by the caller, frozen by the caller afterwards).
+    /// [`AnnotState::option`], [`AnnotState::underscore`],
+    /// [`Decls::first`] and [`Decls::prefix`] are written, and the nodes it
+    /// used are cleared: the worker is then as [`Decls::reset`] leaves it.
+    /// `c.types.rows` must be empty. O(18): 2 steps a type (`Binders::push`,
+    /// `Scopes::bind`), one `NameTable::intern`, and the capture of one
+    /// manifest. The members of the predefined variants are R5a-5's.
+    /// (R5a-1; variance, immediacy and `char`'s manifest R5a-3)
     pub fn predefine(&mut self, c: &mut Checker, scopes: &mut Scopes, st: &mut AnnotState) {
         debug_assert!(c.types.rows.is_empty(), "the predefined types come first");
-        for (name, arity, datatype) in PREDEFINED {
-            let type_index = c.types.rows.len() as u32;
+        for (type_index, declared) in PREDEFINED.iter().enumerate() {
+            let type_index = type_index as u32;
+            let manifest = match declared.manifest {
+                Some(target) => {
+                    // A type of the table above this one.
+                    let target = PREDEFINED.iter().position(|row| row.name == target);
+                    let target = target.expect("a predefined type") as u32;
+                    let b = c.g.lists.len() as u32;
+                    c.g.lists.push(Ty(NONE));
+                    let body = c.g.push(Node {
+                        head: CONSTR,
+                        level: GENERIC,
+                        a: target,
+                        b,
+                    });
+                    capture_manifest(c, &[], body, NONE)
+                }
+                None => NONE,
+            };
             c.types.rows.push(TypeInfo {
-                manifest: NONE,
+                manifest,
                 scope: 0,
                 newtype: NONE,
-                arity,
-                flags: if datatype { DATATYPE } else { 0 },
-                reserved: PLAIN_PARAMS,
+                arity: declared.variance.len() as u16,
+                flags: LOCAL
+                    | if declared.datatype { DATATYPE } else { 0 }
+                    | if manifest != NONE { ABBREV } else { 0 },
+                reserved: PREDEF
+                    | PLAIN_PARAMS
+                    | if declared.immediate {
+                        IMMEDIATE_TYPE
+                    } else {
+                        0
+                    },
             });
-            c.types.set_predefined(type_index);
-            c.types.set_local(type_index);
-            let key = Key::new(scopes.names.intern(name), Namespace::Type);
+            c.types.variances.push(c.types.occurs.len() as u32);
+            let mut injective = 0;
+            for (parameter, &variance) in declared.variance.iter().enumerate() {
+                c.types.occurs.push(variance & super::expand::MAY_OCCUR);
+                injective |= u32::from(variance & INJECTIVE != 0) << parameter;
+            }
+            c.types.injective_bits.push(injective);
+            let key = Key::new(scopes.names.intern(declared.name), Namespace::Type);
             let binder = scopes.binders.push(key, type_index, NONE, BinderKind::Type);
             scopes.bind(binder);
-            if name == "option" {
+            if declared.name == "option" {
                 st.option = type_index;
             }
         }
+        st.underscore = scopes.names.intern("_").0;
         self.first = PREDEFINED.len() as u32;
+        self.prefix = c.prefix();
+        self.reset_checker(c);
     }
 
     /// O(1): the row of a type index; [`NO_DECL`] for a predefined type,
@@ -241,78 +334,260 @@ impl Decls {
     /// test and one load of 32 bytes. (R5a-3)
     #[inline]
     pub fn row_of(&self, type_index: u32) -> DeclRow {
-        todo!("R5a-3")
+        self.rows
+            .get(type_index as usize)
+            .copied()
+            .unwrap_or(NO_DECL)
+    }
+
+    /// `Checker::reset` to the worker's predefined types.
+    fn reset_checker(&self, c: &mut Checker) {
+        c.reset(&self.prefix);
     }
 
     /// Forget the unit: everything the new checker wrote for it, whether
-    /// the unit was checked to its end or declined half-way
-    /// (CHECKER_REWRITE 10.2, decision 1, has the list this function
-    /// must cover). In this order:
-    ///
-    /// - `self`: every pool truncated, `rows` to `first`; the entries of
-    ///   `first_constructor`, `first_label` are already taken back.
-    /// - `c.types`: `rows`, `variances` to `first`; `manifests`, `roots`,
-    ///   `occurs`, `newtypes` to the lengths `predefine` left (0 until
-    ///   R5a-5 gives predefined variants members); `injective_bits`,
-    ///   `constrained_bits` to at most `first`; `scoped` to 0.
-    /// - `c.g`: `Graph::clear_instances` (the nodes, lists and
-    ///   parameters), and the template pools truncated to the lengths
-    ///   `predefine` left.
-    /// - `scopes`: `Scopes::reset` (binders, used bits, warnings, read
-    ///   logs, back to the frozen prefix; names stay for the worker).
-    /// - `st`: `rows`, `frames`, `values`, `params`, `params_of` (to
-    ///   `first`) cleared; `StrNames::reset`; `TypeVars::reset`.
-    ///
-    /// The memos and scratch tables of `Checker` (`memo`, `extras`,
-    /// `marks`, `pairs`) are the kernel's own per-unit state; the
-    /// function that empties them is named by the design turn of
-    /// R5a-3, which reads them, and called here.
-    ///
-    /// O(1) per pool, plus `Scopes::reset` (O(bindings above the prefix
-    /// and reads of the unit)) and `TypeVars::reset` (O(variables of the
-    /// last item)). No pool is freed. (R5a-3)
+    /// the unit was checked to its end or left in the middle of a group,
+    /// declined or refused (CHECKER_REWRITE 10.13, decision 25, has the
+    /// list). The one function that does it: the declarations here,
+    /// `Checker::reset` (graph, type table, memos, scratch, the level and
+    /// `unexplained_failure`), `Scopes::reset` and `AnnotState::reset`.
+    /// Each names every field of what it empties, so a field added later
+    /// does not compile until it is decided there. The next unit is checked
+    /// as a new worker with the same predefined types and the same names
+    /// would check it. O(1) a pool, plus `Scopes::reset` (O(bindings above
+    /// the prefix and reads of the unit)) and `TypeVars::reset`
+    /// (O(variables of the last item)). No pool is freed. (R5a-3)
     pub fn reset(&mut self, c: &mut Checker, scopes: &mut Scopes, st: &mut AnnotState) {
-        todo!("R5a-3")
+        self.reset_checker(c);
+        scopes.reset();
+        st.reset();
+        let Decls {
+            first: _,
+            prefix: _,
+            rows,
+            members,
+            schemes,
+            params,
+            variance,
+            stubs,
+            group,
+            group_len,
+            group_binder,
+            warnings,
+            first_constructor: _,
+            first_label: _,
+            cycle_marks: _,
+            cycle_generation: _,
+        } = self;
+        rows.clear();
+        members.clear();
+        schemes.clear();
+        params.clear();
+        variance.clear();
+        stubs.clear();
+        *group = 0;
+        *group_len = 0;
+        *group_binder = 0;
+        warnings.clear();
+    }
+
+    /// `transl_type_decl env rec_flag sdecl_list` (compiler/ml/typedecl.ml:
+    /// 1488-1682) as far as it is built: steps 2 to 11 of CHECKER_REWRITE
+    /// 10.3 for one group, in their order. Afterwards every declaration of
+    /// the group has its final `TypeInfo` row and its binder is bound in
+    /// the current scope.
+    ///
+    /// On `Err` the graph's level and the usage slot are what they were at
+    /// entry; nodes, rows and binders of the group stay until
+    /// [`Decls::reset`], and the unit is dropped.
+    ///
+    /// Cost: the sum of the steps it calls. A group of n declarations is
+    /// linear in n plus its annotations' nodes. (R5a-3)
+    pub fn check_group(
+        &mut self,
+        annot: &mut Annot<'_>,
+        recursive: bool,
+        group: &[TypeDeclaration],
+    ) -> Result<(), Stop> {
+        let level = annot.c.g.level;
+        let result = self.group_steps(annot, recursive, group);
+        if result.is_err() {
+            annot.c.g.level = level;
+            annot.scopes.declared();
+        }
+        debug_assert_eq!(annot.c.g.level, level, "a group leaves the level it found");
+        result
+    }
+
+    /// The steps of [`Decls::check_group`].
+    fn group_steps(
+        &mut self,
+        annot: &mut Annot<'_>,
+        recursive: bool,
+        group: &[TypeDeclaration],
+    ) -> Result<(), Stop> {
+        self.enter(annot, recursive, group)?;
+        for (at, declaration) in group.iter().enumerate() {
+            self.translate(annot, recursive, at as u32, declaration)?;
+        }
+        // Step 7: `current_slot := None` (1575).
+        annot.scopes.declared();
+        if recursive {
+            self.close_stubs(annot.c)?;
+        } else {
+            // Step 9: `newenv` (1582-1586).
+            self.bind_group(annot.arena, annot.scopes);
+        }
+        annot.c.g.end_def();
+        self.install(annot.c, annot.st);
+        Ok(())
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
-    /// 1514-1548, `enter_type` 67-103): a [`DeclRow`], a `TypeInfo` row
-    /// and a binder per declaration, `begin_def`; the binders of a
-    /// recursive group are bound. 3 steps a declaration. (R5a-3)
+    /// 1514-1548, `enter_type` 67-103): `begin_def`, then a [`DeclRow`], a
+    /// `TypeInfo` row and a binder per declaration, all rows with
+    /// `expand::PLAIN_PARAMS` (the parameters of a stub are distinct
+    /// `newgenvar ()`, 85). In a recursive group the binders are bound now,
+    /// each armed for its unused warning, and the row of a declaration with
+    /// a manifest is a stub: an abbreviation whose body is a new variable
+    /// at the current level (89-92), kept in [`Decls::stubs`]
+    /// (CHECKER_REWRITE 10.13, decision 22). A group that is not recursive
+    /// enters nothing a name can find (78-81).
+    ///
+    /// A feature a later slice builds declines here, before any row is
+    /// made (`unbuilt`).
+    ///
+    /// Cost: 2 steps a declaration, 3 in a recursive group (the binder
+    /// pushed, bound), and for a stub with parameters the capture of
+    /// their tuple: 2 steps a parameter. (R5a-3)
     pub fn enter(&mut self, annot: &mut Annot<'_>, recursive: bool, group: &[TypeDeclaration]) -> Result<(), Stop> {
-        todo!("R5a-3")
+        for declaration in group {
+            unbuilt(annot.arena, declaration).map_err(Stop::Declined)?;
+        }
+        annot.c.g.begin_def();
+        self.group = annot.c.types.rows.len() as u32;
+        self.group_len = group.len() as u32;
+        self.group_binder = annot.scopes.binders.len();
+        self.rows.resize(self.group as usize, NO_DECL);
+        self.stubs.clear();
+        for declaration in group {
+            #[cfg(test)]
+            super::steps::tick();
+            // `unbuilt` has declined a longer list.
+            let arity = declaration.ptype_params.len() as u16;
+            let type_index = annot.c.types.rows.len() as u32;
+            let name = annot.st.strs.name(
+                annot.arena,
+                &mut annot.scopes.names,
+                declaration.ptype_name.txt,
+            );
+            let mut manifest = NONE;
+            if recursive {
+                let stub = match declaration.ptype_manifest {
+                    Some(_) => {
+                        let body = variable(&mut annot.c.g);
+                        manifest = stub_manifest(annot.c, arity, body);
+                        body
+                    }
+                    None => Ty(NONE),
+                };
+                self.stubs.push(stub);
+            }
+            annot.c.types.rows.push(TypeInfo {
+                manifest,
+                scope: 0,
+                newtype: NONE,
+                arity,
+                flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
+                reserved: PLAIN_PARAMS,
+            });
+            self.rows.push(DeclRow {
+                kind: ABSTRACT,
+                flags: if recursive { STUB } else { 0 },
+                arity,
+                params: NONE,
+                manifest: Ty(NONE),
+                members: self.members.len() as u32,
+                member_len: 0,
+                name,
+                loc: declaration.ptype_loc.0,
+                variance: NONE,
+            });
+            let key = Key::new(name, Namespace::Type);
+            let binder = annot.scopes.binders.push(
+                key,
+                type_index,
+                declaration.ptype_loc.0,
+                BinderKind::Type,
+            );
+            if recursive {
+                bind_declaration(annot.arena, annot.scopes, binder);
+            }
+        }
+        Ok(())
     }
 
-    /// Step 5: `transl_declaration` of declaration `row` of the group
-    /// (compiler/ml/typedecl.ml:1549-1557), with its own errors in the
-    /// order it meets them: `Repeated_parameter` (168; R5a-3), a
-    /// constructor name twice in the declaration (487-488; R5a-5), a
-    /// label name twice (176, 683; R5a-4), `Inconsistent_constraint`
-    /// (757-763; R5a-8), then [`Decls::cyclic_abbrev`] of the manifest
-    /// (773-778; R5a-3). Each is `Stop::Error`. 1 step, 2 a member, 1 an
-    /// annotation node, plus the chain of `cyclic_abbrev`. (R5a-3 for an
-    /// abstract type and an abbreviation; R5a-4 the labels; R5a-5 the
-    /// constructors)
-    pub fn translate(&mut self, annot: &mut Annot<'_>, row: u32, declaration: &TypeDeclaration) -> Result<(), Stop> {
-        todo!("R5a-3")
+    /// Step 9 for a group that is not recursive (compiler/ml/typedecl.ml:
+    /// 1582-1586): its binders bound and armed. The fold runs from the
+    /// RIGHT, so the last declaration's unused warning is asked for first
+    /// and printed first (`type a = int and b = string`, both unused:
+    /// OCaml reports `b`, then `a`). 1 step a declaration. (R5a-3)
+    fn bind_group(&mut self, arena: &ParseArena, scopes: &mut Scopes) {
+        for at in (0..self.group_len).rev() {
+            bind_declaration(arena, scopes, Binder(self.group_binder + at));
+        }
     }
 
-    /// Step 7: `check_duplicates` (compiler/ml/typedecl.ml:1441-1470,
-    /// called at 1577) over the members of the group. It raises nothing:
-    /// when a constructor (or a label) has the name of a constructor (a
-    /// label) of an EARLIER declaration of the group, or of an earlier
-    /// member of its own, OCaml prints warning 30 (`Duplicate_definitions`,
-    /// 1451, 1463) at the second member's location, and the name stays
-    /// with the first declaration. Here that is a [`DeclWarning`] pushed
-    /// on [`Decls::warnings`], with `scopes.warnings.len()` as its `at`;
-    /// nothing is printed (CHECKER_REWRITE 10.3, "Warnings and a later
-    /// decline"). The first declaration of a name is a dense table by
-    /// [`Name`] per kind ([`Decls::first_constructor`],
-    /// [`Decls::first_label`]), taken back member by member at the end:
-    /// 1 step a member, no hashing. (R5a-4 the labels, R5a-5 the
-    /// constructors)
-    pub fn duplicates(&mut self, scopes: &Scopes) {
-        todo!("R5a-4")
+    /// Step 5: `transl_declaration` of declaration `at` of the group
+    /// (compiler/ml/typedecl.ml:414-792, called at 1549-1557) for an
+    /// abstract type and an abbreviation, in its order:
+    /// `reset_type_variables` and `begin_def` (420-421), the parameters
+    /// (422, `make_params` 165-170, [`Annot::transl_type_param`]), the
+    /// manifest under the fixed policy (732-738: `no_row` is true for all
+    /// but a fixed type), `end_def` (764), and for a manifest of a
+    /// recursive group [`Decls::cyclic_abbrev`] (773-778). Uses of the
+    /// group's own types are recorded for the declaration
+    /// (`Scopes::declare`). An error of any of them is `Stop::Error`.
+    ///
+    /// A group that is not recursive skips `cyclic_abbrev`: its manifests
+    /// name finished types only, and no expansion of those leads to a type
+    /// that has no name yet, so the answer is false; OCaml walks the whole
+    /// chain to give it, which over a unit of n aliases one on the other is
+    /// n * n / 2 expansions.
+    ///
+    /// Cost: 1 step, 1 a parameter, the annotation's, and the chain of
+    /// `cyclic_abbrev`. (R5a-3)
+    pub fn translate(
+        &mut self,
+        annot: &mut Annot<'_>,
+        recursive: bool,
+        at: u32,
+        declaration: &TypeDeclaration,
+    ) -> Result<(), Stop> {
+        #[cfg(test)]
+        super::steps::tick();
+        let type_index = self.group + at;
+        if recursive {
+            annot
+                .scopes
+                .declare(Binder(self.group_binder), Binder(self.group_binder + at));
+        }
+        annot.st.vars.reset(annot.c.g.level);
+        annot.c.g.begin_def();
+        self.rows[type_index as usize].params = self.params.len() as u32;
+        for &(param, _) in &declaration.ptype_params {
+            let param = annot.transl_type_param(param)?;
+            self.params.push(param);
+        }
+        if let Some(root) = declaration.ptype_manifest {
+            self.rows[type_index as usize].manifest = annot.transl_simple_type(root, true)?;
+        }
+        annot.c.g.end_def();
+        let manifest = self.rows[type_index as usize].manifest;
+        if recursive && manifest.0 != NONE && self.cyclic_abbrev(annot.c, type_index, manifest) {
+            return Err(Stop::Error);
+        }
+        Ok(())
     }
 
     /// `Ctype.cyclic_abbrev env id ty` (compiler/ml/ctype.ml:4259-4274),
@@ -323,96 +598,417 @@ impl Decls {
     /// or the node is on the path so far (`List.memq ty seen`, 4267);
     /// else go on with `Checker::expand_once` in `ExpandMode::Opt`
     /// (`expand_abbrev_opt`): no expansion is false, a clash is true. A
-    /// node that is not a constructor is false. The path is a mark by
+    /// node that is not a constructor is false: the variable of a stub, so
+    /// a cycle through another member of the group is not seen here but by
+    /// `check_well_founded` (R5a-6). The path is a mark by
     /// node in [`Decls::cycle_marks`] with [`Decls::cycle_generation`]:
     /// the chain never branches, so the nodes on the path are the nodes
     /// marked. It is not `Checker::marks`, which `Checker::lower` holds
     /// during an expansion. 1 step a link of the chain, plus the
     /// expansions. (R5a-3)
     pub fn cyclic_abbrev(&mut self, c: &mut Checker, type_index: u32, manifest: Ty) -> bool {
-        todo!("R5a-3")
+        self.cycle_generation = match self.cycle_generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.cycle_marks.clear();
+                1
+            }
+        };
+        let mut ty = c.g.repr(manifest);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = c.g.nodes[ty.0 as usize];
+            if node.tag() != CONSTR {
+                return false;
+            }
+            if node.a == type_index {
+                return true;
+            }
+            let at = ty.0 as usize;
+            if at >= self.cycle_marks.len() {
+                self.cycle_marks.resize(c.g.nodes.len(), 0);
+            }
+            if self.cycle_marks[at] == self.cycle_generation {
+                return true;
+            }
+            self.cycle_marks[at] = self.cycle_generation;
+            match c.expand_once(ty, ExpandMode::Opt) {
+                Ok(Ty(NONE)) => return false,
+                Ok(next) => ty = c.g.repr(next),
+                Err(_clash) => return true,
+            }
+        }
     }
 
-    /// Step 8: `update_type` of each stub (compiler/ml/typedecl.ml:
-    /// 105-119, called at 1588-1593, recursive groups only; OCaml runs it
-    /// in the environment that holds the declarations before they are
-    /// generalized, and what the table holds for them here is the open
-    /// part of CHECKER_REWRITE 10.2, decision 6): for a row of
-    /// [`Decls::stubs`] that holds a variable, one constructor node of
-    /// the declaration's type index over `arity` new variables at the
-    /// current level (`Ctype.newconstr path params`, 111-118), unified
-    /// with the stub's variable. It does not touch the declaration's
-    /// manifest. A clash is `Stop::Error` (`Type_clash`, at
-    /// `ptype_loc`; OCaml's comment at 112-117 holds it dead). 1 step a
-    /// declaration and 1 a parameter, plus the unifications. (R5a-3)
+    /// Steps 9 and 10 for a recursive group: `newenv` holds the
+    /// declarations before they are generalized (compiler/ml/typedecl.ml:
+    /// 1582-1586), then `update_type` of each stub in it (105-119, called
+    /// at 1588-1593).
+    ///
+    /// First the row of every declaration with a manifest gets the
+    /// declaration's own parameters and manifest in place of the stub's,
+    /// as NODES: none is generic yet, so an instance of them
+    /// (`instance_parameterized_type`) is themselves, and an expansion
+    /// unifies the declaration's parameters with the arguments
+    /// (CHECKER_REWRITE 10.13, decision 23). The memos are forgotten: they
+    /// hold expansions of stubs (`check_abbrev_env`, compiler/ml/ctype.ml:
+    /// 1165-1170).
+    ///
+    /// Then per stub one constructor node of the type over new variables
+    /// (`Ctype.newconstr path params`, 111-118), unified with the stub's
+    /// variable. A variable nothing touched is bound and that is all. One
+    /// that an alias bound inside the group (`(b as 'x, int as 'x)`) makes
+    /// the unification compare that type with the declaration, which can
+    /// refuse the group (`Stop::Error`: `Type_clash`, at `ptype_loc`; not
+    /// dead, whatever the comment at 112-117 says) or bind a parameter.
+    ///
+    /// Cost: 2 steps a declaration, 1 a parameter, and the unifications.
+    /// (R5a-3)
     pub fn close_stubs(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        todo!("R5a-3")
+        for at in self.group..self.group + self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.rows[at as usize];
+            if row.manifest.0 == NONE {
+                continue;
+            }
+            let manifest = c.types.info(at).manifest;
+            let roots = c.types.manifests[manifest as usize].params as usize;
+            let (first, arity) = (row.params as usize, usize::from(row.arity));
+            c.types.roots[roots..roots + arity].copy_from_slice(&self.params[first..first + arity]);
+            c.types.manifests[manifest as usize] = Manifest {
+                template: held(row.manifest),
+                params: roots as u32,
+                body: row.manifest,
+            };
+        }
+        c.cleanup_abbrev();
+        for at in 0..self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let stub = self.stubs[at as usize];
+            if stub.0 == NONE {
+                continue;
+            }
+            let type_index = self.group + at;
+            let first = c.g.nodes.len() as u32;
+            let arity = u32::from(self.rows[type_index as usize].arity);
+            for _ in 0..arity {
+                #[cfg(test)]
+                super::steps::tick();
+                variable(&mut c.g);
+            }
+            let b = c.g.lists.len() as u32;
+            c.g.lists.push(Ty(NONE));
+            c.g.lists.extend((first..first + arity).map(Ty));
+            let level = c.g.level;
+            let fresh = c.g.push(Node {
+                head: CONSTR | arity << 8,
+                level,
+                a: type_index,
+                b,
+            });
+            c.unify(fresh, stub).map_err(|_clash| Stop::Error)?;
+        }
+        Ok(())
     }
 
-    /// Step 11: `end_def`, `generalize_decl` of each declaration
+    /// Step 11 after `end_def`: `generalize_decl` of each declaration
     /// (compiler/ml/typedecl.ml:794-799, 1595-1596), then the final
     /// `TypeInfo` rows with their templates and [`Decls::mark_group`].
-    /// `expand::PLAIN_PARAMS` is set on the row of a declaration whose
+    /// `expand::PLAIN_PARAMS` stays on the row of a declaration whose
     /// parameters, after `repr`, are variables no two of which are one
     /// node (one pass over the parameters with a mark by node; all of
-    /// them, with no limit of 32); a declaration without it gets its
+    /// them, with no limit of 32). A declaration without it gets its
     /// parameter nodes in `AnnotState::params` and its row of
-    /// `AnnotState::params_of`. 1 step a node generalized, 1 a node
-    /// captured, 1 a parameter. (R5a-3)
+    /// `AnnotState::params_of`, and a bit of
+    /// `TypeTable::constrained_bits` for each parameter that is no
+    /// variable. An alias can make one without a `constraint` (`type
+    /// t<'a> = int as 'a`), and so can step 10. The memos are forgotten
+    /// with the rows they were made from.
+    ///
+    /// Cost: 1 step a declaration, 1 a node generalized, 1 a node and 1 a
+    /// slot captured, 1 a parameter. (R5a-3)
     pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
-        todo!("R5a-3")
+        c.cleanup_abbrev();
+        let group = self.group..self.group + self.group_len;
+        for type_index in group.clone() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.rows[type_index as usize];
+            for at in row.params..row.params + u32::from(row.arity) {
+                c.generalize(self.params[at as usize]);
+            }
+            if row.manifest.0 != NONE {
+                c.generalize(row.manifest);
+            }
+        }
+        for type_index in group {
+            let row = &mut self.rows[type_index as usize];
+            row.flags &= !STUB;
+            let row = *row;
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            let (plain, constrained) = shape_of_params(c, &self.params[params.clone()]);
+            if !plain {
+                let index = type_index as usize;
+                c.types.rows[index].reserved &= !PLAIN_PARAMS;
+                st.params_of.resize(index + 1, NONE);
+                st.params_of[index] = st.params.len() as u32;
+                st.params.extend_from_slice(&self.params[params.clone()]);
+            }
+            if constrained != 0 {
+                c.types.constrained_bits.resize(type_index as usize + 1, 0);
+                c.types.constrained_bits[type_index as usize] = constrained;
+            }
+            if row.manifest.0 != NONE {
+                let slot = c.types.info(type_index).manifest;
+                let slot = capture_manifest(c, &self.params[params], row.manifest, slot);
+                let info = &mut c.types.rows[type_index as usize];
+                info.manifest = slot;
+                info.flags |= ABBREV;
+            }
+        }
+        self.mark_group(c);
     }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
-    /// group: the pass of `TypeTable::mark_manifests` over the graph's
-    /// own template pool. O(nodes of the group's manifests). (R5a-3)
+    /// group: `TypeTable::mark_rows` over the graph's own template pool.
+    /// O(nodes of the group's manifests), 1 step a node. (R5a-3)
     pub fn mark_group(&mut self, c: &mut Checker) {
-        todo!("R5a-3")
-    }
-
-    /// Steps 12 to 15: `check_well_founded_manifest`,
-    /// `check_well_founded_decl`, `check_abbrev_recursion`,
-    /// `closed_type_decl`, in that order (compiler/ml/typedecl.ml:
-    /// 1601-1625). 1 step a node visited. (R5a-6)
-    pub fn well_founded(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        todo!("R5a-6")
-    }
-
-    /// Step 18: `check_constraints` of each declaration
-    /// (compiler/ml/typedecl.ml:1654; `check_constraints_rec` 806-822:
-    /// `Unavailable_type_constructor` 817, `Constraint_failed` 819).
-    /// Step 17, `check_manifest_annotation` (1650-1653), is not built in
-    /// R5a: it reads attributes that decline. 1 step a node visited
-    /// (OCaml's `visited` is a set that stays, typedecl.ml:808-810: a
-    /// mark, not a path), plus one `matches` a constructor. (R5a-8)
-    pub fn constraints(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        todo!("R5a-8")
-    }
-
-    /// Steps 20 to 23: `compute_properties_fixpoint` (compiler/ml/
-    /// typedecl.ml:1383-1428, called at 1668-1672 on the environment
-    /// BEFORE the group, to which it adds the declarations itself each
-    /// round) to its end, then the required variances and
-    /// `@immediate` with every row final; `TypeTable::variances`,
-    /// `occurs` and `injective_bits` written. 1 step a node a round; no
-    /// bound on the rounds (CHECKER_REWRITE 10.2, decision 7). (R5a-7)
-    pub fn properties(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        todo!("R5a-7")
+        let group = self.group as usize..(self.group + self.group_len) as usize;
+        c.types.mark_rows(
+            group,
+            &c.g.template_nodes,
+            &c.g.template_lists,
+            &c.g.template_pools,
+            &c.extras.descriptors,
+        );
     }
 }
 
-/// The pre-scan of a unit (CHECKER_REWRITE 10.2, decision 2): the first
-/// feature of CHECKER_REWRITE 10.5 the unit has, in source order, before
-/// any node is made. O(nodes of the declarations and annotations), 1 step
-/// a node; an item that is not a declaration ends it with
-/// `Declined::Expression`. (R5a-10)
-pub fn scan_unit(arena: &ParseArena, unit: &Structure) -> Result<(), Declined> {
-    todo!("R5a-10")
+/// O(1): a variable without a name at the current level (`newvar ()`),
+/// whose serial is its index.
+fn variable(g: &mut Graph) -> Ty {
+    let (level, serial) = (g.level, g.nodes.len() as u32);
+    g.push(Node {
+        head: VAR,
+        level,
+        a: NONE,
+        b: serial,
+    })
+}
+
+/// O(1), no allocation beyond the pool: a generic node of the tuple whose
+/// components are the list slots from `b` to the end of the pool: the root
+/// a manifest's template is captured from.
+fn tuple_from(g: &mut Graph, b: u32) -> Ty {
+    let arity = g.lists.len() as u32 - b;
+    g.push(Node {
+        head: TUPLE | arity << 8,
+        level: GENERIC,
+        a: 0,
+        b,
+    })
+}
+
+/// O(1): the template that holds `ty`, a node that is not generic, and no
+/// node of its own (`Graph::instance` of it is `ty`).
+fn held(ty: Ty) -> Template {
+    Template {
+        nodes: ty.0,
+        node_len: 0,
+        pools: 0,
+        list_len: 0,
+    }
+}
+
+/// The manifest row of a stub of `arity` parameters whose body is `body`
+/// (`enter_type`, compiler/ml/typedecl.ml:84-92): the parameters are
+/// distinct generic variables, the body is the node itself, named without
+/// `Graph::instance`'s relative bit, so the arm of the expansion that reads
+/// every manifest (`Checker::subst`) reads this one. O(1) for no
+/// parameter; else 2 steps a parameter, in the capture of their tuple.
+fn stub_manifest(c: &mut Checker, arity: u16, body: Ty) -> u32 {
+    let params = c.types.roots.len() as u32;
+    let mut template = held(body);
+    if arity != 0 {
+        let first = c.g.nodes.len() as u32;
+        let b = c.g.lists.len() as u32;
+        for serial in first..first + u32::from(arity) {
+            let param = c.g.push(Node {
+                head: VAR,
+                level: GENERIC,
+                a: NONE,
+                b: serial,
+            });
+            c.g.lists.push(param);
+        }
+        let root = tuple_from(&mut c.g, b);
+        template = c.g.capture(root);
+        for param in first..first + u32::from(arity) {
+            c.types.roots.push(Ty(c.g.forward[param as usize].target));
+        }
+    }
+    c.types.manifests.push(Manifest {
+        template,
+        params,
+        body,
+    });
+    c.types.manifests.len() as u32 - 1
+}
+
+/// The final manifest row of a declaration: the template of the tuple
+/// `(params.., body)`, all generic, captured once, with the references of
+/// the parameters and of the body in it. Written in row `slot` of
+/// `TypeTable::manifests` with that row's roots (a stub's, whose arity is
+/// the same), or in a new row when `slot` is `NONE`; answers the row. Cost:
+/// `Graph::capture` of the tuple, 1 step a node and 1 a slot. (R5a-3)
+fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 {
+    let b = c.g.lists.len() as u32;
+    c.g.lists.extend_from_slice(params);
+    c.g.lists.push(body);
+    let root = tuple_from(&mut c.g, b);
+    let template = c.g.capture(root);
+    let slot = if slot == NONE {
+        let params = c.types.roots.len() as u32;
+        c.types.roots.resize(
+            params as usize + (c.g.lists.len() - b as usize - 1),
+            Ty(NONE),
+        );
+        c.types.manifests.push(Manifest {
+            template,
+            params,
+            body,
+        });
+        c.types.manifests.len() as u32 - 1
+    } else {
+        slot
+    };
+    let roots = c.types.manifests[slot as usize].params;
+    for (at, &param) in params.iter().enumerate() {
+        let param = c.g.repr(param);
+        c.types.roots[roots as usize + at] = Ty(c.g.forward[param.0 as usize].target);
+    }
+    let body = c.g.repr(body);
+    c.types.manifests[slot as usize] = Manifest {
+        template,
+        params: roots,
+        body: Ty(c.g.forward[body.0 as usize].target),
+    };
+    slot
+}
+
+/// What the parameters of a generalized declaration are: whether they are
+/// pairwise distinct variables, and a bit for each of the first 32 that is
+/// no variable. 1 step a parameter: a mark by node (`Checker::marks`, which
+/// no walk holds here) finds a node met twice. (R5a-3)
+fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, u32) {
+    let generation = c.fresh_marks();
+    let (mut plain, mut constrained) = (true, 0);
+    for (at, &param) in params.iter().enumerate() {
+        #[cfg(test)]
+        super::steps::tick();
+        let param = c.g.repr(param);
+        let variable = c.g.nodes[param.0 as usize].tag() == VAR;
+        if !variable && at < 32 {
+            constrained |= 1 << at;
+        }
+        plain &= variable && c.marks[param.0 as usize] != generation;
+        c.marks[param.0 as usize] = generation;
+    }
+    (plain, constrained)
+}
+
+/// Bind a declaration in the current scope and ask for its unused warning
+/// (`Env.add_type ~check:true`, compiler/ml/typedecl.ml:101, 1584;
+/// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
+/// and not for a name that starts with `_` or `#`. Whether warning 34 is on
+/// is the reporter's to ask (R5c). O(1), 1 step.
+fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
+    scopes.bind(binder);
+    let at = binder.0 as usize;
+    let name = scopes.names.text(Key(scopes.binders.key[at]).name());
+    let warns = !matches!(name.as_bytes().first(), None | Some(b'_' | b'#'));
+    if warns && !arena.loc_ghost(crate::parse_arena::LocIdx(scopes.binders.loc[at])) {
+        scopes.arm(binder);
+    }
+}
+
+/// The first feature of `declaration` that no slice up to R5a-3 builds, as
+/// the variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
+/// asks the same of a whole unit). `NotBuilt` is a record (R5a-4), a
+/// variant (R5a-5), and a declaration of more than 65,535 parameters, which
+/// no row holds. What an annotation of the declaration has is the walk's to
+/// decline. O(1) plus the constructors of a variant and the aliases around
+/// a private manifest; no step.
+fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
+    if let Some(attribute) = declaration.ptype_attributes.first() {
+        return Err(match arena.get_string(attribute.0.txt) {
+            "unboxed" => Declined::Unboxed,
+            "tag" => Declined::VariantRuntime,
+            _ => Declined::RecordAttribute,
+        });
+    }
+    if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
+        return Err(Declined::InlineRecord);
+    }
+    if declaration.ptype_private == PrivateFlag::Private {
+        let row = declaration.ptype_kind == TypeKind::Ptype_abstract
+            && declaration
+                .ptype_manifest
+                .is_some_and(|root| has_row_variable(arena, root));
+        return Err(if row {
+            Declined::PrivateRow
+        } else {
+            Declined::PrivateType
+        });
+    }
+    match &declaration.ptype_kind {
+        TypeKind::Ptype_abstract => {}
+        TypeKind::Ptype_open => return Err(Declined::ExtensibleType),
+        TypeKind::Ptype_variant(constructors)
+            if constructors.iter().any(|row| row.pcd_res.is_some()) =>
+        {
+            return Err(Declined::GadtConstructor);
+        }
+        TypeKind::Ptype_variant(_) | TypeKind::Ptype_record(_) => {
+            return Err(if declaration.ptype_manifest.is_some() {
+                Declined::Reexport
+            } else {
+                Declined::NotBuilt
+            });
+        }
+    }
+    if !declaration.ptype_cstrs.is_empty() {
+        return Err(Declined::Constraint);
+    }
+    if u16::try_from(declaration.ptype_params.len()).is_err() {
+        return Err(Declined::NotBuilt);
+    }
+    Ok(())
+}
+
+/// `has_row_var` of `is_fixed_type` (compiler/ml/typedecl.ml:123-131):
+/// below its aliases the type is an open object, an open variant, or a
+/// variant with a lower bound. O(aliases), a loop.
+fn has_row_variable(arena: &ParseArena, mut root: CoreTypeIdx) -> bool {
+    loop {
+        match &arena.get_core_type(root).ptyp_desc {
+            CoreTypeDesc::Ptyp_alias(alias) => root = alias.0,
+            CoreTypeDesc::Ptyp_object(object) => return object.1 == ClosedFlag::Open,
+            CoreTypeDesc::Ptyp_variant(variant) => {
+                return variant.1 == ClosedFlag::Open || variant.2.is_some();
+            }
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::variance::Variance;
 
     #[test]
     fn sizes() {
@@ -421,12 +1017,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
     }
 
+    /// The variances of [`PREDEFINED`] are those of `types/variance.rs`.
+    #[test]
+    fn variances() {
+        assert_eq!(FULL, Variance::full().bits());
+        assert_eq!(COVARIANT, Variance::covariant().bits());
+        assert_eq!(CONTRAVARIANT, Variance::contravariant().bits());
+        assert_eq!(
+            INJECTIVE,
+            Variance::single(crate::types::variance::VarianceFlag::Inj).bits()
+        );
+    }
+
     /// The names of [`PREDEFINED`] are distinct: a type index names one
     /// type.
     #[test]
     fn predefined_names_are_distinct() {
-        for (at, (name, _, _)) in PREDEFINED.iter().enumerate() {
-            assert!(PREDEFINED[..at].iter().all(|(other, _, _)| other != name));
+        for (at, row) in PREDEFINED.iter().enumerate() {
+            assert!(PREDEFINED[..at].iter().all(|other| other.name != row.name));
         }
     }
 }

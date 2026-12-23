@@ -12,7 +12,7 @@
 use super::super::expand::PLAIN_PARAMS;
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
-use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes, USED};
+use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
 use super::super::{Declined, Stop};
@@ -67,7 +67,6 @@ pub struct UsedVar {
 }
 
 /// The type-variable scope of an item (compiler/ml/typetexp.ml:209-221).
-#[derive(Default)]
 pub struct TypeVars {
     /// By [`Name`]: the row of `used` that holds the name, or [`NONE`].
     /// A name beyond the end has no row. Rows are taken back by
@@ -92,8 +91,25 @@ pub struct TypeVars {
     pub univar_heads: Vec<u32>,
     /// `global_level` (compiler/ml/ctype.ml:120, 157): the level of the
     /// variables [`Annot::globalize`] makes. Written by
-    /// [`TypeVars::reset`]. (R5a-2)
+    /// [`TypeVars::reset`]; 1 before the first item (ctype.ml:120), which
+    /// is what a reset at level 0 gives. (R5a-2)
     pub global_level: u32,
+}
+
+impl Default for TypeVars {
+    /// O(1), allocates nothing: no variable, at the level a unit starts
+    /// with, the state [`AnnotState::reset`] puts back.
+    fn default() -> Self {
+        TypeVars {
+            heads: Vec::new(),
+            used: Vec::new(),
+            declared_heads: Vec::new(),
+            declared: Vec::new(),
+            univars: Vec::new(),
+            univar_heads: Vec::new(),
+            global_level: 1,
+        }
+    }
 }
 
 impl TypeVars {
@@ -239,6 +255,10 @@ pub struct AnnotState {
     /// The type index of `option` (`Predef.path_option`), written by
     /// `decl::Decls::predefine`.
     pub option: u32,
+    /// The [`Name`] of `_`, which a parameter written `_` is named by
+    /// (compiler/ml/typetexp.ml:237), written with `option`: names are the
+    /// worker's. (R5a-3)
+    pub underscore: u32,
     /// By type index: where the declared parameters of the type start in
     /// `params`, or [`NONE`]; a type beyond the end has none. Written
     /// only for a type whose row has no `expand::PLAIN_PARAMS`: by
@@ -250,6 +270,34 @@ pub struct AnnotState {
     pub params_of: Vec<u32>,
     /// The generic parameter nodes `params_of` names.
     pub params: Vec<Ty>,
+}
+
+impl AnnotState {
+    /// Forget the unit: the rows of its annotations, the two stacks, the
+    /// declared parameters of its types (no predefined type has a row: all
+    /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
+    /// `option` and `underscore` are the worker's. The pattern names every
+    /// field. O(1) a pool plus [`TypeVars::reset`]. (R5a-3)
+    pub fn reset(&mut self) {
+        let AnnotState {
+            vars,
+            strs,
+            rows,
+            frames,
+            values,
+            option: _,
+            underscore: _,
+            params_of,
+            params,
+        } = self;
+        vars.reset(0);
+        strs.reset();
+        rows.clear();
+        frames.clear();
+        values.clear();
+        params_of.clear();
+        params.clear();
+    }
 }
 
 /// The translation of annotations, borrowed for an item: 40 bytes of
@@ -376,8 +424,9 @@ impl Annot<'_> {
     /// for a name of one component: `Scopes::find` in the type
     /// namespace, then `Scopes::use_found` at `loc` (the open's usage,
     /// the deprecation and shadowing warnings as rows of
-    /// `Scopes::warnings`), then `Scopes::mark` of the binder with
-    /// `USED` (`Env.lookup_type` marks the type used). Answers the
+    /// `Scopes::warnings`), then `Scopes::mark_type` of the binder
+    /// (`Env.lookup_type` marks the type used; inside a recursive group the
+    /// use waits for the declaration it stands in). Answers the
     /// `Resolved` and the type index (the binder's payload). No binding
     /// is `Stop::Error` (`Unbound_type_constructor`); a resolution that
     /// is not a type binder of this unit is `Declined::TypePath`
@@ -395,7 +444,7 @@ impl Annot<'_> {
             ResolvedKind::Binder(binder)
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
-                self.scopes.mark(binder, USED);
+                self.scopes.mark_type(binder);
                 Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
             }
             _ => Err(Stop::Declined(Declined::TypePath)),
@@ -529,6 +578,57 @@ impl Annot<'_> {
         Ok(ty)
     }
 
+    /// `transl_type_param env styp` (compiler/ml/typetexp.ml:233-264), one
+    /// parameter of a declaration: a new variable at the global level
+    /// (`new_global_var`), its row written.
+    ///
+    /// - `_` (235-244): a variable named `_`, not declared: two of them are
+    ///   two parameters.
+    /// - a variable (245-263): `Stop::Error` when the name starts with `_`
+    ///   (`Invalid_variable_name`, 247-248), then `Stop::Error` when the
+    ///   declaration has a parameter of the name (`Already_bound`, 249-250,
+    ///   which `make_params` reports as `Repeated_parameter`,
+    ///   compiler/ml/typedecl.ml:165-170); else declared under its name as
+    ///   written ([`Annot::add_declared`]) and named through
+    ///   `validate_name`.
+    ///
+    /// The parser writes nothing else there (264, `assert false`). A
+    /// parameter with an attribute declines (`TypeAttribute`). The names a
+    /// declaration has are found by index: 1 step a parameter, whatever
+    /// their number. (R5a-3)
+    pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {
+        #[cfg(test)]
+        super::super::steps::tick();
+        let arena = self.arena;
+        let core = arena.get_core_type(node);
+        if !core.ptyp_attributes.is_empty() {
+            return Err(Stop::Declined(Declined::TypeAttribute));
+        }
+        let global = self.st.vars.global_level;
+        let ty = match &core.ptyp_desc {
+            CoreTypeDesc::Ptyp_any => {
+                let name = validate_name("_", Name(self.st.underscore));
+                self.var_at(name, global)
+            }
+            CoreTypeDesc::Ptyp_var(text) => {
+                let spelled = arena.get_string(*text);
+                if spelled.starts_with('_') {
+                    return Err(Stop::Error);
+                }
+                let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
+                if self.declared(name).0 != NONE {
+                    return Err(Stop::Error);
+                }
+                let ty = self.var_at(validate_name(spelled, name), global);
+                self.add_declared(name, ty, core.ptyp_loc.0);
+                ty
+            }
+            _ => return Err(NOT_A_FRAME),
+        };
+        self.set_row(node, CoreTypeRow { ty, resolved: NONE });
+        Ok(ty)
+    }
+
     /// `List.assoc name !(univars ())` (compiler/ml/typetexp.ml:308,
     /// 398): the node of the universal variable `name` finds, or
     /// `Ty(NONE)`. O(1): one test of `TypeVars::univars` for empty (all
@@ -585,14 +685,18 @@ impl Annot<'_> {
 /// it; the helpers stay total without a panic.
 const NOT_A_FRAME: Stop = Stop::Declined(Declined::NotBuilt);
 
-/// `validate_name` (compiler/ml/typetexp.ml:224-231): whether a variable
-/// written `text` keeps its name: its first byte is `_` or an ASCII
-/// letter (`strict_ident`). The variable arm refuses a leading `_` before
-/// it asks (308-309); a binder's variable does not (548). O(1).
-fn valid_name(text: &str) -> bool {
-    text.as_bytes()
-        .first()
-        .is_some_and(|&first| first == b'_' || first.is_ascii_alphabetic())
+/// `validate_name` (compiler/ml/typetexp.ml:224-231): the name field of a
+/// new variable written `text`, whose [`Name`] is `name`: the name when its
+/// first byte is `_` or an ASCII letter (`strict_ident`), else [`NONE`].
+/// The one place of the rule: the variable arm and a declaration's
+/// parameter refuse a leading `_` before they ask (308-309, 247-248), a
+/// binder's variable does not (548), and `_` as a parameter is a variable
+/// named `_` (237). O(1).
+fn validate_name(text: &str, name: Name) -> u32 {
+    match text.as_bytes().first() {
+        Some(&first) if first == b'_' || first.is_ascii_alphabetic() => name.0,
+        _ => NONE,
+    }
 }
 
 /// The parameters of an arrow node's description: the list the parser
@@ -726,7 +830,7 @@ impl Annot<'_> {
                     // `newvar ~name` drops a name that `validate_name`
                     // refuses (typetexp.ml:224-231, 231). The used variable
                     // has the name as written (316-317).
-                    let ty = self.new_var(if valid_name(spelled) { name.0 } else { NONE });
+                    let ty = self.new_var(validate_name(spelled, name));
                     self.st.vars.add_used(name, ty, core.ptyp_loc.0);
                     ty
                 }
@@ -803,8 +907,7 @@ impl Annot<'_> {
                     #[cfg(test)]
                     super::super::steps::tick();
                     let name = self.st.strs.name(arena, &mut self.scopes.names, var.txt);
-                    let named = valid_name(arena.get_string(var.txt));
-                    let ty = self.new_var(if named { name.0 } else { NONE });
+                    let ty = self.new_var(validate_name(arena.get_string(var.txt), name));
                     // `loc` is written with the head the row replaces below.
                     self.st.vars.univars.push(UsedVar { name, ty, loc: NONE });
                 }
