@@ -630,6 +630,13 @@ impl Bir {
         // temporary or handler parameter the lowering assigns stays
         // delay-safe (A:28), as it is for the legacy lowering.
         if self.js_scope.is_some() {
+            if let View::JBin { left, .. } = self.view(id)
+                && self.node(id).aux() == crate::js_ir::op::BinOp::Eq as u16
+                && let View::Var { var } = self.view(left)
+                && let Some(scope) = &mut self.js_scope
+            {
+                scope.facts[var.index()].state |= super::lower::scope::VarFacts::WRITTEN;
+            }
             return changed;
         }
         if let View::JBin { left, .. } = self.view(id) {
@@ -1599,6 +1606,39 @@ impl Bir {
             stack.extend((0..view.child_count()).map(|i| view.child_at(i)));
         }
         self.js_scope = Some(scope);
+    }
+
+    /// The function literal of `header` becomes one without parameters over
+    /// its body, which the caller emptied, with a header of its own: the
+    /// parameters are bound nowhere. O(parameters).
+    pub(crate) fn unbind_parameters(&mut self, header: FuncId) {
+        let literal = self.func_owners[header.index()].expect("a function literal that is not there");
+        let View::JFun { body, .. } = self.view(literal) else { unreachable!("the owner of a header is a function literal") };
+        self.unbind(literal);
+        let header = self.function_header_from(header, VarSpan::default());
+        let flags = self.nodes[literal.index()].flags();
+        self.nodes[literal.index()] = Node::pack(View::JFun { body, header }, 0, &mut self.lists);
+        self.nodes[literal.index()].set_flags(flags);
+        self.bind(literal);
+    }
+
+    /// The declaration `id` of `var`, whose value the caller detached,
+    /// written again without one. O(1), and `repair` while a fact changes.
+    pub(crate) fn without_initialiser(&mut self, id: NodeId, var: VarId) {
+        let node = self.nodes[id.index()];
+        self.nodes[id.index()] = Node::pack(View::SDecl { var, value: None }, node.aux(), &mut self.lists);
+        self.nodes[id.index()].set_flags(node.flags());
+        self.repair(id);
+    }
+
+    /// The scope row the reference `id` is recorded in. O(1).
+    pub(crate) fn site_row(&self, id: NodeId) -> u32 {
+        self.js_scope.as_ref().expect("lowering scope").sites[self.site_of(id.0) as usize].row
+    }
+    /// Record the reference `id` in the scope row `row`. O(1).
+    pub(crate) fn set_site_row(&mut self, id: NodeId, row: u32) {
+        let site = self.site_of(id.0) as usize;
+        self.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
     }
 
     /// The site of the reference with the id `id`. O(1).

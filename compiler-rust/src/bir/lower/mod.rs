@@ -8,7 +8,6 @@ mod try_;
 mod ffi_args;
 mod external;
 mod call;
-mod close;
 mod cond;
 mod exit;
 mod export;
@@ -17,6 +16,8 @@ pub mod js;
 pub mod js_stmt;
 pub(crate) mod names;
 pub(crate) mod seal;
+pub(crate) mod splice;
+pub(crate) mod walk;
 mod expr;
 mod konst;
 mod prim;
@@ -299,7 +300,7 @@ pub(crate) struct SwitchStats {
     pub comparisons: usize,
     pub compared_pairs: usize,
     pub location_visits: usize,
-    /// Steps of `close::decide` over every copied run.
+    /// Steps of the record of the seal's walk (`Scope::close_steps`).
     pub close_steps: usize,
     /// Statements copied into lists (`StatementStack::copied`): a moved
     /// statement is copied, and decided, once per move.
@@ -334,9 +335,12 @@ pub(crate) struct SwitchStats {
     /// What the seal of the replay's walk rewrote, per rule.
     #[serde(flatten)]
     pub sealed: seal::Sealed,
+    /// The splice of the unit.
+    #[serde(flatten)]
+    pub splice: splice::Spliced,
 }
 
-/// The decisions of step A (`close::decide`) compared with those of the
+/// The decisions of the splice (`splice::Record`) compared with those of the
 /// legacy tail-call pass on the same program after the flatten and
 /// external-shadow passes, by declared identifier (THREE_TREES 11.4, "T4c
 /// design" (a) and (b)).
@@ -344,9 +348,6 @@ pub(crate) struct SwitchStats {
 pub(crate) struct DecisionStats {
     /// Declarations the lowering decided, each counted once.
     pub decision_rows: usize,
-    /// Decisions replaced by a later one of the same variable: its
-    /// statement was moved out of a copied list and copied again.
-    pub decision_reclosed: usize,
     /// Identifiers the legacy pass gives a status.
     pub decision_legacy: usize,
     /// Rows whose identifier the legacy pass does not see declared.
@@ -385,6 +386,9 @@ pub(crate) struct Lowered {
     pub printed: crate::emit::Printed,
     /// The imports the replay named in the program, in its order.
     pub name_imports: Vec<crate::bir::ImportId>,
+    /// The unit before its lists were sealed and spliced
+    /// ([`lower_for_check`]).
+    pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
 }
 
 /// N1: C:663 compile_deps_program_in_arena; one fresh J arena for this migration cut.
@@ -394,7 +398,7 @@ pub(crate) fn lower(
     locations: Option<&crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, None, false, true, false)
+    unit::lower(input, locations, direct, None, false, true, false, false)
 }
 
 /// H2: C:1266 compile_external_field_apply; summaries are read-only inputs.
@@ -408,7 +412,22 @@ pub(crate) fn lower_with_resolver(
     check_div_by_zero: bool,
     jsx_preserve: bool,
 ) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, resolver, cross_module_inline, check_div_by_zero, jsx_preserve)
+    unit::lower(input, locations, direct, resolver, cross_module_inline, check_div_by_zero, jsx_preserve, false)
+}
+
+/// [`lower_with_resolver`] for check mode, which compares the decisions of
+/// the splice with those the legacy pass takes on the program before it
+/// (`shadow::compare_decisions`): the unit is exported once more, before
+/// its lists are sealed (`Lowered::unsealed`).
+pub(crate) fn lower_for_check(
+    input: super::bridge::ForLowering,
+    locations: Option<&crate::lambda::LamLocTable>,
+    resolver: Option<&crate::js_ir::ModulePathResolver>,
+    cross_module_inline: bool,
+    check_div_by_zero: bool,
+    jsx_preserve: bool,
+) -> Result<Lowered, Unsupported> {
+    unit::lower(input, locations, false, resolver, cross_module_inline, check_div_by_zero, jsx_preserve, true)
 }
 
 /// One immutable summary acquisition per imported module; indexed by ImportId.
@@ -424,6 +443,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The implementation of the lowering's interface (THREE_TREES 11.4,
     /// "T6: the interface"): the JavaScript the lowering writes.
     js: B,
+    /// Export the unit before its lists are sealed (`lower_for_check`).
+    keep_unsealed: bool,
     tail_arguments: usize,
     tail_parameters: usize,
     tail_sort_comparisons: usize,
@@ -641,6 +662,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             js,
             evaluation: args::Evaluation::default(),
             object_scratch: record::Scratch::default(),
+            keep_unsealed: false,
             tail_arguments: 0, tail_parameters: 0, tail_sort_comparisons: 0, tail_body_statements: 0,
             tail_frames: Vec::new(), tail_functions: Vec::new(), tail_copies: Vec::new(),
             tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arities: Vec::new(), call_arity_index: Default::default(), eta_arguments: Vec::new(), calls: Vec::new(), tail_order: Vec::new(),
@@ -791,7 +813,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Some(exports) if !exports.is_empty() => {
                 let coerced = self.coerce_exports(run, exports, out.finished);
                 let list = self.coerced_list(run);
-                self.statements.close(&mut self.js, &mut self.arena, list);
                 (list, coerced)
             }
             _ => (
@@ -849,8 +870,19 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
+        let unsealed = self.keep_unsealed.then(|| {
+            let imported = super::bridge_j::Imported::from_lowering(std::mem::take(&mut self.arena), root, std::mem::take(&mut self.idents));
+            let exported = super::bridge_j::export_js(&imported);
+            (self.arena, self.idents) = (imported.arena, imported.idents);
+            exported
+        });
         self.names.reserve_seal(&self.arena);
-        seal::run(&mut self.js, &mut self.arena, &mut block, &mut self.names.seal, &mut self.names.scratch.staged);
+        {
+            let names::Storage { walk, plan, sealed, scratch, .. } = &mut self.names;
+            splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
+            plan.decide(&self.arena);
+            splice::substitute(&mut self.js, &mut self.arena, plan, (walk, &mut scratch.staged));
+        }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         globals::decide(&mut self.arena, &self.idents);
@@ -887,9 +919,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_compared: 0,
                 names_uncompared: 0,
                 sealed,
+                splice: self.names.plan.done,
             },
             printed,
             name_imports,
+            unsealed,
         }
     }
 
@@ -921,7 +955,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
         let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
-        let names::Storage { tables, scratch, imports, reservations, .. } = &mut storage;
+        let names::Storage { tables, scratch, plan, imports, reservations, .. } = &mut storage;
         let program = names::Program {
             imports,
             reservations,
@@ -932,7 +966,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // column (`Vars::printed`, one entry per variable, unused until
         // now): the replay borrows it and gives it back.
         printed.names = std::mem::take(&mut self.arena.vars.printed);
-        let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch), printed);
+        let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch, plan), printed);
         self.arena.js_scope.as_mut().expect("lowering scope").globals.raw = raw;
         self.arena.vars.printed = std::mem::take(&mut printed.names);
         // The named imports leave with the unit; the rest of the storage

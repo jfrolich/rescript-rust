@@ -6,7 +6,7 @@
 //! The rules are those of the backend in use (`Flatten::statement` and
 //! `Flatten::block_items` in `lambda/js_pass_flatten_and_mark_dead.rs`),
 //! written once over the interface. The walk calls [`step`] with a
-//! statement in hand; what a rule makes is pushed on [`Work::pending`]
+//! statement in hand; what a rule makes is pushed on [`Stacks::pending`]
 //! and offered to the rules again when the walk pops it. A statement no
 //! rule applies to is final: the walk opens its function literals and its
 //! lists, then stages it. Nothing recurses, and nothing is allocated
@@ -18,55 +18,10 @@
 //! [`Js::has`], [`Js::operand`]): O(1) each, and no node is found from an
 //! id.
 use super::js::{Js, Pools};
-use super::js_stmt::{Below, JsStmt};
-use crate::bir::FuncId;
+use super::js_stmt::JsStmt;
+use super::walk::{Mode, Outcome, Pending};
 use crate::emit::row::{Kind, flag};
 use crate::lambda::LamLoc;
-
-/// What the walk does to the statements of a list (and of the lists and
-/// literals below it). One byte.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    /// The rules are not applied: the body of a function literal that
-    /// stands in the test of an `if` F3 or F5 wrote, which the pass does
-    /// not enter, and a statement that is final as a rule made it.
-    Off,
-    /// The rules are applied once.
-    Seal,
-    /// The rules are applied, and the test of an `if` F3 or F5 writes is
-    /// entered: the heads of an F6, which the pass maps a second time
-    /// (`map_statement_children` of its block), and everything below
-    /// them.
-    Entered,
-}
-
-/// A statement the rules made, waiting to be offered to them again.
-/// `group`: it is a part of a sequence or an element of a block literal
-/// in a list sealed once, so what a rule makes of it stays one block
-/// statement (the pass's F1, F2 and F4 splice their results one level
-/// only, and the printer writes a block's statements without the empty
-/// lines it puts between those of the top level). 8 bytes with the
-/// statement of rows.
-pub(crate) struct Pending<S> {
-    pub(crate) statement: S,
-    pub(crate) mode: Mode,
-    pub(crate) group: bool,
-}
-
-/// The state of one open list of the walk beside the list: where its pending and its staged statements start, its mode,
-/// and whether a rule replaced one of its statements (the list is then
-/// put back with [`JsStmt::set_body_adopting`]). `group`: the frame is no
-/// list but the statements a rule made of a grouped part
-/// ([`Pending::group`]), which become one block when it closes. 12
-/// bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Marks {
-    pub(crate) pending: u32,
-    pub(crate) staged: u32,
-    pub(crate) mode: Mode,
-    pub(crate) changed: bool,
-    pub(crate) group: bool,
-}
 
 /// What the seal did in one unit, per rule. Check mode reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -95,277 +50,9 @@ pub(crate) struct Sealed {
     pub seal_dropped_literals: usize,
 }
 
-/// The storage of the walk, reused between units.
-pub(crate) struct Work<B: JsStmt> {
-    pub(crate) pending: Vec<Pending<B::S>>,
-    pub(crate) sealed: Sealed,
-    /// The open lists, innermost last.
-    frames: Vec<Frame<B::L>>,
-    /// The statements whose literals and lists are being walked.
-    held: Vec<Held<B::S>>,
-    /// The function literals of the held statements, in operand order.
-    pub(super) literals: Vec<FuncId>,
-}
-impl<B: JsStmt> Default for Work<B> {
-    /// Empty stacks. Cost: O(1), no allocation.
-    fn default() -> Self {
-        Self {
-            pending: Vec::new(),
-            sealed: Sealed::default(),
-            frames: Vec::new(),
-            held: Vec::new(),
-            literals: Vec::new(),
-        }
-    }
-}
-
-/// One open list of the walk.
-#[derive(Clone, Copy)]
-struct Frame<L> {
-    /// The list, taken out of its statement or literal.
-    list: L,
-    /// The next statement of the list to take.
-    at: u32,
-    marks: Marks,
-}
-
-/// A final statement whose function literals (`literals` of them, from
-/// `first` in [`Work::literals`]) and then lists (`bodies`) are walked.
-struct Held<S> {
-    statement: S,
-    literal_mode: Mode,
-    body_mode: Mode,
-    /// Literals and lists opened so far.
-    next: u32,
-    first: u32,
-    literals: u32,
-    bodies: u32,
-}
-
-/// Seal every list of the unit whose root block is `root`: the root's, the
-/// lists of its statements and the bodies of its function literals, each
-/// walked once, in the order they print.
-///
-/// Cost: one step per statement taken out of a list or made by a rule
-/// ([`step`]), one move per statement staged, one per list and literal
-/// opened, and the nodes the descents read ([`JsStmt::below`]). The descent
-/// for literals stops once every live literal of the unit was found: one
-/// read per function header at the start and one at the end. Nothing is
-/// allocated once `work` and `staged` have held a unit of this size;
-/// `staged` is the staging stack of the naming replay, which runs after.
-pub(crate) fn run<B: JsStmt>(js: &mut B, a: &mut Pools, root: &mut B::S, work: &mut Work<B>, staged: &mut Vec<B::S>) {
-    work.pending.clear();
-    work.sealed = Sealed::default();
-    work.frames.clear();
-    work.held.clear();
-    staged.clear();
-    work.literals.clear();
-    let live = a.func_owners.iter().flatten().count();
-    if live != 0 {
-        js.reserve_below(a);
-    }
-    let list = js.body(a, root, 0);
-    let mut walk = Walk { js, a, work, staged, unfound: live };
-    walk.open(list, 0, Mode::Seal);
-    walk.lists(root);
-    let after = walk.a.func_owners.iter().flatten().count();
-    walk.work.sealed.seal_dropped_literals = live - after;
-}
-
-/// The state of one [`run`].
-struct Walk<'a, B: JsStmt> {
-    js: &'a mut B,
-    a: &'a mut Pools,
-    work: &'a mut Work<B>,
-    /// The final statements of the open lists, waiting for their list to
-    /// be rebuilt.
-    staged: &'a mut Vec<B::S>,
-    /// Live literals no descent has found yet. A literal a rule drops
-    /// before it is found keeps this above zero: the descents then go on
-    /// to the end of the unit.
-    unfound: usize,
-}
-
-impl<B: JsStmt> Walk<'_, B> {
-    /// Open the frame of `list`, read from statement `at`. One push.
-    fn open(&mut self, list: B::L, at: u32, mode: Mode) {
-        let marks = Marks {
-            pending: self.work.pending.len() as u32,
-            staged: self.staged.len() as u32,
-            mode,
-            changed: false,
-            group: false,
-        };
-        self.work.frames.push(Frame { list, at, marks });
-    }
-
-    /// The walk, one frame per open list, until the root's list is put
-    /// back. Cost: that of [`run`].
-    fn lists(&mut self, root: &mut B::S) {
-        while let Some(&frame) = self.work.frames.last() {
-            // What the rules made of the frame's last statement is offered
-            // before the next statement of the list.
-            if self.work.pending.len() > frame.marks.pending as usize {
-                let Pending { statement, mode, group } = self.work.pending.pop().expect("a pending statement");
-                let base = self.work.pending.len() as u32;
-                if self.offer(statement, mode) && group {
-                    // What the rule made of a grouped part becomes one
-                    // block ([`Pending::group`]): a frame of its own over
-                    // the statements the rule pushed, with no list.
-                    self.work.sealed.seal_groups += 1;
-                    let len = self.js.len(self.a, frame.list);
-                    self.open(frame.list, len, mode);
-                    let marks = &mut self.work.frames.last_mut().expect("the group's frame").marks;
-                    (marks.pending, marks.group) = (base, true);
-                }
-                continue;
-            }
-            let len = self.js.len(self.a, frame.list);
-            if frame.at < len {
-                self.work.frames.last_mut().expect("the frame read").at += 1;
-                let statement = self.js.take_at(self.a, frame.list, frame.at);
-                self.offer(statement, frame.marks.mode);
-                continue;
-            }
-            self.work.frames.pop();
-            if frame.marks.group {
-                self.close_group(frame.marks);
-                continue;
-            }
-            let start = frame.marks.staged as usize;
-            let len = (self.staged.len() - start) as u32;
-            let rebuilt = self.js.list(self.a, len, self.staged.drain(start..));
-            if self.work.frames.is_empty() {
-                if frame.marks.changed {
-                    self.js.set_body_adopting(self.a, root, 0, rebuilt);
-                } else {
-                    self.js.set_body(self.a, root, 0, rebuilt);
-                }
-                return;
-            }
-            self.give(rebuilt, frame.marks.changed);
-        }
-    }
-
-    /// Offer `statement`, of a list of `mode`, to the rules ([`step`]);
-    /// one that is final is entered ([`Walk::enter`]). Returns whether a
-    /// rule replaced it by what it pushed. A statement a rule wrote or
-    /// replaced marks the innermost frame changed.
-    fn offer(&mut self, statement: B::S, mode: Mode) -> bool {
-        let outcome = step(self.js, self.a, statement, mode, self.work);
-        let marks = &mut self.work.frames.last_mut().expect("an open list").marks;
-        match outcome {
-            Outcome::Final { statement, literals, bodies, written } => {
-                marks.changed |= written;
-                self.enter(statement, literals, bodies);
-                false
-            }
-            Outcome::Replaced => {
-                marks.changed = true;
-                true
-            }
-        }
-    }
-
-    /// Hold the final `statement` while its function literals and its
-    /// lists are walked, or stage it when it has none. Cost: one descent
-    /// of its own expressions while a literal is to be found, one push.
-    fn enter(&mut self, mut statement: B::S, literal_mode: Mode, body_mode: Mode) {
-        let first = self.work.literals.len();
-        if self.unfound != 0 {
-            let found = &mut self.work.literals;
-            self.js.below(self.a, &mut statement, flag::HAS_FUN, |below| {
-                if let Below::Function(header) = below {
-                    found.push(header);
-                }
-                false
-            });
-        }
-        let literals = self.work.literals.len() - first;
-        self.unfound -= literals;
-        let bodies = self.js.bodies(self.a, &statement);
-        if literals == 0 && bodies == 0 {
-            self.staged.push(statement);
-            return;
-        }
-        self.work.held.push(Held { statement, literal_mode, body_mode, next: 0, first: first as u32, literals: literals as u32, bodies });
-        self.advance();
-    }
-
-    /// Open the next literal or list of the innermost held statement; when
-    /// it has none left, it is staged. Cost: O(1).
-    fn advance(&mut self) {
-        let held = self.work.held.last_mut().expect("a held statement");
-        let at = held.next;
-        held.next += 1;
-        if at < held.literals {
-            let (header, mode) = (self.work.literals[(held.first + at) as usize], held.literal_mode);
-            let list = self.js.literal_body(self.a, header);
-            self.open(list, 0, mode);
-        } else if at - held.literals < held.bodies {
-            let mode = held.body_mode;
-            let list = self.js.body(self.a, &mut held.statement, at - held.literals);
-            self.open(list, 0, mode);
-        } else {
-            let Held { statement, first, .. } = self.work.held.pop().expect("a held statement");
-            self.work.literals.truncate(first as usize);
-            self.staged.push(statement);
-        }
-    }
-
-    /// The rebuilt list of a frame, given back to the literal or the
-    /// statement it was taken from, as a changed list when a rule replaced
-    /// one of its statements; then [`Walk::advance`]. Cost: one write, and
-    /// for a changed list one read per statement of it.
-    fn give(&mut self, rebuilt: B::L, changed: bool) {
-        let held = self.work.held.last_mut().expect("a frame's statement");
-        let slot = held.next - 1;
-        if slot < held.literals {
-            let header = self.work.literals[(held.first + slot) as usize];
-            if changed {
-                self.js.set_literal_body_adopting(self.a, header, rebuilt);
-            } else {
-                self.js.set_literal_body(self.a, header, rebuilt);
-            }
-        } else if changed {
-            self.js.set_body_adopting(self.a, &mut held.statement, slot - held.literals, rebuilt);
-        } else {
-            self.js.set_body(self.a, &mut held.statement, slot - held.literals, rebuilt);
-        }
-        self.advance();
-    }
-
-    /// The statements a group frame staged become one statement of the
-    /// list below it, as the pass's `S::block` makes one of a rule's
-    /// results: one is itself, none an empty block, more a block over them
-    /// (it keeps its braces on rows, so no later walk splices it). Cost:
-    /// one move per statement.
-    fn close_group(&mut self, marks: Marks) {
-        let start = marks.staged as usize;
-        let len = (self.staged.len() - start) as u32;
-        if len == 1 {
-            return;
-        }
-        let list = self.js.list(self.a, len, self.staged.drain(start..));
-        let block = self.js.explicit_block(self.a, list);
-        self.staged.push(block);
-    }
-}
-
-/// What [`step`] did with the statement it was given.
-pub(crate) enum Outcome<S> {
-    /// The statement is final: it is named and staged. `literals` is the
-    /// mode of the bodies of its function literals, `bodies` that of its
-    /// lists; `written` says a rule wrote it in place of the one given.
-    Final { statement: S, literals: Mode, bodies: Mode, written: bool },
-    /// A rule replaced the statement by what it pushed on the work stack
-    /// (nothing, for a dropped statement).
-    Replaced,
-}
-
 /// Offer `statement`, in a list of `mode`, to the rules F1 to F8. A rule
 /// that applies takes the statement apart and pushes what replaces it on
-/// `work.pending`, the statement to be offered first on top. The
+/// `pending`, the statement to be offered first on top. The
 /// statement is owned ([`JsStmt::own`]) before it is taken apart.
 ///
 /// Cost: one step (`Sealed::seal_offered`); the kind of the statement
@@ -373,9 +60,9 @@ pub(crate) enum Outcome<S> {
 /// assignment the `aux` and the kind of its second operand too); and the
 /// interface functions of the rule that applies, O(1) each but F2 and
 /// F8, which cost one step per element or statement taken out. Nothing
-/// is allocated once `work.pending` has held as many statements.
-pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: Mode, work: &mut Work<B>) -> Outcome<B::S> {
-    work.sealed.seal_offered += 1;
+/// is allocated once `pending` has held as many statements.
+pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: Mode, pending: &mut Vec<Pending<B::S>>, sealed: &mut Sealed) -> Outcome<B::S> {
+    sealed.seal_offered += 1;
     if mode == Mode::Off {
         return Outcome::Final { statement, literals: Mode::Off, bodies: Mode::Off, written: false };
     }
@@ -387,7 +74,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
         // the test is not entered (`StmtKind::Return(expr)`,
         // `ExprKind::Cond(test, consequent, alternate)`).
         (Kind::Return, Some(Kind::Cond)) => {
-            work.sealed.seal_f5 += 1;
+            sealed.seal_f5 += 1;
             let value = take(js, a, statement);
             let (test, yes, no, loc) = conditional(js, a, value);
             let yes = js.return_(a, yes);
@@ -403,22 +90,22 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
         // (`map_statement_children(self, j, block)`), so the heads are
         // sealed with their tests entered.
         (Kind::Return, Some(Kind::Seq)) => {
-            work.sealed.seal_f6 += 1;
+            sealed.seal_f6 += 1;
             let value = take(js, a, statement);
             let (head, rest) = sequence(js, a, value);
             let rest = js.return_(a, rest);
-            work.pending.push(Pending { statement: rest, mode, group: false });
-            part(js, a, head, Mode::Entered, work);
+            pending.push(Pending { statement: rest, mode, group: false });
+            part(js, a, head, Mode::Entered, pending, sealed);
             Outcome::Replaced
         }
         // F1 `Exp(Seq)`: one statement per part, in order, each offered
         // again; a chain is split one operand a step.
         (Kind::Exp, Some(Kind::Seq)) => {
-            work.sealed.seal_f1 += 1;
+            sealed.seal_f1 += 1;
             let value = take(js, a, statement);
             let (first, second) = sequence(js, a, value);
-            part(js, a, second, mode, work);
-            part(js, a, first, mode, work);
+            part(js, a, second, mode, pending, sealed);
+            part(js, a, first, mode, pending, sealed);
             Outcome::Replaced
         }
         // F2 `Exp` of a block literal: one statement per element, in
@@ -427,32 +114,32 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
         // has two elements or more and the list is sealed once (its
         // `S::block` of one statement splices it away).
         (Kind::Exp, Some(Kind::BlockLit)) => {
-            work.sealed.seal_f2 += 1;
+            sealed.seal_f2 += 1;
             let value = take(js, a, statement);
             let elements = js.unpack_rev(a, value);
-            let start = work.pending.len();
+            let start = pending.len();
             for _ in 0..elements {
                 let element = js.pop();
                 let element = strip(js, a, element);
                 if !trivial(js, a, &element) {
-                    work.pending.push(Pending { statement: js.exp(a, element), mode, group: mode == Mode::Seal });
+                    pending.push(Pending { statement: js.exp(a, element), mode, group: mode == Mode::Seal });
                     continue;
                 }
                 js.release(a, element);
                 if elements < 2 || mode == Mode::Entered {
-                    work.sealed.seal_dropped += 1;
+                    sealed.seal_dropped += 1;
                     continue;
                 }
                 let empty = js.list(a, 0, std::iter::empty());
-                work.pending.push(Pending { statement: js.explicit_block(a, empty), mode: Mode::Off, group: false });
+                pending.push(Pending { statement: js.explicit_block(a, empty), mode: Mode::Off, group: false });
             }
-            work.pending[start..].reverse();
+            pending[start..].reverse();
             Outcome::Replaced
         }
         // F4 `Exp(target = Seq)`: the head as a statement, then the
         // assignment of the rest, each offered again.
         (Kind::Exp, Some(Kind::Bin)) if assigns_sequence(js, a, &statement) => {
-            work.sealed.seal_f4 += 1;
+            sealed.seal_f4 += 1;
             let value = take(js, a, statement);
             let operands = js.unpack_rev(a, value);
             debug_assert_eq!(operands, 2, "an assignment has two operands");
@@ -461,8 +148,8 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
             let (head, rest) = sequence(js, a, value);
             let assignment = js.bin_plain(a, crate::js_ir::BinOp::Eq, target, rest);
             let assignment = js.exp(a, assignment);
-            work.pending.push(Pending { statement: assignment, mode, group: false });
-            part(js, a, head, mode, work);
+            pending.push(Pending { statement: assignment, mode, group: false });
+            part(js, a, head, mode, pending, sealed);
             Outcome::Replaced
         }
         // F3 `Exp(Cond)`: an `if`; a branch without effect (the lowering's
@@ -470,14 +157,14 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
         // else-branch is left; the test alone, or nothing, when both go.
         // The test is not entered.
         (Kind::Exp, Some(Kind::Cond)) => {
-            work.sealed.seal_f3 += 1;
+            sealed.seal_f3 += 1;
             let value = take(js, a, statement);
             let (test, yes, no, loc) = conditional(js, a, value);
             let yes = branch(js, a, yes);
             let no = branch(js, a, no);
             let written = match (yes, no) {
                 (None, None) if pure(js, a, &test) => {
-                    work.sealed.seal_dropped += 1;
+                    sealed.seal_dropped += 1;
                     js.release(a, test);
                     return Outcome::Replaced;
                 }
@@ -487,7 +174,7 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
                     // Mapped as a statement when the pass maps the result
                     // again (F6's heads).
                     if mode == Mode::Entered {
-                        work.pending.push(Pending { statement, mode, group: false });
+                        pending.push(Pending { statement, mode, group: false });
                         return Outcome::Replaced;
                     }
                     return Outcome::Final { statement, literals: Mode::Off, bodies: mode, written: true };
@@ -515,13 +202,12 @@ pub(crate) fn step<B: JsStmt>(js: &mut B, a: &mut Pools, statement: B::S, mode: 
         // one is that statement, `j.stmts(block).len() == 1`; the others
         // `Flatten::block_items`).
         (Kind::Block, _) => {
-            work.sealed.seal_f78 += 1;
+            sealed.seal_f78 += 1;
             let mut statement = statement;
             js.own(a, &mut statement);
-            let start = work.pending.len();
-            let pending = &mut work.pending;
+            let start = pending.len();
             js.unblock(a, statement, |inner| pending.push(Pending { statement: inner, mode, group: false }));
-            work.pending[start..].reverse();
+            pending[start..].reverse();
             Outcome::Replaced
         }
         _ => Outcome::Final { statement, literals: mode, bodies: mode, written: false },
@@ -550,23 +236,23 @@ fn trivial<B: Js>(js: &B, a: &Pools, e: &B::E) -> bool {
 /// block as an empty line), so it is pushed as final (`Mode::Off`); where
 /// the pass maps the result again (`Mode::Entered`) that map splices it
 /// away, so it is released. Cost: O(1), one push.
-fn part<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E, mode: Mode, work: &mut Work<B>) {
+fn part<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E, mode: Mode, pending: &mut Vec<Pending<B::S>>, sealed: &mut Sealed) {
     if trivial(js, a, &value) {
         js.release(a, value);
         if mode == Mode::Entered {
-            work.sealed.seal_dropped += 1;
+            sealed.seal_dropped += 1;
             return;
         }
         let empty = js.list(a, 0, std::iter::empty());
         let statement = js.explicit_block(a, empty);
-        work.pending.push(Pending { statement, mode: Mode::Off, group: false });
+        pending.push(Pending { statement, mode: Mode::Off, group: false });
         return;
     }
     // A sequence is the rest of the same split (the pass splits a chain
     // whole); any other part is one the pass makes a statement of.
     let group = mode == Mode::Seal && js.kind(a, B::of(&value)) != Kind::Seq;
     let statement = js.exp(a, value);
-    work.pending.push(Pending { statement, mode, group });
+    pending.push(Pending { statement, mode, group });
 }
 
 /// A branch of an F3 as the statement of the `if`'s list, or nothing for
@@ -662,17 +348,9 @@ fn located<B: JsStmt>(js: &mut B, a: &mut Pools, mut statement: B::S, loc: Optio
 mod tests {
     use super::*;
 
-    /// The size of every type the seal adds, with the statement of rows
-    /// (4 bytes).
+    /// The size of the counters the seal reports.
     #[test]
     fn sizes() {
-        type S = crate::bir::j::rows_stmt::S;
-        assert_eq!(std::mem::size_of::<Mode>(), 1);
-        assert_eq!(std::mem::size_of::<Pending<S>>(), 8);
-        assert_eq!(std::mem::size_of::<Marks>(), 12);
-        assert_eq!(std::mem::size_of::<Outcome<S>>(), 8);
         assert_eq!(std::mem::size_of::<Sealed>(), 88);
-        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 20);
-        assert_eq!(std::mem::size_of::<Held<S>>(), 24);
     }
 }

@@ -364,8 +364,8 @@ fn bound(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: 
 /// each element that is not simple (`simple_element`). Its variables
 /// stand in a block statement beside the declaration, so they are in
 /// the declaration's scope: they cover what the declaration covers. A
-/// live declaration is one the tail-call pass does not find dead:
-/// exported or built at least once (`close::decide`).
+/// live declaration is one the tail-call pass does not find dead: a dead one
+/// is in no list the replay opens (`splice::open_list`).
 ///
 /// Cost: O(1) for a declaration that is not one of a block; otherwise
 /// one step per element (twice for an alias, whose elements are read
@@ -394,11 +394,6 @@ fn element_bindings<B: JsStmt>(js: &B, a: &Pools, globals: &mut Globals, idents:
     let origin = a.vars.j_origin[var.index()];
     let Some(ident) = idents.get(origin.index()) else { return };
     if ident.is_js() {
-        return;
-    }
-    let scope = a.js_scope.as_ref().expect("lowering scope");
-    let exported = scope.facts.get(origin.index()).is_some_and(|facts| facts.state & super::scope::VarFacts::EXPORTED != 0);
-    if !exported && scope.uses[var.index()].built == 0 {
         return;
     }
     let Some(info) = js.info_of(a, value) else { return };

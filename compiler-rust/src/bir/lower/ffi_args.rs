@@ -331,7 +331,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             blocks_full: false,
             dispatch: crate::lambda::SwitchDispatch::Direct,
         });
-        let actions_list = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let actions_list = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
         let switch = self.js.switch(&mut self.arena, arg, actions_list, header, true);
         let body = self.js.list(&mut self.arena, 1, std::iter::once(switch));
         let header = self.arena.function_header(

@@ -1,7 +1,6 @@
 //! JavaScript occurrence counts, maintained by the arena's existing mutation
 //! paths, including normalisation, argument sequencing and statement removal.
 //! These are unweighted JS occurrences, not level-L switch-default use weights.
-use super::js::Pools;
 use crate::bir::{NodeId, VarId};
 
 /// Two counts per variable; indexed by VarId, never by identifier or node.
@@ -32,31 +31,34 @@ pub(crate) struct Site {
     pub(crate) row: u32,
 }
 
-/// What the close of a run reads about one variable besides its counts
-/// (THREE_TREES 11.4, "T4c design"). Dense by VarId. The declaration's node
-/// and the head of the read sites join it with the decisions that use them.
+/// What the splice reads about one variable besides its counts
+/// (THREE_TREES 11.4, "T4g: the splice"). Dense by VarId.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VarFacts {
-    /// The call that is the variable's tail-call site: the last one a
-    /// copied run showed with the variable as callee. `NO_SITE` for none.
-    pub(crate) site: NodeId,
-    /// `EXPORTED`.
+    /// The row of its declaration in the splice's plan, `u32::MAX` without
+    /// one.
+    pub(crate) declaration: u32,
+    /// `EXPORTED`, `WRITTEN`, `TAIL_CALLED`.
     pub(crate) state: u32,
 }
 impl VarFacts {
-    pub(crate) const NO_SITE: NodeId = NodeId(u32::MAX);
     /// The unit exports the variable (written once per export, after the
     /// coercion; read through the variable's origin).
     pub(crate) const EXPORTED: u32 = 1;
+    /// A JavaScript assignment writes the variable, whoever built it
+    /// (`VarFlags::ASSIGNED` says that the source assigns it).
+    pub(crate) const WRITTEN: u32 = 2;
+    /// A `return` that ends a list calls it.
+    pub(crate) const TAIL_CALLED: u32 = 4;
 }
 impl Default for VarFacts {
     fn default() -> Self {
-        Self { site: Self::NO_SITE, state: 0 }
+        Self { declaration: u32::MAX, state: 0 }
     }
 }
 
-/// What step A decides for one declaration where its run is copied: the
-/// status the legacy tail-call pass would give it, read from `built`.
+/// What the seal's walk decides for one declaration where its list closes:
+/// the status the legacy tail-call pass would give it, read from `built`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Decision {
     pub(crate) var: VarId,
@@ -100,14 +102,10 @@ pub(crate) struct Scope {
     pub(crate) import_heads: Vec<u32>,
     /// Dense by VarId.
     pub(crate) facts: Vec<VarFacts>,
-    /// One per declaration of every copied run, last slot first within a run.
+    /// One per declaration, in the order the lists close.
     pub(crate) decisions: Vec<Decision>,
-    /// The work stack of the walk of a returned value that
-    /// `bir::j::norm::simplify_if_head` runs for a `return` it builds on
-    /// rows (`bir::j::rows_stmt::return_calls_of`). Empty between calls;
-    /// deleted with `bir/j/norm.rs` at the flip.
-    pub(crate) spine: Vec<NodeId>,
-    /// Steps of `close::decide` and of the walks of returned values.
+    /// Statements read where a list closes, arguments recorded, and
+    /// decisions and tail calls read after the walk (`splice::Record`).
     pub(crate) close_steps: usize,
     /// Live `JQualified` references per imported module. Dense by ImportId,
     /// grown where a module is first referenced.
@@ -131,9 +129,9 @@ impl Scope {
         self.names.reserve_repeat();
     }
     #[cfg(test)]
-    pub(super) fn capacities(&self) -> [usize; 6] {
+    pub(super) fn capacities(&self) -> [usize; 5] {
         [self.sites.capacity(), self.site_heads.capacity(), self.uses.capacity(),
-         self.facts.capacity(), self.decisions.capacity(), self.spine.capacity()]
+         self.facts.capacity(), self.decisions.capacity()]
     }
 
     /// Allocate zeroed rows once at lowering entry. Cost: O(variables).
@@ -221,14 +219,6 @@ impl Scope {
             row.remaining = row.remaining.checked_sub(1).expect("released uncounted JS use");
         }
     }
-}
-
-/// The visitor of `JsStmt::return_calls`: the call with the id `call` is a
-/// tail-call site of `var`. The id is a key: `VarFacts::site` is compared
-/// with `NO_SITE` and read by nothing else. The last call given for a
-/// variable stands. Cost: one write.
-pub(crate) fn tail_call(bir: &mut Pools, var: VarId, call: u32) {
-    bir.js_scope.as_mut().expect("lowering scope").facts[var.index()].site = NodeId(call);
 }
 
 #[cfg(test)]

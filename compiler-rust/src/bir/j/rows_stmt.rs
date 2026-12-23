@@ -60,7 +60,10 @@
 //! | `take_block_stmt` | T6x-e | that entry, `Bir::detach`ed: the parent link is cleared and the entry stays in the list, so the indexes after it stay; one step |
 //! | `substitute` | T6x-e | a walk of the statement's subtree on `Rows::work`: a `Var` of exactly `var` is `Bir::replace`d by what `make` gives and not entered, any other node has its children pushed; it stops at `uses` replacements; one step per node popped |
 //! | `alias_at` | T6x-e | the `var` of the `Var` that is the `value` of the `SDecl` `id`; `None` otherwise |
-//! | `return_calls` | T6r | `return_calls_of` of the `value` of the `SReturn` that is entry `index` of the pool list, on `Rows::work`: a `JCond` pushes its else-branch and its then-branch, a `JSeq` is followed to its `second`, a `JCall` of a `Var` that is a site is given to `visit` with its row id |
+//! | `take_initialiser` | T4g | the `value` of the `SDecl`, `Bir::detach`ed, and the row written again without one |
+//! | `declaration_value` | T4g | the value detached, the `SDecl` released, `SExp` of it with `plain::copy_cold` |
+//! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
+//! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
 //! | `binder` | T6r | the `var` of `SDecl`, `SRest`, `SForRange`, `SForOf` and `SForAwaitOf`; the `exception` of `STry`; `None` otherwise |
 //! | `status` | T6r | of an `SDecl` or an `SRest`: the bits of `aux` above the two of the `LetKind`, bit 15 apart (an `SRest` keeps it for its descriptor); a panic for any other |
 //! | `range_of` | T6r | of an `SForRange` its `var`, of an `SForRangeExisting` the `var` of its `variable` when that is a `Var`; with `rows::kind_of` of the operation of the part before the body (the bound); `None` for any other statement |
@@ -87,8 +90,9 @@
 //! runs count what they release and take). A reader counts nothing.
 use super::rows::{E, Rows, kind_of};
 use super::{norm, plain};
-use crate::bir::lower::js::Pools;
+use crate::bir::lower::js::{Js, Pools};
 use crate::bir::lower::js_stmt::{Below, IfHead, JsStmt, Range, Runs};
+use crate::bir::lower::splice::{Argument, Substitution, truth};
 use crate::bir::{FuncId, ListId, NodeFlags, NodeId, StrId, SwitchId, VarId, View};
 use crate::lambda::LamLoc;
 use crate::emit::row::{Kind, flag};
@@ -399,17 +403,6 @@ impl JsStmt for Rows {
             _ => None,
         }
     }
-    fn return_calls(
-        &mut self,
-        a: &mut Pools,
-        list: ListId,
-        index: u32,
-        last: bool,
-        visit: impl FnMut(&mut Pools, VarId, u32),
-    ) -> u32 {
-        let View::SReturn { value } = a.view(a.lists.get(list)[index as usize]) else { panic!("not a return statement") };
-        return_calls_of(a, &mut self.work, value, last, visit)
-    }
     #[inline]
     fn binder(&self, a: &Pools, s: &S) -> Option<VarId> {
         match a.view(s.0) {
@@ -579,6 +572,80 @@ impl JsStmt for Rows {
         Self::write_block(a, block, body);
         self.steps += 1 + u64::from(a.adopt_block_list(block));
     }
+    fn take_initialiser(&mut self, a: &mut Pools, s: &mut S) -> Option<E> {
+        let View::SDecl { var, value } = a.view(s.0) else { panic!("not a declaration") };
+        self.steps += 1;
+        let value = value?;
+        a.detach(value);
+        a.without_initialiser(s.0, var);
+        Some(E(value))
+    }
+    fn declaration_value(&mut self, a: &mut Pools, s: S) -> S {
+        let View::SDecl { value: Some(value), .. } = a.view(s.0) else { panic!("not a declaration with a value") };
+        self.steps += 1;
+        a.detach(value);
+        let statement = a.new_node(View::SExp { value }, 0);
+        plain::copy_cold(a, s.0, statement);
+        a.release(s.0);
+        S(statement)
+    }
+    fn take_function(&mut self, a: &mut Pools, header: FuncId) -> ListId {
+        let block = Self::literal_block(a, header);
+        let list = a.node(block).block_list_id().expect("the body of a function literal is a block");
+        let count = a.lists.get(list).len();
+        self.steps += 1 + count as u64;
+        for at in 0..count {
+            let statement = a.lists.get(list)[at];
+            a.detach(statement);
+        }
+        let empty = a.lists.push(&[]);
+        Self::write_block(a, block, empty);
+        a.unbind_parameters(header);
+        list
+    }
+    fn substitute_parameters(&mut self, a: &mut Pools, s: &mut S, substitution: &Substitution<E>) {
+        let mut work = std::mem::take(&mut self.work);
+        debug_assert!(work.is_empty());
+        let view = a.view(s.0);
+        for at in 0..view.child_count() {
+            let child = view.child_at(at);
+            if !is_statement(a.node(child).op()) {
+                work.push(child);
+            }
+        }
+        while let Some(node) = work.pop() {
+            self.steps += 1;
+            match a.view(node) {
+                View::Var { var } => match substitution.of(var) {
+                    None | Some(Argument::Bound) => {}
+                    Some(&Argument::Var(var)) => {
+                        // The site stays in the function it was built in.
+                        let row = a.site_row(node);
+                        let renamed = self.leaf(a, View::Var { var }, a.node(node).aux());
+                        plain::copy_cold(a, node, renamed.0);
+                        a.set_site_row(renamed.0, row);
+                        a.replace_local(node, renamed.0);
+                    }
+                    Some(Argument::Constant(constant)) => {
+                        let mut copy = self.copy_leaf(a, constant.0);
+                        self.copy_cold(a, constant.0, &mut copy);
+                        a.replace_local(node, copy.0);
+                    }
+                },
+                View::JCond { condition, then_, else_ } if let Some(truth) = truth(self, a, condition, substitution) => {
+                    a.replace_local(node, if truth { then_ } else { else_ });
+                    work.push(node);
+                }
+                View::JNot { .. } if let Some(truth) = truth(self, a, node, substitution) => {
+                    let literal = self.boolean(a, truth);
+                    a.replace_local(node, literal.0);
+                }
+                View::JFun { .. } => {}
+                view => view.children_into(&mut work),
+            }
+        }
+        self.work = work;
+    }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);
         debug_assert!(work.is_empty());
@@ -712,51 +779,6 @@ impl<R: Runs<Rows>> norm::IfLists for RunLists<'_, R> {
     #[inline]
     fn take(&mut self, b: &mut Pools, run: R::Run) -> ListId {
         self.runs.take(self.rows, b, run)
-    }
-}
-
-/// [`JsStmt::return_calls`] of the returned value `value`, a row, over the
-/// work stack `work`, above what it holds: the body of the function on
-/// rows, apart so that `norm::simplify_if_head`, which builds a `return`
-/// that passes no close of a list, runs the same walk until the flip
-/// deletes it. A sequence at the top is followed to its last operand in a
-/// loop and keeps `last`; from the first conditional on every pending node
-/// is a branch, so the stack holds rows alone. Returns the nodes read. One
-/// read per conditional, per sequence and per node they end in; nothing is
-/// allocated once the stack has the depth of the nested conditionals.
-pub(crate) fn return_calls_of(
-    a: &mut Pools,
-    work: &mut Vec<NodeId>,
-    value: NodeId,
-    last: bool,
-    mut visit: impl FnMut(&mut Pools, VarId, u32),
-) -> u32 {
-    let base = work.len();
-    let mut read = 0;
-    let (mut node, mut site) = (value, last);
-    loop {
-        read += 1;
-        match a.view(node) {
-            View::JCond { then_, else_, .. } => {
-                work.push(else_);
-                work.push(then_);
-            }
-            View::JSeq { second, .. } => {
-                node = second;
-                continue;
-            }
-            View::JCall { callee, .. } if site => {
-                if let View::Var { var } = a.view(callee) {
-                    visit(a, var, node.0);
-                }
-            }
-            _ => {}
-        }
-        if work.len() == base {
-            return read;
-        }
-        node = work.pop().expect("a pending branch");
-        site = true;
     }
 }
 

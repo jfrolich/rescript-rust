@@ -20,11 +20,13 @@ pub(super) fn lower(
     cross_module_inline: bool,
     check_div_by_zero: bool,
     jsx_preserve: bool,
+    keep_unsealed: bool,
 ) -> Result<Lowered, Unsupported> {
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
     state.direct = direct;
+    state.keep_unsealed = keep_unsealed;
     state.resolver = resolver;
     state.cross_module_inline = cross_module_inline;
     state.check_div_by_zero = check_div_by_zero;
@@ -126,24 +128,23 @@ mod tests {
     // takes apart grows nothing (THREE_TREES 11.4, "T6u: the seal",
     // decision 14). T4g: the seal is a walk of its own before the replay,
     // so its stacks of open lists and held statements are allocated too,
-    // and the free lists are allocated once a unit has a function: the
-    // same in the first two units, one and two more where lists nest
-    // (11.4, "T4g: the splice").
+    // the free lists once a unit has a function, and the splice's tables of
+    // declarations and entries (11.4, "T4g: the splice"): two more each.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 86);
+        assert_unit_allocation_count("conditionals", 88);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 105);
+        assert_unit_allocation_count("switches", 107);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 86);
+        assert_unit_allocation_count("applications", 88);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 158);
+        assert_unit_allocation_count("untagged", 160);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,
@@ -348,7 +349,7 @@ mod tests {
         let body = source.seq_raw(head, tail);
         let root = source.let_(LetKind::Strict, id, value, body);
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap();
-        let from_unit = lower(input, None, false, None, false, true, false).unwrap();
+        let from_unit = lower(input, None, false, None, false, true, false, false).unwrap();
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);

@@ -32,7 +32,9 @@
 //! names are not printed yet.
 use super::js::{Found, Js, JsxHead, Pools};
 use super::js_stmt::{Below, JsStmt};
-use super::seal;
+use super::seal::Sealed;
+use super::splice::{self, Plan};
+use super::walk::Stacks;
 use crate::bir::{Bir, FuncId, ImportId, NodeId, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::emit::{Printed, Subject, Tables};
@@ -98,6 +100,9 @@ impl ScopeRow {
     /// first parameter of a method is named only when it is read
     /// (naming.rs `analyze_fun`, `method_this`).
     pub(crate) const FIRST_READ: u32 = 2;
+    /// The function was spliced: its statements stand in the function of
+    /// `parent`, and what is bound in it is bound there.
+    pub(crate) const MERGED: u32 = 4;
 }
 
 /// An entry that is free in some row: its rows are
@@ -227,6 +232,39 @@ impl Log {
         ScopeId(self.homes[var.index()])
     }
 
+    /// Give `var` the home `home`. O(1).
+    pub(crate) fn set_home(&mut self, var: VarId, home: ScopeId) {
+        self.homes[var.index()] = home.0;
+    }
+
+    /// The function of `row` is spliced into that of `into`. O(1).
+    pub(crate) fn merge(&mut self, row: ScopeId, into: ScopeId) {
+        let row = &mut self.rows[row.0 as usize];
+        (row.parent, row.flags) = (into.0, row.flags | ScopeRow::MERGED);
+    }
+
+    /// Whether the function of `row` is still there; the program is. O(1).
+    pub(crate) fn is_live(&self, bir: &Bir, row: ScopeId) -> bool {
+        row == ScopeId::PROGRAM || bir.func_owners[self.rows[row.0 as usize].function.index()].is_some()
+    }
+
+    /// The row of the function the statements of `row` stand in. Shortens
+    /// the path over the spliced functions, so all calls together cost one
+    /// step per row besides O(1) each.
+    fn resolve(&mut self, row: u32) -> u32 {
+        let merged = |log: &Self, at: u32| log.rows.get(at as usize).is_some_and(|row| row.flags & ScopeRow::MERGED != 0);
+        let mut last = row;
+        while merged(self, last) {
+            self.steps += 1;
+            last = self.rows[last as usize].parent;
+        }
+        let mut at = row;
+        while at != last {
+            at = std::mem::replace(&mut self.rows[at as usize].parent, last);
+        }
+        last
+    }
+
     /// The free list of a closed scope: sorted by `Ident`'s order (stamp,
     /// then name; an import by its module identifier), one entry per
     /// identifier.
@@ -326,6 +364,11 @@ impl Log {
     /// put in. Cost: one step per site and one per row the entry is put in,
     /// and `unprinted` per live site in a unit that preserves JSX.
     fn climb<B: Js>(&mut self, js: &B, bir: &Bir, entry: FreeRef, mut head: u32, home: u32) {
+        if head == 0 {
+            return;
+        }
+        let bound = home;
+        let home = self.resolve(home);
         let sites = &bir.js_scope.as_ref().expect("lowering scope").sites;
         let start = index(self.free_rows.len());
         let mut read = false;
@@ -337,12 +380,12 @@ impl Log {
                 continue;
             }
             read = true;
-            let mut row = site.row;
+            let mut row = self.resolve(site.row);
             while row != home && row != ScopeId::PROGRAM.0 && self.seen[row as usize] != entry.0 {
                 self.steps += 1;
                 self.seen[row as usize] = entry.0;
                 self.free_rows.push(row);
-                row = self.rows[row as usize].parent;
+                row = self.resolve(self.rows[row as usize].parent);
             }
         }
         let end = index(self.free_rows.len());
@@ -351,7 +394,7 @@ impl Log {
         }
         if read
             && let Some(var) = entry.as_var()
-            && let Some(row) = self.rows.get_mut(home as usize)
+            && let Some(row) = self.rows.get_mut(bound as usize)
             && row.flags & ScopeRow::CLOSED != 0
             && !bir.function(row.function).params.is_empty()
             && bir.function_parameter(row.function, 0) == var
@@ -609,6 +652,8 @@ struct Frame<L> {
     leave: u32,
     /// Where the frame's statements start in `Scratch::staged`.
     staged: u32,
+    /// The splice changed the list (`splice::open_list`).
+    changed: bool,
 }
 
 /// A statement taken out of its list whose function literals and lists
@@ -672,8 +717,11 @@ impl<B: JsStmt> Default for Scratch<B> {
 pub(crate) struct Storage<B: JsStmt> {
     pub(crate) tables: Tables,
     pub(crate) scratch: Scratch<B>,
-    /// The storage of the seal's walk (`seal::run`), sized with the rest.
-    pub(crate) seal: seal::Work<B>,
+    /// The stacks of the walks before the replay (`walk::run`).
+    pub(crate) walk: Stacks<B>,
+    /// The splice of the unit, and what the seal did.
+    pub(crate) plan: Plan<B>,
+    pub(crate) sealed: Sealed,
     /// The imports the program names, in the order of the module list.
     pub(crate) imports: Vec<ImportId>,
     /// The reservations of export coercion as subjects, pushed where the
@@ -684,7 +732,7 @@ pub(crate) struct Storage<B: JsStmt> {
 impl<B: JsStmt> Default for Storage<B> {
     /// Empty tables and vectors. Cost: O(1), no allocation.
     fn default() -> Self {
-        Self { tables: Tables::default(), scratch: Scratch::default(), seal: seal::Work::default(), imports: Vec::new(), reservations: Vec::new() }
+        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), imports: Vec::new(), reservations: Vec::new() }
     }
 }
 impl<B: JsStmt> Storage<B> {
@@ -716,20 +764,20 @@ impl<B: JsStmt> Storage<B> {
         self.tables.size(slots, log.free.len() + rows + slots, rows);
     }
 
-    /// Size the storage of the seal, before `seal::run`: one staged and one
+    /// Size the storage of the seal, before `splice::seal`: one staged and one
     /// pending statement per node, one literal per row. Cost: O(1).
     pub(crate) fn reserve_seal(&mut self, bir: &Bir) {
         let rows = bir.js_scope.as_ref().expect("lowering scope").names.rows.len();
-        let (staged, seal) = (&mut self.scratch.staged, &mut self.seal);
+        let (staged, walk) = (&mut self.scratch.staged, &mut self.walk);
         staged.reserve_exact(bir.nodes.len().saturating_sub(staged.len()));
-        seal.pending.reserve_exact(bir.nodes.len().saturating_sub(seal.pending.len()));
-        seal.literals.reserve_exact((rows - 1).saturating_sub(seal.literals.len()));
+        walk.pending.reserve_exact(bir.nodes.len().saturating_sub(walk.pending.len()));
+        walk.literals.reserve_exact((rows - 1).saturating_sub(walk.literals.len()));
     }
 
     /// What the seal did in the last unit. Cost: O(1), a copy of 88
     /// bytes.
-    pub(crate) fn sealed(&self) -> seal::Sealed {
-        self.seal.sealed
+    pub(crate) fn sealed(&self) -> Sealed {
+        self.sealed
     }
 }
 
@@ -832,7 +880,7 @@ pub(crate) fn replay<B: JsStmt>(
     root: &mut B::S,
     idents: &[crate::ident::Ident],
     program: &Program<'_>,
-    (tables, scratch): (&mut Tables, &mut Scratch<B>),
+    (tables, scratch, plan): (&mut Tables, &mut Scratch<B>, &mut Plan<B>),
     printed: &mut Printed,
 ) -> Replayed {
     let log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
@@ -854,7 +902,7 @@ pub(crate) fn replay<B: JsStmt>(
     // A row whose literal was released is not one of them. One read a row.
     let mut unfound = 0;
     for (row, info) in log.rows.iter().enumerate().skip(1) {
-        if info.flags & ScopeRow::CLOSED != 0
+        if info.flags & (ScopeRow::CLOSED | ScopeRow::MERGED) == ScopeRow::CLOSED
             && log.scope(info.function) == Some(ScopeId(row as u32))
             && bir.func_owners.get(info.function.index()).copied().flatten().is_some()
         {
@@ -878,6 +926,7 @@ pub(crate) fn replay<B: JsStmt>(
         globals: &mut globals,
         tables,
         scratch,
+        plan,
         printed,
         want,
         unfound,
@@ -939,6 +988,8 @@ struct Replay<'a, 'b, B: JsStmt> {
     globals: &'b mut super::globals::Globals,
     tables: &'b mut Tables,
     scratch: &'b mut Scratch<B>,
+    /// The splice, whose statements are put in the lists as they open.
+    plan: &'b mut Plan<B>,
     printed: &'b mut Printed,
     /// What the descent of a statement is asked for: `flag::HAS_FUN` while
     /// a literal with a closed row is still to be found, `flag::HAS_GLOBAL`
@@ -968,7 +1019,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.staged.clear();
         self.scratch.literals.clear();
         let list = self.js.body(self.bir, root, 0);
-        self.open(list, ScopeId::NONE.0);
+        let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
+        self.open(list, changed, ScopeId::NONE.0);
         if self.globals.active {
             self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
         }
@@ -996,18 +1048,22 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let Replay { js, bir, scratch, .. } = &mut *self;
             let rebuilt = js.list(bir, len, scratch.staged.drain(start..));
             if self.scratch.frames.is_empty() {
-                self.js.set_body(self.bir, root, 0, rebuilt);
+                if frame.changed {
+                    self.js.set_body_adopting(self.bir, root, 0, rebuilt);
+                } else {
+                    self.js.set_body(self.bir, root, 0, rebuilt);
+                }
                 return;
             }
-            self.give(rebuilt);
+            self.give(rebuilt, frame.changed);
         }
     }
 
     /// Open the frame of `list`; in an active unit the bindings entered
     /// from here on are the list's, left when the frame is done. Cost:
     /// O(1), one push, two in an active unit.
-    fn open(&mut self, list: B::L, leave: u32) {
-        self.scratch.frames.push(Frame { list, at: 0, leave, staged: index(self.scratch.staged.len()) });
+    fn open(&mut self, list: B::L, changed: bool, leave: u32) {
+        self.scratch.frames.push(Frame { list, at: 0, leave, staged: index(self.scratch.staged.len()), changed });
         if self.globals.active {
             self.globals.open();
         }
@@ -1023,13 +1079,19 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// from: a literal's body or one of its lists. Then the statement's
     /// next literal or list is opened (`advance`). Cost: O(1), one write,
     /// then `advance`.
-    fn give(&mut self, rebuilt: B::L) {
+    fn give(&mut self, rebuilt: B::L, changed: bool) {
         let held = self.scratch.held.last_mut().expect("a frame's statement");
         let slot = held.next - 1;
         if slot < held.literals {
             let entry = self.scratch.literals[(held.first + slot) as usize];
             let header = self.header(entry);
-            self.js.set_literal_body(self.bir, header, rebuilt);
+            if changed {
+                self.js.set_literal_body_adopting(self.bir, header, rebuilt);
+            } else {
+                self.js.set_literal_body(self.bir, header, rebuilt);
+            }
+        } else if changed {
+            self.js.set_body_adopting(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         } else {
             self.js.set_body(self.bir, &mut held.statement, slot - held.literals, rebuilt);
         }
@@ -1066,7 +1128,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
                 let list = self.js.body(self.bir, &mut held.statement, body);
-                self.open(list, ScopeId::NONE.0);
+                let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
+                self.open(list, changed, ScopeId::NONE.0);
                 if self.globals.active {
                     // A catch variable covers its handler. The
                     // declarations of a list cover it; those of a block
@@ -1275,6 +1338,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             && self.declaration(statement) == Declaration::Binding)
             .then(|| self.js.binder(self.bir, statement).expect("a declaration binds"));
         let list = self.js.literal_body(self.bir, header);
+        let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
         let eta = eta_shape(&*self.js, self.bir, header, list);
         if eta && let Some(binder) = binder {
             self.name(binder);
@@ -1310,7 +1374,11 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 let referenced = scope.uses.get(param.index()).is_some_and(|uses| uses.remaining > 0);
                 self.eta_parameters += usize::from(referenced && self.subject(param).is_some_and(|s| s.stamp != 0));
             }
-            self.js.set_literal_body(self.bir, header, list);
+            if changed {
+                self.js.set_literal_body_adopting(self.bir, header, list);
+            } else {
+                self.js.set_literal_body(self.bir, header, list);
+            }
             return self.unnamed_literal(header);
         }
         let function = self.bir.function(info.function);
@@ -1321,7 +1389,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             self.name(self.bir.function_parameter(info.function, i));
         }
-        self.open(list, row);
+        self.open(list, changed, row);
         if self.globals.active {
             self.enter_function(header, list);
         }
@@ -1339,7 +1407,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             return false;
         }
         let list = self.js.literal_body(self.bir, header);
-        self.open(list, QUIET);
+        let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
+        self.open(list, changed, QUIET);
         self.quiet += 1;
         self.enter_function(header, list);
         true
@@ -1368,9 +1437,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         for case in 0..cases {
             let held = self.scratch.held.last_mut().expect("a held switch");
             let list = self.js.body(self.bir, &mut held.statement, case);
+            let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
             self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
             let held = self.scratch.held.last_mut().expect("a held switch");
-            self.js.set_body(self.bir, &mut held.statement, case, list);
+            if changed {
+                self.js.set_body_adopting(self.bir, &mut held.statement, case, list);
+            } else {
+                self.js.set_body(self.bir, &mut held.statement, case, list);
+            }
         }
     }
 
@@ -1479,7 +1553,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FreeRef>(), 4);
         assert_eq!(std::mem::size_of::<ScopeRow>(), 16);
         assert_eq!(std::mem::size_of::<Entry>(), 12);
-        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 16);
+        assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 20);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
@@ -1541,7 +1615,19 @@ mod tests {
         printed: &mut Printed,
     ) -> Replayed {
         settle(js, bir, idents);
-        super::replay(js, bir, root, idents, program, storage, printed)
+        // Nothing is dead or spliced in a default plan.
+        super::replay(js, bir, root, idents, program, (storage.0, storage.1, &mut Plan::default()), printed)
+    }
+
+    /// The seal and the splice of the unit `root`, but for what the replay
+    /// puts in the lists.
+    fn splice(b: &mut Bir, root: NodeId) -> (Plan<Rows>, Sealed) {
+        let (mut js, mut plan, mut sealed) = (Rows::default(), Plan::default(), Sealed::default());
+        let (mut stacks, mut staged) = (Stacks::default(), Vec::new());
+        super::splice::seal(&mut js, b, &mut Rows::stmt_from_node(root), &mut plan, &mut sealed, (&mut stacks, &mut staged));
+        plan.decide(b);
+        super::splice::substitute(&mut js, b, &mut plan, (&mut stacks, &mut staged));
+        (plan, sealed)
     }
 
     /// A lowering arena under construction and its identifier table. The
@@ -1701,7 +1787,7 @@ mod tests {
         /// sealed by its walk (`seal::run`), then replayed.
         /// The two texts are equal, and the sealed tree validates. Returns
         /// the text, what the seal did and what the replay did.
-        fn sealed(mut self, statements: &[NodeId]) -> (String, seal::Sealed, Replayed) {
+        fn sealed(mut self, statements: &[NodeId]) -> (String, Sealed, Replayed) {
             use crate::bir::bridge_j::{Imported, export_js};
             let root = self.block(statements);
             self.b.finish_bulk(root);
@@ -1712,6 +1798,7 @@ mod tests {
                 let mut js = export_js(imported).expect("the tree exports");
                 if flatten {
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(js);
+                    js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default());
                 }
                 let text = crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false);
                 let js = crate::lambda::lam_compile::LambdaCompiler::new().bir_passes_oracle(js);
@@ -1721,11 +1808,10 @@ mod tests {
             let expected = print(&imported, true);
             let Imported { arena: mut b, idents, .. } = imported;
             let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
-            let mut work = seal::Work::default();
-            seal::run(&mut Rows::default(), &mut b, &mut Rows::stmt_from_node(root), &mut work, &mut Vec::new());
-            let replayed = replay(&mut Rows::default(), &mut b, &mut Rows::stmt_from_node(root), &idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut Printed::default());
+            let (mut plan, sealed) = splice(&mut b, root);
+            settle(&Rows::default(), &mut b, &idents);
+            let replayed = super::replay(&mut Rows::default(), &mut b, &mut Rows::stmt_from_node(root), &idents, &program, (&mut Tables::default(), &mut Scratch::default(), &mut plan), &mut Printed::default());
             b.validate(Some(root)).expect("the sealed tree is whole");
-            let sealed = work.sealed;
             let actual = print(&Imported::from_lowering(b, root, idents), false);
             assert_eq!(actual.0, expected.0, "the seal against the flatten pass");
             assert_eq!(actual.1, expected.1, "the seal against the flatten pass, after the passes that follow it");
@@ -1736,16 +1822,16 @@ mod tests {
         /// recursive export and flatten pass of the backend in use): the
         /// sealed tree validates. Returns the statements of the root list
         /// after the walk, what the seal did and what the replay did.
-        fn sealed_deep(mut self, statements: &[NodeId]) -> (usize, seal::Sealed, Replayed) {
+        fn sealed_deep(mut self, statements: &[NodeId]) -> (usize, Sealed, Replayed) {
             let root = self.block(statements);
             self.b.finish_bulk(root);
             let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
-            let mut work = seal::Work::default();
-            seal::run(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &mut work, &mut Vec::new());
-            let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut Printed::default());
+            let (mut plan, sealed) = splice(&mut self.b, root);
+            settle(&Rows::default(), &mut self.b, &self.idents);
+            let replayed = super::replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default(), &mut plan), &mut Printed::default());
             self.b.validate(Some(root)).expect("the sealed tree is whole");
             let View::SBlock { statements } = self.b.view(root) else { panic!("the root list") };
-            (statements.len(), work.sealed, replayed)
+            (statements.len(), sealed, replayed)
         }
         /// `let var = [reads]`.
         fn declare_read(&mut self, var: VarId, reads: &[VarId]) -> NodeId {
@@ -3003,7 +3089,7 @@ mod tests {
 
     /// One form sealed (`Unit::sealed`: the text is the flatten pass's):
     /// the statements printed, and what the seal did.
-    fn seal_of(build: impl FnOnce(&mut Unit) -> Vec<NodeId>) -> (String, seal::Sealed) {
+    fn seal_of(build: impl FnOnce(&mut Unit) -> Vec<NodeId>) -> (String, Sealed) {
         let mut u = Unit::new();
         let statements = build(&mut u);
         let (text, sealed, replayed) = u.sealed(&statements);
@@ -3015,7 +3101,7 @@ mod tests {
     /// What the seal did, in the order `(offered, [F1, F2, F3, F4, F5, F6,
     /// F7 and F8], dropped, groups)`; no form but the one that says so
     /// drops a function literal.
-    fn did(sealed: seal::Sealed) -> (usize, [usize; 7], usize, usize) {
+    fn did(sealed: Sealed) -> (usize, [usize; 7], usize, usize) {
         let s = sealed;
         (s.seal_offered, [s.seal_f1, s.seal_f2, s.seal_f3, s.seal_f4, s.seal_f5, s.seal_f6, s.seal_f78], s.seal_dropped, s.seal_groups)
     }
@@ -3246,9 +3332,12 @@ mod tests {
         let (function, scope) = u.function(outer, &[statement]);
         assert_eq!(u.free(scope).len(), 3);
         let declare = u.declare(big, function);
-        let (text, sealed, replayed) = u.sealed(&[dy, dc, df, declare]);
+        // `F` and `y` are read after it, or both would be dead.
+        let read = u.read(&[big, y]);
+        let read = u.effect(read);
+        let (text, sealed, replayed) = u.sealed(&[dy, dc, df, declare, read]);
         assert!(text.contains("function F() {\n  if (!c) {\n    f();\n  }\n}\n"), "{text}");
-        assert_eq!(did(sealed), (6, [0, 0, 1, 0, 0, 0, 0], 0, 0));
+        assert_eq!(did(sealed), (7, [0, 0, 1, 0, 0, 0, 0], 0, 0));
         // The counter check mode reports for the form.
         assert_eq!(sealed.seal_dropped_literals, 1);
         // One row read (that of `F`), its two free entries and its
@@ -3397,7 +3486,7 @@ mod tests {
                 let statement = if form == 1 { u.ret(value) } else { u.effect(value) };
                 let root = u.block(&[statement]);
                 u.b.finish_bulk(root);
-                seal::run(&mut Rows::default(), &mut u.b, &mut Rows::stmt_from_node(root), &mut seal::Work::default(), &mut Vec::new());
+                splice(&mut u.b, root);
                 u.b.validate(Some(root)).expect("the sealed tree is whole");
                 let View::SBlock { statements } = u.b.view(root) else { panic!("the root list") };
                 let written = statements[0];

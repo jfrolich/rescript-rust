@@ -448,7 +448,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
         }
         assert_eq!(slot, plan.len as usize);
-        let actions = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
         let header = self.arena.switch_record(crate::bir::SwitchRecord {
             constants: plan.len, keys, clauses, has_default: false, consts_full: false,
             blocks_full: false, dispatch: crate::lambda::SwitchDispatch::Direct,

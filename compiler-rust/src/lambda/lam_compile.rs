@@ -682,7 +682,7 @@ impl LambdaCompiler {
     /// whose statements the seal flattened (`bir/lower/seal.rs`).
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_flattened_output(deps, &AHashSet::new(), ExternalShadow::Pass)
+        self.finish_spliced_output(deps, &AHashSet::new(), ExternalShadow::Pass)
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -894,21 +894,26 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
-            // C:828: the flatten pass of the backend in use. The gate's
-            // `before` is its program after that pass: the lowering's
-            // program is flattened where its statements are sealed
-            // (`bir/lower/seal.rs`).
+            // C:828: the flatten pass of the backend in use, then its
+            // tail-call pass. The gate's `before` is its program after
+            // both: the lowering seals and splices its lists itself
+            // (`bir/lower/seal.rs`, `bir/lower/splice.rs`).
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
             };
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
+                apply_js_tailcall_inline_pass(deps, &self.assignable)
+            };
             let before = if CHECK { Some(deps.clone()) } else { None };
-            let deps = self.finish_flattened_output(deps, &possible_required_modules, ExternalShadow::Pass);
+            let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
+                    let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
                     let mut new_before = coerced_program(j, block, exports, reservations, shadow_side_effect);
                     // THREE_TREES 11.4, "T5 part B as redesigned" (d): the
                     // naming log's names against the pass on the same
@@ -932,16 +937,14 @@ impl LambdaCompiler {
                     // the new side writes them and runs no external-shadow
                     // pass. "T6u: the seal": its statements are flattened
                     // by the seal, and it runs no flatten pass.
-                    let mut flattened = new_before.clone();
-                    crate::bir::bridge_j::qualify(&mut flattened, &qualified);
-                    // "T4c design": the lowering's step A against the
-                    // tail-call pass on the program that pass receives.
-                    // Counted in the report; the pass decides.
-                    let reclosed = stats.decisions.decision_reclosed;
-                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &flattened.program);
-                    stats.decisions.decision_reclosed = reclosed;
-                    let new_after = self.finish_flattened_output(
-                        flattened,
+                    let mut spliced = new_before.clone();
+                    crate::bir::bridge_j::qualify(&mut spliced, &qualified);
+                    // The decisions of the splice against those of the
+                    // tail-call pass on the program that pass would
+                    // receive. Counted in the report.
+                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
+                    let new_after = self.finish_spliced_output(
+                        spliced,
                         &possible_required_modules,
                         ExternalShadow::Decided,
                     );
@@ -1039,16 +1042,12 @@ impl LambdaCompiler {
     /// The passes after the flatten step, and the dependency tail. The new
     /// side of the gate enters here with `ExternalShadow::Decided`: its
     /// references to shadowed globals were decided by the lowering.
-    fn finish_flattened_output(
+    fn finish_spliced_output(
         &mut self,
         mut deps: DepsProgram,
         possible_required_modules: &AHashSet<ModuleId>,
         external_shadow: ExternalShadow,
     ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
-            apply_js_tailcall_inline_pass(deps, &self.assignable)
-        };
         deps = {
             let _phase = info_span!("compiler.js_pass_record_rest").entered();
             apply_js_record_rest_pass(deps)
