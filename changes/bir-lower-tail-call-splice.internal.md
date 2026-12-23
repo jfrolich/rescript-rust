@@ -1,0 +1,1 @@
+- Splice a function at its single tail call in the new backend lowering, so the new side of check mode no longer runs the tail-call inlining pass.

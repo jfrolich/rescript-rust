@@ -356,6 +356,12 @@ pub trait Js {
     /// of its cold data ([`Js::copy_cold`] gives that). O(1). Panics when
     /// `r` has an operand.
     fn copy_leaf(&mut self, a: &mut Pools, r: Self::Ref<'_>) -> Self::E;
+    /// [`Js::copy_leaf`] of operand `index` of `r`, with its cold data
+    /// ([`Js::copy_cold`]): a reference to an operand borrows the pools and
+    /// cannot be given to `copy_leaf`. O(1), one step. Panics when the
+    /// operand has operands. (THREE_TREES 11.4, "T4g: the splice":
+    /// `splice.rs`, a constant argument of a tail call.)
+    fn copy_operand(&mut self, a: &mut Pools, r: Self::Ref<'_>, index: u32) -> Self::E;
     /// A copy of a chain of member reads: of the reads from `r` down to
     /// the first node that is not one (a `Dot` of any position, a tag read
     /// too) and of that node, which is a leaf. It is [`Js::copy_leaf`] of

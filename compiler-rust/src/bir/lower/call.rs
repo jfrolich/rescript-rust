@@ -442,9 +442,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     Default::default(),
                     crate::lambda::LamLoc::NONE,
                 );
-                let eta = super::names::eta_shape(&self.js, &self.arena, header, body);
                 let function = self.js.function(&mut self.arena, header, body);
-                super::names::close(&self.js, &mut self.arena, &self.idents, header, eta);
+                super::names::close(&mut self.arena, header);
                 return function;
             } else {
                 return self.call_values(callee, args, crate::js_ir::CallInfo::default());

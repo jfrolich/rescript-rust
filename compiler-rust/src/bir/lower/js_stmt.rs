@@ -168,8 +168,8 @@ pub trait JsStmt: Js {
     /// position, and no other statement of the list is read. Counts no
     /// step (a reader); allocates nothing. Panics when `index` is not
     /// below [`JsStmt::len`], and where a statement can be absent (the
-    /// builder) when it was taken out before. (T6x-b3b: `close::decide`,
-    /// which reads each declaration and each `return` of a list between
+    /// builder) when it was taken out before. (`splice::open_list`,
+    /// which reads each declaration and the last `return` of a list between
     /// the list's making and the constructor that consumes it.)
     fn with_stmt_at<R>(&self, a: &Pools, list: Self::L, index: u32, read: impl FnOnce(&Self::S) -> R) -> R;
 
@@ -374,38 +374,6 @@ pub trait JsStmt: Js {
     /// reference, O(log of their number). Counts no step. (Decision 7:
     /// `export.rs::alias_of`, a variable no row declares.)
     fn alias_at(&self, a: &Pools, id: u32) -> Option<VarId>;
-    /// The calls a `return` ends in when the flatten pass has split its
-    /// value (THREE_TREES 11.4, "T4c design" (a)): of the value of the
-    /// `Return` that is statement `index` of the list in flight `list`,
-    /// both branches of a conditional, the last operand of a sequence, and
-    /// a call whose callee is a reference to a variable. `visit` is given
-    /// the pools, the variable called and the id of the call (a key), once
-    /// per such call, a then-branch before its else-branch. `last` says
-    /// that the `return` is the last statement of its list: a call that is
-    /// the whole value, or the end of a sequence that is, is given only
-    /// then; below a conditional every such call is given (the flatten
-    /// pass gives each branch a list of its own). The statement stays in
-    /// the list. Returns the number of nodes read.
-    ///
-    /// One read per conditional and sequence between the value and its
-    /// calls and one per node they end in: a test, the head of a sequence
-    /// and the arguments of a call are not read. Counts no step (a reader;
-    /// the caller counts the number returned). The walk is the
-    /// implementation's, over its own work stack (a reference cannot be
-    /// kept across calls of `visit`): no recursion on the depth of the
-    /// value, and nothing allocated once the stack has held a value whose
-    /// conditionals nest as deep. Panics when `index` is not below
-    /// [`JsStmt::len`] and on a statement that is not a `Return`.
-    /// (THREE_TREES 11.4, "T6r: the naming replay behind the interface",
-    /// decision 5: `close::decide`, the return arm.)
-    fn return_calls(
-        &mut self,
-        a: &mut Pools,
-        list: Self::L,
-        index: u32,
-        last: bool,
-        visit: impl FnMut(&mut Pools, VarId, u32),
-    ) -> u32;
     /// The variable the statement binds: that of a `Declare` or a `Rest`,
     /// the variable of a range loop (with or without a first value: the
     /// loop names it) and of a loop over an iterable, the exception of a
@@ -681,6 +649,42 @@ pub trait JsStmt: Js {
     /// `names.rs`, the rebuilt list of a literal's frame in which a
     /// flatten rule replaced a statement.)
     fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: Self::L);
+    /// The value of the `Declare` `s`, taken out: the statement stays and
+    /// declares its variable without one. `None` when it had none. One
+    /// step. Panics on any other statement. (THREE_TREES 11.4, "T4g: the
+    /// splice": `splice.rs`, a dead declaration.)
+    fn take_initialiser(&mut self, a: &mut Pools, s: &mut Self::S) -> Option<Self::E>;
+    /// The `Declare` `s`, the caller's own, as the expression statement of
+    /// its value, with its location and comment; its variable is bound
+    /// nowhere. The value is not rewritten (not J-S1). One step. Panics on a
+    /// declaration without a value and on any other statement. (`splice.rs`,
+    /// a dead declaration with an effect.)
+    fn declaration_value(&mut self, a: &mut Pools, s: Self::S) -> Self::S;
+    /// The statements of the function literal of `header` as a list in
+    /// flight whose statements are the caller's own. The literal stays where
+    /// it is, an empty function without parameters and with another header,
+    /// to be released with what holds it; the parameters of `header` are
+    /// bound nowhere, so the caller may declare them. One step and one per
+    /// statement. Panics when no literal of `header` is live. (`splice.rs`,
+    /// the function a tail call takes.)
+    fn take_function(&mut self, a: &mut Pools, header: FuncId) -> Self::L;
+    /// Replace the parameters of `substitution` in the statement's own
+    /// expressions (as [`JsStmt::below`] defines them): a reference is
+    /// renamed to the variable that replaces it, keeping its location, or
+    /// becomes a copy of the constant. A conditional whose test that decides
+    /// (`splice::truth`) becomes its branch, in which the replacement goes
+    /// on, and a negation it decides a boolean literal. A function literal
+    /// is not entered: the caller walks its body. No parameter of
+    /// `substitution` is assigned in the statement, and none is bound below
+    /// it. What stood around a replaced reference is not simplified.
+    ///
+    /// One step per node read: every node of the expressions outside
+    /// function literals but the branches that go, and one per node
+    /// released. The walk is the implementation's, over its own work stack.
+    /// Allocates nothing once the stack and the node storage have their
+    /// capacity. (js_pass_tailcall_inline.ml:59-118; `splice.rs`, the
+    /// bodies that are spliced.)
+    fn substitute_parameters(&mut self, a: &mut Pools, s: &mut Self::S, substitution: &super::splice::Substitution<Self::E>);
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
     /// free when their value is strictly pure (E:15); a block, an `if`, a

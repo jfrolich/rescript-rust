@@ -822,7 +822,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     clauses.len += 1;
                 }
             }
-            let actions = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
+            let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
             let header = self.arena.switch_record(crate::bir::SwitchRecord {
                 constants: keys.len,
                 keys,

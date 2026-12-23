@@ -1006,7 +1006,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else {
             self.statements.kill(default.run);
         }
-        let actions = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
         p.outputs.len = base as u32;
         let mut scrutinee = self.untagged_scrutinee(p);
         if typeof_ {

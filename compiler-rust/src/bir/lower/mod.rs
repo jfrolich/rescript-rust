@@ -8,7 +8,6 @@ mod try_;
 mod ffi_args;
 mod external;
 mod call;
-mod close;
 mod cond;
 mod exit;
 mod export;
@@ -17,6 +16,8 @@ pub mod js;
 pub mod js_stmt;
 pub(crate) mod names;
 pub(crate) mod seal;
+pub(crate) mod splice;
+pub(crate) mod walk;
 mod expr;
 mod konst;
 mod prim;
@@ -299,10 +300,10 @@ pub(crate) struct SwitchStats {
     pub comparisons: usize,
     pub compared_pairs: usize,
     pub location_visits: usize,
-    /// Steps of `close::decide` over every copied run.
+    /// Steps of the record of the seal's walk (`Scope::close_steps`).
     pub close_steps: usize,
     /// Statements copied into lists (`StatementStack::copied`): a moved
-    /// statement is copied, and decided, once per move.
+    /// statement is copied once per move.
     pub statements_copied: usize,
     /// References to JavaScript globals the lowering marked to print as
     /// `globalThis.name`, and the steps of that decision
@@ -334,19 +335,19 @@ pub(crate) struct SwitchStats {
     /// What the seal of the replay's walk rewrote, per rule.
     #[serde(flatten)]
     pub sealed: seal::Sealed,
+    /// The splice of the unit.
+    #[serde(flatten)]
+    pub splice: splice::Spliced,
 }
 
-/// The decisions of step A (`close::decide`) compared with those of the
-/// legacy tail-call pass on the same program after the flatten and
-/// external-shadow passes, by declared identifier (THREE_TREES 11.4, "T4c
+/// The decisions of the splice (`splice::Record`) compared with those of the
+/// legacy tail-call pass on the same program after the flatten pass, by
+/// declared identifier (THREE_TREES 11.4, "T4c
 /// design" (a) and (b)).
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct DecisionStats {
     /// Declarations the lowering decided, each counted once.
     pub decision_rows: usize,
-    /// Decisions replaced by a later one of the same variable: its
-    /// statement was moved out of a copied list and copied again.
-    pub decision_reclosed: usize,
     /// Identifiers the legacy pass gives a status.
     pub decision_legacy: usize,
     /// Rows whose identifier the legacy pass does not see declared.
@@ -385,6 +386,9 @@ pub(crate) struct Lowered {
     pub printed: crate::emit::Printed,
     /// The imports the replay named in the program, in its order.
     pub name_imports: Vec<crate::bir::ImportId>,
+    /// The unit before its lists were sealed and spliced
+    /// (`Options::keep_unsealed`).
+    pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
 }
 
 /// N1: C:663 compile_deps_program_in_arena; one fresh J arena for this migration cut.
@@ -394,21 +398,39 @@ pub(crate) fn lower(
     locations: Option<&crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, None, false, true, false)
+    unit::lower(input, Options { locations, direct, ..Options::default() })
 }
 
-/// H2: C:1266 compile_external_field_apply; summaries are read-only inputs.
-/// Cost: that of `unit::lower`, which gets the arguments unchanged.
-pub(crate) fn lower_with_resolver(
-    input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
-    direct: bool,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
-) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, resolver, cross_module_inline, check_div_by_zero, jsx_preserve)
+/// What a unit is lowered with beside its Lambda. The references are read
+/// only.
+#[derive(Clone, Copy)]
+pub(crate) struct Options<'a> {
+    /// The source locations, for a source map.
+    pub locations: Option<&'a crate::lambda::LamLocTable>,
+    /// The summaries of other modules (H2: C:1266
+    /// compile_external_field_apply).
+    pub resolver: Option<&'a crate::js_ir::ModulePathResolver>,
+    /// The direct mode of invariant P1.
+    pub direct: bool,
+    pub cross_module_inline: bool,
+    pub check_div_by_zero: bool,
+    pub jsx_preserve: bool,
+    /// Export the unit once more, before its lists are sealed
+    /// (`Lowered::unsealed`): check mode compares the decisions of the splice
+    /// with those the legacy pass takes on the program before it
+    /// (`shadow::compare_decisions`). One step per node exported.
+    pub keep_unsealed: bool,
+}
+impl Default for Options<'_> {
+    /// Cost: O(1).
+    fn default() -> Self {
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false }
+    }
+}
+
+/// [`lower`] with every option. Cost: that of `unit::lower`.
+pub(crate) fn lower_with(input: super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
+    unit::lower(input, options)
 }
 
 /// One immutable summary acquisition per imported module; indexed by ImportId.
@@ -424,6 +446,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The implementation of the lowering's interface (THREE_TREES 11.4,
     /// "T6: the interface"): the JavaScript the lowering writes.
     js: B,
+    /// `Options::keep_unsealed`.
+    keep_unsealed: bool,
     tail_arguments: usize,
     tail_parameters: usize,
     tail_sort_comparisons: usize,
@@ -641,6 +665,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             js,
             evaluation: args::Evaluation::default(),
             object_scratch: record::Scratch::default(),
+            keep_unsealed: false,
             tail_arguments: 0, tail_parameters: 0, tail_sort_comparisons: 0, tail_body_statements: 0,
             tail_frames: Vec::new(), tail_functions: Vec::new(), tail_copies: Vec::new(),
             tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arities: Vec::new(), call_arity_index: Default::default(), eta_arguments: Vec::new(), calls: Vec::new(), tail_order: Vec::new(),
@@ -791,7 +816,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Some(exports) if !exports.is_empty() => {
                 let coerced = self.coerce_exports(run, exports, out.finished);
                 let list = self.coerced_list(run);
-                self.statements.close(&mut self.js, &mut self.arena, list);
                 (list, coerced)
             }
             _ => (
@@ -846,8 +870,24 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.arena.finish_bulk(root);
         // Materialize legacy-owned dependency records only at the output boundary.
         let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
-        // THREE_TREES 11.4, "T5 design": every list is the one the flatten
-        // pass receives, so the bindings around a reference are final.
+        // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
+        // so the bindings around a reference are final where the shadowed
+        // globals are decided and the names given.
+        let unsealed = self.keep_unsealed.then(|| {
+            let imported = super::bridge_j::Imported::from_lowering(std::mem::take(&mut self.arena), root, std::mem::take(&mut self.idents));
+            let exported = super::bridge_j::export_js(&imported);
+            (self.arena, self.idents) = (imported.arena, imported.idents);
+            exported
+        });
+        self.names.reserve_seal(&self.arena);
+        {
+            let names::Storage { walk, plan, sealed, scratch, .. } = &mut self.names;
+            splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
+            plan.decide(&self.arena);
+            splice::substitute(&mut self.js, &mut self.arena, plan, (walk, &mut scratch.staged));
+        }
+        names::settle(&self.js, &mut self.arena, &self.idents);
+        self.names.reserve(&self.arena);
         globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
@@ -882,9 +922,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_compared: 0,
                 names_uncompared: 0,
                 sealed,
+                splice: self.names.plan.done,
             },
             printed,
             name_imports,
+            unsealed,
         }
     }
 
@@ -895,15 +937,14 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// program. The
     /// program's imports are those with a live reference that are neither
     /// dynamic nor unresolved, in the order of the module list
-    /// (`lam_compile::module_sort_cmp`). The replay's storage is the
-    /// state's (`names::Storage`), sized here once per unit
-    /// (`names::Storage::reserve`). Cost: one step per import and a sort of
+    /// (`ModuleId::sort_cmp`). The replay's storage is the
+    /// state's (`names::Storage`), sized by `State::finish` once per
+    /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
     /// the named ones, one per reservation, and `names::replay`.
     fn replay_names(&mut self, root: &mut B::S, printed: &mut crate::emit::Printed) -> (names::Replayed, Vec<crate::bir::ImportId>) {
         let mut storage = std::mem::take(&mut self.names);
         let scope = self.arena.js_scope.as_ref().expect("lowering scope");
         let modules = &self.arena.pools.j_modules;
-        storage.reserve(&self.arena);
         storage.imports.clear();
         storage.imports.extend((0..modules.len())
             .filter(|&index| {
@@ -913,11 +954,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
-        storage.imports.sort_by(|a, b| crate::lambda::lam_compile::module_sort_cmp(&modules[a.index()], &modules[b.index()]));
+        storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
         let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
-        let names::Storage { tables, scratch, imports, reservations } = &mut storage;
+        let names::Storage { tables, scratch, plan, imports, reservations, .. } = &mut storage;
         let program = names::Program {
             imports,
             reservations,
@@ -928,7 +969,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // column (`Vars::printed`, one entry per variable, unused until
         // now): the replay borrows it and gives it back.
         printed.names = std::mem::take(&mut self.arena.vars.printed);
-        let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch), printed);
+        let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch, plan), printed);
         self.arena.js_scope.as_mut().expect("lowering scope").globals.raw = raw;
         self.arena.vars.printed = std::mem::take(&mut printed.names);
         // The named imports leave with the unit; the rest of the storage
