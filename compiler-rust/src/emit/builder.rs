@@ -526,43 +526,49 @@ impl<'a> Builder<'a> {
                 if !n.value.chars().all(|c| c.is_ascii_digit()) {
                     return Err(Unsupported("non-decimal bigint"));
                 }
-                let digits = self.ast.allocator().alloc_str(&n.value);
-                let literal = Expression::new_big_int_literal(
-                    SPAN,
-                    digits,
-                    None,
-                    BigintBase::Decimal,
-                    &self.ast,
-                );
                 let mut aux = num::BIGINT;
                 if n.value != "0" {
                     aux |= num::NONZERO;
                 }
-                let expr = if n.positive {
+                if n.positive {
                     aux |= num::POSITIVE;
-                    literal
-                } else {
-                    self.negation(literal)
-                };
+                }
+                let expr = self.bigint_literal(n.positive, &n.value);
                 Ok(self.attach(expr, row(aux, 0)))
             }
             Number::Float(f) => {
-                self.float_text.clear();
-                normalize_float_literal_for_js_into(&f.f, &mut self.float_text);
-                let value =
-                    self.float_text.parse::<f64>().map_err(|_| Unsupported("float literal"))?;
-                let literal = if value.is_nan() {
-                    Expression::new_identifier(SPAN, "NaN", &self.ast)
-                } else if value.is_infinite() {
-                    Expression::new_identifier(SPAN, "Infinity", &self.ast)
-                } else {
-                    self.numeric(value.abs())
-                };
-                let expr = if value.is_sign_negative() { self.negation(literal) } else { literal };
+                let expr = self.float_literal(&f.f)?;
                 let payload = if f.f == "0." { FLOAT_ZERO_TEXT } else { 0 };
                 Ok(self.attach(expr, row(num::FLOAT, payload)))
             }
         }
+    }
+
+    /// The bigint of `digits`, under a negation when it is not positive: the
+    /// printed form, without a row. O(length): copied into the arena.
+    fn bigint_literal(&self, positive: bool, digits: &str) -> Expression<'a> {
+        let digits = self.ast.allocator().alloc_str(digits);
+        let literal =
+            Expression::new_big_int_literal(SPAN, digits, None, BigintBase::Decimal, &self.ast);
+        if positive { literal } else { self.negation(literal) }
+    }
+
+    /// The float spelled `text` in the source, as [`Builder::number`] prints
+    /// it: the printed form, without a row. A literal of digits that is too
+    /// large for a float (`1e400`) stays a number, as it is written; only one
+    /// spelled as the infinity is the name. O(length of the text).
+    fn float_literal(&mut self, text: &str) -> Result<Expression<'a>, Unsupported> {
+        self.float_text.clear();
+        normalize_float_literal_for_js_into(text, &mut self.float_text);
+        let value = self.float_text.parse::<f64>().map_err(|_| Unsupported("float literal"))?;
+        let literal = if value.is_nan() {
+            Expression::new_identifier(SPAN, "NaN", &self.ast)
+        } else if value.is_infinite() && !self.float_text.contains(|c: char| c.is_ascii_digit()) {
+            Expression::new_identifier(SPAN, "Infinity", &self.ast)
+        } else {
+            self.numeric(value.abs())
+        };
+        Ok(if value.is_sign_negative() { self.negation(literal) } else { literal })
     }
 
     /// `!value`, as given (J-E8 is a rule, not this constructor). O(1).

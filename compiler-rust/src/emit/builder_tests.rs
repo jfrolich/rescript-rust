@@ -297,6 +297,8 @@ fn leaves_print_as_the_legacy_printer_prints_them() {
         T::Float("-0.5"),
         T::Float("1."),
         T::Float("1e21"),
+        T::Float("1e400"),
+        T::Float("-1e400"),
         T::Str("plain"),
         T::Str("a \"quoted\" \\ string\n"),
         T::Str("Ã©"),
