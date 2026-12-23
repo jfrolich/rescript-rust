@@ -1134,7 +1134,9 @@ pub fn constructor_description_attrs_for_variant(
     attrs
 }
 
-/// Parse like OCaml's `int_of_string` on a 64-bit runtime.
+/// Parse like OCaml's `int_of_string` on a 64-bit runtime, whose integers have
+/// 63 bits: a literal with a radix prefix may use all of them and wraps, a
+/// decimal one has to be in range (runtime/ints.c, `parse_intnat`).
 pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
     let stripped: String = s.chars().filter(|c| *c != '_').collect();
     let (negative, digits) = if let Some(rest) = stripped.strip_prefix('-') {
@@ -1168,6 +1170,11 @@ pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
         return None;
     }
     let magnitude = i128::from_str_radix(digits, base).ok()?;
+    if base != 10 && magnitude < 1i128 << 63 {
+        let value = magnitude as i64;
+        let value = if negative { -value } else { value };
+        return Some((value << 1) >> 1);
+    }
     let value = if negative { -magnitude } else { magnitude };
     let min = -(1i128 << 62);
     let max = (1i128 << 62) - 1;
@@ -1193,6 +1200,10 @@ mod tests {
     fn parse_ocaml_int_literal_rejects_doubled_sign() {
         assert_eq!(parse_ocaml_int_literal("-5"), Some(-5));
         assert_eq!(parse_ocaml_int_literal("+0x1_0"), Some(16));
+        assert_eq!(parse_ocaml_int_literal("0x7FFF_FFFF_FFFF_FFFF"), Some(-1));
+        assert_eq!(parse_ocaml_int_literal("-0x7FFFFFFFFFFFFFFF"), Some(1));
+        assert_eq!(parse_ocaml_int_literal("0x8000000000000000"), None);
+        assert_eq!(parse_ocaml_int_literal("4611686018427387904"), None);
         assert_eq!(parse_ocaml_int_literal("--5"), None);
         assert_eq!(parse_ocaml_int_literal("-+5"), None);
         assert_eq!(parse_ocaml_int_literal("0x-5"), None);

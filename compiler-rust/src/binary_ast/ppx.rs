@@ -2861,7 +2861,7 @@ fn get_as_int_attr(attrs: &[Attribute], arena: &ParseArena) -> Option<i64> {
                             if matches!(suffix, Some('n')) {
                                 return None;
                             }
-                            let v = arena.get_string(*s).parse::<i64>().ok();
+                            let v = crate::types::decl::parse_ocaml_int_literal(arena.get_string(*s));
                             if v.is_some() {
                                 arena.mark_used_attribute(attr);
                             }
@@ -4113,7 +4113,9 @@ fn return_wrapper_config_warning(
     }
 }
 
-/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int)
+/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int,
+/// whose `int_of_string` takes a radix prefix and `_`; the value is printed as an
+/// int32, compiler/core/js_exp_make.ml `small_int`)
 fn get_payload_int_result(
     payload: &current::Payload,
     arena: &ParseArena,
@@ -4129,11 +4131,9 @@ fn get_payload_int_result(
                     if matches!(suffix, Some('n')) {
                         return Ok(None);
                     }
-                    return arena
-                        .get_string(*name)
-                        .parse::<i32>()
-                        .map(Some)
-                        .map_err(|_| PpxError::int_of_string_failure());
+                    return crate::types::decl::parse_ocaml_int_literal(arena.get_string(*name))
+                        .map(|value| Some(value as i32))
+                        .ok_or_else(PpxError::int_of_string_failure);
                 }
             }
             Ok(None)
