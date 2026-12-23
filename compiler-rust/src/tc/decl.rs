@@ -340,7 +340,7 @@ impl Decls {
             .unwrap_or(NO_DECL)
     }
 
-    /// `Checker::reset` to the worker's predefined types.
+    /// `Checker::reset` to the worker's predefined types. O(1) a pool.
     fn reset_checker(&self, c: &mut Checker) {
         c.reset(&self.prefix);
     }
@@ -419,7 +419,7 @@ impl Decls {
         result
     }
 
-    /// The steps of [`Decls::check_group`].
+    /// The steps of [`Decls::check_group`], which states their cost.
     fn group_steps(
         &mut self,
         annot: &mut Annot<'_>,
