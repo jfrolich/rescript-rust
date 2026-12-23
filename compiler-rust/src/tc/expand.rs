@@ -176,7 +176,7 @@ pub struct TypeTable {
     /// `Decls::install` an abbreviation of the group has a body that is no
     /// instance, but a node of the unit. Read by the occurrence test
     /// (`Checker::reaches`). (R5a-3)
-    pub(super) open_group: bool,
+    pub open_group: bool,
 }
 
 impl TypeTable {
