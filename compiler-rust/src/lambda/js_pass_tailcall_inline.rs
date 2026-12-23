@@ -75,9 +75,11 @@ fn tailcall_inline_program(program: &mut Program, assignable: &HashSet<Ident>) {
     });
 }
 
-/// Updates the `ident_info` of every declaration reachable through the
-/// statement positions the OCaml stats passes visit (blocks, initializers and
-/// function bodies; not loop or branch conditions).
+/// Updates the `ident_info` of every declaration of `block`, those in
+/// function literals in any expression of a statement included: a test, a
+/// bound, an iterable or the scrutinee of a switch as well. OCaml's passes
+/// write the one mutable record a declaration and their table share
+/// (`Js_op_util.update_used_stats`), so no position is out of their reach.
 pub(crate) fn update_declaration_infos(
     j: &mut JsArena,
     block: &[Stmt],
@@ -115,20 +117,30 @@ pub(crate) fn update_declaration_infos(
                 }
             }
             StmtKind::Exp(e) | StmtKind::Return(e) | StmtKind::Throw(e) => expr(j, e, f),
-            StmtKind::If(_, t, e) => {
+            StmtKind::If(test, t, e) => {
+                expr(j, test, f);
                 list(j, t, f);
                 list(j, e, f);
             }
-            StmtKind::While(_, _, body) => list(j, body, f),
-            StmtKind::ForRange(info) => {
-                let body = j.for_range(info).body;
+            StmtKind::While(_, test, body) => {
+                expr(j, test, f);
                 list(j, body, f)
+            }
+            StmtKind::ForRange(info) => {
+                let info = j.for_range(info);
+                if let Some(init) = info.init {
+                    expr(j, init, f);
+                }
+                expr(j, info.end, f);
+                list(j, info.body, f)
             }
             StmtKind::ForOf(info) | StmtKind::ForAwaitOf(info) => {
-                let body = j.for_of(info).body;
-                list(j, body, f)
+                let info = j.for_of(info);
+                expr(j, info.iterable, f);
+                list(j, info.body, f)
             }
-            StmtKind::IntSwitch(_, info) => {
+            StmtKind::IntSwitch(scrutinee, info) => {
+                expr(j, scrutinee, f);
                 let info = j.int_switch(info).clone();
                 for (_, clause) in &info.clauses {
                     list(j, clause.body, f);
@@ -137,7 +149,8 @@ pub(crate) fn update_declaration_infos(
                     list(j, d, f);
                 }
             }
-            StmtKind::StringSwitch(_, info) => {
+            StmtKind::StringSwitch(scrutinee, info) => {
+                expr(j, scrutinee, f);
                 let bodies: Vec<StmtList> = j
                     .string_switch(info)
                     .clauses
@@ -792,6 +805,84 @@ mod source_loc_tests {
             panic!("expected an int switch");
         };
         assert!(a.int_switch(info).clauses[0].1.source_loc.is_some());
+    }
+
+    #[test]
+    fn a_declaration_is_updated_wherever_its_function_literal_stands() {
+        use crate::ident::IdentFlags;
+        use crate::js_ir::ForDirection;
+        let mut j = JsArena::new();
+        let mut count = 0;
+        let loop_variable = Ident::new("i", 1000, IdentFlags::NONE);
+        // `() => { let d = 1; }`, with a `d` of its own.
+        let mut literal = |j: &mut JsArena| {
+            count += 1;
+            let one = E::int(1, j);
+            let declared = Ident::new("d", count, IdentFlags::NONE);
+            let declaration = S::define(declared, Some(one), LetKind::Strict, j);
+            crate::lambda::js_exp_make::fun_expr(false, &[], &[declaration], false, false, j)
+        };
+        let mut block = Vec::new();
+        // A statement of each kind, with a literal in each expression and a
+        // statement holding one in each of its lists.
+        let list = |j: &mut JsArena, value: Expr| {
+            let statement = j.stmt(StmtKind::Exp(value));
+            j.stmt_list(&[statement])
+        };
+        for make in [StmtKind::Exp, StmtKind::Return, StmtKind::Throw] {
+            let value = literal(&mut j);
+            block.push(j.stmt(make(value)));
+        }
+        let value = literal(&mut j);
+        let holder = Ident::new("holder", 2000, IdentFlags::NONE);
+        block.push(S::define(holder, Some(value), LetKind::Strict, &mut j));
+        let value = literal(&mut j);
+        let inner = list(&mut j, value);
+        block.push(j.stmt(StmtKind::Block(inner)));
+        let [test, yes, no] = std::array::from_fn(|_| literal(&mut j));
+        let (yes, no) = (list(&mut j, yes), list(&mut j, no));
+        block.push(j.stmt(StmtKind::If(test, yes, no)));
+        let [test, body] = std::array::from_fn(|_| literal(&mut j));
+        let body = list(&mut j, body);
+        block.push(j.stmt(StmtKind::While(None, test, body)));
+        let ident = j.ident_id(loop_variable);
+        let [init, end, body] = std::array::from_fn(|_| literal(&mut j));
+        let body = list(&mut j, body);
+        let range = j.for_range_id(crate::js_ir::arena::ForRangeInfo {
+            label: None, init: Some(init), end, ident, direction: ForDirection::Upto, body,
+        });
+        block.push(j.stmt(StmtKind::ForRange(range)));
+        for make in [StmtKind::ForOf, StmtKind::ForAwaitOf] {
+            let [iterable, body] = std::array::from_fn(|_| literal(&mut j));
+            let body = list(&mut j, body);
+            let info = j.for_of_id(crate::js_ir::arena::ForOfInfo { label: None, ident, iterable, body });
+            block.push(j.stmt(make(info)));
+        }
+        let clause = |body| crate::js_ir::arena::Clause { body, should_break: true, comment: None, source_loc: None };
+        let [scrutinee, one, default] = std::array::from_fn(|_| literal(&mut j));
+        let (one, default) = (list(&mut j, one), list(&mut j, default));
+        let info = j.int_switch_id(crate::js_ir::arena::IntSwitchInfo { clauses: vec![(1, clause(one))], default: Some(default) });
+        block.push(j.stmt(StmtKind::IntSwitch(scrutinee, info)));
+        let [scrutinee, one, default] = std::array::from_fn(|_| literal(&mut j));
+        let (one, default) = (list(&mut j, one), list(&mut j, default));
+        let info = j.string_switch_id(crate::js_ir::arena::StringSwitchInfo {
+            clauses: vec![StringClauseInfo { tag_type: crate::lambda::SwitchCaseTag::String("a".into()), clause: clause(one) }],
+            default: Some(default),
+        });
+        block.push(j.stmt(StmtKind::StringSwitch(scrutinee, info)));
+        let [body, catch, finally] = std::array::from_fn(|_| literal(&mut j));
+        let (body, catch, finally) = (list(&mut j, body), list(&mut j, catch), list(&mut j, finally));
+        let info = j.try_id(crate::js_ir::arena::TryInfo { body, catch: Some((ident, catch)), finally: Some(finally) });
+        block.push(j.stmt(StmtKind::Try(info)));
+
+        let mut reached = Vec::new();
+        update_declaration_infos(&mut j, &block, &mut |ident, _| {
+            if ident.name() == "d" {
+                reached.push(ident.stamp());
+            }
+        });
+        reached.sort_unstable();
+        assert_eq!(reached, (1..=count).collect::<Vec<_>>());
     }
 
     #[test]
