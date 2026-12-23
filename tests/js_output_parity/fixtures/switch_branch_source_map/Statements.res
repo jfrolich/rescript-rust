@@ -91,3 +91,35 @@ let thrown = x => {
   }
   use(5)
 }
+
+// The store is `(r.contents = 3, undefined)` until the sequence is joined.
+let storeFirst = (x, r) => {
+  switch x {
+  | "a" => r.contents = 3; use(9)
+  | _ => use(1); r.contents = 3
+  }
+  use(5)
+}
+let storeFirstIf = (c, r) => {
+  if c { r.contents = 3; use(9) } else { use(1); r.contents = 3 }
+  use(5)
+}
+
+// One branch needs statements, so OCaml compiles both as effects
+// (compiler/core/lam_compile.ml:1663-1700).
+let storeLastIf = (c, r) => {
+  if c { use(1); r.contents = 3 } else { for i in 0 to 3 { use(i) } }
+  use(5)
+}
+let storeLastElse = (c, r) => {
+  if c { for i in 0 to 3 { use(i) } } else { use(1); r.contents = 3 }
+  use(5)
+}
+let storeLastSwitch = (x, r) => {
+  switch x {
+  | "a" => use(1); r.contents = 3
+  | "b" => for i in 0 to 3 { use(i) }
+  | _ => use(2); r.contents = 4
+  }
+  use(5)
+}
