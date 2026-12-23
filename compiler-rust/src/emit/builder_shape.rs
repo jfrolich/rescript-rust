@@ -886,8 +886,10 @@ impl<'a> Builder<'a> {
     /// The JavaScript expression a JSON template holds; `info` is the
     /// lowering's id of the text. One node to every reader, whatever the text
     /// holds: its parts have no row and no operand is among them. O(length):
-    /// the text is parsed into the arena, by `oxc_parser`, which recurses on
-    /// its nesting and allocates outside the arena for itself.
+    /// the text is parsed into the arena, by `oxc_parser`, which allocates
+    /// outside the arena for itself and recurses on the nesting of the text:
+    /// the exception THREE_TREES 11.4, "T6c: the shaped literals", decision 7
+    /// names.
     pub fn json(&mut self, text: &str, info: u32) -> Result<J<'a>, Unsupported> {
         let allocator = self.ast.allocator();
         let source = literal::arena_string(text, allocator);

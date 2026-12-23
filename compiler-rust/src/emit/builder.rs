@@ -857,7 +857,9 @@ impl<'a> Builder<'a> {
     /// original's: a leaf has every flag from its constructor, and no
     /// function of the builder changes a row afterwards. O(1) but for a
     /// string, a bigint, a name, a JSON literal and a template without
-    /// interpolation, whose text is copied into the arena: O(length).
+    /// interpolation, whose text is copied into the arena: O(length). The
+    /// tree of a JSON literal is copied by recursion on its nesting, as
+    /// [`Builder::json`] parses it.
     /// Panics when `leaf` is not a `Var`, `Named`, `Number`, `Str`, `Bool`,
     /// `Null`, `Undefined`, `Json` or a `Template` without interpolation.
     pub fn copy_leaf(&mut self, leaf: &Expression<'a>) -> J<'a> {

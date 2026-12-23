@@ -811,6 +811,11 @@ fn the_keys_today_s_oxc_printer_has_no_rule_or_another_for() {
         Err(Unsupported("symbol object key"))
     );
     compare(&symbol, Place::Let, false, false);
+    // `Build` reads the float of a tag with its separator.
+    let float = VariantLiteralTag::Float("1_000.5".into());
+    let float = T::Block(constructor("A", float, None), vec![v(1)]);
+    assert!(texts(&float, Place::Let, false).1.is_err());
+    assert!(compare(&float, Place::Let, false, false).contains("1000.5"));
     let exotic = T::Object(vec![(K::Name("\\\"__proto__\""), v(1))]);
     let (legacy, today) = texts(&exotic, Place::Let, false);
     assert_ne!(today.unwrap(), legacy);

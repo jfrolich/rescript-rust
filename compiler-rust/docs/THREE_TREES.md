@@ -2556,7 +2556,7 @@ lowering's pool the payload names.
 | --- | --- | --- |
 | J-E1 `string_append` | an operand is a string literal; its text | handle (`Kind::Str`); pool (the payload is the text's id: the node's string is decoded for printing and two decoded halves do not concatenate to the decoded whole) |
 | | `(a ^ "b")`, `("c" ^ d)`: the inner operands | handle (`Kind::StrAppend`); node (left, right, by `unbox`); table (their kinds) |
-| J-E2 `length` | pure array or block literal and its element count; string literal; function literal | handle (`PURE`, kind); node (`elements.len()`) for an array, `Shape` for a block; pool (UTF-16 length of the text); the function's header through the payload |
+| J-E2 `length` | pure array or block literal and its element count; string literal; function literal | handle (`PURE`, kind); node (`elements.len()`) for an array, `Builder::arity` for a block (its properties, corrected by its `Shape`); pool (UTF-16 length of the text); the function's header through the payload |
 | J-E3 `is_null_or_undefined` | the kind | handle |
 | J-E4 `bin` | integer literals; `len` of a pure target against 0; `null`/`undefined`; optional block | handle (`Row::int`, kind, `PURE`); for the length's target: node, table |
 | J-E5, J-E6 | `x && x`: two variables are the same; `x && (x && r)`: the right operand's operands | handle (`Kind::Var`, payload); node of the right operand (left, right); table (their rows) |
@@ -2574,7 +2574,7 @@ lowering's pool the payload names.
 | J-M2 | `null`/`undefined`; strictly pure and cannot be nullish; two literals | handle (kind, `STRICT`, `Row::int`); node for a float literal's value |
 | J-M3 to J-M8, J-M10 | integer literals; an operand is `x >>> n`, `x \| 0` | handle (`Row::int`; `Kind::Bin` with `aux`); node (its right operand), table (`Row::int`) |
 | J-M9 `typeof` | number, length, string, array, boolean | handle (kind) |
-| J-M11 projection | a strictly pure array or block literal; element `i` | handle (`STRICT`, kind); node by `unbox`; for a block, `Shape` gives the print position of field `i` (the leading properties plus `i` minus the omitted optional fields before it: one popcount), an omitted field is a new `undefined` |
+| J-M11 projection | a strictly pure array or block literal; element `i` | handle (`STRICT`, kind); node by `unbox`; for a block, `Shape` gives the print position of field `i` (the leading properties plus `i` minus the omitted optional fields before it: a binary search among those left out), an omitted field is a new `undefined` |
 | J-M12 template | a value is a string or template literal | handle (kind); pool |
 | J-M13 div, mod | `len / 2`; a nonzero integer divisor; two literals | handle (`Kind::Length`, `Row::int`) |
 | J-M14 effects | a sequence; strictly pure parts; numbers and `undefined` | handle (`Kind::Seq`, `STRICT`, kind); node (the parts, by `unbox`) |
@@ -8058,7 +8058,11 @@ dropped or left on the stack, and only `Builder::clear` may follow.
    dropped the argument and kept no trace of it, and T6g could not have
    given it back.
 7. *A JSON literal is one node.* Its parts are parsed and have no row;
-   the walks stop at its kind.
+   the walks stop at its kind. An exception to "no recursion in input
+   depth": `oxc_parser` recurses on the nesting of the text (1,000 nested
+   arrays overflow the stack of a test thread in a debug build), and so do
+   the copy of the tree and `oxc_codegen`. Today's printer makes the same
+   call (`Build::json`). T6f owns it, when the builder takes that path.
 8. *The debug name* (`[Symbol.for("name")]`) is asked for by
    `Builder::debug`, a fact of the unit, not a parameter.
 9. *A substitution gives the form a direct build gives.* OCaml decides
@@ -8083,6 +8087,8 @@ the legacy printer in each; the tests hold both texts.
   key. `Build`'s `Object` compares after and writes the computed one.
 - A `[Symbol.for("name")]` key: `Build` gives the file up.
 - `1e400`: `Build::number` writes `Infinity`; `Builder::number` did too.
+- A float tag with a separator, `@as(1_000.5)`: `Build` gives the file up;
+  the builder writes `1000.5`, as OCaml does.
 
 One text is not the legacy printer's: it writes the source of a record
 rest at level 0 (`js_dump.ml:592`), so `(a, b)` becomes two arguments and
@@ -8127,11 +8133,15 @@ node kept, and `Js::refill` is the constructor again with that id.
   constructor that returns `Result` refuses it (`object`, `block_literal`,
   `template`, `tagged`, `bin`); the others assert it in a debug build
   (`attach`, `attach_statement`), so the walk of the JS IR refuses it
-  before it calls one, as `Build::expr` does.
+  before it calls one, as `Build::expr` does. The recursion of `json`
+  (decision 7).
 - *T6g.* The row of a string literal has no id of its text
   (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
   J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
-- *T6v.* `Js` returns `E` and not `Result`: the implementation keeps the
+- *T6v.* `Js::operand` is specified as O(1) (`bir/lower/js.rs`); for a
+  block with fields left out the builder's is O(log of those): the doc
+  comment of the interface says so, or the callers that read every operand
+  walk the block once. `Js` returns `E` and not `Result`: the implementation keeps the
   first `Unsupported` and gives the unit up at its end. Two forms of `bin`
   also depend on an operand and are not decided again by `substitute`: `x
   === null || x === undefined`, and `0 - x`, when the replacement is what
