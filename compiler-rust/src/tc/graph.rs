@@ -125,6 +125,42 @@ impl Graph {
         self.instance_externals.clear();
     }
 
+    /// Forget the unit: [`Graph::clear_instances`], the level and the trail
+    /// as a new graph has them, and the template pools cut back to
+    /// `prefix`, the lengths they had when the worker's predefined types
+    /// were made (closed templates, which outlive the nodes). `mode` is the
+    /// caller's and `copy_generation` only grows. O(1) a pool; the pools
+    /// keep their capacity. The pattern names every field, so that a field
+    /// added later is decided here.
+    pub(crate) fn reset(&mut self, prefix: &super::unify::Prefix) {
+        self.clear_instances();
+        let Graph {
+            nodes: _,
+            lists: _,
+            params: _,
+            level,
+            mode: _,
+            trail,
+            speculation_depth: _,
+            work: _,
+            forward: _,
+            copy_generation: _,
+            template_nodes,
+            template_lists,
+            template_params,
+            template_pools,
+            template_externals,
+            instance_externals: _,
+        } = self;
+        *level = 1;
+        trail.clear();
+        template_nodes.truncate(prefix.template_nodes as usize);
+        template_lists.truncate(prefix.template_lists as usize);
+        template_params.truncate(prefix.template_params as usize);
+        template_pools.truncate(prefix.template_pools as usize);
+        template_externals.truncate(prefix.template_externals as usize);
+    }
+
     /// Amortized O(1); each call allocates a distinct occurrence.
     pub fn push(&mut self, node: Node) -> Ty {
         assert!(self.nodes.len() < (1 << 30));

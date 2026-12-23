@@ -283,6 +283,26 @@ pub struct CaseMark {
     pub local: u8,
 }
 
+/// How long the pools were that hold the worker's predefined types when
+/// `decl::Decls::predefine` had made them: what [`Checker::reset`] cuts
+/// them back to. One a worker, 52 bytes, passed by reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefix {
+    pub rows: u32,
+    pub manifests: u32,
+    pub roots: u32,
+    pub newtypes: u32,
+    pub variances: u32,
+    pub occurs: u32,
+    pub injective_bits: u32,
+    pub constrained_bits: u32,
+    pub template_nodes: u32,
+    pub template_lists: u32,
+    pub template_params: u32,
+    pub template_pools: u32,
+    pub template_externals: u32,
+}
+
 /// One checker context: the graph and everything unification reads.
 /// A worker owns one and resets it between units.
 pub struct Checker {
@@ -508,6 +528,123 @@ impl Checker {
             path_entries: Vec::new(),
             path_clock: 0,
         }
+    }
+
+    /// O(1): the lengths [`Checker::reset`] keeps, as they are now. Called
+    /// once a worker, when its predefined types are made.
+    pub fn prefix(&self) -> Prefix {
+        Prefix {
+            rows: self.types.rows.len() as u32,
+            manifests: self.types.manifests.len() as u32,
+            roots: self.types.roots.len() as u32,
+            newtypes: self.types.newtypes.len() as u32,
+            variances: self.types.variances.len() as u32,
+            occurs: self.types.occurs.len() as u32,
+            injective_bits: self.types.injective_bits.len() as u32,
+            constrained_bits: self.types.constrained_bits.len() as u32,
+            template_nodes: self.g.template_nodes.len() as u32,
+            template_lists: self.g.template_lists.len() as u32,
+            template_params: self.g.template_params.len() as u32,
+            template_pools: self.g.template_pools.len() as u32,
+            template_externals: self.g.template_externals.len() as u32,
+        }
+    }
+
+    /// Forget the unit, whether it was checked to its end or left in the
+    /// middle: afterwards this checker answers every question as a new one
+    /// with the types of `prefix` does. The pattern names every field, so
+    /// that a field added later is decided here. What it does not put back
+    /// to its first value is what only grows and is compared for equality:
+    /// the generations and `path_clock`, with the tables they date (`marks`,
+    /// `instance_marks`, `renaming`, `path_entries`: a row of an older
+    /// generation is no row). `Graph::mode` stays the caller's. No
+    /// speculation may be open ([`Graph::clear_instances`] asserts it).
+    /// O(1) a pool, plus the entries of the pair sets the unit left (none
+    /// outside pattern mode and relations). No pool is freed. (R5a-3)
+    pub fn reset(&mut self, prefix: &Prefix) {
+        let Checker {
+            g,
+            types,
+            memo,
+            extras,
+            umode,
+            gadt,
+            generate_equations,
+            assume_injective,
+            unexplained_failure,
+            depth,
+            frames,
+            saved,
+            trace,
+            marks: _,
+            mark_generation: _,
+            instance_marks: _,
+            instance_mark_generation: _,
+            pairs,
+            scopes,
+            scope_floor,
+            packages,
+            newtype_level,
+            equations,
+            locals,
+            tries,
+            compatible,
+            instance_scopes,
+            instance_scope,
+            instance_members,
+            related,
+            relating,
+            related_shelf,
+            related_spare: _,
+            renaming: _,
+            renaming_generation: _,
+            renamed,
+            renaming_trail,
+            rigid_vars,
+            subtyping,
+            subtyped,
+            subtype_trace,
+            enlarging,
+            enlarged,
+            path_entries: _,
+            path_clock: _,
+        } = self;
+        g.reset(prefix);
+        types.reset(prefix);
+        memo.reset();
+        extras.reset();
+        *umode = UnifyMode::Expression;
+        *gadt = 0;
+        *generate_equations = false;
+        *assume_injective = false;
+        *unexplained_failure = false;
+        *depth = 0;
+        frames.clear();
+        saved.clear();
+        trace.clear();
+        pairs.keys.clear();
+        scopes.clear();
+        *scope_floor = 0;
+        *packages = None;
+        *newtype_level = 0;
+        equations.clear();
+        *locals = None;
+        tries.clear();
+        compatible.keys.clear();
+        instance_scopes.clear();
+        *instance_scope = NONE;
+        instance_members.clear();
+        related.keys.clear();
+        *relating = 0;
+        related_shelf.clear();
+        renamed.clear();
+        *renaming_trail = 0;
+        rigid_vars.clear();
+        subtyping.clear();
+        subtyped.keys.clear();
+        subtype_trace.clear();
+        enlarging.clear();
+        enlarged.clear();
     }
 
     /// Unify two types. Inline: two `repr` and a compare; one node on both

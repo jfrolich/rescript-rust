@@ -16,8 +16,10 @@
 //! node stays `NONE`.
 
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, TUPLE, Ty, VAR};
-use super::segment::{DeclarationKind, EXTENDED, PathRow, Segment, SignatureKind, UNIT_SCOPE};
-use super::template::{Template, slots};
+use super::segment::{
+    DeclarationKind, EXTENDED, ExtraDescriptor, PathRow, Segment, SignatureKind, UNIT_SCOPE,
+};
+use super::template::{Template, TemplatePools, slots};
 use super::unify::{Checker, Clash, Frame, FrameKind};
 
 /// [`TypeInfo::flags`]: the type has a manifest that expands publicly.
@@ -83,6 +85,11 @@ pub const PREDEF: u8 = 1;
 /// clear (CHECKER_REWRITE 10.2, decision 5). Read by the annotation
 /// walk only, on the row it has loaded.
 pub const PLAIN_PARAMS: u8 = 2;
+/// [`TypeInfo::reserved`]: `type_immediate` of the type
+/// (compiler/ml/types.ml). Written by `decl::Decls::predefine` for the
+/// predefined types; R5a-7, whose fixpoint reads it, writes it for a
+/// declaration of the unit.
+pub const IMMEDIATE_TYPE: u8 = 4;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -103,8 +110,8 @@ pub struct TypeInfo {
     pub newtype: u32,
     pub arity: u16,
     pub flags: u8,
-    /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`]; the other bits are
-    /// zero. The name is the
+    /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`], bit 2
+    /// [`IMMEDIATE_TYPE`]; the other bits are zero. The name is the
     /// one the field had while it held nothing: rows are built by it
     /// outside this module (benches/tc_kernel.rs).
     pub reserved: u8,
@@ -282,31 +289,49 @@ impl TypeTable {
     }
 
     /// Set [`INHERITS`] (R3m) and [`OPEN_ROW`] (R3e) on the rows of a
-    /// segment's table: one pass over the rows that have a manifest (not
-    /// an [`ALIAS`]), and for each one pass over the nodes of its template
-    /// (`Segment::template_nodes`, `Template::nodes` and `node_len`).
-    /// `INHERITS`: a constructor with arguments whose row has [`ABBREV`],
-    /// [`PRIVATE`] or [`ALIAS`]. `OPEN_ROW`: a field node (`TUPLE |
-    /// EXTENDED` whose `Segment::signature.descriptor_extras` row is a
-    /// field) whose slot 1 in the template's own slots (`template::slots`
-    /// of `Segment::template_lists` and `template_pools`) is a reference
-    /// with bit 30 to a `VAR` node of the template. The pass over one
-    /// template stops when it has both. O(rows + nodes of the manifests'
-    /// templates), one `TypeInfo` load per constructor with arguments, one
-    /// list load per field, no allocation. Called once, at the end of
+    /// segment's table: [`TypeTable::mark_rows`] of every row over the
+    /// segment's own template pools. Called once, at the end of
     /// [`TypeTable::from_segment`], when every row exists: a manifest names
-    /// later declarations of its recursive group. R3m builds it for
-    /// `INHERITS`; R3e adds `OPEN_ROW` to the same loop.
+    /// later declarations of its recursive group.
     pub fn mark_manifests(&mut self, segment: &Segment) {
-        for index in 0..self.rows.len() {
+        self.mark_rows(
+            0..self.rows.len(),
+            &segment.template_nodes,
+            &segment.template_lists,
+            &segment.template_pools,
+            &segment.signature.descriptor_extras,
+        );
+    }
+
+    /// Set [`INHERITS`] and [`OPEN_ROW`] on the rows `rows`: one pass over
+    /// those that have a manifest (not an [`ALIAS`]), and for each one pass
+    /// over the nodes of its template in the pools given (`Template::nodes`
+    /// and `node_len`). `INHERITS`: a constructor with arguments whose row
+    /// has [`ABBREV`], [`PRIVATE`] or [`ALIAS`]. `OPEN_ROW`: a field node
+    /// (`TUPLE | EXTENDED` whose `descriptors` row is a field) whose slot 1
+    /// in the template's own slots (`template::slots`) is a reference with
+    /// bit 30 to a `VAR` node of the template. The pass over one template
+    /// stops when it has both. O(rows + nodes of the manifests' templates),
+    /// one `TypeInfo` load per constructor with arguments, one list load
+    /// per field, no allocation. The two callers are the two owners of a
+    /// table: [`TypeTable::mark_manifests`] over a segment's pools,
+    /// `decl::Decls::mark_group` over the graph's.
+    pub(super) fn mark_rows(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        template_nodes: &[Node],
+        template_lists: &[Ty],
+        template_pools: &[TemplatePools],
+        descriptors: &[ExtraDescriptor],
+    ) {
+        for index in rows {
             let row = self.rows[index];
             if row.manifest == NONE || row.flags & ALIAS != 0 {
                 continue;
             }
             let template = self.manifests[row.manifest as usize].template;
             let start = template.nodes as usize;
-            let nodes = &segment.template_nodes[start..start + template.node_len as usize];
-            let descriptors = &segment.signature.descriptor_extras;
+            let nodes = &template_nodes[start..start + template.node_len as usize];
             // The template's slots, taken at its first extended node: a
             // manifest without one reads no slot.
             let mut own = None;
@@ -320,9 +345,7 @@ impl TypeTable {
                 } else if node.head & EXTENDED != 0
                     && super::rows::ends_open_row(
                         nodes,
-                        own.get_or_insert_with(|| {
-                            slots(&segment.template_lists, &segment.template_pools, template)
-                        }),
+                        own.get_or_insert_with(|| slots(template_lists, template_pools, template)),
                         descriptors,
                         node,
                     )
@@ -401,6 +424,32 @@ impl TypeTable {
         }
     }
 
+    /// Forget the unit (`Checker::reset`): every pool cut back to the
+    /// worker's predefined types, O(1) a pool. `scoped` counts rows of the
+    /// unit: no predefined type has a scope. (R5a-3)
+    pub(super) fn reset(&mut self, prefix: &super::unify::Prefix) {
+        let TypeTable {
+            rows,
+            manifests,
+            roots,
+            newtypes,
+            variances,
+            occurs,
+            scoped,
+            injective_bits,
+            constrained_bits,
+        } = self;
+        rows.truncate(prefix.rows as usize);
+        manifests.truncate(prefix.manifests as usize);
+        roots.truncate(prefix.roots as usize);
+        newtypes.truncate(prefix.newtypes as usize);
+        variances.truncate(prefix.variances as usize);
+        occurs.truncate(prefix.occurs as usize);
+        *scoped = 0;
+        injective_bits.truncate(prefix.injective_bits as usize);
+        constrained_bits.truncate(prefix.constrained_bits as usize);
+    }
+
     /// O(1): `type_index` is a bare identifier for the unit being checked
     /// ([`LOCAL`]). One bounds test and one byte written.
     pub fn set_local(&mut self, type_index: u32) {
@@ -469,7 +518,7 @@ impl TypeTable {
 /// positively or negatively (`Variance::bits`, types/variance.rs:
 /// `MayPos` is 1 and `MayNeg` is 2; `tests::sizes` checks it against
 /// `Variance::get_upper`).
-const MAY_OCCUR: u8 = MAY_POS | MAY_NEG;
+pub(super) const MAY_OCCUR: u8 = MAY_POS | MAY_NEG;
 /// A byte of [`TypeTable::occurs`]: the parameter may occur positively
 /// (`May_pos`, compiler/ml/types.ml:105).
 pub const MAY_POS: u8 = 1;
@@ -705,6 +754,36 @@ impl Default for Memo {
     }
 }
 
+impl Memo {
+    /// Forget the unit (`Checker::reset`): no entry of either memo is live
+    /// and no slot is registered. O(1) a pool; `simple` keeps its rows,
+    /// which a new generation empties, and so is never filled whole. The
+    /// list slots are not written: the pool they were in is empty. (R5a-3)
+    pub(super) fn reset(&mut self) {
+        let Memo {
+            simple: _,
+            generation,
+            live,
+            memorized,
+            chains: Chains { rows, by_slot },
+            env,
+            own,
+            own_generation: _,
+            own_live,
+        } = self;
+        *generation = generation
+            .checked_add(1)
+            .expect("memo generation exhausted");
+        *live = 0;
+        memorized.clear();
+        rows.clear();
+        by_slot.clear();
+        *env = NONE;
+        own.clear();
+        *own_live = 0;
+    }
+}
+
 /// Which abbreviations a head expansion goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -725,6 +804,12 @@ pub enum ExpandMode {
     /// abbreviations since R3b; CHECKER_REWRITE 8.6, decision 113.)
     Rigid,
 }
+
+/// How many expansions a head expansion takes in its own loop before it
+/// goes on in `Checker::expand_long`, which looks for a chain that comes
+/// back to itself. It bounds nothing: a chain of any length is followed to
+/// its end. (R5a-3)
+const LONG_CHAIN: u32 = 32;
 
 /// `Frame::extra` of an entry of [`Checker::lower_scoped`]'s walk whose
 /// node is a variant met as the `more` of another: walked in line.
@@ -1160,11 +1245,10 @@ impl Checker {
     /// `Unif` that runs under a speculation opened at that parameter, and a
     /// clash restores it: `Safe` then does not expand (`try_expand_safe`,
     /// ctype.ml:1251) and `Opt` returns the clash to [`Checker::expand_head`].
-    /// A clash this function swallows (`Safe`, and `Opt` through
-    /// [`Checker::expand_head`]) must also cut [`Checker::trace`] back to
-    /// its length before the call that clashed (CHECKER_REWRITE 8.6,
-    /// decision 25): not done yet; the slice that first generates a
-    /// constrained type parameter adds it here with a test.
+    /// A clash it swallows itself (`Safe`) takes its trace with it:
+    /// [`Checker::trace`] is cut back to its length when the speculation
+    /// was opened (CHECKER_REWRITE 8.6, decision 25); the clash `Opt`
+    /// returns is cut by [`Checker::expand_head`].
     /// For an [`INHERITS`] type the entry is also written to the node's row
     /// of [`Chains`] ([`Checker::chain_entry`], O(1)) and the pass over the
     /// instance's nodes gives each copied constructor with arguments its
@@ -1332,7 +1416,7 @@ impl Checker {
                 }
             } else {
                 if mode != ExpandMode::Unif && speculation.is_none() {
-                    speculation = Some(self.g.speculate());
+                    speculation = Some((self.g.speculate(), self.trace.len()));
                 }
                 result = self.unify(param, argument);
             }
@@ -1341,9 +1425,10 @@ impl Checker {
             }
         }
         match (result, speculation) {
-            (Ok(()), Some(token)) => self.g.keep(token),
-            (Err(Clash), Some(token)) => {
+            (Ok(()), Some((token, _))) => self.g.keep(token),
+            (Err(Clash), Some((token, trace))) => {
                 self.restore(token);
+                self.trace.truncate(trace);
                 return if mode == ExpandMode::Safe {
                     Ok(Ty(NONE))
                 } else {
@@ -1363,6 +1448,13 @@ impl Checker {
     /// is undone with a speculation opened for that step only when the
     /// type's parameters are constrained. [`ExpandMode::Unif`] is
     /// [`Checker::expand_head_unif`]. (R3b)
+    ///
+    /// A clash this function swallows takes its trace with it
+    /// (`Checker::trace` is cut back to its length before the call:
+    /// OCaml's exception carries its own, CHECKER_REWRITE 8.6, decision
+    /// 25). A chain longer than [`LONG_CHAIN`] goes on in
+    /// `Checker::expand_long`, which ends on a chain that comes back to
+    /// itself. (R5a-3)
     pub fn expand_head(&mut self, ty: Ty, mode: ExpandMode) -> Result<Ty, Clash> {
         if mode == ExpandMode::Rigid {
             return self.expand_head_rigid(ty);
@@ -1376,18 +1468,25 @@ impl Checker {
             return Ok(head);
         }
         let mut head = original;
+        let mut left = LONG_CHAIN;
+        let trace = self.trace.len();
         loop {
             #[cfg(test)]
             super::steps::tick();
             let next = match self.expand_once(head, mode) {
                 Ok(next) => next,
-                // `try_expand_safe` turns a clash into `Cannot_expand`
-                // (compiler/ml/ctype.ml:1259-1264).
-                Err(Clash) if mode == ExpandMode::Safe => break,
-                // `expand_head_opt` backtracks and returns the type it was
-                // given (compiler/ml/ctype.ml:1323-1329): `Opt`. (`Rigid`
-                // went to `expand_head_rigid` above.)
-                Err(Clash) => return Ok(original),
+                Err(Clash) => {
+                    self.trace.truncate(trace);
+                    // `try_expand_safe` turns a clash into `Cannot_expand`
+                    // (compiler/ml/ctype.ml:1259-1264).
+                    if mode == ExpandMode::Safe {
+                        break;
+                    }
+                    // `expand_head_opt` backtracks and returns the type it
+                    // was given (compiler/ml/ctype.ml:1323-1329): `Opt`.
+                    // (`Rigid` went to `expand_head_rigid` above.)
+                    return Ok(original);
+                }
             };
             if next.0 == NONE {
                 break;
@@ -1398,6 +1497,18 @@ impl Checker {
                 break;
             }
             head = next;
+            left -= 1;
+            if left == 0 {
+                let (end, ended) = self.expand_long(head, mode);
+                if ended.is_err() {
+                    self.trace.truncate(trace);
+                    if mode == ExpandMode::Opt {
+                        return Ok(original);
+                    }
+                }
+                head = end;
+                break;
+            }
         }
         // The chain of the expansions (ctype.ml:1271-1276): a compare of
         // two registers, and one load of `gadt` when the head expanded.
@@ -1465,7 +1576,7 @@ impl Checker {
     /// 8.6, decision 111). (R3s)
     pub(super) fn expand_head_unif(&mut self, ty: Ty) -> Result<Ty, Clash> {
         let mut head = self.g.repr(ty);
-        loop {
+        for _ in 0..LONG_CHAIN {
             #[cfg(test)]
             super::steps::tick();
             let next = self.expand_once(head, ExpandMode::Unif)?;
@@ -1478,6 +1589,56 @@ impl Checker {
                 return Ok(head);
             }
             head = next;
+        }
+        let (head, ended) = self.expand_long(head, ExpandMode::Unif);
+        ended.map(|()| head)
+    }
+
+    /// The rest of a chain of expansions that is longer than
+    /// [`LONG_CHAIN`], from `head` on, `mode` not `Rigid`: the node it
+    /// ends at and `Ok`, or the last node reached and `Err` when a step
+    /// clashed or when the chain comes back to a node it has passed.
+    ///
+    /// Only the abbreviations of a recursive group that is not yet checked
+    /// for well-foundedness can come back (`type rec b = c and c = b and a
+    /// = (b as 'x, c as 'x)`, unified by `update_type` before
+    /// `check_well_founded`, compiler/ml/typedecl.ml:1588-1616). OCaml
+    /// overflows its stack on that program; here it is a clash, so the
+    /// unit is refused. The expansion of a node is memorized, so a chain
+    /// that comes back repeats its NODES, and one remembered node, moved
+    /// up each time the distance from it has doubled, is met again
+    /// (Brent's cycle test): no table and no write. Cost: 1 step an
+    /// expansion, at most four times the nodes of the chain when it comes
+    /// back, and its length when it ends. (R5a-3)
+    #[cold]
+    #[inline(never)]
+    fn expand_long(&mut self, mut head: Ty, mode: ExpandMode) -> (Ty, Result<(), Clash>) {
+        let mut remembered = head;
+        let (mut distance, mut limit) = (0u32, 1u32);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let next = match self.expand_once(head, mode) {
+                Ok(next) => next,
+                Err(Clash) => return (head, Err(Clash)),
+            };
+            if next.0 == NONE {
+                return (head, Ok(()));
+            }
+            let next = self.g.repr(next);
+            if next == head {
+                return (head, Ok(()));
+            }
+            if next == remembered {
+                return (head, Err(Clash));
+            }
+            head = next;
+            distance += 1;
+            if distance == limit {
+                remembered = head;
+                distance = 0;
+                limit = limit.saturating_mul(2);
+            }
         }
     }
 
