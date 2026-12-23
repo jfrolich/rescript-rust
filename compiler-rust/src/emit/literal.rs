@@ -80,21 +80,17 @@ pub(super) fn arena_raw<'a>(s: &str, alloc: &'a oxc_allocator::Allocator) -> &'a
     }
 }
 
-/// The directive `text` of a function body, with the empty statements of the
-/// `;` it is spelled with: legacy prints the supplied text followed by a `;`,
-/// even when it already ends in one. `Err` for a text that is not one string.
-/// O(length), and one parse.
-#[allow(clippy::type_complexity)]
-pub(super) fn directive<'a>(
-    text: &str,
-    ast: &oxc_ast::builder::AstBuilder<'a>,
-) -> Result<
-    (
-        oxc_allocator::Vec<'a, oxc_ast::ast::Directive<'a>>,
-        oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>,
-    ),
-    super::Unsupported,
-> {
+/// What a function body starts with: its directive, and the empty statements
+/// of the `;` that is spelled with.
+pub(super) struct Prologue<'a> {
+    pub directives: oxc_allocator::Vec<'a, oxc_ast::ast::Directive<'a>>,
+    pub empty: oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>,
+}
+
+/// The directive `text` of a function body: legacy prints the supplied text
+/// followed by a `;`, even when it already ends in one. `Err` for a text that
+/// is not one string. O(length), and one parse.
+pub(super) fn directive<'a>(text: &str, ast: &oxc_ast::builder::AstBuilder<'a>) -> Result<Prologue<'a>, super::Unsupported> {
     use oxc_allocator::{GetAllocator, StringBuilder};
     let allocator = ast.allocator();
     let mut source = StringBuilder::from_str_in(arena_string(text, allocator), allocator);
@@ -108,7 +104,7 @@ pub(super) fn directive<'a>(
     {
         return Err(super::Unsupported("non-string function directive"));
     }
-    Ok((parsed.program.directives, parsed.program.body))
+    Ok(Prologue { directives: parsed.program.directives, empty: parsed.program.body })
 }
 
 /// `printer::convert_ident_cow`, written into reusable block-local scratch.

@@ -12,7 +12,7 @@ use super::Unsupported;
 use super::builder::{Builder, INHERITED, J, Kind, Mark, Row, flag};
 use super::builder_shape::{self as shape, Key, argument_value, element_value, is_row, property_key, property_value, symbol_key};
 use crate::js_ir::printer;
-use oxc_allocator::{Box as ArenaBox, CloneIn, GetAllocator, Vec as ArenaVec};
+use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
 use oxc_span::SPAN;
 use oxc_syntax::node::NodeId;
@@ -178,8 +178,8 @@ impl<'a> Builder<'a> {
     /// Whether JSX can name `tag` (`printer::is_jsx_tag`): an intrinsic
     /// element, a variable or module `named` says is spelled as a component
     /// is, or dotted members of one. `Err` for members of a value that itself
-    /// is read by a string. O(members), and the bytes of a string.
-    fn is_tag(&self, tag: &Expression<'a>, named: impl Fn(u32) -> bool) -> Result<bool, Unsupported> {
+    /// is read by a string. One step per member, and the bytes of a string.
+    fn is_tag(&mut self, tag: &Expression<'a>, named: impl Fn(u32) -> bool) -> Result<bool, Unsupported> {
         let row = self.row(tag);
         let variable = |name: &IdentifierReference<'a>| match name.reference_id.get() {
             Some(id) => named(id.index() as u32),
@@ -194,7 +194,10 @@ impl<'a> Builder<'a> {
             (Kind::Qualified, tag) => matches!(tag, Expression::StaticMemberExpression(_)),
             (Kind::Dot, mut tag) => loop {
                 match (self.row(tag), tag) {
-                    (Row { kind: Kind::Dot, aux: 0, .. }, Expression::StaticMemberExpression(node)) => tag = &node.object,
+                    (Row { kind: Kind::Dot, aux: 0, .. }, Expression::StaticMemberExpression(node)) => {
+                        self.steps += 1;
+                        tag = &node.object;
+                    }
                     (Row { kind: Kind::Qualified, .. }, Expression::ComputedMemberExpression(_)) => {
                         return Err(Unsupported("JSX computed tag"));
                     }
@@ -205,30 +208,40 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// A tag [`Builder::is_tag`] accepts, as the name of an element. O(its
-    /// members).
-    fn tag_name(&mut self, tag: Expression<'a>) -> JSXElementName<'a> {
-        let ast = &self.ast;
-        let mut members = ArenaVec::new_in(ast);
+    /// A tag [`Builder::is_tag`] accepts, as the name of an element, and once
+    /// more when `closed`. One step per member of each.
+    fn tag_name(&mut self, tag: Expression<'a>, closed: bool) -> (JSXElementName<'a>, Option<JSXElementName<'a>>) {
+        let mut members = ArenaVec::new_in(&self.ast);
         let mut tag = tag;
         while let Expression::StaticMemberExpression(node) = tag {
             let node = node.unbox();
             members.push(node.property.name);
             tag = node.object;
         }
-        let name = match tag {
+        self.steps += members.len() as u64 * (1 + u64::from(closed));
+        match tag {
             Expression::StringLiteral(name) => {
-                return JSXElementName::Identifier(ArenaBox::new_in(JSXIdentifier::new(SPAN, name.value.as_str().expect("an ASCII name"), ast), ast));
+                let name = name.value.as_str().expect("an ASCII name");
+                let identifier = || JSXElementName::Identifier(ArenaBox::new_in(JSXIdentifier::new(SPAN, name, &self.ast), &self.ast));
+                (identifier(), closed.then(identifier))
             }
-            Expression::Identifier(name) => name,
+            Expression::Identifier(name) => {
+                let second = closed.then(|| self.member_name(ArenaBox::new_in(self.again(&name), &self.ast), &members));
+                (self.member_name(name, &members), second)
+            }
             _ => unreachable!("a tag JSX cannot name"),
-        };
-        let Some(first) = members.pop() else { return JSXElementName::IdentifierReference(name) };
-        let member = |object, name| ArenaBox::new_in(JSXMemberExpression::new(SPAN, object, JSXIdentifier::new(SPAN, name, ast), ast), ast);
-        let mut named = member(JSXMemberExpressionObject::IdentifierReference(name), first);
-        while let Some(name) = members.pop() {
-            named = member(JSXMemberExpressionObject::MemberExpression(named), name);
         }
+    }
+
+    /// `name` and its `members`, the last first. O(members).
+    fn member_name(&self, name: ArenaBox<'a, IdentifierReference<'a>>, members: &[Ident<'a>]) -> JSXElementName<'a> {
+        let ast = &self.ast;
+        let Some((first, rest)) = members.split_last() else { return JSXElementName::IdentifierReference(name) };
+        let member = |object, name: &Ident<'a>| {
+            ArenaBox::new_in(JSXMemberExpression::new(SPAN, object, JSXIdentifier::new(SPAN, *name, ast), ast), ast)
+        };
+        let first = member(JSXMemberExpressionObject::IdentifierReference(name), first);
+        let named = rest.iter().rev().fold(first, |object, name| member(JSXMemberExpressionObject::MemberExpression(object), name));
         JSXElementName::MemberExpression(named)
     }
 
@@ -241,8 +254,8 @@ impl<'a> Builder<'a> {
     /// callee, and the tag of `<>`, are dropped: JSX has no place for them.
     ///
     /// `Err` for a sequence as an attribute or a child, whose parentheses
-    /// `oxc_codegen` drops. One step per attribute and child, and the bytes of
-    /// the tag's name; one string of the indentation for all children.
+    /// `oxc_codegen` drops. One step per attribute and child, two or
+    /// three per member of the tag, and the bytes of its name; one string of the indentation for all children.
     pub fn write_element(&mut self, element: &mut Expression<'a>, indent: usize, named: impl Fn(u32) -> bool) -> Result<bool, Unsupported> {
         let row = self.row(element);
         if row.kind != Kind::Jsx || row.aux & jsx::PRESERVE == 0 {
@@ -323,11 +336,8 @@ impl<'a> Builder<'a> {
             let (opening, closing) = (JSXOpeningFragment::new(SPAN, &self.ast), JSXClosingFragment::new(SPAN, &self.ast));
             Expression::new_jsx_fragment(SPAN, opening, children, closing, &self.ast)
         } else {
-            let name = self.tag_name(tag);
-            let closing = has_children.then(|| {
-                let name = name.clone_in_with_semantic_ids(self.ast.allocator());
-                ArenaBox::new_in(JSXClosingElement::new(SPAN, name, &self.ast), &self.ast)
-            });
+            let (name, second) = self.tag_name(tag, has_children);
+            let closing = second.map(|name| ArenaBox::new_in(JSXClosingElement::new(SPAN, name, &self.ast), &self.ast));
             let opening = JSXOpeningElement::new(SPAN, name, None, attributes, &self.ast);
             Expression::new_jsx_element(SPAN, ArenaBox::new_in(opening, &self.ast), children, closing, &self.ast)
         };

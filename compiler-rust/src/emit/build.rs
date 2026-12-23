@@ -1223,10 +1223,9 @@ impl<'a, 'r> Build<'a, 'r> {
         }
         let mut directives = self.b.vec();
         if let Some(directive) = info.directive {
-            let mut prefix;
-            (directives, prefix) = literal::directive(self.arena.text(directive), &self.b)?;
-            prefix.extend(statements);
-            statements = prefix;
+            let mut prologue = literal::directive(self.arena.text(directive), &self.b)?;
+            prologue.empty.extend(statements);
+            (directives, statements) = (prologue.directives, prologue.empty);
         }
         Ok(self
             .b

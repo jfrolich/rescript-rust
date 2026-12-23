@@ -68,6 +68,14 @@ pub(crate) struct Case<'t> {
     pub breaks: bool,
 }
 
+/// The parts of a range loop its two constructors differ in: the declaration
+/// of its variable, and the variable in the test and in the step.
+struct Counter<'a> {
+    declared: Option<VariableDeclarator<'a>>,
+    test: Expression<'a>,
+    step: IdentifierReference<'a>,
+}
+
 /// The body of an arrow function in print form. A writer's argument.
 pub(crate) enum Arrow<'a> {
     Block(List),
@@ -94,7 +102,7 @@ const BELL: u8 = 7;
 /// Whether a loop reads its bound on each turn, because it is a number or a
 /// name (OCaml `js_dump.ml:1387`, `ForRange`). O(1).
 fn is_simple(bound: Kind) -> bool {
-    matches!(bound, Kind::Number | Kind::Var | Kind::Qualified)
+    matches!(bound, Kind::Number | Kind::Var | Kind::Named | Kind::Qualified)
 }
 
 /// Whether two imported values print the same: one module and one member.
@@ -124,6 +132,14 @@ impl<'a> Builder<'a> {
     /// A name of `variable` that is no operand: it has no row. O(1).
     pub(super) fn occurrence(&self, variable: u32) -> IdentifierReference<'a> {
         IdentifierReference::new_with_reference_id(SPAN, "", ReferenceId::from_usize(variable as usize), &self.ast)
+    }
+
+    /// The name `name` once more, without a row: of a variable, or a name the
+    /// unit does not bind. O(1).
+    pub(super) fn again(&self, name: &IdentifierReference<'a>) -> IdentifierReference<'a> {
+        let copy = IdentifierReference::new(SPAN, name.name, &self.ast);
+        copy.reference_id.set(name.reference_id.get());
+        copy
     }
 
     /// The binder of `variable`, printed through the name table: the symbol
@@ -194,10 +210,10 @@ impl<'a> Builder<'a> {
         let flags = init.as_ref().map_or(0, |init| init.row.flags);
         let declared = init.map(|init| self.declarator(variable, Some(init.expr)));
         let row = Row { flags, kind: Kind::ForRange, aux: 0, payload: variable };
-        let (counter, step) = (self.occurrence(variable), self.occurrence(variable));
-        let counter = Expression::Identifier(ArenaBox::new_in(counter, &self.ast));
+        let test = Expression::Identifier(ArenaBox::new_in(self.occurrence(variable), &self.ast));
+        let counter = Counter { declared, test, step: self.occurrence(variable) };
         self.commas += u32::from(comma && is_simple(bound.end.row.kind));
-        self.range(label, row, declared, counter, step, bound, body)
+        self.range(label, row, counter, bound, body)
     }
 
     /// `for (; target <= end; ++target) { body }`, over a variable declared
@@ -207,26 +223,17 @@ impl<'a> Builder<'a> {
         let Expression::Identifier(name) = &target.expr else {
             return Err(Unsupported("non-variable existing range target"));
         };
-        let step = IdentifierReference::new(SPAN, name.name, &self.ast);
-        step.reference_id.set(name.reference_id.get());
+        let step = self.again(name);
         let payload = if target.row.kind == Kind::Var { target.row.payload + 1 } else { 0 };
         let row = Row { flags: target.row.flags, kind: Kind::ForRangeExisting, aux: 0, payload };
-        Ok(self.range(label, row, None, target.expr, step, bound, body))
+        let counter = Counter { declared: None, test: target.expr, step };
+        Ok(self.range(label, row, counter, bound, body))
     }
 
     /// The two range loops, from the parts that differ. The row of the test
     /// holds the variable of the bound, used or not.
-    #[allow(clippy::too_many_arguments)]
-    fn range(
-        &mut self,
-        label: Option<u32>,
-        mut row: Row,
-        declared: Option<VariableDeclarator<'a>>,
-        counter: Expression<'a>,
-        step: IdentifierReference<'a>,
-        bound: Bound<'a>,
-        body: List,
-    ) -> S<'a> {
+    fn range(&mut self, label: Option<u32>, mut row: Row, counter: Counter<'a>, bound: Bound<'a>, body: List) -> S<'a> {
+        let Counter { declared, test: counter, step } = counter;
         let (operator, update) = match bound.direction {
             ForDirection::Upto => (BinaryOperator::LessEqualThan, UpdateOperator::Increment),
             ForDirection::Downto => (BinaryOperator::GreaterEqualThan, UpdateOperator::Decrement),
@@ -550,12 +557,12 @@ impl<'a> Builder<'a> {
         }));
         self.steps += items.len() as u64;
         let parameters = FormalParameters::new(SPAN, FormalParameterKind::FormalParameter, items, None, &self.ast);
-        let (directives, statements) = match directive {
+        let literal::Prologue { directives, empty: statements } = match directive {
             Some(text) => {
                 self.keep_verbatim(text);
                 literal::directive(text, &self.ast)?
             }
-            None => (ArenaVec::new_in(&self.ast), ArenaVec::new_in(&self.ast)),
+            None => literal::Prologue { directives: ArenaVec::new_in(&self.ast), empty: ArenaVec::new_in(&self.ast) },
         };
         self.adopt_literal(header, body);
         let empty = FunctionBody::new(SPAN, directives, statements, &self.ast);

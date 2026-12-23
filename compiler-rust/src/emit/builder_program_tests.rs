@@ -41,14 +41,15 @@ enum V {
     Imported,
     Module,
     Seq,
+    Named,
     Undefined,
     Unit,
     Raw,
     Some,
 }
 
-const VALUES: [V; 12] =
-    [V::Int, V::Var, V::Global, V::Str, V::Dot, V::Imported, V::Module, V::Seq, V::Undefined, V::Unit, V::Raw, V::Some];
+const VALUES: [V; 13] =
+    [V::Int, V::Named, V::Var, V::Global, V::Str, V::Dot, V::Imported, V::Module, V::Seq, V::Undefined, V::Unit, V::Raw, V::Some];
 
 fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
     match v {
@@ -66,6 +67,7 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
             let (first, second) = (b.reference(1, 0), b.reference(1, 0));
             b.seq(first, second)
         }
+        V::Named => b.named("name", true),
         V::Undefined => b.undefined(false),
         V::Unit => b.undefined(true),
         V::Raw => raw(b, "a + b", false),
@@ -323,6 +325,8 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
     for expected in [
         "l1: for (let v5 = 0, v90 = v1.Item; v5 <= v90; ++v5) {}",
         "l1: for (let v5 = 0; v5 <= v3.make; ++v5) {}",
+        "l1: for (let v5 = 0; v5 <= name; ++v5) {}",
+        "for (; v5 <= name; ++v5) {}",
         "for (let v90 = v1.Item; v5 <= v90; ++v5) {}",
         "l2: for (let v90 = v1.Item; v5 >= v90; --v5) {}",
         "<v1.Item />;",
@@ -955,8 +959,8 @@ fn a_wide_form_costs_its_parts_and_no_allocation() {
     }
 }
 
-/// A file costs one step per statement, import and export, in both module
-/// formats, and allocates only in the arena; the name table has one symbol
+/// A file costs one step per statement, import, attribute and export, in both
+/// module formats, and allocates only in the arena; the name table has one symbol
 /// and one reference per variable.
 #[test]
 fn a_wide_file_costs_its_imports_and_exports() {
@@ -965,8 +969,12 @@ fn a_wide_file_costs_its_imports_and_exports() {
         let mut steps = Vec::new();
         let mut bytes = Vec::new();
         for n in [1_000usize, 10_000] {
-            let imports: Vec<_> =
-                (0..n).map(|at| Import { variable: at as u32, path: "./m.js", default: at % 2 == 0, attributes: &[] }).collect();
+            let attributes = vec![("type".to_string(), "json".to_string()); n];
+            // The attributes are those of the last import.
+            let attributes = |at| if at + 1 == n { &attributes[..] } else { &[] };
+            let imports: Vec<_> = (0..n)
+                .map(|at| Import { variable: at as u32, path: "./m.js", default: at % 2 == 0, attributes: attributes(at) })
+                .collect();
             let exports: Vec<_> = (0..n).map(|at| Export { variable: at as u32, name: "value" }).collect();
             let file = File { commonjs, imports: &imports, exports: &exports, ..File::default() };
             let allocator = Allocator::with_capacity(64 << 20);
@@ -982,7 +990,7 @@ fn a_wide_file_costs_its_imports_and_exports() {
             let scoping = Builder::scoping((0..n).map(|_| "v"));
             assert_eq!((scoping.symbols_len(), scoping.references_len()), (n, n));
         }
-        assert_eq!(steps[1] - steps[0], 2 * 9_000);
+        assert_eq!(steps[1] - steps[0], 3 * 9_000);
         assert!(bytes[1] <= 10 * bytes[0], "{bytes:?}");
     }
 }
@@ -1059,6 +1067,42 @@ fn a_deep_nest_costs_its_levels() {
     for (small, large) in costs[0].iter().zip(&costs[1]) {
         assert!(*small >= 1_000 && *large <= 10 * small + 40 && *large + 40 >= 10 * small - 40, "{costs:?}");
     }
+}
+
+/// The name of an element whose tag is a member read `n` deep: one step a
+/// member to read it and one for each time it is written, without recursion on
+/// a small stack, though the element is closed.
+#[test]
+fn a_tag_costs_its_members() {
+    let run = || {
+        let mut steps = Vec::new();
+        for depth in [1_000usize, 10_000] {
+            for closed in [false, true] {
+                let allocator = Allocator::default();
+                let mut b = Builder::new(&allocator);
+                b.preserve = true;
+                let mut tag = b.reference(1, 0);
+                for _ in 0..depth {
+                    tag = b.dot(tag, "Part", None, false);
+                }
+                let (callee, mark) = (b.named("jsx", false), b.mark());
+                b.push(tag);
+                let mut shape = Element { children: None, ..one_child(false, false) };
+                if closed {
+                    let child = b.int(1);
+                    b.push(child);
+                    shape.children = Some(1);
+                }
+                let mut element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
+                let before = b.steps;
+                assert!(b.write_element(&mut element.expr, 0, |_| true).unwrap());
+                steps.push(b.steps - before);
+            }
+        }
+        // The child is a step.
+        assert_eq!(steps, [2_000, 3_001, 20_000, 30_001]);
+    };
+    std::thread::Builder::new().stack_size(256 << 10).spawn(run).unwrap().join().unwrap();
 }
 
 /// An element 1,000 deep: each level is written once, after the one inside.
