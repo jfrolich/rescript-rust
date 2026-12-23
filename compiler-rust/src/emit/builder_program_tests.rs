@@ -894,6 +894,38 @@ fn a_wide_form_costs_its_parts_and_no_allocation() {
     }
 }
 
+/// A file costs one step per statement, import and export, in both module
+/// formats, and allocates only in the arena; the name table has one symbol
+/// and one reference per variable.
+#[test]
+fn a_wide_file_costs_its_imports_and_exports() {
+    use crate::emit::builder_file::{Export, Import};
+    for commonjs in [false, true] {
+        let mut steps = Vec::new();
+        let mut bytes = Vec::new();
+        for n in [1_000usize, 10_000] {
+            let imports: Vec<_> =
+                (0..n).map(|at| Import { variable: at as u32, path: "./m.js", default: at % 2 == 0, attributes: &[] }).collect();
+            let exports: Vec<_> = (0..n).map(|at| Export { variable: at as u32, name: "value" }).collect();
+            let file = File { commonjs, imports: &imports, exports: &exports, ..File::default() };
+            let allocator = Allocator::with_capacity(64 << 20);
+            let mut b = Builder::new(&allocator);
+            let body = effects(&mut b, 1);
+            let (before, used) = (b.steps, allocator.used_bytes());
+            let mut statements = 0;
+            let allocations = allocation_counter::measure(|| statements = b.program(body, &file).body.len());
+            assert_eq!(allocations.count_total, 0, "{allocations:?}");
+            assert_eq!(statements, n + 1 + if commonjs { n } else { 1 });
+            steps.push(b.steps - before);
+            bytes.push(allocator.used_bytes() - used);
+            let scoping = Builder::scoping((0..n).map(|_| "v"));
+            assert_eq!((scoping.symbols_len(), scoping.references_len()), (n, n));
+        }
+        assert_eq!(steps[1] - steps[0], 2 * 9_000);
+        assert!(bytes[1] <= 10 * bytes[0], "{bytes:?}");
+    }
+}
+
 /// Loops, `try`, `switch` and functions `depth` deep, one in another, and
 /// every walk of the builder over the nest: no recursion, and steps in the
 /// size of the nest. (Printing is `oxc_codegen`'s, which recurses.)

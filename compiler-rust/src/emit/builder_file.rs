@@ -109,10 +109,11 @@ impl<'a> Builder<'a> {
     /// The program of the statements of `body`, in print form, between the
     /// imports and the exports of `file`. Comments of raw JavaScript that lead
     /// the body stand before the imports (OCaml `js_dump_program.ml`,
-    /// `extract_file_comments`). One step per statement, and O(1) and the
-    /// bytes of its names for an import and an export.
+    /// `extract_file_comments`). One step per statement, import and
+    /// export, and the bytes of the names of an import and an export.
     pub fn program(&mut self, body: List, file: &File<'_>) -> Program<'a> {
         let mut statements = self.statements_of(body);
+        self.steps += (file.imports.len() + file.exports.len()) as u64;
         let comments = statements.iter().take_while(|statement| self.is_comment(statement)).count();
         let exports = if file.commonjs { file.exports.len() + 1 } else { 1 };
         let mut all = ArenaVec::with_capacity_in(statements.len() + file.imports.len() + exports, &self.ast);
