@@ -1173,7 +1173,8 @@ leave the new side is the shake (T4f needs the dead marks of P5, so it waits
 too) or, in legacy order from the other end, P1 at T6.
 
 **As built and measured** (`bir/lower/close.rs`, `scope::return_sites`,
-`shadow::compare_decisions`). Where a run is copied, last statement first:
+`shadow::compare_decisions`; "T4g: the splice" replaced the first two, and the
+two hazards below now count as P3 does). Where a run is copied, last statement first:
 a `return` records the calls `sites` gives as the site of their callee
 (`VarFacts`, 8 bytes, dense by variable: the site and the exported bit), and
 a declaration gets a `Decision` (8 bytes: the status from `built`, whether it
@@ -1240,7 +1241,7 @@ texts stay equal.
 | T4b (done, RESULT B) | Counterexample: R5 changes the `simplify_if_head` reader of a copied branch; read sites through P1 instead | Nothing; P1 stays until T6 | - |
 | T4c (done, counterexamples) | The statuses and the site of step A, computed and compared in check mode; no splice ("T4c design") | Nothing; P3 stays until P1 (T6) and P2 (T5) have left | T4a, T4b |
 | T5b (done; check mode only) | The naming log: scope rows and free lists recorded by the lowering, replayed over the final statement lists ("T5 part B as redesigned", "T5 part B as built") | Nothing yet; the naming pass stays the oracle until T6 prints the replay's names | T1 |
-| T4g | The splice of step A, late marks, late zero, graves, the counter (11.6) | `apply_js_tailcall_inline_pass` | T5, T6 |
+| T4g (done) | The splice of step A ("T4g: the splice") | `apply_js_tailcall_inline_pass` | T5, T6 |
 | T4d | Step B | `apply_js_record_rest_pass` | T4g |
 | T4e | Steps C and D | `apply_js_flatten_and_mark_dead_pass` | T4d |
 | T4f | The shake as a filter over the rows | `apply_js_shake_pass` | T4a, T4e |
@@ -1254,7 +1255,7 @@ the dependency is read from the code and no test asserts two texts for it.
 | --- | --- | --- | --- |
 | P1 flatten | T6 | none; but its rules cannot be applied where a run is copied, so it leaves with the lowering's list readers | `flattening_a_copied_return_branch_changes_the_simplify_if_head_reader` |
 | P2 external shadow | T5 (left: "T5 as built") | none: it is before P3 in legacy order; the decision is taken once at the unit root, on the lists P1 receives | the rule tests of "T5 as built"; the four corpora |
-| P3 tail-call inlining | T4g | P1 | `flattening_after_a_site_in_a_returned_conditional_was_spliced_maps_its_predicate`; for the count, `a_pure_branch_the_flatten_pass_drops_takes_an_occurrence_built_still_counts` |
+| P3 tail-call inlining | T4g (left: "T4g: the splice") | P1 | `flattening_after_a_site_in_a_returned_conditional_was_spliced_maps_its_predicate`; for the count, `a_pure_branch_the_flatten_rules_drop_takes_an_occurrence` |
 | | | P2 | `inlining_before_the_external_shadow_pass_hides_the_binding_that_shadows_a_global` |
 | | | (also: a count by origin, or no copy after a close) | `a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_it` |
 | P4 record rest | T4d | P3: it reads the slots after the declaration as P3 left them | not tested |
@@ -1562,7 +1563,7 @@ references per import (`Scope::import_reference`, from
 `Bir::register_kind`), `bridge_j::export_lowered` and `bridge_j::qualify`,
 and the gate (`lam_compile.rs`: the new side qualifies, flattens, compares
 the step A decisions on that program and continues with
-`finish_flattened_output`; `apply_external_shadow_pass` is called by the
+`finish_flattened_output`, since T4g `finish_spliced_output`; `apply_external_shadow_pass` is called by the
 legacy side only). As designed, with one addition: the printed text of a
 qualified reference drops the reference's comment and location, as the
 legacy pass does (`JsArena::overwrite_expr`).
@@ -1579,6 +1580,7 @@ Check mode, zero text differences at both comparison points:
 `scripts/test_backend_coverage.py` passes with the ratchet unchanged.
 Tests: the two inlining cases and one rule per kind of binding in the
 oracle form (`bir/lower/oracle_tests.rs`, from
+`a_parameter_the_splice_replaces_shadows_no_global`, until T4g
 `the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide`
 on: the new side without pass 2 prints what the legacy side prints with
 it); steps at 10,000 references, at 10,000 bindings and at depth 10,000,
@@ -2929,7 +2931,7 @@ Two things have to be true for that, and both are decided here:
    only, each of which exists behind the interface on `Bir` rows today and
    on oxc nodes after the flip.
 
-**What the new side runs today** (`LambdaCompiler::
+**What the new side ran before T6u and T4g** (`LambdaCompiler::
 compile_deps_program_with_lower_check`, `lambda/lam_compile.rs`):
 `shadow::prepare_lower` (the lowering, `bridge_j::export_lowered`), then
 `bridge_j::qualify`, `apply_js_flatten_pass` (P1),
@@ -3036,7 +3038,7 @@ through a `RESCRIPT_BACKEND=check` build.
 | T6k to T6q | The lowering's files stop naming J opcodes, a group of files a slice; storage is `Bir` rows | T6k first | Check mode as today: `before` and `after`, texts and mappings, on the corpora; `compare_decisions`; the name comparison of T5b; the allocation pins of `bir/lower/unit.rs` |
 | T6r | `names.rs`, `globals.rs` behind the statement interface; the external-shadow decision in the replay's walk | T6k to T6q | The same; `globals_qualified` equal before and after on every corpus unit |
 | T6u | F1 to F8 in the replay's walk (`bir/lower/seal.rs`); the new side stops running `apply_js_flatten_pass` | T6r | `before` is now "legacy after P1 and P2" against the lowering's program; `after` unchanged; `compare_decisions` on the lowering's own program; the tests of "T4c design" (c) and of T4b keep both texts |
-| T4g | Step A with the splice; with it the external-shadow decision sees the spliced lists, and the two tests of "T6r: the naming replay behind the interface", decision 10, are rewritten against the order 1, 3, 4, 5, 2, 6 | T6u | `after`: the new side runs P4, P5, P6; `before` moves to "legacy after P1, P2, P3"; `compare_decisions` stays (it compares what the lowering decided with what P3 decides on the legacy side) |
+| T4g | Step A with the splice; with it the external-shadow decision sees the spliced lists, and the two tests of "T6r: the naming replay behind the interface", decision 10, are rewritten against the order 1, 3, 4, 5, 2, 6 | T6u | `after`: the new side runs P4, P5, P6; `before` moves to the legacy program after P1 and P3 ("T4g: the splice" (f)); `compare_decisions` stays (it compares what the lowering decided with what P3 decides on the legacy side) |
 | T4d | Step B | T4g | `after`: the new side runs P5, P6; `before` after P4 |
 | T4e | Steps C and D | T4d | `after`: the new side runs P6; `before` after P5 |
 | T4f | The shake over rows | T4e, T6q | `before` and `after` are the same comparison: both final. The new side runs no legacy pass |
@@ -6188,7 +6190,9 @@ at. After pull request 402:
   walks the spliced lists, and the counts of T6r-f are right without a
   model. T4g rewrites the two tests
   (`the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide`,
-  `a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_leaves_it_plain`)
+  `a_declaration_the_tail_call_pass_moves_into_the_list_of_a_global_reference_leaves_it_plain`; since T4g
+  `a_parameter_the_splice_replaces_shadows_no_global` and
+  `a_declaration_the_splice_moves_into_the_list_of_a_global_reference_shadows_it`)
   against the order 1, 3, 4, 5, 2, 6 with the texts above. Until then
   no unit of the runtime, `tests/tests` or the fixtures shows the
   difference, and the two tests pin it.
@@ -7998,18 +8002,19 @@ item of the coordinator's list.
 
 #### T4g: the splice
 
-Status: design. The lowering splices a function at its single tail call and
-the new side of check mode runs no `apply_js_tailcall_inline_pass`.
+Status: built (`bir/lower/splice.rs`, `bir/lower/walk.rs`). The lowering
+splices a function at its single tail call, and the new side of check mode
+runs no `apply_js_tailcall_inline_pass`.
 
 **The order at the end of a unit** (`State::finish`, once per unit). Four
 steps, where T6u had one walk:
 
 | Step | What it does | Reads the tree |
 | --- | --- | --- |
-| A, the seal (`seal::run`) | F1 to F8 as "T6u: the seal"; where a list closes, the status of each of its declarations; the places, candidates and tail calls of the unit, in walk order | the one walk over every statement |
-| B, the decision (`splice::decide`) | which tail call takes which function, from the tables of A | no node |
-| C, the substitution and the free lists (`splice::substitute`, `names::Log::settle`) | the parameters of the spliced bodies; then the free list of each function | the spliced bodies, each node once; the settle reads sites, no node |
-| D, the replay (`names::replay`) | puts the spliced statements into the list of their `return` where it opens that list, then names and decides the shadowed globals as before | the statements of the final lists, once |
+| A, the seal and the record (`splice::seal`) | F1 to F8 as "T6u: the seal"; where a list closes, the status of each of its declarations; the declarations, the function literals and the tail calls of the unit, in walk order | the one walk over every statement |
+| B, the decision (`Plan::decide`) | which tail call takes which function, and what becomes of each declaration, from the tables of A | no node |
+| C, the substitution and the free lists (`splice::substitute`, `names::settle`) | the parameters of the spliced bodies; then the free list of each function | the spliced bodies, each statement once; the settle reads sites, no node |
+| D, the replay (`names::replay`) | where it opens a list, puts the spliced statements in it (`splice::open_list`); then names, and decides the shadowed globals, as before | the statements of the final lists, once |
 
 **Why two walks and not one.** The status of a declaration is a count over
 the program *after* the flatten rules ("T4c design" (b)): F3 drops a branch
@@ -8017,52 +8022,49 @@ that can stand after the tail call, and whether F3 applies depends on where
 the function literal around it stands (`Mode::Off`), which only a walk from
 the top knows. The names need the opposite order: the reservation of a
 function is its free list, so what is spliced below it has to be known when
-the function is entered. A walk that seals and names at once can do neither.
-The second walk does not look for a fact the first could have recorded: it
-reads lists that do not exist until B has decided. It is the "exactly one
-statement-level naming walk" of T5's point 5; the seal is no longer in it.
+the function is entered. The second walk does not look for a fact the first
+could have recorded: it reads lists that do not exist until B has decided.
+The walk of A and that of C are one driver (`walk::run`) with other rules.
 
 **(a) Once per declaration.** `close::decide` ran where a run is copied, so
-once per copy. It now runs where the seal closes a list: a list closes once,
-every use of a variable stands in or below the list that declares it, and
-the flatten rules have run on all of it. `built` is then the count the pass
-reads. The hook in `StatementStack::take_list`, the sites recorded there and
-`simplify_if_head`'s own walk for them are deleted. The decisions of the lists
-inside a body are found through the tables of A: a preorder of function
-literals, candidate declarations, dead declarations and final tail calls,
-each with the index after its last descendant (12 bytes), so a body is a
-range and "inside its own initialiser" is an interval test.
+once per copy. The status is now read where the seal closes a list: a list
+closes once, every use of a variable stands in or below the list that
+declares it, and the flatten rules have run on all of it. `built` is then the
+count the pass reads. `close.rs`, the hook in `StatementStack::take_list` and
+`simplify_if_head`'s own walk for sites are deleted. The rows of A are a
+preorder of declarations and tail calls, each with the index after its last
+descendant (8 bytes), so a body is a range.
 
 **(b) A call site.** On the statements the seal leaves: the last statement of
 a list is `return f(args)`. The seal has split a returned conditional and a
-returned sequence, so nothing is read through any more: `return_calls` and
-`return_calls_of` are deleted.
+returned sequence, so nothing is read through any more: `return_calls` is
+deleted on rows and on the builder.
 
 **(c) Copies.** A copied function literal has variables of its own that print
 as their origins, and the legacy arena shares one function, so the pass's
-count is the sum over the copies. A copied binder and its source are marked
-(`VarFacts::COPIED`); after A the counts of marked variables are summed by
-origin, and one that would be spliced with a sum other than one is `Used`.
-One read per variable, only in a unit with a copy.
+count is the sum over the copies: a variable used once with a sum other than
+one is `Used`. One read per variable, a second only in a unit with a copy.
 
 **(d) A function literal called in place** is a tail call like any other whose
 callee is the literal: arity and kind of function, no status.
 
-**(e) What is owned where.** The close (A) owns each declaration: a dead one
-gives up its value there (E1), and one with an effect becomes the statement
-of its value. A tail call is recorded with what each argument is: a variable
-that cannot change, a copy of a constant, or neither. The effect of a splice
-on the counts can not be read from tables alone: a conditional on a
-parameter replaced by a constant loses a branch, and what that branch
-references is in no table. So the substitution is C, on the body found by
-the header of its literal, which both implementations can address, and only
-the placement is left to D (E3). Nothing is parked: a body stays in its
-literal until D takes it, except when its declaration is reached first, and
-then the list in flight waits in the splice's table.
+**(e) What is owned where.** The close (A) takes the value out of a dead pure
+declaration; it is released once every status is read, or the count of what it
+names would fall too early. A tail call is recorded with what each argument
+is: a variable that cannot change, a copy of a constant, or neither. The
+effect of a splice on the counts can not be read from tables: a conditional on
+a parameter replaced by a constant loses a branch, and what that branch
+references is in no table. So the substitution is C, on the body found by the
+header of its literal, and only the placement is left to D. A body stays in
+its literal until D takes it, except when its declaration is reached first:
+then its statements wait in the plan.
 
 **(f) The external-shadow decision** is taken by D on the lists after the
 splice, so it sees the parameters that are gone and the declarations that
-arrived. `Globals` is unchanged but for a declaration that is no longer one.
+arrived. The legacy order runs P2 after P5, so `before` is the legacy program
+after P1 and P3 and not, as the re-cut said, after P1, P2 and P3: the pass
+leaves dead declarations in the tree, which P2 would count as shadowing and P5
+removes first. The decision is compared by `after`.
 
 **What the pass visits, and when.** The pass maps a spliced body again at the
 call, and binds the call's arguments as they are
@@ -8075,28 +8077,49 @@ spliced functions that the next visit removes. The second kind is visible:
 the pass marks the declaration of a spliced function dead and leaves it in
 its list, where the printer writes an empty line, and removes it when the
 list is mapped again. D writes an empty block in the first case and nothing
-in the second. Each entry of the preorder is visited once and each waiting
-entry leaves its list once, so B is linear.
+in the second. Each entry and each link is read once, so B is linear.
 
-**The substitution.** A parameter that is never assigned stands for a variable
-or a constant; the others are declared before the body with kind `Variable`.
-Chains (`a` into `b` into `c`, the parameter of one the argument of the next)
-are resolved once, with path compression, before any body is read, and the
-outermost spliced bodies are then walked, so a body inside a body is rewritten
-once. The legacy substitution walks it once per level. A conditional statement
-whose test becomes known is its branch: the statement when it has one, an
-explicit block otherwise, as `S::block` makes it. Shadowing needs no rule: a
-binder of the lowering is a variable of its own, so an inner binder never is
-the parameter.
+**What differs from the pass.** A function called *above* its declaration
+(only in a recursive group) is spliced there, and the pass then maps its old
+statements once more before it drops them. That can inline a second function
+into the dead copy and drop its declaration, while the live copy still calls
+it: `m` in `a_function_called_above_its_declaration_keeps_what_it_calls`. The
+backend in use then prints a call of a variable that is declared nowhere, and
+the OCaml compiler prints another program that fails on the same source. The
+splice makes no second copy and keeps the declaration, so such a unit differs
+in check mode. No unit of the corpora has the form. The same second mapping
+removes a pair of functions that only call each other; the Lambda passes drop
+such a group before the lowering.
+
+**The substitution.** A parameter that no JavaScript assignment writes
+(`VarFacts::WRITTEN`) stands for a variable or a constant; the others are
+declared before the body with kind `Variable`. The pass looks for assignments
+in the body as it is at the splice; the flag also counts one that went with a
+dead function inside it, which is no difference, as only the loop of a function
+assigns its parameters. Chains (`a` into `b` into `c`, the parameter of one the
+argument of the next) are resolved once, with their links shortened, before
+any body is read, and the outermost spliced bodies are then walked, so a body
+inside a body is rewritten once. The legacy substitution walks it once per
+level. A conditional statement whose test becomes known is its branch: the
+statement when it has one, an explicit block otherwise, as `S::block` makes
+it. Shadowing needs no rule: a binder of the lowering is a variable of its
+own, so an inner binder never is the parameter.
 
 **Free lists** are computed after C and not where a function closes. A site
 keeps the function it was recorded in (`Site::row`, still 12 bytes), and a
 function the one around it. A spliced body has the function of its call as its
-own. For each variable, its live sites climb from their function to the home of
-the variable and stop at a function the variable was already seen in: one step
-per site and one per free entry. This replaces the site ranges, the run and the
-children kept while a scope is open, and closes decision 12 of "T6u: the seal":
-a literal the seal drops has no live site.
+own, and what goes with the call (the function named, an argument that replaced
+a parameter) is in none. For each variable, its live sites climb from their
+function to the home of the variable and stop at a function the variable was
+already seen in: one step per site and one per free entry. This replaces the
+site ranges, the run and the children kept while a scope is open, and closes
+decision 12 of "T6u: the seal": a literal the seal drops has no live site.
+
+**Allocations.** A unit makes two more in the two first shapes of `unit.rs`,
+three and four more in the other two (88, 88, 107 and 160 against 86, 86, 104
+and 156): the stacks of the first walk and the tables of the plan, once a unit
+at any width. A second unit in the same storage makes none
+(`the_splice_allocates_nothing_in_a_warm_unit`).
 
 ### 11.5 Worker prompt for T4b
 
