@@ -1469,6 +1469,227 @@ fn the_walks_reach_every_operand_of_every_form() {
     }
 }
 
+/// Two nodes of one builder are the same to every reader: kind, `aux`,
+/// the flags `kept`, what the shape says, and the operands in order.
+fn same_nodes<'a>(
+    b: &Builder<'a>,
+    left: &Expression<'a>,
+    right: &Expression<'a>,
+    kept: u16,
+    t: &T,
+) {
+    let (l, r) = (b.row(left), b.row(right));
+    assert_eq!(
+        (l.kind, l.aux, l.flags & kept),
+        (r.kind, r.aux, r.flags & kept),
+        "{t:?}"
+    );
+    if l.kind == Kind::BlockLit {
+        let facts = |row| {
+            let shape = b.shape(row);
+            (
+                shape.info,
+                shape.omitted,
+                shape.leading,
+                shape.trailing,
+                shape.exception,
+            )
+        };
+        assert_eq!(facts(l), facts(r), "{t:?}");
+    } else {
+        assert_eq!(l.payload, r.payload, "{t:?}");
+    }
+    match (l.kind, left, right) {
+        (Kind::Call, Expression::CallExpression(left), Expression::CallExpression(right)) => {
+            assert_eq!(left.arguments.len(), right.arguments.len(), "{t:?}");
+            for (left, right) in left.arguments.iter().zip(&right.arguments) {
+                same_nodes(b, argument_value(left), argument_value(right), kept, t);
+            }
+        }
+        (Kind::BlockLit | Kind::Optional | Kind::Spread | Kind::Object, ..) => {
+            assert_eq!(b.arity(left), b.arity(right), "{t:?}");
+            for index in 0..b.arity(left) {
+                match (b.operand(left, index), b.operand(right, index)) {
+                    (Operand::Node(left), Operand::Node(right)) => {
+                        same_nodes(b, left, right, kept, t)
+                    }
+                    (Operand::Undefined { unit: left }, Operand::Undefined { unit: right }) => {
+                        assert_eq!(left, right, "operand {index} of {t:?}")
+                    }
+                    _ => panic!("operand {index} of {t:?} is written in one of the two"),
+                }
+            }
+        }
+        (Kind::Var | Kind::Undefined | Kind::Number, ..) => {}
+        (kind, ..) => panic!("a {kind:?} in {t:?}"),
+    }
+}
+
+/// OCaml decides when it prints whether an optional field and the one
+/// argument of a call are written, so a substitution gives what building over
+/// the replacement gives: the text, the rows and the operands.
+#[test]
+fn a_substitution_gives_what_a_direct_build_gives() {
+    let record = || TagInfo::record(fields(&FIELDS), Mutable::Immutable);
+    let tagged = || inlined(&FIELDS, Some(VariantLiteralTag::Int(3)), Some("kind"));
+    let two = || TagInfo::record(fields(&[("a", true), ("b", false)]), Mutable::Immutable);
+    // Each over what is replaced, and the number of references to it.
+    type Over<'t> = (u32, Box<dyn Fn(T) -> T + 't>);
+    let over: Vec<Over<'_>> = vec![
+        // The reviewed cases.
+        (1, Box::new(|x| T::Block(two(), vec![x, v(2)]))),
+        (1, Box::new(|x| T::Some(b(x), false))),
+        (1, Box::new(|x| call(v(0), vec![x]))),
+        // Several fields, among them the required one.
+        (
+            4,
+            Box::new(|x| T::Block(record(), vec![x.clone(), x.clone(), x.clone(), x])),
+        ),
+        (
+            2,
+            Box::new(|x| T::Block(tagged(), vec![x.clone(), v(1), v(2), x])),
+        ),
+        (
+            1,
+            Box::new(|x| T::Block(record(), vec![v(1), x, v(2), v(2)])),
+        ),
+        // Fields left out before, between and after.
+        (
+            1,
+            Box::new(|x| T::Block(record(), vec![UNIT, v(1), x, UNDEFINED])),
+        ),
+        (
+            1,
+            Box::new(|x| T::Block(record(), vec![x, v(1), UNIT, UNDEFINED])),
+        ),
+        (
+            1,
+            Box::new(|x| T::Block(tagged(), vec![UNDEFINED, v(1), UNIT, x])),
+        ),
+        (
+            2,
+            Box::new(|x| T::Block(tagged(), vec![x.clone(), v(1), UNIT, x])),
+        ),
+        // A field beside a reference further down, and a block in a block.
+        (
+            2,
+            Box::new(|x| T::Block(two(), vec![x.clone(), call(v(0), vec![x])])),
+        ),
+        (
+            3,
+            Box::new(|x| {
+                let inner = T::Block(record(), vec![x.clone(), v(1), UNIT, x.clone()]);
+                T::Block(two(), vec![inner, x])
+            }),
+        ),
+        // Forms that write the operand whatever it is.
+        (
+            1,
+            Box::new(|x| T::Block(two(), vec![T::Some(b(x), true), v(2)])),
+        ),
+        (1, Box::new(|x| T::Block(TagInfo::Extension, vec![v(1), x]))),
+        (1, Box::new(|x| T::Object(vec![(K::Name("a"), x)]))),
+        (2, Box::new(|x| call(v(0), vec![x.clone(), x]))),
+        (1, Box::new(|x| call(v(0), vec![T::Spread(b(x))]))),
+        // A callee, and an argument of a call that is an argument.
+        (2, Box::new(|x| call(x.clone(), vec![x]))),
+        (1, Box::new(|x| call(v(0), vec![call(v(1), vec![x])]))),
+        (1, Box::new(|x| T::Some(b(T::Some(b(x), false)), false))),
+    ];
+    for (uses, over) in &over {
+        for by in [UNDEFINED, UNIT, v(2), T::Var(3, var::GLOBAL), T::Int(1)] {
+            let t = over(v(8));
+            // All at once, and one reference a call.
+            for each in [*uses, 1] {
+                for throw in [false, true] {
+                    let allocator = Allocator::default();
+                    let mut b = Builder::new(&allocator);
+                    let value = built(&t, &mut b).unwrap();
+                    let mut statement = if throw { b.throw(value) } else { b.exp(value) };
+                    for _ in 0..uses / each {
+                        let replaced =
+                            b.substitute(&mut statement, 8, each, |b| built(&by, b).unwrap());
+                        assert_eq!(replaced, each, "{t:?}");
+                    }
+                    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.null()), 0, "{t:?}");
+                    let value = built(&over(by.clone()), &mut b).unwrap();
+                    let direct = if throw { b.throw(value) } else { b.exp(value) };
+                    let (left, right) = (statement.value().unwrap(), direct.value().unwrap());
+                    // Of a global, which is not delay safe, only the flags the
+                    // substitution writes.
+                    let kept = if matches!(by, T::Var(_, var::GLOBAL)) {
+                        INHERITED
+                    } else {
+                        u16::MAX
+                    };
+                    same_nodes(&b, left, right, kept, &t);
+                    assert_eq!(statement.row.flags & kept, direct.row.flags & kept, "{t:?}");
+                    assert_eq!(
+                        text(&mut b, statement),
+                        text(&mut b, direct),
+                        "{t:?} by {by:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A shape that two blocks may share is not changed, and two substitutions
+/// in one block add up.
+#[test]
+fn a_field_left_out_later_gets_a_shape_of_its_own() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let tag = || TagInfo::record(fields(&FIELDS), Mutable::Immutable);
+    let t = T::Block(tag(), vec![v(7), v(1), v(8), v(2)]);
+    let value = built(&t, &mut b).unwrap();
+    let first = b.shape(value.row);
+    let mut statement = b.exp(value);
+    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.undefined(true)), 1);
+    assert_eq!(
+        b.substitute(&mut statement, 7, 1, |b| b.undefined(false)),
+        1
+    );
+    assert_eq!(b.shapes[0], first);
+    let t = T::Block(tag(), vec![UNDEFINED, v(1), UNIT, v(2)]);
+    let value = built(&t, &mut b).unwrap();
+    same_nodes(&b, statement.value().unwrap(), &value.expr, u16::MAX, &t);
+    let direct = b.exp(value);
+    assert_eq!(text(&mut b, statement), text(&mut b, direct));
+}
+
+/// A block of n optional fields, all replaced by one call: a step for the
+/// statement and the block, one per reference and one per field left out.
+#[test]
+fn a_substitution_of_every_field_is_linear() {
+    for n in [1_000, 10_000] {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let mark = b.mark();
+        for _ in 0..n {
+            let value = b.reference(8, 0);
+            b.push(value);
+        }
+        let value = b.block_literal(mark, &record_of(n), 0, 0).unwrap();
+        let mut statement = b.exp(value);
+        let before = (b.steps, b.nodes());
+        assert_eq!(
+            b.substitute(&mut statement, 8, n as u32, |b| b.undefined(false)),
+            n as u32
+        );
+        // What `make` builds is counted by its constructor.
+        let steps = b.steps - before.0 - (b.nodes() - before.1) as u64;
+        assert_eq!(steps, 2 + 2 * n as u64);
+        let block = statement.value().unwrap();
+        assert_eq!(b.arity(block), n);
+        assert!(
+            (0..n)
+                .all(|index| matches!(b.operand(block, index), Operand::Undefined { unit: false }))
+        );
+    }
+}
+
 /// A literal of `n` operands, each a reference.
 type Wide = for<'a, 'x> fn(&mut Builder<'a>, usize, &'x TagInfo) -> J<'a>;
 

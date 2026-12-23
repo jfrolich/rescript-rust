@@ -1357,9 +1357,18 @@ impl<'a> Builder<'a> {
     /// statement from the reference up to `statement`, and into the
     /// handle's row.
     ///
+    /// Where the form of a node depends on whether its direct operand is
+    /// `undefined`, the node gets the form its constructor gives it, since
+    /// OCaml decides when it prints: an optional field of a block is left
+    /// out ([`Builder::leave_out`]), and the one argument of a call or of
+    /// `Primitive_option.some` is dropped when it is the unit value. These
+    /// references are replaced where their parent is read, so with fewer
+    /// `uses` than references they come before the others below it.
+    ///
     /// One step per node the walk reads, until the last reference
     /// replaced: O(nodes of the statement); and, for a replacement that
-    /// brings such a flag, one store per node above it (the path from the
+    /// brings such a flag, one store per node above it; for a block that
+    /// leaves a field out, one step per operand it leaves out then (the path from the
     /// statement to the node in hand is kept in [`Builder::path`], one
     /// entry a level). The work stack is one vector of the call (its
     /// references borrow the statement, so the builder cannot keep it):
@@ -1451,9 +1460,12 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
-            if self.row(expr).kind == Kind::Json {
+            let row = self.row(expr);
+            if row.kind == Kind::Json {
                 continue;
             }
+            // The nodes from here on are what `make` gives: not entered.
+            let made = self.rows.len();
             path.push(expr.node_id().index() as u32);
             match expr {
                 Expression::UnaryExpression(node) => work.push(Pending::Expression(&mut node.argument)),
@@ -1503,6 +1515,28 @@ impl<'a> Builder<'a> {
                 }
                 Expression::CallExpression(node) => {
                     let node = &mut **node;
+                    if matches!(row.kind, Kind::Call | Kind::Optional)
+                        && let [argument] = node.arguments.as_mut_slice()
+                        && self.is_reference(shape::argument_value(argument), variable)
+                    {
+                        self.steps += 1;
+                        let copy = make(self);
+                        added |= self.inherit(&path, copy.row);
+                        replaced += 1;
+                        if copy.row.kind == Kind::Undefined && copy.row.aux == 1 {
+                            node.arguments.clear();
+                            if row.kind == Kind::Call {
+                                self.rows[node.node_id.get().index()].aux = 1;
+                            }
+                        } else {
+                            *shape::argument_value_mut(argument) = copy.expr;
+                        }
+                        if replaced == uses {
+                            break;
+                        }
+                        work.push(Pending::Expression(&mut node.callee));
+                        continue;
+                    }
                     work.push(Pending::Expression(&mut node.callee));
                     work.extend(node.arguments.iter_mut().map(|argument| Pending::Expression(shape::argument_value_mut(argument))));
                 }
@@ -1523,7 +1557,33 @@ impl<'a> Builder<'a> {
                     work.extend(node.elements.iter_mut().map(|element| Pending::Expression(shape::element_value_mut(element))))
                 }
                 Expression::ObjectExpression(node) => {
-                    work.extend(node.properties.iter_mut().map(|property| Pending::Expression(shape::property_value_mut(property))))
+                    let node = &mut **node;
+                    let mut undefined = false;
+                    for field in node.properties.iter_mut().rev().filter(|field| shape::is_optional(field)) {
+                        let value = shape::property_value_mut(field);
+                        if replaced == uses || !self.is_reference(value, variable) {
+                            continue;
+                        }
+                        self.steps += 1;
+                        let copy = make(self);
+                        added |= self.inherit(&path, copy.row);
+                        replaced += 1;
+                        undefined |= copy.row.kind == Kind::Undefined;
+                        *value = copy.expr;
+                    }
+                    if undefined {
+                        self.leave_out(node);
+                    }
+                    if replaced == uses {
+                        break;
+                    }
+                    work.extend(
+                        node.properties
+                            .iter_mut()
+                            .map(shape::property_value_mut)
+                            .filter(|value| value.node_id().index() < made)
+                            .map(Pending::Expression),
+                    )
                 }
                 Expression::TemplateLiteral(node) => work.extend(node.expressions.iter_mut().map(Pending::Expression)),
                 Expression::TaggedTemplateExpression(node) => {

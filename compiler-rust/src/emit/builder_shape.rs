@@ -285,6 +285,18 @@ fn property<'a>(
     ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(property, ast))
 }
 
+/// The `node_id` of the property of an optional field that is written: a
+/// property has no row, and this is no row's index. It is what
+/// `Builder::substitute` knows such a field by; whoever makes the property
+/// again writes it again.
+const OPTIONAL: NodeId = NodeId::from_usize(u32::MAX as usize - 1);
+
+/// Whether a property of a block is a field that is left out when its value
+/// is `undefined`. O(1).
+pub(super) fn is_optional(entry: &ObjectPropertyKind<'_>) -> bool {
+    matches!(entry, ObjectPropertyKind::ObjectProperty(node) if node.node_id.get() == OPTIONAL)
+}
+
 /// The key `[Symbol.for("name")]`. O(1).
 fn symbol_key<'a>(ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
     let mut arguments = ArenaVec::with_capacity_in(1, ast);
@@ -639,7 +651,15 @@ impl<'a> Builder<'a> {
                             omitted.push(Omitted((index as u32) << 1 | u32::from(operand.row.aux)));
                         }
                         Kind::Spread => return Err(Unsupported("standalone spread")),
-                        _ => properties.push(property(property_key(name, ast), operand.expr, ast)),
+                        _ => {
+                            let entry = property(property_key(name, ast), operand.expr, ast);
+                            if let ObjectPropertyKind::ObjectProperty(node) = &entry
+                                && optional
+                            {
+                                node.node_id.set(OPTIONAL);
+                            }
+                            properties.push(entry);
+                        }
                     }
                 }
                 shape.omitted = omitted.len() as u32 - omitted_at;
@@ -665,6 +685,50 @@ impl<'a> Builder<'a> {
                 payload,
             },
         ))
+    }
+
+    /// Take the optional fields that have become `undefined` out of a block
+    /// literal that is in the tree (`Builder::substitute` put them there):
+    /// the block gets the form and the row [`Builder::block_literal`] would
+    /// have given it, with a shape and a run of its own. One step per operand
+    /// left out, those that were included, and one read per property.
+    pub(super) fn leave_out(&mut self, node: &mut ObjectExpression<'a>) {
+        let id = node.node_id.get().index();
+        let shape = self.shape(self.rows[id]);
+        let before = shape.omitted_at as usize..(shape.omitted_at + shape.omitted) as usize;
+        let omitted_at = self.omitted.len();
+        let Self { rows, omitted, .. } = self;
+        // The operand the next property holds, once the fields left out
+        // before it are copied.
+        let (mut index, mut next) = (0, before.start);
+        let mut skip = usize::from(shape.leading);
+        node.properties.retain(|entry| {
+            if skip > 0 {
+                skip -= 1;
+                return true;
+            }
+            while next < before.end && omitted[next].0 >> 1 == index {
+                omitted.push(omitted[next]);
+                next += 1;
+                index += 1;
+            }
+            let value = rows[property_value(entry).node_id().index()];
+            let out = is_optional(entry) && value.kind == Kind::Undefined;
+            if out {
+                omitted.push(Omitted(index << 1 | u32::from(value.aux)));
+            }
+            index += 1;
+            !out
+        });
+        omitted.extend_from_within(next..before.end);
+        let run = (omitted.len() - omitted_at) as u32;
+        self.steps += u64::from(run);
+        self.rows[id].payload = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            omitted_at: omitted_at as u32,
+            omitted: run,
+            ..shape
+        });
     }
 
     /// The value a `throw` throws: an exception block gets the field `Error:

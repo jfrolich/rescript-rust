@@ -8061,7 +8061,17 @@ stack as it is.
    the walks stop at its kind.
 8. *The debug name* (`[Symbol.for("name")]`) is asked for by
    `Builder::debug`, a fact of the unit, not a parameter.
-9. *A polymorphic variant has one or two operands.* OCaml asserts two;
+9. *A substitution gives the form a direct build gives.* OCaml decides
+   when it prints whether an optional field and the one argument of a call
+   or of `Primitive_option.some` are written, and the export fold replaces
+   references in a tree that is built. So `Builder::substitute` decides
+   again where it reads the parent: a call drops the argument that became
+   the unit value and sets its `aux`; a block goes through `leave_out`,
+   which gives it a new `Shape` and a new run of the fields left out (one
+   step per entry). `substitute` has no tag information, so a written
+   optional field is marked: the `node_id` of its property, which has no
+   row, is `OPTIONAL`.
+10. *A polymorphic variant has one or two operands.* OCaml asserts two;
    the legacy printer drops the rest of a longer one, which would leave
    operands no `Shape` accounts for. `Err`.
 
@@ -8112,6 +8122,7 @@ node kept, and `Js::refill` is the constructor again with that id.
   `substitute`.
 - *T6e.* A function that is an arrow's body under an identity `Some` needs
   its `pife` bit, which codegen reads on the function node only.
+  `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
 - *T6f.* A `Spread` that is no element or argument has no form: the
   constructors that return `Result` refuse it, and the walk of the JS IR
   refuses it elsewhere, as `Build::expr` does.
@@ -8119,7 +8130,10 @@ node kept, and `Js::refill` is the constructor again with that id.
   (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
   J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
 - *T6v.* `Js` returns `E` and not `Result`: the implementation keeps the
-  first `Unsupported` and gives the unit up at its end.
+  first `Unsupported` and gives the unit up at its end. Two forms of `bin`
+  also depend on an operand and are not decided again by `substitute`: `x
+  === null || x === undefined`, and `0 - x`, when the replacement is what
+  completes them.
 
 ### 11.5 Worker prompt for T4b
 
