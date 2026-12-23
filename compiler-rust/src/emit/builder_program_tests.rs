@@ -642,44 +642,50 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
 /// used one bell always, and printed a dropped piece inside a template.)
 #[test]
 fn the_hole_of_raw_javascript_is_in_no_other_text() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Text {
+        Template,
+        Tagged,
+        Regex,
+        Directive,
+        String,
+        Raw,
+    }
+    use Text::*;
     let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
     for bells in ["\u{7}", "\u{7}\u{7}\u{7}", "\u{7}a\u{7}\u{7}"] {
         for tail in ["", "0$", "1$", "$"] {
             for dropped in [false, true] {
-                let held = format!("x{bells}{tail}y");
-                let mut b = Builder::new(&allocator);
-                let mark = b.hole();
-                let mut values = vec![raw(&mut b, "first()", false)];
-                if dropped {
-                    values.clear();
+                // Alone in its unit, so that each is known to be recorded.
+                for kind in [Template, Tagged, Regex, Directive, String, Raw] {
+                    b.clear();
+                    assert_eq!(b.hole(), "\u{7}", "a new unit starts with one bell");
+                    let held = format!("x{bells}{tail}y");
+                    let first = raw(&mut b, "first()", false);
+                    let from = b.mark();
+                    let (value, printed) = match kind {
+                        Template => (b.template(std::iter::once(held.as_str()), from, 0).unwrap(), format!("`{held}`")),
+                        Tagged => {
+                            let tag = b.reference(1, 0);
+                            (b.tagged(tag, std::iter::once(held.as_str()), from, 0).unwrap(), format!("v1`{held}`"))
+                        }
+                        Regex => (b.json(&format!("/{held}/"), 0).unwrap(), format!("/{held}/")),
+                        Directive => {
+                            let directive = format!("'{held}'");
+                            let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY).unwrap();
+                            b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
+                            (literal, format!("() => {{\n  \"{held}\";\n}}"))
+                        }
+                        String => (b.string(&held, 0), format!("\"{}\"", held.replace('\u{7}', "\\x07"))),
+                        Raw => (raw(&mut b, &format!("`{held}`"), false), format!("(`{held}`)")),
+                    };
+                    let (value, before) = if dropped { (value, "") } else { (b.str_append(first, value), "(first()) + ") };
+                    let statement = b.declare(5, 0, Some(value));
+                    // An arrow is an operand in parentheses.
+                    let printed = if kind == Directive && !dropped { format!("({printed})") } else { printed };
+                    assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = {before}{printed};"), "{kind:?}");
                 }
-                let from = b.mark();
-                let template = b.template(std::iter::once(held.as_str()), from, 0).unwrap();
-                values.push(template);
-                let (tag, from) = (b.reference(1, 0), b.mark());
-                values.push(b.tagged(tag, std::iter::once(held.as_str()), from, 0).unwrap());
-                values.push(b.json(&format!("/{held}/"), 0).unwrap());
-                values.push(b.string(&held, 0));
-                let code = format!("`{held}`");
-                values.push(raw(&mut b, &code, false));
-                let directive = format!("'{held}'");
-                let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY).unwrap();
-                b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
-                values.push(literal);
-                assert!(b.hole().len() > mark.len());
-                let from = b.mark();
-                values.into_iter().for_each(|value| b.push(value));
-                let array = b.array(from, 0);
-                let statement = b.declare(5, 0, Some(array));
-                let printed = text(&mut b, statement).unwrap();
-                let first = if dropped { "" } else { "  (first()),\n" };
-                let string = held.replace('\u{7}', "\\x07");
-                let expected = format!(
-                    "let v5 = [\n{first}  `{held}`,\n  v1`{held}`,\n  /{held}/,\n  \"{string}\",\n  (`{held}`),\n  () => {{\n    \"{held}\";\n  }}\n];"
-                );
-                assert_eq!(printed, expected);
-                b.clear();
-                assert_eq!(b.hole(), mark, "a new unit starts with one bell");
             }
         }
     }
@@ -1099,6 +1105,15 @@ fn a_tag_costs_its_members() {
                 steps.push(b.steps - before);
             }
         }
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        b.preserve = true;
+        let (tag, child) = (b.reference(1, 0), b.int(1));
+        let tag = b.dot(tag, "First", None, false);
+        let tag = b.dot(tag, "Second", None, false);
+        let mut statement = element(&mut b, tag, |b| b.push(child), one_child(false, false));
+        write_elements(&mut b, &mut statement).unwrap();
+        assert_eq!(text(&mut b, statement).unwrap(), "<v1.First.Second>\n  {1}\n</v1.First.Second>;");
         // The child is a step.
         assert_eq!(steps, [2_000, 3_001, 20_000, 30_001]);
     };

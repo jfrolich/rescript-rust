@@ -8316,13 +8316,13 @@ one row and counts one step; "per" says what it counts beside that.
 | `rest(variable, kind, fields, value)` | `Rest`, `aux` as `declare`, the variable | field |
 | `function(header, parameters, form, directive, body)` | `Fun`, `form` (`fun::{METHOD, ASYNC, RETURN_UNIT, DIRECTIVE}`), `header`: the key of the scope row and of the body's list | parameter |
 | `qualified(variable, module, member, import)` | `Qualified`, 0, `import` | byte of the name |
-| `raw(text, id, statement)` | `Raw`, the statement bit, the index of its `Raw` | byte of the text, which is classified by a parse |
+| `raw(text, id, statement, variable)` | `Raw`, the statement bit, the index of its `Raw` | byte of the text, which is classified by a parse |
 | `jsx(callee, mark, Element, keys, text, info)` | `Jsx`, `jsx::{CHILDREN, PRESERVE, FRAGMENT}`, `info` | operand, byte of the names |
 | `string(text, id)` (T6a, changed) | `Str`, 0, `id`: what J-E1, J-E2 and J-M12 read | byte |
 | `while_`, `break_`, `continue_` (T6b, changed) | unchanged; the label is an id (decision 2) | - |
 | `take_value(statement)`, `locate`, `locate_statement`, `finish_of`, `rest_fields` | readers and small edits | `rest_fields`: field |
-| `write_label`, `write_arrow`, `write_method`, `write_declaration`, `write_element` | print forms, called by the seal with its decision (decision 4) | statement or operand moved |
-| `program(body, File)`, `scoping(names)`, `print(body, File, names, source_map)` | - | import, export, statement, variable, byte |
+| `write_label`, `write_arrow`, `write_method`, `write_declaration`, `write_element` | print forms, called by the seal with its decision (decision 4) | statement or operand moved, member of a tag |
+| `program(body, File, text)`, `scoping(names)`, `print(body, File, names, source_map)` | - | import, attribute, export, statement, variable, byte |
 
 `PURE` to `DUPLICABLE` are those of `bir/j/facts.rs`: all five for a
 `Qualified`, none for `Raw` and `Jsx`, those of a literal for a `Fun`. A
@@ -8332,7 +8332,8 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
 
 1. *A range loop is given a variable for its cached bound, always, and the
    constructor decides whether it is used.* The bound is cached unless it is
-   a number or a reference (OCaml `js_dump.ml`, `ForRange`). The export fold
+   a number or a name, bound by the unit or not (OCaml `js_dump.ml`,
+   `ForRange`). The export fold
    can put a member read where a reference stood, after the loop is built, so
    `substitute` decides again and needs the variable then; it is in the row
    of the loop's test, the one place of the node that has no row of its own
@@ -8370,17 +8371,25 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    and `write_method` and `write_declaration` write `let self = this;` when
    the seal says the body uses it (known when the names are).
 6. *`%raw`.* A `Raw` keeps its decoded text in the arena, the id of its text
-   and what the classification said; the node is a placeholder the text pass
-   of `emit/raw.rs` replaces. The parentheses depend on whether it is a
-   statement, an arrow's body or an operand. That is said by who puts it
+   and what the classification said. The parentheses depend on whether it is
+   a statement, an arrow's body or an operand. That is said by who puts it
    there (`exp`, `write_arrow`; `take_value` takes it back), not read from a
-   parent. It is never indented: OCaml writes the text as it is. The
-   placeholder cannot be chosen after the names, as today, so it starts with
-   the bell (`raw::MARK`), which is in no name and which `oxc_codegen` escapes
-   in a string (it leaves most control characters as they are). A piece that
-   was dropped may be missing from the text. A raw statement that is only a
-   comment, at the start of a file, stands before the imports, as OCaml
-   prints it; today's emitter now does that too (`emit::program`).
+   parent. It is never indented: OCaml writes the text as it is.
+   The node is a reference to a variable of its own, and the printed name of
+   that variable is the hole the text pass of `emit/raw.rs` fills. As every
+   name it comes from the `Scoping`, so `print` chooses it: bells, the number
+   of the piece and `$`. The bell is in no name, and `oxc_codegen` escapes it
+   in a string (not every control character). What is printed as it is
+   written (a template, a tagged template, a directive, a regular expression)
+   can hold it: the constructor records the longest run of bells
+   (`keep_verbatim`), and a hole has one more. Nothing is refused, a dropped
+   piece is in no text, and a unit without such text has one bell. Cost: one
+   search for a byte per such text.
+   A raw statement that is only a comment, at the start of a file, stands
+   before the program, the `"use strict"` of CommonJS and the imports, as
+   OCaml prints it (`js_dump_program.ml`, `pp_deps_program`); since a
+   directive of the tree is printed first, it is part of the text before the
+   tree. `emit::program` does the same.
 7. *A clause's `break`* is a statement without a row at the end of the case,
    and `take_body` and `set_body` leave it there: the lowering's list does
    not hold it (`ClauseMeta::should_break`).
@@ -8408,33 +8417,69 @@ source map tokens, raw text) is shared, not copied. The seal's (T6e):
 `tail_effect`, `arrow_function_body`'s caller, `chain_children`, and the levels
 of `Build::with_indent`.
 
-**How it is tested.** Every file `emit::program::emit` writes in a unit test
-is built by the builder too and compared, text and source map
-(`builder_file_tests.rs`), and so are the 1,165 files of `tests/tests` and the
-runtime where today's emitter does not give up. `builder_program_tests.rs`
-builds each form directly and through `substitute` and compares text, row and
-readers; `bir/j/rows_stmt_tests.rs` (`both`) compares rows and readers with
-those of rows.
+**How it is tested.** Every file given to `emit::program::emit` in a unit
+test is built by the builder too. What today's emitter writes is compared as
+text and source map; what it refuses is compared with the legacy printer's
+text, after `reformat`. The corpus test makes 1,953 outputs of the sources of
+`tests/tests` and the runtime: 1,165 against today's emitter, 786 against the
+legacy printer, and 2 (a sequence in JSX) are compared with nothing. It
+asserts the reasons, so a new one is seen. Not compared: the source map of an
+output today's emitter refuses to map, and CommonJS for `tests/tests`, whose
+reference build has none. `builder_program_tests.rs` builds each form directly
+and through `substitute` and compares text, row and readers;
+`bir/j/rows_stmt_tests.rs` (`both`) compares rows and readers with those of
+rows.
+
+**What can still be refused.** T6s cannot flip while a program reaches one:
+from then on there is no other printer. "Reached" is tried on small sources,
+not proved.
+
+| `Unsupported` | Where | Reached by | Removed by |
+| --- | --- | --- | --- |
+| nullish comparison target equality | `bin` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
+| range initializer sequence without cached bound | `print` (`commas`) | `for i in {g(); 1} to n` | T6e. OCaml writes `let i = g(), 1`, which is no JavaScript; the tree can only hold `(g(), 1)`. To decide: accept that text, and delete `commas` |
+| JSX sequence container | `write_element` | two outputs of the corpus: `{(a, b)}` in kept JSX | T6e: `oxc_codegen` drops the parentheses, so it needs another form of the node |
+| non-string function directive | `function` | `@directive("use strict")` | T6e: OCaml writes the text as a statement, which raw JavaScript can hold |
+| block literal: float tag, float literal | `scalar`, `number` | `@as(0x1.8) A(int)`; a constant is normalized before | T6e: normalize the tag as a constant. OCaml writes `0x1.8`, which is no JavaScript |
+| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | No slice yet. T6s needs one before it: positions for nodes without a token, and columns after raw text |
+| standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
+| assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
+| non-decimal bigint | `number` | none: the parser refuses the literal | T6f asserts it |
+| block literal: size of a polymorphic variant | `block_literal` | none: `#a(1, 2)` holds one tuple | T6f asserts it |
+| template segment count; invalid JSON expression | `template`, `tagged`, `json` | none: the parser and the external's check | T6f asserts it |
+| non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
+| method without this parameter | `function` | none: `@this` on `()` is an error | T6v |
+| raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
+| JSX computed tag | `write_element` | none: an external's name must be an identifier, and an exported name is converted to one | T6e asserts it |
+| source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
+| raw placeholder collision | `raw::fill` | none since decision 6 | T6f, with the prefix of `Build` |
+
+The refusals of `emit/build.rs` and the naming pass go with those files (T6f,
+T6s). The seal does not exist yet: T6e adds its own to this table, or none.
 
 **Found for later slices.**
 
 - *T6e.* The driver `Walk` of `builder_file_tests.rs` takes the seal's
   decisions, in the order the seal can take them: it is what the seal's
   output is compared with. A dropped statement is left out before `list`;
-  `is_omitted_raw` says which raw literals are. A function under an identity
+  `is_omitted_raw` says which raw literals are. A call of the global `delete`
+  prints as `delete(x)`, which `reformat` writes `delete x`: the seal writes the
+  operator. The flat sequence is the seal's too (finding 5). A function under an identity
   `Some` that is an arrow's body gets its parentheses from `write_arrow`.
 - *T6f.* `print` allocates its table of seen raw pieces and the name table,
-  once a unit. A directive and a raw text are parsed, and the parser and
-  codegen recurse on the nesting of the text, as for JSON (T6c, decision 7).
+  once a unit. A directive and a raw text are parsed, and the parser
+  recurses on the nesting of the text, as for JSON (T6c, decision 7).
+  `oxc_codegen` recurses on the nesting of the tree: 10,000 nested `try`
+  overflow a stack of 2 MB, as with today's emitter.
   The comparison in `emit::program::emit` goes when the builder is the path.
-  The bell in a template beside a dropped raw piece of the same number would
-  be read as its place: `Build` has the same limit with its prefix.
 - *T6g.* A string literal's payload is the id of its text.
 - *T6v.* `for_range` takes a variable for the bound, always; the replay names
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
   `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.
   `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
-  `locate_statement` take one and refuse what has no token.
+  `locate_statement` take one and refuse what has no token. `Js::raw` makes a
+  variable for the piece (`new_var_id`), which the replay does not name; a
+  variable that is printed without a name fails a debug assertion of `print`.
 
 ### 11.5 Worker prompt for T4b
 
