@@ -517,7 +517,14 @@ fn a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing() {
         lambda(a, &[s], body)
     };
     let new = new_text(build, None, &[2]).0;
-    assert!(new.contains("return ext(s.a);"), "{new}");
+    assert_eq!(new.trim_start().split("\n\nexport").next().unwrap(), "\
+function run(s) {
+  let k = () => {
+    (({a: __unused0, ...__rest}) => __rest)(s);
+    return ext(s.a);
+  };
+  return ext(k, k);
+}");
     assert_eq!(new, legacy_text(build, &[1, 3, 8, 4, 7]));
     let legacy = legacy_text(build, &[1, 3, 4, 7]);
     assert!(legacy.contains("return ext(a);") && !legacy.contains("let {a"), "{legacy}");

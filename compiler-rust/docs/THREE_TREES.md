@@ -8095,7 +8095,13 @@ splice makes no second copy and keeps the declaration, so such a unit differs
 in check mode. It is reachable from source, no unit of the corpora has it, and
 it is the one form in which the splice was found to
 differ. The backend in use stays as it is there: OCaml's program throws too,
-so there is no output to match. The same second mapping
+so there is no output to match. A second form is like it, found with T4d: a
+record rest that is dead, in a function literal that is an argument of a spliced
+call. OCaml and the backend in use print a read of a variable that is declared
+nowhere, and the lowering prints the program that runs ("T4d: the record rest",
+"What differs from the backend in use").
+
+The same second mapping
 removes a pair of functions that only call each other; the Lambda passes drop
 such a group before the lowering.
 
@@ -8219,8 +8225,10 @@ switch n {
 
 OCaml and the backend in use print `ext(a, 1)`, with `a` declared nowhere. The
 splice (T4g) makes every dead rest a statement, so the lowering prints
-`ext(s.a, 1)`, and such a unit differs in check mode. No unit of the corpora has
-it (`a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing`).
+`ext(s.a, 1)`, and such a unit differs in check mode. Decided: the lowering keeps
+the program that runs, as in T4g's form of a function called above its
+declaration, and the comparison stays exact. No unit of the corpora has
+it, and it is in no parity fixture; a test holds the text (`a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing`).
 
 **The interface** gets four functions of `JsStmt`: `replace_members`,
 `declare_returned`, `rest_pattern` and `rest_info`. Rows have them; the
