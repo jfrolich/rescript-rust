@@ -9,7 +9,10 @@ use crate::js_ir::arena::{
     Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, Stmt, StmtKind, StmtList, VarDecl,
 };
 use crate::js_ir::build::{exp as E, stmt as S};
-use crate::js_ir::walk::{Mapper, map_block_with_items, map_expression_children};
+use crate::js_ir::op::UsedStats;
+use crate::js_ir::walk::{
+    Mapper, map_block_with_items, map_expression_children, map_statement_children,
+};
 use crate::lambda::LetKind;
 
 pub(crate) fn apply_js_record_rest_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -141,6 +144,20 @@ fn record_rest_value(j: &JsArena, statement: Stmt) -> Option<Expr> {
 struct RecordRest;
 
 impl Mapper for RecordRest {
+    /// OCaml's tail-call pass has replaced the declaration of a function it
+    /// inlined by an empty block (js_pass_tailcall_inline.ml:189); the Rust
+    /// pass left the declaration, marked dead. What it reads is no read of a
+    /// removed field.
+    fn statement(&mut self, j: &mut JsArena, statement: Stmt) -> Stmt {
+        if let StmtKind::Variable(declaration) = j.sk(statement)
+            && j.var(declaration).ident_info.used_stats == UsedStats::DeadPure
+        {
+            let empty = j.stmt_list(&[]);
+            return j.rekind_stmt(statement, StmtKind::Block(empty));
+        }
+        map_statement_children(self, j, statement)
+    }
+
     fn block(&mut self, j: &mut JsArena, block: StmtList) -> StmtList {
         map_block_with_items(self, j, block)
     }

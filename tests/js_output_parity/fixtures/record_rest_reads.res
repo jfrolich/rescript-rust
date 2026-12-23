@@ -222,6 +222,54 @@ let restOfRest = (s: r) => {
   (rest, s.a, bc.b)
 }
 
+// A function inlined at its one call reads where the call stands, and no longer
+// where it was declared: `a` belongs to the second rest, and the branch a
+// constant argument drops reads nothing.
+let inlinedAfterRest = (s: r) => {
+  let {a: _, b: _, ...rest as first} = s
+  let f = x => {
+    use(first)
+    ext(s.a, x)
+  }
+  let {a: _, b: _, ...rest as second} = s
+  use(second)
+  f(ext(1, 2))
+}
+let inlinedWithoutBranch = (s: r) => {
+  let {a: _, b: _, ...rest as rest} = s
+  let f = (x, y) => {
+    if x {
+      use(s.a)
+      use(s.a)
+    } else {
+      use(s.b)
+      use(y)
+    }
+    ext(y, y)
+  }
+  use(rest)
+  f(false, 2)
+}
+let inlinedParameter = (s: r) => {
+  let {a: _, b: _, ...rest as rest} = s
+  let f = (x: r, y) => {
+    use(x.a)
+    ext(x.a, y)
+  }
+  use(rest)
+  f(s, 2)
+}
+let restInInlinedFunction = (s: r) => {
+  let f = (x: r) => {
+    let {a: _, b: _, ...rest as rest} = x
+    use(rest)
+    use(x.a)
+    ext(s.b, x.b)
+  }
+  use(s.a)
+  f(s)
+}
+
 // Records that are not the source keep their reads.
 let otherRecord = (s: r, t: r) => {
   let {a: _, b: _, ...rest as rest} = s
