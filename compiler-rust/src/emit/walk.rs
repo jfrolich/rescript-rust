@@ -486,7 +486,6 @@ pub(super) fn statement_children(
             visit(Expression(e))?;
             let t = a.string_switch(id);
             for c in &t.clauses {
-                switch_tag_supported(&c.tag_type)?;
                 visit(Block(c.clause.body))?;
             }
             if let Some(b) = t.default {
@@ -573,33 +572,30 @@ pub(super) enum JsxForm {
 /// Legacy JSX meets tag, key, spread, props, children (never the runtime
 /// callee). Sequence containers remain unsupported: codegen drops their
 /// required parentheses, including explicit ParenthesizedExpression nodes.
-pub(super) fn jsx_form(
-    a: &JsArena,
-    id: crate::js_ir::arena::JsxId,
-    preserve: bool,
-) -> Result<(crate::js_ir::arena::JsxInfo, JsxForm), Unsupported> {
+pub(super) fn jsx_form(a: &JsArena, id: crate::js_ir::arena::JsxId, preserve: bool) -> (crate::js_ir::arena::JsxInfo, JsxForm) {
     let jsx = a.jsx(id);
-    if a.props(jsx.props)
-        .iter()
-        .any(|(key, _)| !matches!(key, crate::js_ir::arena::PropName::Lit(_)))
-    {
+    let form = if !crate::js_ir::printer::jsx_printable(a, &jsx, preserve) {
+        JsxForm::Runtime
+    } else if crate::js_ir::printer::is_empty_fragment(a, &jsx) {
+        JsxForm::Fragment
+    } else {
+        JsxForm::Element
+    };
+    (jsx, form)
+}
+
+/// What `emit::build` does not write of the element `jsx` in the form `form`.
+pub(super) fn jsx_supported(a: &JsArena, jsx: &crate::js_ir::arena::JsxInfo, form: &JsxForm) -> Result<(), Unsupported> {
+    let props = a.props(jsx.props);
+    if props.iter().any(|(key, _)| !matches!(key, crate::js_ir::arena::PropName::Lit(_))) {
         return Err(Unsupported("symbol JSX key"));
     }
-    if !crate::js_ir::printer::jsx_printable(a, &jsx, preserve) {
-        return Ok((jsx, JsxForm::Runtime));
+    if matches!(form, JsxForm::Runtime) {
+        return Ok(());
     }
-    let fragment = crate::js_ir::printer::is_empty_fragment(a, &jsx);
-    for value in jsx
-        .key
-        .into_iter()
-        .chain(a.props(jsx.props).iter().map(|(_, v)| *v))
-        .chain(
-            jsx.children
-                .into_iter()
-                .flat_map(|c| a.exprs(c).iter().copied()),
-        )
-    {
-        let mut value = value;
+    let children = jsx.children.map_or(&[][..], |children| a.exprs(children));
+    for value in jsx.key.iter().chain(props.iter().map(|(_, value)| value)).chain(children) {
+        let mut value = *value;
         while let ExprKind::OptionalBlock(inner, true) = a.ek(value) {
             value = inner;
         }
@@ -607,14 +603,7 @@ pub(super) fn jsx_form(
             return Err(Unsupported("JSX sequence container"));
         }
     }
-    Ok((
-        jsx,
-        if fragment {
-            JsxForm::Fragment
-        } else {
-            JsxForm::Element
-        },
-    ))
+    Ok(())
 }
 
 /// Destructuring declarations meet excluded-field binders before the rest

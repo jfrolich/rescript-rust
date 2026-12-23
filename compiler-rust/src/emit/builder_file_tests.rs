@@ -4,26 +4,28 @@
 //! [`Walk`] builds a program of JS IR through the constructors of the builder,
 //! from the leaves up, and takes the decisions the seal will take (T6e): the
 //! form of a function, `else if`, what is left out, flat chains, the
-//! indentation of JSX. `emit::program::emit` gives every file it writes in a
-//! unit test to [`compare`], so each oracle test of `emit/` is a test of the
-//! builder too.
+//! indentation of JSX. `emit::program::emit` gives every file of a unit test
+//! to [`compare`], written or refused, so each oracle test of `emit/` is a
+//! test of the builder too.
 use super::super::builder::{Builder, J, Kind, List, Mark, S, var};
 use super::super::builder_jsx::Element;
 use super::super::builder_program::{Arrow, Bound, Case, fun};
 use super::super::builder_shape::{Key, Scalar};
 use super::super::naming::Names;
-use super::super::program::FileOptions;
+use super::super::program::{FileOptions, emit};
 use super::super::sourcemap::{Options, Spans};
 use super::super::{Unsupported, walk};
 use super::{Export, File, Import};
 use crate::ident::Ident;
-use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, JsDepsProgram, JsxId, PropName, Stmt, StmtKind, StmtList};
+use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, JsDepsProgram, JsProgram, JsxId, PropName, Stmt, StmtKind, StmtList};
 use crate::js_ir::op::{BinOp, Kind as Module, MutableFlag};
 use crate::js_ir::{ModuleFormat, ModulePathResolver, printer};
 use ahash::AHashMap;
+use js_reformat::{ReformatOptions, reformat};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Statement};
 use oxc_span::SPAN;
+use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, Unsupported>;
 
@@ -259,7 +261,6 @@ impl<'a, 'r> Walk<'a, 'r> {
                 sequence
             }
             ExprKind::Call(callee, args, _) => {
-                walk::call_supported(a, callee)?;
                 let callee = self.expr(callee, 15)?;
                 let mark = self.arguments(a.exprs(args), level)?;
                 self.b.call(callee, mark, 0, walk::pure_call(a, e))
@@ -367,8 +368,7 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     fn jsx(&mut self, id: JsxId, level: u8) -> Result<J<'a>> {
         let a = self.a;
-        let jsx = a.jsx(id);
-        let (_, form) = walk::jsx_form(a, id, self.b.preserve)?;
+        let (jsx, form) = walk::jsx_form(a, id, self.b.preserve);
         let runtime = matches!(form, walk::JsxForm::Runtime);
         let extra = usize::from(runtime && level == 15 && self.indent == 0 && !self.member_target);
         let props = a.props(jsx.props);
@@ -488,7 +488,9 @@ impl<'a, 'r> Walk<'a, 'r> {
         if !walk::omitted_expression(self.a, e) {
             let value = self.expr(e, 0)?;
             let statement = self.b.exp(value);
-            self.b.stage(statement);
+            if !self.b.is_omitted_raw(&statement) {
+                self.b.stage(statement);
+            }
         }
         Ok(())
     }
@@ -789,23 +791,207 @@ pub(in crate::emit) fn built(
     b.print(body, &file, variables.printed.iter().map(String::as_str), source_map.zip(spans.as_ref()))
 }
 
-thread_local! {
-    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// What [`compare`] did in this thread.
+#[derive(Clone, Default)]
+struct Outcomes {
+    /// Compared with today's emitter, text and source map.
+    emitter: usize,
+    /// Refused by today's emitter and compared with the legacy printer, text
+    /// only, by the reason of the refusal.
+    legacy: BTreeMap<&'static str, usize>,
+    /// Refused by the builder too, or by [`Walk`] for it.
+    neither: BTreeMap<&'static str, usize>,
 }
 
-/// Give a file `emit::program` wrote to the builder: the same text and the
-/// same source map.
+thread_local! {
+    static OUTCOMES: std::cell::RefCell<Outcomes> = std::cell::RefCell::default();
+}
+
+/// Give a file of `emit::program` to the builder: the same text and the same
+/// source map. A file today's emitter refuses is compared with the legacy
+/// printer after `reformat`, without its source map, when the builder writes
+/// it.
 pub(in crate::emit) fn compare(
     program: &JsDepsProgram,
     resolver: &ModulePathResolver,
     directives: &[String],
     options: FileOptions,
     source_map: Option<&Options<'_>>,
-    expected: &(String, Option<String>),
+    expected: &Result<(String, Option<String>)>,
 ) {
-    let actual = built(program, resolver, directives, options, source_map);
-    assert_eq!(actual.as_ref(), Ok(expected), "the builder's file is not today's");
-    COMPARED.set(COMPARED.get() + 1);
+    let reason = match expected {
+        Ok(expected) => {
+            let actual = built(program, resolver, directives, options, source_map);
+            assert_eq!(actual.as_ref(), Ok(expected), "the builder's file is not today's");
+            return OUTCOMES.with_borrow_mut(|outcomes| outcomes.emitter += 1);
+        }
+        Err(reason) => reason.0,
+    };
+    match built(program, resolver, directives, options, None) {
+        Ok((text, _)) => {
+            let FileOptions { debug, jsx_preserve, header } = options;
+            let legacy = crate::js_ir::program_printer::print_deps_program_with_directives_and_options(
+                program,
+                Some(resolver),
+                directives,
+                debug,
+                jsx_preserve,
+                header,
+            );
+            let mode = ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() };
+            assert_eq!(reformat(&text, mode), reformat(&legacy, mode), "{reason}: the builder's file is not the legacy printer's");
+            OUTCOMES.with_borrow_mut(|outcomes| *outcomes.legacy.entry(reason).or_default() += 1);
+        }
+        Err(reason) => OUTCOMES.with_borrow_mut(|outcomes| *outcomes.neither.entry(reason.0).or_default() += 1),
+    }
+}
+
+/// The file of `statements` in both module formats, given to [`compare`].
+fn compare_statements(statements: Vec<Stmt>, a: JsArena, jsx_preserve: bool) -> [Result<(String, Option<String>)>; 2] {
+    let program = JsDepsProgram { program: JsProgram::new_in(statements, vec![], a), modules: vec![], side_effect: None };
+    [ModuleFormat::EsModule, ModuleFormat::CommonJs].map(|format| {
+        let resolver = ModulePathResolver::from_compile_options(None, None, Some(format), None, None, None, false);
+        emit(&program, &resolver, &[], FileOptions { debug: false, jsx_preserve, header: false }, None, None)
+    })
+}
+
+/// The forms today's emitter refuses and the builder writes, against the
+/// legacy printer.
+#[test]
+fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
+    use crate::ident::IdentFlags;
+    use crate::js_ir::arena::{Clause, FieldPos, StringClauseInfo, StringSwitchInfo};
+    use crate::js_ir::{CallInfo, JsRawInfo};
+    use crate::lambda::SwitchCaseTag;
+    fn raw(a: &mut JsArena, code: &str, is_stmt: bool) -> Expr {
+        let raw = a.raw_id(JsRawInfo { code: code.into(), is_stmt });
+        a.expr(ExprKind::RawJsCode(raw))
+    }
+    fn var(a: &mut JsArena, name: &str) -> Expr {
+        let id = a.ident_id(Ident::new(name, 0, IdentFlags::JS));
+        a.expr(ExprKind::Var(id))
+    }
+    fn compared(statements: Vec<Stmt>, a: JsArena, preserve: bool, refused: Option<&'static str>) {
+        for result in compare_statements(statements, a, preserve) {
+            assert_eq!(result.err().map(|reason| reason.0), refused);
+        }
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        assert_eq!((emitter, neither), (if refused.is_none() { 2 } else { 0 }, BTreeMap::new()));
+        assert_eq!(legacy, refused.map(|reason| (reason, 2)).into_iter().collect());
+    }
+
+    // Raw JavaScript as a statement: a literal prints its comment or nothing.
+    const ELISION: Option<&str> = Some("raw literal expression statement elision");
+    for (code, is_stmt, refused) in [
+        ("12", false, ELISION),
+        ("/* c */ 12", false, ELISION),
+        ("// c\n12", false, ELISION),
+        ("\"text\"", false, ELISION),
+        ("a + b", false, None),
+        ("name", false, None),
+        ("function f() {}", false, None),
+        ("x => x", false, None),
+        ("x();\n  y()", true, None),
+    ] {
+        let mut a = JsArena::default();
+        let (raw, name) = (raw(&mut a, code, is_stmt), var(&mut a, "name"));
+        let new = a.expr(ExprKind::New(name, None));
+        let statements = vec![a.stmt(StmtKind::Exp(new)), a.stmt(StmtKind::Exp(raw)), a.stmt(StmtKind::Exp(new))];
+        compared(statements, a, false, refused);
+    }
+
+    // The operator `delete`, which the lowering calls as a function.
+    let mut a = JsArena::default();
+    let (callee, object, field) = (var(&mut a, "delete"), var(&mut a, "object"), a.str("field"));
+    let member = a.expr(ExprKind::StaticIndex(object, field, FieldPos::new(None)));
+    let (args, info) = (a.expr_list(&[member]), a.call_id(CallInfo::default()));
+    let call = a.expr(ExprKind::Call(callee, args, info));
+    let statements = vec![a.stmt(StmtKind::Exp(call))];
+    compared(statements, a, false, Some("delete call syntax"));
+
+    // A bigint case in another radix or with separators.
+    const RADIX: Option<&str> = Some("switch bigint radix");
+    for (digits, refused) in [("0x1F", RADIX), ("-0x1F", RADIX), ("1_000", RADIX), ("007", None)] {
+        let mut a = JsArena::default();
+        let scrutinee = var(&mut a, "n");
+        let clause = Clause { body: a.stmt_list(&[]), should_break: true, comment: None, source_loc: None };
+        let clauses = vec![StringClauseInfo { tag_type: SwitchCaseTag::BigInt(digits.into()), clause }];
+        let switch = a.string_switch_id(StringSwitchInfo { clauses, default: None });
+        let statements = vec![a.stmt(StmtKind::StringSwitch(scrutinee, switch))];
+        compared(statements, a, false, refused);
+    }
+}
+
+/// The tag of an element decides between JSX and a call by how its name is
+/// spelled, and by whether it is read as a member or as the tag of a variant.
+#[test]
+fn the_tag_of_an_element_is_that_of_today_s_emitter() {
+    use crate::ident::IdentFlags;
+    use crate::js_ir::arena::{FieldPos, JsxInfo};
+    use crate::js_ir::ModuleId;
+    for (name, component) in [("component", false), ("Component", true), ("$component", true)] {
+        for (module, read) in [(false, None), (false, Some(false)), (false, Some(true)), (true, None), (true, Some(false))] {
+            let mut a = JsArena::default();
+            let id = Ident::new(name, 0, IdentFlags::JS);
+            let mut tag = if module {
+                let external = Module::External { name: "m".into(), default: false, import_attributes: None };
+                let module = a.qual_id(ModuleId { id, kind: external, dynamic_import: false }, None);
+                a.expr(ExprKind::Qualified(module))
+            } else {
+                let id = a.ident_id(id);
+                a.expr(ExprKind::Var(id))
+            };
+            if let Some(of_variant) = read {
+                let field = a.str("field");
+                tag = a.expr(match of_variant {
+                    true => ExprKind::CamlBlockTag(tag, field),
+                    false => ExprKind::StaticIndex(tag, field, FieldPos::new(None)),
+                });
+            }
+            let (callee, child) = (a.expr(ExprKind::Null), a.expr(ExprKind::Bool(true)));
+            let (props, children) = (a.prop_list(&[]), Some(a.expr_list(&[child])));
+            let element = JsxInfo { callee, tag, spread: None, props, children, key: None, multi: false, fragment: false };
+            let element = a.jsx_id(element);
+            let element = a.expr(ExprKind::Jsx(element));
+            let statements = vec![a.stmt(StmtKind::Exp(element))];
+            for result in compare_statements(statements, a, true) {
+                let (text, _) = result.unwrap();
+                // A member is a component whatever its object is called.
+                let jsx = match read {
+                    None => component,
+                    Some(of_variant) => !of_variant,
+                };
+                assert_eq!(text.contains("</"), jsx, "{name} {module} {read:?}: {text}");
+            }
+        }
+    }
+}
+
+/// `let self = this;` stands after the directive of a method and the empty
+/// statement of a `;` that is written in it.
+#[test]
+fn this_stands_after_the_directive_of_a_method() {
+    use crate::ident::IdentFlags;
+    use crate::js_ir::arena::FunInfo;
+    for directive in [None, Some("'use x'"), Some("'use x';"), Some("'use x';;")] {
+        let mut a = JsArena::default();
+        let this = Ident::new("self", 7, IdentFlags::NONE);
+        let (params, text, read) = (a.ident_list(&[this]), directive.map(|text| a.str(text)), a.ident_id(this));
+        let read = a.expr(ExprKind::Var(read));
+        let new = a.expr(ExprKind::New(read, None));
+        let body = [a.stmt(StmtKind::Exp(new)), a.stmt(StmtKind::Return(read))];
+        let body = a.stmt_list(&body);
+        let method =
+            FunInfo { is_method: true, params, loop_params: None, body, return_unit: false, async_: false, directive: text };
+        let method = a.fun_id(method);
+        let method = a.expr(ExprKind::Fun(method));
+        let new = a.expr(ExprKind::New(method, None));
+        let statements = vec![a.stmt(StmtKind::Exp(new))];
+        for result in compare_statements(statements, a, false) {
+            let (text, _) = result.unwrap();
+            assert!(text.contains("let self = this;\n"), "{directive:?}: {text}");
+        }
+    }
 }
 
 /// An element of every header: with and without a spread, a key and named
@@ -814,11 +1000,9 @@ pub(in crate::emit) fn compare(
 /// where today's emitter writes JSX, and its text, by [`compare`].
 #[test]
 fn an_element_of_every_header_is_that_of_today_s_emitter() {
-    use crate::emit::program::emit;
-    use crate::js_ir::arena::{JsProgram, JsxInfo};
-    let before = COMPARED.get();
+    use crate::js_ir::arena::JsxInfo;
     let (mut kept, mut called) = (0, 0);
-    let names = [None, Some("a"), Some("data-x"), Some("\\\"aria-label"), Some("a b"), Some("Symbol")];
+    let names = [None, Some("a"), Some("\\\"Data-x\""), Some("data-x"), Some("\\\"aria-label\""), Some("a b"), Some("Symbol")];
     let children = [(None, false), (Some(0), true), (Some(0), false), (Some(1), false), (Some(1), true), (Some(2), true), (Some(2), false)];
     for header in 0..names.len() * children.len() * 16 {
         let (bits, rest) = (header % 16, header / 16);
@@ -840,29 +1024,45 @@ fn an_element_of_every_header_is_that_of_today_s_emitter() {
         let element = a.jsx_id(element);
         let element = a.expr(ExprKind::Jsx(element));
         let statement = a.stmt(StmtKind::Exp(element));
-        let program = JsDepsProgram { program: JsProgram::new_in(vec![statement], vec![], a), modules: vec![], side_effect: None };
-        let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        let options = FileOptions { debug: false, jsx_preserve: preserve, header: false };
-        match emit(&program, &resolver, &[], options, None, None) {
-            Ok((text, _)) if text.contains("null(") => called += 1,
-            Ok(_) => kept += 1,
-            // A key today's emitter refuses (and `Walk` with it):
-            // `a_symbol_among_the_props_is_no_jsx` of `builder_program_tests.rs`.
-            Err(reason) => assert_eq!(name, Some("Symbol"), "{reason:?}"),
+        for result in compare_statements(vec![statement], a, preserve) {
+            match result {
+                Ok((text, _)) if text.contains("null(") => called += 1,
+                Ok(_) => kept += 1,
+                Err(reason) => assert_eq!((name, reason.0), (Some("Symbol"), "symbol JSX key")),
+            }
         }
     }
-    assert_eq!(COMPARED.get() - before, kept + called);
-    // JSX: preserved, one of the three names it can write (or none), and one of
-    // the four lists of children it can hold.
-    assert_eq!((kept, called), (3 * 4 * 8, 5 * 7 * 16 - 3 * 4 * 8));
+    // JSX: preserved, one of the names it can write (or none), and one of the
+    // four lists of children it can hold. In two module formats.
+    assert_eq!((kept, called), (2 * 5 * 4 * 8, 2 * (6 * 7 * 16 - 5 * 4 * 8)));
+    let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+    // The builder writes the key today's emitter refuses.
+    assert_eq!((emitter, legacy, neither), (kept + called, BTreeMap::from([("symbol JSX key", 2 * 7 * 16)]), BTreeMap::new()));
 }
 
-/// Every source of `tests/tests` and of the runtime that today's emitter
-/// writes, with its functions, loops and JSX in all their combinations: as ES
-/// module and CommonJS, with JSX kept and called, and with a source map.
-/// Needs the reference build of both.
+/// The reasons today's emitter refuses outputs of the corpora.
+const REFUSED: [&str; 10] = [
+    "JSX sequence container",
+    "delete call syntax",
+    "raw literal expression statement elision",
+    "source map: eta-reduced declaration",
+    "source map: located compound expression",
+    "source map: statement without start token",
+    "source map: string concatenation",
+    "source map: switch clause markers",
+    "source map: transformed function body",
+    "source map: verbatim raw JavaScript",
+];
+/// Those the builder refuses too: nothing is compared.
+const NEITHER: [&str; 1] = ["JSX sequence container"];
+
+/// Every source of `tests/tests` and of the runtime in three outputs: an ES
+/// module with JSX kept, CommonJS (of the runtime), and an ES module with a
+/// source map and JSX called. Each is compared with today's emitter, or with
+/// the legacy printer (its text) where today's emitter refuses it. Needs the
+/// reference build of both.
 #[test]
-fn the_files_of_the_corpora_are_those_of_today_s_emitter() {
+fn the_outputs_of_the_corpora_are_those_of_the_other_printers() {
     use crate::driver::{CompilerOptions, compile_file_to_js_with_options};
     use crate::emit::{PrinterMode, PrinterStats};
     use crate::js_ir::source_map::SourceMapMode;
@@ -888,10 +1088,12 @@ fn the_files_of_the_corpora_are_those_of_today_s_emitter() {
         let directories: std::collections::BTreeSet<_> = files.iter().map(|path| path.parent().unwrap().to_path_buf()).collect();
         let output = tempfile::tempdir().unwrap();
         let stats = std::sync::Arc::new(PrinterStats::default());
-        let before = COMPARED.get();
+        let mut outputs = 0;
         for path in &files {
             let library = path.parent() == Some(runtime.as_path());
             let module = path.file_stem().unwrap().to_str().unwrap();
+            // CommonJS for the runtime only: the reference build of
+            // `tests/tests` has no CommonJS output its modules could require.
             for (format, preserve, map) in [
                 (ModuleFormat::EsModule, true, SourceMapMode::None),
                 (ModuleFormat::CommonJs, false, SourceMapMode::None),
@@ -900,6 +1102,7 @@ fn the_files_of_the_corpora_are_those_of_today_s_emitter() {
                 if format == ModuleFormat::CommonJs && !library {
                     continue;
                 }
+                outputs += 1;
                 let options = CompilerOptions {
                     js_printer: PrinterMode::Oxc(stats.clone()),
                     runtime_path: Some(runtime.clone()),
@@ -930,9 +1133,14 @@ fn the_files_of_the_corpora_are_those_of_today_s_emitter() {
             }
         }
         let coverage = stats.snapshot();
-        println!("{coverage:?}");
-        assert_eq!(COMPARED.get() - before, coverage.supported, "every file written is compared");
-        assert!(coverage.supported > 1_000);
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        println!("{emitter} with today's emitter, {legacy:?} with the legacy printer, {neither:?} with neither");
+        assert_eq!(emitter, coverage.supported, "every file written is compared");
+        assert!(emitter > 1_000);
+        // Why today's emitter refuses an output: a new reason is looked at.
+        assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
+        assert_eq!(neither.into_keys().collect::<Vec<_>>(), NEITHER);
+        assert_eq!(coverage.unsupported.values().sum::<usize>(), outputs - emitter);
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
 }

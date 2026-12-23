@@ -41,11 +41,12 @@ pub(super) fn emit(
     source_map: Option<&super::sourcemap::Options<'_>>,
     audit: Option<&mut Vec<super::RawSegment>>,
 ) -> Result<(String, Option<String>), Unsupported> {
-    let file = emit_file(program, resolver, directives, options, source_map, audit)?;
-    // Every file a unit test writes is written by the builder too.
+    let file = emit_file(program, resolver, directives, options, source_map, audit);
+    // Every file of a unit test is written by the builder too, and compared
+    // with this one, or with the legacy printer's when this one is refused.
     #[cfg(test)]
     super::builder_file::tests::compare(program, resolver, directives, options, source_map, &file);
-    Ok(file)
+    file
 }
 
 pub(super) fn emit_file(

@@ -301,7 +301,8 @@ impl<'a, 'r> Build<'a, 'r> {
         id: crate::js_ir::arena::JsxId,
         level: u8,
     ) -> Result<Expression<'a>, Unsupported> {
-        let (jsx, form) = walk::jsx_form(self.arena, id, self.jsx_preserve)?;
+        let (jsx, form) = walk::jsx_form(self.arena, id, self.jsx_preserve);
+        walk::jsx_supported(self.arena, &jsx, &form)?;
         match form {
             walk::JsxForm::Fragment => {
                 return Ok(Expression::new_jsx_fragment(
