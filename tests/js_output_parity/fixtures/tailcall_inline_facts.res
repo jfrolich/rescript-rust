@@ -61,3 +61,20 @@ let inString = () =>
   | "b" => use(2)
   | _ => use(3)
   }
+// The branch with the self call is folded away while the loop is lowered. The
+// loop keeps the copy of its parameter.
+let folded = y => {
+  let rec go = n => { use(n); if "a" == "b" { go(n + 1) } else { num(n) } }
+  use(1)
+  go(y)
+}
+let foldedOne = (y, z) => {
+  let rec go = (n, k, m) => { use(k); if 'a' == 'b' { go(n + 1, k, m) } else if ext(m) { go(n, k, m + 1) } else { num(n) } }
+  use(1)
+  go(y, z, 1)
+}
+let foldedConst = () => {
+  let rec go = n => { use(n); if 1n == 2n { go(n + 1) } else { num(n) } }
+  use(1)
+  go(0)
+}

@@ -390,6 +390,7 @@ mod tests {
         let body = j.stmt_list(&[call]);
         let info = j.fun_id(FunInfo {
             params,
+            loop_params: None,
             body,
             is_method: false,
             return_unit: false,

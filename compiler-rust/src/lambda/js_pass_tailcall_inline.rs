@@ -7,7 +7,6 @@
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use crate::ident::Ident;
-use crate::js_ir::BinOp;
 use crate::js_ir::arena::{
     Block, Expr, ExprKind, FunInfo, IdentId, IdentList, JsArena, JsDepsProgram as DepsProgram,
     JsProgram as Program, Stmt, StmtKind, StmtList, StringClauseInfo, VarDecl,
@@ -203,12 +202,21 @@ struct TailcallInlineState<'a> {
     active_decls: Vec<Ident>,
 }
 
-/// An inlineable function declaration: handles to its parameters and body,
-/// shared with the declaration itself.
+/// An inlineable function: handles to its parameters and body, shared with
+/// the function literal itself.
 #[derive(Debug, Clone, Copy)]
 struct InlineFunctionDecl {
     params: IdentList,
+    loop_params: Option<IdentList>,
     body: StmtList,
+}
+
+impl InlineFunctionDecl {
+    /// `None` for a method, an async function or one with a directive.
+    fn of(info: FunInfo) -> Option<Self> {
+        let FunInfo { is_method, params, loop_params, body, async_, directive, return_unit: _ } = info;
+        (!is_method && !async_ && directive.is_none()).then_some(Self { params, loop_params, body })
+    }
 }
 
 impl<'a> TailcallInlineState<'a> {
@@ -308,16 +316,9 @@ impl<'a> TailcallInlineState<'a> {
         match j.ek(func) {
             ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args),
             ExprKind::Fun(f) => {
-                let info = j.fun(f);
-                if !info.is_method
-                    && !info.async_
-                    && info.directive.is_none()
-                    && j.ident_slice(info.params).len() == j.exprs(args).len()
-                {
-                    Some(self.inline_function_call(j, info.params, info.body, args))
-                } else {
-                    None
-                }
+                let function = InlineFunctionDecl::of(j.fun(f))?;
+                (j.ident_slice(function.params).len() == j.exprs(args).len())
+                    .then(|| self.inline_function_call(j, function, args))
             }
             _ => None,
         }
@@ -350,26 +351,25 @@ impl<'a> TailcallInlineState<'a> {
         self.inline_decls.remove(ident);
 
         self.statuses.insert(*ident, UsedStats::DeadPure);
-        Some(self.inline_function_call(j, decl.params, decl.body, args))
+        Some(self.inline_function_call(j, decl, args))
     }
 
     fn inline_function_call(
         &mut self,
         j: &mut JsArena,
-        params: IdentList,
-        body: StmtList,
+        function: InlineFunctionDecl,
         args: crate::js_ir::arena::ExprList,
     ) -> Block {
         // OCaml re-transforms the stored, already transformed body at the
         // call site but binds the arguments as they are, so a function
         // passed as an argument keeps the calls in its body
         // (`compiler/core/js_pass_tailcall_inline.ml:186-192`).
-        let body = j.block_vec(body);
+        let body = j.block_vec(function.body);
         let processed_body = self.block_items(j, &body);
-        let params = j.ident_slice(params).to_vec();
-        let immutable_mask = immutable_param_mask(j, &params, &processed_body);
+        let params = j.ident_slice(function.params).to_vec();
+        let loop_params = function.loop_params.map_or(vec![], |list| j.ident_slice(list).to_vec());
         let args = j.expr_vec(args);
-        inline_tailcall_call(j, self.assignable, &immutable_mask, &params, args, processed_body)
+        inline_tailcall_call(j, self.assignable, &loop_params, &params, args, processed_body)
     }
 }
 
@@ -436,15 +436,7 @@ fn inline_function_decl_from_variable(a: &JsArena, decl: &VarDecl) -> Option<Inl
     let ExprKind::Fun(f) = a.ek(decl.value?) else {
         return None;
     };
-    let FunInfo {
-        is_method,
-        params,
-        body,
-        async_,
-        directive,
-        ..
-    } = a.fun(f);
-    (!is_method && !async_ && directive.is_none()).then_some(InlineFunctionDecl { params, body })
+    InlineFunctionDecl::of(a.fun(f))
 }
 
 struct OncePureDecls<'s> {
@@ -464,43 +456,14 @@ impl Visitor for OncePureDecls<'_> {
     }
 }
 
-fn immutable_param_mask(a: &JsArena, params: &[Ident], body: &[Stmt]) -> Vec<bool> {
-    params
-        .iter()
-        .map(|param| !block_assigns_ident(a, body, param))
-        .collect()
-}
-
-fn block_assigns_ident(a: &JsArena, block: &[Stmt], ident: &Ident) -> bool {
-    struct Assigns<'i> {
-        ident: &'i Ident,
-        found: bool,
-    }
-    impl Visitor for Assigns<'_> {
-        fn visit_expression(&mut self, a: &JsArena, e: Expr) {
-            if let ExprKind::Bin(BinOp::Eq, left, _) = a.ek(e)
-                && let ExprKind::Var(lhs) = a.ek(left)
-                && a.ident(lhs).same(self.ident)
-            {
-                self.found = true;
-            }
-        }
-        fn done(&self) -> bool {
-            self.found
-        }
-    }
-    let mut assigns = Assigns {
-        ident,
-        found: false,
-    };
-    walk_block(&mut assigns, a, block);
-    assigns.found
-}
-
+/// `loop_params` are the parameters a self tail call of the function assigns,
+/// in the order of `params` (`FunInfo::loop_params`). They are declared,
+/// whether or not such an assignment is left in the body: OCaml reads the mask
+/// made while the loop was compiled (`Js_fun_env.no_tailcall`).
 fn inline_tailcall_call(
     j: &mut JsArena,
     assignable: &HashSet<Ident>,
-    immutable_mask: &[bool],
+    loop_params: &[Ident],
     params: &[Ident],
     args: Vec<Expr>,
     body: Block,
@@ -508,13 +471,9 @@ fn inline_tailcall_call(
     let mut bindings = Vec::new();
     let mut substitution = InlineSubstitution::default();
 
-    for ((param, arg), immutable) in params
-        .iter()
-        .copied()
-        .zip(args)
-        .zip(immutable_mask.iter().copied())
-    {
-        if immutable {
+    let mut loop_params = loop_params.iter().peekable();
+    for (param, arg) in params.iter().copied().zip(args) {
+        if loop_params.next_if(|loop_param| loop_param.same(&param)).is_none() {
             // An argument that may change before the inlined body reads the
             // parameter is bound like other expressions
             // (js_pass_tailcall_inline.ml, `inline_call`).
@@ -545,8 +504,8 @@ fn inline_tailcall_call(
 /// The substitution that inlining a tail call applies to the callee body:
 /// each parameter bound to a variable is renamed to it, and each parameter
 /// bound to a substitutable constant is replaced by the constant. Both apply
-/// only to parameters that are never assigned, so every occurrence of such a
-/// parameter is a read.
+/// only to parameters no self tail call assigns, so every occurrence of such
+/// a parameter is a read.
 #[derive(Clone, Default)]
 struct InlineSubstitution {
     vars: HashMap<Ident, Ident>,
