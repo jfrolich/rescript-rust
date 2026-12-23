@@ -1692,10 +1692,10 @@ Open, read from the code and not tested:
   use after the close.
 
 Part A leftovers, done: the hazard of (a) is pinned
-(`a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global_of_its_name`
-in `bir/lower/oracle_tests.rs`: the new side prints
-`ext(globalThis.Other)`, the legacy side `ext(Other)`, so the hazard is
-real, not only read), and `SForRangeExisting` has a rule test
+(`a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_global_of_its_name`
+in `bir/lower/oracle_tests.rs`: until "T4g: the splice" the new side
+printed `ext(globalThis.Other)` and the legacy side `ext(Other)`; the
+decision now runs after the seal and both print `ext(Other)`), and `SForRangeExisting` has a rule test
 (`a_loop_over_an_existing_variable_binds_nothing_and_the_declaration_of_its_target_covers_it`
 in `globals.rs`; the lowering never builds that statement, only the import
 of JavaScript into `Bir` does, so the test builds `Bir` directly).
@@ -14608,7 +14608,7 @@ these lines and in no other: in `shadow_rule`, `new_text(build, None,
 becomes `&[3, 4, 5, 6]`; the same list loses its 1 in
 `the_lowering_decides_the_shadowed_global_the_tail_call_pass_would_hide`,
 `an_imported_module_shadows_the_global_of_its_name_everywhere`,
-`a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global_of_its_name`,
+`a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_global_of_its_name`,
 `shadow_after_substitution` and
 `an_assigned_element_the_substitution_pass_binds_shadows_the_global`
 (one call each, with the comment above it where it names the passes);

@@ -1843,13 +1843,12 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
 }
 
 #[test]
-fn a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global_of_its_name() {
-    // THREE_TREES.md 11.4, "T5 design" (a), the hazard: `run = c => {
-    // ignore(c ? Other.run : ext()); return ext(<global Other>) }`. The
-    // lowering counts one live reference to the module `Other` and
-    // qualifies the global; P1 drops the pure branch `Other.run`, so the
-    // legacy external-shadow pass, after P1, sees no reference to the
-    // module and leaves the global plain. Both texts are pinned.
+fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_global_of_its_name() {
+    // THREE_TREES.md 11.4, "T5 design" (a): `run = c => { ignore(c ?
+    // Other.run : ext()); return ext(<global Other>) }`. F3 drops the pure
+    // branch `Other.run`, the one reference to the module, so the global
+    // is not shadowed. The decision reads the counts after the seal; before
+    // "T4g: the splice" it read them before and qualified the global.
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
     use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
@@ -1869,12 +1868,9 @@ fn a_module_whose_only_reference_the_flatten_pass_drops_still_shadows_the_global
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
     let (new, marked) = new_text(build, Some(&resolver), &[3, 4, 5, 6]);
-    let legacy = legacy_text(build, &[1, 2, 3, 4, 5, 6]);
-    assert_eq!(marked, 1);
-    // The new side: qualified.
-    assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(globalThis.Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
-    // The legacy side: the global stays plain.
-    assert_eq!(legacy, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
+    assert_eq!(marked, 0);
+    assert_eq!(new, legacy_text(build, &[1, 2, 3, 4, 5, 6]));
+    assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
 }
 
 /// THREE_TREES 11.4, "T5 part B as redesigned": the naming log of the unit

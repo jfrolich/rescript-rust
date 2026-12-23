@@ -124,22 +124,25 @@ mod tests {
     // (`seal::Work::pending`), reserved once a unit by its nodes
     // (`names::Storage::reserve`), so that a block or a literal a rule
     // takes apart grows nothing (THREE_TREES 11.4, "T6u: the seal",
-    // decision 14).
+    // decision 14). T4g: the seal is a walk of its own before the replay,
+    // so its stacks of open lists and held statements are allocated too:
+    // one more here, two and three where lists nest (11.4, "T4g: the
+    // splice").
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 86);
+        assert_unit_allocation_count("conditionals", 87);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 104);
+        assert_unit_allocation_count("switches", 106);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 86);
+        assert_unit_allocation_count("applications", 87);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 156);
+        assert_unit_allocation_count("untagged", 159);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

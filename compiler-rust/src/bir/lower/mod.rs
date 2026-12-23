@@ -846,8 +846,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.arena.finish_bulk(root);
         // Materialize legacy-owned dependency records only at the output boundary.
         let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
-        // THREE_TREES 11.4, "T5 design": every list is the one the flatten
-        // pass receives, so the bindings around a reference are final.
+        // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
+        // so the bindings around a reference are final where the shadowed
+        // globals are decided and the names given.
+        self.names.reserve(&self.arena);
+        seal::run(&mut self.js, &mut self.arena, &mut block, &mut self.names.seal, &mut self.names.scratch.staged);
         globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
@@ -896,14 +899,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// program's imports are those with a live reference that are neither
     /// dynamic nor unresolved, in the order of the module list
     /// (`lam_compile::module_sort_cmp`). The replay's storage is the
-    /// state's (`names::Storage`), sized here once per unit
-    /// (`names::Storage::reserve`). Cost: one step per import and a sort of
+    /// state's (`names::Storage`), sized by `State::finish` once per
+    /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
     /// the named ones, one per reservation, and `names::replay`.
     fn replay_names(&mut self, root: &mut B::S, printed: &mut crate::emit::Printed) -> (names::Replayed, Vec<crate::bir::ImportId>) {
         let mut storage = std::mem::take(&mut self.names);
         let scope = self.arena.js_scope.as_ref().expect("lowering scope");
         let modules = &self.arena.pools.j_modules;
-        storage.reserve(&self.arena);
         storage.imports.clear();
         storage.imports.extend((0..modules.len())
             .filter(|&index| {
@@ -917,7 +919,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
         let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
-        let names::Storage { tables, scratch, imports, reservations } = &mut storage;
+        let names::Storage { tables, scratch, imports, reservations, .. } = &mut storage;
         let program = names::Program {
             imports,
             reservations,
