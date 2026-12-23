@@ -51,27 +51,30 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
     fallback_blocks: Vec<(bool, Block)>,
 }
 
-/// Whether `lam` is a sequence whose parts OCaml compiles to a value and not
-/// to a statement (`compile_lambda` with `EffectCall Not_tail`). One step per
-/// part, on an explicit stack; no part is entered.
-fn is_expression_sequence(a: &LamArena, lam: Lam) -> bool {
+/// The number of nodes of the sequence `lam`, or `None` when it is not a
+/// sequence or OCaml compiles a part of it to a statement and not to a value
+/// (`compile_lambda` with `EffectCall Not_tail`). One step per node counted,
+/// on an explicit stack; no part is entered.
+fn expression_sequence_len(a: &LamArena, lam: Lam) -> Option<usize> {
     if !matches!(a.view(lam), View::Sequence(..)) {
-        return false;
+        return None;
     }
+    let mut nodes = 0;
     let mut parts = smallvec::SmallVec::<[Lam; 8]>::from_slice(&[lam]);
     while let Some(part) = parts.pop() {
+        nodes += 1;
         match a.view(part) {
-            View::Sequence(first, second) => parts.extend([first, second]),
+            View::Sequence(first, second) => parts.extend([second, first]),
             View::Apply { .. }
             | View::Prim(..)
             | View::Function { .. }
             | View::Var(_)
             | View::GlobalModule(_)
             | View::Const(_) => {}
-            _ => return false,
+            _ => return None,
         }
     }
-    true
+    Some(nodes)
 }
 
 fn block_last_is_return_throw_or_continue(j: &JsArena, block: &[Stmt]) -> bool {
@@ -560,7 +563,7 @@ impl LambdaCompiler {
         lam: Lam,
     ) -> BlockOutput {
         let output = self.compile_effect_block_output(a, lam);
-        if output.block.len() < 2 || !is_expression_sequence(a, lam) {
+        if output.block.len() < 2 || expression_sequence_len(a, lam).is_none() {
             return output;
         }
         let mut joined = None;
@@ -1965,3 +1968,7 @@ impl LambdaCompiler {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lam_compile_branch_tests.rs"]
+mod branch_tests;

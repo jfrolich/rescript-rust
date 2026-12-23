@@ -189,6 +189,78 @@ mod oracle_tests {
         assert_eq!(state.location_steps, 10_001);
     }
 
+    /// `n` located calls in a sequence, nested to the right or to the left.
+    fn located_sequence(
+        a: &mut LamArena,
+        locations: &mut crate::lambda::LamLocTable,
+        at: usize,
+        n: usize,
+        right: bool,
+    ) -> crate::lambda::arena::Lam {
+        let mut call = |a: &mut LamArena, i: usize| {
+            let start = at + i * 10;
+            let loc = crate::location::Location::new(Default::default(), start, start + 5);
+            let value = a.const_(Constant::Int { i: start as i32, comment: None });
+            a.prim_raw(P::PinitMod, &[value], locations.intern(loc))
+        };
+        let mut root = call(a, 0);
+        for i in 1..n {
+            let part = call(a, i);
+            root = if right { a.seq_raw(part, root) } else { a.seq_raw(root, part) };
+        }
+        root
+    }
+
+    /// Branches of one, two and three expressions: the sequences are joined,
+    /// so an `if` folds the same branches and keeps the same locations.
+    #[test]
+    fn sequence_branches_and_defaults_have_the_mappings_of_legacy() {
+        for cases in 1..=3 {
+            for sizes in 0..27 {
+                for right in [false, true] {
+                    let mut a = LamArena::new();
+                    let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                    let bodies: Vec<_> = [sizes % 3, sizes / 3 % 3, sizes / 9, 1]
+                        .into_iter()
+                        .take(cases + 1)
+                        .enumerate()
+                        .map(|(i, n)| {
+                            located_sequence(&mut a, &mut locations, 100 * i, n + 1, right)
+                        })
+                        .collect();
+                    let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                    let keys = ["a", "b", "c"];
+                    let refs: Vec<_> = keys.into_iter().zip(bodies.iter().copied()).take(cases).collect();
+                    let root = a.string_switch(x, &refs, Some(bodies[cases]));
+                    super::super::oracle_tests::compare_mapped(a, root, &locations);
+                }
+            }
+        }
+    }
+
+    /// One step per node of each sequence, whatever its nesting, and none
+    /// for a branch that is one call.
+    #[test]
+    fn the_sequence_of_a_branch_is_read_once_per_node() {
+        for n in [1, 1_000, 10_000] {
+            for right in [false, true] {
+                let mut a = LamArena::new();
+                let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                let body = located_sequence(&mut a, &mut locations, 0, n, right);
+                let default = located_sequence(&mut a, &mut locations, 5, n, right);
+                let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                let root = a.string_switch(x, &[("a", body)], Some(default));
+                let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+                let root = input.root;
+                let mut state = State::new(input);
+                state.probe(Cx::effect(), root).unwrap();
+                let nodes = if n == 1 { 0 } else { 2 * (2 * n - 1) };
+                assert_eq!(state.sequence_part_steps, nodes, "{n} parts, right {right}");
+                assert!(state.statements.pushed <= 4 * n + 8, "{} statements", state.statements.pushed);
+            }
+        }
+    }
+
     #[test]
     fn switch_clause_and_fallthrough_mappings_match_legacy() {
         for kind in 0..4 {
