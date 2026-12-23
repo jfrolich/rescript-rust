@@ -8002,7 +8002,7 @@ Status: built, for tests only: `emit/builder_shape.rs` and
 
 **The functions.** All are of `Builder`; each writes one node and one row
 and counts one step, and a list constructor one more per operand since the
-mark. The doc comments say the rest.
+mark, `record_rest` one more per label. The doc comments say the rest.
 
 | Function | Row: `aux`, `payload` | Cost beside the steps | `PURE`, `STRICT` | `DELAY_SAFE` | `SUBEXPR` | `DUPLICABLE` |
 | --- | --- | --- | --- | --- | --- | --- |

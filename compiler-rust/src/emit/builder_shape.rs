@@ -930,7 +930,8 @@ impl<'a> Builder<'a> {
     /// The record left of `value` without the fields `labels`, printed as the
     /// arrow `({a: __unused0, ...__rest}) => __rest` called with it (OCaml
     /// `js_dump.ml:578`); `info` is the lowering's id of the fields. No name
-    /// of the unit is in the arrow. O(fields), and the bytes of their names.
+    /// of the unit is in the arrow. One step per field, and the bytes of its
+    /// name.
     pub fn record_rest<'s>(
         &mut self,
         value: J<'a>,
@@ -939,6 +940,7 @@ impl<'a> Builder<'a> {
     ) -> J<'a> {
         use std::fmt::Write;
         let flags = of_operand(value.row, 0);
+        self.steps += labels.len() as u64;
         let Self { ast, text, .. } = self;
         let binding = |name| {
             let binding = BindingIdentifier::new(SPAN, name, ast);

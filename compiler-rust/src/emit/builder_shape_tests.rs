@@ -1748,7 +1748,8 @@ fn a_substitution_of_every_field_is_linear() {
     }
 }
 
-/// A literal of `n` operands, each a reference.
+/// A literal of `n` parts, and what it has beside them: how many operands a
+/// part is, and how many operands there are that are no part.
 type Wide = for<'a, 'x> fn(&mut Builder<'a>, usize, &'x TagInfo) -> J<'a>;
 
 fn operands<'a>(b: &mut Builder<'a>, n: usize) -> Mark {
@@ -1765,28 +1766,38 @@ fn operands<'a>(b: &mut Builder<'a>, n: usize) -> Mark {
     mark
 }
 
-const WIDE: [(&str, Wide); 5] = [
-    ("array", |b, n, _| {
+const WIDE: [(&str, usize, usize, Wide); 7] = [
+    ("array", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.array(mark, 0)
     }),
-    ("object", |b, n, _| {
+    ("object", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.object(mark, (0..n as u32).map(Key::Name), |_| "name", 0)
             .unwrap()
     }),
-    ("block", |b, n, tag| {
+    ("block", 1, 0, |b, n, tag| {
         let mark = operands(b, n);
         b.block_literal(mark, tag, 0, 0).unwrap()
     }),
-    ("constructor", |b, n, _| {
+    ("constructor", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.block_literal(mark, &TagInfo::Extension, 0, 0).unwrap()
     }),
-    ("template", |b, n, _| {
+    ("template", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.template(std::iter::repeat_n("text", n + 1), mark, 0)
             .unwrap()
+    }),
+    ("tagged", 1, 1, |b, n, _| {
+        let tag = b.reference(1, 0);
+        let mark = operands(b, n);
+        b.tagged(tag, std::iter::repeat_n("text", n + 1), mark, 0)
+            .unwrap()
+    }),
+    ("record rest", 0, 1, |b, n, _| {
+        let value = b.reference(1, 0);
+        b.record_rest(value, std::iter::repeat_n("name", n), 0)
     }),
 ];
 
@@ -1797,11 +1808,11 @@ fn record_of(n: usize) -> TagInfo {
     )
 }
 
-/// One step a node and one an operand, at 1,000 and at 10,000 operands, and
+/// One step a node and one a part, at 1,000 and at 10,000 operands, and
 /// nothing allocated outside the arena once the builder is warm.
 #[test]
-fn a_wide_literal_costs_two_steps_an_operand_and_no_allocation() {
-    for (name, wide) in WIDE {
+fn a_wide_literal_costs_its_parts_and_no_allocation() {
+    for (name, each, other, wide) in WIDE {
         let tags = [1_000, 10_000].map(record_of);
         let mut steps = [0; 2];
         for (at, n) in [1_000, 10_000].into_iter().enumerate() {
@@ -1813,13 +1824,14 @@ fn a_wide_literal_costs_two_steps_an_operand_and_no_allocation() {
             b.text.reserve(32);
             let allocations = allocation_counter::measure(|| {
                 let value = wide(&mut b, n, &tags[at]);
-                assert_eq!(b.arity(&value.expr), n);
+                assert_eq!(b.arity(&value.expr), each * n + other);
             });
             assert_eq!(allocations.count_total, 0, "{name} of {n}: {allocations:?}");
-            assert_eq!(b.nodes(), n + 1);
-            steps[at] = b.steps;
+            assert_eq!(b.nodes(), each * n + other + 1);
+            steps[at] = b.steps - other as u64;
         }
-        assert_eq!(steps, [2_001, 20_001], "{name}");
+        let part = 1 + each as u64;
+        assert_eq!(steps, [1_000 * part + 1, 10_000 * part + 1], "{name}");
     }
 }
 
@@ -1875,7 +1887,7 @@ const DEEP: [(&str, u64, Level); 9] = [
     ("some", 1, |b, value| b.optional(value, true)),
     ("runtime some", 1, |b, value| b.optional(value, false)),
     ("await", 1, |b, value| b.await_(value)),
-    ("record rest", 1, |b, value| {
+    ("record rest", 2, |b, value| {
         b.record_rest(value, ["a"].into_iter(), 0)
     }),
 ];
