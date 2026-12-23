@@ -17,7 +17,7 @@
 //!   and a declaration that is gone leaves the list.
 use super::js::{Js, Pools};
 use super::js_stmt::JsStmt;
-use super::names::ScopeId;
+use super::names::{ScopeId, ScopeRow};
 use super::scope::{Decision, Scope, VarFacts};
 use super::seal::{self, Sealed};
 use super::walk::{self, Mode, Outcome, Pending, Rules, Stacks};
@@ -83,11 +83,14 @@ struct Callee {
 }
 
 /// A `return f(args)` where the pass can splice: the last statement of its
-/// list. 20 bytes.
+/// list. 24 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Call {
     /// The callee called in place, or with `NAMED` the variable called.
     callee: u32,
+    /// The id of the reference called ([`Js::id`]); `NONE` for a callee
+    /// called in place.
+    reference: u32,
     /// Its arguments in `Plan::arguments`: the last one's end, and how
     /// many. `NONE` arguments: not the last statement of its list.
     arguments_end: u32,
@@ -99,11 +102,12 @@ struct Call {
 }
 const NAMED: u32 = 1 << 31;
 
-/// What a parameter is replaced by. 8 bytes on rows.
+/// What a parameter is replaced by. 12 bytes on rows.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Argument<E> {
-    /// A variable that cannot change (`var_may_change`).
-    Var(VarId),
+    /// A variable that cannot change (`var_may_change`), and the id of the
+    /// argument that names it ([`Js::id`]).
+    Var(VarId, u32),
     /// A copy of a constant as cheap as a variable
     /// (`is_substitutable_constant`).
     Constant(E),
@@ -120,6 +124,14 @@ pub struct Substitution<E> {
     pub(crate) arguments: Vec<Argument<E>>,
 }
 impl<E> Substitution<E> {
+    #[cfg(test)]
+    pub(crate) fn for_test(variables: usize, replaced: Vec<(VarId, Argument<E>)>) -> Self {
+        let mut of_var = vec![0; variables];
+        for (row, (var, _)) in replaced.iter().enumerate() {
+            of_var[var.index()] = index(row + 1);
+        }
+        Self { of_var, arguments: replaced.into_iter().map(|(_, argument)| argument).collect() }
+    }
     /// What replaces `var`. O(1).
     pub fn of(&self, var: VarId) -> Option<&Argument<E>> {
         match self.of_var.get(var.index()) {
@@ -139,7 +151,7 @@ enum Wait {
     Inside(u32),
 }
 
-/// The step of [`Plan::decide`]'s visit.
+/// The step of [`Plan::decide`]'s visit. 16 bytes.
 #[derive(Clone, Copy, Debug)]
 enum Task {
     /// The entries `[at, end)`, which stand in the body of `body`.
@@ -150,7 +162,7 @@ enum Task {
     Close { callee: u32, body: u32 },
 }
 
-/// The state of a callee in [`Plan::decide`].
+/// The state of a callee in [`Plan::decide`]. 20 bytes.
 #[derive(Clone, Copy, Debug)]
 struct Visit {
     /// The body it was spliced into; itself while it was not.
@@ -200,6 +212,14 @@ pub(crate) struct Plan<B: JsStmt> {
     totals: Vec<u32>,
     /// The statements of a list being rebuilt.
     list: Vec<B::S>,
+    /// The entry of each statement entered and not left, `NONE` for one
+    /// without.
+    entered: smallvec::SmallVec<[u32; 16]>,
+    /// The callee and the scope row of each literal the walk is in.
+    literals: smallvec::SmallVec<[(u32, u32); 8]>,
+    /// The tail call entered last in each open list, `NONE` when its last
+    /// statement is none.
+    lists: smallvec::SmallVec<[u32; 16]>,
     /// A list of the unit changes.
     changes: bool,
     pub(crate) done: Spliced,
@@ -221,6 +241,9 @@ impl<B: JsStmt> Default for Plan<B> {
             tasks: Vec::new(),
             totals: Vec::new(),
             list: Vec::new(),
+            entered: Default::default(),
+            literals: Default::default(),
+            lists: Default::default(),
             changes: false,
             done: Spliced::default(),
         }
@@ -232,21 +255,13 @@ impl<B: JsStmt> Default for Plan<B> {
 pub(crate) struct Record<'a, B: JsStmt> {
     plan: &'a mut Plan<B>,
     sealed: &'a mut Sealed,
-    /// The entry of each statement entered and not left, `NONE` for one
-    /// without.
-    entered: smallvec::SmallVec<[u32; 16]>,
-    /// The callee and the scope row of each literal the walk is in.
-    literals: smallvec::SmallVec<[(u32, u32); 8]>,
-    /// The tail call entered last in each open list, `NONE` when its last
-    /// statement is none.
-    lists: smallvec::SmallVec<[u32; 16]>,
 }
 
 impl<B: JsStmt> Record<'_, B> {
     /// The callee whose literal the walk is in.
     /// Cost: O(1).
     fn around(&self) -> u32 {
-        self.literals.last().map_or(NONE, |&(callee, _)| callee)
+        self.plan.literals.last().map_or(NONE, |&(callee, _)| callee)
     }
 
     /// A row for the function literal `header`, whose entries start here.
@@ -261,7 +276,7 @@ impl<B: JsStmt> Record<'_, B> {
 impl<B: JsStmt> Rules<B> for Record<'_, B> {
     /// Cost: O(1), one push.
     fn open(&mut self, _: &mut B, _: &mut Pools, list: B::L) -> (B::L, bool) {
-        self.lists.push(NONE);
+        self.plan.lists.push(NONE);
         (list, false)
     }
 
@@ -273,7 +288,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
     /// Cost: O(1), one push.
     fn group(&mut self) {
         self.sealed.seal_groups += 1;
-        self.lists.push(NONE);
+        self.plan.lists.push(NONE);
     }
 
     /// One entry for a declaration and for a `return` of a call. Cost: O(1),
@@ -298,15 +313,16 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 let value = js.value_of(a, statement).expect("a returned value");
                 if js.kind(a, value) == Kind::Call {
                     let callee = js.operand(a, value, 0);
+                    let reference = js.id(a, callee);
                     let callee = match js.kind(a, callee) {
                         Kind::Var => js.var_of(a, callee).map(|var| NAMED | var.0),
                         Kind::Fun => can_splice(js, a, callee).map(|header| self.callee(header, NONE, start + 1)),
                         _ => None,
                     };
                     if let Some(callee) = callee {
-                        let row_of = self.literals.last().map_or(ScopeId::PROGRAM.0, |&(_, row)| row);
+                        let row_of = self.plan.literals.last().map_or(ScopeId::PROGRAM.0, |&(_, row)| row);
                         tail = index(self.plan.calls.len());
-                        self.plan.calls.push(Call { callee, arguments_end: 0, arguments: NONE, around: self.around(), row: row_of });
+                        self.plan.calls.push(Call { callee, reference, arguments_end: 0, arguments: NONE, around: self.around(), row: row_of });
                         row = CALL | tail;
                     }
                 }
@@ -316,13 +332,13 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
         if row != NONE {
             self.plan.entries.push(Entry { row, end: start + 1 });
         }
-        self.entered.push(if row == NONE { NONE } else { start });
-        *self.lists.last_mut().expect("an open list") = tail;
+        self.plan.entered.push(if row == NONE { NONE } else { start });
+        *self.plan.lists.last_mut().expect("an open list") = tail;
     }
 
     /// Cost: O(1), one write.
     fn leave(&mut self) {
-        let entry = self.entered.pop().expect("a statement entered");
+        let entry = self.plan.entered.pop().expect("a statement entered");
         if entry != NONE {
             self.plan.entries[entry as usize].end = index(self.plan.entries.len());
         }
@@ -338,12 +354,12 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             _ => self.around(),
         };
         let log = &a.js_scope.as_ref().expect("lowering scope").names;
-        self.literals.push((callee, log.scope(header).expect("a function literal has a scope row").0));
+        self.plan.literals.push((callee, log.scope(header).expect("a function literal has a scope row").0));
     }
 
     /// Cost: O(1), one write.
     fn leave_literal(&mut self) {
-        let (callee, _) = self.literals.pop().expect("a literal entered");
+        let (callee, _) = self.plan.literals.pop().expect("a literal entered");
         if callee != self.around() {
             self.plan.callees[callee as usize].entries.1 = index(self.plan.entries.len());
         }
@@ -356,7 +372,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
     /// per argument.
     fn close(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S]) -> bool {
         let mut changed = false;
-        let call = self.lists.pop().expect("an open list");
+        let call = self.plan.lists.pop().expect("an open list");
         a.js_scope.as_mut().expect("lowering scope").close_steps += statements.len();
         for statement in statements.iter_mut() {
             if js.stmt_kind(a, statement) != Kind::Declare {
@@ -403,12 +419,12 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
     /// it, so no tail call does. O(1), or that of `close`.
     fn close_group(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S], alone: bool) {
         let last = if alone {
-            self.lists.pop().expect("a group")
+            self.plan.lists.pop().expect("a group")
         } else {
             self.close(js, a, statements);
             NONE
         };
-        *self.lists.last_mut().expect("an open list") = last;
+        *self.plan.lists.last_mut().expect("an open list") = last;
     }
 }
 
@@ -441,7 +457,7 @@ impl<B: JsStmt> Record<'_, B> {
                     if flags.contains(VarFlags::ASSIGNED) || flags.contains(VarFlags::JS_GLOBAL) {
                         Argument::Bound
                     } else {
-                        Argument::Var(var)
+                        Argument::Var(var, js.id(a, argument))
                     }
                 }
                 Kind::Number | Kind::Bool | Kind::Undefined | Kind::Null => {
@@ -486,6 +502,9 @@ pub(crate) fn seal<B: JsStmt>(
     plan.substitution.of_var.clear();
     plan.of_header.clear();
     plan.parked.clear();
+    plan.entered.clear();
+    plan.literals.clear();
+    plan.lists.clear();
     plan.done = Spliced::default();
     a.js_scope.as_mut().expect("lowering scope").decisions.clear();
     let live = a.func_owners.iter().flatten().count();
@@ -493,7 +512,7 @@ pub(crate) fn seal<B: JsStmt>(
         js.reserve_below(a);
     }
     let list = js.body(a, root, 0);
-    let mut rules = Record { plan: &mut *plan, sealed: &mut *sealed, entered: Default::default(), literals: Default::default(), lists: Default::default() };
+    let mut rules = Record { plan: &mut *plan, sealed: &mut *sealed };
     let (list, changed) = walk::run(js, a, &mut rules, list, Mode::Seal, live, stacks);
     if changed {
         js.set_body_adopting(a, root, 0, list);
@@ -1039,7 +1058,9 @@ impl<B: JsStmt> Plan<B> {
     /// the variable or the constant it is given. A parameter replaced by a
     /// parameter that is replaced itself is replaced by what that one is.
     /// The scope row of each spliced function becomes one with that of the
-    /// function around its call. Cost: one write per variable and per
+    /// function around its call, and the references that go with the call
+    /// ([`Plan::place`]) are in no row: the free lists are settled before the
+    /// call is taken apart. Cost: one write per variable and per
     /// header of the unit, one step per parameter; a chain is read once per
     /// link (its links are shortened).
     fn bind(&mut self, a: &mut Pools) {
@@ -1051,9 +1072,13 @@ impl<B: JsStmt> Plan<B> {
             if callee.call == NONE {
                 continue;
             }
-            let Call { arguments, arguments_end, row, .. } = self.calls[callee.call as usize];
+            let Call { reference, arguments, arguments_end, row, .. } = self.calls[callee.call as usize];
+            // The call went with the value of a dead declaration around it.
+            let reached = scope.names.is_live(a, ScopeId(row));
             if callee.declaration == NONE {
                 self.of_header[callee.header.index()] = index as u32 + 1;
+            } else if reached {
+                scope.sites[a.site_of(reference) as usize].row = ScopeRow::GONE;
             }
             let own = scope.names.scope(callee.header).expect("a function literal has a scope row");
             scope.names.merge(own, ScopeId(row));
@@ -1062,6 +1087,9 @@ impl<B: JsStmt> Plan<B> {
                 let argument = arguments_end - arguments + at;
                 if scope.facts[parameter.index()].state & VarFacts::WRITTEN == 0 && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
                     self.substitution.of_var[parameter.index()] = argument + 1;
+                    if reached && let Argument::Var(_, reference) = self.substitution.arguments[argument as usize] {
+                        scope.sites[a.site_of(reference) as usize].row = ScopeRow::GONE;
+                    }
                 }
             }
         }
@@ -1071,7 +1099,7 @@ impl<B: JsStmt> Plan<B> {
                 continue;
             }
             let next = |of: &Substitution<B::E>, row: u32| match of.arguments[row as usize - 1] {
-                Argument::Var(var) if of.of_var[var.index()] != 0 => Some(var),
+                Argument::Var(var, _) if of.of_var[var.index()] != 0 => Some(var),
                 _ => None,
             };
             let mut last = self.substitution.of_var[parameter];
@@ -1083,11 +1111,11 @@ impl<B: JsStmt> Plan<B> {
             loop {
                 let row = std::mem::replace(&mut self.substitution.of_var[at.index()], last);
                 match self.substitution.arguments[row as usize - 1] {
-                    Argument::Var(var) if row != last => at = var,
+                    Argument::Var(var, _) if row != last => at = var,
                     _ => break,
                 }
             }
-            if captured && let Argument::Var(var) = self.substitution.arguments[last as usize - 1] {
+            if captured && let Argument::Var(var, _) = self.substitution.arguments[last as usize - 1] {
                 a.vars.flags[var.index()].0 |= VarFlags::CAPTURED;
             }
         }
@@ -1097,4 +1125,24 @@ impl<B: JsStmt> Plan<B> {
 /// A `u32` index. Cost: O(1).
 fn index(len: usize) -> u32 {
     u32::try_from(len).expect("splice table capacity")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The size of every row of the tables, with the values of rows (4
+    /// bytes). The rows are read by reference or copied field by field.
+    #[test]
+    fn sizes() {
+        use crate::bir::j::rows::E;
+        assert_eq!(std::mem::size_of::<Entry>(), 8);
+        assert_eq!(std::mem::size_of::<Declaration>(), 12);
+        assert_eq!(std::mem::size_of::<Callee>(), 28);
+        assert_eq!(std::mem::size_of::<Call>(), 24);
+        assert_eq!(std::mem::size_of::<Argument<E>>(), 12);
+        assert_eq!(std::mem::size_of::<Visit>(), 20);
+        assert_eq!(std::mem::size_of::<Wait>(), 12);
+        assert_eq!(std::mem::size_of::<Task>(), 16);
+    }
 }

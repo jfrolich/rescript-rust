@@ -618,7 +618,7 @@ impl JsStmt for Rows {
             match a.view(node) {
                 View::Var { var } => match substitution.of(var) {
                     None | Some(Argument::Bound) => {}
-                    Some(&Argument::Var(var)) => {
+                    Some(&Argument::Var(var, _)) => {
                         // The site stays in the function it was built in.
                         let row = a.site_row(node);
                         let renamed = self.leaf(a, View::Var { var }, a.node(node).aux());

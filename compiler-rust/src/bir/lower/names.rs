@@ -103,6 +103,9 @@ impl ScopeRow {
     /// The function was spliced: its statements stand in the function of
     /// `parent`, and what is bound in it is bound there.
     pub(crate) const MERGED: u32 = 4;
+    /// `Site::row` of a reference that goes where the replay opens its list:
+    /// it is read in no function.
+    pub(crate) const GONE: u32 = u32::MAX;
 }
 
 /// An entry that is free in some row: its rows are
@@ -377,7 +380,7 @@ impl Log {
             self.steps += 1;
             let site = sites[head as usize - 1];
             head = site.next;
-            if site.node == NodeId(u32::MAX) || (self.jsx_preserve && self.unprinted(js, bir, site.node.0)) {
+            if site.node == NodeId(u32::MAX) || site.row == ScopeRow::GONE || (self.jsx_preserve && self.unprinted(js, bir, site.node.0)) {
                 continue;
             }
             read = true;

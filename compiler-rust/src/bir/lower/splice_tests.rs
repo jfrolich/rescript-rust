@@ -232,11 +232,20 @@ fn unnumbered(text: &str) -> String {
     parts.fold(first, |text, part| text + part.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
+/// `let run = root`, exported, as a unit.
+fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
+    let run = Ident::new("run", 900, IdentFlags::NONE);
+    let end = export_of(&mut a, run);
+    let root = a.let_(LetKind::Strict, run, root, end);
+    unit_of(a, root)
+}
+
 /// Two thousand random units: functions used once, twice or never, called at
 /// a tail with too few, enough or too many arguments, that take functions,
 /// constants and variables, in conditionals, loops, handlers and each other.
 /// The text is the backend in use's after its flatten and tail-call passes
-/// and after all passes, and the splice took a function in most units.
+/// and after all passes, the names and free lists are those of the naming
+/// pass, and the splice took a function in most units.
 ///
 /// One form is not made: a function called above its declaration. There the
 /// pass maps the function's old statements again after it spliced them and
@@ -261,6 +270,669 @@ fn random_units_print_as_the_backend_in_use_prints_them() {
         assert_eq!(unnumbered(&new), unnumbered(&before), "seed {seed}");
         let after = legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable);
         assert_eq!(new_text_assigning(build, None, &[2, 4, 5, 6], &assignable).0, after, "seed {seed}");
+        let (unit, root) = unit_of_function(a, root);
+        names_agree(unit, root, None, false);
     }
     assert!(changed > 1_000, "{changed}");
+}
+
+fn id(name: &str, stamp: i32) -> Ident {
+    Ident::new(name, stamp, IdentFlags::NONE)
+}
+fn int(a: &mut LamArena, i: i32) -> Lam {
+    a.const_(C::Int { i, comment: None })
+}
+/// `(params) => body`.
+fn lambda(a: &mut LamArena, params: &[Ident], body: Lam) -> Lam {
+    a.function_(params.len() as i32, params, body, Default::default(), LamLoc::NONE)
+}
+/// `ext(args)`, `args` variables.
+fn ext_of(a: &mut LamArena, args: &[Ident]) -> Lam {
+    let args: Vec<_> = args.iter().map(|&arg| a.var(arg)).collect();
+    ext_call(a, &args)
+}
+/// `callee(args)`.
+fn call_of(a: &mut LamArena, callee: Ident, args: &[Lam]) -> Lam {
+    let callee = a.var(callee);
+    call(a, callee, args)
+}
+
+/// What the splice did in the function `build` gives.
+fn spliced_by(build: impl Fn(&mut LamArena) -> Lam) -> super::super::splice::Spliced {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    lowered_from(&a, root).switch_stats.splice
+}
+fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
+    let input = bridge::import_lambda(a, root).unwrap();
+    let source_root = input.root;
+    let mut state = State::new(input);
+    let probed = state.probe(Cx::value(), source_root).unwrap();
+    state.complete(Cx::value(), probed)
+}
+
+/// One rule through both pipelines: equal texts after the tail-call pass and
+/// after every pass. Returns the body the first prints for `run`, and how
+/// many calls took a function.
+fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
+    let mut a = LamArena::new();
+    let root = build(&mut a);
+    let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
+    let text = new_text_assigning(build, None, &[], &assignable).0;
+    assert_eq!(text, legacy_text_assigning(build, &[1, 3], &assignable));
+    assert_eq!(new_text_assigning(build, None, &[2, 4, 5, 6], &assignable).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
+    let text = text.trim_start().split("\n\nexport").next().unwrap().to_string();
+    (text, spliced_by(build).spliced)
+}
+
+/// `(a, b) => { let f = (p, q) => ext(p, q, p); <rest(f)> }`.
+fn with_f(a: &mut LamArena, rest: impl Fn(&mut LamArena, Ident) -> Lam) -> Lam {
+    with_f_of(a, |a, _, p, q| {
+        let body = ext_of(a, &[p, q, p]);
+        lambda(a, &[p, q], body)
+    }, rest)
+}
+fn with_f_of(a: &mut LamArena, function: impl Fn(&mut LamArena, Ident, Ident, Ident) -> Lam, rest: impl Fn(&mut LamArena, Ident) -> Lam) -> Lam {
+    let (f, p, q) = (id("f", 100), id("p", 101), id("q", 102));
+    let function = function(a, f, p, q);
+    let rest = rest(a, f);
+    let body = a.let_(LetKind::Strict, f, function, rest);
+    lambda(a, &[id("a", 1), id("b", 2)], body)
+}
+
+/// `f(a, 1)`.
+fn f_of_a_and_one(a: &mut LamArena, f: Ident) -> Lam {
+    let (first, second) = (a.var(id("a", 1)), int(a, 1));
+    call_of(a, f, &[first, second])
+}
+
+#[test]
+fn a_function_called_once_by_a_tail_call_is_spliced() {
+    // A variable and a constant replace their parameters.
+    let (text, spliced) = rule(|a| with_f(a, f_of_a_and_one));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  return ext(a, 1, a);\n}", 1));
+}
+
+#[test]
+fn a_tail_call_in_a_returned_conditional_or_sequence_is_spliced() {
+    let (text, spliced) = rule(|a| with_f(a, |a, f| {
+        let applied = f_of_a_and_one(a, f);
+        let (test, two) = (a.var(id("b", 2)), int(a, 2));
+        a.if_raw(test, applied, two)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  if (b) {\n    return ext(a, 1, a);\n  } else {\n    return 2;\n  }\n}", 1));
+    let (text, spliced) = rule(|a| with_f(a, |a, f| {
+        let applied = f_of_a_and_one(a, f);
+        let effect = ext_call(a, &[]);
+        a.seq_raw(effect, applied)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  ext();\n  return ext(a, 1, a);\n}", 1));
+}
+
+#[test]
+fn a_function_with_two_uses_is_not_spliced() {
+    let (text, spliced) = rule(|a| with_f(a, |a, f| {
+        let first = f_of_a_and_one(a, f);
+        let args = [int(a, 2), int(a, 3)];
+        let second = call_of(a, f, &args);
+        let test = a.var(id("b", 2));
+        a.if_raw(test, first, second)
+    }));
+    assert_eq!(spliced, 0);
+    assert!(text.contains("return f(a, 1);\n  } else {\n    return f(2, 3);"), "{text}");
+}
+
+#[test]
+fn a_use_a_splice_takes_away_does_not_make_the_other_use_the_only_one() {
+    // `let g = z => ext(); let f = ...; if (b) { return g(f) } else { return
+    // f(a, 1) }`: the splice of `g` drops the use of `f` that was its
+    // argument. The statuses are read once, before any splice: `f` was used
+    // twice and stays.
+    let (text, spliced) = rule(|a| with_f(a, |a, f| {
+        let (g, z) = (id("g", 110), id("z", 111));
+        let body = ext_call(a, &[]);
+        let function = lambda(a, &[z], body);
+        let argument = a.var(f);
+        let first = call_of(a, g, &[argument]);
+        let second = f_of_a_and_one(a, f);
+        let test = a.var(id("b", 2));
+        let branches = a.if_raw(test, first, second);
+        a.let_(LetKind::Strict, g, function, branches)
+    }));
+    assert_eq!(spliced, 1);
+    assert!(text.contains("let f = (p, q) => ext(p, q, p);\n"), "{text}");
+    assert!(text.contains("return ext();\n  } else {\n    return f(a, 1);"), "{text}");
+}
+
+#[test]
+fn only_a_call_with_as_many_arguments_as_parameters_is_spliced() {
+    for (count, expected) in [(1, 0), (2, 1), (3, 0)] {
+        let (text, spliced) = rule(|a| with_f(a, |a, f| {
+            let args: Vec<_> = (0..count).map(|i| int(a, i)).collect();
+            call_of(a, f, &args)
+        }));
+        assert_eq!(spliced, expected, "{count}: {text}");
+        assert_eq!(text.contains("let f = "), expected == 0, "{count}: {text}");
+    }
+}
+
+#[test]
+fn an_argument_that_is_no_variable_or_constant_is_declared() {
+    // `p` is declared; `q` is never read and its argument is declared too,
+    // for its effect.
+    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+        let body = ext_of(a, &[p, p]);
+        lambda(a, &[p, q], body)
+    }, |a, f| {
+        let (first, second) = (ext_call(a, &[]), ext_of(a, &[id("a", 1)]));
+        call_of(a, f, &[first, second])
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let p = ext();\n  let q = ext(a);\n  return ext(p, p);\n}", 1));
+}
+
+#[test]
+fn a_parameter_that_is_never_read_takes_the_use_of_its_argument() {
+    // `let y = ext(); let f = (p, q) => ext(p); return f(1, y)`: `y` loses
+    // its last use after its status was read. Its declaration stays, and the
+    // later pass makes it the statement `ext()`.
+    let y = id("y", 120);
+    let build = |a: &mut LamArena| with_f_of(a, |a, _, p, q| {
+        let body = ext_of(a, &[p]);
+        lambda(a, &[p, q], body)
+    }, |a, f| {
+        let (one, read) = (int(a, 1), a.var(y));
+        let applied = call_of(a, f, &[one, read]);
+        let value = ext_call(a, &[]);
+        a.let_(LetKind::Strict, y, value, applied)
+    });
+    let (text, spliced) = rule(build);
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let y = ext();\n  return ext(1);\n}", 1));
+}
+
+#[test]
+fn a_parameter_the_function_assigns_is_declared() {
+    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+        let two = int(a, 2);
+        let assignment = a.assign(p, two);
+        let result = ext_of(a, &[p, q]);
+        let body = a.seq_raw(assignment, result);
+        lambda(a, &[p, q], body)
+    }, f_of_a_and_one));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let p = a;\n  p = 2;\n  return ext(p, 1);\n}", 1));
+}
+
+#[test]
+fn an_argument_that_is_assigned_or_global_is_declared() {
+    // `let m = 0; m = 1; return f(m, <global location>)`.
+    let m = id("m", 130);
+    let (text, spliced) = rule(|a| with_f(a, |a, f| {
+        let (first, second) = (a.var(m), js_global(a, "location"));
+        let applied = call_of(a, f, &[first, second]);
+        let one = int(a, 1);
+        let assignment = a.assign(m, one);
+        let rest = a.seq_raw(assignment, applied);
+        let zero = int(a, 0);
+        a.let_(LetKind::Variable, m, zero, rest)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let m = 0;\n  m = 1;\n  let p = m;\n  let q = location;\n  return ext(p, q, p);\n}", 1));
+}
+
+#[test]
+fn a_test_on_a_parameter_replaced_by_a_constant_keeps_one_branch() {
+    // `f = (p, q) => { if (p) { ext(1) }; if (!q) { ext(2) }; ext(p ? 3 : 4) }`
+    // with a boolean and an integer.
+    let body = |a: &mut LamArena, _: Ident, p: Ident, q: Ident| {
+        let guarded = |a: &mut LamArena, test: Lam, i: i32| {
+            let i = int(a, i);
+            let (effect, unit) = (ext_call(a, &[i]), a.unit());
+            a.if_raw(test, effect, unit)
+        };
+        let test = a.var(p);
+        let first = guarded(a, test, 1);
+        let read = a.var(q);
+        let test = a.prim_raw(crate::lambda::lam_primitive::Primitive::Pnot, &[read], LamLoc::NONE);
+        let second = guarded(a, test, 2);
+        let (test, three, four) = (a.var(p), int(a, 3), int(a, 4));
+        let chosen = a.if_raw(test, three, four);
+        let last = ext_call(a, &[chosen]);
+        let rest = a.seq_raw(second, last);
+        let body = a.seq_raw(first, rest);
+        lambda(a, &[p, q], body)
+    };
+    for (truth, number, expected) in [
+        (true, 0, "  ext(1);\n  ext(2);\n  return ext(3);\n"),
+        (false, 5, "return ext(4);\n"),
+    ] {
+        let (text, spliced) = rule(|a| with_f_of(a, body, |a, f| {
+            let (first, second) = (if truth { a.true_() } else { a.false_() }, int(a, number));
+            call_of(a, f, &[first, second])
+        }));
+        assert_eq!(spliced, 1);
+        assert!(text.contains(expected) && !text.contains("if ("), "{text}");
+    }
+    // `null` and `undefined` replace the parameter and decide nothing.
+    let (text, spliced) = rule(|a| with_f_of(a, body, |a, f| {
+        let (first, second) = (a.const_(C::JsNull), a.unit());
+        call_of(a, f, &[first, second])
+    }));
+    assert_eq!(spliced, 1);
+    assert!(text.contains("if (null)") && text.contains("if (!undefined)"), "{text}");
+}
+
+#[test]
+fn a_binding_of_the_name_of_a_parameter_ends_its_replacement() {
+    // `f = (p, q) => { ext(p); <form binding another p>; ext(p, q) }` for a
+    // declaration, a parameter, a loop variable and a catch variable: the
+    // inner `p` is a variable of its own.
+    let forms: [fn(&mut LamArena, Ident) -> Lam; 4] = [
+        |a, inner| {
+            let (value, effect) = (ext_call(a, &[]), ext_of(a, &[inner, inner]));
+            a.let_(LetKind::Strict, inner, value, effect)
+        },
+        |a, inner| {
+            let read = ext_of(a, &[inner, inner]);
+            let function = lambda(a, &[inner], read);
+            ext_call(a, &[function])
+        },
+        |a, inner| {
+            let (from, to, read) = (int(a, 0), int(a, 3), ext_of(a, &[inner]));
+            a.for_(inner, from, to, crate::lambda::DirectionFlag::Upto, read)
+        },
+        |a, inner| {
+            let (body, read) = (ext_call(a, &[]), ext_of(a, &[inner]));
+            a.try_(body, inner, read)
+        },
+    ];
+    for (at, form) in forms.into_iter().enumerate() {
+        let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+            let last = ext_of(a, &[p, q]);
+            let form = form(a, id("p", 140));
+            let rest = a.seq_raw(form, last);
+            let first = ext_of(a, &[p]);
+            let body = a.seq_raw(first, rest);
+            lambda(a, &[p, q], body)
+        }, f_of_a_and_one));
+        assert_eq!(spliced, 1);
+        assert!(text.contains("ext(a);\n") && text.contains("return ext(a, 1);\n") && text.contains("ext(p"), "{at}: {text}");
+    }
+}
+
+#[test]
+fn a_method_an_async_function_and_one_with_a_directive_are_never_spliced() {
+    type Form = fn(&mut LamArena, Ident, Ident, Lam) -> Lam;
+    let forms: [(Form, bool); 4] = [
+        (|a, p, q, body| lambda(a, &[p, q], body), true),
+        (|a, p, q, body| {
+            let function = lambda(a, &[p, q], body);
+            a.prim_raw(crate::lambda::lam_primitive::Primitive::PjsFnMethod, &[function], LamLoc::NONE)
+        }, false),
+        (|a, p, q, body| a.function_(2, &[p, q], body, FunctionAttribute { async_: true, ..Default::default() }, LamLoc::NONE), false),
+        (|a, p, q, body| a.function_(2, &[p, q], body, FunctionAttribute { directive: Some("use memo".into()), ..Default::default() }, LamLoc::NONE), false),
+    ];
+    for (at, (form, spliced)) in forms.into_iter().enumerate() {
+        // Declared, and called in place.
+        let (text, count) = rule(|a| with_f_of(a, |a, _, p, q| {
+            let body = ext_of(a, &[p, q]);
+            form(a, p, q, body)
+        }, f_of_a_and_one));
+        assert_eq!(count, usize::from(spliced), "{at}: {text}");
+        let (text, count) = rule(|a| {
+            let (p, q) = (id("p", 101), id("q", 102));
+            let body = ext_of(a, &[p, q]);
+            let function = form(a, p, q, body);
+            let args = [int(a, 1), int(a, 2)];
+            let applied = call(a, function, &args);
+            lambda(a, &[id("a", 1), id("b", 2)], applied)
+        });
+        assert_eq!(count, usize::from(spliced), "in place, {at}: {text}");
+    }
+}
+
+#[test]
+fn an_exported_function_is_not_spliced() {
+    // `let f = p => ext(p, p); let run = () => f(1); export {f, run}`: `f`
+    // has one use, a tail call, and stays.
+    use crate::bir::shadow::LowerCheck;
+    use crate::lambda::lam_primitive::{Mutable, Primitive};
+    let mut a = LamArena::new();
+    let (f, p, run) = (id("f", 10), id("p", 11), id("run", 12));
+    let read = [a.var(f), a.var(run)];
+    let exports = a.prim_raw(Primitive::Pmakeblock(crate::lambda::TagInfo::ModuleExport(vec![f, run]), Mutable::Immutable), &read, LamLoc::NONE);
+    let one = int(&mut a, 1);
+    let applied = call_of(&mut a, f, &[one]);
+    let caller = lambda(&mut a, &[], applied);
+    let rest = a.let_(LetKind::Strict, run, caller, exports);
+    let (global, first, second) = (js_global(&mut a, "ext"), a.var(p), a.var(p));
+    let body = call(&mut a, global, &[first, second]);
+    let callee = lambda(&mut a, &[p], body);
+    let root = a.let_(LetKind::Strict, f, callee, rest);
+    let mut compiler = LambdaCompiler::new();
+    let (_, check) = compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());
+    let Some(LowerCheck::Supported(pair)) = check else { panic!("supported unit") };
+    let print = |p: &JsDepsProgram| crate::js_ir::print_deps_program_with_directives_and_options(p, None, &[], false, false, false);
+    let text = print(&pair.after[1]);
+    assert_eq!(text, print(&pair.after[0]));
+    assert!(text.contains("return f(1);"), "{text}");
+    assert_eq!(pair.stats.splice.spliced, 0);
+}
+
+#[test]
+fn a_function_that_calls_itself_is_not_spliced_into_itself() {
+    // `let rec f = p => ext(() => f(p))`, read once more outside: two uses.
+    // And read nowhere else: its one use is a tail call in its own body.
+    for outside in [true, false] {
+        let (text, spliced) = rule(|a| {
+            let (f, p) = (id("f", 100), id("p", 101));
+            let read = a.var(p);
+            let again = call_of(a, f, &[read]);
+            let closure = lambda(a, &[], again);
+            let body = ext_call(a, &[closure]);
+            let function = lambda(a, &[p], body);
+            let rest = if outside { ext_of(a, &[f]) } else { ext_call(a, &[]) };
+            let body = a.letrec(&[(f, function)], rest);
+            lambda(a, &[], body)
+        });
+        assert_eq!(spliced, 0, "{text}");
+        assert!(text.contains("f(p)"), "{text}");
+    }
+}
+
+#[test]
+fn a_function_called_above_its_declaration_keeps_what_it_calls() {
+    // `let m = y => ext(y); let h = k => ext(k, k); let rec f = x => g(x) and
+    // g = y => h(() => m(y)); ext(f, f)`. `g` is spliced at the call above it.
+    // The pass then maps the old statements of `g` once more, inlines `m`
+    // into the closure of that dead copy and drops `m`, which the live copy
+    // still calls: the backend in use prints a program that fails when it
+    // calls `m`. The splice makes no second copy, so `m` stays.
+    let build = |a: &mut LamArena| {
+        let (m, h, f, g, k, x, y, z) = (id("m", 50), id("h", 51), id("f", 52), id("g", 53), id("k", 54), id("x", 55), id("y", 56), id("z", 57));
+        let read = a.var(x);
+        let body = call_of(a, g, &[read]);
+        let first = lambda(a, &[x], body);
+        let read = a.var(y);
+        let body = call_of(a, m, &[read]);
+        let closure = lambda(a, &[], body);
+        let body = call_of(a, h, &[closure]);
+        let second = lambda(a, &[y], body);
+        let rest = ext_of(a, &[f, f]);
+        let rest = a.letrec(&[(f, first), (g, second)], rest);
+        let body = ext_of(a, &[k, k]);
+        let function = lambda(a, &[k], body);
+        let rest = a.let_(LetKind::Strict, h, function, rest);
+        let body = ext_of(a, &[z]);
+        let function = lambda(a, &[z], body);
+        let rest = a.let_(LetKind::Strict, m, function, rest);
+        lambda(a, &[], rest)
+    };
+    let legacy = legacy_text(build, &[1, 3, 4, 5, 2, 6]);
+    assert!(legacy.contains("() => m(x)") && !legacy.contains("let m = "), "{legacy}");
+    let (text, _) = new_text(build, None, &[2, 4, 5, 6]);
+    assert_eq!(spliced_by(build).spliced, 2);
+    assert!(text.contains("() => m(x)") && text.contains("let m = "), "{text}");
+}
+
+#[test]
+fn functions_that_splice_into_each_other_print_as_one() {
+    // `let h = (r, s) => ext(r, s, <fn reading r>); let g = (p, q) => h(q, p);
+    // let f = (m, n) => g(n, 1); return f(ext(), a)`, declared in that order
+    // and each inside the next. The parameter of one is the argument of the
+    // next, so `s` is `p` is `n` is `a`.
+    let (f, g, h) = (id("f", 10), id("g", 11), id("h", 12));
+    let (m, n, p, q, r, s) = (id("m", 20), id("n", 21), id("p", 22), id("q", 23), id("r", 24), id("s", 25));
+    for nested in [false, true] {
+        let build = |a: &mut LamArena| {
+            let read = ext_of(a, &[r]);
+            let closure = lambda(a, &[], read);
+            let args = [a.var(r), a.var(s), closure];
+            let body = ext_call(a, &args);
+            let innermost = lambda(a, &[r, s], body);
+            let args = [a.var(q), a.var(p)];
+            let mut middle = call_of(a, h, &args);
+            if nested { middle = a.let_(LetKind::Strict, h, innermost, middle) }
+            let middle = lambda(a, &[p, q], middle);
+            let args = [a.var(n), int(a, 1)];
+            let mut outer = call_of(a, g, &args);
+            if nested { outer = a.let_(LetKind::Strict, g, middle, outer) }
+            let outer = lambda(a, &[m, n], outer);
+            let args = [ext_call(a, &[]), a.var(id("a", 1))];
+            let mut body = call_of(a, f, &args);
+            body = a.let_(LetKind::Strict, f, outer, body);
+            if !nested {
+                body = a.let_(LetKind::Strict, g, middle, body);
+                body = a.let_(LetKind::Strict, h, innermost, body);
+            }
+            lambda(a, &[id("a", 1), id("b", 2)], body)
+        };
+        let (text, spliced) = rule(build);
+        assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let m = ext();\n  return ext(1, a, () => ext(1));\n}", 3), "{nested}");
+    }
+}
+
+#[test]
+fn a_function_that_declares_names_of_the_list_it_is_spliced_into_is_renumbered() {
+    // `let x = ext(); let f = (p, q) => { let x = ext(p); ext(x, x, q) };
+    // return f(x, 1)`: the two `x` end up in one list.
+    let (outer, inner) = (id("x", 30), id("x", 31));
+    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
+        let result = ext_of(a, &[inner, inner, q]);
+        let value = ext_of(a, &[p]);
+        let body = a.let_(LetKind::Strict, inner, value, result);
+        lambda(a, &[p, q], body)
+    }, |a, f| {
+        let (read, one) = (a.var(outer), int(a, 1));
+        let applied = call_of(a, f, &[read, one]);
+        let value = ext_call(a, &[]);
+        a.let_(LetKind::Strict, outer, value, applied)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let x = ext();\n  let x$1 = ext(x);\n  return ext(x$1, x$1, 1);\n}", 1));
+}
+
+#[test]
+fn a_tail_call_in_an_argument_is_spliced_only_when_the_list_is_visited_again() {
+    // `let m = z => ext(z); return f(a, () => m(b))`: the pass binds the
+    // arguments of a call it inlines without visiting them, so `m` stays.
+    // Below `let g = () => { ...; return f(a, () => m(b)) }; return g()` the
+    // body is visited again at the call of `g`, and `m` is spliced.
+    let (g, m, z) = (id("g", 41), id("m", 42), id("z", 43));
+    for again in [false, true] {
+        let (text, spliced) = rule(|a| {
+            let read = a.var(id("b", 2));
+            let body = call_of(a, m, &[read]);
+            let closure = lambda(a, &[], body);
+            let (f, p, q) = (id("f", 100), id("p", 101), id("q", 102));
+            let first = a.var(id("a", 1));
+            let mut body = call_of(a, f, &[first, closure]);
+            if again {
+                let function = lambda(a, &[], body);
+                let applied = call_of(a, g, &[]);
+                body = a.let_(LetKind::Strict, g, function, applied);
+            }
+            let result = ext_of(a, &[p, q, q]);
+            let function = lambda(a, &[p, q], result);
+            let body = a.let_(LetKind::Strict, f, function, body);
+            let result = ext_of(a, &[z]);
+            let function = lambda(a, &[z], result);
+            let body = a.let_(LetKind::Strict, m, function, body);
+            lambda(a, &[id("a", 1), id("b", 2)], body)
+        });
+        assert_eq!(spliced, if again { 3 } else { 1 }, "{text}");
+        assert_eq!(text.contains("let m = "), !again, "{text}");
+    }
+}
+
+/// `lowered_from` at 1,000 and at 10,000.
+fn at_two_sizes(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
+    [1_000, 10_000].map(|count| {
+        let mut a = LamArena::new();
+        let root = build(&mut a, count);
+        let lowered = lowered_from(&a, root);
+        lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
+        lowered
+    })
+}
+
+#[test]
+fn ten_thousand_declarations_half_of_them_spliced_cost_linear_steps() {
+    // `let f_i = p => ext(p, p); let g_i = () => f_i(1); ext(g_i, g_i)`: each
+    // `f_i` is spliced into its `g_i`.
+    let [small, large] = at_two_sizes(|a, count| {
+        let mut body = a.const_(C::JsNull);
+        for i in 0..count as i32 / 2 {
+            let (f, g, p) = (id("f", 3 * i + 100), id("g", 3 * i + 101), id("p", 3 * i + 102));
+            let used = ext_of(a, &[g, g]);
+            let rest = a.seq_raw(used, body);
+            let one = int(a, 1);
+            let applied = call_of(a, f, &[one]);
+            let caller = lambda(a, &[], applied);
+            let rest = a.let_(LetKind::Strict, g, caller, rest);
+            let result = ext_of(a, &[p, p]);
+            let callee = lambda(a, &[p], result);
+            body = a.let_(LetKind::Strict, f, callee, rest);
+        }
+        lambda(a, &[], body)
+    });
+    for (lowered, half) in [(&small, 500), (&large, 5_000)] {
+        let done = lowered.switch_stats.splice;
+        assert_eq!(done.spliced, half);
+        // A body is one statement, rewritten once.
+        assert_eq!(done.splice_statements, half);
+        // `f_i` and `g_i`, and the calls in them.
+        assert_eq!(done.splice_steps, 4 * half);
+    }
+}
+
+#[test]
+fn ten_thousand_scopes_that_splice_into_each_other_are_rewritten_once() {
+    // `f_n = p => { let f_(n-1) = ...; ext(p); return f_(n-1)(p) }`, each
+    // declared in the next: every statement of the bodies ends in the
+    // outermost list, and is offered to the substitution once.
+    let [small, large] = at_two_sizes(|a, count| {
+        let mut inner = None;
+        for i in 0..count as i32 {
+            let (f, p) = (id("f", 2 * i + 100), id("p", 2 * i + 101));
+            let body = match inner.take() {
+                None => ext_of(a, &[p]),
+                Some((below, function)) => {
+                    let read = a.var(p);
+                    let applied = call_of(a, below, &[read]);
+                    let effect = ext_of(a, &[p]);
+                    let rest = a.seq_raw(effect, applied);
+                    a.let_(LetKind::Strict, below, function, rest)
+                }
+            };
+            inner = Some((f, lambda(a, &[p], body)));
+        }
+        let (f, function) = inner.unwrap();
+        let x = id("x", 1);
+        let read = a.var(x);
+        let applied = call_of(a, f, &[read]);
+        let body = a.let_(LetKind::Strict, f, function, applied);
+        lambda(a, &[x], body)
+    });
+    for (lowered, count) in [(&small, 1_000), (&large, 10_000)] {
+        let done = lowered.switch_stats.splice;
+        assert_eq!(done.spliced, count);
+        // One `ext(p)` per scope.
+        assert_eq!(done.splice_statements, count, "{done:?}");
+    }
+    for (lowered, n) in [(&small, 1_000), (&large, 10_000)] {
+        let stats = &lowered.switch_stats;
+        assert_eq!([stats.splice.splice_steps, stats.close_steps, stats.name_log_steps, stats.name_replay_steps], [4 * n - 2, 6 * n + 2, 10 * n - 1, n + 5]);
+    }
+}
+
+#[test]
+fn ten_thousand_arguments_that_wait_are_visited_in_linear_steps() {
+    // `body_n = { let f_n = () => { let g_n = q => ext(q, q); return g_n(() =>
+    // body_(n-1)) }; return f_n() }`: the calls below the argument of `g_n`
+    // wait until the call of `f_n` visits its body again.
+    let [small, large] = at_two_sizes(|a, count| {
+        let mut body = ext_call(a, &[]);
+        for i in 0..count as i32 {
+            let (f, g, q) = (id("f", 3 * i + 100), id("g", 3 * i + 101), id("q", 3 * i + 102));
+            let closure = lambda(a, &[], body);
+            let applied = call_of(a, g, &[closure]);
+            let result = ext_of(a, &[q, q]);
+            let function = lambda(a, &[q], result);
+            let inner = a.let_(LetKind::Strict, g, function, applied);
+            let function = lambda(a, &[], inner);
+            let applied = call_of(a, f, &[]);
+            body = a.let_(LetKind::Strict, f, function, applied);
+        }
+        lambda(a, &[], body)
+    });
+    let steps = [&small, &large].map(|l| (l.switch_stats.splice.splice_steps, l.switch_stats.splice.spliced));
+    println!("{steps:?}");
+    assert_eq!((steps[0].1, steps[1].1), (2_000, 20_000));
+    assert!(steps[1].0 <= 10 * steps[0].0, "{steps:?}");
+}
+
+#[test]
+fn the_splice_allocates_nothing_in_a_warm_unit() {
+    // The second unit of the storage: the seal's record, the decision and the
+    // substitution find every table and stack at its size. The arena's own
+    // vectors are reserved, as they are the unit's.
+    use super::super::js_stmt::JsStmt;
+    use super::super::{names, splice};
+    use crate::bir::NodeId;
+    let mut a = LamArena::new();
+    let mut body = a.const_(C::JsNull);
+    for i in 0..1_000 {
+        let (f, g, p, q) = (id("f", 4 * i + 100), id("g", 4 * i + 101), id("p", 4 * i + 102), id("q", 4 * i + 103));
+        let used = ext_of(&mut a, &[g, g]);
+        let rest = a.seq_raw(used, body);
+        let args = [int(&mut a, 1), ext_call(&mut a, &[])];
+        let applied = call_of(&mut a, f, &args);
+        let caller = lambda(&mut a, &[], applied);
+        let rest = a.let_(LetKind::Strict, g, caller, rest);
+        let (test, yes, no) = (a.var(p), ext_of(&mut a, &[p, q]), ext_of(&mut a, &[q]));
+        let result = a.if_raw(test, yes, no);
+        let callee = lambda(&mut a, &[p, q], result);
+        body = a.let_(LetKind::Strict, f, callee, rest);
+    }
+    let root = lambda(&mut a, &[], body);
+    let mut storage = names::Storage::default();
+    let mut js = crate::bir::j::rows::Rows::default();
+    let mut allocations = [[0; 3]; 2];
+    for count in &mut allocations {
+        let input = bridge::import_lambda(&a, root).unwrap();
+        let source_root = input.root;
+        let mut state = State::new(input);
+        let probed = state.probe(Cx::returning(), source_root).unwrap();
+        let out = state.realize(Cx::returning(), probed);
+        let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
+        let list = state.statements.take_list(&mut state.js, &mut state.arena, run);
+        let mut block = state.js.block_of(&mut state.arena, list);
+        let node = NodeId(state.js.stmt_id(&state.arena, &block));
+        state.arena.finish_bulk(node);
+        storage.reserve_seal(&state.arena);
+        let room = 2 * state.arena.nodes.len();
+        let arena = &mut state.arena;
+        arena.lists.reserve_test_growth(room);
+        arena.free_nodes.reserve(room);
+        arena.release_stack.reserve(room);
+        arena.effect_work.reserve(room);
+        arena.weights.reserve(room);
+        arena.j_duplicable.reserve(room);
+        arena.count_stack.reserve(room);
+        arena.death_candidates.reserve(room);
+        #[cfg(debug_assertions)]
+        arena.checked_children.reserve(room);
+        arena.nodes.reserve(room);
+        arena.parents.reserve(room);
+        arena.cold.reserve(room);
+        arena.func_owners.reserve(room);
+        arena.vars.funcs.reserve(room);
+        arena.js_scope.as_mut().unwrap().sites.reserve(room);
+        let names::Storage { walk, plan, sealed, scratch, .. } = &mut storage;
+        *count = [
+            allocation_counter::measure(|| splice::seal(&mut js, &mut state.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged))),
+            allocation_counter::measure(|| plan.decide(&state.arena)),
+            allocation_counter::measure(|| splice::substitute(&mut js, &mut state.arena, plan, (walk, &mut scratch.staged))),
+        ].map(|info| info.count_total);
+        assert_eq!(plan.done.spliced, 1_000);
+    }
+    println!("{allocations:?}");
+    assert_eq!(allocations[1], [0; 3]);
 }
