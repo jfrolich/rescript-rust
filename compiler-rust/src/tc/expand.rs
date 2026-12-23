@@ -1520,44 +1520,38 @@ impl Checker {
         let mut head = original;
         let mut left = LONG_CHAIN;
         let trace = self.trace.len();
-        loop {
+        let ended = loop {
             #[cfg(test)]
             super::steps::tick();
             let next = match self.expand_once(head, mode) {
                 Ok(next) => next,
-                Err(Clash) => {
-                    self.trace.truncate(trace);
-                    // `try_expand_safe` turns a clash into `Cannot_expand`
-                    // (compiler/ml/ctype.ml:1259-1264).
-                    if mode == ExpandMode::Safe {
-                        break;
-                    }
-                    // `expand_head_opt` backtracks and returns the type it
-                    // was given (compiler/ml/ctype.ml:1323-1329): `Opt`.
-                    // (`Rigid` went to `expand_head_rigid` above.)
-                    return Ok(original);
-                }
+                Err(Clash) => break Err(Clash),
             };
             if next.0 == NONE {
-                break;
+                break Ok(());
             }
             let next = self.g.repr(next);
             // A memo naming the node itself (PR#7324, ctype.ml:1202).
             if next == head {
-                break;
+                break Ok(());
             }
             head = next;
             left -= 1;
             if left == 0 {
                 let (end, ended) = self.expand_long(head, mode);
-                if ended.is_err() {
-                    self.trace.truncate(trace);
-                    if mode == ExpandMode::Opt {
-                        return Ok(original);
-                    }
-                }
                 head = end;
-                break;
+                break ended;
+            }
+        };
+        if ended.is_err() {
+            self.trace.truncate(trace);
+            // `expand_head_opt` backtracks and returns the type it was
+            // given (compiler/ml/ctype.ml:1323-1329). `try_expand_safe`
+            // turns a clash into `Cannot_expand` (1259-1264): the head is
+            // the last type reached. (`Rigid` went to `expand_head_rigid`
+            // above.)
+            if mode == ExpandMode::Opt {
+                return Ok(original);
             }
         }
         // The chain of the expansions (ctype.ml:1271-1276): a compare of

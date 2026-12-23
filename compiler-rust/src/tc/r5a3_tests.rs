@@ -581,7 +581,8 @@ fn old_differs_from_ocaml(text: &str) -> bool {
 }
 
 /// Every program of [`PROGRAMS`] gets OCaml's answer from the new checker,
-/// alone on a new worker and in turn on one worker; today's checker is
+/// alone on a new worker and in turn on one worker, and from a worker that
+/// explains; today's checker is
 /// asked too and gives the same, but for the eight programs named.
 ///
 /// Wrong bodies seen to fail here: the second loop of `globalize` in
@@ -591,14 +592,14 @@ fn old_differs_from_ocaml(text: &str) -> bool {
 #[test]
 fn fixed_programs_have_ocamls_answers() {
     let mut worker = NewSide::new();
-    let mut differ = 0;
     let mut explaining = NewSide::new();
     explaining.c.g.mode = Mode::Explain;
+    let mut differ = 0;
     for (text, ocaml) in PROGRAMS {
         let new = worker.judge(text);
         assert_eq!(new, NewSide::new().judge(text), "{text}");
-        let old = old_judge(text);
         assert_eq!(new, explaining.judge(text), "{text}");
+        let old = old_judge(text);
         match (ocaml, &new) {
             (Accepts(lines), Verdict::Accepted(signature)) => {
                 let printed: Vec<String> = signature
@@ -773,8 +774,8 @@ fn a_stub_expands_to_its_variable() {
                 st,
             };
             decls.enter(&mut annot, true, group).unwrap();
-            assert_eq!(annot.c.g.level, 2);
             assert!(annot.c.types.open_group);
+            assert_eq!(annot.c.g.level, 2);
             let first = decls.group;
             assert_eq!((first, decls.group_len), (PREDEFINED.len() as u32, 3));
             for (at, manifest) in [(0, true), (1, false), (2, true)] {
@@ -832,8 +833,8 @@ fn a_stub_expands_to_its_variable() {
         };
         let bound = annot.scopes.log.len();
         decls.enter(&mut annot, false, group).unwrap();
-        assert_eq!(annot.scopes.log.len(), bound);
         assert!(!annot.c.types.open_group);
+        assert_eq!(annot.scopes.log.len(), bound);
         assert!(decls.stubs.is_empty() && annot.scopes.armed.is_empty());
     });
 }
@@ -1119,10 +1120,10 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
         let mut unexplained = 0;
         for (text, stop) in &first {
             assert_eq!(worker.check(text).err(), *stop, "{text}");
-            // A group gives the level back on every way out.
+            // A group gives the level back and is closed on every way out.
             assert_eq!(worker.c.g.level, 1, "{text}");
-            assert_eq!(
             assert!(!worker.c.types.open_group, "{text}");
+            assert_eq!(
                 (worker.scopes.group, worker.scopes.declaring),
                 (NONE, NONE),
                 "{text}"
@@ -1130,8 +1131,8 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             unexplained += u32::from(worker.c.unexplained_failure);
             // An item of a later slice may stop with its level raised.
             worker.c.g.begin_def();
-            worker
             worker.c.types.open_group = true;
+            worker
                 .decls
                 .reset(&mut worker.c, &mut worker.scopes, &mut worker.st);
             assert_eq!(state(&worker), start, "{text}");
@@ -1159,6 +1160,14 @@ fn new_type_variables_are_reset_ones() {
     assert_eq!(vars.global_level, TypeVars::default().global_level);
 }
 
+/// The type index of `string`.
+fn string_index() -> u32 {
+    PREDEFINED
+        .iter()
+        .position(|row| row.name == "string")
+        .unwrap() as u32
+}
+
 /// A clash an expansion swallows takes its trace with it (CHECKER_REWRITE
 /// 8.6, decision 25): `b<string>` where `b`'s parameter became `int` does
 /// not expand, leaves nothing on `Checker::trace` in the explaining mode,
@@ -1169,10 +1178,7 @@ fn a_swallowed_clash_leaves_no_trace() {
     side.c.g.mode = Mode::Explain;
     side.check("type rec b<'q> = array<'q> and a = (b<int> as 'x, array<int> as 'x)")
         .unwrap();
-    let string = PREDEFINED
-        .iter()
-        .position(|row| row.name == "string")
-        .unwrap() as u32;
+    let string = string_index();
     let b = side.c.g.lists.len() as u32;
     side.c.g.lists.push(Ty(NONE));
     let string = side.c.g.push(Node {
@@ -1196,6 +1202,69 @@ fn a_swallowed_clash_leaves_no_trace() {
     }
     assert!(side.c.expand_head(node, ExpandMode::Unif).is_err());
     assert!(!side.c.trace.is_empty());
+
+    // At the end of a chain longer than `LONG_CHAIN`, so in
+    // `Checker::expand_long`: `Opt` gives back the type it was given
+    // (compiler/ml/ctype.ml:1323-1329), `Safe` the last one that expanded
+    // to (1259-1264, 1271-1276).
+    let mut side = NewSide::new();
+    side.c.g.mode = Mode::Explain;
+    let links: String = (0..40)
+        .map(|at| {
+            format!(
+                "and c{at}<'p> = {}<'p> ",
+                if at == 39 {
+                    "b".to_string()
+                } else {
+                    format!("c{}", at + 1)
+                }
+            )
+        })
+        .collect();
+    side.check(&format!(
+        "type rec b<'q> = array<'q> and a = (b<int> as 'x, array<int> as 'x) {links}"
+    ))
+    .unwrap();
+    let b = side.decls.group;
+    let mut node = |type_index: u32, argument: Option<Ty>| {
+        let slot = side.c.g.lists.len() as u32;
+        side.c.g.lists.push(Ty(NONE));
+        side.c.g.lists.extend(argument);
+        side.c.g.push(Node {
+            head: CONSTR | u32::from(argument.is_some()) << 8,
+            level: 1,
+            a: type_index,
+            b: slot,
+        })
+    };
+    let string = node(string_index(), None);
+    let first = node(b + 2, Some(string));
+    side.c.trace.clear();
+    assert_eq!(side.c.expand_head(first, ExpandMode::Opt), Ok(first));
+    assert!(side.c.trace.is_empty());
+    let last = side.c.expand_head(first, ExpandMode::Safe).unwrap();
+    assert_eq!(side.c.g.nodes[last.0 as usize].a, b);
+    assert!(side.c.trace.is_empty());
+    assert!(side.c.expand_head(first, ExpandMode::Unif).is_err());
+    assert!(!side.c.trace.is_empty());
+
+    // The same two answers for a chain that comes back, which
+    // `check_well_founded` will refuse (OCaml has no answer: its stack
+    // overflows): `Safe` ends on the cycle, past the type it was given.
+    let mut side = NewSide::new();
+    side.check("type rec b = c and c = b and a = b").unwrap();
+    let slot = side.c.g.lists.len() as u32;
+    side.c.g.lists.push(Ty(NONE));
+    let b = side.decls.group;
+    let first = side.c.g.push(Node {
+        head: CONSTR,
+        level: 1,
+        a: b + 2,
+        b: slot,
+    });
+    assert_eq!(side.c.expand_head(first, ExpandMode::Opt), Ok(first));
+    let end = side.c.expand_head(first, ExpandMode::Safe).unwrap();
+    assert!([b, b + 1].contains(&side.c.g.nodes[end.0 as usize].a));
 
     // The same for an argument that may not be lowered to the node's level
     // (a type of an inner scope, as a later slice makes them): that clash
@@ -1266,6 +1335,47 @@ fn an_installed_group_has_its_final_rows() {
         [true, false, false, false]
     );
     assert_eq!((side.c.memo.live, side.c.memo.memorized.len()), (0, 0));
+    assert!(!side.c.types.open_group);
+
+    // Any position counts: the row has bits for 32 parameters and says
+    // "constrained" for every later one, so it is made for those too.
+    for (arity, last, expected) in [
+        (32, &[31][..], [false, true, false, false]),
+        (33, &[32], [false, false, true, true]),
+        (40, &[39], [false, false, true, true]),
+        (40, &[3, 36], [true, false, true, true]),
+        (40, &[], [false; 4]),
+    ] {
+        let mut side = NewSide::new();
+        let params: Vec<String> = (0..arity).map(|at| format!("'p{at}")).collect();
+        let body: Vec<String> = last.iter().map(|at| format!("int as 'p{at}")).collect();
+        side.check(&format!(
+            "type t<{}> = ({}, int)",
+            params.join(", "),
+            ["int".to_string()]
+                .into_iter()
+                .chain(body)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .unwrap();
+        let t = side.decls.group;
+        let found = [3, 31, 32, 39].map(|at| at < arity && side.c.types.constrained(t, at));
+        let expected = [3, 31, 32, 39]
+            .map(|at| at < arity)
+            .into_iter()
+            .zip(expected)
+            .map(|(there, expected)| there && expected);
+        assert_eq!(
+            found.to_vec(),
+            expected.collect::<Vec<_>>(),
+            "{arity} {last:?}"
+        );
+        assert_eq!(
+            side.c.types.info(t).reserved & PLAIN_PARAMS != 0,
+            last.is_empty()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,47 +1445,6 @@ fn group(n: usize, last: &str, manifest: impl Fn(usize) -> String) -> String {
         })
         .collect()
 }
-    assert!(!side.c.types.open_group);
-
-    // Any position counts: the row has bits for 32 parameters and says
-    // "constrained" for every later one, so it is made for those too.
-    for (arity, last, expected) in [
-        (32, &[31][..], [false, true, false, false]),
-        (33, &[32], [false, false, true, true]),
-        (40, &[39], [false, false, true, true]),
-        (40, &[3, 36], [true, false, true, true]),
-        (40, &[], [false; 4]),
-    ] {
-        let mut side = NewSide::new();
-        let params: Vec<String> = (0..arity).map(|at| format!("'p{at}")).collect();
-        let body: Vec<String> = last.iter().map(|at| format!("int as 'p{at}")).collect();
-        side.check(&format!(
-            "type t<{}> = ({}, int)",
-            params.join(", "),
-            ["int".to_string()]
-                .into_iter()
-                .chain(body)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .unwrap();
-        let t = side.decls.group;
-        let found = [3, 31, 32, 39].map(|at| at < arity && side.c.types.constrained(t, at));
-        let expected = [3, 31, 32, 39]
-            .map(|at| at < arity)
-            .into_iter()
-            .zip(expected)
-            .map(|(there, expected)| there && expected);
-        assert_eq!(
-            found.to_vec(),
-            expected.collect::<Vec<_>>(),
-            "{arity} {last:?}"
-        );
-        assert_eq!(
-            side.c.types.info(t).reserved & PLAIN_PARAMS != 0,
-            last.is_empty()
-        );
-    }
 
 #[test]
 fn groups_are_linear() {
@@ -1454,6 +1523,20 @@ fn parameters_are_linear() {
     linear("parameters that are one variable", shared, true, 100);
 }
 
+/// A type that is its own argument inside an open group: every later walk
+/// that meets it twice is done again by `Checker::occur_expanding`, which
+/// expands it where it is met and remembers nothing below it.
+#[test]
+fn a_cyclic_type_in_a_group_is_linear() {
+    let unit = |n: usize| {
+        format!(
+            "type rec t<'a, 'b> = (d<'a> as 'x, 'a as 'x, ({}) as 'b) and d<'c> = int\n",
+            vec!["array<'a>"; n].join(", ")
+        )
+    };
+    linear("a cyclic type in a group", unit, true, 100);
+}
+
 /// A use from outside marks each use recorded in the group once
 /// (`Scopes::mark_type`): a chain of n, and n uses of a group already used.
 #[test]
@@ -1478,17 +1561,3 @@ fn sizes() {
     assert_eq!(std::mem::size_of::<super::expand::Manifest>(), 24);
     assert_eq!(std::mem::size_of::<super::expand::TypeInfo>(), 16);
 }
-/// A type that is its own argument inside an open group: every later walk
-/// that meets it twice is done again by `Checker::occur_expanding`, which
-/// expands it where it is met and remembers nothing below it.
-#[test]
-fn a_cyclic_type_in_a_group_is_linear() {
-    let unit = |n: usize| {
-        format!(
-            "type rec t<'a, 'b> = (d<'a> as 'x, 'a as 'x, ({}) as 'b) and d<'c> = int\n",
-            vec!["array<'a>"; n].join(", ")
-        )
-    };
-    linear("a cyclic type in a group", unit, true, 100);
-}
-
