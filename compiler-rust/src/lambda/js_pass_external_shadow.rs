@@ -40,7 +40,7 @@ struct Scope {
 }
 
 pub(crate) fn is_js_global(id: &Ident) -> bool {
-    id.is_js() || (id.is_global() && id.stamp() == 0)
+    id.is_js_global()
 }
 
 /// Whether reading the variable `id` after other code may give another value

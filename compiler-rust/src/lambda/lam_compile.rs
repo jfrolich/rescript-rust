@@ -6629,34 +6629,6 @@ fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) ->
     }
 }
 
-fn module_sort_name(module: &ModuleId) -> &str {
-    match &module.kind {
-        Kind::External { name, .. } => name.as_str(),
-        Kind::Runtime | Kind::Ml => module.id.name(),
-    }
-}
-
-pub(crate) fn module_sort_cmp(left: &ModuleId, right: &ModuleId) -> std::cmp::Ordering {
-    let left_name = module_sort_name(left).as_bytes();
-    let right_name = module_sort_name(right).as_bytes();
-    left_name
-        .len()
-        .cmp(&right_name.len())
-        .then_with(|| left_name.cmp(right_name))
-        .then_with(|| module_kind_rank(left).cmp(&module_kind_rank(right)))
-}
-
-/// `Lam_module_ident.compare_same_name`: modules with the same name are
-/// ordered by kind.
-fn module_kind_rank(module: &ModuleId) -> u8 {
-    match module.kind {
-        Kind::Ml => 0,
-        Kind::Runtime => 1,
-        Kind::External { default: false, .. } => 2,
-        Kind::External { default: true, .. } => 3,
-    }
-}
-
 fn ext_ident_cmp(left: &Ident, right: &Ident) -> std::cmp::Ordering {
     // OCaml reference: compiler/ext/ext_ident.ml:178-180 compares stamp first,
     // then `Ext_string.compare`; compiler/ext/ext_string.ml:335-338 delegates
@@ -6819,13 +6791,13 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         let middle = left + 1;
         let right = middle + 1;
         if middle < len {
-            if module_sort_cmp(&modules[left], &modules[middle]).is_lt() {
-                if right < len && module_sort_cmp(&modules[middle], &modules[right]).is_lt() {
+            if modules[left].sort_cmp(&modules[middle]).is_lt() {
+                if right < len && modules[middle].sort_cmp(&modules[right]).is_lt() {
                     Some(right)
                 } else {
                     Some(middle)
                 }
-            } else if right < len && module_sort_cmp(&modules[left], &modules[right]).is_lt() {
+            } else if right < len && modules[left].sort_cmp(&modules[right]).is_lt() {
                 Some(right)
             } else {
                 Some(left)
@@ -6841,7 +6813,7 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         let Some(child) = maxson(modules, len, index) else {
             return index;
         };
-        if module_sort_cmp(&entry, &modules[child]).is_lt() {
+        if entry.sort_cmp(&modules[child]).is_lt() {
             modules[index] = modules[child].clone();
             trickledown(modules, len, child, entry)
         } else {
@@ -6870,7 +6842,7 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         loop {
             let parent = (index - 1) / 3;
             debug_assert_ne!(index, parent);
-            if module_sort_cmp(&modules[parent], &entry).is_lt() {
+            if modules[parent].sort_cmp(&entry).is_lt() {
                 modules[index] = modules[parent].clone();
                 if parent > 0 {
                     index = parent;

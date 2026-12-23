@@ -93,9 +93,9 @@ pub(crate) struct Globals {
     printed: String,
 }
 
-/// `is_js_global` of the legacy pass.
+/// `is_js_global` of the legacy pass. Cost: O(1).
 pub(super) fn is_js_global(ident: &Ident) -> bool {
-    crate::lambda::js_pass_external_shadow::is_js_global(ident)
+    ident.is_js_global()
 }
 
 impl Globals {

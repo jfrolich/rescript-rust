@@ -935,7 +935,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// program. The
     /// program's imports are those with a live reference that are neither
     /// dynamic nor unresolved, in the order of the module list
-    /// (`lam_compile::module_sort_cmp`). The replay's storage is the
+    /// (`ModuleId::sort_cmp`). The replay's storage is the
     /// state's (`names::Storage`), sized by `State::finish` once per
     /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
     /// the named ones, one per reservation, and `names::replay`.
@@ -952,7 +952,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
-        storage.imports.sort_by(|a, b| crate::lambda::lam_compile::module_sort_cmp(&modules[a.index()], &modules[b.index()]));
+        storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
         let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
