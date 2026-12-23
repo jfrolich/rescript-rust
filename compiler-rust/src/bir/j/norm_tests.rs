@@ -584,6 +584,38 @@ fn jm2_nullish_and_integer_equality() {
         }
     }
 }
+/// js_exp_make.ml:1383-1403: a truncated tag compared with a number.
+#[test]
+fn jm2_a_truncated_tag_is_compared_as_it_is() {
+    for tag_first in [true, false] {
+        for truncation in [0, 1] {
+            // A tag, and a field of the same name, which keeps its truncation.
+            for tag in [true, false] {
+                for number in [true, false] {
+                    oracle(
+                        |a| {
+                            let value = e::var(crate::ident::Ident::new("v", 1, crate::ident::IdentFlags::NONE), a);
+                            let name = a.str("TAG");
+                            let read = if tag {
+                                ExprKind::CamlBlockTag(value, name)
+                            } else {
+                                ExprKind::StaticIndex(value, name, crate::js_ir::arena::FieldPos::NONE)
+                            };
+                            let read = a.expr(read);
+                            let amount = e::int(truncation, a);
+                            let (x, y) = if tag_first { (read, amount) } else { (amount, read) };
+                            let left = a.expr(ExprKind::Bin(crate::js_ir::op::BinOp::Bor, x, y));
+                            let right = if number { e::int(1, a) } else { e::bool(true, a) };
+                            vec![left, right]
+                        },
+                        |a, v| crate::lambda::js_exp_make::compile_int_equality(v[0], v[1], a),
+                        |b, v| n::jm2_int_equality(b, v[0], v[1]),
+                    );
+                }
+            }
+        }
+    }
+}
 #[test]
 fn jm3_through_jm8_arithmetic_matrix() {
     use crate::lambda::js_exp_make as old;
