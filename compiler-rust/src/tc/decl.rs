@@ -398,7 +398,7 @@ impl Decls {
     /// the current scope.
     ///
     /// On `Err` the graph's level and the usage slot are what they were at
-    /// entry; nodes, rows and binders of the group stay until
+    /// entry, and no group is open (`TypeTable::open_group`); nodes, rows and binders of the group stay until
     /// [`Decls::reset`], and the unit is dropped.
     ///
     /// Cost: the sum of the steps it calls. A group of n declarations is
@@ -413,6 +413,7 @@ impl Decls {
         let result = self.group_steps(annot, recursive, group);
         if result.is_err() {
             annot.c.g.level = level;
+            annot.c.types.open_group = false;
             annot.scopes.declared();
         }
         debug_assert_eq!(annot.c.g.level, level, "a group leaves the level it found");
@@ -465,6 +466,7 @@ impl Decls {
             unbuilt(annot.arena, declaration).map_err(Stop::Declined)?;
         }
         annot.c.g.begin_def();
+        annot.c.types.open_group = recursive;
         self.group = annot.c.types.rows.len() as u32;
         self.group_len = group.len() as u32;
         self.group_binder = annot.scopes.binders.len();
@@ -771,6 +773,7 @@ impl Decls {
         }
         self.mark_group(c);
     }
+        c.types.open_group = false;
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
     /// group: `TypeTable::mark_rows` over the graph's own template pool.

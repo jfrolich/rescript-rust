@@ -5866,6 +5866,69 @@ fn the_occurrence_test_of_pattern_mode_keeps_its_set_per_path() {
     assert_eq!(c.g.repr(u), c.g.repr(r));
 }
 
+/// The same in expression mode, for the two answers that depend on the
+/// path (R5a-3). A constructor met again is expanded, which is asked only
+/// while a recursive group is open.
+///
+/// `x = k2<k<e<x>>, int>` and `r = k2<k<e<x>>, x>`, with `e<_> = int`: as
+/// above, below `k<e<x>>` the node `x` is left while `k` is on the way and
+/// was met, and answers "holds"; from `r` it is free. `t = (e<t>, int)` and
+/// `q = k2<e<t>, t>`: below `e<t>` the tuple meets `e<t>` again, which
+/// expands to `int`, so the tuple is free from everywhere; a walk that
+/// takes "met again" for "holds" without expanding clashes at `q`.
+#[test]
+fn the_occurrence_test_keeps_its_set_per_path() {
+    for mode in [Mode::Success, Mode::Explain] {
+        for tuples in [false, true] {
+            let mut c = checker(mode);
+            let u = var(&mut c);
+            let int = constr(&mut c, INT, &[]);
+            let hole = var(&mut c);
+            let dropped = constr(&mut c, PHANTOM, &[hole]);
+            let (cycle, x) = if tuples {
+                (dropped, tuple(&mut c, &[dropped, int]))
+            } else {
+                let cycle = constr(&mut c, BOX, &[dropped]);
+                (cycle, constr(&mut c, K2, &[cycle, int]))
+            };
+            c.g.link(hole, x);
+            let r = constr(&mut c, K2, &[cycle, x]);
+            c.types.open_group = true;
+            assert!(c.occur(u, r).is_ok(), "{mode:?} {tuples}");
+            assert!(c.unify(u, r).is_ok(), "{mode:?} {tuples}");
+            assert_eq!(c.g.repr(u), c.g.repr(r));
+        }
+    }
+}
+
+/// Outside a recursive group the occurrence test is one walk, whatever it
+/// meets twice: `t(0) = int`, `t(i + 1) = k2<t(i), t(i)>`, where every node
+/// is shared: the probe's budget, then one step a node. Inside one the same
+/// walk is followed by the one that knows its path, which remembers every
+/// node, so 2 steps a node and one for each second meeting.
+///
+/// Wrong body seen to fail here: a walk that asks for the second one
+/// without looking at `TypeTable::open_group`.
+#[test]
+fn shared_types_are_walked_once_outside_a_group() {
+    let steps_at = |n: u32, open: bool| {
+        let mut c = checker(Mode::Explain);
+        let u = var(&mut c);
+        let mut ty = constr(&mut c, INT, &[]);
+        for _ in 0..n {
+            ty = constr(&mut c, K2, &[ty, ty]);
+        }
+        c.types.open_group = open;
+        steps::scope(|| c.occur(u, ty).unwrap())
+    };
+    for n in [1_000, 10_000] {
+        let probe = 257;
+        assert_eq!(steps_at(n, false), probe + u64::from(n) + 1);
+        let twice = steps_at(n, true);
+        assert_eq!(twice, probe + 2 * (u64::from(n) + 1) + u64::from(n));
+    }
+}
+
 /// The occurrence test of a variable in pattern mode over a type nested
 /// n deep that holds it: `t(0) = ('v, int)`, `t(i + 1) = k2<t(i),
 /// t(i)>` for the abstract `k2` (not contractive), n + 1 nodes and 2^n

@@ -172,6 +172,11 @@ pub struct TypeTable {
     /// parameters are all variables ([`TypeTable::constrained`]). Filled
     /// by the caller that owns the table (R5a). (R3h)
     pub constrained_bits: Vec<u32>,
+    /// Whether a recursive group is open: from `Decls::enter` to
+    /// `Decls::install` an abbreviation of the group has a body that is no
+    /// instance, but a node of the unit. Read by the occurrence test
+    /// (`Checker::reaches`). (R5a-3)
+    pub(super) open_group: bool,
 }
 
 impl TypeTable {
@@ -438,6 +443,7 @@ impl TypeTable {
             scoped,
             injective_bits,
             constrained_bits,
+            open_group,
         } = self;
         rows.truncate(prefix.rows as usize);
         manifests.truncate(prefix.manifests as usize);
@@ -446,6 +452,7 @@ impl TypeTable {
         variances.truncate(prefix.variances as usize);
         occurs.truncate(prefix.occurs as usize);
         *scoped = 0;
+        *open_group = false;
         injective_bits.truncate(prefix.injective_bits as usize);
         constrained_bits.truncate(prefix.constrained_bits as usize);
     }
@@ -1355,6 +1362,36 @@ impl Checker {
         Clash
     }
 
+    /// The stub `body0` of OCaml's `subst` (compiler/ml/ctype.ml:1118-1129),
+    /// a variable that is memorized as the expansion and then unified with
+    /// the body, for an expansion whose `body` is a node of the unit with
+    /// children (the abbreviations of an open group in step 10,
+    /// `Decls::close_stubs`): the occurrence test of that unification meets
+    /// the variable when an expansion under way leads back to itself
+    /// through a structure. `NONE` for any other body: an instance is new
+    /// and a variable or a childless node holds nothing. O(1); the test is
+    /// one [`Checker::occur`] over the body, what an instance of it would
+    /// cost. (R5a-3; CHECKER_REWRITE 10.13, decision 31)
+    #[cold]
+    #[inline(never)]
+    fn stand_in(&mut self, body: Ty, level: u32) -> Ty {
+        if body.0 & RELATIVE != 0 {
+            return Ty(NONE);
+        }
+        let body = self.g.repr(body);
+        let node = self.g.nodes[body.0 as usize];
+        if node.tag() == VAR || super::unify::childless(node) {
+            return Ty(NONE);
+        }
+        let serial = self.g.nodes.len() as u32;
+        self.g.push(Node {
+            head: VAR,
+            level,
+            a: NONE,
+            b: serial,
+        })
+    }
+
     /// The body of [`Checker::subst`], whose text describes it. Always
     /// inline: it has two call sites, the one every expansion runs and
     /// one in the cold [`Checker::subst_traced`]; out of line the first
@@ -1373,6 +1410,11 @@ impl Checker {
             debug_assert_eq!(copy, body, "the body of an equation is generic");
             return Ok(self.g.repr(copy));
         }
+        let stand_in = if self.types.open_group {
+            self.stand_in(manifest.body, node.level)
+        } else {
+            Ty(NONE)
+        };
         let base = self.g.nodes.len() as u32;
         let relocate = |reference: Ty| {
             if reference.0 & RELATIVE != 0 {
@@ -1383,7 +1425,11 @@ impl Checker {
         };
         let body = relocate(manifest.body);
         let private = mode == ExpandMode::Opt;
-        self.memorize(ty, body, private);
+        self.memorize(
+            ty,
+            if stand_in.0 == NONE { body } else { stand_in },
+            private,
+        );
         // `abbreviations () := abbrev` (ctype.ml:1126): the copies below
         // read the list this node's reference now starts.
         let chain = if info.flags & INHERITS != 0 && node.arity() != 0 {
@@ -1401,6 +1447,10 @@ impl Checker {
             self.link_memorized(first, chain, cells);
         }
         self.g.level = level;
+        if stand_in.0 != NONE {
+            self.occur(stand_in, body)?;
+            self.g.link(stand_in, body);
+        }
         let mut speculation = None;
         let mut result = Ok(());
         for index in 0..node.arity() {

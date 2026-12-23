@@ -128,9 +128,10 @@ fn a_type_tied_to_its_own_expansion() {
 }
 
 /// Every unit ends, also when abbreviations come back to themselves while
-/// aliases are unified with them (`expand::Checker::expand_long`): OCaml
-/// and today's checker overflow their stack on the first program, and on
-/// some of the seeds. A body of the expansion loops without the cycle test
+/// aliases are unified with them (`expand::Checker::expand_long`). OCaml
+/// overflows its stack on the first program and on some of the seeds;
+/// today's checker refuses the first at once. OCaml's verdicts on units of
+/// this kind are in [`TANGLED`]. A body of the expansion loops without the cycle test
 /// does not end on the first program.
 #[test]
 fn expansions_that_come_back_end() {
@@ -328,7 +329,237 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type rec a<'p> = array<('p as 'x, b<'p> as 'x)> and b<'q> = 'q",
         RefusesLater,
     ),
+    // A constructor that is its own argument (`'p0` is bound to `t1<'p0>`,
+    // whose expansion is the variable of a stub): "The type variable 'b
+    // occurs inside ..", found by `occur_rec` only because it expands a
+    // constructor it meets again (ctype.ml:1393-1402). `t0 = t3<t0>` and
+    // `t1 = t0<t2<t1>>` need the variable `subst` memorizes (1118-1129).
+    (
+        "type rec t0<'p0> = (t1<'p0> as 'x, (('p0 as 'x), int) as 'x) and t1<'a> = 'a",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = (t1<list<'p0>> as 'x, (int, ('p0 as 'x)) as 'x) and t1<'a> = 'a",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'p1> = (t1<list<'p0>> as 'x, ((int) => 'p0, ('p0 as 'x)) as 'x) and t1<'p0> = 'p0",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = (t0<('p0 as 'x)> as 'x, 'p0 as 'x) and t1 = t0<t2<t1>> and t2<'p0> = ((t1 as 'p0) as 'x, t0<t2<'p0>> as 'x)",
+        Refuses,
+    ),
+    (
+        "type t0 = array<array<string>>\ntype rec t1<'p0, 'p1> = 'p0 and t2<'p0> = (array<t1<int, 'p0>> as 'x, t1<('p0 as 'x), t1<int, 'p0>> as 'x)",
+        Refuses,
+    ),
+    (
+        "type t0 = list<int>\ntype rec t1<'p0, 'p1> = (list<t2<int, 'p1>> as 'x, (t3<'p1, 'p0> as 'p1) as 'x) and t2<'p0, 'p1> and t3<'p0, 'p1> = 'p0",
+        Refuses,
+    ),
+    (
+        "type t0<'p0> = (array<(int, 'p0)>, array<('p0, int)>)\ntype rec t1<'p0> = (t2<t2<'p0>> as 'x, (('p0 as 'x), t2<'p0>) as 'x) and t2<'p0> = 'p0",
+        Refuses,
+    ),
+    (
+        "type rec t0 = t3<t0> and t1 = ((t2<int, int> as 'x) as 'x, t0 as 'x) and t2<'p0, 'p1> = t0 and t3<'p0> = ((t2<int, 'p0> as 'x) as 'x, 'p0 as 'x)",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'p1> = 'p1 and t1<'p0> = (t0<'p0, list<'p0>> as 'x, 'p0 as 'x) and t2<'p0> = (t0<('p0, 'p0), ('p0 as 'x)> as 'x, list<t0<int, 'p0>> as 'x)",
+        Refuses,
+    ),
+    (
+        "type t0<'p0, 'p1> = int\ntype t1<'p0> = (t0<t0<'p0, 'p0>, (string, 'p0)> as 'x, int as 'x)\ntype rec t2<'p0> = (t3<('p0 as 'x)> as 'x, ('x, array<string>) as 'x) and t3<'p0> = 'p0",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'p1> = (t3<('p0 as 'x), 'x> as 'x, array<t3<'p0, 'p0>> as 'x) and t1<'p0, 'p1> = (t0<('p1, 'p0), t3<'p1, int>> as 'x, t0<t0<'p1, 'p1>, array<'p0>> as 'x) and t2<'p0, 'p1> = list<list<array<'p1>>> and t3<'p0, 'p1> = 'p0",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'p1> = ((t2<'p0> as 'x) as 'x, t2<int> as 'x) and t1<'p0> = (t2<('p0 as 'x)> as 'x, ((string, 'p0)) => t3<'p0> as 'x) and t2<'p0> = 'p0 and t3<'p0> = (string) => (t2<'p0>) => t2<int> and t4<'p0, 'p1> = t2<t2<list<int>>>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'p1> = (t2<t1, list<'p0>> as 'y) and t1 = t2<(t2<string, string>, (string as 'y)), list<list<int>>> and t2<'p0, 'p1> = 'p1 and t3<'p0, 'p1> = (t2<t2<'p0, string>, ('p1, string)> as 'x, (('p0 as 'x)) => t0<'p0, 'p1> as 'x)",
+        Refuses,
+    ),
+    // The same found when a variable is bound: `t1`'s variable is bound to
+    // `list<'q>`, and `'q` to a type that has the cycle and not `'q`; to a
+    // structure, and to a constructor, for which `deep_occur` is asked
+    // first (ctype.ml:2240).
+    (
+        "type rec t0<'p, 'q> = (t1<'p> as 'x, 'p as 'x, t1<'p> as 'y, list<'q> as 'y, ('p, int) as 'q) and t1<'a> = 'a",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p, 'q> = (t1<'p> as 'x, 'p as 'x, t1<int> as 'y, list<'q> as 'y, array<'p> as 'q) and t1<'a> = list<'a>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p, 'q> = (t1<'p> as 'x, 'p as 'x, t1<int> as 'y, list<'q> as 'y, ('p, int)) and t1<'a> = list<'a>",
+        RefusesLater,
+    ),
+    // The same cycle outside a recursive group, through an expansion that
+    // drops the argument, is a type; no expansion has a node of its own
+    // there, so the walk over the arguments decides alone.
+    (
+        "type t1<'a> = int\ntype t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x)",
+        Accepts(&["'0:a | &0(int)", "&0(t1<@0>) | &1(tuple(@0, @0))"]),
+    ),
+    (
+        "type t1<'a, 'b> = int\ntype t0<'p0, 'q> = (t1<'p0, 'q> as 'x, 'p0 as 'x, ('p0, int) as 'q)",
+        Accepts(&[
+            "'0:a, '1:b | &0(int)",
+            "&0(t1<@0, &1(tuple(@0, &2(int)))>), @1 | &3(tuple(@0, @0, @1))",
+        ]),
+    ),
+    (
+        "type t1<'a, 'b> = array<'b>\ntype t0<'p0, 'q> = (t1<'p0, 'q> as 'x, 'p0 as 'x, ('p0, int) as 'q)",
+        Refuses,
+    ),
+    // In a recursive group it is refused all the same: "The definition of
+    // t0 contains a cycle: (t1<'a> as 'a)".
+    (
+        "type rec t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x) and t1<'a> = int",
+        RefusesLater,
+    ),
+    (
+        "type rec t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x) and t1<'a> = array<'a>",
+        RefusesLater,
+    ),
 ];
+
+/// Units that have both a cycle and an alias, which today's checker does
+/// not judge (it overflows its stack on some), with OCaml's verdicts:
+/// whether it refuses in a step up to 11, what it says, and the units. The
+/// shortest of each kind among 12,000 units of the review of this slice and
+/// the seeds of [`generate_wild`]; OCaml was the compiler of this
+/// repository's `compiler/`, stopped after step 11, and the released one
+/// for what comes later.
+const TANGLED: &[(bool, &str, &[&str])] = &[
+    (
+        true,
+        "This alias is bound to type .. but is used as an instance of type ..",
+        &[
+            "type rec t0 = (t0 as 'x, t1<(int as 'x)> as 'x) and t1<'p0>",
+            "type rec t0 = (t0, t1) and t1 = (int as 'x, list<int> as 'x)",
+            "type t0\ntype rec t1<'p0> = (array<t1<'p0>> as 'x, int as 'x)",
+            "type t0<'p0> = int\ntype rec t1 = (array<t1> as 'x, int as 'x)",
+        ],
+    ),
+    (
+        true,
+        "the same, and the type variable occurs inside",
+        &[
+            "type rec t0 = t1<t0> and t1<'p0> = (list<('p0 as 'x)> as 'x, t0 as 'x)",
+            "type t0<'p0> = (list<array<'p0>> as 'x, 'p0 as 'x)\ntype rec t1 = t1",
+            "type t0<'p0, 'p1> = (list<('p0 as 'x)> as 'x)\ntype rec t1 = (t1 as 'x)",
+        ],
+    ),
+    (
+        true,
+        "This type .. should be an instance of type ..",
+        &[
+            "type t0<'p0> = ('p0 as 'x, list<list<string>> as 'x)\ntype rec t1<'p0> = t1<t0<t0<int>>> and t2<'p0> = (array<t1<string>> as 'x)",
+            "type t0<'p0> = (string as 'x, 'p0 as 'x)\ntype t1 = (t0<(string, string)> as 'x, (int) => t0<int> as 'x)\ntype rec t2 = (t2 as 'x)",
+        ],
+    ),
+    (
+        true,
+        "the same, and the type variable occurs inside",
+        &[
+            "type t0<'p0, 'p1> = ((list<'p1> as 'x) as 'x, list<array<'p0>> as 'x)\ntype rec t1<'p0> and t2<'p0> = (t4<t2<int>, t0<'p0, 'p0>> as 'x, t3<list<string>, t3<'p0, string>> as 'x) and t3<'p0, 'p1> and t4<'p0, 'p1> = (t0<list<'p1>, t2<'p1>> as 'x, 'p0 as 'x)",
+        ],
+    ),
+    (
+        true,
+        "The type abbreviation .. is cyclic (`cyclic_abbrev`)",
+        &[
+            "type rec t0 = (t0 as 'x0)",
+            "type t0\ntype rec t1 = (t1 as 'y)",
+        ],
+    ),
+    (
+        true,
+        "Unbound type parameter",
+        &[
+            "type rec t0<'p0> = 'x0 and t1<'p0> = (option<t1<int>> as 'x0)",
+            "type rec t0 = array<int> and t1<'p0> = t1<('p0 as 'y)>",
+            "type t0<'p0> = ('x as 'x)\ntype rec t1 = (t1 as 'x, t1 as 'x)",
+        ],
+    ),
+    (
+        true,
+        "This type constructor expands to type .. but is used here with type .. (step 10)",
+        &[
+            "type rec t0 = t1 and t1 = (t1 as 'x, int as 'x)",
+            "type rec t0 = (int as 'x, t0 as 'x) and t1 = t0",
+            "type rec t0 = (int as 'x, t0 as 'x) and t1<'p0>",
+        ],
+    ),
+    (
+        true,
+        "the same, and the type variable occurs inside",
+        &[
+            "type rec t0 = list<t0> and t1<'p0> and t2<'p0> = (t0 as 'x, t2<t1<'p0>> as 'x)",
+            "type rec t0<'p0> = ((t0<'p0> as 'p0) as 'x, int as 'x) and t1 = int and t2 = string",
+            "type rec t0 = string and t1<'p0, 'p1> = (t0 as 'x, t1<('p0, 'p0), ('p1, 'p0)> as 'x)",
+        ],
+    ),
+    (
+        true,
+        "a stack overflow",
+        &["type rec t0 = t2 and t1 = (t1 as 'x, t2 as 'x) and t2 = t0"],
+    ),
+    (
+        false,
+        "accepted",
+        &[
+            "type rec t0<'p0> = (t0<(bool as 'p0)> as 'p0)",
+            "type t0<'p0> = array<list<array<string>>>\ntype rec t1 = t0<((string as 'x), t1)>",
+            "type t0<'p0, 'p1> = (int as 'x, int as 'x)\ntype t1<'p0, 'p1> = 'p0\ntype rec t2 = t0<int, (t2 as 'x)>",
+            "type t0<'p0, 'p1> = int\ntype t1<'p0> = list<int>\ntype rec t2<'p0> = t0<t0<t2<'p0>, (string as 'p0)>, int>",
+            "type t0<'p0> = array<list<(int as 'x)>>\ntype t1<'p0> = t0<t0<t0<'p0>>>\ntype rec t2 = (t1<int> as 'x, t1<t2> as 'x)",
+        ],
+    ),
+    (
+        false,
+        "The type abbreviation .. is cyclic, The definition of .. contains a cycle (R5a-6)",
+        &[
+            "type t0<'p0>\ntype rec t1 = (t0<t1> as 'x)",
+            "type rec t0 = (list<t1> as 'x) and t1 = t0",
+            "type rec t0 = (t1 as 'x, t1 as 'x) and t1 = t0",
+            "type rec t0 = ((t1<int> as 'x) as 'y) and t1<'p0> = t0",
+            "type rec t0<'p0> = (t2<t1<'p0, 'p0>> as 'x, t0<t2<'p0>> as 'x) and t1<'p0, 'p1> = t0<t0<list<int>>> and t2<'p0> = 'p0",
+            "type rec t0<'p0> = t1<t0<t2<'p0>>> and t1<'p0> = t2<t2<t1<'p0>>> and t2<'p0> = (t2<t2<string>> as 'x, t1<list<'p0>> as 'x)",
+        ],
+    ),
+];
+
+/// The new checker refuses a unit of [`TANGLED`] when OCaml refuses it in a
+/// step of this slice, and accepts it when OCaml accepts it or refuses it
+/// later; in both modes of the kernel.
+#[test]
+fn units_with_a_cycle_and_an_alias_have_ocamls_verdicts() {
+    for mode in [Mode::Success, Mode::Explain] {
+        let mut worker = NewSide::new();
+        worker.c.g.mode = mode;
+        for (refused, says, units) in TANGLED {
+            for text in *units {
+                let verdict = worker.judge(text);
+                let agrees = match verdict {
+                    Verdict::Rejected => *refused,
+                    Verdict::Accepted(_) => !*refused,
+                    Verdict::Declined(_) => false,
+                };
+                assert!(agrees, "{mode:?} {text}\nOCaml: {says}\nnew: {verdict:?}");
+            }
+        }
+    }
+}
 
 /// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
 /// refuses, by their number of declarations tied through an alias: it
@@ -361,10 +592,13 @@ fn old_differs_from_ocaml(text: &str) -> bool {
 fn fixed_programs_have_ocamls_answers() {
     let mut worker = NewSide::new();
     let mut differ = 0;
+    let mut explaining = NewSide::new();
+    explaining.c.g.mode = Mode::Explain;
     for (text, ocaml) in PROGRAMS {
         let new = worker.judge(text);
         assert_eq!(new, NewSide::new().judge(text), "{text}");
         let old = old_judge(text);
+        assert_eq!(new, explaining.judge(text), "{text}");
         match (ocaml, &new) {
             (Accepts(lines), Verdict::Accepted(signature)) => {
                 let printed: Vec<String> = signature
@@ -540,6 +774,7 @@ fn a_stub_expands_to_its_variable() {
             };
             decls.enter(&mut annot, true, group).unwrap();
             assert_eq!(annot.c.g.level, 2);
+            assert!(annot.c.types.open_group);
             let first = decls.group;
             assert_eq!((first, decls.group_len), (PREDEFINED.len() as u32, 3));
             for (at, manifest) in [(0, true), (1, false), (2, true)] {
@@ -598,6 +833,7 @@ fn a_stub_expands_to_its_variable() {
         let bound = annot.scopes.log.len();
         decls.enter(&mut annot, false, group).unwrap();
         assert_eq!(annot.scopes.log.len(), bound);
+        assert!(!annot.c.types.open_group);
         assert!(decls.stubs.is_empty() && annot.scopes.armed.is_empty());
     });
 }
@@ -739,8 +975,8 @@ fn state(side: &NewSide) -> Vec<String> {
             c.g.speculation_depth
         ),
         format!(
-            "{:?} {:?} {:?}",
-            c.types.rows, c.types.manifests, c.types.roots
+            "{:?} {:?} {:?} {}",
+            c.types.rows, c.types.manifests, c.types.roots, c.types.open_group
         ),
         format!(
             "{:?} {:?} {:?}",
@@ -886,6 +1122,7 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             // A group gives the level back on every way out.
             assert_eq!(worker.c.g.level, 1, "{text}");
             assert_eq!(
+            assert!(!worker.c.types.open_group, "{text}");
                 (worker.scopes.group, worker.scopes.declaring),
                 (NONE, NONE),
                 "{text}"
@@ -894,6 +1131,7 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             // An item of a later slice may stop with its level raised.
             worker.c.g.begin_def();
             worker
+            worker.c.types.open_group = true;
                 .decls
                 .reset(&mut worker.c, &mut worker.scopes, &mut worker.st);
             assert_eq!(state(&worker), start, "{text}");
@@ -1097,6 +1335,47 @@ fn group(n: usize, last: &str, manifest: impl Fn(usize) -> String) -> String {
         })
         .collect()
 }
+    assert!(!side.c.types.open_group);
+
+    // Any position counts: the row has bits for 32 parameters and says
+    // "constrained" for every later one, so it is made for those too.
+    for (arity, last, expected) in [
+        (32, &[31][..], [false, true, false, false]),
+        (33, &[32], [false, false, true, true]),
+        (40, &[39], [false, false, true, true]),
+        (40, &[3, 36], [true, false, true, true]),
+        (40, &[], [false; 4]),
+    ] {
+        let mut side = NewSide::new();
+        let params: Vec<String> = (0..arity).map(|at| format!("'p{at}")).collect();
+        let body: Vec<String> = last.iter().map(|at| format!("int as 'p{at}")).collect();
+        side.check(&format!(
+            "type t<{}> = ({}, int)",
+            params.join(", "),
+            ["int".to_string()]
+                .into_iter()
+                .chain(body)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .unwrap();
+        let t = side.decls.group;
+        let found = [3, 31, 32, 39].map(|at| at < arity && side.c.types.constrained(t, at));
+        let expected = [3, 31, 32, 39]
+            .map(|at| at < arity)
+            .into_iter()
+            .zip(expected)
+            .map(|(there, expected)| there && expected);
+        assert_eq!(
+            found.to_vec(),
+            expected.collect::<Vec<_>>(),
+            "{arity} {last:?}"
+        );
+        assert_eq!(
+            side.c.types.info(t).reserved & PLAIN_PARAMS != 0,
+            last.is_empty()
+        );
+    }
 
 #[test]
 fn groups_are_linear() {
@@ -1199,3 +1478,17 @@ fn sizes() {
     assert_eq!(std::mem::size_of::<super::expand::Manifest>(), 24);
     assert_eq!(std::mem::size_of::<super::expand::TypeInfo>(), 16);
 }
+/// A type that is its own argument inside an open group: every later walk
+/// that meets it twice is done again by `Checker::occur_expanding`, which
+/// expands it where it is met and remembers nothing below it.
+#[test]
+fn a_cyclic_type_in_a_group_is_linear() {
+    let unit = |n: usize| {
+        format!(
+            "type rec t<'a, 'b> = (d<'a> as 'x, 'a as 'x, ({}) as 'b) and d<'c> = int\n",
+            vec!["array<'a>"; n].join(", ")
+        )
+    };
+    linear("a cyclic type in a group", unit, true, 100);
+}
+
