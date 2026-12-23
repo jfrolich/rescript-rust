@@ -172,9 +172,7 @@ impl<'a> Builder<'a> {
     /// `source_map` gives the spans the nodes were located with. A name is
     /// empty for a variable that is not printed, which a debug build asserts,
     /// and for the variable of raw JavaScript, whose name is chosen here: a
-    /// hole, by [`Builder::hole`]. `Err` for a
-    /// range loop whose first value cannot be written, for raw JavaScript that
-    /// stands where it cannot, and for raw JavaScript in a file with a source
+    /// hole, by [`Builder::hole`]. `Err` for raw JavaScript that stands where it cannot, and for raw JavaScript in a file with a source
     /// map, whose columns it would move. O(size of the unit).
     pub(super) fn print<'n>(
         &mut self,
@@ -186,9 +184,6 @@ impl<'a> Builder<'a> {
         let mut text = preamble(file.directives, file.header);
         if file.empty {
             return Ok(empty(text, source_map.map(|(options, _)| options)));
-        }
-        if self.commas != 0 {
-            return Err(Unsupported("range initializer sequence without cached bound"));
         }
         if source_map.is_some() && !self.raws.is_empty() {
             return Err(Unsupported("source map: verbatim raw JavaScript"));

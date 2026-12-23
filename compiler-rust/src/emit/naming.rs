@@ -1501,11 +1501,17 @@ mod tests {
             let tag = a.tag_id(tag);
             let e = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
             let mut n = names();
+            // The float is refused where it is written.
+            let named = if reason.ends_with("float tag") {
+                Ok(())
+            } else {
+                Err(Unsupported(reason))
+            };
             assert_eq!(
                 n.analyze_expr(&a, e, &mut HashSet::new(), &mut HashSet::new()),
-                Err(Unsupported(reason))
+                named
             );
-            assert_eq!(n.expr(&a, e), Err(Unsupported(reason)));
+            assert_eq!(n.expr(&a, e), named);
             let allocator = oxc_allocator::Allocator::default();
             let builder = super::super::build::Build::new(&allocator, &a, &n);
             assert_eq!(builder.expr(e).err(), Some(Unsupported(reason)));

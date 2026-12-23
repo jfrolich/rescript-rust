@@ -656,7 +656,6 @@ impl<'a, 'r> Walk<'a, 'r> {
             }
             StmtKind::ForRange(id) => {
                 let info = a.for_range(id);
-                walk::range_supported(a, info)?;
                 let variable = self.variable(&a.ident(info.ident));
                 let init = info.init.map(|e| self.expr(e, 0)).transpose()?;
                 let end = self.expr(info.end, 0)?;
@@ -799,6 +798,9 @@ struct Outcomes {
     /// Refused by today's emitter and compared with the legacy printer, text
     /// only, by the reason of the refusal.
     legacy: BTreeMap<&'static str, usize>,
+    /// Refused by today's emitter, and the legacy printer's text is no
+    /// JavaScript while the builder's is: the builder's texts.
+    mended: BTreeMap<&'static str, Vec<String>>,
     /// Refused by the builder too, or by [`Walk`] for it.
     neither: BTreeMap<&'static str, usize>,
 }
@@ -839,7 +841,11 @@ pub(in crate::emit) fn compare(
                 header,
             );
             let mode = ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() };
-            assert_eq!(reformat(&text, mode), reformat(&legacy, mode), "{reason}: the builder's file is not the legacy printer's");
+            let (written, legacy) = (reformat(&text, mode), reformat(&legacy, mode));
+            if written.is_ok() && legacy.is_err() {
+                return OUTCOMES.with_borrow_mut(|outcomes| outcomes.mended.entry(reason).or_default().push(text));
+            }
+            assert_eq!(written, legacy, "{reason}: the builder's file is not the legacy printer's");
             OUTCOMES.with_borrow_mut(|outcomes| *outcomes.legacy.entry(reason).or_default() += 1);
         }
         Err(reason) => OUTCOMES.with_borrow_mut(|outcomes| *outcomes.neither.entry(reason.0).or_default() += 1),
@@ -875,8 +881,8 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
         for result in compare_statements(statements, a, preserve) {
             assert_eq!(result.err().map(|reason| reason.0), refused);
         }
-        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
-        assert_eq!((emitter, neither), (if refused.is_none() { 2 } else { 0 }, BTreeMap::new()));
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        assert_eq!((emitter, mended, neither), (if refused.is_none() { 2 } else { 0 }, BTreeMap::new(), BTreeMap::new()));
         assert_eq!(legacy, refused.map(|reason| (reason, 2)).into_iter().collect());
     }
 
@@ -919,6 +925,34 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
         let switch = a.string_switch_id(StringSwitchInfo { clauses, default: None });
         let statements = vec![a.stmt(StmtKind::StringSwitch(scrutinee, switch))];
         compared(statements, a, false, refused);
+    }
+}
+
+/// "Forms where OCaml's program does not run" (THREE_TREES), from source: the
+/// legacy printer writes OCaml's text, which does not parse, and the builder
+/// writes the program that was meant.
+#[test]
+fn where_ocaml_writes_no_javascript_the_builder_does() {
+    use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    const RANGE: &str = "range initializer sequence without cached bound";
+    for (source, ocaml, expected) in [
+        ("let f = (g, n) => for i in {g(); 1} to n { g() }", "let i = g(), 1;", "for (let i = (g(), 1); i <= n; ++i) {"),
+        ("let f = (g, n) => for i in {g(); 9} downto 0 { n(i) }", "let i = g(), 9;", "for (let i = (g(), 9); i >= 0; --i) {"),
+    ] {
+        let compiled = |js_printer| {
+            let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
+            compile_source_to_js_with_options(source, "Form.res", &options).unwrap()
+        };
+        let legacy = compiled(PrinterMode::Legacy);
+        assert!(legacy.contains(ocaml), "{legacy}");
+        OUTCOMES.take();
+        let stats = std::sync::Arc::new(PrinterStats::default());
+        assert_eq!(compiled(PrinterMode::Oxc(stats)), legacy, "today's emitter falls back");
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        assert_eq!((emitter, legacy, neither), (0, BTreeMap::new(), BTreeMap::new()));
+        let [text] = mended[RANGE].as_slice() else { panic!("one output: {mended:?}") };
+        assert!(text.contains(expected), "{text}");
     }
 }
 
@@ -1035,9 +1069,10 @@ fn an_element_of_every_header_is_that_of_today_s_emitter() {
     // JSX: preserved, one of the names it can write (or none), and one of the
     // four lists of children it can hold. In two module formats.
     assert_eq!((kept, called), (2 * 5 * 4 * 8, 2 * (6 * 7 * 16 - 5 * 4 * 8)));
-    let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+    let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
     // The builder writes the key today's emitter refuses.
-    assert_eq!((emitter, legacy, neither), (kept + called, BTreeMap::from([("symbol JSX key", 2 * 7 * 16)]), BTreeMap::new()));
+    assert_eq!((emitter, legacy), (kept + called, BTreeMap::from([("symbol JSX key", 2 * 7 * 16)])));
+    assert_eq!((mended, neither), (BTreeMap::new(), BTreeMap::new()));
 }
 
 /// The reasons today's emitter refuses outputs of the corpora.
@@ -1133,13 +1168,14 @@ fn the_outputs_of_the_corpora_are_those_of_the_other_printers() {
             }
         }
         let coverage = stats.snapshot();
-        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
         println!("{emitter} with today's emitter, {legacy:?} with the legacy printer, {neither:?} with neither");
         assert_eq!(emitter, coverage.supported, "every file written is compared");
         assert!(emitter > 1_000);
         // Why today's emitter refuses an output: a new reason is looked at.
         assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
         assert_eq!(neither.into_keys().collect::<Vec<_>>(), NEITHER);
+        assert_eq!(mended, BTreeMap::new(), "the legacy printer writes JavaScript for every program of the corpora");
         assert_eq!(coverage.unsupported.values().sum::<usize>(), outputs - emitter);
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();

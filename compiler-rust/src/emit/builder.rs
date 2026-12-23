@@ -272,10 +272,6 @@ pub(crate) struct Builder<'a> {
     /// The longest run of the bell in the text the unit keeps as it was
     /// written ([`Builder::keep_verbatim`]).
     pub(super) bells: u32,
-    /// The range loops whose first value is a sequence and whose bound is not
-    /// computed before the loop: OCaml prints `let i = a, b`, which declares
-    /// `b`, and so the unit is given up while there is one.
-    pub(super) commas: u32,
     /// The member reads [`Builder::copy_members`] has still to write, the
     /// innermost last: the copied property of each with the `aux` and the
     /// payload of its row. Empty between calls and kept, so that a copy
@@ -374,7 +370,6 @@ impl<'a> Builder<'a> {
             preserve: false,
             raws: Vec::new(),
             bells: 0,
-            commas: 0,
             members: Vec::new(),
             aliases: Vec::new(),
             path: Vec::new(),
@@ -403,7 +398,6 @@ impl<'a> Builder<'a> {
         self.omitted.clear();
         self.raws.clear();
         self.bells = 0;
-        self.commas = 0;
         self.steps = 0;
     }
 

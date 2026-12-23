@@ -13,7 +13,7 @@ use crate::js_ir::ForDirection;
 use crate::js_ir::op::{BinOp, Kind as Module};
 use crate::lambda::TagInfo;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Statement};
+use oxc_ast::ast::{Expression, ForStatementInit, Statement};
 
 const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
 
@@ -327,6 +327,7 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
         "l1: for (let v5 = 0; v5 <= v3.make; ++v5) {}",
         "l1: for (let v5 = 0; v5 <= name; ++v5) {}",
         "for (; v5 <= name; ++v5) {}",
+        "l1: for (let v5 = (v1, v1); v5 <= 9; ++v5) {}",
         "for (let v90 = v1.Item; v5 <= v90; ++v5) {}",
         "l2: for (let v90 = v1.Item; v5 >= v90; --v5) {}",
         "<v1.Item />;",
@@ -336,9 +337,8 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
     ] {
         assert!(texts.iter().any(|text| text.starts_with(expected)), "{expected}: {texts:#?}");
     }
-    // A sequence as the first value before a simple bound, and the five of the
-    // next test.
-    assert_eq!(refused, 2 + 5);
+    // The five of the test of a sequence in a container of JSX.
+    assert_eq!(refused, 5);
 }
 
 /// JSX has no attribute for `[Symbol.for("name")]`: the element stays a call.
@@ -390,23 +390,72 @@ fn a_substitution_stops_at_its_uses_inside_a_loop() {
     assert_eq!(text(&mut b, statement).unwrap(), "for (let v5 = v1.Item; v5 <= v40; ++v5) {}");
 }
 
-/// `let i = a, b`, which OCaml prints for a sequence before a simple bound,
-/// declares `b`: the unit is given up while there is such a loop, and not
-/// when the bound becomes one that is computed.
+/// A sequence before a bound that is not computed is in parentheses, whichever
+/// of the two comes later: OCaml's `let i = g(), 1` is no JavaScript. The text
+/// is parsed: one declaration, whose value calls `g` once, and no call in what
+/// is computed each turn.
 #[test]
-fn a_sequence_before_a_simple_bound_gives_the_unit_up() {
+fn a_sequence_before_a_simple_bound_is_one_value_computed_once() {
+    use oxc_ast::ast::Statement as Parsed;
+    fn sequence<'a>(b: &mut Builder<'a>) -> J<'a> {
+        let (callee, mark) = (b.reference(1, 0), b.mark());
+        let call = b.call(callee, mark, 0, false);
+        let one = b.int(1);
+        b.seq(call, one)
+    }
     let allocator = Allocator::default();
-    let reason = Err(Unsupported("range initializer sequence without cached bound"));
-    let looped = |b: &mut Builder<'_>, bound: V| -> Result<String, Unsupported> {
-        let (init, end) = (value(b, V::Seq), b.reference(LATER, 0));
+    for (init_later, bound) in [(false, None), (true, None), (false, Some(V::Var)), (true, Some(V::Var))] {
+        let mut b = Builder::new(&allocator);
+        let init = if init_later { b.reference(LATER, 0) } else { sequence(&mut b) };
+        let end = if bound.is_some() { b.reference(LATER + 1, 0) } else { b.reference(2, 0) };
         let mut statement = b.for_range(None, 5, Some(init), up_to(end), List::EMPTY);
-        b.substitute(&mut statement, LATER, 1, |b| value(b, bound));
-        text(b, statement)
-    };
-    let mut b = Builder::new(&allocator);
-    assert_eq!(looped(&mut b, V::Var), reason);
-    b.clear();
-    assert_eq!(looped(&mut b, V::Dot).unwrap(), "for (let v5 = (v1, v1), v90 = v1.Item; v5 <= v90; ++v5) {}");
+        if init_later {
+            assert_eq!(b.substitute(&mut statement, LATER, 1, sequence), 1);
+        }
+        if bound.is_some() {
+            assert_eq!(b.substitute(&mut statement, LATER + 1, 1, |b| b.reference(2, 0)), 1);
+        }
+        let text = text(&mut b, statement).unwrap();
+        assert_eq!(text, "for (let v5 = (v1(), 1); v5 <= v2; ++v5) {}");
+        let parsed = oxc_parser::Parser::new(&allocator, &text, oxc_span::SourceType::mjs()).parse();
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let [Parsed::ForStatement(node)] = parsed.program.body.as_slice() else { panic!("{text}") };
+        let Some(ForStatementInit::VariableDeclaration(first)) = &node.init else { panic!("{text}") };
+        let [declared] = first.declarations.as_slice() else { panic!("one variable: {text}") };
+        let value = declared.init.as_ref().unwrap().without_parentheses();
+        let Expression::SequenceExpression(value) = value else { panic!("{text}") };
+        assert!(matches!(value.expressions.as_slice(), [Expression::CallExpression(_), Expression::NumericLiteral(_)]));
+        let Some(Expression::BinaryExpression(test)) = &node.test else { panic!("{text}") };
+        assert!(matches!((&test.left, &test.right), (Expression::Identifier(_), Expression::Identifier(_))));
+    }
+}
+
+/// A variant tagged with a float has the number OCaml writes, in the block and
+/// in a `switch`: `@as(0x1.8)` is `1.5` (`js_exp_make.ml`, `literal_tag`, which
+/// makes the tag a number as any constant).
+#[test]
+fn a_float_tag_is_the_number_of_its_literal() {
+    let allocator = Allocator::default();
+    for (literal, expected) in [("0x1.8", "1.5"), ("-0x1p-1", "-.5"), ("0x1p2", "4"), ("1_000.5", "1000.5"), ("1.5e3", "1500")] {
+        let mut b = Builder::new(&allocator);
+        let TagInfo::Constructor(mut tag) = TagInfo::constructor("A", 1) else { unreachable!() };
+        tag.runtime.tag.literal = crate::types::VariantLiteralTag::Float(literal.into());
+        let (mark, field) = (b.mark(), b.int(7));
+        b.push(field);
+        let block = b.block_literal(mark, &TagInfo::Constructor(tag), 0, 0).unwrap();
+        let statement = b.declare(5, 0, Some(block));
+        assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = {{\n  TAG: {expected},\n  _0: 7\n}};"));
+
+        b.clear();
+        let (scrutinee, mark) = (b.reference(1, 0), b.stage_mark());
+        let body = b.block(List::EMPTY);
+        b.stage(body);
+        let actions = b.list(mark);
+        let case = Case { test: Some(Scalar::Float(literal)), breaks: true };
+        let switch = b.switch(scrutinee, std::iter::once(case), actions, 0, false).unwrap();
+        let text = text(&mut b, switch).unwrap();
+        assert!(text.contains(&format!("case {expected}:")), "{text}");
+    }
 }
 
 fn literal<'a>(b: &mut Builder<'a>) -> J<'a> {

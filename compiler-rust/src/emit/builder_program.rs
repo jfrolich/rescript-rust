@@ -203,16 +203,16 @@ impl<'a> Builder<'a> {
     /// `for (let variable = init, ...; variable <= end; ++variable) { body }`
     /// (OCaml `js_dump.ml:1387`). The loop declares its variable when it has
     /// a first value. The bound is computed once, into `bound.finish`, unless
-    /// it is a number or a name. One step for the loop, one for its test and
-    /// one per statement of the body.
+    /// it is a number or a name. A first value that is a sequence is in
+    /// parentheses, `let i = (a, b)`: OCaml leaves them out before a bound that
+    /// is not computed, which declares `b`. One step for the loop, one for its
+    /// test and one per statement of the body.
     pub fn for_range(&mut self, label: Option<u32>, variable: u32, init: Option<J<'a>>, bound: Bound<'a>, body: List) -> S<'a> {
-        let comma = init.as_ref().is_some_and(|init| init.row.kind == Kind::Seq);
         let flags = init.as_ref().map_or(0, |init| init.row.flags);
         let declared = init.map(|init| self.declarator(variable, Some(init.expr)));
         let row = Row { flags, kind: Kind::ForRange, aux: 0, payload: variable };
         let test = Expression::Identifier(ArenaBox::new_in(self.occurrence(variable), &self.ast));
         let counter = Counter { declared, test, step: self.occurrence(variable) };
-        self.commas += u32::from(comma && is_simple(bound.end.row.kind));
         self.range(label, row, counter, bound, body)
     }
 
@@ -301,24 +301,17 @@ impl<'a> Builder<'a> {
         variable: u32,
         mut replace: impl FnMut(&mut Self) -> Option<J<'a>>,
     ) {
-        let simple = is_simple(Kind::ALL[self.rows[row].aux as usize]);
-        let mut comma = false;
         if self.rows[row].kind == Kind::ForRange
             && let Some(ForStatementInit::VariableDeclaration(node)) = &mut node.init
         {
             let init = node.declarations[0].init.as_mut().expect("the first value");
-            comma = self.row(init).kind == Kind::Seq;
-            if simple {
-                self.commas -= u32::from(comma);
-            }
             if self.is_reference(init, variable)
                 && let Some(value) = replace(self)
             {
-                comma = value.row.kind == Kind::Seq;
                 *init = value.expr;
             }
         }
-        if simple {
+        if is_simple(Kind::ALL[self.rows[row].aux as usize]) {
             let Some(Expression::BinaryExpression(test)) = &mut node.test else { unreachable!("the test of a range loop") };
             if self.is_reference(&test.right, variable)
                 && let Some(value) = replace(self)
@@ -329,7 +322,6 @@ impl<'a> Builder<'a> {
                     self.compute_once(node);
                 }
             }
-            self.commas += u32::from(comma && is_simple(Kind::ALL[self.rows[row].aux as usize]));
         }
     }
 

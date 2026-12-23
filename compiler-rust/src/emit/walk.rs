@@ -203,30 +203,18 @@ pub(super) fn member_form(name: &str) -> (&str, bool) {
 }
 
 /// Validate block shapes before either assigning names or building AST nodes.
-/// Keep shape-specific fallbacks here so naming cannot accept a block the
-/// builder rejects (or reject a block the builder can emit).
+/// The float of a tag is looked at where it is written
+/// ([`block_float_tag`]): the builder writes those this emitter refuses.
 pub(super) fn block_supported(
     elements: &[Expr],
     tag: &crate::lambda::TagInfo,
 ) -> Result<(), Unsupported> {
-    use crate::lambda::TagInfo;
-    let runtime = match tag {
-        TagInfo::Constructor(c) if c.name != "::" => Some(&*c.runtime),
-        TagInfo::RecordInlined(r) if r.fields.len() == elements.len() => match &*r.runtime {
-            crate::types::VariantBlock::Tagged(t) => Some(t),
-            crate::types::VariantBlock::Untagged { .. } => None,
-        },
-        TagInfo::PolyVar(_) if elements.is_empty() => {
-            return Err(Unsupported("block literal: empty polymorphic variant"));
+    match tag {
+        crate::lambda::TagInfo::PolyVar(_) if elements.is_empty() => {
+            Err(Unsupported("block literal: empty polymorphic variant"))
         }
-        _ => None,
-    };
-    if let Some(t) = runtime
-        && let crate::types::VariantLiteralTag::Float(s) = &t.tag.literal
-    {
-        block_float_tag(s)?;
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn block_float_tag(s: &str) -> Result<f64, Unsupported> {
@@ -444,7 +432,6 @@ pub(super) fn statement_children(
         }
         StmtKind::ForRange(id) => {
             let f = a.for_range(id);
-            range_supported(a, f)?;
             visit(Binder(a.ident(f.ident)))?;
             if finish_binding(a, f.end) {
                 visit(Finish(s))?;
@@ -513,7 +500,9 @@ pub(super) fn switch_tag_supported(tag: &crate::lambda::SwitchCaseTag) -> Result
 
 /// The legacy uncached header prints its initializer at precedence zero. A
 /// sequence there parses as additional declarators, not a sequence initializer.
-/// Keep that exceptional shape on the legacy path rather than changing tokens.
+/// Keep that exceptional shape on the legacy path rather than changing tokens
+/// (the builder writes the parentheses: THREE_TREES.md, "Forms where OCaml's
+/// program does not run").
 pub(super) fn range_supported(
     a: &JsArena,
     f: crate::js_ir::arena::ForRangeInfo,
