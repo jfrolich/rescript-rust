@@ -62,7 +62,7 @@ use super::lam_coercion::{
     reusable_same_name_export_binding,
 };
 
-use super::lam_compile_variant::{empty_switch_case_clause, stable_group_switch_cases};
+use super::lam_compile_variant::{BranchCont, empty_switch_case_clause, stable_group_switch_cases};
 
 /// `Js_output.finished` (compiler/core/js_output.ml:28-31): whether a
 /// compiled output's control has left (a `throw` from `Praise`, a `break`,
@@ -3421,7 +3421,7 @@ impl LambdaCompiler {
             a,
             handlers,
             first_code,
-            |this, a, handler| this.compile_tail_loop_return_output(a, handler, tail_loop),
+            BranchCont::TailLoopReturn(tail_loop),
         );
         self.pop_multi_staticcatch_handlers(handlers.len());
         let cases = BlockOutput::make(
@@ -3447,7 +3447,7 @@ impl LambdaCompiler {
             a,
             handlers,
             first_code,
-            |this, a, handler| this.compile_assign_to_target_output(a, result, handler),
+            BranchCont::Assign(result),
         );
         self.pop_multi_staticcatch_handlers(handlers.len());
         let cases = BlockOutput::make(
@@ -3472,7 +3472,7 @@ impl LambdaCompiler {
             a,
             handlers,
             first_code,
-            |this, a, handler| this.compile_effect_block_output(a, handler),
+            BranchCont::Effect,
         );
         self.pop_multi_staticcatch_handlers(handlers.len());
         let cases = BlockOutput::make(
@@ -3497,7 +3497,7 @@ impl LambdaCompiler {
             a,
             handlers,
             first_code,
-            |this, a, handler| this.compile_return_output(a, handler),
+            BranchCont::Return,
         );
         self.pop_multi_staticcatch_handlers(handlers.len());
         let cases = BlockOutput::make(
@@ -3525,9 +3525,8 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_tail_loop_return_output(a, body, tail_loop);
-                let handler_block = this
-                    .compile_tail_loop_return_output(a, handler, tail_loop)
-                    .block;
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let handler_block = this.compile_switch_branch(a, cont, handler);
                 (body_output, handler_block)
             });
         let cases = if handler_block.is_empty() {
@@ -3555,7 +3554,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_return_output(a, body);
-                let handler_block = this.compile_return_output(a, handler).block;
+                let handler_block = this.compile_switch_branch(a, BranchCont::Return, handler);
                 (body_output, handler_block)
             });
         let cases = if handler_block.is_empty() {
@@ -3585,7 +3584,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_effect_block_output(a, body);
-                let handler_block = this.compile_effect_block(a, handler);
+                let handler_block = this.compile_switch_branch(a, BranchCont::Effect, handler);
                 (body_output, handler_block)
             });
         let cases = if handler_block.is_empty() {
@@ -3616,7 +3615,8 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_assign_to_target_output(a, result, body);
-                let handler_block = this.compile_assign_to_target_block(a, result, handler);
+                let handler_block =
+                    this.compile_switch_branch(a, BranchCont::Assign(result), handler);
                 (body_output, handler_block)
             });
         let cases = if handler_block.is_empty() {
@@ -3839,10 +3839,6 @@ impl LambdaCompiler {
             }
 
             let body = grouped_cases[group_end].1;
-            let compiled_output = self.compile_return_output(a, body);
-            let compiled_finished = compiled_output.finished;
-            let compiled_body = compiled_output.block;
-            let group_falls_through = compiled_body.is_empty();
             // Mirror OCaml's `compile_general_cases`: it feeds each last
             // grouped case through `Js_output.to_break_block`, then gates the
             // break bit with `Lam_exit_code.has_exit` in return continuation
@@ -3850,7 +3846,8 @@ impl LambdaCompiler {
             // compiler/core/js_output.ml:88-100). When a case resolves to a
             // fallthrough static-raise handler, the empty body still needs a
             // `break;` so the appended handler runs once after the switch.
-            let should_break = return_case_needs_break(a, body, compiled_finished);
+            let clause = self.compile_switch_clause(a, BranchCont::Return, body);
+            let group_falls_through = self.j.stmts(clause.body).is_empty();
 
             for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
                 clauses.push((
@@ -3861,15 +3858,7 @@ impl LambdaCompiler {
             }
             clauses.push((
                 to_tag(grouped_cases[group_end].0.clone()),
-                Clause {
-                    source_loc: self.source_loc_of_lam(a, body),
-                    body: {
-                        let body = self.with_block_source_loc(a, body, compiled_body);
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break,
-                    comment: None,
-                },
+                clause,
                 group_falls_through,
             ));
 
@@ -4366,8 +4355,7 @@ impl LambdaCompiler {
         if let Some(plan) = sw.untagged_plan(a) {
             return self.compile_untagged_switch(
                 a,
-                super::lam_compile_variant::UntaggedMode::TailLoopReturn,
-                Some(tail_loop),
+                BranchCont::TailLoopReturn(tail_loop),
                 scrut,
                 sw,
                 &plan,
@@ -4418,17 +4406,14 @@ impl LambdaCompiler {
             }
 
             let body = grouped_cases[group_end].1;
-            let compiled_output = self.compile_tail_loop_return_output(a, body, tail_loop);
-            let compiled_finished = compiled_output.finished;
-            let compiled_body = compiled_output.block;
-            let group_falls_through = compiled_body.is_empty();
             // Tail-loop lowering is Rust-specific, but it must preserve OCaml's
             // `compile_general_cases` break semantics: the last grouped case
             // uses `Js_output.to_break_block`, then return continuation keeps
             // that break only when the source lambda has an exit
             // (compiler/core/lam_compile.ml:613-624;
             // compiler/core/js_output.ml:88-100).
-            let should_break = return_case_needs_break(a, body, compiled_finished);
+            let clause = self.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), body);
+            let group_falls_through = self.j.stmts(clause.body).is_empty();
 
             for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
                 cases.push((
@@ -4439,15 +4424,7 @@ impl LambdaCompiler {
             }
             cases.push((
                 grouped_cases[group_end].0.clone(),
-                Clause {
-                    source_loc: self.source_loc_of_lam(a, body),
-                    body: {
-                        let body = self.with_block_source_loc(a, body, compiled_body);
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break,
-                    comment: None,
-                },
+                clause,
                 group_falls_through,
             ));
 
@@ -4461,7 +4438,9 @@ impl LambdaCompiler {
             .collect();
 
         let default_block = fail
-            .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+            .map(|fallback| {
+                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+            })
             .filter(|body| !body.is_empty());
 
         block.push(JS::int_switch(
@@ -4528,7 +4507,9 @@ impl LambdaCompiler {
         );
 
         let default_block = default
-            .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+            .map(|fallback| {
+                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+            })
             .filter(|body| !body.is_empty());
 
         block.push(JS::string_switch(
@@ -4807,7 +4788,7 @@ impl LambdaCompiler {
         if then_prelude_empty && then_expr_pure {
             block.push(JS::if_(
                 JE::not(cond_expr, &mut self.j),
-                &JS::unnest_block(self.compile_effect_block(a, else_), &self.j),
+                &self.compile_effect_branch_output(a, else_).block,
                 &[],
                 &mut self.j,
             ));
@@ -4817,7 +4798,7 @@ impl LambdaCompiler {
         if else_prelude_empty && else_expr_pure {
             block.push(JS::if_(
                 cond_expr,
-                &JS::unnest_block(self.compile_effect_block(a, then_), &self.j),
+                &self.compile_effect_branch_output(a, then_).block,
                 &[],
                 &mut self.j,
             ));
@@ -4827,8 +4808,8 @@ impl LambdaCompiler {
         // OCaml S.if_ rule 5 (js_stmt_make.ml:247-248): when the else branch
         // is *exactly* `[Return _]`, flip to `if (!cond) { return; }` and
         // emit the then branch as sibling statements.
-        let then_block = JS::unnest_block(self.compile_effect_block(a, then_), &self.j);
-        let else_block = JS::unnest_block(self.compile_effect_block(a, else_), &self.j);
+        let then_block = self.compile_effect_branch_output(a, then_).block;
+        let else_block = self.compile_effect_branch_output(a, else_).block;
         if matches!(
             else_block.as_slice(),
             [stmt] if matches!(self.j.sk(*stmt), StmtKind::Return(_))
@@ -4885,26 +4866,16 @@ impl LambdaCompiler {
         else_block: Block,
     ) -> Block {
         let (cond, then_block, else_block) =
-            normalize_if_assignment_merge_order(&mut self.j, cond, then_block, else_block);
+            normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
         match (
-            self.take_single_result_assignment(result, then_block),
-            self.take_single_result_assignment(result, else_block),
+            self.single_result_assignment(result, &then_block),
+            self.single_result_assignment(result, &else_block),
         ) {
-            (Ok(then_expr), Ok(else_expr)) => {
+            (Some(then_expr), Some(else_expr)) => {
                 let value = JE::cond(cond, then_expr, else_expr, &mut self.j);
                 vec![self.result_assignment(result, value)]
             }
-            (then_result, else_result) => {
-                let then_block = match then_result {
-                    Ok(expr) => vec![self.result_assignment(result, expr)],
-                    Err(block) => block,
-                };
-                let else_block = match else_result {
-                    Ok(expr) => vec![self.result_assignment(result, expr)],
-                    Err(block) => block,
-                };
-                vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
-            }
+            _ => vec![JS::if_(cond, &then_block, &else_block, &mut self.j)],
         }
     }
 
@@ -4917,12 +4888,12 @@ impl LambdaCompiler {
         else_block: Block,
     ) -> Block {
         let (cond, then_block, else_block) =
-            normalize_if_assignment_merge_order(&mut self.j, cond, then_block, else_block);
+            normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
         match (
-            self.take_single_result_assignment(id, then_block),
-            self.take_single_result_assignment(id, else_block),
+            self.single_result_assignment(id, &then_block),
+            self.single_result_assignment(id, &else_block),
         ) {
-            (Ok(then_expr), Ok(else_expr)) => {
+            (Some(then_expr), Some(else_expr)) => {
                 vec![JS::variable(
                     VarDecl {
                         ident: *id,
@@ -4933,16 +4904,7 @@ impl LambdaCompiler {
                     &mut self.j,
                 )]
             }
-            (then_result, else_result) => {
-                let then_block = match then_result {
-                    Ok(expr) => vec![self.result_assignment(id, expr)],
-                    Err(block) => block,
-                };
-                let else_block = match else_result {
-                    Ok(expr) => vec![self.result_assignment(id, expr)],
-                    Err(block) => block,
-                };
-
+            _ => {
                 vec![
                     JS::variable(
                         VarDecl {
@@ -4973,18 +4935,13 @@ impl LambdaCompiler {
         }
     }
 
-    pub(crate) fn take_single_result_assignment(
-        &self,
-        id: &Ident,
-        block: Block,
-    ) -> Result<Expr, Block> {
-        match block.as_slice() {
-            [stmt] => match self.assignment_parts(*stmt) {
-                Some((target, rhs)) if target.same(id) => Ok(rhs),
-                _ => Err(block),
-            },
-            _ => Err(block),
-        }
+    /// The value of a block that is one assignment to `id`. The statement
+    /// stays in the block, with the location it may carry. O(1).
+    pub(crate) fn single_result_assignment(&self, id: &Ident, block: &[Stmt]) -> Option<Expr> {
+        let [stmt] = block else { return None };
+        self.assignment_parts(*stmt)
+            .filter(|(target, _)| target.same(id))
+            .map(|(_, value)| value)
     }
 
     fn result_assignment(&mut self, id: &Ident, expr: Expr) -> Stmt {
@@ -5302,20 +5259,6 @@ impl LambdaCompiler {
         vec![JS::if_(cond, &then_fallback, &else_fallback, &mut self.j)]
     }
 
-    pub(crate) fn compile_switch_value_block(
-        &mut self,
-        a: &mut LamArena,
-        result: &Ident,
-        lam: Lam,
-    ) -> Block {
-        let output = self.compile_assign_to_target_output(a, result, lam);
-        let mut block = output.block;
-        if output.finished != OutputFinished::True {
-            block.push(JS::break_(None, &mut self.j));
-        }
-        block
-    }
-
     pub(crate) fn compile_assign_to_target_block(
         &mut self,
         a: &mut LamArena,
@@ -5493,8 +5436,7 @@ impl LambdaCompiler {
         if let Some(plan) = sw.untagged_plan(a) {
             return self.compile_untagged_switch(
                 a,
-                super::lam_compile_variant::UntaggedMode::Assign(result),
-                None,
+                BranchCont::Assign(result),
                 scrut,
                 sw,
                 &plan,
@@ -5540,18 +5482,7 @@ impl LambdaCompiler {
         let mut cases = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
             let clause = if is_last {
-                crate::js_ir::arena::Clause {
-                    source_loc: self.source_loc_of_lam(a, body),
-                    body: {
-                        let body = {
-                            let value_block = self.compile_switch_value_block(a, result, body);
-                            self.with_block_source_loc(a, body, value_block)
-                        };
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break: false,
-                    comment: None,
-                }
+                self.compile_switch_value_clause(a, result, body)
             } else {
                 self.empty_switch_case_clause_for(a, body)
             };
@@ -5559,8 +5490,7 @@ impl LambdaCompiler {
         }
 
         let default_block = fail.map(|fallback| {
-            let block = self.compile_assign_to_target_block(a, result, fallback);
-            self.with_block_source_loc(a, fallback, block)
+            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
         });
 
         block.push(JS::int_switch(
@@ -5614,26 +5544,14 @@ impl LambdaCompiler {
 
         // compiler/core/lam_compile.ml:794-799 lowers the default first.
         let default_block = default.map(|fallback| {
-            let block = self.compile_assign_to_target_block(a, result, fallback);
-            self.with_block_source_loc(a, fallback, block)
+            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
         });
 
         let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
         let mut clauses = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
             let clause = if is_last {
-                crate::js_ir::arena::Clause {
-                    source_loc: self.source_loc_of_lam(a, body),
-                    body: {
-                        let body = {
-                            let value_block = self.compile_switch_value_block(a, result, body);
-                            self.with_block_source_loc(a, body, value_block)
-                        };
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break: false,
-                    comment: None,
-                }
+                self.compile_switch_value_clause(a, result, body)
             } else {
                 self.empty_switch_case_clause_for(a, body)
             };
@@ -5656,8 +5574,7 @@ impl LambdaCompiler {
         if let Some(plan) = sw.untagged_plan(a) {
             return self.compile_untagged_switch(
                 a,
-                super::lam_compile_variant::UntaggedMode::Return,
-                None,
+                BranchCont::Return,
                 scrut,
                 sw,
                 &plan,
@@ -5699,15 +5616,12 @@ impl LambdaCompiler {
             }
 
             let body = grouped_cases[group_end].1;
-            let compiled_output = self.compile_return_output(a, body);
-            let compiled_finished = compiled_output.finished;
-            let compiled_body = compiled_output.block;
-            let group_falls_through = compiled_body.is_empty();
             // Mirror OCaml's `lam_compile.ml` pseudo-jmp emission: when a
             // case body resolved away through a fallthrough static-raise
             // handler, OCaml still prints an explicit `break;` to exit the
             // switch so the subsequent appended handler reads cleanly.
-            let should_break = return_case_needs_break(a, body, compiled_finished);
+            let clause = self.compile_switch_clause(a, BranchCont::Return, body);
+            let group_falls_through = self.j.stmts(clause.body).is_empty();
 
             for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
                 cases.push((
@@ -5718,15 +5632,7 @@ impl LambdaCompiler {
             }
             cases.push((
                 grouped_cases[group_end].0.clone(),
-                crate::js_ir::arena::Clause {
-                    source_loc: self.source_loc_of_lam(a, body),
-                    body: {
-                        let body = self.with_block_source_loc(a, body, compiled_body);
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break,
-                    comment: None,
-                },
+                clause,
                 group_falls_through,
             ));
 
@@ -5740,7 +5646,7 @@ impl LambdaCompiler {
             .collect();
 
         let default_block = fail
-            .map(|fallback| self.compile_return_block(a, fallback))
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
             .filter(|body| !body.is_empty());
 
         block.push(JS::int_switch(
@@ -5789,7 +5695,7 @@ impl LambdaCompiler {
 
         // compiler/core/lam_compile.ml:794-799 lowers the default first.
         let default_block = default
-            .map(|fallback| self.compile_return_block(a, fallback))
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
             .filter(|body| !body.is_empty());
 
         let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
@@ -5808,8 +5714,7 @@ impl LambdaCompiler {
         if let Some(plan) = sw.untagged_plan(a) {
             return self.compile_untagged_switch(
                 a,
-                super::lam_compile_variant::UntaggedMode::Effect,
-                None,
+                BranchCont::Effect,
                 scrut,
                 sw,
                 &plan,
@@ -5849,17 +5754,7 @@ impl LambdaCompiler {
         let mut cases = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
             let clause = if is_last {
-                let source_loc = self.source_loc_of_lam(a, body);
-                // `Js_output.to_break_block` (js_output.ml:88-100).
-                let body_output = self.compile_effect_block_output(a, body);
-                let should_break = body_output.finished != OutputFinished::True;
-                let body = self.with_block_source_loc(a, body, body_output.block);
-                crate::js_ir::arena::Clause {
-                    source_loc,
-                    should_break,
-                    body: JS::list(&body, &mut self.j),
-                    comment: None,
-                }
+                self.compile_switch_clause(a, BranchCont::Effect, body)
             } else {
                 self.empty_switch_case_clause_for(a, body)
             };
@@ -5867,10 +5762,7 @@ impl LambdaCompiler {
         }
 
         let default_block = fail
-            .map(|fallback| {
-                let block = self.compile_effect_block(a, fallback);
-                self.with_block_source_loc(a, fallback, block)
-            })
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
             .filter(|body| !body.is_empty());
 
         let has_effectful_case = cases
@@ -5933,27 +5825,14 @@ impl LambdaCompiler {
 
         // compiler/core/lam_compile.ml:794-799 lowers the default first.
         let default_block = default
-            .map(|fallback| {
-                let block = self.compile_effect_block(a, fallback);
-                self.with_block_source_loc(a, fallback, block)
-            })
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
             .filter(|body| !body.is_empty());
 
         let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
         let mut clauses = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
             let clause = if is_last {
-                let source_loc = self.source_loc_of_lam(a, body);
-                // `Js_output.to_break_block` (js_output.ml:88-100).
-                let body_output = self.compile_effect_block_output(a, body);
-                let should_break = body_output.finished != OutputFinished::True;
-                let body = self.with_block_source_loc(a, body, body_output.block);
-                crate::js_ir::arena::Clause {
-                    source_loc,
-                    should_break,
-                    body: JS::list(&body, &mut self.j),
-                    comment: None,
-                }
+                self.compile_switch_clause(a, BranchCont::Effect, body)
             } else {
                 self.empty_switch_case_clause_for(a, body)
             };
@@ -6307,7 +6186,7 @@ impl LambdaCompiler {
         a: &mut LamArena,
         handlers: &[FlatHandler],
         first_code: i32,
-        mut compile: impl FnMut(&mut Self, &mut LamArena, Lam) -> BlockOutput,
+        mut cont: BranchCont<'_>,
     ) -> Vec<(i32, BlockOutput, bool, Lam)> {
         let cases = handlers
             .iter()
@@ -6323,7 +6202,7 @@ impl LambdaCompiler {
         let mut out = Vec::with_capacity(grouped.len());
         for (code, handler, is_last) in grouped {
             let output = if is_last {
-                compile(self, a, handler)
+                self.compile_switch_branch_output(a, cont.reborrow(), handler)
             } else {
                 BlockOutput::make(Vec::new())
             };
@@ -6367,7 +6246,7 @@ impl LambdaCompiler {
                 (
                     code,
                     Clause {
-                        source_loc: None,
+                        source_loc: self.source_loc_of_lam(a, handler_lam),
                         body: JS::list(&output.block, &mut self.j),
                         should_break,
                         comment: None,
@@ -6405,7 +6284,7 @@ impl LambdaCompiler {
 }
 
 fn normalize_if_assignment_merge_order(
-    j: &mut JsArena,
+    j: &JsArena,
     cond: Expr,
     then_block: Block,
     else_block: Block,
@@ -6417,7 +6296,7 @@ fn normalize_if_assignment_merge_order(
     // first swaps branches and emits `x == null ? undefined : value`.
     match j.ek(cond) {
         ExprKind::JsNot(inner) if !else_block.is_empty() => (inner, else_block, then_block),
-        _ => (j.with_expr_loc(cond, None), then_block, else_block),
+        _ => (cond, then_block, else_block),
     }
 }
 

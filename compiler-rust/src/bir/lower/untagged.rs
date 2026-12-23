@@ -663,13 +663,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 start: out.stmts.start,
                 len: 0,
             });
-            self.locate_switch_run(
-                self.untagged_storage
-                    .actions
-                    .get(&p.actions, action as usize)
-                    .source,
-                out.stmts,
-            );
+            let source = self.untagged_storage.actions.get(&p.actions, action as usize).source;
+            if matches!(p.cont, Cont::Effect(Tail::No)) {
+                self.join_effect_run(source, out.stmts.start);
+                out.stmts = self.statements.since(Span { start: out.stmts.start, len: 0 });
+            }
+            self.locate_switch_run(source, out.stmts);
             self.untagged_storage
                 .states
                 .get_mut(&p.states, action as usize)

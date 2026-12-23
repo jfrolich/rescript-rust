@@ -329,6 +329,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             debug_assert!(matches!(cx.cont, Cont::Effect(Tail::No)));
             self.drop_pure_effect(value);
         }
+        if index > 0 && matches!(cx.cont, Cont::Effect(Tail::No)) {
+            let plan = self.catch_plan(frame);
+            let handler = if plan.len == 1 {
+                self.catch_table[plan.table as usize].0
+            } else {
+                self.grouped_bodies(&plan.groups)[index - 1]
+            };
+            self.join_effect_run(handler, out.stmts.start);
+        }
         let run = self.statements.trim(Span { start: out.stmts.start, len: 0 });
         let finished = out.finished;
         let top = self.statements.mark().start;
@@ -339,18 +348,27 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else if plan.len == 1 {
             plan.handler_finished = finished;
             plan.handler_empty = run.len == 0;
+            // The dispatch is a switch on `exit` (compiler/core/lam_compile.ml
+            // `compile_cases ~switch_exp:exit_expr`), so its branches follow
+            // the rule of switch branches. The cheap form has no dispatch.
+            if plan.exit.is_some() {
+                let handler = self.catch_table[plan.table as usize].0;
+                self.locate_switch_run(handler, run);
+            }
         } else {
             let handler = self.group_nodes[plan.groups.bodies.start as usize + index - 1];
+            self.locate_switch_run(handler, run);
             // C: compile_exit_dispatch: a return continuation keeps the
             // break only when the handler holds an exit (4.2 invariant 5).
             let should_break = finished != Finished::True
                 && (!matches!(cx.cont, Cont::Effect(Tail::Return(_))) || self.has_exit(handler));
             let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
             let block = self.js.block_of(&mut self.arena, list);
+            let loc = self.switch_location(handler);
             let plan = self.catches[frame.0 as usize].as_mut().expect("live catch frame");
             let slot = plan.output.start as usize + index - 1;
             self.switch_output_nodes[slot] = Some(block);
-            self.switch_output_clauses[slot] = ClauseMeta { should_break, comment: None, loc: None };
+            self.switch_output_clauses[slot] = ClauseMeta { should_break, comment: None, loc };
         }
         Probed::Out(Out { stmts: self.statements.mark(), value: None, finished })
     }
@@ -366,7 +384,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         while self.catches.last().is_some_and(Option::is_none) {
             self.catches.pop();
         }
-        self.catch_table.truncate(plan.table as usize);
         let after_body = Span { start: plan.mid, len: 0 };
         let finished = if plan.body_finished == Finished::True {
             // Js_output.append_output: nothing follows a finished output.
@@ -387,6 +404,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.exit_dispatch(&plan);
             Finished::False
         };
+        self.catch_table.truncate(plan.table as usize);
         let stmts = self.statements.since(plan.start);
         Probed::Out(match cx.cont {
             // C: compile_staticcatch_expr: never finished.
@@ -438,7 +456,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 } else {
                     let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
                     let empty = self.js.block_of(&mut self.arena, empty);
-                    (empty, ClauseMeta { should_break: false, comment: None, loc: None })
+                    let loc = self.switch_location(self.catch_table[plan.table as usize + case].0);
+                    (empty, ClauseMeta { should_break: false, comment: None, loc })
                 };
                 self.statements.push(action);
                 self.arena.pools.switch_clauses.push(clause);

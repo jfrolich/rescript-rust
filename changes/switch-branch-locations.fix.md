@@ -1,0 +1,1 @@
+- Map the first statement of every `switch` branch, the default included, to its source position in source maps, as the OCaml compiler does. Effect branches that become equal are now merged as in the OCaml compiler.

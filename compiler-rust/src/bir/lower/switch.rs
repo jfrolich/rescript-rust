@@ -680,14 +680,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             } else {
                 self.grouped_bodies(&p.groups)[index - 1]
             };
-            let located = if is_default {
-                !matches!(cx.cont, Cont::Effect(Tail::Return(_)))
-            } else {
-                p.form == Form::General
-            };
-            if located {
-                self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
+            // One rule for every branch, the default included
+            // (compiler/core/lam_compile.ml:719-722 output_block_with_source_loc).
+            if matches!(cx.cont, Cont::Effect(Tail::No)) {
+                self.join_effect_run(source, start);
             }
+            self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
             if self.switch_plan(frame).form != Form::General {
                 let run = self.statements.trim(Span { start, len: 0 });
                 self.switches[frame.0 as usize].as_mut().unwrap().runs[index - 1] = run;

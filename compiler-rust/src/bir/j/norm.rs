@@ -759,10 +759,10 @@ pub(crate) fn simplify_if_head<L: IfLists>(
         };
         let no_only = lists.only(b, *no);
         if let Some(n) = returned(b, no_only) {
-            b.detach(n);
-            lists.release(b, *no);
             let yes_only = lists.only(b, *yes);
             if let Some(y) = returned(b, yes_only) {
+                b.detach(n);
+                lists.release(b, *no);
                 b.detach(y);
                 lists.release(b, *yes);
                 let value = je7_cond(b, *test, y, n);
@@ -770,8 +770,9 @@ pub(crate) fn simplify_if_head<L: IfLists>(
                 return Some(IfHead { statement: Some(statement), tail: lists.empty(b) });
             }
             let test = je8_not(b, *test);
-            let ret = p::node(b, View::SReturn { value: n }, 0);
-            let then_ = b.lists.push(&[ret]);
+            // The guard holds the statement itself, which keeps its location
+            // (compiler/core/js_stmt_make.ml:255-261).
+            let then_ = lists.take(b, *no);
             let else_ = b.lists.push(&[]);
             let statement = raw_if(b, test, then_, else_);
             return Some(IfHead { statement: Some(statement), tail: *yes });
@@ -1034,6 +1035,7 @@ pub fn jm1_js_seq(b: &mut Bir, mut left: NodeId, mut right: NodeId) -> NodeId {
     loop {
         if let View::JSeq { first, second } = b.view(left) {
             let keep = if trivial(b, second) {
+                keep_assignment_location(b, left, first, second);
                 Some(first)
             } else if trivial(b, first) {
                 Some(second)
@@ -1520,6 +1522,25 @@ pub fn jm13_int32_mod(b: &mut Bir, check_zero: bool, left: NodeId, right: NodeId
     je4_bin(b, BinOp::Mod, left, right)
 }
 
+/// O:397 effect_value_without_unit: an assignment used as a value is the pair
+/// `(target = value, undefined)`, and the pair has the location. Where the pair
+/// `value` is dropped for its `first`, the assignment keeps it. O(1).
+fn keep_assignment_location(b: &mut Bir, value: NodeId, first: NodeId, second: NodeId) {
+    if p::undefined(b, second)
+        && b.node(second).aux() == 0
+        && p::binary(b, first, BinOp::Eq).is_some()
+        && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
+        && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
+    {
+        let outer = b.cold(value).unwrap();
+        let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
+        b.set_cold(first, crate::bir::Cold { loc: outer.loc, comment });
+        let mut flags = b.node(first).flags();
+        flags.0 |= NodeFlags::JS_LOC_PRESENT;
+        b.nodes[first.index()].set_flags(flags);
+    }
+}
+
 /// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
 /// strictly pure values, and preserve assignment locations carried by unit pairs.
 #[cfg(test)]
@@ -1533,25 +1554,7 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
     work.push(value);
     while let Some(value) = work.pop() {
         if let View::JSeq { first, second } = b.view(value) {
-            if p::undefined(b, second)
-                && b.node(second).aux() == 0
-                && p::binary(b, first, BinOp::Eq).is_some()
-                && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
-                && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
-            {
-                let outer = b.cold(value).unwrap();
-                let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
-                b.set_cold(
-                    first,
-                    crate::bir::Cold {
-                        loc: outer.loc,
-                        comment,
-                    },
-                );
-                let mut flags = b.node(first).flags();
-                flags.0 |= NodeFlags::JS_LOC_PRESENT;
-                b.nodes[first.index()].set_flags(flags);
-            }
+            keep_assignment_location(b, value, first, second);
             p::retain(b, &[value], &[first, second]);
             work.push(second);
             work.push(first);

@@ -394,7 +394,7 @@ pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -
 /// (`EffectCall Not_tail`) a field or array store is the bare assignment, so
 /// the primitive's `with_source_loc` lands on the assignment itself rather
 /// than on a `(assignment, undefined)` sequence.
-fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
+pub(crate) fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
     let ExprKind::Seq(left, right) = j.ek(expr) else {
         return expr;
     };

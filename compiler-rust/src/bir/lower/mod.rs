@@ -564,6 +564,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
+    /// Parts of a sequence read by `is_expression_sequence`.
+    sequence_part_steps: usize,
     /// `HAS_EXIT` reads that decided a flattening or a form.
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
@@ -731,6 +733,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
+            sequence_part_steps: 0,
             catch_flag_reads: 0,
             catch_walk_steps: 0,
             export_vars: input.export_vars,

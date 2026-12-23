@@ -3,10 +3,11 @@
 //! Port of `js_of_lam_variant.ml` + variant/switch compilation logic.
 //! Extracted from `lam_compile.rs` for organization.
 
-use super::js_exp_make::{ocaml_typeof_expr, raw_typeof_comparison};
+use super::js_exp_make::{js_seq, ocaml_typeof_expr, raw_typeof_comparison};
 use super::lam_coercion::push_s_if_empty;
 use super::lam_compile::{
-    Compiled, LambdaCompiler, OutputFinished, StrSw, Sw, TailLoopState, return_case_needs_break,
+    BlockOutput, Compiled, LambdaCompiler, OutputFinished, StrSw, Sw, TailLoopState,
+    return_case_needs_break,
 };
 use crate::ident::Ident;
 use crate::js_ir::arena::{
@@ -22,21 +23,56 @@ use crate::lambda::untagged_dispatch::{
 };
 use crate::lambda::{SwitchCaseTag, SwitchDispatch, SwitchKey};
 
-#[derive(Clone, Copy)]
-pub(crate) enum UntaggedMode<'r> {
+/// The continuation the branches of one switch are compiled in.
+pub(crate) enum BranchCont<'r> {
     Assign(&'r Ident),
     Return,
-    TailLoopReturn,
+    TailLoopReturn(&'r mut TailLoopState),
     Effect,
 }
+
+impl BranchCont<'_> {
+    /// The same continuation for one more branch. O(1).
+    pub(crate) fn reborrow(&mut self) -> BranchCont<'_> {
+        match self {
+            Self::Assign(result) => BranchCont::Assign(result),
+            Self::Return => BranchCont::Return,
+            Self::TailLoopReturn(tail_loop) => BranchCont::TailLoopReturn(tail_loop),
+            Self::Effect => BranchCont::Effect,
+        }
+    }
+}
+
 pub(crate) struct UntaggedEmit<'m, 'e> {
-    mode: UntaggedMode<'m>,
+    cont: BranchCont<'m>,
     scrut: Expr,
     fallback: Option<Lam>,
     plan: &'e Plan<Lam>,
     fallback_blocks: Vec<(bool, Block)>,
 }
-type TailLoop<'t> = Option<&'t mut TailLoopState>;
+
+/// Whether `lam` is a sequence whose parts OCaml compiles to a value and not
+/// to a statement (`compile_lambda` with `EffectCall Not_tail`). One step per
+/// part, on an explicit stack; no part is entered.
+fn is_expression_sequence(a: &LamArena, lam: Lam) -> bool {
+    if !matches!(a.view(lam), View::Sequence(..)) {
+        return false;
+    }
+    let mut parts = smallvec::SmallVec::<[Lam; 8]>::from_slice(&[lam]);
+    while let Some(part) = parts.pop() {
+        match a.view(part) {
+            View::Sequence(first, second) => parts.extend([first, second]),
+            View::Apply { .. }
+            | View::Prim(..)
+            | View::Function { .. }
+            | View::Var(_)
+            | View::GlobalModule(_)
+            | View::Const(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
 
 fn block_last_is_return_throw_or_continue(j: &JsArena, block: &[Stmt]) -> bool {
     matches!(
@@ -337,33 +373,32 @@ impl LambdaCompiler {
         &mut self,
         a: &mut LamArena,
         emit: &mut UntaggedEmit<'_, '_>,
-        tail_loop: &mut TailLoop<'_>,
         tree: TreeId,
     ) -> Block {
         let plan = emit.plan;
         match plan.tree(tree) {
-            Tree::Run(lam) => self.untagged_output_block(a, emit.mode, tail_loop, *lam),
-            Tree::Fallback => self.untagged_fallback_block(a, emit, tail_loop),
+            Tree::Run(lam) => self.compile_switch_branch(a, emit.cont.reborrow(), *lam),
+            Tree::Fallback => self.untagged_fallback_block(a, emit),
             Tree::Skip => vec![],
             Tree::If(test, then_, else_) => {
-                let then_ = self.emit_untagged_tree(a, emit, tail_loop, *then_);
-                let else_ = self.emit_untagged_tree(a, emit, tail_loop, *else_);
+                let then_ = self.emit_untagged_tree(a, emit, *then_);
+                let else_ = self.emit_untagged_tree(a, emit, *else_);
                 let cond = self.untagged_test_expr(plan, emit.scrut, *test);
                 self.untagged_if(cond, then_, else_)
             }
             Tree::Block(inner) => {
-                let block = self.emit_untagged_tree(a, emit, tail_loop, *inner);
+                let block = self.emit_untagged_tree(a, emit, *inner);
                 vec![JS::block(&block, &mut self.j)]
             }
             Tree::SwitchValue(clauses, default) => self.with_switch_depth(|this| {
-                let default = this.emit_untagged_tree(a, emit, tail_loop, *default);
+                let default = this.emit_untagged_tree(a, emit, *default);
                 let default = (!default.is_empty()).then(|| this.j.stmt_list(&default));
                 let clauses = plan
                     .value_clauses(*clauses)
                     .iter()
                     .map(|(literal, clause)| StringClauseInfo {
                         tag_type: Self::literal_tag_value(literal),
-                        clause: this.emit_untagged_clause(a, emit, tail_loop, clause),
+                        clause: this.emit_untagged_clause(a, emit, clause),
                     })
                     .collect();
                 vec![JS::string_switch(emit.scrut, clauses, default, &mut this.j)]
@@ -373,13 +408,13 @@ impl LambdaCompiler {
                     && matches!(plan.typeof_clauses(*clauses)[0].1, UntaggedClause::Body(_)) =>
             {
                 let (kind, clause) = &plan.typeof_clauses(*clauses)[0];
-                let clause = self.emit_untagged_clause(a, emit, tail_loop, clause);
-                let default = self.emit_untagged_tree(a, emit, tail_loop, *default);
+                let clause = self.emit_untagged_clause(a, emit, clause);
+                let default = self.emit_untagged_tree(a, emit, *default);
                 let cond = self.untagged_typeof_expr(emit.scrut, kind);
                 self.untagged_if(cond, self.j.block_vec(clause.body), default)
             }
             Tree::SwitchTypeof(clauses, default) => self.with_switch_depth(|this| {
-                let default = this.emit_untagged_tree(a, emit, tail_loop, *default);
+                let default = this.emit_untagged_tree(a, emit, *default);
                 let clauses = plan
                     .typeof_clauses(*clauses)
                     .iter()
@@ -387,7 +422,7 @@ impl LambdaCompiler {
                         tag_type: SwitchCaseTag::String(
                             kind.typeof_name().expect("typeof switch kind").to_string(),
                         ),
-                        clause: this.emit_untagged_clause(a, emit, tail_loop, clause),
+                        clause: this.emit_untagged_clause(a, emit, clause),
                     })
                     .collect();
                 let expr = ocaml_typeof_expr(emit.scrut, &mut this.j);
@@ -401,7 +436,6 @@ impl LambdaCompiler {
         &mut self,
         a: &mut LamArena,
         emit: &mut UntaggedEmit<'_, '_>,
-        tail_loop: &mut TailLoop<'_>,
         clause: &UntaggedClause<Lam>,
     ) -> Clause {
         let body = match clause {
@@ -414,46 +448,9 @@ impl LambdaCompiler {
             UntaggedClause::Body(body) => emit.plan.tree(*body),
         };
         match body {
-            Tree::Run(lam) => {
-                let lam = *lam;
-                let (body, should_break) = match emit.mode {
-                    UntaggedMode::Assign(result) => {
-                        let output = self.compile_assign_to_target_output(a, result, lam);
-                        (output.block, output.finished != OutputFinished::True)
-                    }
-                    UntaggedMode::Return => {
-                        let output = self.compile_return_output(a, lam);
-                        (
-                            output.block,
-                            return_case_needs_break(a, lam, output.finished),
-                        )
-                    }
-                    UntaggedMode::TailLoopReturn => {
-                        let output = self.compile_tail_loop_return_output(
-                            a,
-                            lam,
-                            tail_loop.as_deref_mut().expect("tail loop"),
-                        );
-                        (
-                            output.block,
-                            return_case_needs_break(a, lam, output.finished),
-                        )
-                    }
-                    UntaggedMode::Effect => {
-                        let output = self.compile_effect_block_output(a, lam);
-                        (output.block, output.finished != OutputFinished::True)
-                    }
-                };
-                let body = self.with_block_source_loc(a, lam, body);
-                Clause {
-                    source_loc: self.source_loc_of_lam(a, lam),
-                    body: self.j.stmt_list(&body),
-                    should_break,
-                    comment: None,
-                }
-            }
+            Tree::Run(lam) => self.compile_switch_clause(a, emit.cont.reborrow(), *lam),
             Tree::Fallback => {
-                let block = self.untagged_fallback_block(a, emit, tail_loop);
+                let block = self.untagged_fallback_block(a, emit);
                 Clause {
                     should_break: !block_last_is_return_throw_or_continue(&self.j, &block),
                     body: self.j.stmt_list(&block),
@@ -477,8 +474,7 @@ impl LambdaCompiler {
             let mut prelude = vec![JS::define(tmp, None, LetKind::Strict, &mut self.j)];
             prelude.extend(self.compile_untagged_switch(
                 a,
-                UntaggedMode::Assign(&tmp),
-                None,
+                BranchCont::Assign(&tmp),
                 scrut,
                 sw,
                 &plan,
@@ -501,7 +497,6 @@ impl LambdaCompiler {
         &mut self,
         a: &mut LamArena,
         emit: &mut UntaggedEmit<'_, '_>,
-        tail_loop: &mut TailLoop<'_>,
     ) -> Block {
         let in_switch = self.switch_depth > 0;
         if let Some((_, block)) = emit
@@ -514,31 +509,136 @@ impl LambdaCompiler {
         let lam = emit
             .fallback
             .expect("a plan reaches the fallback only when the switch has one");
-        let block = self.untagged_output_block(a, emit.mode, tail_loop, lam);
+        let block = self.compile_switch_branch(a, emit.cont.reborrow(), lam);
         emit.fallback_blocks.push((in_switch, block.clone()));
         block
     }
 
-    /// `compile_lambda cxt lam |> Js_output.output_as_block |>
-    /// with_block_source_loc lam` in the continuation of `mode`.
-    fn untagged_output_block(
+    /// `output_block_with_source_loc` (lam_compile.ml:719-722), the one rule
+    /// for every branch of a switch, its default included: the branch is
+    /// compiled in the continuation of the switch, and its first statement
+    /// gets the location of its lambda. Every place that compiles a branch,
+    /// a default or the handler of a static catch calls this function.
+    ///
+    /// Cost: compiling `lam`, plus one descent along its first children
+    /// (`source_loc_of_lam`) with source maps on; one test with them off.
+    pub(crate) fn compile_switch_branch_output(
         &mut self,
         a: &mut LamArena,
-        mode: UntaggedMode<'_>,
-        tail_loop: &mut TailLoop<'_>,
+        cont: BranchCont<'_>,
+        lam: Lam,
+    ) -> BlockOutput {
+        let output = match cont {
+            BranchCont::Assign(result) => self.compile_assign_to_target_output(a, result, lam),
+            BranchCont::Return => self.compile_return_output(a, lam),
+            BranchCont::TailLoopReturn(tail_loop) => {
+                self.compile_tail_loop_return_output(a, lam, tail_loop)
+            }
+            BranchCont::Effect => self.compile_effect_branch_output(a, lam),
+        };
+        BlockOutput {
+            block: self.with_block_source_loc(a, lam, output.block),
+            finished: output.finished,
+        }
+    }
+
+    /// `compile_effect_block_output` with the block as OCaml has it where a
+    /// branch meets `S.if_`. `Js_output.append_output` (js_output.ml:127-137)
+    /// joins the values of a sequence of expressions into one comma
+    /// expression, and `output_as_block` makes one statement of it. `S.if_`
+    /// folds two such branches into a conditional, and the flatten pass splits
+    /// what is left (js_pass_flatten.ml:36-41); both drop the location of
+    /// the statement. The effect lowering splits the sequence itself, so
+    /// this joins it.
+    ///
+    /// Cost: that of `compile_effect_block_output`, and one look at `lam` for
+    /// a branch that is not a sequence; else one step per part of the
+    /// sequence and per statement of the block.
+    pub(crate) fn compile_effect_branch_output(
+        &mut self,
+        a: &mut LamArena,
+        lam: Lam,
+    ) -> BlockOutput {
+        let output = self.compile_effect_block_output(a, lam);
+        if output.block.len() < 2 || !is_expression_sequence(a, lam) {
+            return output;
+        }
+        let mut joined = None;
+        for stmt in &output.block {
+            // An argument that needs statements of its own: not one value.
+            let StmtKind::Exp(e) = self.j.sk(*stmt) else {
+                return output;
+            };
+            joined = Some(match joined {
+                Some(first) => js_seq(first, e, &mut self.j),
+                None => e,
+            });
+        }
+        let joined = joined.expect("two statements");
+        BlockOutput {
+            block: vec![JS::exp(joined, &mut self.j)],
+            finished: output.finished,
+        }
+    }
+
+    /// [`Self::compile_switch_branch_output`] for a place that does not read
+    /// whether the branch is finished. Same cost.
+    pub(crate) fn compile_switch_branch(
+        &mut self,
+        a: &mut LamArena,
+        cont: BranchCont<'_>,
         lam: Lam,
     ) -> Block {
-        let block = match mode {
-            UntaggedMode::Assign(result) => self.compile_assign_to_target_block(a, result, lam),
-            UntaggedMode::Return => self.compile_return_block(a, lam),
-            UntaggedMode::TailLoopReturn => self.compile_tail_loop_return_block(
-                a,
-                lam,
-                tail_loop.as_deref_mut().expect("a tail loop"),
-            ),
-            UntaggedMode::Effect => self.compile_effect_block(a, lam),
-        };
-        self.with_block_source_loc(a, lam, block)
+        self.compile_switch_branch_output(a, cont, lam).block
+    }
+
+    /// The last clause of a group (lam_compile.ml:799-821): the branch, the
+    /// location of its lambda on the clause itself, and `should_break` as
+    /// `Js_output.to_break_block` (js_output.ml:88-100) gives it.
+    ///
+    /// Cost: that of [`Self::compile_switch_branch_output`], a second
+    /// descent for the clause, and in a return continuation the search for
+    /// an exit in `lam`.
+    pub(crate) fn compile_switch_clause(
+        &mut self,
+        a: &mut LamArena,
+        cont: BranchCont<'_>,
+        lam: Lam,
+    ) -> Clause {
+        let returns = matches!(cont, BranchCont::Return | BranchCont::TailLoopReturn(_));
+        let output = self.compile_switch_branch_output(a, cont, lam);
+        Clause {
+            source_loc: self.source_loc_of_lam(a, lam),
+            body: JS::list(&output.block, &mut self.j),
+            should_break: if returns {
+                return_case_needs_break(a, lam, output.finished)
+            } else {
+                output.finished != OutputFinished::True
+            },
+            comment: None,
+        }
+    }
+
+    /// [`Self::compile_switch_clause`] for a branch that assigns `result`:
+    /// the `break` is a statement of the body, after the statement that got
+    /// the location. Same cost.
+    pub(crate) fn compile_switch_value_clause(
+        &mut self,
+        a: &mut LamArena,
+        result: &Ident,
+        lam: Lam,
+    ) -> Clause {
+        let output = self.compile_switch_branch_output(a, BranchCont::Assign(result), lam);
+        let mut block = output.block;
+        if output.finished != OutputFinished::True {
+            block.push(JS::break_(None, &mut self.j));
+        }
+        Clause {
+            source_loc: self.source_loc_of_lam(a, lam),
+            body: JS::list(&block, &mut self.j),
+            should_break: false,
+            comment: None,
+        }
     }
 
     /// lam_compile.ml `compile_untagged_plan`: prints the plan, each node one
@@ -547,8 +647,7 @@ impl LambdaCompiler {
     pub(crate) fn compile_untagged_plan(
         &mut self,
         a: &mut LamArena,
-        mode: UntaggedMode<'_>,
-        tail_loop: &mut TailLoop<'_>,
+        cont: BranchCont<'_>,
         scrut: Expr,
         fallback: Option<Lam>,
         plan: &Plan<Lam>,
@@ -556,13 +655,13 @@ impl LambdaCompiler {
         // The default action is compiled once and shared by every path to it,
         // per whether it is printed inside a `switch`.
         let mut emit = UntaggedEmit {
-            mode,
+            cont,
             scrut,
             fallback,
             plan,
             fallback_blocks: Vec::new(),
         };
-        self.emit_untagged_tree(a, &mut emit, tail_loop, plan.root())
+        self.emit_untagged_tree(a, &mut emit, plan.root())
     }
 
     /// lam_compile.ml `compile_switch`, the `Lambda.untagged_plan sw =
@@ -571,8 +670,7 @@ impl LambdaCompiler {
     pub(crate) fn compile_untagged_switch(
         &mut self,
         a: &mut LamArena,
-        mode: UntaggedMode<'_>,
-        mut tail_loop: TailLoop<'_>,
+        cont: BranchCont<'_>,
         scrut: Lam,
         sw: Sw,
         plan: &Plan<Lam>,
@@ -588,8 +686,7 @@ impl LambdaCompiler {
         };
         block.extend(self.compile_untagged_plan(
             a,
-            mode,
-            &mut tail_loop,
+            cont,
             scrut_expr,
             fallback,
             plan,
@@ -660,19 +757,7 @@ impl LambdaCompiler {
                         }
                     },
                     if is_last {
-                        crate::js_ir::arena::Clause {
-                            source_loc: self.source_loc_of_lam(a, body),
-                            body: {
-                                let body = {
-                                    let value_block =
-                                        self.compile_switch_value_block(a, &tmp, body);
-                                    self.with_block_source_loc(a, body, value_block)
-                                };
-                                JS::list(&body, &mut self.j)
-                            },
-                            should_break: false,
-                            comment: None,
-                        }
+                        self.compile_switch_value_clause(a, &tmp, body)
                     } else {
                         self.empty_switch_case_clause_for(a, body)
                     },
@@ -686,8 +771,7 @@ impl LambdaCompiler {
         // (compiler/core/lam_compile.ml:595-605), so it must not get the
         // case-only trailing `break`.
         let default_block = switch.sw_failaction.map(|fallback| {
-            let block = self.compile_assign_to_target_block(a, &tmp, fallback);
-            self.with_block_source_loc(a, fallback, block)
+            self.compile_switch_branch(a, BranchCont::Assign(&tmp), fallback)
         });
 
         prelude.push(JS::int_switch(
@@ -745,8 +829,8 @@ impl LambdaCompiler {
             // assignment (compiler/core/js_stmt_make.ml:251-286). When that is
             // the whole body, print the fresh NeedValue temp as `let tmp = ...`
             // instead of `let tmp; tmp = ...`.
-            match self.take_single_result_assignment(&tmp, small) {
-                Ok(expr) => prelude.push(JS::variable(
+            match self.single_result_assignment(&tmp, &small) {
+                Some(expr) => prelude.push(JS::variable(
                     VarDecl {
                         ident: tmp,
                         value: Some(expr),
@@ -755,7 +839,7 @@ impl LambdaCompiler {
                     },
                     &mut self.j,
                 )),
-                Err(block) => {
+                None => {
                     prelude.push(JS::variable(
                         VarDecl {
                             ident: tmp,
@@ -765,7 +849,7 @@ impl LambdaCompiler {
                         },
                         &mut self.j,
                     ));
-                    prelude.extend(block);
+                    prelude.extend(small);
                 }
             }
             return Compiled {
@@ -792,8 +876,7 @@ impl LambdaCompiler {
         // (compiler/core/lam_compile.ml:595-605), so it must not get the
         // case-only trailing `break`.
         let default_block = default.map(|fallback| {
-            let block = self.compile_assign_to_target_block(a, &tmp, fallback);
-            self.with_block_source_loc(a, fallback, block)
+            self.compile_switch_branch(a, BranchCont::Assign(&tmp), fallback)
         });
 
         let clauses: Vec<_> = self
@@ -803,19 +886,7 @@ impl LambdaCompiler {
                 |(tag, body, is_last)| crate::js_ir::arena::StringClauseInfo {
                     tag_type: SwitchCaseTag::String(tag),
                     clause: if is_last {
-                        crate::js_ir::arena::Clause {
-                            source_loc: self.source_loc_of_lam(a, body),
-                            body: {
-                                let body = {
-                                    let value_block =
-                                        self.compile_switch_value_block(a, &tmp, body);
-                                    self.with_block_source_loc(a, body, value_block)
-                                };
-                                JS::list(&body, &mut self.j)
-                            },
-                            should_break: false,
-                            comment: None,
-                        }
+                        self.compile_switch_value_clause(a, &tmp, body)
                     } else {
                         self.empty_switch_case_clause_for(a, body)
                     },
@@ -1036,29 +1107,29 @@ impl LambdaCompiler {
             [] => Some(
                 default
                     .map(|fallback| {
-                        let block = self.compile_assign_to_target_block(a, result, fallback);
-                        self.with_block_source_loc(a, fallback, block)
+                        self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
                     })
                     .unwrap_or_default(),
             ),
             [(_tag, body)] if complete && default.is_none() => {
-                Some(self.compile_assign_to_target_block(a, result, *body))
+                Some(self.compile_switch_branch(a, BranchCont::Assign(result), *body))
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_assign_to_target_block(a, result, *body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Assign(result), *body);
                 let else_block = default
                     .map(|fallback| {
-                        let block = self.compile_assign_to_target_block(a, result, fallback);
-                        self.with_block_source_loc(a, fallback, block)
+                        self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
                     })
                     .unwrap_or_default();
                 Some(self.compile_test_assignment_block(result, cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_assign_to_target_block(a, result, *then_body);
-                let else_block = self.compile_assign_to_target_block(a, result, *else_body);
+                let then_block =
+                    self.compile_switch_branch(a, BranchCont::Assign(result), *then_body);
+                let else_block =
+                    self.compile_switch_branch(a, BranchCont::Assign(result), *else_body);
                 Some(self.compile_test_assignment_block(result, cond, then_block, else_block))
             }
             _ => None,
@@ -1076,24 +1147,24 @@ impl LambdaCompiler {
         match cases {
             [] => Some(
                 default
-                    .map(|fallback| self.compile_return_block(a, fallback))
+                    .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                     .unwrap_or_default(),
             ),
             [(_tag, body)] if complete && default.is_none() => {
-                Some(self.compile_return_block(a, *body))
+                Some(self.compile_switch_branch(a, BranchCont::Return, *body))
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_return_block(a, *body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *body);
                 let else_block = default
-                    .map(|fallback| self.compile_return_block(a, fallback))
+                    .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                     .unwrap_or_default();
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_return_block(a, *then_body);
-                let else_block = self.compile_return_block(a, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *then_body);
+                let else_block = self.compile_switch_branch(a, BranchCont::Return, *else_body);
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             _ => None,
@@ -1141,30 +1212,24 @@ impl LambdaCompiler {
         match cases {
             [] => Some(
                 default
-                    .map(|fallback| {
-                        let block = self.compile_effect_block(a, fallback);
-                        self.with_block_source_loc(a, fallback, block)
-                    })
+                    .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                     .unwrap_or_default(),
             ),
             [(_tag, body)] if complete && default.is_none() => {
-                Some(self.compile_effect_block(a, *body))
+                Some(self.compile_switch_branch(a, BranchCont::Effect, *body))
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_effect_block(a, *body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *body);
                 let else_block = default
-                    .map(|fallback| {
-                        let block = self.compile_effect_block(a, fallback);
-                        self.with_block_source_loc(a, fallback, block)
-                    })
+                    .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                     .unwrap_or_default();
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_effect_block(a, *then_body);
-                let else_block = self.compile_effect_block(a, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *then_body);
+                let else_block = self.compile_switch_branch(a, BranchCont::Effect, *else_body);
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             _ => None,
@@ -1190,18 +1255,7 @@ impl LambdaCompiler {
                 .map(|(tag, body, is_last)| StringClauseInfo {
                     tag_type: tag,
                     clause: if is_last {
-                        Clause {
-                            source_loc: this.source_loc_of_lam(a, body),
-                            body: {
-                                let body = {
-                                    let value_block = this.compile_switch_value_block(a, result, body);
-                                    this.with_block_source_loc(a, body, value_block)
-                                };
-                                JS::list(&body, &mut this.j)
-                            },
-                            should_break: false,
-                            comment: None,
-                        }
+                        this.compile_switch_value_clause(a, result, body)
                     } else {
                         this.empty_switch_case_clause_for(a, body)
                     },
@@ -1209,8 +1263,7 @@ impl LambdaCompiler {
                 .collect();
 
             let default_block = default.map(|fallback| {
-                let block = this.compile_assign_to_target_block(a, result, fallback);
-                this.with_block_source_loc(a, fallback, block)
+                this.compile_switch_branch(a, BranchCont::Assign(result), fallback)
             });
             vec![JS::string_switch(
                 test,
@@ -1263,7 +1316,7 @@ impl LambdaCompiler {
                 rest.iter().all(|(_, body)| a.eq_approx(*first_body, *body))
             })
         {
-            let body = self.compile_return_block(a, cases[0].1);
+            let body = self.compile_switch_branch(a, BranchCont::Return, cases[0].1);
             if !body.is_empty() {
                 // OCaml's two-case Complete arm (lam_compile.ml:560-568)
                 // emits `S.if_ (test === id1) then else`. When every case is
@@ -1344,7 +1397,7 @@ impl LambdaCompiler {
                     let (_, body, _) = &grouped_cases[group_end];
                     let compiled_output = this.compile_hoisted_named_string_return_tail(a, *body);
                     let compiled_finished = compiled_output.finished;
-                    let compiled_body = compiled_output.block;
+                    let compiled_body = this.with_block_source_loc(a, *body, compiled_output.block);
                     let hoist_shared_tail = group_start != group_end
                         && group_end + 1 == grouped_cases.len()
                         && this.should_hoist_grouped_named_string_return_tail(a, *body)
@@ -1362,7 +1415,7 @@ impl LambdaCompiler {
                         clause: if hoist_shared_tail {
                             shared_tail = Some(compiled_body);
                             Clause {
-                                source_loc: None,
+                                source_loc: this.source_loc_of_lam(a, *body),
                                 body: crate::js_ir::arena::StmtList::EMPTY,
                                 should_break: true,
                                 comment: None,
@@ -1376,10 +1429,7 @@ impl LambdaCompiler {
                             let should_break = return_case_needs_break(a, *body, compiled_finished);
                             Clause {
                                 source_loc: this.source_loc_of_lam(a, *body),
-                                body: {
-                                    let body = this.with_block_source_loc(a, *body, compiled_body);
-                                    JS::list(&body, &mut this.j)
-                                },
+                                body: JS::list(&compiled_body, &mut this.j),
                                 should_break,
                                 comment: None,
                             }
@@ -1394,7 +1444,7 @@ impl LambdaCompiler {
             };
 
             let default_block = default
-                .map(|fallback| this.compile_return_block(a, fallback))
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
                 .filter(|body| !body.is_empty());
             let mut block = vec![JS::string_switch(
                 test,
@@ -1439,25 +1489,39 @@ impl LambdaCompiler {
         match cases {
             [] => Some(
                 default
-                    .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+                    .map(|fallback| {
+                        let cont = BranchCont::TailLoopReturn(tail_loop);
+                        self.compile_switch_branch(a, cont, fallback)
+                    })
                     .unwrap_or_default(),
             ),
             [(_tag, body)] if complete && default.is_none() => {
-                Some(self.compile_tail_loop_return_block(a, *body, tail_loop))
+                Some(self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body))
             }
             [(tag, body)] => Some(vec![JS::if_(
                 self.switch_case_test(test, tag),
-                &self.compile_tail_loop_return_block(a, *body, tail_loop),
+                &self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body),
                 &default
-                    .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+                    .map(|fallback| {
+                        let cont = BranchCont::TailLoopReturn(tail_loop);
+                        self.compile_switch_branch(a, cont, fallback)
+                    })
                     .unwrap_or_default(),
                 &mut self.j,
             )]),
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 Some(vec![JS::if_(
                     self.switch_case_test(test, tag),
-                    &self.compile_tail_loop_return_block(a, *then_body, tail_loop),
-                    &self.compile_tail_loop_return_block(a, *else_body, tail_loop),
+                    &self.compile_switch_branch(
+                        a,
+                        BranchCont::TailLoopReturn(tail_loop),
+                        *then_body,
+                    ),
+                    &self.compile_switch_branch(
+                        a,
+                        BranchCont::TailLoopReturn(tail_loop),
+                        *else_body,
+                    ),
                     &mut self.j,
                 )])
             }
@@ -1481,14 +1545,12 @@ impl LambdaCompiler {
             }
 
             let (_, body, _) = &grouped_cases[group_end];
-            let compiled_output = self.compile_tail_loop_return_output(a, *body, tail_loop);
-            let compiled_finished = compiled_output.finished;
-            let compiled_body = compiled_output.block;
-            let group_falls_through = compiled_body.is_empty();
-            // Mirror `compile_general_cases` + `Js_output.to_break_block`
-            // (compiler/core/lam_compile.ml:610-624;
+            // `compile_general_cases` + `Js_output.to_break_block`
+            // (compiler/core/lam_compile.ml:799-821;
             // compiler/core/js_output.ml:88-100).
-            let should_break = return_case_needs_break(a, *body, compiled_finished);
+            let clause =
+                self.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), *body);
+            let group_falls_through = self.j.stmts(clause.body).is_empty();
 
             for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
                 clauses.push((
@@ -1499,15 +1561,7 @@ impl LambdaCompiler {
             }
             clauses.push((
                 to_tag(grouped_cases[group_end].0.clone()),
-                Clause {
-                    source_loc: self.source_loc_of_lam(a, *body),
-                    body: {
-                        let body = self.with_block_source_loc(a, *body, compiled_body);
-                        JS::list(&body, &mut self.j)
-                    },
-                    should_break,
-                    comment: None,
-                },
+                clause,
                 group_falls_through,
             ));
 
@@ -1553,7 +1607,9 @@ impl LambdaCompiler {
             );
 
             let default_block = default
-                .map(|fallback| this.compile_tail_loop_return_block(a, fallback, tail_loop))
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
                 .filter(|body| !body.is_empty());
 
             vec![JS::string_switch(
@@ -1596,17 +1652,7 @@ impl LambdaCompiler {
                 .into_iter()
                 .map(|(tag, body, is_last)| {
                     let clause = if is_last {
-                        let source_loc = this.source_loc_of_lam(a, body);
-                        // `Js_output.to_break_block` (js_output.ml:88-100).
-                        let body_output = this.compile_effect_block_output(a, body);
-                        let should_break = body_output.finished != OutputFinished::True;
-                        let body = this.with_block_source_loc(a, body, body_output.block);
-                        Clause {
-                            source_loc,
-                            should_break,
-                            body: JS::list(&body, &mut this.j),
-                            comment: None,
-                        }
+                        this.compile_switch_clause(a, BranchCont::Effect, body)
                     } else {
                         this.empty_switch_case_clause_for(a, body)
                     };
@@ -1618,10 +1664,7 @@ impl LambdaCompiler {
                 .collect();
 
             let default_block = default
-                .map(|fallback| {
-                    let block = this.compile_effect_block(a, fallback);
-                    this.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
                 .filter(|body| !body.is_empty());
             vec![JS::string_switch(
                 test,
@@ -1665,10 +1708,7 @@ impl LambdaCompiler {
 
         if const_cases.is_empty() && block_cases.is_empty() {
             return const_default
-                .map(|fallback| {
-                    let block = self.compile_assign_to_target_block(a, result, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Assign(result), fallback))
                 .unwrap_or_default();
         }
 
@@ -1676,10 +1716,7 @@ impl LambdaCompiler {
         let block_complete = self.block_switch_complete(switch);
         let const_branch = if const_cases.is_empty() {
             const_default
-                .map(|fallback| {
-                    let block = self.compile_assign_to_target_block(a, result, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Assign(result), fallback))
                 .unwrap_or_default()
         } else {
             self.compile_named_string_switch_assignment(
@@ -1693,10 +1730,7 @@ impl LambdaCompiler {
         };
         let block_branch = if block_cases.is_empty() {
             block_default
-                .map(|fallback| {
-                    let block = self.compile_assign_to_target_block(a, result, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Assign(result), fallback))
                 .unwrap_or_default()
         } else {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);
@@ -1742,7 +1776,7 @@ impl LambdaCompiler {
 
         if const_cases.is_empty() && block_cases.is_empty() {
             return const_default
-                .map(|fallback| self.compile_return_block(a, fallback))
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                 .unwrap_or_default();
         }
 
@@ -1750,7 +1784,7 @@ impl LambdaCompiler {
         let block_complete = self.block_switch_complete(switch);
         let const_branch = if const_cases.is_empty() {
             const_default
-                .map(|fallback| self.compile_return_block(a, fallback))
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                 .unwrap_or_default()
         } else {
             self.compile_named_string_switch_return(
@@ -1763,7 +1797,7 @@ impl LambdaCompiler {
         };
         let block_branch = if block_cases.is_empty() {
             block_default
-                .map(|fallback| self.compile_return_block(a, fallback))
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                 .unwrap_or_default()
         } else {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);
@@ -1809,7 +1843,9 @@ impl LambdaCompiler {
 
         if const_cases.is_empty() && block_cases.is_empty() {
             return const_default
-                .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+                .map(|fallback| {
+                    self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
                 .unwrap_or_default();
         }
 
@@ -1817,7 +1853,9 @@ impl LambdaCompiler {
         let block_complete = self.block_switch_complete(switch);
         let const_branch = if const_cases.is_empty() {
             const_default
-                .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+                .map(|fallback| {
+                    self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
                 .unwrap_or_default()
         } else {
             self.compile_named_string_switch_tail_loop_return(
@@ -1831,7 +1869,9 @@ impl LambdaCompiler {
         };
         let block_branch = if block_cases.is_empty() {
             block_default
-                .map(|fallback| self.compile_tail_loop_return_block(a, fallback, tail_loop))
+                .map(|fallback| {
+                    self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
                 .unwrap_or_default()
         } else {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);
@@ -1877,10 +1917,7 @@ impl LambdaCompiler {
 
         if const_cases.is_empty() && block_cases.is_empty() {
             return const_default
-                .map(|fallback| {
-                    let block = self.compile_effect_block(a, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                 .unwrap_or_default();
         }
 
@@ -1888,10 +1925,7 @@ impl LambdaCompiler {
         let block_complete = self.block_switch_complete(switch);
         let const_branch = if const_cases.is_empty() {
             const_default
-                .map(|fallback| {
-                    let block = self.compile_effect_block(a, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                 .unwrap_or_default()
         } else {
             self.compile_named_string_switch_effect(
@@ -1904,10 +1938,7 @@ impl LambdaCompiler {
         };
         let block_branch = if block_cases.is_empty() {
             block_default
-                .map(|fallback| {
-                    let block = self.compile_effect_block(a, fallback);
-                    self.with_block_source_loc(a, fallback, block)
-                })
+                .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                 .unwrap_or_default()
         } else {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);

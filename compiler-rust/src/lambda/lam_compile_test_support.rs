@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::lambda::LambdaSwitch;
-use crate::lambda::lam_compile_variant::LamSwitch;
+use crate::lambda::lam_compile_variant::{BranchCont, LamSwitch};
 
 fn import_switch(a: &mut LamArena, switch: &LambdaSwitch) -> Sw {
     let lam = a.import(&Lambda::Lswitch(
@@ -92,8 +92,7 @@ impl LambdaCompiler {
         let fallback = sw.fail(&a);
         self.compile_untagged_plan(
             &mut a,
-            crate::lambda::lam_compile_variant::UntaggedMode::Return,
-            &mut None,
+            BranchCont::Return,
             scrut,
             fallback,
             &plan,
@@ -112,8 +111,7 @@ impl LambdaCompiler {
         let fallback = sw.fail(&a);
         self.compile_untagged_plan(
             &mut a,
-            crate::lambda::lam_compile_variant::UntaggedMode::Assign(result),
-            &mut None,
+            BranchCont::Assign(result),
             scrut,
             fallback,
             &plan,
@@ -131,8 +129,7 @@ impl LambdaCompiler {
         let fallback = sw.fail(&a);
         self.compile_untagged_plan(
             &mut a,
-            crate::lambda::lam_compile_variant::UntaggedMode::Effect,
-            &mut None,
+            BranchCont::Effect,
             scrut,
             fallback,
             &plan,

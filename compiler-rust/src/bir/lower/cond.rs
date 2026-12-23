@@ -195,6 +195,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         self.drop_pure_effect(value);
                     }
                 }
+                let source = if index == 1 { conditional.then_ } else { conditional.else_ };
+                self.join_effect_run(source, out.stmts.start);
             }
             Cont::Effect(Tail::Return(_)) | Cont::Assign(_) | Cont::Declare(..) => {
                 if let Some(value) = out.value.take() {
@@ -660,9 +662,77 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }
                 let mark = self.statements.mark();
                 self.drop_pure_effect(value);
+                self.join_expressions(mark.start);
                 Some(self.statements.since(mark))
             }
         }
+    }
+
+    /// C: compile_effect_branch_output, on the output from `start` of the
+    /// branch `source`: where OCaml has the values of a sequence in one comma
+    /// expression (compiler/core/js_output.ml:127-137), so has the branch
+    /// that meets `if_statement`. Cost: O(1) when `source` is not a
+    /// sequence; else one step per part of it and `join_expressions`.
+    pub(super) fn join_effect_run(&mut self, source: NodeId, start: u32) {
+        if matches!(self.source.view(source), View::Seq { .. }) && self.is_expression_sequence(source) {
+            self.join_expressions(start);
+        }
+    }
+
+    /// Whether the parts of the sequence `source` are lowered to values and
+    /// not to statements. One step per part, on the reused stack; no part
+    /// is entered.
+    fn is_expression_sequence(&mut self, source: NodeId) -> bool {
+        let mut work = std::mem::take(&mut self.catch_work);
+        work.push(source);
+        let mut values = true;
+        while let Some(part) = work.pop() {
+            self.sequence_part_steps += 1;
+            match self.source.view(part) {
+                View::Seq { first, second } => work.extend([first, second]),
+                View::Apply { .. }
+                | View::Prim { .. }
+                | View::Fun { .. }
+                | View::Var { .. }
+                | View::Global { .. }
+                | View::Const { .. } => {}
+                _ => {
+                    values = false;
+                    break;
+                }
+            }
+        }
+        work.clear();
+        self.catch_work = work;
+        values
+    }
+
+    /// The expression statements from `start`, when there are several and
+    /// nothing else, as one comma expression. Cost: one step per statement
+    /// read, and one comma per statement joined.
+    fn join_expressions(&mut self, start: u32) {
+        let run = self.statements.trim(Self::from(start));
+        let mut count = 0;
+        for statement in self.statements.statement_refs(run) {
+            if self.js.stmt_kind(&self.arena, statement) != row::Kind::Exp {
+                return;
+            }
+            count += 1;
+        }
+        if count < 2 {
+            return;
+        }
+        let mut joined = None;
+        for statement in self.statements.take_run(run) {
+            let value = self.js.take_value(&mut self.arena, statement);
+            joined = Some(match joined {
+                Some(first) => self.js.seq_rule(&mut self.arena, first, value),
+                None => value,
+            });
+        }
+        self.statements.kill(run);
+        let statement = self.js.exp(&mut self.arena, joined.expect("two statements"));
+        self.statements.push(statement);
     }
 
     /// R4 step 1 on the values of two free branches: pushes the statements.

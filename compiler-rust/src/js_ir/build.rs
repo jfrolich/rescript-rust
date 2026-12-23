@@ -1615,10 +1615,10 @@ pub mod stmt {
         }
 
         // js_stmt_make.ml:255-261: `_, [Return _]` flips to an early return.
-        if let Some(else_ret) = single_return_expr(j, &else_) {
+        // The guard holds the statement itself, which keeps its location.
+        if single_return_expr(j, &else_).is_some() {
             let negated = E::not(cond, j);
-            let ret = return_(else_ret, j);
-            let guard = raw_if(negated, &[ret], &[], j);
+            let guard = raw_if(negated, &else_, &[], j);
             let mut stmts = Vec::with_capacity(1 + then_.len());
             stmts.push(guard);
             stmts.extend(then_);
