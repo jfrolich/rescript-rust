@@ -276,7 +276,8 @@ impl Log {
         &self.free[start..end]
     }
 
-    /// `settle` on the log taken out of `bir` (see `settle`).
+    /// `settle` on the log taken out of `bir`. Cost: one step per site and
+    /// per free entry, stated at `settle`.
     fn settle<B: Js>(&mut self, js: &B, bir: &Bir, idents: &[crate::ident::Ident]) {
         let scope = bir.js_scope.as_ref().expect("lowering scope");
         // A unit without a function has no free list.
@@ -883,7 +884,9 @@ pub(crate) fn replay<B: JsStmt>(
     (tables, scratch, plan): (&mut Tables, &mut Scratch<B>, &mut Plan<B>),
     printed: &mut Printed,
 ) -> Replayed {
-    let log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
+    let mut log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
+    // The homes stay: a parameter the splice declares is bound again.
+    bir.js_scope.as_mut().expect("lowering scope").names.homes = std::mem::take(&mut log.homes);
     let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
     let variables = bir.vars.len();
     let imports = bir.pools.j_modules.len();
@@ -965,6 +968,7 @@ pub(crate) fn replay<B: JsStmt>(
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
     let scope = bir.js_scope.as_mut().expect("lowering scope");
+    log.homes = std::mem::take(&mut scope.names.homes);
     scope.names = log;
     scope.globals = globals;
     done

@@ -244,11 +244,13 @@ pub(crate) struct Record<'a, B: JsStmt> {
 
 impl<B: JsStmt> Record<'_, B> {
     /// The callee whose literal the walk is in.
+    /// Cost: O(1).
     fn around(&self) -> u32 {
         self.literals.last().map_or(NONE, |&(callee, _)| callee)
     }
 
     /// A row for the function literal `header`, whose entries start here.
+    /// Cost: O(1), one push.
     fn callee(&mut self, header: FuncId, declaration: u32, start: u32) -> u32 {
         let around = self.around();
         self.plan.callees.push(Callee { header, declaration, around, entries: (start, start), call: NONE, placed: false });
@@ -257,17 +259,21 @@ impl<B: JsStmt> Record<'_, B> {
 }
 
 impl<B: JsStmt> Rules<B> for Record<'_, B> {
+    /// Cost: O(1), one push.
     fn open(&mut self, _: &mut B, _: &mut Pools, list: B::L) -> (B::L, bool) {
         self.lists.push(NONE);
         (list, false)
     }
 
+    /// Cost: that of `seal::step`.
     fn step(&mut self, js: &mut B, a: &mut Pools, statement: B::S, mode: Mode, pending: &mut Vec<Pending<B::S>>) -> Outcome<B::S> {
         seal::step(js, a, statement, mode, pending, self.sealed)
     }
 
+    /// Cost: O(1), one push.
     fn group(&mut self) {
         self.sealed.seal_groups += 1;
+        self.lists.push(NONE);
     }
 
     /// One entry for a declaration and for a `return` of a call. Cost: O(1),
@@ -314,6 +320,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
         *self.lists.last_mut().expect("an open list") = tail;
     }
 
+    /// Cost: O(1), one write.
     fn leave(&mut self) {
         let entry = self.entered.pop().expect("a statement entered");
         if entry != NONE {
@@ -321,6 +328,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
         }
     }
 
+    /// Cost: O(1), one push.
     fn enter_literal(&mut self, a: &Pools, header: FuncId) {
         // The literal is a callee when it is the value of the declaration
         // or the function of the call entered last: the last row made, as
@@ -333,6 +341,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
         self.literals.push((callee, log.scope(header).expect("a function literal has a scope row").0));
     }
 
+    /// Cost: O(1), one write.
     fn leave_literal(&mut self) {
         let (callee, _) = self.literals.pop().expect("a literal entered");
         if callee != self.around() {
@@ -345,7 +354,8 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
     /// declaration, the value of a dead one taken out, and the arguments of
     /// the tail call that ends the list. Cost: one step per statement and
     /// per argument.
-    fn close(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S]) {
+    fn close(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S]) -> bool {
+        let mut changed = false;
         let call = self.lists.pop().expect("an open list");
         a.js_scope.as_mut().expect("lowering scope").close_steps += statements.len();
         for statement in statements.iter_mut() {
@@ -377,13 +387,28 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             };
             let declaration = scope.facts[var.index()].declaration;
             self.plan.declarations[declaration as usize].fate = fate;
-            if fate == Fate::Hole {
+            if fate == Fate::Hole && valued {
+                js.own(a, statement);
                 self.plan.dead.extend(js.take_initialiser(a, statement));
+                changed = true;
             }
         }
         if call != NONE {
             self.arguments(js, a, call, statements.last().expect("the tail call"));
         }
+        changed
+    }
+
+    /// A block's list is one like any other; the block ends the list around
+    /// it, so no tail call does. O(1), or that of `close`.
+    fn close_group(&mut self, js: &mut B, a: &mut Pools, statements: &mut [B::S], alone: bool) {
+        let last = if alone {
+            self.lists.pop().expect("a group")
+        } else {
+            self.close(js, a, statements);
+            NONE
+        };
+        *self.lists.last_mut().expect("an open list") = last;
     }
 }
 
@@ -548,7 +573,7 @@ impl<B: JsStmt> Plan<B> {
         self.changes = self.done.spliced != 0 || self.declarations.iter().any(|declaration| declaration.fate != Fate::Live);
     }
 
-    /// The visit of [`Plan::decide`].
+    /// The visit of [`Plan::decide`]. Cost: stated there.
     fn visit_all(&mut self, a: &Pools) {
         if !self.calls.iter().any(|call| call.arguments != NONE) {
             // Every list is visited once.
@@ -601,7 +626,8 @@ impl<B: JsStmt> Plan<B> {
         }
     }
 
-    /// The first visit of the entry `at`, in the body of `body`.
+    /// The first visit of the entry `at`, in the body of `body`. Cost: O(1),
+    /// three pushes at most, and one `find`.
     fn visit(&mut self, a: &Pools, at: u32, body: u32) {
         let Entry { row, end } = self.entries[at as usize];
         if row & CALL == 0 {
@@ -671,7 +697,7 @@ impl<B: JsStmt> Plan<B> {
 
     /// Visit what waits in `callee` again: in its own body, closed after it,
     /// when it is `inside` one mapped again; in that of `body` when it is
-    /// spliced there.
+    /// spliced there. Cost: O(1), two pushes.
     fn again(&mut self, callee: u32, body: u32, inside: bool) {
         let visit = &mut self.visits[callee as usize];
         let first = std::mem::replace(&mut visit.first, NONE);
@@ -683,7 +709,7 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// `wait` until the next visit of the body of `body`. The program's is
-    /// visited once. One push.
+    /// visited once. Cost: O(1), one push.
     fn wait(&mut self, body: u32, wait: Wait) {
         if body == NONE {
             return;
@@ -698,7 +724,9 @@ impl<B: JsStmt> Plan<B> {
         self.visits[body as usize].last = link;
     }
 
-    /// The body the statements of `body` are in now. Compresses the path.
+    /// The body the statements of `body` are in now. Cost: one step per link,
+    /// which it shortens: all calls together cost one per callee besides O(1)
+    /// each.
     fn find(&mut self, body: u32) -> u32 {
         let mut root = body;
         while root != NONE && self.visits[root as usize].into != root {
@@ -771,6 +799,7 @@ struct Substitute<'a, B: JsStmt> {
 }
 
 impl<B: JsStmt> Rules<B> for Substitute<'_, B> {
+    /// Cost: that of [`open_list`].
     fn open(&mut self, js: &mut B, a: &mut Pools, list: B::L) -> (B::L, bool) {
         open_list(js, a, self.plan, list)
     }
@@ -782,15 +811,16 @@ impl<B: JsStmt> Rules<B> for Substitute<'_, B> {
     /// of the branch.
     fn step(&mut self, js: &mut B, a: &mut Pools, mut statement: B::S, _: Mode, pending: &mut Vec<Pending<B::S>>) -> Outcome<B::S> {
         self.plan.done.splice_statements += 1;
+        // Statements left the list around it, so nothing may read that list.
+        js.own(a, &mut statement);
         let truth = match js.stmt_kind(a, &statement) {
             Kind::If => js.value_of(a, &statement).and_then(|test| truth(js, a, test, &self.plan.substitution)),
             _ => None,
         };
         let Some(truth) = truth else {
             js.substitute_parameters(a, &mut statement, &self.plan.substitution);
-            return Outcome::Final { statement, literals: Mode::Off, bodies: Mode::Off, written: false };
+            return Outcome::Final { statement, literals: Mode::Off, bodies: Mode::Off, written: true };
         };
-        js.own(a, &mut statement);
         let (test, yes, no) = js.take_if(a, statement);
         js.release(a, test);
         let (kept, dropped) = if truth { (Some(yes), no) } else { (no, Some(yes)) };
@@ -823,7 +853,7 @@ impl<B: JsStmt> Rules<B> for Substitute<'_, B> {
 
 /// The truth of a test that is a parameter replaced by a boolean or an
 /// integer, or its negation (`substituted_truth`): no other constant test is
-/// decided. One read per negation.
+/// decided. Cost: one read per negation.
 pub(crate) fn truth<'r, B: Js>(js: &B, a: &'r Pools, mut test: B::Ref<'r>, substitution: &Substitution<B::E>) -> Option<bool> {
     let mut negated = false;
     while js.kind(a, test) == Kind::Not {

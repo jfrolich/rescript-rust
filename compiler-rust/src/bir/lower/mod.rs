@@ -418,7 +418,8 @@ pub(crate) fn lower_with_resolver(
 /// [`lower_with_resolver`] for check mode, which compares the decisions of
 /// the splice with those the legacy pass takes on the program before it
 /// (`shadow::compare_decisions`): the unit is exported once more, before
-/// its lists are sealed (`Lowered::unsealed`).
+/// its lists are sealed (`Lowered::unsealed`). Cost: that of the lowering
+/// and one step per node exported, in check mode only.
 pub(crate) fn lower_for_check(
     input: super::bridge::ForLowering,
     locations: Option<&crate::lambda::LamLocTable>,

@@ -82,6 +82,7 @@ impl<B: JsStmt> Default for Stacks<B> {
 /// list is closed over its final statements.
 pub(crate) trait Rules<B: JsStmt> {
     /// The list to walk in place of `list`, and whether it is another one.
+    /// Cost: O(1) unless the rules put another in its place.
     fn open(&mut self, _js: &mut B, _a: &mut Pools, list: B::L) -> (B::L, bool) {
         (list, false)
     }
@@ -89,18 +90,32 @@ pub(crate) trait Rules<B: JsStmt> {
     /// `pending`, the statement to be offered first on top.
     fn step(&mut self, js: &mut B, a: &mut Pools, statement: B::S, mode: Mode, pending: &mut Vec<Pending<B::S>>) -> Outcome<B::S>;
     /// The final `statement`, before its literals and lists.
+    /// Cost: O(1), called once per final statement.
     fn enter(&mut self, _js: &mut B, _a: &mut Pools, _statement: &B::S) {}
     /// The statement entered last that is not left is done.
+    /// Cost: O(1), called once per final statement.
     fn leave(&mut self) {}
     /// The walk goes into the body of the literal `header`.
+    /// Cost: O(1), called once per literal.
     fn enter_literal(&mut self, _a: &Pools, _header: FuncId) {}
     /// The body of the literal entered last is done.
+    /// Cost: O(1), called once per literal.
     fn leave_literal(&mut self) {}
     /// What a rule made of a grouped part becomes one block
     /// ([`Pending::group`]).
+    /// Cost: O(1), called once per group.
     fn group(&mut self) {}
-    /// A list is done: its final statements.
-    fn close(&mut self, _js: &mut B, _a: &mut Pools, _statements: &mut [B::S]) {}
+    /// A list is done: its final statements. Returns whether it changed one:
+    /// one it owned ([`JsStmt::own`]).
+    /// Cost: one step per statement at most, called once per list.
+    fn close(&mut self, _js: &mut B, _a: &mut Pools, _statements: &mut [B::S]) -> bool {
+        false
+    }
+    /// The statements of a group are done: when `alone`, the one there is
+    /// stands in the list around it; otherwise they are the list of a block
+    /// there.
+    /// Cost: that of `close`.
+    fn close_group(&mut self, _js: &mut B, _a: &mut Pools, _statements: &mut [B::S], _alone: bool) {}
 }
 
 /// One open list of the walk.
@@ -174,6 +189,7 @@ struct Walk<'a, B: JsStmt, R> {
 
 impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     /// Open `list` as the rules prepare it (`Rules::open`).
+    /// Cost: that of `Rules::open`, one push.
     fn open_list(&mut self, list: B::L, mode: Mode) {
         let (list, changed) = self.rules.open(self.js, self.a, list);
         self.open(list, 0, mode);
@@ -181,6 +197,7 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     }
 
     /// Open the frame of `list`, read from statement `at`. One push.
+    /// Cost: O(1).
     fn open(&mut self, list: B::L, at: u32, mode: Mode) {
         let marks = Marks {
             pending: self.stacks.pending.len() as u32,
@@ -227,13 +244,13 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
                 continue;
             }
             let start = frame.marks.staged as usize;
-            self.rules.close(self.js, self.a, &mut self.staged[start..]);
+            let changed = self.rules.close(self.js, self.a, &mut self.staged[start..]) | frame.marks.changed;
             let len = (self.staged.len() - start) as u32;
             let rebuilt = self.js.list(self.a, len, self.staged.drain(start..));
             if self.stacks.frames.is_empty() {
-                return (rebuilt, frame.marks.changed);
+                return (rebuilt, changed);
             }
-            self.give(rebuilt, frame.marks.changed);
+            self.give(rebuilt, changed);
         }
     }
 
@@ -241,6 +258,7 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     /// one that is final is entered ([`Walk::enter`]). Returns whether a
     /// rule replaced it by what it pushed. A statement a rule wrote or
     /// replaced marks the innermost frame changed.
+    /// Cost: that of `Rules::step` and of [`Walk::enter`].
     fn offer(&mut self, statement: B::S, mode: Mode) -> bool {
         let outcome = self.rules.step(self.js, self.a, statement, mode, &mut self.stacks.pending);
         let marks = &mut self.stacks.frames.last_mut().expect("an open list").marks;
@@ -338,6 +356,7 @@ impl<B: JsStmt, R: Rules<B>> Walk<'_, B, R> {
     fn close_group(&mut self, marks: Marks) {
         let start = marks.staged as usize;
         let len = (self.staged.len() - start) as u32;
+        self.rules.close_group(self.js, self.a, &mut self.staged[start..], len == 1);
         if len == 1 {
             return;
         }

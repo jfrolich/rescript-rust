@@ -52,6 +52,7 @@ impl VarFacts {
     pub(crate) const TAIL_CALLED: u32 = 4;
 }
 impl Default for VarFacts {
+    /// No declaration, no state. Cost: O(1).
     fn default() -> Self {
         Self { declaration: u32::MAX, state: 0 }
     }

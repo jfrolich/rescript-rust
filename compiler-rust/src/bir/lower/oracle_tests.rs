@@ -978,7 +978,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     assert!(legacy.contains("  return () => {\n    ext();\n    return 1;\n  };\n"), "{legacy}");
     // The splice takes the use of `y`; its declaration stays (P5 makes it
     // the statement `ext()`), and the text is the legacy one.
-    assert_eq!(new_text(build, None, &[4, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    assert_eq!(new_text(build, None, &[2, 4, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1434,7 +1434,7 @@ fn a_pure_branch_the_flatten_rules_drop_takes_an_occurrence() {
     let (stats, rows) = step_a(build);
     assert_eq!(rows, vec![("x".to_string(), UsedStats::DeadNonPure, false, 0)]);
     agrees(&stats);
-    assert_eq!(new_text(build, None, &[]).0, legacy_text(build, &[1, 3]));
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3]));
 }
 
 #[test]
@@ -1598,12 +1598,10 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 }
 
 /// The new side of the gate on the function `build` gives, bound to an
-/// exported `run`: lowered, the references the lowering marked written as
-/// `globalThis.name` (`bridge_j::qualify`), then the legacy passes `order`
-/// names (as `legacy_text`), printed. `order` never holds pass 1, 2 or 3
-/// here: the new side's statements are flattened by the seal (THREE_TREES
-/// 11.4, "T6u: the seal") and it runs no external-shadow pass ("T5
-/// design").
+/// exported `run`: lowered, then the legacy passes `order` names (as
+/// `legacy_text`), printed. Pass 2 writes the references the lowering marked
+/// as `globalThis.name` (`bridge_j::qualify`), first as the gate does; the
+/// lowering has done passes 1 and 3.
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
     new_text_assigning(build, resolver, order, &Default::default())
 }
@@ -1630,10 +1628,13 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
     let lowered = state.finish(list, out.finished, Default::default());
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
-    bridge_j::qualify(&mut program, &qualified);
+    if order.first() == Some(&2) {
+        bridge_j::qualify(&mut program, &qualified);
+    }
     let mut program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
     for pass in order {
         program = match pass {
+            2 => program,
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => crate::lambda::js_shake::apply_js_shake_pass(program),
@@ -1648,8 +1649,8 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
 /// and after all passes. Returns the final text and the number of
 /// references the lowering marked.
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
-    assert_eq!(new_text(build, None, &[]).0, legacy_text(build, &[1, 3, 2]));
-    let (text, marked) = new_text(build, None, &[4, 5, 6]);
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 2]));
+    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
@@ -1682,7 +1683,7 @@ fn a_parameter_the_splice_replaces_shadows_no_global() {
         let inner = a.let_(LetKind::Strict, g, function, applied);
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, None, &[4, 5, 6]);
+    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 0);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
@@ -1843,7 +1844,7 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
         let body = ext_call(a, &[field, global]);
         a.function_(0, &[], body, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, Some(&resolver), &[4, 5, 6]);
+    let (text, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
     assert_eq!(marked, 1);
     assert!(text.contains("return ext(Other.run, globalThis.Other);"), "{text}");
 }
@@ -1873,7 +1874,7 @@ fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_glob
         let body = a.seq_raw(ignored, result);
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
-    let (new, marked) = new_text(build, Some(&resolver), &[4, 5, 6]);
+    let (new, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
     assert_eq!(marked, 0);
     assert_eq!(new, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
@@ -2498,7 +2499,7 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
 /// backend in use, which runs P2 after P5 (`finish_spliced_output`:
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
-    let (text, _) = new_text(build, None, &[4, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 4, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2565,7 +2566,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
         a.function_(0, &[], variable, Default::default(), LamLoc::NONE)
     };
     let assignable = std::iter::once(x).collect();
-    let (text, _) = new_text_assigning(build, None, &[4, 5, 6], &assignable);
+    let (text, _) = new_text_assigning(build, None, &[2, 4, 5, 6], &assignable);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -2968,3 +2969,6 @@ fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
         compare_mapped(a, root, &locations);
     }
 }
+
+#[path = "splice_tests.rs"]
+mod splice_tests;

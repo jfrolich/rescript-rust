@@ -12,6 +12,7 @@ use super::*;
 /// (`State::probe`, `State::realize`; the groups are disjoint subtrees)
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lower(
     input: super::super::bridge::ForLowering,
     locations: Option<&crate::lambda::LamLocTable>,
