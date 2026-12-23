@@ -301,50 +301,82 @@ pub(super) enum RawContext {
     Statement,
 }
 
+/// What a parse of raw JavaScript says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawClass {
+    /// Statements.
+    Statement,
+    /// Statements that are only a comment.
+    Comment,
+    /// A literal: as a statement it is not printed, or only its comment.
+    Literal,
+    /// An expression printed in parentheses.
+    Grouped,
+    /// An expression printed as it is.
+    Plain,
+}
+
+/// The class of `code`, and the comment that leads it when it is a literal.
+/// One parse: O(length).
+pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String>) {
+    use crate::binary_ast::ppx::{
+        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
+    };
+    if statement {
+        let comment = matches!(classify_js_stmt(code), JsStmtClassification::JsStmtComment);
+        return (if comment { RawClass::Comment } else { RawClass::Statement }, None);
+    }
+    match classify_js_exp(code) {
+        JsExpClassification::JsLiteral { comment } => (RawClass::Literal, comment),
+        class if crate::js_ir::printer::raw_js_expression_needs_paren_classified(code, &class) => {
+            (RawClass::Grouped, None)
+        }
+        _ => (RawClass::Plain, None),
+    }
+}
+
+impl RawClass {
+    /// What stands before and after the text, and whether the `;` after it
+    /// goes. O(1).
+    pub(super) fn wrapping(
+        self,
+        context: RawContext,
+    ) -> Result<(&'static str, &'static str, bool), Unsupported> {
+        let grouped = match (self, context) {
+            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", false)),
+            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", true)),
+            (RawClass::Statement | RawClass::Comment, _) => {
+                return Err(Unsupported("raw statement in expression position"));
+            }
+            // Legacy drops the literal and may keep only one leading comment.
+            // Keeping the entire payload would violate that rule.
+            (RawClass::Literal, RawContext::Statement) => {
+                return Err(Unsupported("raw literal expression statement elision"));
+            }
+            (RawClass::Grouped, _) => true,
+            (RawClass::Literal | RawClass::Plain, _) => false,
+        };
+        let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
+        Ok(match (grouped, outer) {
+            (false, false) => ("", "", false),
+            (true, true) => ("((", "))", false),
+            _ => ("(", ")", false),
+        })
+    }
+}
+
 pub(super) fn raw_wrapping(
     info: &crate::js_ir::JsRawInfo,
     context: RawContext,
 ) -> Result<(&'static str, &'static str, bool), Unsupported> {
-    use crate::binary_ast::ppx::{
-        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
-    };
-    if info.is_stmt {
-        if !matches!(context, RawContext::Statement) {
-            return Err(Unsupported("raw statement in expression position"));
-        }
-        return Ok(
-            if matches!(
-                classify_js_stmt(&info.code),
-                JsStmtClassification::JsStmtComment
-            ) {
-                ("", "", true)
-            } else {
-                ("\n", "\n", false)
-            },
-        );
-    }
-    let classification = classify_js_exp(&info.code);
-    // Legacy drops the literal and may keep only one leading comment. Keeping
-    // the entire payload would violate that rule, so retain a specific fallback.
-    if matches!(context, RawContext::Statement)
-        && matches!(classification, JsExpClassification::JsLiteral { .. })
-    {
-        return Err(Unsupported("raw literal expression statement elision"));
-    }
-    let grouped = crate::js_ir::printer::raw_js_expression_needs_paren_classified(
-        &info.code,
-        &classification,
-    );
-    Ok(
-        match (
-            grouped,
-            matches!(context, RawContext::Arrow | RawContext::Statement),
-        ) {
-            (false, false) => ("", "", false),
-            (true, true) => ("((", "))", false),
-            _ => ("(", ")", false),
-        },
-    )
+    raw_class(&info.code, info.is_stmt).0.wrapping(context)
+}
+
+/// Whether a statement is raw JavaScript that is only a comment
+/// (`program_printer::split_leading_file_comments`).
+pub(super) fn is_comment(a: &JsArena, s: Stmt) -> bool {
+    matches!(a.sk(s), StmtKind::Exp(e) if matches!(a.ek(e), ExprKind::RawJsCode(id)
+        if a.raw(id).is_stmt && raw_class(&a.raw(id).code, true).0 == RawClass::Comment))
 }
 
 /// `print_exp_statement_of`: only unit tails discard numbers/undefined and

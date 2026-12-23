@@ -1897,7 +1897,7 @@ mod replay {
         /// The function literal of `header` over one `v0;` on the builder.
         fn built_literal<'a>(b: &mut Builder<'a>, header: u32) -> J<'a> {
             let body = effect(b);
-            b.function(header, body)
+            b.plain(header, body)
         }
 
         /// `callee(...arguments)` on the builder.
@@ -2166,7 +2166,7 @@ mod replay {
             fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
                 let test = reference(b, 4);
                 let list = effect(b);
-                b.while_(Some("name"), test, list)
+                b.while_(Some(1), test, list)
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
         }
@@ -2337,7 +2337,7 @@ mod replay {
                 b.stage(statement);
             }
             let list = b.list(mark);
-            let _literal = b.function(header.0, list);
+            let _literal = b.plain(header.0, list);
             let list = b.literal_body(header.0);
             let (first, mut second) = (b.take(list, 0), b.take(list, 1));
             b.own_statement(&mut second);

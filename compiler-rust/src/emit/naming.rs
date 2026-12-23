@@ -110,6 +110,11 @@ impl Names {
         &self.printed[id]
     }
 
+    #[cfg(test)]
+    pub(super) fn is_named(&self, id: &Ident) -> bool {
+        self.printed.contains_key(id)
+    }
+
     pub(super) fn finish(&self, s: Stmt) -> &str {
         &self.finishes[&s]
     }

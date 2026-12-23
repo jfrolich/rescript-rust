@@ -80,6 +80,37 @@ pub(super) fn arena_raw<'a>(s: &str, alloc: &'a oxc_allocator::Allocator) -> &'a
     }
 }
 
+/// The directive `text` of a function body, with the empty statements of the
+/// `;` it is spelled with: legacy prints the supplied text followed by a `;`,
+/// even when it already ends in one. `Err` for a text that is not one string.
+/// O(length), and one parse.
+#[allow(clippy::type_complexity)]
+pub(super) fn directive<'a>(
+    text: &str,
+    ast: &oxc_ast::builder::AstBuilder<'a>,
+) -> Result<
+    (
+        oxc_allocator::Vec<'a, oxc_ast::ast::Directive<'a>>,
+        oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>,
+    ),
+    super::Unsupported,
+> {
+    use oxc_allocator::{GetAllocator, StringBuilder};
+    let allocator = ast.allocator();
+    let mut source = StringBuilder::from_str_in(arena_string(text, allocator), allocator);
+    source.push(';');
+    let parsed = oxc_parser::Parser::new(allocator, source.into_str(), oxc_span::SourceType::mjs()).parse();
+    let empty = |s: &_| matches!(s, oxc_ast::ast::Statement::EmptyStatement(_));
+    if !parsed.diagnostics.is_empty()
+        || parsed.program.directives.len() != 1
+        || !parsed.program.comments.is_empty()
+        || !parsed.program.body.iter().all(empty)
+    {
+        return Err(super::Unsupported("non-string function directive"));
+    }
+    Ok((parsed.program.directives, parsed.program.body))
+}
+
 /// `printer::convert_ident_cow`, written into reusable block-local scratch.
 pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
     out.clear();

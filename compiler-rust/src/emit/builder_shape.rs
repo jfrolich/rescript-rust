@@ -42,7 +42,7 @@
 //! [`Builder::clear`] may follow.
 use super::builder::{Builder, INHERITED, J, Kind, Mark, PURITY, Row, flag, of_operand};
 use super::{Unsupported, literal, walk};
-use crate::lambda::TagInfo;
+use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
@@ -75,6 +75,58 @@ pub(crate) struct Shape {
 /// `undefined` stands for the unit value. 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Omitted(u32);
+
+/// A literal a constructor or a clause of a `switch` is told by, borrowed
+/// from the tag information. 24 bytes: a slice and a tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scalar<'t> {
+    String(&'t str),
+    Int(i64),
+    /// The float as it is spelled.
+    Float(&'t str),
+    /// The bigint as it is spelled, with its sign.
+    BigInt(&'t str),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+impl<'t> From<&'t VariantLiteralTag> for Scalar<'t> {
+    /// An integer is an `int` of 32 bits, as OCaml's `small_int` and the
+    /// legacy printer wrap it. O(1).
+    fn from(tag: &'t VariantLiteralTag) -> Self {
+        match tag {
+            VariantLiteralTag::String(text) => Scalar::String(text),
+            VariantLiteralTag::Int(value) => Scalar::Int(i64::from(*value as i32)),
+            VariantLiteralTag::Float(text) => Scalar::Float(text),
+            VariantLiteralTag::BigInt(text) => Scalar::BigInt(text),
+            VariantLiteralTag::Bool(value) => Scalar::Bool(*value),
+            VariantLiteralTag::Null => Scalar::Null,
+            VariantLiteralTag::Undefined => Scalar::Undefined,
+        }
+    }
+}
+
+impl<'t> From<&'t SwitchCaseTag> for Scalar<'t> {
+    /// An integer has all its digits. O(1).
+    fn from(tag: &'t SwitchCaseTag) -> Self {
+        match tag {
+            SwitchCaseTag::String(text) => Scalar::String(text),
+            SwitchCaseTag::Int(value) => Scalar::Int(*value),
+            SwitchCaseTag::Float(text) => Scalar::Float(text),
+            SwitchCaseTag::BigInt(text) => Scalar::BigInt(text),
+            SwitchCaseTag::Bool(value) => Scalar::Bool(*value),
+            SwitchCaseTag::Null => Scalar::Null,
+            SwitchCaseTag::Undefined => Scalar::Undefined,
+        }
+    }
+}
+
+/// Whether the node has a row: it was built by a constructor of the builder
+/// and is no part of a print form. O(1).
+pub(super) fn is_row(expr: &Expression<'_>) -> bool {
+    expr.node_id() != NodeId::DUMMY
+}
 
 /// One entry of an object literal: a key, or what is spread. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +289,7 @@ impl Facts {
 /// (OCaml `js_dump_property.ml`, `property_key`). The name is compared as it
 /// is spelled, before the quotes of an exotic one go. O(length): copied into
 /// the arena.
-fn property_key<'a>(name: &str, ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
+pub(super) fn property_key<'a>(name: &str, ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
     let computed = name == "__proto__";
     let (name, identifier) = walk::member_form(name);
     if identifier && !computed {
@@ -268,7 +320,7 @@ fn member<'a>(object: Expression<'a>, name: &'static str, ast: &AstBuilder<'a>) 
 }
 
 /// `key: value`. O(1).
-fn property<'a>(
+pub(super) fn property<'a>(
     (key, computed): (PropertyKey<'a>, bool),
     value: Expression<'a>,
     ast: &AstBuilder<'a>,
@@ -299,7 +351,7 @@ pub(super) fn is_optional(entry: &ObjectPropertyKind<'_>) -> bool {
 }
 
 /// The key `[Symbol.for("name")]`. O(1).
-fn symbol_key<'a>(ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
+pub(super) fn symbol_key<'a>(ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
     let mut arguments = ArenaVec::with_capacity_in(1, ast);
     arguments.push(Argument::from(string("name", ast)));
     let callee = member(identifier("Symbol", ast), "for", ast);
@@ -308,7 +360,7 @@ fn symbol_key<'a>(ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
 }
 
 /// `...value`, without a row. O(1).
-fn spread<'a>(value: Expression<'a>, ast: &AstBuilder<'a>) -> ArenaBox<'a, SpreadElement<'a>> {
+pub(super) fn spread<'a>(value: Expression<'a>, ast: &AstBuilder<'a>) -> ArenaBox<'a, SpreadElement<'a>> {
     ArenaBox::new_in(SpreadElement::new(SPAN, value, ast), ast)
 }
 
@@ -550,36 +602,30 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    /// The value of the property that tells a constructor (OCaml
-    /// `js_exp_make.ml`, `literal_tag`), without a row: a leaf of the print
-    /// form. O(length of the literal).
-    fn tag_value(&mut self, tag: &VariantLiteralTag) -> Result<Expression<'a>, Unsupported> {
+    /// The literal `tag` (OCaml `js_exp_make.ml`, `literal_tag`), without a
+    /// row: a leaf of the print form. O(length of the literal).
+    pub(super) fn scalar(&mut self, tag: Scalar<'_>) -> Result<Expression<'a>, Unsupported> {
         Ok(match tag {
-            VariantLiteralTag::String(text) => string(text, &self.ast),
-            // An `int` of 32 bits, as OCaml's `small_int` and the legacy
-            // printer wrap it.
-            VariantLiteralTag::Int(value) => {
-                let value = *value as i32;
-                let literal = self.numeric(f64::from(value.unsigned_abs()));
+            Scalar::String(text) => string(text, &self.ast),
+            Scalar::Int(value) => {
+                let literal = self.numeric(value.unsigned_abs() as f64);
                 if value < 0 {
                     self.negation(literal)
                 } else {
                     literal
                 }
             }
-            VariantLiteralTag::Float(text) => self.float_literal(text)?,
-            VariantLiteralTag::BigInt(text) => {
+            Scalar::Float(text) => self.float_literal(text)?,
+            Scalar::BigInt(text) => {
                 let mut digits = std::mem::take(&mut self.text);
                 let positive = crate::types::typecore::parse_bigint_literal_into(text, &mut digits);
                 let literal = self.bigint_literal(positive, &digits);
                 self.text = digits;
                 literal
             }
-            VariantLiteralTag::Bool(value) => {
-                Expression::new_boolean_literal(SPAN, *value, &self.ast)
-            }
-            VariantLiteralTag::Null => Expression::new_null_literal(SPAN, &self.ast),
-            VariantLiteralTag::Undefined => identifier("undefined", &self.ast),
+            Scalar::Bool(value) => Expression::new_boolean_literal(SPAN, value, &self.ast),
+            Scalar::Null => Expression::new_null_literal(SPAN, &self.ast),
+            Scalar::Undefined => identifier("undefined", &self.ast),
         })
     }
 
@@ -635,7 +681,7 @@ impl<'a> Builder<'a> {
                     count + usize::from(shape.leading + shape.trailing + u8::from(shape.exception));
                 let mut properties = ArenaVec::with_capacity_in(room, &self.ast);
                 if let Some((name, value)) = tag {
-                    let value = self.tag_value(value)?;
+                    let value = self.scalar(value.into())?;
                     properties.push(property(property_key(name, &self.ast), value, &self.ast));
                 }
                 let mut facts = Facts::NONE;
@@ -764,6 +810,29 @@ impl<'a> Builder<'a> {
         value.row.payload = self.shapes.len() as u32;
         self.shapes.push(Shape {
             trailing: 1,
+            ..shape
+        });
+        self.rows[value.expr.node_id().index()] = value.row;
+        value
+    }
+
+    /// The value of a `throw` that is dropped: an exception loses the field
+    /// [`Builder::with_stack`] gave it. O(1), as that function.
+    pub(super) fn without_stack(&mut self, mut value: J<'a>) -> J<'a> {
+        if value.row.kind != Kind::BlockLit {
+            return value;
+        }
+        let shape = self.shapes[value.row.payload as usize];
+        if !shape.exception || shape.trailing == 0 {
+            return value;
+        }
+        let Expression::ObjectExpression(object) = &mut value.expr else {
+            unreachable!("an exception is built as an object")
+        };
+        object.properties.pop();
+        value.row.payload = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            trailing: 0,
             ..shape
         });
         self.rows[value.expr.node_id().index()] = value.row;
