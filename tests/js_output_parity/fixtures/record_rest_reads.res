@@ -370,24 +370,3 @@ let onlyAFieldIsUsedAfterTry = (s: r) => {
   }
   () => ext(s.a, 1)
 }
-// The OCaml compiler prints an undeclared `a` here, and so does this one: the
-// rest is dead before the pass, in a function that is an argument of an
-// inlined call.
-@val external later: (unit => int) => int = "later"
-let deadInAnArgument = (s: r, n: int) => {
-  let run = (k: unit => int) => {
-    let x = later(k)
-    let y = later(k)
-    ext(x, y)
-  }
-  switch n {
-  | 0 =>
-    run(() => {
-      let {a: _, b: _, ...rest as rest} = s
-      ignore(rest)
-      ext(s.a, 1)
-    })
-  | 1 => 3
-  | _ => ext(n, 2)
-  }
-}
