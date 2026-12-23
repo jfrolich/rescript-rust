@@ -55,6 +55,8 @@ enum T {
     Json(&'static str),
     Flat(Box<T>, Box<T>),
     Rest(Vec<&'static str>, Box<T>),
+    /// A reference whose row has these flags too: for the builder alone.
+    Flagged(u16),
 }
 
 /// A key of an object, described once.
@@ -88,6 +90,11 @@ fn mutable(aux: u8) -> MutableFlag {
     } else {
         MutableFlag::Mutable
     }
+}
+
+/// The mutability a described block has: every value, by its size.
+fn block_mutability(items: &[T]) -> u8 {
+    (items.len() % 3) as u8
 }
 
 fn segment(text: &'static str) -> StringLiteral {
@@ -145,8 +152,9 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             ExprKind::Object(a.prop_list(&entries))
         }
         T::Block(tag, items) => {
+            let mutability = mutable(block_mutability(items));
             let items = list(items, a);
-            ExprKind::CamlBlock(items, MutableFlag::Immutable, a.tag_id(tag.clone()))
+            ExprKind::CamlBlock(items, mutability, a.tag_id(tag.clone()))
         }
         T::Some(x, identity) => ExprKind::OptionalBlock(legacy(x, a), *identity),
         T::Spread(x) => ExprKind::Spread(legacy(x, a)),
@@ -166,6 +174,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         }
         T::Json(text) => ExprKind::JsonLiteral(a.str(text)),
         T::Flat(f, args) => ExprKind::FlatCall(legacy(f, a), legacy(args, a)),
+        T::Flagged(_) => unreachable!("no text of its own"),
         T::Rest(labels, x) => {
             let fields = labels
                 .iter()
@@ -247,7 +256,7 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
         }
         T::Block(tag, items) => {
             let mark = pushed(items, b)?;
-            b.block_literal(mark, tag, 5, 0)?
+            b.block_literal(mark, tag, 5, block_mutability(items))?
         }
         T::Some(x, identity) => {
             let x = built(x, b)?;
@@ -274,6 +283,12 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
         T::Flat(f, args) => {
             let (f, args) = (built(f, b)?, built(args, b)?);
             b.flat_call(f, args)
+        }
+        T::Flagged(flags) => {
+            let mut value = b.reference(1, 0);
+            value.row.flags |= flags;
+            b.rows[value.expr.node_id().index()] = value.row;
+            value
         }
         T::Rest(labels, x) => {
             let x = built(x, b)?;
@@ -408,7 +423,7 @@ fn rows(t: &T, b: &mut Bir, vars: &mut Vec<crate::bir::VarId>) -> Node {
                     values: &values,
                     info,
                 },
-                0,
+                u16::from(block_mutability(items)),
             )
         }
         T::Some(x, identity) => {
@@ -456,6 +471,7 @@ fn rows(t: &T, b: &mut Bir, vars: &mut Vec<crate::bir::VarId>) -> Node {
             let (callee, args) = (rows(f, b, vars), rows(args, b, vars));
             plain::node(b, View::JFlatCall { callee, args }, 0)
         }
+        T::Flagged(_) => unreachable!("no row of its own"),
         T::Rest(labels, x) => {
             let value = rows(x, b, vars);
             let fields: Vec<_> = labels
@@ -727,6 +743,8 @@ fn a_spread_is_an_argument_and_an_operand() {
         v(0),
         vec![v(1), T::Spread(b(T::Array(vec![v(2)], 0))), v(3)],
     ));
+    oracle(&T::New(b(v(0)), vec![T::Spread(b(v(1)))]));
+    oracle(&T::New(b(v(0)), vec![v(1), T::Spread(b(v(2)))]));
     // The unit value that is spread is written: only the bare one is not.
     oracle(&call(v(0), vec![T::Spread(b(UNIT))]));
 }
@@ -1229,6 +1247,29 @@ fn templates_print_their_segments_as_they_are_spelled() {
     ));
 }
 
+/// Every text a literal copies is in the byte form the parser gives it
+/// (`Ã©` for `é`) and is decoded: a key, a tag and the constructor's name,
+/// a label, a segment, JSON.
+#[test]
+fn texts_in_the_byte_form_are_decoded() {
+    let tag = VariantLiteralTag::String("Ã©".into());
+    for t in [
+        T::Object(vec![(K::Name("Ã©"), v(1))]),
+        T::Object(vec![(K::Name("a Ã©"), v(1))]),
+        T::Block(constructor("Ã©", tag.clone(), Some("k Ã©")), vec![v(1)]),
+        T::Block(inlined(&[("a Ã©", true)], Some(tag), None), vec![v(1)]),
+        T::Array(vec![T::Rest(vec!["a Ã©"], b(v(1)))], 0),
+        T::Template(vec!["Ã©"], vec![]),
+        T::Template(vec!["Ã©", "a Ã©"], vec![v(1)]),
+        T::Tagged(b(v(0)), vec!["Ã©"], vec![]),
+        T::Json("{\"Ã©\": \"Ã©\"}"),
+    ] {
+        oracle(&t);
+        let text = compare(&t, Place::Let, true, true);
+        assert!(text.contains('é') && !text.contains('Ã'), "{text}");
+    }
+}
+
 #[test]
 fn json_is_one_node_whatever_it_holds() {
     for text in [
@@ -1524,6 +1565,51 @@ fn the_walks_reach_every_operand_of_every_form() {
             let expected = if throw { b.throw(value) } else { b.exp(value) };
             assert_eq!(text(&mut b, statement), text(&mut b, expected));
         }
+    }
+}
+
+/// A function literal, a global and a node the seal rewrites are announced
+/// by every form over them: the descents are pruned by the flags.
+#[test]
+fn every_form_inherits_what_the_descents_look_for() {
+    for bit in [flag::HAS_FUN, flag::SEAL, flag::HAS_GLOBAL] {
+        for at in 0..29 {
+            let mut next = 0;
+            let made = forms(&mut || {
+                next += 1;
+                if next - 1 == at {
+                    T::Flagged(bit)
+                } else {
+                    v(1)
+                }
+            });
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            for t in made {
+                let holds = format!("{t:?}").contains("Flagged");
+                let row = built(&t, &mut b).unwrap().row;
+                assert_eq!(row.flags & INHERITED, if holds { bit } else { 0 }, "{t:?}");
+            }
+        }
+    }
+}
+
+/// A substitution reads a JSON literal as one node: a step, and none of its
+/// parts, among which a regular expression is no node of the builder.
+#[test]
+fn a_substitution_does_not_enter_json() {
+    for text in ["/a+/g", "[1, {\"a\": [null, true]}]"] {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let value = built(&T::Array(vec![v(8), T::Json(text)], 0), &mut b).unwrap();
+        let mut statement = b.exp(value);
+        let before = (b.steps, b.nodes());
+        assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.reference(1, 0)), 1);
+        // The statement, the array, the literal and the reference.
+        assert_eq!(b.steps - before.0 - (b.nodes() - before.1) as u64, 4);
+        let value = built(&T::Array(vec![v(1), T::Json(text)], 0), &mut b).unwrap();
+        let direct = b.exp(value);
+        assert_eq!(self::text(&mut b, statement), self::text(&mut b, direct));
     }
 }
 
