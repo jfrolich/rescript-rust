@@ -845,7 +845,8 @@ fn an_element_of_every_header_is_that_of_today_s_emitter() {
         match emit(&program, &resolver, &[], options, None, None) {
             Ok((text, _)) if text.contains("null(") => called += 1,
             Ok(_) => kept += 1,
-            // A key today's emitter does not write: the builder does.
+            // A key today's emitter refuses (and `Walk` with it):
+            // `a_symbol_among_the_props_is_no_jsx` of `builder_program_tests.rs`.
             Err(reason) => assert_eq!(name, Some("Symbol"), "{reason:?}"),
         }
     }

@@ -326,10 +326,46 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
     ] {
         assert!(texts.iter().any(|text| text.starts_with(expected)), "{expected}: {texts:#?}");
     }
-    // Sequences: a first value before a simple bound, twice a form and once
-    // where the bound is one too; the value, the child and key, and the
-    // children of an element kept as JSX.
-    assert!(refused > 0);
+    // A sequence as the first value before a simple bound, and the five of the
+    // next test.
+    assert_eq!(refused, 2 + 5);
+}
+
+/// JSX has no attribute for `[Symbol.for("name")]`: the element stays a call.
+#[test]
+fn a_symbol_among_the_props_is_no_jsx() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    b.preserve = true;
+    let (callee, mark, tag, value) = (b.named("jsx", false), b.mark(), b.string("p", 0), b.int(7));
+    b.push(tag);
+    b.push(value);
+    let shape = Element { children: None, ..one_child(false, false) };
+    let mut element = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0).unwrap();
+    assert!(!element.row.has(flag::JSX));
+    assert!(!b.write_element(&mut element.expr, 0, |_| true).unwrap());
+    let statement = b.exp(element);
+    assert_eq!(text(&mut b, statement).unwrap(), "jsx(\"p\", { [Symbol.for(\"name\")]: 7 });");
+}
+
+/// A sequence loses its parentheses as a value, a key and a child of JSX, and
+/// the unit is given up, as today. A spread keeps them, and so does a call.
+#[test]
+fn a_sequence_in_a_container_of_jsx_gives_the_unit_up() {
+    let allocator = Allocator::default();
+    let mut refused = 0;
+    for preserve in [false, true] {
+        for (name, form) in FORMS.iter().filter(|(name, _)| name.starts_with("element") || *name == "fragment") {
+            let mut b = Builder::new(&allocator);
+            b.preserve = preserve;
+            let mut statement = form(&mut b, value, V::Seq);
+            let contained = !["element: tag", "element: callee", "element: spread alone"].contains(name);
+            let expected = if preserve && contained { Err(Unsupported("JSX sequence container")) } else { Ok(()) };
+            assert_eq!(write_elements(&mut b, &mut statement), expected, "{name}");
+            refused += usize::from(expected.is_err());
+        }
+    }
+    assert_eq!(refused, 5);
 }
 
 /// With fewer uses than references the others stay, also when the form is
