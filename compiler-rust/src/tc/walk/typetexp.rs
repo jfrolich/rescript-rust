@@ -155,11 +155,12 @@ impl TypeVars {
     }
 
     /// `reset_type_variables` (compiler/ml/typetexp.ml:213-216) and the
-    /// used and universal variables with it: the head of every declared
+    /// used variables with it: the head of every declared
     /// variable is taken back row by row (1 step each;
     /// `declared_heads` is never cleared or filled whole), then
-    /// [`TypeVars::forget_used`], then the heads of the universal
-    /// variables; `global_level` becomes `level + 1`
+    /// [`TypeVars::forget_used`]. No universal variable is left by any way
+    /// out of `Annot::transl_type`, here and in OCaml, which does not touch
+    /// them here either; `global_level` becomes `level + 1`
     /// (`reset_global_level`, compiler/ml/ctype.ml:157), `level` being
     /// the graph's current level. O(variables of the item). No
     /// allocation. (R5a-2)
@@ -171,7 +172,6 @@ impl TypeVars {
         }
         self.declared.clear();
         self.forget_used();
-        self.drop_univars();
         self.global_level = level + 1;
     }
 
@@ -1327,8 +1327,8 @@ mod tests {
         assert!(std::mem::size_of::<(CoreTypeIdx, Policy)>() <= 16);
     }
 
-    /// The loop of `TypeVars::drop_univars`, which `TypeVars::reset` and
-    /// the way out of `Annot::transl_type` on `Err` run: 1 step a
+    /// The loop of `TypeVars::drop_univars`, which the way out of
+    /// `Annot::transl_type` on `Err` runs: 1 step a
     /// universal variable of the open binders, n of them at 1,000 and at
     /// 10,000.
     #[test]
@@ -1344,7 +1344,7 @@ mod tests {
                     loc: NONE,
                 });
             }
-            let steps = crate::tc::steps::scope(|| vars.reset(1));
+            let steps = crate::tc::steps::scope(|| vars.drop_univars());
             assert!(vars.univars.is_empty());
             assert!(vars.univar_heads.iter().all(|&head| head == NONE));
             steps
