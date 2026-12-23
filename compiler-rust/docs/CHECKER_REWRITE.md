@@ -13051,6 +13051,10 @@ OCaml-built compiler, each program a file of its own. The numbers follow
     the 533 seeds among the first 4,000 of `generate_abbreviations` that
     today's checker refuses and the new one accepts, OCaml refuses every
     one, in a later step.
+    Today's signature printer made a table as long as the highest node
+    published in the process, which made these tests 50 times slower
+    beside others; it now pays by page
+    (`canonical_sig::NodeNumbers::shared`).
 28. **The predefined types carry variance, immediacy and `char`'s
     manifest.** The test compares each with today's checker. It found
     `char` immediate there: OCaml's is not (predef.ml:443), and
