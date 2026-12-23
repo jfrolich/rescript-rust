@@ -8147,6 +8147,109 @@ node kept, and `Js::refill` is the constructor again with that id.
   === null || x === undefined`, and `0 - x`, when the replacement is what
   completes them.
 
+#### T6d: statements, functions, JSX and the program
+
+Status: design; the build follows in the same pull request, for tests only:
+`emit/builder_program.rs` (statements, functions, raw JavaScript, JSX) and
+`emit/builder_file.rs` (the program and its text).
+
+**The functions.** All are of `Builder`. A constructor writes one node and
+one row and counts one step; "per" says what it counts beside that.
+
+| Function | Row: kind, `aux`, `payload` | Per |
+| --- | --- | --- |
+| `for_range(label, variable, Range { init, end, direction, finish }, body)` | `ForRange`, the kind of the bound, the variable; and a row for the loop's test: `Bin`, 0, `finish` (decision 1) | statement of the body |
+| `for_range_existing(label, target, range, body)` | `ForRangeExisting`, the kind of the bound, the target's variable plus one (0 for a name the unit does not bind); the row of the test | the same |
+| `for_of(label, variable, iterable, body, awaited)` | `ForOf` or `ForAwaitOf`, 0, the variable | the same |
+| `switch(scrutinee, cases, actions, header, string)` | `Switch`, the string bit, `header` | case |
+| `try_(body, handler, finaliser)` | `Try`, 0, the exception variable plus one (0 without a handler) | statement of the lists |
+| `rest(variable, kind, fields, value)` | `Rest`, `aux` as `declare`, the variable | field |
+| `function(header, parameters, form, directive, body)` | `Fun`, `form` (`fun::{METHOD, ASYNC, RETURN_UNIT, DIRECTIVE}`), `header`: the key of the scope row and of the body's list | parameter |
+| `qualified(variable, kind, member, import)` | `Qualified`, 0, `import` | byte of the name |
+| `raw(text, id, statement)` | `Raw`, the statement bit, the index of its `Raw` | byte of the text, which is classified by a parse |
+| `jsx(callee, mark, header, names, info)` | `Jsx`, `jsx::{CHILDREN, PRESERVE, FRAGMENT}`, `info` | operand, byte of the names |
+| `string(text, id)` (T6a, changed) | `Str`, 0, `id`: what J-E1, J-E2 and J-M12 read | byte |
+| `while_`, `break_`, `continue_` (T6b, changed) | unchanged; the label is an id (decision 2) | - |
+| `take_value(statement)`, `locate`, `locate_statement`, `finish_of`, `rest_fields` | readers and small edits | `rest_fields`: field |
+| `write_label`, `write_arrow`, `write_method`, `write_declaration`, `write_element` | print forms, called by the seal with its decision (decision 4) | statement or operand moved |
+| `program(body, format, imports, exports)`, `scoping(names)`, `print(..)` | - | import, export, statement, variable, byte |
+
+`PURE` to `DUPLICABLE` are those of `bir/j/facts.rs`: all five for a
+`Qualified`, none for `Raw` and `Jsx`, those of a literal for a `Fun`. A
+statement has none. `JSX` is inherited as `HAS_FUN` is.
+
+**Decisions.**
+
+1. *A range loop is given a variable for its cached bound, always, and the
+   constructor decides whether it is used.* The bound is cached unless it is
+   a number or a reference (OCaml `js_dump.ml`, `ForRange`). The export fold
+   can put a member read where a reference stood, after the loop is built, so
+   `substitute` decides again and needs the variable then; it is in the row
+   of the loop's test, the one place of the node that has no row of its own
+   otherwise. `finish_of` gives it to the replay when the bound is cached. A
+   variable that is not used costs its entry in the name table. A first value
+   that is a sequence, with a bound that is not cached, is refused: OCaml
+   prints `let i = a, b`, which declares `b`.
+2. *A label is an id until the unit is sealed.* `LabelIdentifier::node_id`
+   holds the id (a label has no row, as the property of an optional field has
+   none), and `write_label` writes the text the seal gives for it. Loops,
+   `break` and `continue` have no other place in common: the payload of a
+   loop is its variable. The text is one read of the statement the seal has
+   in hand, so a text that is known only after the loop needs no fix-up.
+3. *An element is built as its call, in preserve mode too, and
+   `write_element` turns it into JSX.* This settles finding 10 and changes
+   (e) of "T6: the interface", which built the element with empty
+   whitespace. Reasons: whether JSX can name the tag depends on an operand
+   the fold can replace; the callee, and for `<></>` the tag, are operands
+   that JSX syntax has no place for; an attribute and a child element are no
+   `&Expression`, which every operand has to be. So the constructor decides
+   what the header alone says (attribute names, number of children: the bit
+   `PRESERVE`, and `flag::JSX` for the descent), and the seal, which knows
+   the final tag and the indentation, calls `write_element(element, indent,
+   named)`, children before parents. It returns whether JSX was written.
+4. *The seal decides, the builder writes.* What needs the finished function
+   or the place of a statement is T6e's: function declaration or `let`,
+   arrow or method, eta reduction, expression body, the last `return` of a
+   unit function, `else if`, omitted statements, the `;` after a `while`. The
+   nodes for the function forms are written here, by functions that are
+   given the decision, because they move what the constructor wrote (the
+   parameters, the directive). The marks for the seal: `form` in the row of a
+   `Fun`; the kind of a statement; `flag::JSX`; `Raw::omitted`.
+5. *A method's `this`* is the first parameter: `function` writes the others,
+   and `write_method` and `write_declaration` write `let self = this;` when
+   the seal says the body uses it (known when the names are).
+6. *`%raw`.* A `Raw` keeps its decoded text in the arena, the id of its text
+   and what the classification said; the node is a placeholder the text pass
+   of `emit/raw.rs` replaces. The parentheses depend on whether it is a
+   statement, an arrow's body or an operand. That is said by who puts it
+   there (`exp`, `write_arrow`; `take_value` takes it back), not read from a
+   parent. It is never indented: OCaml writes the text as it is. The
+   placeholder cannot be chosen after the names, as today, so its prefix is
+   an identifier no ReScript name is converted to; an occurrence elsewhere
+   gives the file up, as today.
+7. *A clause's `break`* is a statement without a row at the end of the case,
+   and `take_body` and `set_body` leave it there: the lowering's list does
+   not hold it (`ClauseMeta::should_break`).
+8. *A form that only a later operand makes impossible* (decision 1's
+   sequence) cannot be refused by `substitute`, which returns a count. It is
+   kept in `Builder::refused`, the first one, and `print` gives the unit up.
+9. *Names.* `scoping` makes one symbol and one reference per variable, in
+   order, so an import, a binder, a reference and an export print the name of
+   their variable.
+
+**What moves out of `walk.rs`, `build.rs` and `program.rs`** to the
+constructors: `finish_binding`, `range_supported`, `switch_tag_supported`,
+`rest_declaration`, the static half of `jsx_form`, `raw_wrapping` (split into
+the classification and the wrapping, shared), `Build::{params, range, case,
+switch_tag, raw, jsx_call, jsx_element, jsx_children, jsx_tag, label}`, and the
+assembly of the program. They stay where they are, called by `emit/build.rs`
+and the naming pass, until T6f. The text around the tree (header, trailer,
+source map tokens, raw text) is shared, not copied. The seal's (T6e):
+`prints_declaration`, `eta_target`, `function_form`, `function_body`,
+`return_undefined`, `omitted_expression`, `else_omitted`, `else_if`,
+`tail_effect`, `arrow_function_body`'s caller, `chain_children`, and the levels
+of `Build::with_indent`.
+
 ### 11.5 Worker prompt for T4b
 
 Which form: it needs one experiment, because nothing read so far proves that
