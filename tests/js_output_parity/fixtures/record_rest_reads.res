@@ -351,3 +351,43 @@ let returned = (s: r) => {
   let {a: _, b: _, ...rest as rest} = s
   rest
 }
+
+// Nothing uses the rest once the JavaScript is written, but a field is read:
+// the pattern stays, as a use of its variable is a use of the declaration.
+let onlyAFieldIsUsed = (s: r, t: bool) => {
+  let {a: _, b: _, ...rest as rest} = s
+  let p = {"rest": rest}
+  ignore(p["rest"])
+  ignore((rest, t))
+  ext(s.a, 1)
+}
+let onlyAFieldIsUsedAfterTry = (s: r) => {
+  let {a: _, b: _, ...rest as rest} = s
+  try {
+    ignore(rest)
+  } catch {
+  | _ => ignore(rest)
+  }
+  () => ext(s.a, 1)
+}
+// The OCaml compiler prints an undeclared `a` here, and so does this one: the
+// rest is dead before the pass, in a function that is an argument of an
+// inlined call.
+@val external later: (unit => int) => int = "later"
+let deadInAnArgument = (s: r, n: int) => {
+  let run = (k: unit => int) => {
+    let x = later(k)
+    let y = later(k)
+    ext(x, y)
+  }
+  switch n {
+  | 0 =>
+    run(() => {
+      let {a: _, b: _, ...rest as rest} = s
+      ignore(rest)
+      ext(s.a, 1)
+    })
+  | 1 => 3
+  | _ => ext(n, 2)
+  }
+}
