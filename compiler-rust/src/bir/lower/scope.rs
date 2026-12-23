@@ -38,18 +38,15 @@ pub(crate) struct VarFacts {
     /// The row of its declaration in the splice's plan, `u32::MAX` without
     /// one.
     pub(crate) declaration: u32,
-    /// `EXPORTED`, `WRITTEN`, `TAIL_CALLED`.
+    /// `EXPORTED`, `TAIL_CALLED`.
     pub(crate) state: u32,
 }
 impl VarFacts {
     /// The unit exports the variable (written once per export, after the
     /// coercion; read through the variable's origin).
     pub(crate) const EXPORTED: u32 = 1;
-    /// A JavaScript assignment writes the variable, whoever built it
-    /// (`VarFlags::ASSIGNED` says that the source assigns it).
-    pub(crate) const WRITTEN: u32 = 2;
     /// A `return` that ends a list calls it.
-    pub(crate) const TAIL_CALLED: u32 = 4;
+    pub(crate) const TAIL_CALLED: u32 = 2;
 }
 impl Default for VarFacts {
     /// No declaration, no state. Cost: O(1).

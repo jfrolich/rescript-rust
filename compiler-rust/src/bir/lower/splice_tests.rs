@@ -10,10 +10,6 @@ struct Gen<'a> {
     stamp: i32,
     values: Vec<Ident>,
     mutable: Vec<Ident>,
-    /// The parameters of the innermost function that it may assign, as the
-    /// loop of a tail-recursive function does: no function assigns the
-    /// parameter of another.
-    assigned: Vec<Ident>,
     /// Functions in scope with their arity; one is used up to `uses` more
     /// times.
     functions: Vec<(Ident, usize, u32)>,
@@ -83,14 +79,9 @@ impl Gen<'_> {
         let arity = self.next(3) as usize;
         let params: Vec<_> = (0..arity).map(|_| self.id(&["p", "q", "location"])).collect();
         let (values, mutable) = (self.values.len(), self.mutable.len());
-        let around = std::mem::take(&mut self.assigned);
-        for &param in &params {
-            if self.next(8) == 0 { self.assigned.push(param) }
-            self.values.push(param);
-        }
+        self.values.extend(&params);
         let functions = self.functions.len();
         let body = self.body();
-        self.assigned = around;
         self.functions.truncate(functions);
         self.values.truncate(values);
         self.mutable.truncate(mutable);
@@ -164,9 +155,9 @@ impl Gen<'_> {
                 let rest = self.body();
                 self.a.let_(LetKind::Variable, id, value, rest)
             }
-            11 if !self.mutable.is_empty() || !self.assigned.is_empty() => {
-                let at = self.next((self.mutable.len() + self.assigned.len()) as u64) as usize;
-                let target = self.mutable.iter().chain(&self.assigned).copied().nth(at).unwrap();
+            11 if !self.mutable.is_empty() => {
+                let at = self.next(self.mutable.len() as u64) as usize;
+                let target = self.mutable[at];
                 let value = self.atom();
                 let assignment = self.a.assign(target, value);
                 let rest = self.body();
@@ -217,7 +208,7 @@ impl Gen<'_> {
 
 fn unit_from(a: &mut LamArena, seed: u64, fuel: i32) -> Lam {
     let (p, q) = (Ident::new("a", 20, IdentFlags::NONE), Ident::new("b", 21, IdentFlags::NONE));
-    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: 1_000, values: vec![p, q], mutable: vec![], assigned: vec![], functions: vec![], fuel };
+    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: 1_000, values: vec![p, q], mutable: vec![], functions: vec![], fuel };
     for _ in 0..4 { g.next(2); }
     let body = g.body();
     g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE)
@@ -449,16 +440,44 @@ fn a_parameter_that_is_never_read_takes_the_use_of_its_argument() {
     assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let y = ext();\n  return ext(1);\n}", 1));
 }
 
+/// `(a, b) => { let rec f = p => <body(f, p)>; return f(a) }`.
+fn with_loop(a: &mut LamArena, body: impl Fn(&mut LamArena, Ident, Ident) -> Lam) -> Lam {
+    let (f, p) = (id("f", 100), id("p", 101));
+    let body = body(a, f, p);
+    let function = lambda(a, &[p], body);
+    let read = a.var(id("a", 1));
+    let applied = call_of(a, f, &[read]);
+    let body = a.letrec(&[(f, function)], applied);
+    lambda(a, &[id("a", 1), id("b", 2)], body)
+}
+
 #[test]
-fn a_parameter_the_function_assigns_is_declared() {
-    let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
-        let two = int(a, 2);
-        let assignment = a.assign(p, two);
-        let result = ext_of(a, &[p, q]);
-        let body = a.seq_raw(assignment, result);
-        lambda(a, &[p, q], body)
-    }, f_of_a_and_one));
-    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let p = a;\n  p = 2;\n  return ext(p, 1);\n}", 1));
+fn a_parameter_a_self_tail_call_assigns_is_declared() {
+    // `let rec f = p => ext(p) ? f(ext()) : ext(p)`.
+    let (text, spliced) = rule(|a| with_loop(a, |a, f, p| {
+        let (test, next, last) = (ext_of(a, &[p]), ext_call(a, &[]), ext_of(a, &[p]));
+        let again = call_of(a, f, &[next]);
+        a.if_raw(test, again, last)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let _p = a;\n  while (true) {\n    let p = _p;\n    if (!ext(p)) {\n      return ext(p);\n    }\n    _p = ext();\n    continue;\n  };\n}", 1));
+}
+
+#[test]
+fn a_loop_whose_self_call_is_folded_away_keeps_its_parameter() {
+    // `let rec f = p => { ext(p); if ("a" === "b") { f(ext()) } else { ext(p)
+    // } }`: the lowering folds the test, and the assignment goes with the
+    // branch. The parameter is still one the loop assigns
+    // (`Js_fun_env.no_tailcall`).
+    let (text, spliced) = rule(|a| with_loop(a, |a, f, p| {
+        let [left, right] = ["a", "b"].map(|text| a.const_(C::string(text)));
+        let test = a.prim_raw(crate::lambda::lam_primitive::Primitive::Pstringcomp(crate::lambda::Comparison::Eq), &[left, right], LamLoc::NONE);
+        let (next, last) = (ext_call(a, &[]), ext_of(a, &[p]));
+        let again = call_of(a, f, &[next]);
+        let rest = a.if_raw(test, again, last);
+        let first = ext_of(a, &[p]);
+        a.seq_raw(first, rest)
+    }));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let _p = a;\n  while (true) {\n    let p = _p;\n    ext(p);\n    return ext(p);\n  };\n}", 1));
 }
 
 #[test]

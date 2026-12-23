@@ -595,27 +595,13 @@ impl LambdaCompiler {
         )
     }
 
-    /// A non-method function expression (`E.ocaml_fun`).
+    /// A function expression (`E.ocaml_fun`) at `source_loc`.
     pub(crate) fn function_expr(
         &mut self,
-        params: &[Ident],
-        body: &[Stmt],
-        return_unit: bool,
-        async_: bool,
-        directive: Option<&str>,
+        info: crate::js_ir::arena::FunInfo,
         source_loc: Option<LamLoc>,
     ) -> Expr {
-        let params = self.j.ident_list(params);
-        let body = self.j.stmt_list(body);
-        let directive = directive.map(|d| self.j.str(d));
-        let f = self.j.fun_id(crate::js_ir::arena::FunInfo {
-            is_method: false,
-            params,
-            body,
-            return_unit,
-            async_,
-            directive,
-        });
+        let f = self.j.fun_id(info);
         let e = self.j.expr(ExprKind::Fun(f));
         self.j.with_expr_loc(e, source_loc)
     }
@@ -1824,14 +1810,16 @@ impl LambdaCompiler {
                     });
                 // lam_compile.ml:1827-1829: `with_source_loc loc (E.ocaml_fun ...)`.
                 let source_loc = self.source_loc(&loc);
-                let expr = self.function_expr(
-                    &params,
-                    &body,
+                let info = crate::js_ir::arena::FunInfo {
+                    is_method: false,
+                    params: self.j.ident_list(&params),
+                    loop_params: None,
+                    body: self.j.stmt_list(&body),
                     return_unit,
                     async_,
-                    directive.as_deref(),
-                    source_loc,
-                );
+                    directive: directive.map(|d| self.j.str(&d)),
+                };
+                let expr = self.function_expr(info, source_loc);
                 Compiled {
                     prelude: vec![],
                     expr,
@@ -4011,6 +3999,9 @@ impl LambdaCompiler {
             .map(|param| tail_loop.new_params.get(param).cloned().unwrap_or(*param))
             .collect();
 
+        let loop_params: Vec<Ident> =
+            params.iter().filter_map(|param| tail_loop.new_params.get(param).copied()).collect();
+
         // OCaml reference: compiler/core/lam_compile.ml:379-381 folds
         // `ret.new_params` with `Map_ident.fold ... (fun old new_param acc ->
         // S.define_variable ... :: acc)`. `Map_ident` is ordered by
@@ -4038,14 +4029,16 @@ impl LambdaCompiler {
         let body = [JS::while_(None, always, &loop_body, &mut self.j)];
         // lam_compile.ml:436: `with_source_loc loc result`.
         let source_loc = self.source_loc(&loc);
-        self.function_expr(
-            &lowered_params,
-            &body,
+        let info = crate::js_ir::arena::FunInfo {
+            is_method: false,
+            params: self.j.ident_list(&lowered_params),
+            loop_params: (!loop_params.is_empty()).then(|| self.j.ident_list(&loop_params)),
+            body: self.j.stmt_list(&body),
             return_unit,
             async_,
-            directive.as_deref(),
-            source_loc,
-        )
+            directive: directive.map(|d| self.j.str(&d)),
+        };
+        self.function_expr(info, source_loc)
     }
 
     pub(crate) fn compile_tail_loop_return_block(

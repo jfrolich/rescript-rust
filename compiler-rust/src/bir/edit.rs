@@ -630,13 +630,6 @@ impl Bir {
         // temporary or handler parameter the lowering assigns stays
         // delay-safe (A:28), as it is for the legacy lowering.
         if self.js_scope.is_some() {
-            if let View::JBin { left, .. } = self.view(id)
-                && self.node(id).aux() == crate::js_ir::op::BinOp::Eq as u16
-                && let View::Var { var } = self.view(left)
-                && let Some(scope) = &mut self.js_scope
-            {
-                scope.facts[var.index()].state |= super::lower::scope::VarFacts::WRITTEN;
-            }
             return changed;
         }
         if let View::JBin { left, .. } = self.view(id) {

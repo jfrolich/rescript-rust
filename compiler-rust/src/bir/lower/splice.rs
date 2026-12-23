@@ -1042,8 +1042,9 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// Which parameters of the spliced functions are replaced
-    /// (js_pass_tailcall_inline.ml:27-57): one that is never assigned, by
-    /// the variable or the constant it is given. A parameter replaced by a
+    /// (`inline_call`, js_pass_tailcall_inline.ml:134-163): one no self tail
+    /// call assigns (`VarFlags::LOOP_PARAM`), by the variable or the constant
+    /// it is given. A parameter replaced by a
     /// parameter that is replaced itself is replaced by what that one is.
     /// The scope row of each spliced function becomes one with that of the
     /// function around its call, and the references that go with the call
@@ -1073,7 +1074,7 @@ impl<B: JsStmt> Plan<B> {
             for at in 0..arguments {
                 let parameter = a.function_parameter(callee.header, at as usize);
                 let argument = arguments_end - arguments + at;
-                if scope.facts[parameter.index()].state & VarFacts::WRITTEN == 0 && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
+                if !a.vars.flags(parameter).contains(VarFlags::LOOP_PARAM) && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
                     self.substitution.of_var[parameter.index()] = argument + 1;
                     if reached && let Argument::Var(_, reference) = self.substitution.arguments[argument as usize] {
                         scope.sites[a.site_of(reference) as usize].row = ScopeRow::GONE;

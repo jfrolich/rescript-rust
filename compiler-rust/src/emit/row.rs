@@ -94,7 +94,9 @@ pub enum Kind {
     Cond,
     /// `first, second`.
     Seq,
-    /// `payload` is the call information of the lowering.
+    /// `payload` is the call information of the lowering; on the builder
+    /// `aux` is 1 when the one argument is the unit value, which is not
+    /// printed.
     Call,
     /// `new callee(arguments)`.
     New,
@@ -139,8 +141,9 @@ pub enum Kind {
     Object,
     /// An array literal; `aux` is 0 immutable, 1 mutable, 2 unknown.
     Array,
-    /// A block literal; `payload` is the `JsId` of its tag information,
-    /// `aux` as for `Array`.
+    /// A block literal; `aux` as for `Array`. On rows `payload` is the
+    /// `JsId` of its tag information, on the builder the index of its
+    /// `Shape`, which holds that id (`emit/builder_shape.rs`).
     BlockLit,
     /// `Some(value)`; `aux` is 1 when it prints as its value.
     Optional,
