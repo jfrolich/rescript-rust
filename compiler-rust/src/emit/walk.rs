@@ -331,6 +331,16 @@ pub(super) fn raw_wrapping(
     )
 }
 
+/// The text of a statement that is raw JavaScript with nothing but a comment
+/// (OCaml `js_dump_program.ml:18`, `extract_block_comments`).
+pub(super) fn comment(a: &JsArena, s: Stmt) -> Option<&str> {
+    use crate::binary_ast::ppx::{JsStmtClassification, classify_js_stmt};
+    let StmtKind::Exp(e) = a.sk(s) else { return None };
+    let ExprKind::RawJsCode(id) = a.ek(e) else { return None };
+    let info = a.raw(id);
+    (info.is_stmt && matches!(classify_js_stmt(&info.code), JsStmtClassification::JsStmtComment)).then_some(&info.code)
+}
+
 /// `print_exp_statement_of`: only unit tails discard numbers/undefined and
 /// simplify sequences with a trivial side. Naming visits only the surviving
 /// expression; the builder supplies statement parentheses and semicolons.
