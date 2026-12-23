@@ -179,6 +179,19 @@ impl<'a, 'r> Build<'a, 'r> {
             },
         )
     }
+    /// The bigint spelled `text` in the source, of the tag of a constructor: the
+    /// parser takes decimal digits only. O(length of the text).
+    fn bigint(&self, text: &str) -> Expression<'a> {
+        let (positive, digits) = crate::types::typecore::parse_bigint_literal(text);
+        let digits = self.text(&digits);
+        let literal =
+            Expression::new_big_int_literal(SPAN, digits, None, BigintBase::Decimal, &self.b);
+        if positive {
+            literal
+        } else {
+            self.unary(U::UnaryNegation, literal)
+        }
+    }
     /// The number `value`, a negative one under a negation. O(1).
     fn numeric(&self, value: f64) -> Expression<'a> {
         let e = if value.is_nan() {
@@ -840,21 +853,7 @@ impl<'a, 'r> Build<'a, 'r> {
             T::String(s) => self.string_expr(s),
             T::Int(i) => self.number(&Number::int(*i as i32))?,
             T::Float(s) => self.float(s)?,
-            T::BigInt(s) => {
-                let (positive, digits) = crate::types::typecore::parse_bigint_literal(s);
-                let literal = Expression::new_big_int_literal(
-                    SPAN,
-                    self.text(&digits),
-                    None,
-                    BigintBase::Decimal,
-                    &self.b,
-                );
-                if positive {
-                    literal
-                } else {
-                    self.unary(U::UnaryNegation, literal)
-                }
-            }
+            T::BigInt(s) => self.bigint(s),
             T::Bool(b) => Expression::new_boolean_literal(SPAN, *b, &self.b),
             T::Null => Expression::new_null_literal(SPAN, &self.b),
             T::Undefined => self.id("undefined"),
@@ -1484,23 +1483,7 @@ impl<'a, 'r> Build<'a, 'r> {
             T::Null => Expression::new_null_literal(SPAN, &self.b),
             T::Undefined => self.id("undefined"),
             T::Float(s) => self.float(s)?,
-            T::BigInt(s) => {
-                walk::switch_tag_supported(tag)?;
-                let digits = s.trim_start_matches(['-', '+']).trim_start_matches('0');
-                let digits = if digits.is_empty() { "0" } else { digits };
-                let e = Expression::new_big_int_literal(
-                    SPAN,
-                    self.text(digits),
-                    None,
-                    BigintBase::Decimal,
-                    &self.b,
-                );
-                if s.starts_with('-') {
-                    self.unary(U::UnaryNegation, e)
-                } else {
-                    e
-                }
-            }
+            T::BigInt(s) => self.bigint(s),
         })
     }
     /// Throwing a literal Extension/RecordExt appends an Error field, not an
@@ -2156,6 +2139,7 @@ mod statement_tests {
             SwitchCaseTag::Float("1_000.5".into()),
             SwitchCaseTag::BigInt("123".into()),
             SwitchCaseTag::BigInt("-000123".into()),
+            SwitchCaseTag::BigInt("1_000".into()),
             SwitchCaseTag::BigInt("+000".into()),
             SwitchCaseTag::Bool(false),
             SwitchCaseTag::Null,

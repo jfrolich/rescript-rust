@@ -446,7 +446,6 @@ pub(super) fn statement_children(
             visit(Expression(e))?;
             let t = a.string_switch(id);
             for c in &t.clauses {
-                switch_tag_supported(&c.tag_type)?;
                 visit(Block(c.clause.body))?;
             }
             if let Some(b) = t.default {
@@ -456,18 +455,6 @@ pub(super) fn statement_children(
         StmtKind::Throw(e) => visit(Expression(e))?,
         StmtKind::Break(_) | StmtKind::Continue(_) => {}
         _ => unreachable!("ordinary statements have their own traversal"),
-    }
-    Ok(())
-}
-
-/// Decimal bigint case keys borrow their digits. Other spellings stay on the
-/// legacy path until radix normalization has reusable scratch storage.
-pub(super) fn switch_tag_supported(tag: &crate::lambda::SwitchCaseTag) -> Result<(), Unsupported> {
-    if let crate::lambda::SwitchCaseTag::BigInt(s) = tag {
-        let digits = s.trim_start_matches(['-', '+']);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Unsupported("switch bigint radix"));
-        }
     }
     Ok(())
 }
