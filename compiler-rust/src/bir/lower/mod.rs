@@ -849,8 +849,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
-        self.names.reserve(&self.arena);
+        self.names.reserve_seal(&self.arena);
         seal::run(&mut self.js, &mut self.arena, &mut block, &mut self.names.seal, &mut self.names.scratch.staged);
+        names::settle(&self.js, &mut self.arena, &self.idents);
+        self.names.reserve(&self.arena);
         globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);

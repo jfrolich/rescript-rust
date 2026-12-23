@@ -8,19 +8,18 @@
 //!
 //! Three things are recorded, each where the lowering already is:
 //!
-//! - per function literal one `ScopeRow`: its free variables and imports
-//!   (final at the close, in `Ident`'s order) and two printer facts (the eta
-//!   form, a method's `this` read). Written by `close`, after the `JFun`
-//!   node exists, so the header is the printed one;
+//! - per function literal one `ScopeRow`: the header it prints with and the
+//!   row of the function around it. Written by `open` and `close`;
 //! - per variable its home: the row of the function whose scope was the
 //!   innermost open one when the variable's binder was written (`Log::bind`,
 //!   from `Bir::bind`), or the row that closed with it as a parameter;
-//! - nothing per reference besides its site: the references of a scope, to
-//!   variables and to imported modules, are the sites the arena recorded
-//!   while the scope was open (`scope::Scope::sites`), read once, at the
-//!   close of the innermost scope that was open. A released reference has
-//!   no site, so a free list holds what a live node of the function
-//!   references when it closes.
+//! - per reference, in its site, the row of the innermost open scope where
+//!   it was built (`scope::Site::row`). A released reference has no site.
+//!
+//! The free lists are computed once, when the lists of the unit are final
+//! (`settle`; THREE_TREES 11.4, "T4g: the splice"): each live site climbs
+//! from its row to the home of its variable, and the variable is free in
+//! the rows it passes.
 //!
 //! A naming event is not stored. `Declare`, `Binder` and the cached bound of
 //! a range loop are read from the statement when `replay` reaches it;
@@ -76,69 +75,38 @@ impl FreeRef {
 }
 
 /// One function literal: the header it prints with, its free list as a run
-/// of `Log::free`, and what the printer decides from the finished function.
+/// of `Log::free` and the function around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScopeRow {
     /// The header of the `JFun` (after a unit parameter was dropped and
     /// after the tail-call rewrite replaced the parameters). The node is
     /// `Bir::func_owners[function]`; none when the literal was released.
     pub(crate) function: FuncId,
+    /// Where the row's entries start in `Log::free`; they end where those
+    /// of the next row start. Written by `settle`.
     pub(crate) free_start: u32,
-    pub(crate) free_len: u32,
-    /// `CLOSED`, `ETA`, `FIRST_READ`, `COPY`.
+    /// The row of the function around the literal.
+    pub(crate) parent: u32,
+    /// `CLOSED`, `FIRST_READ`.
     pub(crate) flags: u32,
 }
 impl ScopeRow {
     /// `close` has written the row.
     pub(crate) const CLOSED: u32 = 1;
-    /// The function has the shape the printer eta-reduces
-    /// (`walk::eta_target`, `eta_shape`). Unless it is a method, its binder
-    /// is named before the reservation and its parameters get no name.
-    /// Whether it is a method is read from the header when the replay
-    /// reaches it: the lowering makes a function a method after its close
-    /// (`prim.rs`, `PjsFnMethod`).
-    pub(crate) const ETA: u32 = 2;
-    /// The body reads the function's first parameter. Recorded for every
+    /// The function reads its first parameter. Written by `settle` for every
     /// function, because a function becomes a method after its close; the
     /// first parameter of a method is named only when it is read
     /// (naming.rs `analyze_fun`, `method_this`).
-    pub(crate) const FIRST_READ: u32 = 4;
-    /// The row of a copy (`Log::copied`): it shares the free run of its
-    /// source. The pass has one function for both.
-    pub(crate) const COPY: u32 = 8;
+    pub(crate) const FIRST_READ: u32 = 2;
 }
 
-/// One open scope: its row and where its part of each stack starts.
+/// An entry that is free in some row: its rows are
+/// `Log::free_rows[start..end]`. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Open {
-    row: u32,
-    /// `Scope::sites.len()` when the scope opened.
-    sites: u32,
-    /// `Log::run.len()` when the scope opened.
-    run: u32,
-    /// `Log::children.len()` when the scope opened.
-    children: u32,
-}
-
-/// What the log keeps per variable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Place {
-    /// The row that binds the variable, `ScopeId::NONE` without a binder.
-    home: u32,
-    /// The row that last put the variable in its run (deduplication).
-    seen: u32,
-}
-impl Place {
-    const NONE: Self = Self { home: ScopeId::NONE.0, seen: ScopeId::NONE.0 };
-}
-
-/// A closed direct child of an open scope: its site range `[start, end)`
-/// and its row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Child {
+struct Entry {
+    entry: FreeRef,
     start: u32,
     end: u32,
-    row: u32,
 }
 
 /// The log of one unit. Lives on the arena's `Scope` beside the counts.
@@ -146,24 +114,23 @@ struct Child {
 pub(crate) struct Log {
     /// Row 0 is the program; a function's row is pushed by `open`.
     pub(crate) rows: Vec<ScopeRow>,
-    /// The free lists of the closed scopes, back to back.
+    /// The free lists of the rows, back to back in the order of the rows.
+    /// Written by `settle`.
     pub(crate) free: Vec<FreeRef>,
     /// The row of each function header plus one, zero for none. Dense by
     /// FuncId, grown by `close` and `copied`.
     of_function: Vec<u32>,
-    /// Per variable its home and the row that last put it in a run. Dense
-    /// by VarId; one column, because both are written per variable and
-    /// read together at a close.
-    places: Vec<Place>,
-    /// The same for imports. Dense by ImportId, grown on demand.
-    seen_import: Vec<u32>,
-    /// The open scopes, innermost last. The program is never on it.
-    open: Vec<Open>,
-    /// What the open scopes reference, innermost run last: what `adopt`
-    /// read and, during a close, the closing scope's own references.
-    run: Vec<FreeRef>,
-    /// The closed direct children of the open scopes, innermost run last.
-    children: Vec<Child>,
+    /// The row that binds each variable, `ScopeId::NONE` without a binder.
+    /// Dense by VarId.
+    homes: Vec<u32>,
+    /// The rows of the open scopes, innermost last. The program is never
+    /// on it.
+    open: Vec<u32>,
+    /// The entries `settle` found free somewhere, and the rows of each.
+    entries: Vec<Entry>,
+    free_rows: Vec<u32>,
+    /// Per row the last entry `settle` put in it.
+    seen: Vec<u32>,
     /// The unit preserves JSX (`-bs-jsx-preserve`): the printer writes an
     /// element as `<tag ...>` and does not print its runtime callee, nor
     /// the tag of an empty fragment. Such an operand is not a reference
@@ -173,9 +140,8 @@ pub(crate) struct Log {
     spelling: String,
     /// Nodes `adopt` read: what the one walk over an expression costs.
     pub(crate) adopted_nodes: usize,
-    /// Sites read, run entries read, children skipped, comparisons of the
-    /// sort, rows copied, nodes adopted and free entries taken over by
-    /// `adopt`.
+    /// Sites read, rows passed and comparisons of the sort in `settle`,
+    /// nodes of copies that hold a function literal, nodes adopted.
     pub(crate) steps: usize,
 }
 
@@ -184,25 +150,23 @@ impl Log {
     /// no open function, with room for `capacity` variables and for the
     /// rows of `functions` function literals (the source's count; the
     /// lowering's own functions and copies grow the rows). Cost: one
-    /// `Place` per variable; three allocations (the places, the rows, the
-    /// rows by header) and one for the free lists, which get room for one
-    /// entry per variable (an estimate: a unit whose functions capture more
-    /// grows it), whatever the unit's size.
+    /// home per variable; three allocations (the homes, the rows, the
+    /// rows by header), whatever the unit's size.
     pub(crate) fn with_capacity(variables: usize, capacity: usize, functions: usize) -> Self {
         assert!(variables <= capacity);
-        let program = ScopeRow { function: FuncId(u32::MAX), free_start: 0, free_len: 0, flags: 0 };
+        let program = ScopeRow { function: FuncId(u32::MAX), free_start: 0, parent: ScopeId::NONE.0, flags: 0 };
         let mut rows = Vec::with_capacity(functions + 1);
         rows.push(program);
-        let mut places = Vec::with_capacity(capacity);
-        places.resize(variables, Place::NONE);
-        Self { rows, places, of_function: Vec::with_capacity(functions), free: Vec::with_capacity(capacity), ..Self::default() }
+        let mut homes = Vec::with_capacity(capacity);
+        homes.resize(variables, ScopeId::NONE.0);
+        Self { rows, homes, of_function: Vec::with_capacity(functions), ..Self::default() }
     }
 
     /// A variable was created (`Bir::new_var_id`, beside `Scope::push`):
     /// its home is `ScopeId::NONE`. Cost: one push (within the capacity of
     /// `with_capacity` for the variables the lowering counted); no step.
     pub(crate) fn variable(&mut self) {
-        self.places.push(Place::NONE);
+        self.homes.push(ScopeId::NONE.0);
     }
 
     /// The binder of `var` was written (`Bir::bind`, for every binder but a
@@ -212,34 +176,33 @@ impl Log {
     /// scope is open rebinds nothing: a copy has variables of its own) keeps
     /// the last write.
     ///
-    /// `Bir::copy_subtree` calls it for the parameters of a function literal
-    /// it copies too: no scope opens or closes for a copy, so the innermost
-    /// open scope reads the copy's sites as its own, and every binder of
-    /// the copy, a parameter included, has to be at home there or the scope
-    /// would list it as free. Cost: one write; no step.
+    /// Cost: one write; no step.
     pub(crate) fn bind(&mut self, var: VarId) {
-        self.places[var.index()].home = self.open.last().map_or(ScopeId::PROGRAM.0, |open| open.row);
+        self.homes[var.index()] = self.innermost();
     }
 
-    /// `Bir::copy_subtree` copied the function literal with header `source`
-    /// to one with header `copy` (`bir::j::logic::copy_j`): a row for the
-    /// copy that shares the source's free run and flags, with `COPY`. The
-    /// copy's own binders print as their origins (`vars.j_origin`), so the
-    /// shared list names the same identifiers; their home is the scope the
-    /// copy was made in (`Log::bind`). Nothing when `source` has no
-    /// closed row (a function of the source arena). Cost: one push and one
-    /// write; one step.
-    pub(crate) fn copied(&mut self, source: FuncId, copy: FuncId) -> Option<ScopeId> {
-        let source = self.scope(source)?;
-        let row = self.rows[source.0 as usize];
-        if row.flags & ScopeRow::CLOSED == 0 {
-            return None;
-        }
-        let scope = ScopeId(index(self.rows.len()));
-        self.rows.push(ScopeRow { function: copy, flags: row.flags | ScopeRow::COPY, ..row });
-        self.set_scope(copy, scope);
+    /// The row of the innermost open scope, the program's when none is.
+    /// Cost: O(1).
+    pub(crate) fn innermost(&self) -> u32 {
+        self.open.last().copied().unwrap_or(ScopeId::PROGRAM.0)
+    }
+
+    /// The literal with header `function`, copied from one with a closed
+    /// row, is entered by `Bir::scope_copy`: its row, whose parent is the
+    /// innermost open scope, becomes the innermost, so what is bound and
+    /// what is referenced below it is recorded in it. Cost: one push of a
+    /// row and one of a scope; one step.
+    pub(crate) fn enter_copy(&mut self, function: FuncId) {
+        let row = ScopeId(index(self.rows.len()));
+        self.rows.push(ScopeRow { function, free_start: 0, parent: self.innermost(), flags: ScopeRow::CLOSED });
+        self.set_scope(function, row);
+        self.open.push(row.0);
         self.steps += 1;
-        Some(scope)
+    }
+
+    /// The literal `enter_copy` entered last is done. Cost: O(1).
+    pub(crate) fn leave_copy(&mut self) {
+        self.open.pop().expect("a copied literal is open");
     }
 
     /// Record `scope` as the row of `function`. Amortized O(1).
@@ -259,9 +222,9 @@ impl Log {
         }
     }
 
-    /// The home of `var`. Cost: O(1), one read of `places`.
+    /// The home of `var`. Cost: O(1), one read of `homes`.
     pub(crate) fn home(&self, var: VarId) -> ScopeId {
-        ScopeId(self.places[var.index()].home)
+        ScopeId(self.homes[var.index()])
     }
 
     /// The free list of a closed scope: sorted by `Ident`'s order (stamp,
@@ -270,157 +233,130 @@ impl Log {
     /// Cost: O(1): a slice of `free` between the row's bounds; nothing is
     /// copied.
     pub(crate) fn free(&self, scope: ScopeId) -> &[FreeRef] {
-        let row = self.rows[scope.0 as usize];
-        &self.free[row.free_start as usize..(row.free_start + row.free_len) as usize]
+        let start = self.rows[scope.0 as usize].free_start as usize;
+        let end = self.rows.get(scope.0 as usize + 1).map_or(self.free.len(), |row| row.free_start as usize);
+        &self.free[start..end]
     }
 
-    /// One `seen` entry per import of the unit so far, before a close or
-    /// an adoption joins one: the imports are few and grow while the unit
-    /// is lowered, so the column is sized to the module list when it is
-    /// short, not per reference. Cost: O(1) when the column covers every
-    /// import; otherwise one write per import new since the last call, and
-    /// `seen_import` may reallocate.
-    fn size_imports(&mut self, bir: &Bir) {
-        let imports = bir.pools.j_modules.len();
-        if self.seen_import.len() < imports {
-            self.seen_import.resize(imports, ScopeId::NONE.0);
+    /// `settle` on the log taken out of `bir` (see `settle`).
+    fn settle<B: Js>(&mut self, js: &B, bir: &Bir, idents: &[crate::ident::Ident]) {
+        let scope = bir.js_scope.as_ref().expect("lowering scope");
+        // A unit without a function has no free list.
+        if self.rows.len() == 1 {
+            return;
         }
-    }
-
-    /// Put `entry` in the run of the open scope `row` unless that scope put
-    /// it there before (`size_imports` first). O(1); no step.
-    fn join(&mut self, row: u32, entry: FreeRef) {
-        let seen = match (entry.as_var(), entry.as_import()) {
-            (Some(var), _) => &mut self.places[var.index()].seen,
-            (None, Some(import)) => &mut self.seen_import[import.index()],
-            (None, None) => unreachable!("a free entry is a variable or an import"),
-        };
-        if *seen != row {
-            *seen = row;
-            self.run.push(entry);
+        // One entry per variable and per import at most; the rows of the
+        // entries get the same room, an estimate a unit whose functions
+        // capture more outgrows.
+        let bound = scope.site_heads.len() + scope.import_heads.len();
+        self.entries.clear();
+        self.entries.reserve_exact(bound);
+        self.free_rows.clear();
+        self.free_rows.reserve(bound);
+        self.seen.clear();
+        self.seen.resize(self.rows.len(), u32::MAX);
+        for row in &mut self.rows {
+            row.flags &= !ScopeRow::FIRST_READ;
         }
-    }
-
-    /// `close` on the log taken out of `bir` (see `close`). Cost:
-    /// `size_imports`; one write per parameter (its home); one step per
-    /// own site of the scope (`read_sites`, with `unprinted` per live site
-    /// in a unit that preserves JSX); one step per closed child and one per free entry of
-    /// a child whose literal is still there; one step per entry of the run;
-    /// O(R log R) `ident_order` comparisons, one step each, to sort the R
-    /// entries kept, and one `ident_of` per kept entry. No node is read:
-    /// a site holds what it names, and `eta` was read from the body's list
-    /// before the literal took it (`eta_shape`). Pushes at most R entries
-    /// on `free` and one `Child`, and `set_scope` may grow `of_function`:
-    /// these pools allocate when they grow; the run is truncated back to
-    /// its start.
-    fn close<B: Js>(&mut self, js: &B, bir: &Bir, idents: &[crate::ident::Ident], function: FuncId, eta: bool) -> ScopeId {
-        let open = self.open.pop().expect("a function scope is open");
-        let row = open.row;
-        self.size_imports(bir);
-        // 1. The parameters are bound here.
-        let header = bir.function(function);
-        for i in 0..header.params.len() {
-            self.places[bir.function_parameter(function, i).index()].home = row;
+        for var in 0..scope.site_heads.len() {
+            let entry = FreeRef::var(VarId(index(var)));
+            self.climb(js, bir, entry, scope.site_heads[var], self.homes[var]);
         }
-        // 2. This scope's own sites: those outside its closed children.
-        let sites = &bir.js_scope.as_ref().expect("lowering scope").sites;
-        let end = index(sites.len());
-        let mut at = open.sites;
-        let children = open.children as usize;
-        let mut child = children;
-        while let Some(&Child { start, end: stop, row: closed }) = self.children.get(child) {
-            self.steps += 1;
-            self.read_sites(js, bir, row, at, start);
-            at = stop;
-            child += 1;
-            // A child whose literal is still there gives its free entries
-            // (naming.rs `analyze_expr`, `ExprKind::Fun`:
-            // `used.extend(free[f])`); one that was released since its
-            // close (a closure in a statement the lowering dropped) gives
-            // nothing, as its sites give nothing.
-            let literal = self.rows[closed as usize];
-            if bir.func_owners.get(literal.function.index()).copied().flatten().is_none() {
-                continue;
-            }
-            for i in literal.free_start..literal.free_start + literal.free_len {
-                self.steps += 1;
-                self.join(row, self.free[i as usize]);
-            }
+        for (import, &head) in scope.import_heads.iter().enumerate() {
+            self.climb(js, bir, FreeRef::import(ImportId(index(import))), head, ScopeId::PROGRAM.0);
         }
-        self.read_sites(js, bir, row, at, end);
-        // 3. The free entries of the run, compacted in place.
-        let first = (!header.params.is_empty()).then(|| FreeRef::var(bir.function_parameter(function, 0)));
-        let mut flags = ScopeRow::CLOSED;
-        let start = open.run as usize;
-        let mut kept = start;
-        for i in start..self.run.len() {
-            self.steps += 1;
-            let entry = self.run[i];
-            if Some(entry) == first {
-                flags |= ScopeRow::FIRST_READ;
-            }
-            if entry.as_var().is_none_or(|var| self.home(var) != ScopeId(row)) {
-                self.run[kept] = entry;
-                kept += 1;
-            }
-        }
-        self.run.truncate(kept);
-        // 4. Sorted by `Ident`'s order, written without duplicates.
+        let mut entries = std::mem::take(&mut self.entries);
         let mut comparisons = 0;
-        self.run[start..].sort_unstable_by(|&a, &b| {
+        entries.sort_unstable_by(|a, b| {
             comparisons += 1;
-            ident_order(bir, idents, a, b)
+            ident_order(bir, idents, a.entry, b.entry)
         });
         self.steps += comparisons;
-        // Two entries of one identifier are one entry: two imports of one
-        // module identifier (a module the source reads and the runtime
-        // module of that name), or two variables the lowering made for one
-        // JavaScript name. The pass keeps a set of identifiers.
-        let free_start = index(self.free.len());
+        // The rows of each entry in `Ident`'s order, so each list is
+        // sorted as it is filled. Two entries of one identifier are one:
+        // two imports of one module identifier (a module the source reads
+        // and the runtime module of that name), two variables the lowering
+        // made for one JavaScript name, or a variable and its copy. The
+        // pass keeps a set of identifiers. First the length of each list,
+        // then where it starts, then the entries.
+        self.seen.fill(u32::MAX);
+        for row in &mut self.rows {
+            row.free_start = 0;
+        }
         let mut last = None;
-        for &entry in &self.run[start..kept] {
+        let mut group = 0;
+        for (at, &Entry { entry, start, end }) in entries.iter().enumerate() {
             let ident = ident_of(bir, idents, entry);
-            let repeated = index(self.free.len()) != free_start
-                && match (ident, last) {
-                    (Some(ident), Some(last)) => ident == last,
-                    _ => self.free.last() == Some(&entry),
-                };
-            if !repeated {
-                self.free.push(entry);
+            if at == 0 || ident.is_none() || ident != last {
+                group = index(at);
             }
             last = ident;
+            for place in start..end {
+                let row = self.free_rows[place as usize];
+                if self.seen[row as usize] == group {
+                    self.free_rows[place as usize] = u32::MAX;
+                    continue;
+                }
+                self.seen[row as usize] = group;
+                self.rows[row as usize].free_start += 1;
+            }
         }
-        self.run.truncate(start);
-        let free_len = index(self.free.len()) - free_start;
-        assert!(bir.func_owners[function.index()].is_some(), "close after the function literal is built");
-        if eta {
-            flags |= ScopeRow::ETA;
+        let mut start = 0;
+        for (row, next) in self.rows.iter_mut().zip(&mut self.seen) {
+            let len = std::mem::replace(&mut row.free_start, start);
+            *next = start;
+            start += len;
         }
-        self.rows[row as usize] = ScopeRow { function, free_start, free_len, flags };
-        let scope = ScopeId(row);
-        self.set_scope(function, scope);
-        // 5. A child of the enclosing open scope.
-        self.children.truncate(children);
-        if !self.open.is_empty() {
-            self.children.push(Child { start: open.sites, end, row });
+        self.free.clear();
+        self.free.resize(start as usize, FreeRef(u32::MAX));
+        for &Entry { entry, start, end } in &entries {
+            for &row in &self.free_rows[start as usize..end as usize] {
+                if row != u32::MAX {
+                    let next = &mut self.seen[row as usize];
+                    self.free[*next as usize] = entry;
+                    *next += 1;
+                }
+            }
         }
-        scope
+        self.entries = entries;
     }
 
-    /// Step 2 of `close` over the sites `[from, to)`: one step each, and
-    /// `unprinted` for each live one in a unit that preserves JSX. A site
-    /// holds what it names (`Site::entry`): no node is read.
-    fn read_sites<B: Js>(&mut self, js: &B, bir: &Bir, row: u32, from: u32, to: u32) {
+    /// The rows `entry` is free in: from the row of each live site of the
+    /// chain `head` out to `home`, stopping at a row the entry was already
+    /// put in. Cost: one step per site and one per row the entry is put in,
+    /// and `unprinted` per live site in a unit that preserves JSX.
+    fn climb<B: Js>(&mut self, js: &B, bir: &Bir, entry: FreeRef, mut head: u32, home: u32) {
         let sites = &bir.js_scope.as_ref().expect("lowering scope").sites;
-        for site in &sites[from as usize..to as usize] {
+        let start = index(self.free_rows.len());
+        let mut read = false;
+        while head != 0 {
             self.steps += 1;
-            if site.node == NodeId(u32::MAX) {
+            let site = sites[head as usize - 1];
+            head = site.next;
+            if site.node == NodeId(u32::MAX) || (self.jsx_preserve && self.unprinted(js, bir, site.node.0)) {
                 continue;
             }
-            if self.jsx_preserve && self.unprinted(js, bir, site.node.0) {
-                continue;
+            read = true;
+            let mut row = site.row;
+            while row != home && row != ScopeId::PROGRAM.0 && self.seen[row as usize] != entry.0 {
+                self.steps += 1;
+                self.seen[row as usize] = entry.0;
+                self.free_rows.push(row);
+                row = self.rows[row as usize].parent;
             }
-            self.join(row, site.entry);
+        }
+        let end = index(self.free_rows.len());
+        if end != start {
+            self.entries.push(Entry { entry, start, end });
+        }
+        if read
+            && let Some(var) = entry.as_var()
+            && let Some(row) = self.rows.get_mut(home as usize)
+            && row.flags & ScopeRow::CLOSED != 0
+            && !bir.function(row.function).params.is_empty()
+            && bir.function_parameter(row.function, 0) == var
+        {
+            row.flags |= ScopeRow::FIRST_READ;
         }
     }
 
@@ -461,40 +397,6 @@ impl Log {
         }
     }
 
-    /// `adopt` on the log taken out of `bir` (see `adopt`). Cost:
-    /// `size_imports`; one step per node of `e` and below it
-    /// (`Js::references`), where a function literal is not entered but
-    /// costs one step per entry of its free list; `unprinted` per
-    /// reference in a unit that preserves JSX. The walk's stack is the
-    /// implementation's and `run` takes at most one push per entry joined;
-    /// both allocate only when they grow.
-    fn adopt<B: Js>(&mut self, js: &mut B, bir: &mut Pools, e: &B::E) {
-        let row = self.open.last().expect("adopt inside an open function scope").row;
-        self.size_imports(bir);
-        let read = js.references(bir, e, |js, bir, found| match found {
-            Found::Var { var, id } => {
-                if !(self.jsx_preserve && self.unprinted(js, bir, id)) {
-                    self.join(row, FreeRef::var(var));
-                }
-            }
-            Found::Module { module, id } => {
-                if !(self.jsx_preserve && self.unprinted(js, bir, id)) {
-                    self.join(row, FreeRef::import(module));
-                }
-            }
-            Found::Function(header) => {
-                let scope = self.scope(header).expect("an adopted function literal is closed");
-                let literal = self.rows[scope.0 as usize];
-                assert!(literal.flags & ScopeRow::CLOSED != 0, "an adopted function literal is closed");
-                for i in literal.free_start..literal.free_start + literal.free_len {
-                    self.steps += 1;
-                    self.join(row, self.free[i as usize]);
-                }
-            }
-        });
-        self.steps += read as usize;
-        self.adopted_nodes += read as usize;
-    }
 }
 
 /// `Ident`'s order of two free entries (`Ident::cmp`: stamp, then name,
@@ -535,49 +437,56 @@ fn index(len: usize) -> u32 {
 /// A function's scope opens: call it where the lowering starts the body of
 /// a function literal (`State::enter`, `View::Fun`), and where it starts
 /// building a function of its own (`call.rs`, `ffi_args.rs`, `import.rs`),
-/// before the first node of the body is built. Pushes the scope's row and
-/// its entry on the open stack. Cost: two pushes; no step.
+/// before the first node of the body is built. Pushes the scope's row, whose
+/// parent is the innermost open one, and its entry on the open stack. Cost:
+/// two pushes; no step.
 pub(crate) fn open(bir: &mut Bir) -> ScopeId {
-    let scope = bir.js_scope.as_mut().expect("lowering scope");
-    let sites = index(scope.sites.len());
-    let log = &mut scope.names;
+    let log = &mut bir.js_scope.as_mut().expect("lowering scope").names;
     let row = index(log.rows.len());
-    log.rows.push(ScopeRow { function: FuncId(u32::MAX), free_start: 0, free_len: 0, flags: 0 });
-    log.open.push(Open { row, sites, run: index(log.run.len()), children: index(log.children.len()) });
+    let parent = log.innermost();
+    log.rows.push(ScopeRow { function: FuncId(u32::MAX), free_start: 0, parent, flags: 0 });
+    log.open.push(row);
     ScopeId(row)
 }
 
 /// The innermost open scope closes: call it once the `JFun` with header
 /// `function` is built (after `loop_function_body` and after the header
 /// without the unit parameter was allocated), so that the function's
-/// parameters, body and node are the printed ones.
+/// parameters are the printed ones: they get this row as their home. Cost:
+/// one write per parameter and two for the row; `of_function` may grow.
+pub(crate) fn close(bir: &mut Pools, function: FuncId) -> ScopeId {
+    assert!(bir.func_owners[function.index()].is_some(), "close after the function literal is built");
+    let mut scope = bir.js_scope.take().expect("lowering scope");
+    let log = &mut scope.names;
+    let row = log.open.pop().expect("a function scope is open");
+    for i in 0..bir.function(function).params.len() {
+        log.homes[bir.function_parameter(function, i).index()] = row;
+    }
+    let info = &mut log.rows[row as usize];
+    (info.function, info.flags) = (function, ScopeRow::CLOSED);
+    log.set_scope(function, ScopeId(row));
+    bir.js_scope = Some(scope);
+    ScopeId(row)
+}
+
+/// The free lists of the unit, when its lists are final and before
+/// `replay`: which variables and imports each function reads from outside
+/// (naming.rs `analyze_expr`, `ExprKind::Fun`), sorted by `Ident`'s order,
+/// one entry per identifier, and whether it reads its first parameter
+/// (`ScopeRow::FIRST_READ`).
 ///
-/// 1. The parameters of `function` get this row as their home.
-/// 2. The sites recorded since the scope opened, outside the ranges of its
-///    closed direct children, are read once each: a live site (its node is
-///    not released) whose variable this scope did not see yet joins the run.
-///    Each closed direct child whose literal is still live gives the
-///    entries of its free list to the run (naming.rs `analyze_expr`,
-///    `ExprKind::Fun`: `used.extend(free[f])`); a child released since its
-///    close gives nothing.
-/// 3. Each entry of the run whose home is not this row is free. The first
-///    parameter in the run sets `FIRST_READ`.
-/// 4. The free entries are sorted by `Ident`'s order and written, one per
-///    identifier, as the row's run of `Log::free`; `ETA` is `eta`, read
-///    from the body's list before the literal took it (`eta_shape`).
-/// 5. This scope's site range and row join the enclosing open scope's
-///    children.
-///
-/// Cost: one step per site of step 2, one per closed direct child and per
-/// free entry of a live one, one per entry of the run, one per comparison
-/// of the sort; nothing is allocated once the vectors have their capacity. A
-/// site is read at one close only, so the sites cost one step each over the
-/// whole unit, whatever the nesting.
-pub(crate) fn close<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Ident], function: FuncId, eta: bool) -> ScopeId {
+/// Each live site climbs from the row it was recorded in to the home of its
+/// variable, and stops at a row the variable was already put in. Cost: one
+/// step per site, one per row an entry is put in (a free entry, repeated
+/// only for two variables of one identifier), O(E log E) `ident_order`
+/// comparisons, one step each, for the E entries that are free somewhere;
+/// one read per variable, per import and per row. No node is read but the
+/// owners of `Log::unprinted`. Nothing is allocated once the tables have
+/// held a unit of this size. A second call gives the same lists.
+pub(crate) fn settle<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Ident]) {
     let mut log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
-    let scope = log.close(js, bir, idents, function, eta);
+    log.settle(js, bir, idents);
     bir.js_scope.as_mut().expect("lowering scope").names = log;
-    scope
 }
 
 /// An expression that was built before the innermost open scope opened
@@ -585,33 +494,30 @@ pub(crate) fn close<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Iden
 /// between `open` and `close` (the eta-expansion of a partial application,
 /// `apply_with_arity`: the callee and each remaining argument; the dispatch
 /// function of an external's argument, `external_dispatch`: the argument).
-/// Its references were recorded as sites before the scope opened, between
-/// the sites of statements that stay outside, so no site range describes
-/// them (THREE_TREES 11.4, "T5 part B as redesigned", G10).
+/// Its references and function literals were recorded in the scope around,
+/// so each gets the innermost scope as its row or its parent (THREE_TREES
+/// 11.4, "T5 part B as redesigned", G10).
 ///
-/// Reads the references below `e` once (`Js::references`): a variable
-/// joins the open scope's run unless that scope saw the variable; a module
-/// reference joins it as an import in the same way; a function literal is
-/// not entered: the free entries of its closed row join the run (a literal
-/// without a closed row is a bug of the caller: asserts). The enclosing
-/// scope needs nothing: it read the moved references as its own sites,
-/// and takes this scope's free entries at its own close, as it takes those
-/// of any function.
-///
-/// This is one of two places where an expression is read for a reference.
-/// The second is the JSX rule (`Log::unprinted`, in a unit that preserves
-/// JSX only): from a reference up by key through member nodes to a JSX
-/// node, then `jsx::printed_form` reads the element's property keys from
-/// the pools, to decide whether the reference is printed; one step per
-/// member above the reference and one per property key. Cost of `adopt`:
-/// one step per node of `e` and below it outside function literals, one
-/// per function literal and one per free entry of each; `adopted_nodes`
-/// grows by the nodes read. Nothing is allocated once the implementation's
-/// work stack has its capacity. Asserts that a function scope is open.
+/// Cost: one step per node of `e` and below it outside function literals
+/// (`Js::references`; a literal is not entered); `adopted_nodes` grows by
+/// the nodes read. Nothing is allocated once the implementation's work
+/// stack has its capacity. Asserts that a function scope is open, and that
+/// every literal has a closed row.
 pub(crate) fn adopt<B: Js>(js: &mut B, bir: &mut Pools, e: &B::E) {
-    let mut log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
-    log.adopt(js, bir, e);
-    bir.js_scope.as_mut().expect("lowering scope").names = log;
+    let mut scope = bir.js_scope.take().expect("lowering scope");
+    let row = *scope.names.open.last().expect("adopt inside an open function scope");
+    let read = js.references(bir, e, |_, bir, found| match found {
+        Found::Var { id, .. } | Found::Module { id, .. } => scope.sites[bir.site_of(id) as usize].row = row,
+        Found::Function(header) => {
+            let literal = scope.names.scope(header).expect("an adopted function literal is closed");
+            let literal = &mut scope.names.rows[literal.0 as usize];
+            assert!(literal.flags & ScopeRow::CLOSED != 0, "an adopted function literal is closed");
+            literal.parent = row;
+        }
+    });
+    scope.names.steps += read as usize;
+    scope.names.adopted_nodes += read as usize;
+    bir.js_scope = Some(scope);
 }
 
 /// Whether JSX can name the tag `tag` of an element about to be built, in
@@ -640,10 +546,10 @@ pub(crate) fn jsx_tag_named<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ide
 /// the body `body` (`emit::walk::eta_target`): not a method, not `async`,
 /// no directive, and the body is one `return callee(arguments)` with a
 /// variable or module member as callee and exactly the parameters as
-/// arguments, in order. Read from the list in flight, before
-/// `JsStmt::function` takes it: the literal's node is never read. Cost:
+/// arguments, in order. Read where the replay opens the body, so after the
+/// splice: the literal's node is never read. Cost:
 /// one step per parameter; the body is not read beyond its one statement.
-pub(crate) fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool {
+fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool {
     use crate::js_ir::{CallArity, CallKind};
     let attributes = bir.function_attributes(header);
     if bir.function(header).flags & crate::bir::FuncHeader::METHOD != 0 || attributes.async_ || attributes.directive.is_some() {
@@ -798,19 +704,26 @@ impl<B: JsStmt> Storage<B> {
     /// binder per row and one name per slot). Cost: one step per row (the
     /// longest free list); no step per node, variable or entry.
     pub(crate) fn reserve(&mut self, bir: &Bir) {
+        // The staging stack was sized for the seal (`reserve_seal`).
         let log = &bir.js_scope.as_ref().expect("lowering scope").names;
         let (rows, imports) = (log.rows.len(), bir.pools.j_modules.len());
-        let longest = log.rows.iter().map(|row| row.free_len as usize).max().unwrap_or(0);
+        let longest = (0..rows).map(|row| log.free(ScopeId(row as u32)).len()).max().unwrap_or(0);
         let scratch = &mut self.scratch;
-        scratch.staged.reserve_exact(bir.nodes.len().saturating_sub(scratch.staged.len()));
-        let seal = &mut self.seal;
-        seal.pending.reserve_exact(bir.nodes.len().saturating_sub(seal.pending.len()));
-        seal.literals.reserve_exact((rows - 1).saturating_sub(seal.literals.len()));
         scratch.literals.reserve_exact((rows - 1).saturating_sub(scratch.literals.len()));
         scratch.reservation.reserve_exact((longest + 1).saturating_sub(scratch.reservation.len()));
         self.imports.reserve_exact(imports.saturating_sub(self.imports.len()));
         let slots = bir.vars.len() + imports;
         self.tables.size(slots, log.free.len() + rows + slots, rows);
+    }
+
+    /// Size the storage of the seal, before `seal::run`: one staged and one
+    /// pending statement per node, one literal per row. Cost: O(1).
+    pub(crate) fn reserve_seal(&mut self, bir: &Bir) {
+        let rows = bir.js_scope.as_ref().expect("lowering scope").names.rows.len();
+        let (staged, seal) = (&mut self.scratch.staged, &mut self.seal);
+        staged.reserve_exact(bir.nodes.len().saturating_sub(staged.len()));
+        seal.pending.reserve_exact(bir.nodes.len().saturating_sub(seal.pending.len()));
+        seal.literals.reserve_exact((rows - 1).saturating_sub(seal.literals.len()));
     }
 
     /// What the seal did in the last unit. Cost: O(1), a copy of 88
@@ -969,6 +882,7 @@ pub(crate) fn replay<B: JsStmt>(
         want,
         unfound,
         quiet: 0,
+        eta_parameters: 0,
         done: Replayed::default(),
     };
     for &import in program.imports {
@@ -996,24 +910,9 @@ pub(crate) fn replay<B: JsStmt>(
                 unnamed += 1;
             }
         }
-        // The parameters of the functions the printer eta-reduces, read
-        // from the rows: one read per row and per such parameter, no node.
-        for (row, info) in log.rows.iter().enumerate().skip(1) {
-            if info.flags & ScopeRow::CLOSED == 0 || log.scope(info.function) != Some(ScopeId(row as u32)) {
-                continue;
-            }
-            if replay.bir.func_owners.get(info.function.index()).copied().flatten().is_none() || !replay.eta(*info) {
-                continue;
-            }
-            for i in 0..replay.bir.function(info.function).params.len() {
-                let param = replay.bir.function_parameter(info.function, i);
-                let referenced = scope.uses.get(param.index()).is_some_and(|uses| uses.remaining > 0);
-                if referenced && replay.printed.names[param.index()].is_none() && replay.subject(param).is_some_and(|s| s.stamp != 0) {
-                    unnamed -= 1;
-                }
-            }
-        }
     }
+    // The parameters of the functions the printer eta-reduces have no name.
+    unnamed -= replay.eta_parameters;
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
     let scope = bir.js_scope.as_mut().expect("lowering scope");
@@ -1051,6 +950,9 @@ struct Replay<'a, 'b, B: JsStmt> {
     /// The open `QUIET` frames: not zero below a literal the names do not
     /// enter.
     quiet: u32,
+    /// Parameters with a live reference of the functions the printer
+    /// eta-reduces.
+    eta_parameters: usize,
     done: Replayed,
 }
 
@@ -1328,14 +1230,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
     }
 
-    /// Whether the printer eta-reduces the function of `row`: it had the
-    /// shape at its close and is no method now (a function made a method
-    /// after its close keeps `ETA`; `walk::eta_target` refuses a method).
-    /// Cost: O(1), two flag reads.
-    fn eta(&self, row: ScopeRow) -> bool {
-        row.flags & ScopeRow::ETA != 0 && self.bir.function(row.function).flags & crate::bir::FuncHeader::METHOD == 0
-    }
-
     /// Whether the value of the declaration `statement` is a function
     /// literal with a closed row. Cost: O(1), the value's header, one
     /// `Log::scope` read and one flag test.
@@ -1380,7 +1274,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             && self.js.value_of(self.bir, statement).and_then(|value| self.js.function_of(self.bir, value)) == Some(header)
             && self.declaration(statement) == Declaration::Binding)
             .then(|| self.js.binder(self.bir, statement).expect("a declaration binds"));
-        let eta = self.eta(info);
+        let list = self.js.literal_body(self.bir, header);
+        let eta = eta_shape(&*self.js, self.bir, header, list);
         if eta && let Some(binder) = binder {
             self.name(binder);
         }
@@ -1409,6 +1304,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.tables.enter(&self.scratch.reservation);
         if eta {
             self.tables.leave();
+            let scope = self.bir.js_scope.as_ref().expect("lowering scope");
+            for i in 0..self.bir.function(header).params.len() {
+                let param = self.bir.function_parameter(header, i);
+                let referenced = scope.uses.get(param.index()).is_some_and(|uses| uses.remaining > 0);
+                self.eta_parameters += usize::from(referenced && self.subject(param).is_some_and(|s| s.stamp != 0));
+            }
+            self.js.set_literal_body(self.bir, header, list);
             return self.unnamed_literal(header);
         }
         let function = self.bir.function(info.function);
@@ -1419,7 +1321,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             self.name(self.bir.function_parameter(info.function, i));
         }
-        let list = self.js.literal_body(self.bir, header);
         self.open(list, row);
         if self.globals.active {
             self.enter_function(header, list);
@@ -1568,8 +1469,7 @@ mod tests {
             self.rows.reserve(self.rows.len());
             self.free.reserve(self.free.len());
             self.of_function.reserve(self.of_function.len());
-            self.places.reserve(self.places.len());
-            self.seen_import.reserve(self.seen_import.len());
+            self.homes.reserve(self.homes.len());
         }
     }
 
@@ -1578,9 +1478,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ScopeId>(), 4);
         assert_eq!(std::mem::size_of::<FreeRef>(), 4);
         assert_eq!(std::mem::size_of::<ScopeRow>(), 16);
-        assert_eq!(std::mem::size_of::<Open>(), 16);
-        assert_eq!(std::mem::size_of::<Child>(), 12);
-        assert_eq!(std::mem::size_of::<Place>(), 8);
+        assert_eq!(std::mem::size_of::<Entry>(), 12);
         assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 16);
         assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
@@ -1603,8 +1501,8 @@ mod tests {
     fn default_storage_is_empty() {
         let log = Log::default();
         assert!(log.rows.is_empty() && log.free.is_empty() && log.of_function.is_empty());
-        assert!(log.places.is_empty() && log.seen_import.is_empty());
-        assert!(log.open.is_empty() && log.run.is_empty() && log.children.is_empty());
+        assert!(log.homes.is_empty() && log.seen.is_empty());
+        assert!(log.open.is_empty() && log.entries.is_empty() && log.free_rows.is_empty());
         assert_eq!((log.steps, log.adopted_nodes), (0, 0));
         let scratch: Scratch<Rows> = Scratch::default();
         assert!(scratch.literals.is_empty() && scratch.staged.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
@@ -1622,8 +1520,6 @@ mod tests {
         log.variable();
         log.bind(VarId(2));
         assert_eq!(log.home(VarId(2)), ScopeId::PROGRAM);
-        // A function of the source arena has no row to copy.
-        assert_eq!(log.copied(FuncId(0), FuncId(1)), None);
         assert_eq!(log.steps, 0);
     }
 
@@ -1633,6 +1529,20 @@ mod tests {
     use crate::ident::{Ident, IdentFlags};
     use crate::lambda::LamLoc;
     use crate::lambda::lam_compat::LetKind;
+
+    /// The free lists, then the replay, as `State::finish` runs them.
+    fn replay(
+        js: &mut Rows,
+        bir: &mut Pools,
+        root: &mut crate::bir::j::rows_stmt::S,
+        idents: &[Ident],
+        program: &Program<'_>,
+        storage: (&mut Tables, &mut Scratch<Rows>),
+        printed: &mut Printed,
+    ) -> Replayed {
+        settle(js, bir, idents);
+        super::replay(js, bir, root, idents, program, storage, printed)
+    }
 
     /// A lowering arena under construction and its identifier table. The
     /// arena's hooks feed the log (`Log::variable`, `bind`, `copied`; the
@@ -1689,22 +1599,19 @@ mod tests {
         }
         /// The literal over `statements`, closed.
         fn function(&mut self, header: FuncId, statements: &[NodeId]) -> (NodeId, ScopeId) {
-            // The eta shape is read from the body as a list in flight, as
-            // the lowering reads it before the literal takes the list.
-            let rows = Rows::default();
-            let list = self.b.lists.push(statements);
-            let eta = eta_shape(&rows, &self.b, header, list);
             let body = self.block(statements);
             let function = self.b.new_node(View::JFun { body, header }, 0);
-            (function, close(&rows, &mut self.b, &self.idents, header, eta))
+            (function, close(&mut self.b, header))
         }
         fn log(&self) -> &Log {
             &self.b.js_scope.as_ref().unwrap().names
         }
-        fn free(&self, scope: ScopeId) -> Vec<FreeRef> {
+        fn free(&mut self, scope: ScopeId) -> Vec<FreeRef> {
+            settle(&Rows::default(), &mut self.b, &self.idents);
             self.log().free(scope).to_vec()
         }
-        fn flags(&self, scope: ScopeId) -> u32 {
+        fn flags(&mut self, scope: ScopeId) -> u32 {
+            settle(&Rows::default(), &mut self.b, &self.idents);
             self.log().rows[scope.0 as usize].flags
         }
         /// The names of the unit whose top-level statements are
@@ -1968,8 +1875,7 @@ mod tests {
         }));
         let call = u.b.new_node(View::JCall { callee, args: &[argument], info }, 0);
         let result = u.ret(call);
-        let (function, scope) = u.function(header, &[result]);
-        assert!(u.flags(scope) & ScopeRow::ETA != 0);
+        let (function, _) = u.function(header, &[result]);
         let declare_f = u.declare(f, function);
         let (names, _) = u.agrees(&[declare_g, declare_f], &[], &[], &[f]);
         assert_eq!((name(&names, g), name(&names, f), name(&names, p)), (Some("g"), Some("f"), None));
@@ -2097,11 +2003,11 @@ mod tests {
     fn a_function_nested_in_a_function_captures_a_local_of_the_outer_one() {
         // Gap 1 (a). The sites of `g` are read at `g`'s close, whatever the
         // enclosing function saw before.
-        let (u, _, [f, g], [v, inner]) = nested(true);
+        let (mut u, _, [f, g], [v, inner]) = nested(true);
         assert_eq!(u.free(g), [FreeRef::var(v)]);
         assert_eq!(u.free(f), []);
         assert_eq!((u.log().home(v), u.log().home(inner)), (f, g));
-        let (u, _, [f, g], _) = nested(false);
+        let (mut u, _, [f, g], _) = nested(false);
         // `p` is a parameter of `f`: free in `g`, bound in `f`.
         assert_eq!(u.free(g), [FreeRef::var(VarId(1))]);
         assert_eq!(u.free(f), []);
@@ -2109,16 +2015,22 @@ mod tests {
 
     #[test]
     fn a_function_that_returns_no_call_is_closed_and_not_eta() {
-        let (u, _, [f, g], _) = nested(true);
+        let (mut u, _, [f, g], _) = nested(true);
         for scope in [f, g] {
-            assert_eq!(u.flags(scope) & (ScopeRow::CLOSED | ScopeRow::ETA), ScopeRow::CLOSED);
+            assert_eq!(u.flags(scope) & ScopeRow::CLOSED, ScopeRow::CLOSED);
+            let header = u.log().rows[scope.0 as usize].function;
+            let mut rows = Rows::default();
+            let body = rows.literal_body(&mut u.b, header);
+            assert!(!eta_shape(&rows, &u.b, header, body));
+            rows.set_literal_body(&mut u.b, header, body);
         }
     }
 
     #[test]
     fn the_free_lists_of_a_unit_are_listed_by_row() {
         // `f` (nothing free), then `g` (`v`).
-        let (u, _, _, [v, _]) = nested(true);
+        let (mut u, _, _, [v, _]) = nested(true);
+        settle(&Rows::default(), &mut u.b, &u.idents);
         let lists = free_lists(&u.b, &u.idents);
         assert_eq!(lists.idents, [u.idents[v.index()]]);
         assert_eq!(lists.ends, [0, 1]);
@@ -2161,7 +2073,7 @@ mod tests {
     fn a_recursive_inner_function_is_free_in_itself_and_bound_where_it_is_declared() {
         // Gap 1 (b): the home of `g` is written when its declaration is,
         // after `g`'s own scope closed, and belongs to `f` alone.
-        let (u, _, [f, g_scope], [g, top]) = recursive();
+        let (mut u, _, [f, g_scope], [g, top]) = recursive();
         assert_eq!(u.free(g_scope), [FreeRef::var(g)]);
         assert_eq!(u.free(f), []);
         assert_eq!((u.log().home(g), u.log().home(top)), (f, ScopeId::PROGRAM));
@@ -2419,9 +2331,9 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_function_gets_a_row_that_shares_the_free_list_of_its_source() {
+    fn a_copied_function_gets_a_row_with_the_free_list_of_its_source() {
         // (c): `copy_j` copies a closed literal. The copy's header is new;
-        // its row shares the run and is marked, and the source's row stays.
+        // its row has the entries of the source's, whose row stays.
         let mut u = Unit::new();
         let x = u.local("x");
         let header = u.header(None, 0);
@@ -2430,23 +2342,23 @@ mod tests {
         let body = u.ret(body);
         let (function, scope) = u.function(header, &[body]);
         let rows = u.log().rows.len();
+        assert_eq!(u.free(scope), [FreeRef::var(x)]);
         let copy = crate::bir::j::logic::copy_j(&mut u.b, function);
         let View::JFun { header: copied, .. } = u.b.view(copy) else { unreachable!() };
         assert_ne!(copied, header);
         let copy_scope = u.log().scope(copied).expect("the copy has a row");
         assert_eq!(u.log().rows.len(), rows + 1);
         assert_eq!(u.free(copy_scope), [FreeRef::var(x)]);
-        assert_eq!(u.flags(copy_scope) & ScopeRow::COPY, ScopeRow::COPY);
-        assert_eq!(u.flags(scope) & ScopeRow::COPY, 0);
-        let (source, copied) = (u.log().rows[scope.0 as usize], u.log().rows[copy_scope.0 as usize]);
-        assert_eq!((source.free_start, source.free_len), (copied.free_start, copied.free_len));
+        assert_eq!(u.free(scope), [FreeRef::var(x)]);
+        // The program is around both.
+        assert_eq!([scope, copy_scope].map(|scope| u.log().rows[scope.0 as usize].parent), [0, 0]);
     }
 
     #[test]
     fn a_function_copied_into_an_open_scope_keeps_its_parameters_out_of_the_free_list() {
-        // The open scope reads the sites of a copy made inside it as its
-        // own: the copy's reference to an outer variable is free in the
-        // open scope, its reference to its own (fresh) parameter is not.
+        // The copy's reference to an outer variable is free in the copy
+        // and in the open scope; its (fresh) parameter is at home in the
+        // copy and free in neither.
         let mut u = Unit::new();
         let x = u.local("x");
         let p = u.local("p");
@@ -2464,7 +2376,10 @@ mod tests {
         assert_ne!(parameter, p);
         let result = u.ret(copy);
         let (_, outer_scope) = u.function(outer, &[result]);
-        assert_eq!(u.log().home(parameter), outer_scope);
+        let copy_scope = u.log().scope(copied).expect("the copy has a row");
+        assert_eq!(u.log().home(parameter), copy_scope);
+        assert_eq!(u.log().rows[copy_scope.0 as usize].parent, outer_scope.0);
+        assert_eq!(u.free(copy_scope), [FreeRef::var(x)]);
         assert_eq!(u.free(outer_scope), [FreeRef::var(x)]);
     }
 
@@ -2678,6 +2593,7 @@ mod tests {
             locals.push(u.local("v"));
         }
         let mut inner: Option<NodeId> = None;
+        let (mut scopes, mut first) = (Vec::with_capacity(depth), 0);
         for level in (0..depth).rev() {
             let null = u.b.new_node(View::JNull, 0);
             let mut statements = vec![u.declare(locals[level], null)];
@@ -2687,18 +2603,24 @@ mod tests {
             let value = match inner { Some(function) => function, None => u.read(&[x]) };
             statements.push(u.ret(value));
             let (function, scope) = u.function(headers[level], &statements);
-            assert_eq!(u.free(scope), [FreeRef::var(x)]);
+            scopes.push(scope);
             inner = Some(function);
         }
-        u.log().steps
+        for scope in [scopes[0], scopes[depth / 2], scopes[depth - 1]] {
+            // `free` settles again: only the first run is counted.
+            let steps = u.log().steps;
+            assert_eq!(u.free(scope), [FreeRef::var(x)]);
+            if steps == 0 {
+                first = u.log().steps;
+            }
+        }
+        first
     }
 
     #[test]
-    fn ten_thousand_nested_functions_read_each_site_at_one_close() {
-        // A site inside a closed function is skipped with that function's
-        // range: one step per child, not one per site of the child. So the
-        // cost per function does not depend on the depth below it, and a
-        // function's own sites cost one step each.
+    fn ten_thousand_nested_functions_read_each_site_once() {
+        // One step per site, wherever it stands, and one per row `x` is
+        // free in: the cost per function does not depend on the depth.
         let (small, large) = (steps_of_nesting(5_000, 1), steps_of_nesting(10_000, 1));
         assert!(large <= 2 * small + 8, "{small} -> {large}");
         assert!(large <= 10_000 * 8, "{large}");
@@ -2734,7 +2656,7 @@ mod tests {
     fn an_expression_built_before_the_scope_opened_is_adopted() {
         // G10: the sites of `[param]` are before the scope's range; without
         // `adopt` the expansion's free list is empty.
-        let (u, _, [outer, inner], [outer_param, fresh]) = partial_application();
+        let (mut u, _, [outer, inner], [outer_param, fresh]) = partial_application();
         assert_eq!(u.free(inner), [FreeRef::var(outer_param)]);
         assert_eq!(u.free(outer), []);
         assert_eq!((u.log().home(outer_param), u.log().home(fresh)), (outer, inner));
@@ -2788,13 +2710,13 @@ mod tests {
     }
 
     #[test]
-    fn an_adopted_function_literal_gives_its_free_entries_and_is_not_entered() {
-        let (u, _, [outer, literal, inner], [v, _], cost) = adopted_literal();
+    fn an_adopted_function_literal_moves_into_the_scope_and_is_not_entered() {
+        let (mut u, _, [outer, literal, inner], [v, _], cost) = adopted_literal();
         assert_eq!(u.free(literal), [FreeRef::var(v)]);
         assert_eq!(u.free(inner), [FreeRef::var(v)]);
         assert_eq!(u.free(outer), []);
-        // The literal and its one free entry; its body is not read.
-        assert_eq!(cost, [2, 1]);
+        // The literal; its body is not read.
+        assert_eq!(cost, [1, 1]);
     }
 
     #[test]
@@ -2959,7 +2881,12 @@ mod tests {
         let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
+        let lists = u.b.lists.storage_shape().0;
         let first = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
+        // A replay writes each list again into the pool, which keeps the
+        // old ones: room for what the first one wrote.
+        let growth = u.b.lists.storage_shape().0 - lists;
+        u.b.lists.reserve_test_growth(growth);
         let allocations = allocation_counter::measure(|| {
             let second = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);
             assert_eq!(second, first);
@@ -3300,10 +3227,9 @@ mod tests {
     fn a_function_literal_in_a_branch_the_seal_drops_is_not_entered() {
         // `function F() { c ? (() => [y]) : f(); }`: F3 keeps the branch
         // with an effect and drops the literal. The flatten pass drops it
-        // too, and the text is the pass's. The literal's row was closed
-        // while the unit was built, so `y` stays in the free list of `F`
-        // (three entries where the pass, on the flattened program, finds
-        // `c` and `f`): `F` reserves a name its body no longer reads.
+        // too, and the text is the pass's. The free list of `F` had `y`
+        // while the literal was there; the lists are settled after the
+        // seal, so `F` reserves `c` and `f` only.
         let mut u = Unit::new();
         let (y, c, f, big) = (u.local("y"), u.local("c"), u.local("f"), u.local("F"));
         let (dy, dc, df) = (u.declare_read(y, &[]), u.declare_read(c, &[]), u.declare_read(f, &[]));
@@ -3325,10 +3251,10 @@ mod tests {
         assert_eq!(did(sealed), (6, [0, 0, 1, 0, 0, 0, 0], 0, 0));
         // The counter check mode reports for the form.
         assert_eq!(sealed.seal_dropped_literals, 1);
-        // One row read (that of `F`), its three free entries and its
+        // One row read (that of `F`), its two free entries and its
         // binder reserved; the row of the dropped literal is never read,
         // and no reference is left unnamed.
-        assert_eq!((replayed.scopes, replayed.reserved, replayed.unnamed_references), (1, 4, 0));
+        assert_eq!((replayed.scopes, replayed.reserved, replayed.unnamed_references), (1, 3, 0));
     }
 
     #[test]

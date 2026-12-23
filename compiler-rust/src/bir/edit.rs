@@ -1489,20 +1489,6 @@ impl Bir {
                     let new = FuncId(index(self.vars.funcs.len()));
                     self.func_owners.push(None);
                     self.vars.funcs.push(FuncHeader { params, ..old });
-                    if self.js_scope.is_some() {
-                        // The copy's parameters are bound where the copy is
-                        // made, as its other binders are (`bind`): no scope
-                        // closes over a copy, so the open scope reads the
-                        // copy's sites as its own.
-                        let params: SmallVec<[VarId; 4]> =
-                            (0..old.params.len()).map(|i| self.function_parameter(new, i)).collect();
-                        if let Some(scope) = &mut self.js_scope {
-                            scope.names.copied(header, new);
-                            for var in params {
-                                scope.names.bind(var);
-                            }
-                        }
-                    }
                     funcs.insert(header, new);
                 }
                 View::Catch { header, .. } => {
@@ -1569,7 +1555,55 @@ impl Bir {
         }
         let result = nodes[&root];
         self.capture_moved(result);
+        if self.js_scope.is_some() && !funcs.touched.is_empty() {
+            self.scope_copy(result, stack);
+        }
         result
+    }
+
+    /// The scope rows of the function literals in the copy `root`, just
+    /// made, in the naming log of the lowering: each gets a row, and what
+    /// is bound or referenced below it is recorded there (`allocate` and
+    /// `bind` recorded all of it in the innermost open scope: a copy opens
+    /// none). One step per node of the copy; `stack` has the capacity the
+    /// copy's own walk gave it, plus one entry per nested literal.
+    fn scope_copy(&mut self, root: NodeId, stack: &mut Vec<NodeId>) {
+        /// The literal entered last is done.
+        const LEAVE: NodeId = NodeId(u32::MAX);
+        let mut scope = self.js_scope.take().expect("lowering scope");
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            if id == LEAVE {
+                scope.names.leave_copy();
+                continue;
+            }
+            scope.names.steps += 1;
+            match self.view(id) {
+                View::JFun { header, .. } => {
+                    scope.names.enter_copy(header);
+                    stack.push(LEAVE);
+                }
+                View::Var { .. } | View::JQualified { .. } => {
+                    scope.sites[self.site_of(id.0) as usize].row = scope.names.innermost();
+                }
+                _ => {}
+            }
+            let run = self.binder_run(id);
+            for slot in 0..run.len() {
+                if let Some(var) = run.at(self, slot) {
+                    scope.names.bind(var);
+                }
+            }
+            let view = self.view(id);
+            stack.extend((0..view.child_count()).map(|i| view.child_at(i)));
+        }
+        self.js_scope = Some(scope);
+    }
+
+    /// The site of the reference with the id `id`. O(1).
+    pub(crate) fn site_of(&self, id: u32) -> u32 {
+        self.nodes[id as usize].site()
     }
 }
 

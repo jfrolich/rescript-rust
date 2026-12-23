@@ -89,11 +89,9 @@ pub(crate) struct Sealed {
     /// ([`Pending::group`]).
     pub seal_groups: usize,
     /// Function literals released during the walk: those of a branch
-    /// without effect that F3 dropped, and the literals inside them. The
-    /// rows around such a literal keep its free entries, so the replay
-    /// reserves names the sealed program does not read (THREE_TREES 11.4,
-    /// "T6u: the seal", decision 12). Counted by [`run`] from the arena's
-    /// table of literals, before and after its walk.
+    /// without effect that F3 dropped, and the literals inside them.
+    /// Counted by [`run`] from the arena's table of literals, before and
+    /// after its walk.
     pub seal_dropped_literals: usize,
 }
 

@@ -12,26 +12,24 @@ pub(crate) struct Uses {
 }
 
 /// The position fact of one reference (THREE_TREES 11.4, "T4a as built"):
-/// its node, the next site of the same variable and what it names. 12
-/// bytes. The statement the
+/// its node, the next site of the same variable or import and the function
+/// it stands in. 12 bytes. The statement the
 /// reference is in and its parent are read from the node when the top level
 /// is complete (`lower::export`). A reference to an imported module has a
-/// site too (THREE_TREES 11.4, "T5 part B as built"): the naming log reads
-/// the sites of a function scope at its close, and a release clears the
-/// site of a module reference as it clears a variable's.
+/// site too (THREE_TREES 11.4, "T5 part B as built"): the naming log climbs
+/// from the sites to the free lists (`names::settle`), and a release clears
+/// the site of a module reference as it clears a variable's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Site {
     /// The `Var` or `JQualified` node, or `NodeId(u32::MAX)` once it was
     /// released.
     pub(crate) node: NodeId,
-    /// The site of the same variable recorded before this one, plus one;
-    /// zero ends the chain. Zero for a module reference: no chain is kept
-    /// per import (nothing reads the references of one import).
+    /// The site of the same variable or import recorded before this one,
+    /// plus one; zero ends the chain.
     pub(crate) next: u32,
-    /// What the reference names: its variable or its imported module. The
-    /// close of a function scope reads it beside `node` (`names.rs`,
-    /// `read_sites`) and reads no node.
-    pub(crate) entry: super::names::FreeRef,
+    /// The scope row of the function the reference was built in
+    /// (`names::Log::innermost`), or was moved into (`names::adopt`).
+    pub(crate) row: u32,
 }
 
 /// What the close of a run reads about one variable besides its counts
@@ -97,6 +95,9 @@ pub(crate) struct Scope {
     pub(crate) sites: Vec<Site>,
     /// The last site of each variable plus one, zero for none. Dense by VarId.
     pub(crate) site_heads: Vec<u32>,
+    /// The same per imported module. Dense by ImportId, grown where a
+    /// module is first referenced.
+    pub(crate) import_heads: Vec<u32>,
     /// Dense by VarId.
     pub(crate) facts: Vec<VarFacts>,
     /// One per declaration of every copied run, last slot first within a run.
@@ -183,18 +184,25 @@ impl Scope {
     /// site's index, which the node keeps. Cost: one push and two writes.
     pub(crate) fn site(&mut self, var: VarId, node: NodeId) -> u32 {
         let index = u32::try_from(self.sites.len()).expect("site capacity");
+        let row = self.names.innermost();
         let head = &mut self.site_heads[var.index()];
-        self.sites.push(Site { node, next: *head, entry: super::names::FreeRef::var(var) });
+        self.sites.push(Site { node, next: *head, row });
         *head = index + 1;
         index
     }
 
     /// Record the reference `node` to the imported module `module` where it
     /// is built. Returns the site's index, which the node keeps. Cost: one
-    /// push.
+    /// push and two writes, amortized over the unit's imports.
     pub(crate) fn import_site(&mut self, module: crate::bir::ImportId, node: NodeId) -> u32 {
         let index = u32::try_from(self.sites.len()).expect("site capacity");
-        self.sites.push(Site { node, next: 0, entry: super::names::FreeRef::import(module) });
+        if self.import_heads.len() <= module.index() {
+            self.import_heads.resize(module.index() + 1, 0);
+        }
+        let row = self.names.innermost();
+        let head = &mut self.import_heads[module.index()];
+        self.sites.push(Site { node, next: *head, row });
+        *head = index + 1;
         index
     }
 

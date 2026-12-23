@@ -8090,7 +8090,7 @@ binder of the lowering is a variable of its own, so an inner binder never is
 the parameter.
 
 **Free lists** are computed after C and not where a function closes. A site
-keeps the function it was recorded in (`Site::row`, 16 bytes with it), and a
+keeps the function it was recorded in (`Site::row`, still 12 bytes), and a
 function the one around it. A spliced body has the function of its call as its
 own. For each variable, its live sites climb from their function to the home of
 the variable and stop at a function the variable was already seen in: one step
