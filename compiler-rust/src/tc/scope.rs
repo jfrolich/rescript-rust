@@ -425,6 +425,18 @@ pub enum WarningKind {
     UnusedOpen,
 }
 
+/// One use of a type of a recursive group while a declaration of that
+/// group was being translated: 8 bytes, a list by `next` from
+/// `Scopes::uses_of`. (R5a-3)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GroupUse {
+    /// The binder of the type used.
+    pub used: u32,
+    /// The use recorded before it for the same declaration, or [`NONE`].
+    pub next: u32,
+}
+
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
 
@@ -477,6 +489,22 @@ pub struct Scopes {
     /// The warnings raised so far, in order.
     pub warnings: Vec<Warning>,
 
+    /// The recursive group whose declarations are being translated: its
+    /// first binder, or [`NONE`]. (R5a-3)
+    pub group: u32,
+    /// `current_slot` (compiler/ml/typedecl.ml:1528): the binder of the
+    /// declaration of `group` being translated. (R5a-3)
+    pub declaring: u32,
+    /// The uses inside recursive groups that wait for their declaration to
+    /// be used ([`Scopes::mark_type`]). (R5a-3)
+    pub group_uses: Vec<GroupUse>,
+    /// By [`Binder`]: the newest row of `group_uses` recorded while the
+    /// declaration of the binder was translated, or [`NONE`]; a binder
+    /// beyond the end has none. (R5a-3)
+    pub uses_of: Vec<u32>,
+    /// Scratch of [`Scopes::mark_type`]. Empty between calls. (R5a-3)
+    pub marking: Vec<u32>,
+
     /// Units read by this unit, in the order first read.
     pub read_units: Vec<u32>,
     /// By unit index: `READ` or `READ_WEAK` bits of this unit's reads.
@@ -496,6 +524,8 @@ impl Scopes {
     pub fn new() -> Scopes {
         Scopes {
             current: NONE,
+            group: NONE,
+            declaring: NONE,
             ..Scopes::default()
         }
     }
@@ -638,6 +668,11 @@ impl Scopes {
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
         self.warnings.clear();
+        self.group = NONE;
+        self.declaring = NONE;
+        self.group_uses.clear();
+        self.uses_of.clear();
+        self.marking.clear();
         for &unit in &self.read_units {
             self.unit_read[unit as usize] = 0;
         }
@@ -1100,7 +1135,7 @@ mod tests {
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
             TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
             ShadowNote => 8, Resolved => 4, Found => 8, UnitSlot => 16,
-            Warning => 16, WarningKind => 1, Frozen => 28,
+            Warning => 16, WarningKind => 1, Frozen => 28, GroupUse => 8,
         );
         // What the walk passes down or stores per node.
         assert!(std::mem::size_of::<Found>() <= 16);
