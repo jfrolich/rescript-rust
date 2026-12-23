@@ -326,7 +326,8 @@ impl<'a, 'r> Walk<'a, 'r> {
                     return Err(Unsupported("source map: verbatim raw JavaScript"));
                 }
                 let info = a.raw(id);
-                self.b.raw(&info.code, 0, info.is_stmt)
+                let variable = self.variables.add("", false);
+                self.b.raw(&info.code, 0, info.is_stmt, variable)
             }
             ExprKind::Jsx(id) => self.jsx(id, level)?,
             ExprKind::TemplateLiteral(segment) => {

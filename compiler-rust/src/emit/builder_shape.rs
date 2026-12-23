@@ -849,12 +849,13 @@ impl<'a> Builder<'a> {
     /// around `values`. The segments are not read for their value, which
     /// `oxc_codegen` does not ask for. O(bytes of the segments).
     fn quasi<'s>(
-        &self,
+        &mut self,
         segments: impl ExactSizeIterator<Item = &'s str>,
         values: ArenaVec<'a, Expression<'a>>,
     ) -> TemplateLiteral<'a> {
         let mut quasis = ArenaVec::with_capacity_in(segments.len(), &self.ast);
         for (index, segment) in segments.enumerate() {
+            self.keep_verbatim(segment);
             let raw = literal::arena_string(segment, self.ast.allocator()).into();
             let value = TemplateElementValue { raw, cooked: None };
             quasis.push(TemplateElement::new(
@@ -962,6 +963,8 @@ impl<'a> Builder<'a> {
     pub fn json(&mut self, text: &str, info: u32) -> Result<J<'a>, Unsupported> {
         let allocator = self.ast.allocator();
         let source = literal::arena_string(text, allocator);
+        // The spelling of a regular expression.
+        self.keep_verbatim(text);
         let expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
             .parse_expression()
             .map_err(|_| Unsupported("invalid JSON expression"))?;

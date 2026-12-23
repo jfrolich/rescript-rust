@@ -1113,7 +1113,6 @@ impl<'a, 'r> Build<'a, 'r> {
         write!(&mut token, "{}$", pieces.len()).expect("arena string write");
         let token = token.into_str();
         pieces.push(super::raw::Piece {
-            token,
             text: literal::arena_raw(&info.code, self.b.allocator()),
             before,
             after,

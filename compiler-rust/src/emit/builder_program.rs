@@ -74,20 +74,22 @@ pub(crate) enum Arrow<'a> {
     Value(J<'a>),
 }
 
-/// One piece of raw JavaScript. 56 bytes a piece in `Builder::raws`.
+/// One piece of raw JavaScript. 48 bytes a piece in `Builder::raws`.
 pub(super) struct Raw<'a> {
-    /// The identifier the text pass replaces ([`raw::Piece`]).
-    token: &'a str,
     text: &'a str,
     /// The comment before a literal: what is printed of it as a statement.
     comment: Option<&'a str>,
     /// The lowering's id of the text.
     id: u32,
+    /// The variable whose name is the hole the text goes into.
+    pub(super) variable: u32,
     class: RawClass,
     /// Where the piece stands: an operand unless [`Builder::exp`] or
     /// [`Builder::write_arrow`] said otherwise.
     place: RawContext,
 }
+
+const BELL: u8 = 7;
 
 /// Whether a loop reads its bound on each turn, because it is a number or a
 /// name (OCaml `js_dump.ml:1387`, `ForRange`). O(1).
@@ -549,7 +551,10 @@ impl<'a> Builder<'a> {
         self.steps += items.len() as u64;
         let parameters = FormalParameters::new(SPAN, FormalParameterKind::FormalParameter, items, None, &self.ast);
         let (directives, statements) = match directive {
-            Some(text) => literal::directive(text, &self.ast)?,
+            Some(text) => {
+                self.keep_verbatim(text);
+                literal::directive(text, &self.ast)?
+            }
             None => (ArenaVec::new_in(&self.ast), ArenaVec::new_in(&self.ast)),
         };
         self.adopt_literal(header, body);
@@ -671,31 +676,45 @@ impl<'a> Builder<'a> {
 /// Raw JavaScript, imported values and spans.
 impl<'a> Builder<'a> {
     /// The raw JavaScript `text`, `id` its id in the lowering; `statement`
-    /// says it is a statement. The node is an identifier the text pass
-    /// replaces ([`raw::Piece`]): it starts with a character that is in no
-    /// name and that `oxc_codegen` escapes in a string. Its text is printed
-    /// as it is, without indentation of its own (`js_dump.ml:654`,
-    /// `Raw_js_code`), and its parentheses are chosen by where it stands. One
-    /// step, the bytes of the text and one parse of it
-    /// (`walk::raw_class`).
-    pub fn raw(&mut self, text: &str, id: u32, statement: bool) -> J<'a> {
-        use std::fmt::Write;
+    /// says it is a statement. The node is a reference to `variable`, which
+    /// the caller makes for it alone: the name of that variable is the hole
+    /// the text pass fills, and [`Builder::print`] chooses it, as every name
+    /// is chosen when the unit is printed. The text is printed as it is,
+    /// without indentation of its own (`js_dump.ml:654`, `Raw_js_code`), and
+    /// its parentheses are chosen by where it stands. One step, the bytes of
+    /// the text and one parse of it (`walk::raw_class`).
+    pub fn raw(&mut self, text: &str, id: u32, statement: bool, variable: u32) -> J<'a> {
         let allocator = self.ast.allocator();
         let (class, comment) = walk::raw_class(text, statement);
         let index = self.raws.len() as u32;
-        self.text.clear();
-        write!(self.text, "{}{index}$", raw::MARK).expect("writing a String cannot fail");
-        let token = allocator.alloc_str(&self.text);
         self.raws.push(Raw {
-            token,
             text: literal::arena_raw(text, allocator),
             comment: comment.map(|comment| literal::arena_raw(&comment, allocator)),
             id,
+            variable,
             class,
             place: RawContext::Expression,
         });
-        let expr = Expression::new_identifier(SPAN, token, &self.ast);
+        let expr = Expression::Identifier(ArenaBox::new_in(self.occurrence(variable), &self.ast));
         self.attach(expr, Row { flags: 0, kind: Kind::Raw, aux: u8::from(statement), payload: index })
+    }
+
+    /// `text` is printed as it is written, escapes and all (a template, a
+    /// directive, a regular expression), so it must not hold the start of a
+    /// hole ([`Builder::hole`]). O(length), one search for a byte.
+    pub(super) fn keep_verbatim(&mut self, text: &str) {
+        if text.as_bytes().contains(&BELL) {
+            let runs = text.as_bytes().split(|byte| *byte != BELL).map(<[u8]>::len);
+            self.bells = self.bells.max(runs.max().unwrap_or(0) as u32);
+        }
+    }
+
+    /// The start of every hole of the unit: the bell, which is in no name and
+    /// which `oxc_codegen` escapes in a string (it does not escape every
+    /// control character), once more in a row than any text has it that is
+    /// printed as it is written.
+    pub(super) fn hole(&self) -> String {
+        char::from(BELL).to_string().repeat(self.bells as usize + 1)
     }
 
     /// Say where the raw JavaScript of the row `row` stands; nothing for
@@ -742,7 +761,7 @@ impl<'a> Builder<'a> {
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        Some(wrapping.map(|(before, after, remove_semicolon)| raw::Piece { token: raw.token, text, before, after, remove_semicolon }))
+        Some(wrapping.map(|(before, after, remove_semicolon)| raw::Piece { text, before, after, remove_semicolon }))
     }
 
     /// The imported module `variable`, or its value `member`, `import` the

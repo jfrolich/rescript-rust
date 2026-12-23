@@ -11,7 +11,13 @@ use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
 use oxc_semantic::{Reference, Scoping};
 use oxc_span::{SPAN, SourceType};
-use oxc_syntax::{node::NodeId, operator::AssignmentOperator, reference::ReferenceFlags, symbol::SymbolFlags};
+use oxc_syntax::{
+    node::NodeId,
+    operator::AssignmentOperator,
+    reference::ReferenceFlags,
+    symbol::{SymbolFlags, SymbolId},
+};
+use std::fmt::Write;
 
 /// One module the file imports.
 pub(crate) struct Import<'f> {
@@ -162,7 +168,10 @@ impl<'a> Builder<'a> {
 
     /// The text of the file of `body`, whose statements are in print form,
     /// with the name of each variable by its index, and its source map when
-    /// `source_map` gives the spans the nodes were located with. `Err` for a
+    /// `source_map` gives the spans the nodes were located with. A name is
+    /// empty for a variable that is not printed, which a debug build asserts,
+    /// and for the variable of raw JavaScript, whose name is chosen here: a
+    /// hole, by [`Builder::hole`]. `Err` for a
     /// range loop whose first value cannot be written, for raw JavaScript that
     /// stands where it cannot, and for raw JavaScript in a file with a source
     /// map, whose columns it would move. O(size of the unit).
@@ -188,10 +197,20 @@ impl<'a> Builder<'a> {
         if let Some((_, spans)) = source_map {
             program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
         }
+        let mark = self.hole();
+        // A debug build prints a variable without a name as a hole of none.
+        let unnamed = format!("{mark}$");
+        let mut scoping = Self::scoping(names.map(|name| if cfg!(debug_assertions) && name.is_empty() { &unnamed } else { name }));
+        for (index, raw) in self.raws.iter().enumerate() {
+            self.text.clear();
+            write!(self.text, "{mark}{index}$").expect("writing a String cannot fail");
+            scoping.set_symbol_name(SymbolId::from_usize(raw.variable as usize), self.text.as_str().into());
+        }
         let mut seen = vec![false; self.raws.len()];
         // A piece that is not seen was dropped with what it stood in.
-        write(&program, Some(Self::scoping(names)), text, tail, source_map, |code, text| {
-            raw::fill(code, raw::MARK, |index| self.piece(index), &mut seen, text, None)
+        write(&program, Some(scoping), text, tail, source_map, |code, text| {
+            debug_assert!(!code.contains(&unnamed), "a variable without a name is printed");
+            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, None)
         })
     }
 }

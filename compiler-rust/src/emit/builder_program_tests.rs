@@ -68,12 +68,18 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
         }
         V::Undefined => b.undefined(false),
         V::Unit => b.undefined(true),
-        V::Raw => b.raw("a + b", 0, false),
+        V::Raw => raw(b, "a + b", false),
         V::Some => {
             let inner = b.reference(1, 0);
             b.optional(inner, true)
         }
     }
+}
+
+/// Raw JavaScript with a variable of its own.
+fn raw<'a>(b: &mut Builder<'a>, code: &str, statement: bool) -> J<'a> {
+    let variable = 50 + b.raws.len() as u32;
+    b.raw(code, 0, statement, variable)
 }
 
 /// The variable a substitution replaces.
@@ -560,7 +566,7 @@ fn a_rest_declaration_binds_its_fields() {
 fn a_value_taken_out_of_its_statement_is_an_operand() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let raw = b.raw("a + b", 3, false);
+    let raw = b.raw("a + b", 3, false, 50);
     assert_eq!(b.raw_id(raw.row), 3);
     let statement = b.exp(raw);
     let value = b.take_value(statement);
@@ -596,7 +602,7 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
     let allocator = Allocator::default();
     let build = |code: &str, statement: bool, place: u8| {
         let mut b = Builder::new(&allocator);
-        let raw = b.raw(code, 0, statement);
+        let raw = raw(&mut b, code, statement);
         let statement = match place {
             0 => b.exp(raw),
             1 => {
@@ -623,15 +629,70 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
     assert_eq!(printed("// c", true, 0), "// c");
     assert_eq!(build("x()", true, 2).0, Err(Unsupported("raw statement in expression position")));
     assert_eq!(build("// c", true, 1).0, Err(Unsupported("raw statement in expression position")));
-    // Dropped: the hole is not in the text, and that is no error.
+}
+
+/// A hole is told from every text that is printed as it is written, in a
+/// template, a tagged template, a directive and a regular expression, when the
+/// piece of that number is placed and when it was dropped, and from the strings
+/// and the raw JavaScript that hold the same characters. (The builder first
+/// used one bell always, and printed a dropped piece inside a template.)
+#[test]
+fn the_hole_of_raw_javascript_is_in_no_other_text() {
+    let allocator = Allocator::default();
+    for bells in ["\u{7}", "\u{7}\u{7}\u{7}", "\u{7}a\u{7}\u{7}"] {
+        for tail in ["", "0$", "1$", "$"] {
+            for dropped in [false, true] {
+                let held = format!("x{bells}{tail}y");
+                let mut b = Builder::new(&allocator);
+                let mark = b.hole();
+                let mut values = vec![raw(&mut b, "first()", false)];
+                if dropped {
+                    values.clear();
+                }
+                let from = b.mark();
+                let template = b.template(std::iter::once(held.as_str()), from, 0).unwrap();
+                values.push(template);
+                let (tag, from) = (b.reference(1, 0), b.mark());
+                values.push(b.tagged(tag, std::iter::once(held.as_str()), from, 0).unwrap());
+                values.push(b.json(&format!("/{held}/"), 0).unwrap());
+                values.push(b.string(&held, 0));
+                let code = format!("`{held}`");
+                values.push(raw(&mut b, &code, false));
+                let directive = format!("'{held}'");
+                let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY).unwrap();
+                b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
+                values.push(literal);
+                assert!(b.hole().len() > mark.len());
+                let from = b.mark();
+                values.into_iter().for_each(|value| b.push(value));
+                let array = b.array(from, 0);
+                let statement = b.declare(5, 0, Some(array));
+                let printed = text(&mut b, statement).unwrap();
+                let first = if dropped { "" } else { "  (first()),\n" };
+                let string = held.replace('\u{7}', "\\x07");
+                let expected = format!(
+                    "let v5 = [\n{first}  `{held}`,\n  v1`{held}`,\n  /{held}/,\n  \"{string}\",\n  (`{held}`),\n  () => {{\n    \"{held}\";\n  }}\n];"
+                );
+                assert_eq!(printed, expected);
+                b.clear();
+                assert_eq!(b.hole(), mark, "a new unit starts with one bell");
+            }
+        }
+    }
+}
+
+/// A variable that is printed has a name; one that is not needs none.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "a variable without a name is printed"))]
+fn a_variable_without_a_name_is_not_printed() {
+    let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    b.raw("x()", 0, true);
-    let hole = format!("{}0$", super::super::raw::MARK);
-    let kept = b.raw(&format!("\"{hole}\""), 0, false);
-    let string = b.string(&hole, 0);
-    let sum = b.str_append(kept, string);
-    let statement = b.declare(5, 0, Some(sum));
-    assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = \"{hole}\" + \"\\x070$\";"));
+    let value = b.reference(1, 0);
+    let statement = b.exp(value);
+    let mark = b.stage_mark();
+    b.stage(statement);
+    let list = b.list(mark);
+    let _ = b.print(list, &File::default(), ["", ""].into_iter(), None);
 }
 
 /// Raw JavaScript moves the columns after it, which a source map is not told:
@@ -811,7 +872,7 @@ fn an_imported_value_is_a_leaf() {
 #[test]
 fn sizes() {
     assert_eq!(std::mem::size_of::<Element>(), 12);
-    assert_eq!(std::mem::size_of::<Raw<'_>>(), 56);
+    assert_eq!(std::mem::size_of::<Raw<'_>>(), 48);
     assert_eq!(std::mem::size_of::<RawContext>(), 1);
     assert_eq!(std::mem::size_of::<Scalar<'_>>(), 24);
     assert_eq!(std::mem::size_of::<Bound<'_>>(), 32);

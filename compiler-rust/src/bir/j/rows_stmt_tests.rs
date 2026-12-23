@@ -1683,7 +1683,7 @@ mod replay {
                 expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, 0), r.qualified(&mut u.b, ImportId(0), id)));
             }
             for statement in [false, true] {
-                expressions.push((b.raw("a + b", 0, statement), r.raw(&mut u.b, text_id, statement)));
+                expressions.push((b.raw("a + b", 0, statement, 99), r.raw(&mut u.b, text_id, statement)));
             }
             let header = u.b.function_header(VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
             let body = empty_list(&mut r, &mut u.b);

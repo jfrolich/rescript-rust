@@ -5,17 +5,8 @@ use std::ops::Range;
 
 pub(super) const PREFIX: &str = "__rescript_raw$";
 
-/// The start of a hole of the builder, made before the names of the unit are
-/// known: the bell, which is in no name and which codegen escapes in a string
-/// (it does not escape every control character). A template holds its text as
-/// it was written: a bell, the digits of a hole and `$` in one are a second
-/// place for the hole, which [`fill`] refuses.
-#[cfg(test)]
-pub(super) const MARK: &str = "\u{7}";
-
 #[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
-    pub token: &'a str,
     pub text: &'a str,
     pub before: &'static str,
     pub after: &'static str,
@@ -87,7 +78,9 @@ pub(super) fn fill<'p>(
             .map_err(|_| collision)?;
         let piece = piece(id).ok_or(collision)??;
         let mut end = digits_end + 1;
-        if seen[id] || &code[start..end] != piece.token {
+        // A hole is written without leading zeros.
+        let padded = digits_end - digits_start > 1 && code.as_bytes()[digits_start] == b'0';
+        if seen[id] || padded {
             return Err(collision);
         }
         seen[id] = true;
@@ -125,7 +118,6 @@ mod tests {
     #[test]
     fn substitution_never_scans_inserted_prefixes() {
         let pieces = [Piece {
-            token: "__rescript_raw$0$",
             text: "/* __rescript_raw$0$ */ x(  1 )",
             before: "(",
             after: ")",
@@ -149,7 +141,6 @@ mod tests {
     #[test]
     fn missing_duplicate_and_invalid_holes_are_rejected() {
         let pieces = [Piece {
-            token: "__rescript_raw$0$",
             text: "x",
             before: "",
             after: "",
@@ -159,6 +150,7 @@ mod tests {
             "missing;",
             "__rescript_raw$0$; __rescript_raw$0$;",
             "__rescript_raw$9$;",
+            "__rescript_raw$00$;",
             "__rescript_raw$not_a_hole",
         ] {
             assert_eq!(
