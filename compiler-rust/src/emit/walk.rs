@@ -210,28 +210,12 @@ pub(super) fn block_supported(
     tag: &crate::lambda::TagInfo,
 ) -> Result<(), Unsupported> {
     use crate::lambda::TagInfo;
-    let runtime = match tag {
-        TagInfo::Constructor(c) if c.name != "::" => Some(&*c.runtime),
-        TagInfo::RecordInlined(r) if r.fields.len() == elements.len() => match &*r.runtime {
-            crate::types::VariantBlock::Tagged(t) => Some(t),
-            crate::types::VariantBlock::Untagged { .. } => None,
-        },
+    match tag {
         TagInfo::PolyVar(_) if elements.is_empty() => {
-            return Err(Unsupported("block literal: empty polymorphic variant"));
+            Err(Unsupported("block literal: empty polymorphic variant"))
         }
-        _ => None,
-    };
-    if let Some(t) = runtime
-        && let crate::types::VariantLiteralTag::Float(s) = &t.tag.literal
-    {
-        block_float_tag(s)?;
+        _ => Ok(()),
     }
-    Ok(())
-}
-
-pub(super) fn block_float_tag(s: &str) -> Result<f64, Unsupported> {
-    s.parse::<f64>()
-        .map_err(|_| Unsupported("block literal: float tag"))
 }
 
 /// Children in legacy print order, with their original field indices.

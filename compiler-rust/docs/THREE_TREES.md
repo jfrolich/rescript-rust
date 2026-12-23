@@ -8234,9 +8234,6 @@ the legacy printer in each; the tests hold both texts.
   quotes off (`js_dump_property.ml`, `property_key`) and writes the plain
   key. `Build`'s `Object` compares after and writes the computed one.
 - A `[Symbol.for("name")]` key: `Build` gives the file up.
-- `1e400`: `Build::number` writes `Infinity`; `Builder::number` did too.
-- A float tag with a separator, `@as(1_000.5)`: `Build` gives the file up;
-  the builder writes `1000.5`, as OCaml does.
 
 One text is not the legacy printer's: it writes the source of a record
 rest at level 0 (`js_dump.ml:592`), so `(a, b)` becomes two arguments and

@@ -1474,7 +1474,8 @@ impl<'r> JsPrinter<'r> {
             // js_exp_make.ml `tag_type`: `String s -> str s`.
             SwitchCaseTag::String(value) => self.print_string(value),
             SwitchCaseTag::Int(value) => self.write(&value.to_string()),
-            SwitchCaseTag::Float(value) => self.write(value),
+            // `Float f -> float f`: a constant, spelled as every other.
+            SwitchCaseTag::Float(value) => self.write(&normalize_float_literal_for_js(value)),
             // js_exp_make.ml `literal_tag`: `Bigint_utils.parse_bigint`,
             // printed as `Bigint_utils.to_string`.
             SwitchCaseTag::BigInt(value) => {
