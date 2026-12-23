@@ -1,0 +1,1 @@
+- Print the comments that lead a CommonJS file before `'use strict'`, as the OCaml compiler does.
