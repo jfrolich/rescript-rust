@@ -448,130 +448,6 @@ fn the_variable_a_declaration_aliases_is_read_through_its_id() {
     }
 }
 
-/// `return value` as the one statement of a list in flight, `value` a row
-/// built on the arena.
-fn returning(r: &mut Rows, u: &mut Unit, value: NodeId) -> crate::bir::ListId {
-    let statement = r.return_(&mut u.b, Rows::from_node(value));
-    r.list(&mut u.b, 1, std::iter::once(statement))
-}
-
-/// A call of `callee` without an argument, as a row.
-fn call_of(u: &mut Unit, callee: VarId) -> NodeId {
-    let info = u.b.js_info(JsPayload::Call(Default::default()));
-    let callee = u.b.new_node(View::Var { var: callee }, 0);
-    u.b.new_node(View::JCall { callee, args: &[], info }, 0)
-}
-
-/// The calls `JsStmt::return_calls` gives for `value`, and the nodes it
-/// read.
-fn calls(r: &mut Rows, u: &mut Unit, value: NodeId, last: bool) -> (Vec<(VarId, u32)>, u32) {
-    let list = returning(r, u, value);
-    let mut found = Vec::new();
-    let before = r.steps();
-    let read = r.return_calls(&mut u.b, list, 0, last, |_, var, call| found.push((var, call)));
-    assert_eq!(r.steps(), before, "a reader counts no step");
-    assert!(r.work.is_empty());
-    (found, read)
-}
-
-#[test]
-fn the_calls_a_return_ends_in_are_read_through_conditionals_and_sequences() {
-    let mut u = unit();
-    let (f, x) = (u.f, u.x);
-    let mut r = Rows::default();
-    // `return f()`: a site only when the `return` ends its list.
-    let call = call_of(&mut u, f);
-    assert_eq!(calls(&mut r, &mut u, call, true), (vec![(u.f, call.0)], 1));
-    let call = call_of(&mut u, f);
-    assert_eq!(calls(&mut r, &mut u, call, false), (vec![], 1));
-    // `return (x, f())`: the last operand, as its sequence.
-    let (first, second) = (u.b.new_node(View::Var { var: u.x }, 0), call_of(&mut u, f));
-    let value = u.b.new_node(View::JSeq { first, second }, 0);
-    assert_eq!(calls(&mut r, &mut u, value, true), (vec![(u.f, second.0)], 2));
-    let (first, second) = (u.b.new_node(View::Var { var: u.x }, 0), call_of(&mut u, f));
-    let value = u.b.new_node(View::JSeq { first, second }, 0);
-    assert_eq!(calls(&mut r, &mut u, value, false), (vec![], 2));
-    // `return x ? f() : (x, x())`: both branches whatever `last` is, the
-    // then-branch first; the test is not read.
-    for last in [true, false] {
-        let condition = call_of(&mut u, x);
-        let then_ = call_of(&mut u, f);
-        let (first, second) = (call_of(&mut u, f), call_of(&mut u, x));
-        let else_ = u.b.new_node(View::JSeq { first, second }, 0);
-        let value = u.b.new_node(View::JCond { condition, then_, else_ }, 0);
-        assert_eq!(calls(&mut r, &mut u, value, last), (vec![(u.f, then_.0), (u.x, second.0)], 4));
-    }
-    // A call of something that is no variable, and a value that is no
-    // call, give nothing.
-    let callee = call_of(&mut u, f);
-    let info = u.b.js_info(JsPayload::Call(Default::default()));
-    let value = u.b.new_node(View::JCall { callee, args: &[], info }, 0);
-    assert_eq!(calls(&mut r, &mut u, value, true), (vec![], 1));
-    let value = u.b.new_node(View::Var { var: u.x }, 0);
-    assert_eq!(calls(&mut r, &mut u, value, true), (vec![], 1));
-}
-
-/// `x ? (x ? ... f() ... : x()) : x()`, the conditionals nested `depth`
-/// deep in their then-branches.
-fn nested_conditionals(u: &mut Unit, depth: u32) -> NodeId {
-    let (f, x) = (u.f, u.x);
-    let mut value = call_of(u, f);
-    for _ in 0..depth {
-        let condition = u.b.new_node(View::Var { var: u.x }, 0);
-        let else_ = call_of(u, x);
-        value = u.b.new_node(View::JCond { condition, then_: value, else_ }, 0);
-    }
-    value
-}
-
-#[test]
-fn the_calls_of_a_return_cost_two_reads_a_conditional_at_any_depth() {
-    let mut reads = Vec::new();
-    for depth in [1_000, 10_000] {
-        let mut u = unit();
-        let mut r = Rows::default();
-        let value = nested_conditionals(&mut u, depth);
-        let (found, read) = calls(&mut r, &mut u, value, false);
-        // Each conditional and its else-branch, and the innermost call.
-        assert_eq!(read, 2 * depth + 1);
-        assert_eq!(found.len() as u32, depth + 1);
-        assert_eq!(found[0].0, u.f, "the innermost then-branch is read first");
-        reads.push(read);
-        // A second walk of a value as deep allocates nothing.
-        let again = nested_conditionals(&mut u, depth);
-        let list = returning(&mut r, &mut u, again);
-        let allocations = allocation_counter::measure(|| {
-            r.return_calls(&mut u.b, list, 0, false, |_, _, _| {});
-        });
-        assert_eq!(allocations.count_total, 0, "{allocations:?}");
-    }
-    assert_eq!(reads[1] - 1, 10 * (reads[0] - 1));
-}
-
-#[test]
-fn the_walk_of_a_return_leaves_what_the_work_stack_held() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let value = nested_conditionals(&mut u, 3);
-    let list = returning(&mut r, &mut u, value);
-    r.work.push(NodeId(7));
-    let mut found = 0;
-    r.return_calls(&mut u.b, list, 0, true, |_, _, _| found += 1);
-    assert_eq!(found, 4);
-    assert_eq!(r.work, [NodeId(7)]);
-}
-
-#[test]
-#[should_panic(expected = "not a return statement")]
-fn the_calls_of_a_statement_that_is_no_return_are_not_read() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let x = r.var(&mut u.b, u.x);
-    let statement = r.exp(&mut u.b, x);
-    let list = r.list(&mut u.b, 1, std::iter::once(statement));
-    r.return_calls(&mut u.b, list, 0, true, |_, _, _| {});
-}
-
 /// The statements of THREE_TREES 11.4, "T6r: the naming replay behind the
 /// interface", slice T6r-c: what the replay reads of a statement in hand
 /// and takes out of it.
@@ -2479,5 +2355,179 @@ mod replay {
             assert_eq!(rows_hold, [0, flag::HAS_GLOBAL]);
             assert_eq!(builder_hold, rows_hold);
         }
+    }
+}
+
+/// The functions of THREE_TREES 11.4, "T4g: the splice".
+mod splice {
+    use super::*;
+    use crate::bir::j::plain;
+    use crate::bir::lower::splice::{Argument, Substitution};
+    use crate::bir::{FuncId, VarSpan};
+    use crate::js_ir::BinOp;
+
+    /// `let f = x`, or `let f`.
+    fn declaration(r: &mut Rows, u: &mut Unit, valued: bool) -> S {
+        let value = valued.then(|| r.var(&mut u.b, u.x));
+        r.declare(&mut u.b, LetKind::Strict, u.f, value)
+    }
+
+    /// The value is the one that stood there, detached as `Bir::detach` does;
+    /// what stays is the declaration `JsStmt::declare` makes without a value.
+    #[test]
+    fn the_value_of_a_declaration_is_taken_out() {
+        let (mut left, mut right) = (unit(), unit());
+        let (mut r, mut t) = (Rows::default(), Rows::default());
+        let mut ours = declaration(&mut r, &mut left, true);
+        let value = r.value_of(&left.b, &ours).map(|value| r.id(&left.b, value));
+        let steps = r.steps();
+        let taken = r.take_initialiser(&mut left.b, &mut ours).expect("a value");
+        assert_eq!(r.steps(), steps + 1);
+        assert_eq!(Some(taken.0.0), value);
+        assert_eq!(left.b.parents[taken.0.index()], None);
+        assert_eq!(r.declared(&left.b, &ours), Some(left.f));
+        assert!(r.take_initialiser(&mut left.b, &mut ours).is_none());
+        let theirs = declaration(&mut t, &mut right, false);
+        assert_eq!(r.stmt_aux(&left.b, &ours), t.stmt_aux(&right.b, &theirs));
+        assert_eq!(left.b.node(ours.0).flags(), right.b.node(theirs.0).flags());
+    }
+
+    /// `x;` with the declaration's location, as `JsStmt::exp` and
+    /// `JsStmt::locate_stmt` make it; the variable can be declared again.
+    #[test]
+    fn a_declaration_becomes_its_value() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let mut ours = declaration(&mut r, &mut u, true);
+        let loc = crate::lambda::LamLocTable::located(Default::default()).intern(crate::location::Location::new(Default::default(), 1, 8));
+        r.locate_stmt(&mut u.b, &mut ours, loc);
+        let value = r.value_of(&u.b, &ours).map(|value| r.id(&u.b, value));
+        let steps = r.steps();
+        let statement = r.declaration_value(&mut u.b, ours);
+        assert_eq!(r.steps(), steps + 1);
+        assert_eq!(read(&r, &u.b, &statement), (statement.0.0, Kind::Exp, None, value));
+        assert!(r.stmt_located(&u.b, &statement));
+        declaration(&mut r, &mut u, false);
+    }
+
+    /// `(p, q) => { x; ...; x; }` as the value of a declaration.
+    fn literal(r: &mut Rows, u: &mut Unit, width: u32) -> (S, FuncId, [VarId; 2]) {
+        let p = u.b.new_var_id(Name::new("p"), 20);
+        let q = u.b.new_var_id(Name::new("q"), 21);
+        let header = u.b.function_header(VarSpan { start: p.0, len: 2 }, Default::default(), LamLoc::NONE);
+        let statements: Vec<_> = (0..width)
+            .map(|_| {
+                let x = r.var(&mut u.b, u.x);
+                r.exp(&mut u.b, x)
+            })
+            .collect();
+        let list = r.list(&mut u.b, width, statements.into_iter());
+        let function = r.function(&mut u.b, header, list);
+        (r.declare(&mut u.b, LetKind::Strict, u.f, Some(function)), header, [p, q])
+    }
+
+    /// The statements are those `Bir::detach` takes from the literal's
+    /// block, in order, for one step each; the parameters are free to be
+    /// declared, and the empty literal goes with its declaration.
+    #[test]
+    fn the_statements_of_a_function_are_taken() {
+        let mut steps = Vec::new();
+        for width in [1_000, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let (declaration, header, [p, q]) = literal(&mut r, &mut u, width);
+            let before = rows(&u.b, &S(Rows::literal_block(&u.b, header)));
+            let start = r.steps();
+            let list = r.take_function(&mut u.b, header);
+            steps.push(r.steps() - start);
+            assert_eq!(u.b.lists.get(list), before);
+            assert!(before.iter().all(|statement| u.b.parents[statement.index()].is_none()));
+            for parameter in [p, q] {
+                r.declare(&mut u.b, LetKind::Variable, parameter, None);
+            }
+            r.release_stmt(&mut u.b, declaration);
+            assert!(u.b.func_owners.iter().all(Option::is_none));
+        }
+        assert_eq!(steps, [1_001, 10_001]);
+    }
+
+    /// `x + (p ? !q : x)`, with `true` for `p` and `y` for `q`, is `x + !y`:
+    /// the branch that goes is released and the test is.
+    #[test]
+    fn a_conditional_on_a_replaced_parameter_is_its_branch() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let [p, q, y] = [30, 31, 32].map(|stamp| u.b.new_var_id(Name::new("v"), stamp));
+        let truth = r.boolean(&mut u.b, true);
+        let substitution = Substitution::for_test(u.b.vars.len(), vec![(p, Argument::Constant(truth)), (q, Argument::Var(y, 0))]);
+        let a = &mut u.b;
+        let (left, test, q_read, no) = (r.var(a, u.x), r.var(a, p), r.var(a, q), r.var(a, u.x));
+        let not = plain::node(a, View::JNot { value: q_read.0 }, 0);
+        let right = plain::node(a, View::JCond { condition: test.0, then_: not, else_: no.0 }, 0);
+        let sum = r.bin_plain(a, BinOp::Plus, left, E(right));
+        let mut statement = r.exp(a, sum);
+        r.substitute_parameters(a, &mut statement, &substitution);
+        let View::SExp { value } = a.view(statement.0) else { panic!("an expression statement") };
+        let View::JBin { right, .. } = a.view(value) else { panic!("the sum") };
+        let View::JNot { value } = a.view(right) else { panic!("the negation") };
+        assert_eq!(r.var_of(a, value), Some(y));
+        let uses = &a.js_scope.as_ref().unwrap().uses;
+        assert_eq!([p, q, y, u.x].map(|var| uses[var.index()].remaining), [0, 0, 1, 1]);
+    }
+
+    /// `f(p, ..., p)`: one step per argument replaced beside the constant
+    /// ones, at 1,000 and at 10,000, and nothing in a function literal.
+    #[test]
+    fn a_replacement_costs_the_same_per_reference_at_any_width() {
+        let steps = |width: u32| {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let p = u.b.new_var_id(Name::new("p"), 30);
+            let header = u.b.function_header(VarSpan::default(), Default::default(), LamLoc::NONE);
+            let inner = r.var(&mut u.b, p);
+            let inner = r.exp(&mut u.b, inner);
+            let list = r.list(&mut u.b, 1, std::iter::once(inner));
+            let function = r.function(&mut u.b, header, list);
+            let callee = r.var(&mut u.b, u.f);
+            let info = u.b.js_info(JsPayload::Call(Default::default()));
+            let mark = r.mark();
+            r.push(function);
+            for _ in 0..width {
+                let p = r.var(&mut u.b, p);
+                r.push(p);
+            }
+            let call = r.call(&mut u.b, callee, mark, info);
+            let mut statement = r.exp(&mut u.b, call);
+            let substitution = Substitution::for_test(u.b.vars.len(), vec![(p, Argument::Var(u.x, 0))]);
+            let start = r.steps();
+            r.substitute_parameters(&mut u.b, &mut statement, &substitution);
+            // The reference in the literal is left to its body's walk.
+            assert_eq!(u.b.js_scope.as_ref().unwrap().uses[p.index()].remaining, 1);
+            assert_eq!(u.b.js_scope.as_ref().unwrap().uses[u.x.index()].remaining, width);
+            r.steps() - start
+        };
+        let (one, ten) = (steps(1_000), steps(10_000));
+        assert_eq!((ten - one) % 9_000, 0);
+        assert!((ten - one) / 9_000 <= 3, "{one} {ten}");
+    }
+
+    /// The copy `Js::copy_leaf` and `Js::copy_cold` make of the operand.
+    #[test]
+    fn a_copy_of_an_operand_is_a_copy_of_the_leaf() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let callee = r.var(&mut u.b, u.f);
+        let info = u.b.js_info(JsPayload::Call(Default::default()));
+        let mark = r.mark();
+        let truth = r.boolean(&mut u.b, true);
+        r.push(truth);
+        let call = r.call(&mut u.b, callee, mark, info);
+        let start = r.steps();
+        let ours = r.copy_operand(&mut u.b, call.0, 1);
+        assert_eq!(r.steps(), start + 1);
+        let operand = r.operand(&u.b, call.0, 1);
+        let theirs = r.copy_leaf(&mut u.b, operand);
+        assert_ne!(ours.0, operand);
+        assert!(plain::equal(&mut u.b, ours.0, theirs.0));
     }
 }

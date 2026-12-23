@@ -598,20 +598,8 @@ impl<B: JsStmt> StatementStack<B> {
     /// statement, hole and dead range of the run to count them, and one per
     /// slot and statement to move them. The top run is popped; a run below
     /// the top becomes one dead range, so that what follows it is not
-    /// moved. Never flattens SBlock here. The list is closed
-    /// (`close::decide`: one more step per statement) when the arena counts
-    /// JavaScript occurrences.
+    /// moved. Never flattens SBlock here.
     pub fn take_list(&mut self, js: &mut B, a: &mut Pools, span: Span) -> B::L {
-        let list = self.take_actions(js, a, span);
-        self.close(js, a, list);
-        list
-    }
-    /// The actions of a switch, pushed or filled above the runs
-    /// they were made from, as one list: `take_list` without the
-    /// close. An action is a block, and `close::decide` reads
-    /// `return`s and declarations only. One step per slot of the
-    /// run and per statement, each moved once.
-    pub(super) fn take_actions(&mut self, js: &mut B, a: &mut Pools, span: Span) -> B::L {
         if span.len == 0 {
             // An empty run holds no slot. Its start is above the top when
             // the run before it was the top and has been taken.
@@ -623,13 +611,6 @@ impl<B: JsStmt> StatementStack<B> {
         self.copied += count;
         self.kill(span);
         list
-    }
-    /// THREE_TREES 11.4, step A: decide the declarations of a copied list.
-    /// Cost: that of `close::decide`; nothing on an arena without counts.
-    pub(super) fn close(&mut self, js: &mut B, a: &mut Pools, list: B::L) {
-        if a.js_scope.is_some() {
-            super::close::decide(js, a, list);
-        }
     }
 }
 
@@ -694,9 +675,7 @@ impl<B: JsStmt> super::js_stmt::Runs<B> for StatementStack<B> {
         }
         self.kill(run);
     }
-    /// `take_list`: one step per slot and per statement, each moved once,
-    /// and the list closed (`close::decide`: one more step per statement)
-    /// when the arena counts JavaScript occurrences.
+    /// `take_list`: one step per slot and per statement, each moved once.
     fn take(&mut self, js: &mut B, a: &mut Pools, run: Span) -> B::L {
         self.take_list(js, a, run)
     }

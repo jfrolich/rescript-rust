@@ -1,7 +1,6 @@
 //! JavaScript occurrence counts, maintained by the arena's existing mutation
 //! paths, including normalisation, argument sequencing and statement removal.
 //! These are unweighted JS occurrences, not level-L switch-default use weights.
-use super::js::Pools;
 use crate::bir::{NodeId, VarId};
 
 /// Two counts per variable; indexed by VarId, never by identifier or node.
@@ -12,53 +11,52 @@ pub(crate) struct Uses {
 }
 
 /// The position fact of one reference (THREE_TREES 11.4, "T4a as built"):
-/// its node, the next site of the same variable and what it names. 12
-/// bytes. The statement the
+/// its node, the next site of the same variable or import and the function
+/// it stands in. 12 bytes. The statement the
 /// reference is in and its parent are read from the node when the top level
 /// is complete (`lower::export`). A reference to an imported module has a
-/// site too (THREE_TREES 11.4, "T5 part B as built"): the naming log reads
-/// the sites of a function scope at its close, and a release clears the
-/// site of a module reference as it clears a variable's.
+/// site too (THREE_TREES 11.4, "T5 part B as built"): the naming log climbs
+/// from the sites to the free lists (`names::settle`), and a release clears
+/// the site of a module reference as it clears a variable's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Site {
     /// The `Var` or `JQualified` node, or `NodeId(u32::MAX)` once it was
     /// released.
     pub(crate) node: NodeId,
-    /// The site of the same variable recorded before this one, plus one;
-    /// zero ends the chain. Zero for a module reference: no chain is kept
-    /// per import (nothing reads the references of one import).
+    /// The site of the same variable or import recorded before this one,
+    /// plus one; zero ends the chain.
     pub(crate) next: u32,
-    /// What the reference names: its variable or its imported module. The
-    /// close of a function scope reads it beside `node` (`names.rs`,
-    /// `read_sites`) and reads no node.
-    pub(crate) entry: super::names::FreeRef,
+    /// The scope row of the function the reference was built in
+    /// (`names::Log::innermost`), or was moved into (`names::adopt`).
+    pub(crate) row: u32,
 }
 
-/// What the close of a run reads about one variable besides its counts
-/// (THREE_TREES 11.4, "T4c design"). Dense by VarId. The declaration's node
-/// and the head of the read sites join it with the decisions that use them.
+/// What the splice reads about one variable besides its counts
+/// (THREE_TREES 11.4, "T4g: the splice"). Dense by VarId.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VarFacts {
-    /// The call that is the variable's tail-call site: the last one a
-    /// copied run showed with the variable as callee. `NO_SITE` for none.
-    pub(crate) site: NodeId,
-    /// `EXPORTED`.
+    /// The row of its declaration in the splice's plan, `u32::MAX` without
+    /// one.
+    pub(crate) declaration: u32,
+    /// `EXPORTED`, `TAIL_CALLED`.
     pub(crate) state: u32,
 }
 impl VarFacts {
-    pub(crate) const NO_SITE: NodeId = NodeId(u32::MAX);
     /// The unit exports the variable (written once per export, after the
     /// coercion; read through the variable's origin).
     pub(crate) const EXPORTED: u32 = 1;
+    /// A `return` that ends a list calls it.
+    pub(crate) const TAIL_CALLED: u32 = 2;
 }
 impl Default for VarFacts {
+    /// No declaration, no state. Cost: O(1).
     fn default() -> Self {
-        Self { site: Self::NO_SITE, state: 0 }
+        Self { declaration: u32::MAX, state: 0 }
     }
 }
 
-/// What step A decides for one declaration where its run is copied: the
-/// status the legacy tail-call pass would give it, read from `built`.
+/// What the seal's walk decides for one declaration where its list closes:
+/// the status the legacy tail-call pass would give it, read from `built`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Decision {
     pub(crate) var: VarId,
@@ -97,16 +95,15 @@ pub(crate) struct Scope {
     pub(crate) sites: Vec<Site>,
     /// The last site of each variable plus one, zero for none. Dense by VarId.
     pub(crate) site_heads: Vec<u32>,
+    /// The same per imported module. Dense by ImportId, grown where a
+    /// module is first referenced.
+    pub(crate) import_heads: Vec<u32>,
     /// Dense by VarId.
     pub(crate) facts: Vec<VarFacts>,
-    /// One per declaration of every copied run, last slot first within a run.
+    /// One per declaration, in the order the lists close.
     pub(crate) decisions: Vec<Decision>,
-    /// The work stack of the walk of a returned value that
-    /// `bir::j::norm::simplify_if_head` runs for a `return` it builds on
-    /// rows (`bir::j::rows_stmt::return_calls_of`). Empty between calls;
-    /// deleted with `bir/j/norm.rs` at the flip.
-    pub(crate) spine: Vec<NodeId>,
-    /// Steps of `close::decide` and of the walks of returned values.
+    /// Statements read where a list closes, arguments recorded, and
+    /// decisions and tail calls read after the walk (`splice::Record`).
     pub(crate) close_steps: usize,
     /// Live `JQualified` references per imported module. Dense by ImportId,
     /// grown where a module is first referenced.
@@ -130,9 +127,9 @@ impl Scope {
         self.names.reserve_repeat();
     }
     #[cfg(test)]
-    pub(super) fn capacities(&self) -> [usize; 6] {
+    pub(super) fn capacities(&self) -> [usize; 5] {
         [self.sites.capacity(), self.site_heads.capacity(), self.uses.capacity(),
-         self.facts.capacity(), self.decisions.capacity(), self.spine.capacity()]
+         self.facts.capacity(), self.decisions.capacity()]
     }
 
     /// Allocate zeroed rows once at lowering entry. Cost: O(variables).
@@ -183,18 +180,25 @@ impl Scope {
     /// site's index, which the node keeps. Cost: one push and two writes.
     pub(crate) fn site(&mut self, var: VarId, node: NodeId) -> u32 {
         let index = u32::try_from(self.sites.len()).expect("site capacity");
+        let row = self.names.innermost();
         let head = &mut self.site_heads[var.index()];
-        self.sites.push(Site { node, next: *head, entry: super::names::FreeRef::var(var) });
+        self.sites.push(Site { node, next: *head, row });
         *head = index + 1;
         index
     }
 
     /// Record the reference `node` to the imported module `module` where it
     /// is built. Returns the site's index, which the node keeps. Cost: one
-    /// push.
+    /// push and two writes, amortized over the unit's imports.
     pub(crate) fn import_site(&mut self, module: crate::bir::ImportId, node: NodeId) -> u32 {
         let index = u32::try_from(self.sites.len()).expect("site capacity");
-        self.sites.push(Site { node, next: 0, entry: super::names::FreeRef::import(module) });
+        if self.import_heads.len() <= module.index() {
+            self.import_heads.resize(module.index() + 1, 0);
+        }
+        let row = self.names.innermost();
+        let head = &mut self.import_heads[module.index()];
+        self.sites.push(Site { node, next: *head, row });
+        *head = index + 1;
         index
     }
 
@@ -213,14 +217,6 @@ impl Scope {
             row.remaining = row.remaining.checked_sub(1).expect("released uncounted JS use");
         }
     }
-}
-
-/// The visitor of `JsStmt::return_calls`: the call with the id `call` is a
-/// tail-call site of `var`. The id is a key: `VarFacts::site` is compared
-/// with `NO_SITE` and read by nothing else. The last call given for a
-/// variable stands. Cost: one write.
-pub(crate) fn tail_call(bir: &mut Pools, var: VarId, call: u32) {
-    bir.js_scope.as_mut().expect("lowering scope").facts[var.index()].site = NodeId(call);
 }
 
 #[cfg(test)]

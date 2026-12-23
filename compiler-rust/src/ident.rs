@@ -253,6 +253,11 @@ impl Ident {
         self.flags.is_js()
     }
 
+    /// A JavaScript global: made for one, or global without a stamp.
+    pub fn is_js_global(&self) -> bool {
+        self.is_js() || (self.is_global() && self.stamp() == 0)
+    }
+
     /// Create an unstamped JavaScript identifier with the JS flag.
     pub fn create_js(name: impl Into<Name>) -> Self {
         Self::new(name, 0, IdentFlags::JS)

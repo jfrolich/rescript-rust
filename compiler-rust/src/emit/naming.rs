@@ -1603,6 +1603,7 @@ mod tests {
                         let f = a.fun_id(FunInfo {
                             is_method: false,
                             params,
+                            loop_params: None,
                             body,
                             return_unit: false,
                             async_: false,
@@ -1845,7 +1846,7 @@ mod counterexample_tests {
     }
     fn fun(a: &mut JsArena, params: &[Ident], body: &[Stmt], is_method: bool) -> Expr {
         let (params, body) = (a.ident_list(params), a.stmt_list(body));
-        let f = a.fun_id(FunInfo { is_method, params, body, return_unit: false, async_: false, directive: None });
+        let f = a.fun_id(FunInfo { is_method, params, loop_params: None, body, return_unit: false, async_: false, directive: None });
         a.expr(ExprKind::Fun(f))
     }
     fn define(a: &mut JsArena, id: Ident, value: Expr) -> Stmt {

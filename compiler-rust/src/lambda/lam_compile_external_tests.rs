@@ -939,8 +939,8 @@ fn sorts_external_module_dependencies_by_module_name() {
     let modules = compiler.collect_required_modules(&block);
 
     assert_eq!(modules.len(), 2);
-    assert_eq!(module_sort_name(&modules[0]), "react-intl");
-    assert_eq!(module_sort_name(&modules[1]), "react/jsx-runtime");
+    assert_eq!(modules[0].sort_name(), "react-intl");
+    assert_eq!(modules[1].sort_name(), "react/jsx-runtime");
 }
 
 #[test]
@@ -980,8 +980,8 @@ fn sorts_required_modules_by_length_before_bytes() {
     let modules = compiler.collect_required_modules(&block);
 
     assert_eq!(modules.len(), 2);
-    assert_eq!(module_sort_name(&modules[0]), "mocha");
-    assert_eq!(module_sort_name(&modules[1]), "Test_utils");
+    assert_eq!(modules[0].sort_name(), "mocha");
+    assert_eq!(modules[1].sort_name(), "Test_utils");
 }
 
 #[test]

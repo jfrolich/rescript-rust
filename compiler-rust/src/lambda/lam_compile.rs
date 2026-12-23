@@ -595,27 +595,13 @@ impl LambdaCompiler {
         )
     }
 
-    /// A non-method function expression (`E.ocaml_fun`).
+    /// A function expression (`E.ocaml_fun`) at `source_loc`.
     pub(crate) fn function_expr(
         &mut self,
-        params: &[Ident],
-        body: &[Stmt],
-        return_unit: bool,
-        async_: bool,
-        directive: Option<&str>,
+        info: crate::js_ir::arena::FunInfo,
         source_loc: Option<LamLoc>,
     ) -> Expr {
-        let params = self.j.ident_list(params);
-        let body = self.j.stmt_list(body);
-        let directive = directive.map(|d| self.j.str(d));
-        let f = self.j.fun_id(crate::js_ir::arena::FunInfo {
-            is_method: false,
-            params,
-            body,
-            return_unit,
-            async_,
-            directive,
-        });
+        let f = self.j.fun_id(info);
         let e = self.j.expr(ExprKind::Fun(f));
         self.j.with_expr_loc(e, source_loc)
     }
@@ -682,7 +668,7 @@ impl LambdaCompiler {
     /// whose statements the seal flattened (`bir/lower/seal.rs`).
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_flattened_output(deps, &AHashSet::new(), ExternalShadow::Pass)
+        self.finish_spliced_output(deps, &AHashSet::new(), ExternalShadow::Pass)
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -882,7 +868,14 @@ impl LambdaCompiler {
         self.id_gen.set_current_stamp(js_lowering_start_stamp);
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
         let candidate = if CHECK {
-            Some(crate::bir::shadow::prepare_lower(&a, root, self.source_map_enabled.then_some(&self.lam_locs), self.module_path_resolver.as_ref(), self.cross_module_inline, self.check_div_by_zero, self.jsx_preserve))
+            Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
+                locations: self.source_map_enabled.then_some(&self.lam_locs),
+                resolver: self.module_path_resolver.as_ref(),
+                cross_module_inline: self.cross_module_inline,
+                check_div_by_zero: self.check_div_by_zero,
+                jsx_preserve: self.jsx_preserve,
+                ..Default::default()
+            }))
         } else { None };
         crate::timing::measure(crate::timing::Phase::Codegen, || {
             let compiled = {
@@ -894,21 +887,33 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
-            // C:828: the flatten pass of the backend in use. The gate's
-            // `before` is its program after that pass: the lowering's
-            // program is flattened where its statements are sealed
-            // (`bir/lower/seal.rs`).
+            // C:828: the flatten pass of the backend in use, then its
+            // tail-call pass. The gate's `before` is its program after
+            // both: the lowering seals and splices its lists itself
+            // (`bir/lower/seal.rs`, `bir/lower/splice.rs`).
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
             };
-            let before = if CHECK { Some(deps.clone()) } else { None };
-            let deps = self.finish_flattened_output(deps, &possible_required_modules, ExternalShadow::Pass);
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
+                apply_js_tailcall_inline_pass(deps, &self.assignable)
+            };
+            // The values of the declarations the pass marked dead go: their
+            // names would count in the numbers of the others until the next
+            // pass drops them.
+            let before = CHECK.then(|| {
+                let mut before = deps.clone();
+                crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut before.program);
+                before
+            });
+            let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
+                    let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
                     let mut new_before = coerced_program(j, block, exports, reservations, shadow_side_effect);
                     // THREE_TREES 11.4, "T5 part B as redesigned" (d): the
                     // naming log's names against the pass on the same
@@ -932,16 +937,14 @@ impl LambdaCompiler {
                     // the new side writes them and runs no external-shadow
                     // pass. "T6u: the seal": its statements are flattened
                     // by the seal, and it runs no flatten pass.
-                    let mut flattened = new_before.clone();
-                    crate::bir::bridge_j::qualify(&mut flattened, &qualified);
-                    // "T4c design": the lowering's step A against the
-                    // tail-call pass on the program that pass receives.
-                    // Counted in the report; the pass decides.
-                    let reclosed = stats.decisions.decision_reclosed;
-                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &flattened.program);
-                    stats.decisions.decision_reclosed = reclosed;
-                    let new_after = self.finish_flattened_output(
-                        flattened,
+                    let mut spliced = new_before.clone();
+                    crate::bir::bridge_j::qualify(&mut spliced, &qualified);
+                    // The decisions of the splice against those of the
+                    // tail-call pass on the program that pass would
+                    // receive. Counted in the report.
+                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
+                    let new_after = self.finish_spliced_output(
+                        spliced,
                         &possible_required_modules,
                         ExternalShadow::Decided,
                     );
@@ -1039,16 +1042,12 @@ impl LambdaCompiler {
     /// The passes after the flatten step, and the dependency tail. The new
     /// side of the gate enters here with `ExternalShadow::Decided`: its
     /// references to shadowed globals were decided by the lowering.
-    fn finish_flattened_output(
+    fn finish_spliced_output(
         &mut self,
         mut deps: DepsProgram,
         possible_required_modules: &AHashSet<ModuleId>,
         external_shadow: ExternalShadow,
     ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
-            apply_js_tailcall_inline_pass(deps, &self.assignable)
-        };
         deps = {
             let _phase = info_span!("compiler.js_pass_record_rest").entered();
             apply_js_record_rest_pass(deps)
@@ -1825,14 +1824,16 @@ impl LambdaCompiler {
                     });
                 // lam_compile.ml:1827-1829: `with_source_loc loc (E.ocaml_fun ...)`.
                 let source_loc = self.source_loc(&loc);
-                let expr = self.function_expr(
-                    &params,
-                    &body,
+                let info = crate::js_ir::arena::FunInfo {
+                    is_method: false,
+                    params: self.j.ident_list(&params),
+                    loop_params: None,
+                    body: self.j.stmt_list(&body),
                     return_unit,
                     async_,
-                    directive.as_deref(),
-                    source_loc,
-                );
+                    directive: directive.map(|d| self.j.str(&d)),
+                };
+                let expr = self.function_expr(info, source_loc);
                 Compiled {
                     prelude: vec![],
                     expr,
@@ -4012,6 +4013,9 @@ impl LambdaCompiler {
             .map(|param| tail_loop.new_params.get(param).cloned().unwrap_or(*param))
             .collect();
 
+        let loop_params: Vec<Ident> =
+            params.iter().filter_map(|param| tail_loop.new_params.get(param).copied()).collect();
+
         // OCaml reference: compiler/core/lam_compile.ml:379-381 folds
         // `ret.new_params` with `Map_ident.fold ... (fun old new_param acc ->
         // S.define_variable ... :: acc)`. `Map_ident` is ordered by
@@ -4039,14 +4043,16 @@ impl LambdaCompiler {
         let body = [JS::while_(None, always, &loop_body, &mut self.j)];
         // lam_compile.ml:436: `with_source_loc loc result`.
         let source_loc = self.source_loc(&loc);
-        self.function_expr(
-            &lowered_params,
-            &body,
+        let info = crate::js_ir::arena::FunInfo {
+            is_method: false,
+            params: self.j.ident_list(&lowered_params),
+            loop_params: (!loop_params.is_empty()).then(|| self.j.ident_list(&loop_params)),
+            body: self.j.stmt_list(&body),
             return_unit,
             async_,
-            directive.as_deref(),
-            source_loc,
-        )
+            directive: directive.map(|d| self.j.str(&d)),
+        };
+        self.function_expr(info, source_loc)
     }
 
     pub(crate) fn compile_tail_loop_return_block(
@@ -6630,34 +6636,6 @@ fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) ->
     }
 }
 
-fn module_sort_name(module: &ModuleId) -> &str {
-    match &module.kind {
-        Kind::External { name, .. } => name.as_str(),
-        Kind::Runtime | Kind::Ml => module.id.name(),
-    }
-}
-
-pub(crate) fn module_sort_cmp(left: &ModuleId, right: &ModuleId) -> std::cmp::Ordering {
-    let left_name = module_sort_name(left).as_bytes();
-    let right_name = module_sort_name(right).as_bytes();
-    left_name
-        .len()
-        .cmp(&right_name.len())
-        .then_with(|| left_name.cmp(right_name))
-        .then_with(|| module_kind_rank(left).cmp(&module_kind_rank(right)))
-}
-
-/// `Lam_module_ident.compare_same_name`: modules with the same name are
-/// ordered by kind.
-fn module_kind_rank(module: &ModuleId) -> u8 {
-    match module.kind {
-        Kind::Ml => 0,
-        Kind::Runtime => 1,
-        Kind::External { default: false, .. } => 2,
-        Kind::External { default: true, .. } => 3,
-    }
-}
-
 fn ext_ident_cmp(left: &Ident, right: &Ident) -> std::cmp::Ordering {
     // OCaml reference: compiler/ext/ext_ident.ml:178-180 compares stamp first,
     // then `Ext_string.compare`; compiler/ext/ext_string.ml:335-338 delegates
@@ -6820,13 +6798,13 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         let middle = left + 1;
         let right = middle + 1;
         if middle < len {
-            if module_sort_cmp(&modules[left], &modules[middle]).is_lt() {
-                if right < len && module_sort_cmp(&modules[middle], &modules[right]).is_lt() {
+            if modules[left].sort_cmp(&modules[middle]).is_lt() {
+                if right < len && modules[middle].sort_cmp(&modules[right]).is_lt() {
                     Some(right)
                 } else {
                     Some(middle)
                 }
-            } else if right < len && module_sort_cmp(&modules[left], &modules[right]).is_lt() {
+            } else if right < len && modules[left].sort_cmp(&modules[right]).is_lt() {
                 Some(right)
             } else {
                 Some(left)
@@ -6842,7 +6820,7 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         let Some(child) = maxson(modules, len, index) else {
             return index;
         };
-        if module_sort_cmp(&entry, &modules[child]).is_lt() {
+        if entry.sort_cmp(&modules[child]).is_lt() {
             modules[index] = modules[child].clone();
             trickledown(modules, len, child, entry)
         } else {
@@ -6871,7 +6849,7 @@ fn ocaml_sort_modules(modules: &mut [ModuleId]) {
         loop {
             let parent = (index - 1) / 3;
             debug_assert_ne!(index, parent);
-            if module_sort_cmp(&modules[parent], &entry).is_lt() {
+            if modules[parent].sort_cmp(&entry).is_lt() {
                 modules[index] = modules[parent].clone();
                 if parent > 0 {
                     index = parent;

@@ -486,7 +486,7 @@ fn sharing_facts(arena: &LamArena, root: Lam) -> (Vec<u8>, usize, u8) {
 }
 
 /// An import that recorded the variables of every export block: what the
-/// unit lowering (`lower::lower_with_resolver`) reads its exports from. Only
+/// unit lowering (`lower::lower_with`) reads its exports from. Only
 /// `import_for_lowering` makes one, so a unit imported without the records
 /// cannot reach the export coercion.
 pub(crate) struct ForLowering(Imported);

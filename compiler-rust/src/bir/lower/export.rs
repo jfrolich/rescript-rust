@@ -2265,10 +2265,11 @@ mod tests {
         let mut a = a;
         let mut compiler = LambdaCompiler::new();
         let before = compiler.bir_export_oracle(&mut a, root);
-        // The lowering's statements are flattened by the seal: the legacy
-        // program is compared after its flatten pass, and the lowering's
-        // program runs the passes after it, as the gate does.
+        // The lowering seals and splices its lists: the legacy program is
+        // compared after its flatten and tail-call passes, and both run the
+        // passes after those, as the gate does.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
+        let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
         let text = print(&before);
         assert_eq!(print(&new_before), text, "before the passes");
         let after = compiler.bir_passes_oracle(before);

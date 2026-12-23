@@ -297,9 +297,8 @@ pub(crate) struct Builder<'a> {
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
     literals: Vec<List>,
-    /// The allocation of the work stack of [`Builder::references`],
-    /// [`Builder::return_calls`] and [`Builder::below`], kept between
-    /// walks. Such a stack holds
+    /// The allocation of the work stack of [`Builder::references`] and
+    /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
     /// builder keeps the storage as words and each walk takes it as an
     /// empty vector of references ([`recycle`]). Always empty.
@@ -1881,56 +1880,6 @@ impl<'a> Builder<'a> {
                     Self::operands_into(expr, &mut work);
                 }
             }
-        }
-        self.spare = recycle(work);
-        read
-    }
-
-    /// The calls the `return` that is statement `index` of `list` ends in
-    /// once the flatten pass has split its value (the lowering's
-    /// `JsStmt::return_calls`): both branches of a conditional, the last
-    /// operand of a sequence, a call whose callee is a reference to a
-    /// variable. `visit` is given the variable and the `node_id` of the
-    /// call, a then-branch before its else-branch; `last` says the
-    /// `return` ends its list, and a call that is the whole value or the
-    /// end of a sequence that is, is given only then. Returns the number
-    /// of nodes read: one per conditional and sequence between the value
-    /// and its calls and one per node they end in; a test, the head of a
-    /// sequence and the arguments of a call are not read. Counts no step.
-    /// The work stack is the builder's kept storage ([`recycle`]): nothing
-    /// is allocated once it has held a value whose conditionals nest as
-    /// deep. Panics on a statement that is not a `return`, and on one
-    /// taken out of the list.
-    pub fn return_calls(&mut self, list: List, index: usize, last: bool, mut visit: impl FnMut(u32, u32)) -> u32 {
-        let mut work: Vec<&Expression<'a>> = recycle(std::mem::take(&mut self.spare));
-        let Statement::ReturnStatement(statement) = &self.statement_at(list, index).stmt else {
-            panic!("not a return statement")
-        };
-        let mut read = 0;
-        let mut expr = statement.argument.as_ref().expect("a return with its value");
-        let mut site = last;
-        loop {
-            read += 1;
-            match (self.row(expr).kind, expr) {
-                (Kind::Cond, Expression::ConditionalExpression(node)) => {
-                    work.push(&node.alternate);
-                    work.push(&node.consequent);
-                }
-                (Kind::Seq, Expression::SequenceExpression(node)) => {
-                    expr = node.expressions.last().expect("a sequence of two");
-                    continue;
-                }
-                (Kind::Call, Expression::CallExpression(node)) if site => {
-                    let callee = self.row(&node.callee);
-                    if callee.kind == Kind::Var {
-                        visit(callee.payload, expr.node_id().index() as u32);
-                    }
-                }
-                _ => {}
-            }
-            let Some(next) = work.pop() else { break };
-            expr = next;
-            site = true;
         }
         self.spare = recycle(work);
         read

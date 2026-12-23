@@ -60,6 +60,35 @@ pub struct ModuleId {
     pub dynamic_import: bool,
 }
 
+impl ModuleId {
+    /// The name an import is sorted by: the path of an external module, the
+    /// identifier of any other.
+    pub(crate) fn sort_name(&self) -> &str {
+        match &self.kind {
+            Kind::External { name, .. } => name.as_str(),
+            Kind::Runtime | Kind::Ml => self.id.name(),
+        }
+    }
+
+    /// The order of the imports of a program: by the length of the name,
+    /// the name, then the kind (`Lam_module_ident.compare_same_name`).
+    pub(crate) fn sort_cmp(&self, other: &ModuleId) -> std::cmp::Ordering {
+        fn kind_rank(module: &ModuleId) -> u8 {
+            match module.kind {
+                Kind::Ml => 0,
+                Kind::Runtime => 1,
+                Kind::External { default: false, .. } => 2,
+                Kind::External { default: true, .. } => 3,
+            }
+        }
+        let (left, right) = (self.sort_name().as_bytes(), other.sort_name().as_bytes());
+        left.len()
+            .cmp(&right.len())
+            .then_with(|| left.cmp(right))
+            .then_with(|| kind_rank(self).cmp(&kind_rank(other)))
+    }
+}
+
 /// Output module format used to resolve import paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleFormat {
