@@ -1233,10 +1233,31 @@ Source locations (only with source maps on; `source_map_enabled`):
   `Prim` when the primitive is lowered by the default path
   (`primitive_uses_default_compilation` (C:7846)), if the location maps to source
   (`mappable_loc` (C:905)) and the expression has none yet;
-- the first statement of a switch clause gets the location found by
-  descending from the case body to the first located node
+- the first statement of every branch of a switch, its default included, gets
+  the location found by descending from the branch to the first located node
   (`source_loc_of_lam` (C:915), `with_block_source_loc` (C:2578)); an empty
-  fall-through clause carries it on the clause;
+  fall-through clause carries it on the clause. OCaml has one rule for this,
+  `output_block_with_source_loc` (`compiler/core/lam_compile.ml:719-722`), and
+  so has each backend: `compile_switch_branch_output` (V) and
+  `locate_switch_run`. The dispatch of a static catch is such a switch, so its
+  handlers follow the rule too; the fallback clause of an untagged plan has no
+  location of its own, only its first statement has;
+- the descent looks at the first arm of a nested switch and at no other, located
+  or not (`compiler/core/lam_compile.ml:47-58`);
+- in effect position a branch that is a sequence of expressions is one comma
+  expression (`compiler/core/js_output.ml:127-137`) until it has met
+  `S.if_`: two such branches fold into a conditional expression, and equal ones
+  into one branch, before any location matters. `compile_effect_branch_output`
+  (V) and `join_effect_run` make it so with source maps on and off, so the
+  text cannot depend on the flag;
+- a rule that puts an existing statement in a guard moves the statement
+  (J-S3 rule 5, `compiler/core/js_stmt_make.ml:255-261`), and an assignment
+  that loses its `undefined` to J-M1 takes the location of the pair;
+- a store that ends a sequence keeps its location as an effect and loses it as
+  a value. The branches of an effect `if` are values when both are free and
+  effects otherwise (`compiler/core/lam_compile.ml:1637-1700`), which is known
+  after both are probed. So a sequence with a free tail stays `Free::Seq` in
+  effect position too, and `Realizer::seq` reads the continuation;
 - `throw` and `debugger` get the primitive's location.
 
 The descent of `source_loc_of_lam` follows first children and is bounded by
@@ -2527,7 +2548,9 @@ S3.4 switch costs (`switch.rs`, `variant.rs`, `untagged.rs`, `location.rs`):
 | nested untagged payload dispatches | 20,001 | 10,000 | 0 |
 
 A separate 10,000-switch source-location chain takes 10,001 location visits;
-repeating the search takes none. Mapped oracle tests cover all four dispatch
+repeating the search takes none. Whether an effect branch is one comma
+expression is read from `HAS_STATEMENT` of its source node; joining it takes
+one step per statement. Mapped oracle tests cover all four dispatch
 families and all five continuations. Normalized J expressions also cache delay
 safety from immediate children: corpus checking exposed an unnecessary held
 arithmetic argument when a later argument was an untagged switch.
