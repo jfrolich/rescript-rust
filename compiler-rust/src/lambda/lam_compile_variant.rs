@@ -987,15 +987,12 @@ impl LambdaCompiler {
         }
     }
 
+    /// js_exp_make.ml:1455 `tag`: a read of a block's tag is no field read,
+    /// so no rule about fields sees it (a record rest, a duplicated value).
+    /// O(1) and the interning of the name.
     fn variant_tag_expr(&mut self, expr: Expr, field_name: &str) -> Expr {
-        JE::new(
-            ExprKind::StaticIndex(
-                expr,
-                JE::str_id(field_name, &mut self.j),
-                crate::js_ir::arena::FieldPos::new(None),
-            ),
-            &mut self.j,
-        )
+        let name = JE::str_id(field_name, &mut self.j);
+        JE::new(ExprKind::CamlBlockTag(expr, name), &mut self.j)
     }
 
     pub(crate) fn switch_case_expr(&mut self, tag: &SwitchCaseTag) -> Expr {

@@ -370,7 +370,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let value = if has_keys {
                 let value = self.named_scrutinee(plan);
                 if block {
-                    self.js.dot(&mut self.arena, value, plan.tag_name, crate::js_ir::arena::FieldPos::NONE, false)
+                    self.js.dot(&mut self.arena, value, plan.tag_name, crate::js_ir::arena::FieldPos::NONE, true)
                 } else {
                     value
                 }
