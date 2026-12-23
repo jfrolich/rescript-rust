@@ -279,6 +279,7 @@ fn je9_repeated_function_owns_distinct_binders() {
             let info = a.fun_id(FunInfo {
                 is_method: false,
                 params,
+                loop_params: None,
                 body,
                 return_unit: false,
                 async_: false,
@@ -914,6 +915,7 @@ fn je2_je3_array_block_and_method_boundaries() {
                 let body = a.stmt_list(&[]);
                 let fun = a.fun_id(FunInfo {
                     params,
+                    loop_params: None,
                     body,
                     is_method: method,
                     return_unit: false,

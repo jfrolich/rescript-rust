@@ -302,7 +302,8 @@ impl Importer {
         }
         if let Source::Expr(e) = s {
             if let j::ExprKind::Fun(f) = a.ek(e) {
-                let ids = a.ident_slice(a.fun(f).params);
+                let info = a.fun(f);
+                let ids = a.ident_slice(info.params);
                 let first = ids
                     .first()
                     .map(|id| self.var(*id))
@@ -311,6 +312,10 @@ impl Importer {
                     if self.var(id).0 != first + index(i) {
                         return Err(Unsupported("non-contiguous JS parameter run"));
                     }
+                }
+                for &id in info.loop_params.map_or(&[][..], |list| a.ident_slice(list)) {
+                    let param = self.var(id);
+                    self.b.vars.flags[param.index()].0 |= VarFlags::LOOP_PARAM;
                 }
                 self.params.insert(
                     f,
@@ -1178,10 +1183,19 @@ impl Exporter<'_> {
                     self.ids.push(self.ident(b.function_parameter(header, i))?);
                 }
                 let params = self.a.ident_list(&self.ids);
+                self.ids.clear();
+                for i in 0..h.params.len() {
+                    let param = b.function_parameter(header, i);
+                    if b.vars.flags(param).contains(VarFlags::LOOP_PARAM) {
+                        self.ids.push(self.ident(param)?);
+                    }
+                }
+                let loop_params = (!self.ids.is_empty()).then(|| self.a.ident_list(&self.ids));
                 let directive = attr.directive.as_deref().map(|s| self.a.str(s));
                 let f = self.a.fun_id(j::FunInfo {
                     is_method: h.flags & FuncHeader::METHOD != 0,
                     params,
+                    loop_params,
                     body: c[0].block()?,
                     return_unit: attr.return_unit,
                     async_: attr.async_,
@@ -1637,6 +1651,7 @@ mod tests {
         assert_eq!(p.side_effect, q.side_effect);
         let again = import_js(&q).unwrap();
         assert_eq!(imported.arena.dump(), again.arena.dump());
+        assert_eq!(imported.arena.vars.flags, again.arena.vars.flags);
         assert_eq!(
             imported
                 .arena
@@ -1744,10 +1759,12 @@ mod tests {
         let ret = a.stmt(S::Return(x));
         let body = a.stmt_list(&[ret]);
         let params = a.ident_list(&[ident(3), ident(4)]);
+        let loop_params = Some(a.ident_list(&[ident(4)]));
         let directive = Some(a.str("use server"));
         E::Fun(a.fun_id(j::FunInfo {
             is_method: true,
             params,
+            loop_params,
             body,
             return_unit: true,
             async_: true,
@@ -2138,6 +2155,7 @@ mod tests {
         let params = a.ident_list(&[ident(1)]);
         let info = a.fun_id(j::FunInfo {
             params,
+            loop_params: None,
             body,
             is_method: false,
             return_unit: false,

@@ -63,6 +63,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 name.push('_');
                 name.push_str(self.arena.vars.name(param).as_str());
                 let copy = self.fresh_variable(&name);
+                self.arena.vars.flags[copy.index()].0 |= crate::bir::VarFlags::LOOP_PARAM;
                 name.clear();
                 self.tail_name = name;
                 self.tail_copies[param.index()] = Some(copy);
