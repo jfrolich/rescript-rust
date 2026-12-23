@@ -303,7 +303,7 @@ pub(crate) struct SwitchStats {
     /// Steps of the record of the seal's walk (`Scope::close_steps`).
     pub close_steps: usize,
     /// Statements copied into lists (`StatementStack::copied`): a moved
-    /// statement is copied, and decided, once per move.
+    /// statement is copied once per move.
     pub statements_copied: usize,
     /// References to JavaScript globals the lowering marked to print as
     /// `globalThis.name`, and the steps of that decision
@@ -341,8 +341,8 @@ pub(crate) struct SwitchStats {
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
-/// legacy tail-call pass on the same program after the flatten and
-/// external-shadow passes, by declared identifier (THREE_TREES 11.4, "T4c
+/// legacy tail-call pass on the same program after the flatten pass, by
+/// declared identifier (THREE_TREES 11.4, "T4c
 /// design" (a) and (b)).
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct DecisionStats {
@@ -387,7 +387,7 @@ pub(crate) struct Lowered {
     /// The imports the replay named in the program, in its order.
     pub name_imports: Vec<crate::bir::ImportId>,
     /// The unit before its lists were sealed and spliced
-    /// ([`lower_for_check`]).
+    /// (`Options::keep_unsealed`).
     pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
 }
 
@@ -398,37 +398,39 @@ pub(crate) fn lower(
     locations: Option<&crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, None, false, true, false, false)
+    unit::lower(input, Options { locations, direct, ..Options::default() })
 }
 
-/// H2: C:1266 compile_external_field_apply; summaries are read-only inputs.
-/// Cost: that of `unit::lower`, which gets the arguments unchanged.
-pub(crate) fn lower_with_resolver(
-    input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
-    direct: bool,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
-) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, direct, resolver, cross_module_inline, check_div_by_zero, jsx_preserve, false)
+/// What a unit is lowered with beside its Lambda. The references are read
+/// only.
+#[derive(Clone, Copy)]
+pub(crate) struct Options<'a> {
+    /// The source locations, for a source map.
+    pub locations: Option<&'a crate::lambda::LamLocTable>,
+    /// The summaries of other modules (H2: C:1266
+    /// compile_external_field_apply).
+    pub resolver: Option<&'a crate::js_ir::ModulePathResolver>,
+    /// The direct mode of invariant P1.
+    pub direct: bool,
+    pub cross_module_inline: bool,
+    pub check_div_by_zero: bool,
+    pub jsx_preserve: bool,
+    /// Export the unit once more, before its lists are sealed
+    /// (`Lowered::unsealed`): check mode compares the decisions of the splice
+    /// with those the legacy pass takes on the program before it
+    /// (`shadow::compare_decisions`). One step per node exported.
+    pub keep_unsealed: bool,
+}
+impl Default for Options<'_> {
+    /// Cost: O(1).
+    fn default() -> Self {
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false }
+    }
 }
 
-/// [`lower_with_resolver`] for check mode, which compares the decisions of
-/// the splice with those the legacy pass takes on the program before it
-/// (`shadow::compare_decisions`): the unit is exported once more, before
-/// its lists are sealed (`Lowered::unsealed`). Cost: that of the lowering
-/// and one step per node exported, in check mode only.
-pub(crate) fn lower_for_check(
-    input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
-) -> Result<Lowered, Unsupported> {
-    unit::lower(input, locations, false, resolver, cross_module_inline, check_div_by_zero, jsx_preserve, true)
+/// [`lower`] with every option. Cost: that of `unit::lower`.
+pub(crate) fn lower_with(input: super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
+    unit::lower(input, options)
 }
 
 /// One immutable summary acquisition per imported module; indexed by ImportId.
@@ -444,7 +446,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The implementation of the lowering's interface (THREE_TREES 11.4,
     /// "T6: the interface"): the JavaScript the lowering writes.
     js: B,
-    /// Export the unit before its lists are sealed (`lower_for_check`).
+    /// `Options::keep_unsealed`.
     keep_unsealed: bool,
     tail_arguments: usize,
     tail_parameters: usize,

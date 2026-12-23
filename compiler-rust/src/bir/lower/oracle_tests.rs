@@ -1982,11 +1982,11 @@ fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
     (arena, closed)
 }
 
-/// `root` lowered as a unit (`lower_with_resolver`), as `names_of` and
+/// `root` lowered as a unit (`lower_with`), as `names_of` and
 /// `adopted_nodes_of` read it.
 fn lower_for_names(arena: &LamArena, root: Lam, resolver: &crate::js_ir::ModulePathResolver, inline: bool, jsx_preserve: bool) -> Lowered {
     let input = bridge::import_for_lowering(arena, root).0.expect("lowering input");
-    lower_with_resolver(input, None, false, Some(resolver), inline, true, jsx_preserve).expect("the lowering supports the unit")
+    lower_with(input, Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() }).expect("the lowering supports the unit")
 }
 
 /// `Log::adopted_nodes` of `root` lowered as a unit: whether an input
@@ -2874,10 +2874,10 @@ fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_an
         // Both imports are outside the interval, as in `unit.rs`.
         let warm = bridge::import_for_lowering(&a, root).0.expect("lowering input");
         let input = bridge::import_for_lowering(&a, root).0.expect("lowering input");
-        drop(lower_with_resolver(warm, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+        drop(lower_with(warm, Options { resolver: Some(&resolver), ..Options::default() }).expect("the lowering supports the unit"));
         let mut lowered = None;
         let allocations = allocation_counter::measure(|| {
-            lowered = Some(lower_with_resolver(input, None, false, Some(&resolver), false, true, false).expect("the lowering supports the unit"));
+            lowered = Some(lower_with(input, Options { resolver: Some(&resolver), ..Options::default() }).expect("the lowering supports the unit"));
         });
         assert_eq!(lowered.expect("lowered").switch_stats.globals_qualified, qualified);
         allocations.count_total as i64

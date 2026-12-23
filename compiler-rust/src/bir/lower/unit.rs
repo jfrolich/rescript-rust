@@ -4,25 +4,16 @@ use super::*;
 /// N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
 /// Consume top-level groups iteratively. No group in this slice creates loop
 /// labels; loop-bearing groups remain Unsupported before label allocation.
-/// Cost: `State::new` (O(N + V + F + G), stated there); `resolver` and
-/// `locations` are borrowed for the unit, O(1) and no allocation (a
+/// Cost: `State::new` (O(N + V + F + G), stated there); the resolver and
+/// the locations are borrowed for the unit, O(1) and no allocation (a
 /// header's location is read where its body is closed, `is_located`);
 /// then one iteration per `Let` or `Seq` on the right spine of the unit
 /// (one step each), which probes and realizes one top-level group
 /// (`State::probe`, `State::realize`; the groups are disjoint subtrees)
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn lower(
-    input: super::super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
-    direct: bool,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
-    keep_unsealed: bool,
-) -> Result<Lowered, Unsupported> {
+pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
@@ -215,13 +206,13 @@ mod tests {
             let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let source_counts = input.storage_counts();
-            let warm = super::super::lower_with_resolver(warm, None, true, None, false, true, false).unwrap();
+            let warm = super::super::lower(warm, None, true).unwrap();
             let visits = warm.switch_stats.source_visits;
             drop(warm);
             let mut result = None;
             let allocations = allocation_counter::measure(|| {
                 allocation_window_start();
-                result = Some(super::super::lower_with_resolver(input, None, true, None, false, true, false).unwrap());
+                result = Some(super::super::lower(input, None, true).unwrap());
                 allocation_window_end();
             });
             let result = result.unwrap();
@@ -265,10 +256,10 @@ mod tests {
             for (lent, (l, r)) in [(None, None), (Some(&locations), Some(&resolver))].into_iter().enumerate() {
                 let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
                 let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-                drop(super::super::lower_with_resolver(warm, l, true, r, false, true, false).unwrap());
+                drop(super::super::lower_with(warm, Options { locations: l, resolver: r, direct: true, ..Options::default() }).unwrap());
                 let mut result = None;
                 let allocations = allocation_counter::measure(|| {
-                    result = Some(super::super::lower_with_resolver(input, l, true, r, false, true, false).unwrap());
+                    result = Some(super::super::lower_with(input, Options { locations: l, resolver: r, direct: true, ..Options::default() }).unwrap());
                 });
                 let result = result.unwrap();
                 assert_eq!(result.program.arena.vars.funcs.len(), width);
@@ -350,7 +341,7 @@ mod tests {
         let body = source.seq_raw(head, tail);
         let root = source.let_(LetKind::Strict, id, value, body);
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap();
-        let from_unit = lower(input, None, false, None, false, true, false, false).unwrap();
+        let from_unit = lower(input, Options::default()).unwrap();
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);
