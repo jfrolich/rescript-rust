@@ -194,6 +194,12 @@ impl Bir {
     pub(crate) fn global_qualified(&self, node: NodeId) -> bool {
         self.node(node).var_qualified()
     }
+    /// An empty arena that keeps every fact of a J row, as the lowering's
+    /// does, for a test outside `bir` that compares with rows.
+    #[cfg(test)]
+    pub(crate) fn for_rows() -> Self {
+        Self { js_scope: Some(lower::scope::Scope::new(0)), ..Self::default() }
+    }
     /// Mark an external JavaScript variable (it has no local binder).
     pub fn mark_js_global(&mut self, var: VarId) {
         self.vars.flags[var.index()].0 |= VarFlags::JS_GLOBAL;

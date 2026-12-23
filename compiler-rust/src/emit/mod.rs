@@ -2,6 +2,8 @@
 mod build;
 #[cfg(test)]
 pub(crate) mod builder;
+#[cfg(test)]
+pub(crate) mod builder_shape;
 mod literal;
 mod naming;
 pub(crate) use naming::{FreeLists, NameStats, Printed, Subject, Tables, compare_with_pass};

@@ -209,7 +209,7 @@ fn printed<'a>(b: &Builder<'a>, value: Expression<'a>) -> String {
         .code
 }
 
-fn mode() -> ReformatOptions {
+pub(crate) fn mode() -> ReformatOptions {
     ReformatOptions { drop_decoration_comments: true, ..Default::default() }
 }
 
@@ -675,7 +675,7 @@ fn clearing_the_builder_keeps_its_capacity() {
 }
 
 /// T6b: statements and statement lists.
-mod statements {
+pub(crate) mod statements {
     use super::*;
     use crate::js_ir::arena::{JsDepsProgram, JsProgram, Stmt, StmtKind, VarDecl};
     use crate::js_ir::op::IdentInfo;
@@ -809,7 +809,7 @@ mod statements {
         scoping
     }
 
-    fn print_program<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32) -> String {
+    pub(crate) fn print_program<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32) -> String {
         use super::super::super::build::Allocate;
         let ast = &b.ast;
         let program =

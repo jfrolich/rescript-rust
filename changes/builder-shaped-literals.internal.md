@@ -1,0 +1,1 @@
+- Build the literals whose JavaScript depends on their shape (records, variants, modules, exceptions, options, templates, JSON) in the builder over the oxc AST. It is compiled for tests only.
