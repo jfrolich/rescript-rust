@@ -3396,7 +3396,7 @@ mod tests {
             })
         };
         let (text, sealed) = form(false);
-        assert_eq!(text, "if ((() => f(), g())()) {\n  f();\n} else {\n  g();\n}\n\n");
+        assert_eq!(text, "if ((() => (f(), g()))()) {\n  f();\n} else {\n  g();\n}\n\n");
         assert_eq!(did(sealed), (4, [0, 0, 1, 0, 0, 0, 0], 0, 0));
         let (text, sealed) = form(true);
         assert_eq!(text, "if ((() => {\n    f();\n    g();\n  })()) {\n  f();\n} else {\n  g();\n}\n\nreturn h();\n\n");

@@ -142,18 +142,6 @@ impl Random {
         }
     }
 
-    /// Not a power, for which OCaml writes no parentheses there ("Forms where
-    /// OCaml's program does not run"), nor another `0 - x`: of integers, whose
-    /// `--x` would be a decrement, the lowering makes `-(-x | 0)`.
-    fn operand_of_prefix(&mut self, depth: u32) -> Expr {
-        loop {
-            let value = self.expr(depth);
-            if !matches!(self.a.ek(value), ExprKind::Bin(BinOp::Pow | BinOp::Minus, ..)) {
-                return value;
-            }
-        }
-    }
-
     /// What an assignment writes.
     fn assigned(&mut self, depth: u32) -> Expr {
         let variables: Vec<_> = self.scope.iter().filter(|(_, bound)| *bound == Bound::Value).map(|(id, _)| *id).collect();
@@ -172,8 +160,7 @@ impl Random {
     }
 
     /// Whether `e` is under a `Some` that prints as its value and is
-    /// something, looking through every one, that needs parentheses where OCaml
-    /// writes none.
+    /// something, looking through every one.
     fn is_some_of(&self, mut e: Expr, bad: impl Fn(ExprKind) -> bool) -> bool {
         let mut some = false;
         while let ExprKind::OptionalBlock(inner, true) = self.a.ek(e) {
@@ -182,20 +169,17 @@ impl Random {
         some && bad(self.a.ek(e))
     }
 
-    /// Whether `e` is an object or a method under a `Some`, which OCaml begins a
-    /// statement with ("Forms where OCaml's program does not run").
-    fn is_no_statement(&self, e: Expr) -> bool {
-        self.is_some_of(e, |kind| match kind {
-            ExprKind::Object(..) => true,
-            ExprKind::Fun(function) => self.a.fun(function).is_method,
-            _ => false,
-        })
+    /// Whether `e` is an object of at most one field under a `Some`, which the
+    /// legacy printer writes as a block ("Accepted departures where OCaml's
+    /// program runs").
+    fn is_label(&self, e: Expr) -> bool {
+        self.is_some_of(e, |kind| matches!(kind, ExprKind::Object(props) if self.a.props(props).len() < 2))
     }
 
     fn effect_statement(&mut self) -> StmtKind {
         loop {
             let value = self.value(2);
-            if !self.is_no_statement(value) {
+            if !self.is_label(value) {
                 return StmtKind::Exp(value);
             }
         }
@@ -254,20 +238,18 @@ impl Random {
                 ];
                 // JavaScript has no `<` after an element, which begins another.
                 let op = OPERATORS[self.below(if self.preserve { 9 } else { 10 }) as usize];
-                // Nor a prefix operator before `**`, which OCaml writes.
-                let left = if op == BinOp::Pow { self.target() } else { self.expr(depth) };
-                ExprKind::Bin(op, left, self.expr(depth))
+                ExprKind::Bin(op, self.expr(depth), self.expr(depth))
             }
             18 => {
                 let zero = self.number(0);
-                ExprKind::Bin(BinOp::Minus, zero, self.operand_of_prefix(depth))
+                ExprKind::Bin(BinOp::Minus, zero, self.expr(depth))
             }
             19 => {
                 let target = self.assigned(depth);
                 ExprKind::Bin(BinOp::Eq, target, self.value(depth))
             }
             5..=7 => ExprKind::Seq(self.expr(depth), self.expr(depth)),
-            8 => ExprKind::JsNot(self.operand_of_prefix(depth)),
+            8 => ExprKind::JsNot(self.expr(depth)),
             9 => ExprKind::Cond(self.expr(depth), self.expr(depth), self.expr(depth)),
             10..=12 => {
                 let (callee, args) = (self.target(), self.values(3, depth));
@@ -358,15 +340,12 @@ impl Random {
         body
     }
 
-    /// A sequence is no value of a `return` once the statements are flat. Under
-    /// a `Some` it is, but as all of an arrow's body OCaml writes it without
-    /// parentheses; an object there may be a statement.
+    /// A sequence is no value of a `return` once the statements are flat. An
+    /// object under a `Some` there may be a statement.
     fn return_(&mut self) -> Stmt {
         let value = loop {
             let value = self.value(2);
-            let refused = matches!(self.a.ek(value), ExprKind::Seq(..))
-                || self.is_some_of(value, |kind| matches!(kind, ExprKind::Seq(..)))
-                || self.is_no_statement(value);
+            let refused = matches!(self.a.ek(value), ExprKind::Seq(..)) || self.is_label(value);
             if !refused {
                 break value;
             }
@@ -1407,6 +1386,31 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
             let value = b.bin(BinOp::Or, left, right).unwrap();
             b.exp(value)
         })]
+    });
+    // Both at once is another test. As the right side of a chain it is asked
+    // for a pair, which would refuse two targets that are no names.
+    prints("v5 === null && v5 === undefined;", |b, when| {
+        [when.over(b, is_undefined, |b, right| {
+            let left = is_null(b);
+            let value = b.bin(BinOp::And, left, right).unwrap();
+            b.exp(value)
+        })]
+    });
+    prints("v1() && v2() === null && v3() === undefined;", |b, when| {
+        [when.over(
+            b,
+            |b| call(b, 3),
+            |b, target| {
+                let undefined = b.undefined(false);
+                let right = test(b, target, undefined);
+                let (target, null) = (call(b, 2), b.null());
+                let left = test(b, target, null);
+                let right = b.bin(BinOp::And, left, right).unwrap();
+                let first = call(b, 1);
+                let value = b.bin(BinOp::And, first, right).unwrap();
+                b.exp(value)
+            },
+        )]
     });
     // Two references until then: both are replaced, and one alone.
     for (uses, text) in [(2, "v5 == null;"), (1, "")] {
