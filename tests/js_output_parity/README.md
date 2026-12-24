@@ -144,6 +144,10 @@ Current focused coverage:
 - `interface_patterns.res`: a minimized interface-backed case covering `.resi`
   CMI flow, abstract implementation types, nested module signatures, and named
   polymorphic-variant widening.
+- `required_modules/`: modules with an effect that are imported dynamically and
+  asked for statically before or after it, by the passes or by the lowering, or
+  through an inlined function, with no reference left; and the import of an
+  external module that shadows no global once nothing reads it.
 - `module_boundary_patterns/`: a multi-source fixture covering local module
   artifacts, `.resi` plus `.res` provider compilation, consumer imports, module
   aliases, abstract exported values, and cross-module optimization reads.
