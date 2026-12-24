@@ -172,3 +172,33 @@ let labelsUnderShortCircuit = n =>
         }
     }
   }
+
+// The two equal cases share one body, a static catch: its cases assign when
+// OCaml asks for the value first.
+let labelsUnderSharedCase = n =>
+  if test(1) {
+    test(2)
+  } else {
+    switch n {
+    | 0 => test(3)
+    | 1 | 3 =>
+      if test(4) {
+        throw(Ended("four"))
+      } else {
+        throw(Ended("other"))
+      }
+    | 6 =>
+      test(5) && {
+          for i in 0 to 2 {
+            switch number(i) {
+            | 1 => continue
+            | 2 => break
+            | 3 => log(3)
+            | _ => log(4)
+            }
+          }
+          test(6)
+        }
+    | _ => test(7)
+    }
+  }

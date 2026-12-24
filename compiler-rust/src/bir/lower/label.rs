@@ -67,6 +67,7 @@ enum Kind {
     If,
     Short,
     Switch,
+    Catch,
     Try,
     Finally,
     Loop,
@@ -173,7 +174,10 @@ impl Schedule {
     fn child_class(kind: Kind, index: usize, len: usize, requested: usize, actual: usize) -> usize {
         match kind {
             Kind::Forward | Kind::Group if index + 1 == len => requested,
-            Kind::Switch if index != 0 => {
+            // The body of a static catch and its handlers assign one result
+            // (compiler/core/lam_compile.ml:1216-1256).
+            Kind::Switch if index == 0 => actual,
+            Kind::Switch | Kind::Catch => {
                 if assigns(requested) {
                     A
                 } else {
@@ -212,8 +216,8 @@ impl Schedule {
             })
         }
     }
-    /// O(arity): compute the cost of each class while source children complete. The
-    /// number of continuation classes is fixed; no source body is revisited.
+    /// O(arity): compute the cost of each class while source children complete.
+    /// The number of classes is fixed; no source body is revisited.
     fn complete(&mut self, free: bool) {
         let frame = self.frames.pop().expect("label frame");
         let start = self.edges.len();
@@ -403,6 +407,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }
             }
             View::Switch { .. } | View::StrSwitch { .. } => Kind::Switch,
+            View::Catch { .. } => Kind::Catch,
             View::Try { .. } => Kind::Try,
             View::TryFinally { .. } => Kind::Finally,
             View::While { .. }
