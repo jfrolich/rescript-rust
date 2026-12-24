@@ -11,12 +11,13 @@
 //! known from two facts of its declaration, [`Checks::kept`] and
 //! [`Checks::heads`].
 
-use super::Stop;
 use super::decl::{DeclRow, Decls, NO_DECL};
 use super::expand::{ABBREV, ALIAS, PRIVATE};
 use super::foreign::ForeignTypes;
 use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::unify::{Checker, childless};
+use super::walk::typetexp::AnnotState;
+use super::{Declined, Stop};
 
 /// A use of an abbreviation of the group in the manifest of another, or in
 /// its own.
@@ -132,6 +133,48 @@ const ENTERED: u32 = 1;
 const LEFT: u32 = 2;
 
 impl Decls {
+    /// Declines the group just translated when it gives one of its members to
+    /// an earlier abbreviation whose parameters are no plain variables, all
+    /// different (`Declined::TiedRecursion`). To expand such a use is to
+    /// unify its arguments with the parameters and so with each other. While
+    /// the group is open one of them can be a stub, so this ties nothing for
+    /// good; OCaml does it again in `check_well_founded`, on the finished
+    /// types, and what it answers depends on which argument comes first
+    /// (CHECKER_REWRITE 10.16, decision 49; R5a-8).
+    ///
+    /// 1 step a node below the arguments of those uses ([`AnnotState::tied`]),
+    /// each once; none for a group without one.
+    pub(super) fn tied_recursion(&mut self, c: &mut Checker, st: &AnnotState) -> Result<(), Stop> {
+        if st.tied.is_empty() {
+            return Ok(());
+        }
+        let met = self.marks(1);
+        self.checks.work.clear();
+        for &ty in &st.tied {
+            self.push_children(c, c.g.nodes[ty.0 as usize]);
+        }
+        while let Some(ty) = self.checks.work.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = c.g.repr(ty);
+            if std::mem::replace(self.mark(c, ty), met) == met {
+                continue;
+            }
+            let node = c.g.nodes[ty.0 as usize];
+            if node.tag() == CONSTR && self.in_group(node.a) {
+                return Err(Stop::Declined(Declined::TiedRecursion));
+            }
+            self.push_children(c, node);
+        }
+        Ok(())
+    }
+
+    /// O(1): the type index is one of the group's. One above them is of a type
+    /// of another unit that an annotation of the group named first.
+    fn in_group(&self, type_index: u32) -> bool {
+        (self.group..self.group + self.group_len).contains(&type_index)
+    }
+
     /// Steps 12 to 15 for the group just installed (compiler/ml/typedecl.ml:
     /// 1601-1625): `Stop::Error` for `Recursive_abbrev`, `Cycle_in_def`,
     /// `Parameters_differ` and `Unbound_type_var`. CHECKER_REWRITE 10.16 has
@@ -323,14 +366,14 @@ impl Decls {
         let first = self.marks(5);
         for at in row.params..row.params + u32::from(row.arity) {
             let param = self.params[at as usize];
-            self.visit(c, param, first, first, None)?;
+            self.visit(c, param, first, first, false)?;
         }
         if row.manifest.0 != NONE {
-            self.visit(c, row.manifest, first, first + 2, Some(self.group))?;
+            self.visit(c, row.manifest, first, first + 2, true)?;
         }
         for at in self.types_of(row) {
             let ty = self.types[at];
-            self.visit(c, ty, first, first + 2, None)?;
+            self.visit(c, ty, first, first + 2, false)?;
         }
         Ok(())
     }
@@ -344,8 +387,8 @@ impl Decls {
     /// `parameters` is the mark of a variable of the parameters: the walk of
     /// the parameters (`walk == parameters`) gives it, any other asks for
     /// it. `ENTERED` and `LEFT` of `walk` are the marks of a node on the
-    /// path and of a finished one. With `group`, the uses of abbreviations
-    /// from that type index on are written down.
+    /// path and of a finished one. With `uses`, those of the group's
+    /// abbreviations are written down.
     ///
     /// Ends: a node is entered once. 2 steps a node.
     fn visit(
@@ -354,7 +397,7 @@ impl Decls {
         root: Ty,
         parameters: u32,
         walk: u32,
-        group: Option<u32>,
+        uses: bool,
     ) -> Result<(), Stop> {
         let mut dropped = false;
         let mut next = Some(root);
@@ -386,12 +429,10 @@ impl Decls {
                 }
                 *mark = walk + ENTERED;
                 self.checks.work.push(Ty(ty.0 | LEAVE));
-                // Rows of other units' types follow the group's own.
-                let own = self.group..self.group + self.group_len;
                 match abbreviation(c, node) {
                     None => self.push_children(c, node),
-                    Some(index) if own.contains(&index) => {
-                        if group.is_some() {
+                    Some(index) if self.in_group(index) => {
+                        if uses {
                             self.checks.uses.push(Use { ty, dropped });
                         }
                         self.push_children(c, node);
