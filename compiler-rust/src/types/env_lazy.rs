@@ -6,6 +6,7 @@
 //! each lookup. This module provides the cached qualified view that the hot
 //! module-resolution paths use as their source of truth.
 
+use crate::cmi::enclosing_names::EnclosingModule;
 use crate::fast_hash::AHashMap as HashMap;
 use crate::types::path::PathView;
 use std::cell::{OnceCell, RefCell};
@@ -919,6 +920,7 @@ fn scan_child_component_from_signature(
     };
     let start_index = cursor.next_index;
     let mut found = None;
+    let enclosing = Rc::new(EnclosingModule::new(**access_path, signature.clone(), None));
 
     // OCaml compiler/ml/env.ml:1530-1578 computes component paths once,
     // stores module declarations in `comp_modules` at env.ml:1568-1569, and
@@ -953,7 +955,8 @@ fn scan_child_component_from_signature(
                         strengthened_child_env_decl(md, *id, strengthen_source, runtime_pos, ctx),
                         md.clone(),
                         child_access_path,
-                        Some(((**access_path), signature.clone())),
+                        // The items of `signature` name outer ones by path.
+                        Some(enclosing.clone()),
                     );
                     working_env
                         .local_module_components_shared(&Path::pident(*id))
@@ -1873,33 +1876,6 @@ impl QualifiedModuleComponents {
                     return Some((runtime_pos, id, md));
                 }
             }
-            for component_path in ctx.component_paths_for_alias_source(self.access_path.as_ref()) {
-                let Some((id, md)) = ctx.find_qualified_module_decl(&component_path, name) else {
-                    continue;
-                };
-                let selected_path =
-                    submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md);
-                if !module_decl_is_self_alias_for_access_path(&md, &selected_path) {
-                    // Same sharing as above, but reached from the flattened backing
-                    // component view after the selected path forced the declaration.
-                    self.tables
-                        .qualified_modules
-                        .borrow_mut()
-                        .insert(name.to_string(), (id, md.clone()));
-                    ctx.register_qualified_module_decl(
-                        self.access_path.as_ref(),
-                        name,
-                        id,
-                        md.clone(),
-                    );
-                    return Some((runtime_pos, id, md));
-                }
-                // OCaml compiler/ml/env.ml:1568 stores the module-declaration thunk
-                // from the raw component item. A cached self alias can be produced by
-                // compiler/ml/mtype.ml:98-102 strengthening, but env.ml:865-882
-                // `find_module` still forces the raw thunk and applies
-                // compiler/ml/subst.ml:351-364 before returning it.
-            }
         }
 
         let (id, md) = match &self.signature[idx] {
@@ -2149,13 +2125,10 @@ fn build_local_module_components(
     let env = stored.seed_env.as_ref();
     let access_path = &stored.access_path;
     let md = &stored.module_decl;
-    let parent_substitution_context =
-        stored
-            .parent_context
-            .as_ref()
-            .map(|(parent_access_path, parent_sig)| {
-                (parent_access_path, parent_sig.as_ref().as_slice())
-            });
+    let parent_substitution_context = stored
+        .parent_context
+        .as_ref()
+        .map(|parent| (parent.path(), parent.signature().as_slice()));
     let source_prefix = stored.source_prefix.get();
     if ctx.persistent_env_is_in_process()
         && let Some(alias_path) = md.md_type.ident_or_alias_path()
@@ -2373,6 +2346,14 @@ fn build_local_module_components(
             ctx,
         );
     }
+    if let Some(enclosing) = &stored.parent_context {
+        crate::cmi::enclosing_names::qualify_enclosing_names(
+            &mut qualified_sig,
+            access_path,
+            Some(enclosing),
+            ctx,
+        );
+    }
     if raw_sig.len() != qualified_sig.len() {
         return None;
     }
@@ -2406,7 +2387,11 @@ fn build_local_module_components(
     // stores the raw child module only after creating the thunk.
     let mut working_env = Some(env.clone());
     let use_qualified_items_for_env = matches!(md.md_type, super::decl::ModuleType::MtyAlias(..));
-    let qualified_sig_for_children = qualified_sig.clone();
+    let enclosing = Rc::new(EnclosingModule::new(
+        *access_path,
+        qualified_sig.clone(),
+        stored.parent_context.clone(),
+    ));
     let mut child_components = HashMap::new();
     let mut runtime_pos = 0usize;
 
@@ -2434,51 +2419,38 @@ fn build_local_module_components(
             | (SignatureItem::SigClass, SignatureItem::SigClass) => {
                 runtime_pos += 1;
             }
-            (SignatureItem::SigModule(id, child_md, _), SignatureItem::SigModule(_, qmd, _)) => {
+            (SignatureItem::SigModule(id, child_md, _), SignatureItem::SigModule(..)) => {
                 if let Some(working_env) = working_env.as_mut() {
                     let child_access_path =
                         ctx.dotted_from_ident(shared_access_path.clone(), *id, runtime_pos as i32);
-                    // OCaml compiler/ml/env.ml:1556-1568 gives a child's
-                    // component thunk and the evolving `env` the raw `md`;
-                    // the thunk prefixes it with `sub` (env.ml:1519,
-                    // 1369-1410 `prefix_idents`). Rust materializes that
-                    // substitution in the qualified item, except for an
-                    // alias: its target is a sibling bound in the evolving
-                    // env (`module A = R`), and its prefixed form names the
-                    // parent's access path (`O.R`), which is not bound there
-                    // when the parent is itself an alias (`module O = Outer`).
-                    // The alias child's components substitute the parent's
-                    // paths themselves (`parent_context` below).
-                    let item_md = if use_qualified_items_for_env
-                        && !matches!(child_md.md_type, super::decl::ModuleType::MtyAlias(..))
-                    {
-                        qmd
-                    } else {
-                        child_md
-                    };
-                    let env_decl = strengthened_child_env_decl(
-                        item_md,
-                        *id,
-                        shared_source_prefix
-                            .as_ref()
-                            .filter(|source| !source.same(access_path)),
-                        runtime_pos,
-                        ctx,
-                    );
-                    let component_decl = item_md.clone();
-                    working_env.add_module_with_component_context(
-                        *id,
-                        env_decl,
-                        component_decl,
+                    // Two tables a child, as in OCaml. What the parent gives
+                    // out is the declaration under the substitution of every
+                    // module around it, at the access path
+                    // (env.ml:1573-1578). The evolving `env` has the raw
+                    // declaration at the child's own identifier
+                    // (env.ml:1579): the items after it name it so, and a
+                    // path that starts at a module still being built is not
+                    // bound there.
+                    let stored = Rc::new(StoredModuleComponents::new_with_parent_context(
+                        working_env.clone(),
                         child_access_path,
-                        Some((*access_path, qualified_sig_for_children.clone())),
-                    );
-                }
-                if let Some(working_env) = working_env.as_ref()
-                    && let Some(stored) =
-                        working_env.local_module_components_shared(&Path::pident(*id))
-                {
+                        child_md.clone(),
+                        Some(enclosing.clone()),
+                    ));
                     child_components.insert(id.name().to_string(), (runtime_pos, stored));
+                    let strengthen_source = shared_source_prefix
+                        .as_ref()
+                        .filter(|source| !source.same(access_path));
+                    working_env.add_module(
+                        *id,
+                        strengthened_child_env_decl(
+                            child_md,
+                            *id,
+                            strengthen_source,
+                            runtime_pos,
+                            ctx,
+                        ),
+                    );
                 }
                 runtime_pos += 1;
             }
@@ -2515,7 +2487,7 @@ pub(crate) struct StoredModuleComponents {
     seed_env: Box<super::env::Env>,
     access_path: Path,
     module_decl: ModuleDeclaration,
-    parent_context: Option<(Path, Arc<Signature>)>,
+    parent_context: Option<Rc<EnclosingModule>>,
     /// For a child of components whose signature names its items through an
     /// in-process unit (`Unit.Sub.t`), that unit-rooted path of this child.
     source_prefix: OnceCell<Path>,
@@ -2554,7 +2526,7 @@ impl StoredModuleComponents {
         seed_env: super::env::Env,
         access_path: Path,
         module_decl: ModuleDeclaration,
-        parent_context: Option<(Path, Arc<Signature>)>,
+        parent_context: Option<Rc<EnclosingModule>>,
     ) -> Self {
         Self {
             seed_env: Box::new(seed_env),
@@ -2624,21 +2596,13 @@ impl StoredModuleComponents {
             return Some(f(components.as_ref()));
         }
         if let Some(components) = self.cached.get().cloned() {
-            // A shared result is valid for this compilation only when it
-            // answers the build's guarded reads the same way.
-            let piece = self.cached_piece.get();
-            if piece.is_none_or(|piece| ctx.store_guards_hold(piece)) {
-                if ctx.compiler_counters_enabled() {
-                    crate::perf_counters::record_stored_component_cached(ctx);
-                }
-                if let Some(piece) = piece {
-                    ctx.touch_store_piece(piece);
-                }
-                return Some(f(components.as_ref()));
+            if ctx.compiler_counters_enabled() {
+                crate::perf_counters::record_stored_component_cached(ctx);
             }
-            if super::context::store_debug_enabled() {
-                eprintln!("[store-guard-miss] {}", self.access_path.name());
+            if let Some(piece) = self.cached_piece.get() {
+                ctx.touch_store_piece(piece);
             }
+            return Some(f(components.as_ref()));
         }
 
         if self.in_store {
@@ -2648,16 +2612,13 @@ impl StoredModuleComponents {
                 return Some(f(components.as_ref()));
             }
             let (components, piece) =
-                ctx.build_in_store_guarded(|| self.build_components(pers_env, ctx, cache_mode));
+                ctx.build_in_store(|| self.build_components(pers_env, ctx, cache_mode));
             let components = Rc::new(components?);
             match piece {
                 Some(piece) => {
+                    // Set already when the build itself asked for it.
                     if self.cached.set(components.clone()).is_ok() {
                         let _ = self.cached_piece.set(piece);
-                    } else {
-                        // The shared result failed this compilation's guards:
-                        // keep this build for the rest of the compilation.
-                        ctx.set_local_stored_components(self.local_id, components.clone());
                     }
                 }
                 // Built from this compilation's private state (such as a
@@ -2713,18 +2674,26 @@ impl StoredModuleComponents {
         let parent_context = self
             .parent_context
             .as_ref()
-            .map(|(path, sig)| (path, sig.as_ref().as_slice()));
+            .map(|parent| (parent.path(), parent.signature().as_slice()));
         let compute_component_result = || {
             // OCaml compiler/ml/env.ml:1595-1602 stores `fcomp_res =
             // Subst.modtype sub ty_res` in `Functor_comps` when the functor
             // component table is forced. compiler/ml/env.ml:1744-1756 then
             // reuses that cached result for each `components_of_functor_appl`
             // argument before applying `Subst.add_module fcomp_param p2`.
-            crate::cmi::persistent_env::freshen_functor_component_module_type(
+            let mut result = crate::cmi::persistent_env::freshen_functor_component_module_type(
                 result.as_ref(),
                 parent_context,
                 ctx,
-            )
+            );
+            if let Some(enclosing) = &self.parent_context {
+                crate::cmi::enclosing_names::qualify_enclosing_names_of_result(
+                    &mut result,
+                    enclosing,
+                    ctx,
+                );
+            }
+            result
         };
         let component_result = if self.of_view.get() {
             // Instantiated for the compilation: the result's nodes are its
