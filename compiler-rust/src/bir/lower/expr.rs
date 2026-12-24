@@ -144,7 +144,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let mut out = self.realize(cx, child);
             if let Resume::Prim(prim) = resume {
                 if matches!(self.arena.primitive(prim.primitive).primitive, crate::lambda::lam_primitive::Primitive::Pdebugger) {
-                    if let Some(value) = out.value.take() { self.drop_pure_effect(value); }
+                    if let Some(value) = out.value.take() { self.push_effect_value(value); }
                     out.value = Some(self.js.undefined(&mut self.arena, true));
                 }
             }
@@ -241,9 +241,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
-                    // in the continuations that convert a value (1.4) too.
+                    // in the continuations that convert a value (1.4), and in
+                    // effect position, where an enclosing conditional still
+                    // decides whether it is a value or an effect.
                     Probed::Free(tail)
-                        if head.is_some() && !keeps_value && !self.statements.has_statements(first.stmts) =>
+                        if head.is_some()
+                            && !matches!(cx.cont, Cont::Value(_))
+                            && !self.statements.has_statements(first.stmts) =>
                     {
                         let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);
@@ -257,15 +261,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 };
                 let mut second = self.realize(cx, tail);
                 if let Some(value) = head {
-                    if keeps_value && !self.statements.has_statements(second.stmts) {
-                        let second_value = second.value.expect("value continuation");
-                        let value = if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-                            self.js.release(&mut self.arena, value);
-                            second_value
-                        } else {
-                            self.js.seq_rule(&mut self.arena, value, second_value)
-                        };
-                        second.value = Some(value);
+                    // compiler/core/js_output.ml:127-137: a comma only when
+                    // neither part has statements. A head after a statement is
+                    // one too, or `{s; b}; d` would equal `s; {b; d}`.
+                    if keeps_value
+                        && !self.statements.has_statements(first.stmts)
+                        && !self.statements.has_statements(second.stmts)
+                    {
+                        second = self.seq(cx, value, second);
                     } else {
                         self.hold_effect(slot, value);
                     }
@@ -304,22 +307,34 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
         }
     }
-    /// K2: O:339 push_effect_expression into the slot reserved after the head
-    /// of a sequence. One step per comma operand of the value; each
-    /// statement is held once, O(1), and the hold placed in O(1).
-    fn hold_effect(&mut self, slot: u32, value: B::E) {
-        let statements = &mut self.statements;
-        let mark = statements.held_mark();
-        self.js.effect(&mut self.arena, value, |s| statements.hold(s));
-        statements.fill_held_since(slot, mark);
+    /// K2: the head of a sequence as a statement in the slot reserved after
+    /// it. O(1), plus `effect_statement`'s cost.
+    pub(super) fn hold_effect(&mut self, slot: u32, value: B::E) {
+        let mark = self.statements.held_mark();
+        if let Some(statement) = self.effect_statement(value) {
+            self.statements.hold(statement);
+        }
+        self.statements.fill_held_since(slot, mark);
     }
-    /// K2: O:339 push_effect_expression. Calls may have effects; pure values
-    /// are removed and comma values are split before statements are emitted.
-    /// Cost: O(R): releases the R nodes owned by a discarded strict expression; the purity
-    /// decision reads one cached flag.
-    pub(super) fn drop_pure_effect(&mut self, value: B::E) {
-        let statements = &mut self.statements;
-        self.js.effect(&mut self.arena, value, |s| statements.push(s));
+    /// A value used for its effect as one statement, a comma expression
+    /// included, or nothing for a value without effect
+    /// (compiler/core/js_output.ml:63-67 block_with_opt_expr). Splitting it is
+    /// left to the flatten pass, after `if_statement` compared the branches.
+    /// One step per part of the comma, plus the nodes released.
+    fn effect_statement(&mut self, value: B::E) -> Option<B::S> {
+        if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
+            self.js.release(&mut self.arena, value);
+            return None;
+        }
+        let value = self.js.effect_parts(&mut self.arena, value)?;
+        Some(self.js.exp_rule(&mut self.arena, value))
+    }
+    /// `effect_statement` at the top of the stack. One step per part of the
+    /// comma, plus the nodes released.
+    pub(super) fn push_effect_value(&mut self, value: B::E) {
+        if let Some(statement) = self.effect_statement(value) {
+            self.statements.push(statement);
+        }
     }
 }
 

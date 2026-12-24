@@ -348,6 +348,43 @@ pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: E
     }
 }
 
+/// What [`push_effect_expression`] would push, as one comma expression with
+/// the nesting of `expr`, or `None` when no part has an effect.
+///
+/// Cost: one step per part, on explicit stacks; a node is built only where a
+/// part below it is dropped.
+pub(crate) fn effect_parts(j: &mut JsArena, expr: Expr) -> Option<Expr> {
+    enum Work {
+        Read(Expr),
+        Join(Expr),
+    }
+    let mut work = smallvec::SmallVec::<[Work; 8]>::from_iter([Work::Read(expr)]);
+    let mut kept = smallvec::SmallVec::<[Option<Expr>; 8]>::new();
+    while let Some(next) = work.pop() {
+        match next {
+            Work::Read(expr) => {
+                let expr = effect_value_without_unit(j, expr);
+                if let ExprKind::Seq(left, right) = j.ek(expr) {
+                    work.extend([Work::Join(expr), Work::Read(right), Work::Read(left)]);
+                } else {
+                    kept.push((!js_expr_no_side_effects(j, expr)).then_some(expr));
+                }
+            }
+            Work::Join(expr) => {
+                let ExprKind::Seq(old_left, old_right) = j.ek(expr) else { unreachable!() };
+                let right = kept.pop().expect("the right part was read");
+                let left = kept.pop().expect("the left part was read");
+                kept.push(match (left, right) {
+                    (Some(left), Some(right)) if (left, right) == (old_left, old_right) => Some(expr),
+                    (Some(left), Some(right)) => Some(E::seq(left, right, j)),
+                    (left, right) => left.or(right),
+                });
+            }
+        }
+    }
+    kept.pop().flatten()
+}
+
 /// Mirrors OCaml's `S.exp` (js_stmt_make.ml:45-53): keeps pure expressions as
 /// `Exp` statements except for literal `Number`/`Undefined` payloads, which
 /// are silently dropped (along with the Number/Undefined side of a top-level
@@ -394,7 +431,7 @@ pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -
 /// (`EffectCall Not_tail`) a field or array store is the bare assignment, so
 /// the primitive's `with_source_loc` lands on the assignment itself rather
 /// than on a `(assignment, undefined)` sequence.
-fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
+pub(crate) fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
     let ExprKind::Seq(left, right) = j.ek(expr) else {
         return expr;
     };

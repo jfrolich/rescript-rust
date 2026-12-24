@@ -565,9 +565,7 @@ impl<'r> JsPrinter<'r> {
                     self.newline();
                 }
             }
-            if self.statement_prints_anything(*stmt, top_level) {
-                self.print_statement(*stmt, top_level);
-            }
+            self.print_statement(*stmt, top_level);
         }
     }
 
@@ -592,33 +590,6 @@ impl<'r> JsPrinter<'r> {
         self.mark_source_loc(a.stmt_loc(stmt));
     }
 
-    fn statement_prints_anything(&self, stmt: Stmt, top_level: bool) -> bool {
-        self.a.stmt_comment(stmt).is_some()
-            || self.statement_desc_prints_anything(self.a.sk(stmt), top_level)
-    }
-
-    fn statement_desc_prints_anything(&self, desc: StmtKind, _top_level: bool) -> bool {
-        let a = self.a;
-        match desc {
-            StmtKind::Block(stmts) => a
-                .stmts(stmts)
-                .iter()
-                .any(|stmt| self.statement_prints_anything(*stmt, false)),
-            StmtKind::Variable(decl) => {
-                let decl = a.var(decl);
-                match decl.ident_info.used_stats {
-                    UsedStats::DeadPure => false,
-                    UsedStats::DeadNonPure => decl.value.is_some_and(|value| {
-                        !matches!(a.ek(value), ExprKind::Var(_) | ExprKind::Qualified(_))
-                    }),
-                    _ => true,
-                }
-            }
-            StmtKind::Exp(expr) => expression_statement_prints_anything(a, expr),
-            _ => true,
-        }
-    }
-
     fn write_label(&mut self, label: Option<super::arena::StrId>) {
         if let Some(label) = label {
             self.write(self.a.text(label));
@@ -631,11 +602,9 @@ impl<'r> JsPrinter<'r> {
         let a = self.a;
         match desc {
             StmtKind::Block(stmts) => {
-                let stmts = a.stmts(stmts);
-                if stmts.is_empty() {
-                    return;
-                }
-                self.print_statements(stmts, false);
+                // js_dump.ml:1262: the statements of a block at the top are
+                // printed as those around it.
+                self.print_statements(a.stmts(stmts), top_level);
             }
 
             StmtKind::Variable(decl) => {
@@ -651,14 +620,17 @@ impl<'r> JsPrinter<'r> {
                     _ => {}
                 }
 
+                if let Some(value) = decl.value
+                    && matches!(a.ek(value), ExprKind::Fun(_))
+                {
+                    // js_dump.ml:1187: before the name, at the top or not.
+                    self.mark_source_loc(a.expr_loc(value));
+                }
                 if top_level
                     && let Some(value) = decl.value
                     && let ExprKind::Fun(f) = a.ek(value)
                 {
                     let info = a.fun(f);
-                    // js_dump.ml:1278-1280: `mark_source_loc f e.source_loc`
-                    // before `pp_function`.
-                    self.mark_source_loc(a.expr_loc(value));
                     self.print_function_declaration(
                         &decl.ident,
                         info.is_method,
@@ -686,7 +658,11 @@ impl<'r> JsPrinter<'r> {
                 self.write_label(label);
                 self.write("while ");
                 self.write_char('(');
-                self.with_indent(1, |this| this.print_expression(cond, 0));
+                if is_one(a, cond) {
+                    self.write("true");
+                } else {
+                    self.with_indent(1, |this| this.print_expression(cond, 0));
+                }
                 self.write(") ");
                 self.print_brace_block(a.stmts(body));
                 self.semi();
@@ -1081,7 +1057,6 @@ impl<'r> JsPrinter<'r> {
             if !is_undefined_literal(a, value) {
                 self.write(" = ");
                 if let Some((_, info)) = fun {
-                    self.mark_source_loc(a.expr_loc(value));
                     // OCaml reference: compiler/core/js_dump.ml:337-360 builds
                     // `set_env` including `Name_non_top id`, then
                     // compiler/core/js_dump.ml:411-414 prints the function in
@@ -1254,9 +1229,9 @@ impl<'r> JsPrinter<'r> {
                 this.write(" =>");
             }
 
-            // Body
+            // Body. One that only returns `undefined` is empty, and a directive
+            // is not printed then (js_dump.ml:468).
             if use_arrow
-                && directive.is_none()
                 && body.len() == 1
                 && return_is_undefined(a, body[0])
             {
@@ -1377,6 +1352,9 @@ impl<'r> JsPrinter<'r> {
         (this_binding, rendered_params)
     }
 
+    /// The braces of a function and what is in them (js_dump.ml:445 and 477,
+    /// `P.brace_vgroup f 1`, and `print_directive`): each part ends its own
+    /// line, so a body without statements leaves an indented empty line.
     fn print_function_body_block(
         &mut self,
         body: &[Stmt],
@@ -1384,60 +1362,27 @@ impl<'r> JsPrinter<'r> {
         directive: Option<&str>,
         this_binding: Option<&Name>,
     ) {
-        let body_prints_any = function_body_prints_any(self.a, body);
         self.write(" {");
-        if this_binding.is_none() && directive.is_none() && !body_prints_any {
-            self.indent();
-            self.output.push('\n');
-            for _ in 0..self.indent {
-                self.output.push_str(self.indent_str);
-            }
-            self.output.push('\n');
-            self.last_new_line = true;
-            self.dedent();
-            self.write_char('}');
-            return;
-        }
-        if this_binding.is_some() || !body.is_empty() || directive.is_some() {
-            self.indent();
-            // A directive must be the first statement of the body, so it
-            // comes before `let self = this` (js_dump.ml, `pp_function`).
-            let directive = match this_binding {
-                Some(this_binding) => {
-                    if directive.is_some() {
-                        self.print_function_directive(directive, true);
-                    }
-                    self.newline();
-                    self.write("let ");
-                    self.write(this_binding);
-                    self.write(" = this");
-                    self.semi();
-                    None
-                }
-                None => directive,
-            };
-            if directive.is_some() || body_prints_any {
-                self.print_function_directive(directive, body_prints_any);
-                self.print_function_body(body, return_unit);
-            }
-            self.dedent();
-            // Ext_pp.brace_vgroup closes with `force_newline`.
-            self.force_newline();
-        }
-        self.write_char('}');
-    }
-
-    fn print_function_directive(&mut self, directive: Option<&str>, body_follows: bool) {
+        self.indent();
+        self.newline();
+        // A directive must be the first statement of the body, so it comes
+        // before `let self = this`.
         if let Some(directive) = directive {
-            self.newline();
             self.write(directive);
             self.write_char(';');
-            if body_follows {
-                self.newline();
-            }
-        } else if body_follows {
             self.newline();
         }
+        if let Some(this_binding) = this_binding {
+            self.write("let ");
+            self.write(this_binding);
+            self.write(" = this");
+            self.semi();
+            self.newline();
+        }
+        self.print_function_body(body, return_unit);
+        self.dedent();
+        self.force_newline();
+        self.write_char('}');
     }
 
     fn print_case_body(&mut self, clause: &Clause) {
@@ -2889,13 +2834,6 @@ fn classify_raw_js_expression_statement(a: &JsArena, expr: Expr) -> RawJsExpress
     }
 }
 
-fn expression_statement_prints_anything(a: &JsArena, expr: Expr) -> bool {
-    !matches!(
-        classify_raw_js_expression_statement(a, expr),
-        RawJsExpressionStatement::Omit
-    )
-}
-
 fn expression_stmt_is_trivial(a: &JsArena, expr: Expr) -> bool {
     matches!(a.ek(expr), ExprKind::Number(_) | ExprKind::Undefined { .. })
 }
@@ -2976,18 +2914,13 @@ fn single_else_if_stmt_like_ocaml(a: &JsArena, block: &[Stmt]) -> Option<Stmt> {
     }
 }
 
-fn return_is_undefined(a: &JsArena, stmt: Stmt) -> bool {
-    matches!(a.sk(stmt), StmtKind::Return(e) if matches!(a.ek(e), ExprKind::Undefined { .. }))
+/// The integer `1`, which a `while` writes as `true` (js_dump.ml:1299).
+pub(crate) fn is_one(a: &JsArena, expr: Expr) -> bool {
+    matches!(a.ek(expr), ExprKind::Number(n) if matches!(a.number(n), Number::Int { i: 1, .. }))
 }
 
-fn function_body_prints_any(a: &JsArena, stmts: &[Stmt]) -> bool {
-    stmts.iter().enumerate().any(|(index, stmt)| {
-        if index + 1 == stmts.len() {
-            !return_is_undefined(a, *stmt)
-        } else {
-            true
-        }
-    })
+fn return_is_undefined(a: &JsArena, stmt: Stmt) -> bool {
+    matches!(a.sk(stmt), StmtKind::Return(e) if matches!(a.ek(e), ExprKind::Undefined { .. }))
 }
 
 fn single_arrow_function_expr(a: &JsArena, body: &[Stmt]) -> Option<Expr> {

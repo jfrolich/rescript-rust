@@ -1159,6 +1159,33 @@ fn je7_nested_conditionals_negations_and_unit_suffixes() {
         );
     }
 }
+/// js_exp_make.ml:1364 is before the comparison of the branches: what is
+/// left of `!c ? e : e` is `c, e`. The shape is asserted, so that the two
+/// lowerings cannot have another order together.
+#[test]
+fn je7_swaps_a_negated_test_before_it_compares_the_branches() {
+    // (then, else, whether the test keeps its `!`)
+    for (yes, no, negated) in [(1, 1, false), (0, 0, true)] {
+        let make = |a: &mut JsArena| {
+            let x = var(a, "x");
+            let call = e::call(x, &[], Default::default(), a);
+            let test = a.expr(ExprKind::JsNot(call));
+            vec![test, e::int(yes, a), e::int(no, a)]
+        };
+        oracle(
+            make,
+            |a, v| e::cond(v[0], v[1], v[2], a),
+            |b, v| n::je7_cond(b, v[0], v[1], v[2]),
+        );
+        let mut a = JsArena::new();
+        let v = make(&mut a);
+        let value = e::cond(v[0], v[1], v[2], &mut a);
+        let ExprKind::Seq(test, _) = a.ek(value) else {
+            panic!("the test, then the branch")
+        };
+        assert_eq!(matches!(a.ek(test), ExprKind::JsNot(_)), negated);
+    }
+}
 #[test]
 fn je8_de_morgan_success_failure_and_double_not() {
     for op in [BinOp::And, BinOp::Or] {

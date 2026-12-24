@@ -311,13 +311,6 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// The statement of a slot that holds one, read in place: a statement
-    /// slot or a hold of exactly one, the slots `only` and
-    /// `first_single_slot` give. O(1). Panics on any other slot.
-    pub(super) fn at(&self, slot: u32) -> &B::S {
-        assert!(self.slot_len(slot as usize) == 1, "slot {slot} holds no single statement");
-        self.slot_ref(slot as usize, 0)
-    }
     /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
@@ -723,6 +716,7 @@ pub struct FreePool<B: Js> {
 enum RealizeWork<B: Js> {
     Enter(FreeId, Cx),
     Seq(B::E, Cx),
+    EffectSeq(B::E, Cx, u32),
     After(Span),
     Cond(B::E, Cx),
 }
@@ -788,11 +782,11 @@ impl<B: Js> FreePool<B> {
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
-                            if matches!(
-                                cx.cont,
-                                super::Cont::Value(_) | super::Cont::Effect(super::Tail::No)
-                            ) {
+                            // In effect position the tail decides.
+                            if matches!(cx.cont, super::Cont::Value(_)) {
                                 work.push(RealizeWork::Seq(first, cx));
+                            } else if matches!(cx.cont, super::Cont::Effect(super::Tail::No)) {
+                                work.push(RealizeWork::EffectSeq(first, cx, emit.hold()));
                             } else {
                                 work.push(RealizeWork::After(emit.effect(first)));
                             }
@@ -814,6 +808,10 @@ impl<B: Js> FreePool<B> {
                 RealizeWork::Seq(first, cx) => {
                     let second = outputs.pop().expect("sequence child");
                     outputs.push(emit.seq(cx, first, second));
+                }
+                RealizeWork::EffectSeq(first, cx, slot) => {
+                    let second = outputs.pop().expect("sequence child");
+                    outputs.push(emit.effect_seq(cx, slot, first, second));
                 }
                 RealizeWork::After(head) => {
                     let mut second = outputs.pop().expect("sequence child");
@@ -862,6 +860,12 @@ mod tests {
             self.visits.push(Rows::node(first).0);
             second
         }
+        fn hold(&mut self) -> u32 {
+            0
+        }
+        fn effect_seq(&mut self, cx: Cx, _: u32, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
+            self.seq(cx, first, second)
+        }
         fn effect(&mut self, first: <Rows as Js>::E) -> Span {
             self.visits.push(Rows::node(first).0);
             Span::default()
@@ -904,7 +908,7 @@ mod tests {
         assert_eq!(stack.mark(), Span::default());
     }
     /// A hold of one statement is a slot `only` and `first_single_slot`
-    /// give, so `at` reads it and `take` moves it out, as a statement slot.
+    /// give, and `take` moves it out, as a statement slot.
     #[test]
     fn a_hold_of_one_statement_is_read_and_taken_as_a_slot_of_one() {
         let mut stack = StatementStack::<Rows>::default();
@@ -914,7 +918,6 @@ mod tests {
         let run = stack.since(mark);
         assert_eq!(stack.only(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
         assert_eq!(stack.first_single_slot(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
-        assert_eq!(stack.at(slot).row(), NodeId(7));
         assert_eq!(stack.take(slot).row(), NodeId(7));
         assert!(!stack.has_statements(run));
         assert_eq!(stack.only(run).map(|(at, _)| at), None);
