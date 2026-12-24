@@ -66,10 +66,11 @@ pub fn simplify_for_js_backend(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     let mut a = LamArena::with_capacity(1024);
     let lam = a.import(lam);
-    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity)
+    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity, flat_make_paths)
 }
 
 /// [`simplify_for_js_backend`] over a program already in `a`.
@@ -79,6 +80,7 @@ pub fn simplify_in_arena(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     // `meta` is built once with the `Translmod.transl_implementation`
     // exports (lam_compile_main.ml:150-153), which the lowered Lambda carries
@@ -127,9 +129,11 @@ pub fn simplify_in_arena(
     // Last, after every pass that can produce `if a then raise e else c`.
     let lam = lam_pass_guard_raises::guard_raises(a, lam);
     // lam_compile_main.ml:212, lam_coercion.ml:196
-    let lam = handle_exports(a, &mut meta, lam);
+    let lam = handle_exports(a, &mut meta, lam, flat_make_paths.is_empty());
     let arena = std::mem::take(a);
-    Simplified { arena, lam, meta }
+    let mut simplified = Simplified { arena, lam, meta };
+    add_flat_make_aliases(&mut simplified, flat_make_paths);
+    simplified
 }
 
 /// `Lam_coercion.handle_exports` (lam_coercion.ml:82-172) on the trailing
@@ -137,12 +141,16 @@ pub fn simplify_in_arena(
 /// binds every export argument that is not a same-named variable to a fresh
 /// group; the JS compiler here walks one term, so those groups become `let`s
 /// just outside the block, the first export's outermost.
-fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
+///
+/// `ends`: no flat `make` alias follows the program. OCaml has the aliases
+/// among the groups when it joins them (lam_compile_main.ml:372), so an
+/// expression before one is a statement of its own.
+fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam, ends: bool) -> Lam {
     let mut groups = Vec::new();
     let last = toplevel_groups(a, &mut groups, lam);
     remove_unreachable(a, &mut groups, last);
     let mut result = bind_exports(a, meta, last);
-    if matches!(a.node(result), Node::Prim { .. }) {
+    if ends && matches!(a.node(result), Node::Prim { .. }) {
         join_last_expressions(a, &mut groups);
     }
     for group in groups.into_iter().rev() {
@@ -471,7 +479,7 @@ fn bind_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
 /// the runtime field positions, which a coerced module block shares with its
 /// signature. The name check that raises in OCaml runs at the end of
 /// translation (`RawLambdaConverter::check_flat_make_exports`).
-pub fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
+fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
     if paths.is_empty() {
         return;
     }
@@ -807,9 +815,7 @@ mod regression_tests {
     }
 
     fn run(input: Lambda, paths: &[FlatMakePath]) -> Simplified {
-        let mut result = simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None);
-        add_flat_make_aliases(&mut result, paths);
-        result
+        simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None, paths)
     }
     fn export_values(result: &Simplified) -> Vec<(Ident, Lambda)> {
         let mut groups = AHashMap::new();
@@ -1059,6 +1065,36 @@ mod regression_tests {
                 assert_eq!(steps, if chained { 2 * (n as usize - 1) } else { 0 });
             }
         }
+    }
+
+    /// `n` expressions without an effect of their own at the end of a program:
+    /// one group and one node per expression, and no recursion along the
+    /// program, which a small stack shows.
+    #[test]
+    fn the_groups_of_a_long_program_are_linear() {
+        let run = |n: usize| {
+            let mut a = LamArena::new();
+            let object = a.var(id("r", 1));
+            let field = || Primitive::Pfield(0, FieldDbgInfo::Record { name: crate::name::Name::new("a") });
+            let end = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
+            let mut root = end;
+            for _ in 0..n {
+                let read = a.prim_raw(field(), &[object], LamLoc::NONE);
+                root = a.seq_raw(read, root);
+            }
+            let mut groups = Vec::new();
+            assert_eq!(toplevel_groups(&a, &mut groups, root), end);
+            assert_eq!(groups.len(), n);
+            let nodes = a.node_count();
+            join_last_expressions(&mut a, &mut groups);
+            assert_eq!((groups.len(), a.node_count() - nodes), (1, n - 1));
+        };
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || [1_000, 10_000].map(run))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// An awaited unit is found, also in a copy of the arena, and an arena
