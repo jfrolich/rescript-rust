@@ -37,7 +37,7 @@
 //! | `exp_rule` | `norm::js1_exp` |
 //! | `if_` | `norm::js3_simplify_if` |
 //! | `if_head` | `norm::simplify_if_head`, the head `js3_simplify_if` runs over pool lists, over the caller's runs: `RunLists` gives the rule each function of `Runs` under the name `norm::IfLists` has for it |
-//! | `effect`, `effect_if_impure` | `norm::jm14_effect_expression`, `norm::jm14_s_if_empty`: the rule gives each statement to `sink` as it makes it; nothing is collected |
+//! | `effect` | `norm::jm14_effect_expression`: the rule gives its statement to `sink`; nothing is collected |
 //!
 //! What the conversion slices T6m to T6q call beside the functions above
 //! (the slice is the first that calls it):
@@ -89,8 +89,8 @@
 //!
 //! Steps (`Js::steps`): one for every function that builds a statement or
 //! a function literal, and one more per statement of each list it
-//! consumes; `list` one and one per statement; `take_at` one; `effect` and
-//! `effect_if_impure` one and one per statement given; `if_head` one (the
+//! consumes; `list` one and one per statement; `take_at` one; `effect`
+//! one and one per statement given; `if_head` one (the
 //! runs count what they release and take). A reader counts nothing.
 use super::rows::{E, Rows, declared_literal, is_assignment_target, kind_of};
 use super::{norm, plain};
@@ -842,14 +842,6 @@ impl JsStmt for Rows {
     fn effect(&mut self, a: &mut Pools, value: E, mut sink: impl FnMut(S)) {
         let mut given = 0u64;
         norm::jm14_effect_expression(a, value.0, &mut |statement| {
-            given += 1;
-            sink(S(statement));
-        });
-        self.steps += 1 + given;
-    }
-    fn effect_if_impure(&mut self, a: &mut Pools, value: E, mut sink: impl FnMut(S)) {
-        let mut given = 0u64;
-        norm::jm14_s_if_empty(a, value.0, &mut |statement| {
             given += 1;
             sink(S(statement));
         });

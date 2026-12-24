@@ -1,0 +1,1 @@
+- Fix a compiler crash on `@this (_: unit) => …`, and keep `this` in a method that only passes its arguments to a comparison, `min` or `max`: `@this (a: string, b: string) => min(a, b)` was compiled to `Primitive_string.min`.

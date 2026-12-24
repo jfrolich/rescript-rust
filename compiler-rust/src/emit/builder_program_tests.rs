@@ -9,7 +9,7 @@ use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
 use super::super::builder_program::{Arrow, Bound, Case, Raw, fun};
 use super::super::builder_shape::{Key, Scalar};
-use super::super::{Unsupported, walk::RawContext};
+use super::super::{Unsupported, raw::RawContext};
 use crate::js_ir::ForDirection;
 use crate::js_ir::op::{BinOp, Kind as Module};
 use crate::lambda::TagInfo;
@@ -31,7 +31,7 @@ fn text<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Result<String, Unsuppo
 /// The text of `list`, whose statements are in print form.
 fn printed(b: &mut Builder<'_>, list: List) -> Result<String, Unsupported> {
     let names: Vec<_> = (0..100).map(|n| format!("v{n}")).collect();
-    let (text, _) = b.print(list, &File::default(), names.iter().map(String::as_str), None)?;
+    let (text, _) = b.print(list, &File::default(), names.iter().map(String::as_str), None, None)?;
     Ok(text.trim_end().trim_end_matches("/* No side effect */").trim_end().to_string())
 }
 
@@ -159,7 +159,7 @@ const FORMS: [(&str, Form); 22] = [
         let actions = b.list(mark);
         let cases = [(Some(Scalar::Int(1)), true), (Some(Scalar::String("a")), false), (None, false)];
         let cases = cases.map(|(test, breaks)| Case { test, breaks });
-        b.switch(scrutinee, cases.into_iter(), actions, 0, true).unwrap()
+        b.switch(scrutinee, cases.into_iter(), actions, 0, true)
     }),
     ("try", |b, operand, v| {
         let (body, handler, finaliser) = (one(b, operand, v), one(b, operand, v), one(b, operand, v));
@@ -202,7 +202,7 @@ const FORMS: [(&str, Form); 22] = [
         b.push(tag);
         b.push(value);
         let shape = Element { children: None, ..one_child(false, false) };
-        let element = b.jsx(callee, mark, shape, [Key::Name(0)].into_iter(), |_| "data-x", 0).unwrap();
+        let element = b.jsx(callee, mark, shape, [Key::Name(0)].into_iter(), |_| "data-x", 0);
         b.exp(element)
     }),
     ("element: callee", |b, operand, v| {
@@ -210,7 +210,7 @@ const FORMS: [(&str, Form); 22] = [
         let tag = b.string("p", 0);
         b.push(tag);
         let shape = Element { children: None, ..one_child(false, false) };
-        let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
+        let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0);
         b.exp(element)
     }),
     ("element in a child", |b, operand, v| {
@@ -219,7 +219,7 @@ const FORMS: [(&str, Form); 22] = [
         let mark = b.mark();
         b.push(tag);
         b.push(inner);
-        let child = b.jsx(callee, mark, one_child(false, false), std::iter::empty(), |_| "", 0).unwrap();
+        let child = b.jsx(callee, mark, one_child(false, false), std::iter::empty(), |_| "", 0);
         let child = b.optional(child, true);
         let tag = b.string("p", 0);
         element(b, tag, |b| b.push(child), one_child(false, false))
@@ -244,7 +244,7 @@ fn element<'a>(b: &mut Builder<'a>, tag: J<'a>, push: impl FnOnce(&mut Builder<'
     let (callee, mark) = (b.named("jsx", false), b.mark());
     b.push(tag);
     push(b);
-    let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
+    let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0);
     b.exp(element)
 }
 
@@ -354,7 +354,7 @@ fn a_symbol_among_the_props_is_no_jsx() {
     b.push(tag);
     b.push(value);
     let shape = Element { children: None, ..one_child(false, false) };
-    let mut element = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0).unwrap();
+    let mut element = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0);
     assert!(!element.row.has(flag::JSX));
     assert!(!b.write_element(&mut element.expr, 0, |_| true));
     let statement = b.exp(element);
@@ -450,7 +450,7 @@ fn a_float_tag_is_the_number_of_its_literal() {
         tag.runtime.tag.literal = crate::types::VariantLiteralTag::Float(literal.into());
         let (mark, field) = (b.mark(), b.int(7));
         b.push(field);
-        let block = b.block_literal(mark, &TagInfo::Constructor(tag), 0, 0).unwrap();
+        let block = b.block_literal(mark, &TagInfo::Constructor(tag), 0, 0);
         let statement = b.declare(5, 0, Some(block));
         assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = {{\n  TAG: {expected},\n  _0: 7\n}};"));
 
@@ -460,7 +460,7 @@ fn a_float_tag_is_the_number_of_its_literal() {
         b.stage(body);
         let actions = b.list(mark);
         let case = Case { test: Some(Scalar::Float(literal)), breaks: true };
-        let switch = b.switch(scrutinee, std::iter::once(case), actions, 0, false).unwrap();
+        let switch = b.switch(scrutinee, std::iter::once(case), actions, 0, false);
         let text = text(&mut b, switch).unwrap();
         assert!(text.contains(&format!("case {expected}:")), "{text}");
     }
@@ -508,7 +508,7 @@ fn built_over<'a>(b: &mut Builder<'a>, o: &mut Operands<'a>) -> Vec<(&'static st
     }
     let actions = b.list(mark);
     let cases = [Some(Scalar::Int(1)), Some(Scalar::Null), None].map(|test| Case { test, breaks: true });
-    let node = b.switch(scrutinee, cases.into_iter(), actions, 0, false).unwrap();
+    let node = b.switch(scrutinee, cases.into_iter(), actions, 0, false);
     add("switch", node.row.flags, o);
     let (body, handler, finaliser) = (o.list(b, 1), o.list(b, 1), o.list(b, 1));
     let node = b.try_(body, Some((5, handler)), Some(finaliser));
@@ -523,7 +523,7 @@ fn built_over<'a>(b: &mut Builder<'a>, o: &mut Operands<'a>) -> Vec<(&'static st
         b.push(operand);
     }
     let shape = Element { children: Some(2), spread: true, key: true, multi: true, fragment: false };
-    let node = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0).unwrap();
+    let node = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0);
     add("element", node.row.flags, o);
     made
 }
@@ -539,7 +539,7 @@ fn the_inherited_flags_reach_every_form() {
         let tag = b.string("p", 0);
         b.push(tag);
         let shape = Element { children: None, ..one_child(false, false) };
-        let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
+        let element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0);
         b.preserve = false;
         element
     }
@@ -585,7 +585,7 @@ fn the_lists_of_every_form_are_taken_and_put_back() {
     let actions = b.list(mark);
     let cases = [(Some(1), false), (Some(2), true), (Some(3), true), (None, false)];
     let cases = cases.map(|(test, breaks)| Case { test: test.map(Scalar::Int), breaks });
-    statements.push((b.switch(scrutinee, cases.into_iter(), actions, 4, false).unwrap(), vec![0, 0, 2, 1]));
+    statements.push((b.switch(scrutinee, cases.into_iter(), actions, 4, false), vec![0, 0, 2, 1]));
     for (mut statement, lens) in statements {
         assert_eq!(b.bodies(&statement) as usize, lens.len());
         let id = statement.stmt.node_id();
@@ -639,7 +639,7 @@ fn a_value_taken_out_of_its_statement_is_an_operand() {
     let mark = b.mark();
     let name = b.string("E", 0);
     b.push(name);
-    let value = b.block_literal(mark, &TagInfo::Extension, 0, 0).unwrap();
+    let value = b.block_literal(mark, &TagInfo::Extension, 0, 0);
     let statement = b.throw(value);
     let value = b.take_value(statement);
     assert_eq!(b.arity(&value.expr), 1);
@@ -648,7 +648,7 @@ fn a_value_taken_out_of_its_statement_is_an_operand() {
     let mark = b.mark();
     let name = b.string("E", 0);
     b.push(name);
-    let value = b.block_literal(mark, &TagInfo::Extension, 0, 0).unwrap();
+    let value = b.block_literal(mark, &TagInfo::Extension, 0, 0);
     let statement = b.throw(value);
     let value = b.take_value(statement);
     let statement = b.throw(value);
@@ -722,15 +722,15 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
                     let first = raw(&mut b, "first()", false);
                     let from = b.mark();
                     let (value, printed) = match kind {
-                        Template => (b.template(std::iter::once(held.as_str()), from, 0).unwrap(), format!("`{held}`")),
+                        Template => (b.template(std::iter::once(held.as_str()), from, 0), format!("`{held}`")),
                         Tagged => {
                             let tag = b.reference(1, 0);
-                            (b.tagged(tag, std::iter::once(held.as_str()), from, 0).unwrap(), format!("v1`{held}`"))
+                            (b.tagged(tag, std::iter::once(held.as_str()), from, 0), format!("v1`{held}`"))
                         }
-                        Regex => (b.json(&format!("/{held}/"), 0).unwrap(), format!("/{held}/")),
+                        Regex => (b.json(&format!("/{held}/"), 0), format!("/{held}/")),
                         Directive => {
                             let directive = format!("'{held}'");
-                            let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY).unwrap();
+                            let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY);
                             b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
                             (literal, format!("() => {{\n  \"{held}\";\n}}"))
                         }
@@ -759,7 +759,7 @@ fn a_variable_without_a_name_is_not_printed() {
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let _ = b.print(list, &File::default(), ["", ""].into_iter(), None);
+    let _ = b.print(list, &File::default(), ["", ""].into_iter(), None, None);
 }
 
 /// Raw JavaScript moves the columns after it, which a source map is not told:
@@ -788,7 +788,7 @@ fn spans_go_to_what_has_a_token() {
         let mark = b.stage_mark();
         b.stage(statement);
         let list = b.list(mark);
-        let result = b.print(list, &File::default(), ["v0", "v1"].into_iter(), Some((&options, &spans)));
+        let result = b.print(list, &File::default(), ["v0", "v1"].into_iter(), Some((&options, &spans)), None);
         assert_eq!(result.is_ok(), printed, "{v:?}");
         b.clear();
     }
@@ -822,7 +822,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     let mut b = Builder::new(&allocator);
     let all = fun::METHOD | fun::ASYNC | fun::RETURN_UNIT;
     let body = effects(&mut b, 2);
-    let mut literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body).unwrap();
+    let mut literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body);
     let (row, id) = (literal.row, literal.expr.node_id());
     assert_eq!((row.payload, row.aux), (4, all | fun::DIRECTIVE));
     let body = b.literal_body(4);
@@ -833,7 +833,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = async function{inside};"));
     b.clear();
     let body = effects(&mut b, 2);
-    let literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body).unwrap();
+    let literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body);
     let mut statement = b.declare(5, 0, Some(literal));
     let (row, id) = (statement.row, statement.stmt.node_id());
     let body = b.literal_body(4);
@@ -850,9 +850,6 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
-    // Refused: a method without `this`.
-    let method = b.function(2, std::iter::empty(), fun::METHOD, None, List::EMPTY);
-    assert_eq!(method.err(), Some(Unsupported("method without this parameter")));
 }
 
 #[test]
@@ -862,18 +859,6 @@ fn what_a_form_has_no_place_for_is_refused() {
     let (target, end) = (value(&mut b, V::Dot), b.int(1));
     let refused = b.for_range_existing(None, target, up_to(end), List::EMPTY);
     assert_eq!(refused.err(), Some(Unsupported("non-variable existing range target")));
-    for spread_key in [false, true] {
-        let (callee, mark) = (b.named("jsx", false), b.mark());
-        let (tag, child) = (b.string("p", 0), b.reference(1, 0));
-        let child = if spread_key { child } else { b.spread(child) };
-        b.push(tag);
-        b.push(child);
-        let (children, key) = if spread_key { (None, Some(Key::Spread)) } else { (Some(1), None) };
-        let shape = Element { children, ..one_child(false, false) };
-        let refused = b.jsx(callee, mark, shape, key.into_iter().collect::<Vec<_>>().into_iter(), |_| "", 0);
-        assert_eq!(refused.err(), Some(Unsupported("standalone spread")));
-        b.clear();
-    }
 }
 
 /// `x === null || x === undefined` over imported values: one test when both
@@ -891,11 +876,11 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
     ] {
         let mut b = Builder::new(&allocator);
         let (x, null) = (b.qualified(3, &external(), Some(member), 5), b.null());
-        let left = b.bin(BinOp::EqEqEq, x, null).unwrap();
+        let left = b.bin(BinOp::EqEqEq, x, null);
         // Another id of the lowering for the same value.
         let (x, undefined) = (b.qualified(module, &external(), Some(other), 6), b.undefined(false));
-        let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
-        let test = b.bin(BinOp::Or, left, right).unwrap();
+        let right = b.bin(BinOp::EqEqEq, x, undefined);
+        let test = b.bin(BinOp::Or, left, right);
         assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
         let statement = b.declare(5, (crate::js_ir::op::UsedStats::Used as u8) << 2, Some(test));
         let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
@@ -918,7 +903,7 @@ fn an_imported_value_is_a_leaf() {
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
     let right = b.reference(3, 0);
-    let assignment = b.bin(BinOp::Eq, imported, right).unwrap();
+    let assignment = b.bin(BinOp::Eq, imported, right);
     assert_eq!(referenced(&mut b, &assignment), [3]);
     let mut statement = b.exp(assignment);
     // The module under the member is no reference to variable 3.
@@ -926,7 +911,7 @@ fn an_imported_value_is_a_leaf() {
     assert_eq!(text(&mut b, statement).unwrap(), "v3.make = 1;");
     let default = Module::External { name: "m".into(), default: true, import_attributes: None };
     let (value, right) = (b.qualified(3, &default, Some("x"), 0), b.int(1));
-    let assignment = b.bin(BinOp::Eq, value, right).unwrap();
+    let assignment = b.bin(BinOp::Eq, value, right);
     assert_eq!(referenced(&mut b, &assignment), [] as [u32; 0]);
     let statement = b.exp(assignment);
     assert_eq!(text(&mut b, statement).unwrap(), "v3 = 1;");
@@ -950,7 +935,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
     let before = b.steps;
     match form {
         0 => {
-            b.function(b.nodes() as u32, 0..n as u32, 0, None, List::EMPTY).unwrap();
+            b.function(b.nodes() as u32, 0..n as u32, 0, None, List::EMPTY);
         }
         1 => {
             let (scrutinee, mark) = (b.reference(1, 0), b.stage_mark());
@@ -960,7 +945,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
             }
             let actions = b.list(mark);
             let cases = (0..n).map(|at| Case { test: Some(Scalar::Int(at as i64)), breaks: true });
-            b.switch(scrutinee, cases, actions, 0, false).unwrap();
+            b.switch(scrutinee, cases, actions, 0, false);
         }
         2 => {
             let (init, end, body) = (b.int(0), b.int(1), effects(b, n));
@@ -978,7 +963,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
             }
             let (children, keys) = if form == 4 { (Some(n as u32), 0) } else { (None, n) };
             let shape = Element { children, multi: true, ..one_child(false, false) };
-            let mut element = b.jsx(callee, mark, shape, (0..keys).map(|_| Key::Name(0)), |_| "x", 0).unwrap();
+            let mut element = b.jsx(callee, mark, shape, (0..keys).map(|_| Key::Name(0)), |_| "x", 0);
             assert!(b.write_element(&mut element.expr, 2, |_| true));
         }
         6 => {
@@ -1041,7 +1026,7 @@ fn a_wide_file_costs_its_imports_and_exports() {
             let body = effects(&mut b, 1);
             let (before, used) = (b.steps, allocator.used_bytes());
             let mut statements = 0;
-            let allocations = allocation_counter::measure(|| statements = b.program(body, &file, &mut String::new()).body.len());
+            let allocations = allocation_counter::measure(|| statements = b.program(body, &file, &mut String::new(), None).body.len());
             assert_eq!(allocations.count_total, 0, "{allocations:?}");
             assert_eq!(statements, n + 1 + if commonjs { n } else { 1 });
             steps.push(b.steps - before);
@@ -1082,7 +1067,7 @@ fn a_deep_nest_costs_its_levels() {
                     b.stage(block);
                     let actions = b.list(mark);
                     let cases = std::iter::once(Case { test: Some(Scalar::Int(1)), breaks: true });
-                    b.switch(scrutinee, cases, actions, 0, false).unwrap()
+                    b.switch(scrutinee, cases, actions, 0, false)
                 }
                 _ => {
                     let (target, end) = (b.reference(5, 0), b.reference(LATER, 0));
@@ -1101,7 +1086,7 @@ fn a_deep_nest_costs_its_levels() {
         let mut body = List::EMPTY;
         for level in 0..depth {
             let mark = b.stage_mark();
-            let literal = b.function(level, 0..2, 0, None, body).unwrap();
+            let literal = b.function(level, 0..2, 0, None, body);
             let statement = b.return_(literal);
             b.stage(statement);
             body = b.list(mark);
@@ -1152,7 +1137,7 @@ fn a_tag_costs_its_members() {
                     b.push(child);
                     shape.children = Some(1);
                 }
-                let mut element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
+                let mut element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0);
                 let before = b.steps;
                 assert!(b.write_element(&mut element.expr, 0, |_| true));
                 steps.push(b.steps - before);

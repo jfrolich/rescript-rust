@@ -25,7 +25,10 @@ use std::cell::RefCell;
 // Generated groups against today's checker.
 // ---------------------------------------------------------------------------
 
-/// Both checkers on the units of `seeds` at `Stage::Shapes`, the new one as
+/// What the slices built so far are judged by.
+pub(super) const STAGE: Stage = Stage::WellFounded;
+
+/// Both checkers on the units of `seeds` at [`STAGE`], the new one as
 /// one worker reset between units; panics with the first difference.
 pub(super) fn run(
     seeds: std::ops::Range<u64>,
@@ -34,7 +37,7 @@ pub(super) fn run(
 ) -> Tally {
     let side = RefCell::new(NewSide::new());
     let judge = |text: &str| side.borrow_mut().judge(text);
-    match first_difference(seeds, make, refusals, Stage::Shapes, &judge) {
+    match first_difference(seeds, make, refusals, STAGE, &judge) {
         Ok(tally) => tally,
         Err(found) => panic!(
             "seed {}\n{}today: {:?}\nnew: {:?}",
@@ -48,18 +51,21 @@ pub(super) fn run(
 
 /// The seeds of `generate_abbreviations`: no difference, no decline, and
 /// both answers judged often. `refused_later` are the units today's checker
-/// refuses and the new one accepts: of the 533 among the first 4,000 seeds
-/// OCaml refuses every one, for a cycle, an argument that does not satisfy
-/// a constraint, or an unbound variable (steps 12 to 18 of CHECKER_REWRITE
-/// 10.3; put to it once, not by this test).
+/// refuses because an argument does not satisfy a constraint (step 18 of
+/// CHECKER_REWRITE 10.3), and nothing else. The seeds are fixed.
 #[test]
 fn generated_abbreviations_agree_with_todays_checker() {
     let tally = run(0..2000, &generate_abbreviations, Refusals::OfAnySlice);
     println!("abbreviations: {tally:?}");
-    assert_eq!((tally.not_built, tally.declined), (0, 0));
-    assert!(tally.accepted >= 800, "{tally:?}");
-    assert!(tally.refused >= 700, "{tally:?}");
-    assert!(tally.refused_later <= 300, "{tally:?}");
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 881,
+            refused: 1113,
+            refused_later: 6,
+            ..Tally::default()
+        }
+    );
 }
 
 /// The uniform seeds, most of which have a record or a variant: every one
@@ -78,9 +84,10 @@ fn generated_groups_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 1642,
-            refused: 150,
-            refused_later: 208,
+            refused: 358,
+            refused_later: 0,
             not_built: 0,
+            tied: 0,
             declined: 0,
             mutual: 129,
             mutual_accepted: 87,
@@ -108,17 +115,16 @@ fn generated_faults_and_one_member_cycles_are_refused() {
     }
 }
 
-/// The head cycles of 1 to 40 members: this slice refuses the one-member
-/// cycles (two of the 80 seeds) and leaves the rest to `check_well_founded`
-/// (R5a-6), where OCaml refuses them.
+/// The head cycles of 1 to 40 members: `cyclic_abbrev` refuses the
+/// one-member cycles (two of the 80 seeds), `Decls::check_recursion` the
+/// rest.
 #[test]
-fn head_cycles_of_two_or_more_are_refused_later() {
+fn head_cycles_are_refused() {
     let tally = run(0..80, &generate_head_cycle, Refusals::OfAnySlice);
     assert_eq!(
         tally,
         Tally {
-            refused: 2,
-            refused_later: 78,
+            refused: 80,
             ..Tally::default()
         }
     );
@@ -126,10 +132,11 @@ fn head_cycles_of_two_or_more_are_refused_later() {
 
 /// A type of a group tied to its own expansion (`generate_expansion`),
 /// which binds the variable of its stub. Today's checker is no judge. OCaml
-/// was asked once, 1,500 programs: it refuses the 13 refused here (and
-/// overflows its stack on 4 of them); it accepts 602 of the others, and 306
-/// of those compared in print are the same type; it refuses the rest in
-/// steps 12 to 18.
+/// was asked once, 1,500 programs: it refuses the 871 refused here (and
+/// overflows its stack on 4 of them), 769 for an unbound variable and 69 for
+/// a cycle; it accepts 602 of the others, and 306 of those compared in print
+/// are the same type; it refuses the other 27 because an argument does not
+/// satisfy a constraint (step 18).
 #[test]
 fn a_type_tied_to_its_own_expansion() {
     let mut side = NewSide::new();
@@ -141,7 +148,7 @@ fn a_type_tied_to_its_own_expansion() {
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
-    assert_eq!((accepted, refused), (1487, 13));
+    assert_eq!((accepted, refused), (629, 871));
 }
 
 /// Every unit ends, also when abbreviations come back to themselves while
@@ -163,7 +170,7 @@ fn expansions_that_come_back_end() {
     for seed in 0..5000 {
         match side.judge(&source(&generate_wild(seed))) {
             Verdict::Accepted(_) => accepted += 1,
-            Verdict::Rejected => {}
+            Verdict::Rejected | Verdict::Declined(Declined::TiedRecursion) => {}
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
@@ -228,9 +235,9 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type rec t = t", Refuses),
     ("type id<'a> = 'a\ntype rec t = id<t>", Refuses),
     // The same through a member of the group is `check_well_founded`'s.
-    ("type rec t = id<t> and id<'a> = 'a", RefusesLater),
-    ("type rec t0 = t1 and t1 = t0", RefusesLater),
-    ("type rec t<'a> = array<t<'a>>", RefusesLater),
+    ("type rec t = id<t> and id<'a> = 'a", Refuses),
+    ("type rec t0 = t1 and t1 = t0", Refuses),
+    ("type rec t<'a> = array<t<'a>>", Refuses),
     // The arity of a member of the group, translated or not.
     ("type rec a = b<int, string> and b<'x> = 'x", Refuses),
     // A use of a stub: distinct parameters, its variable inside.
@@ -312,7 +319,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
     (
         "type rec a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
-        RefusesLater,
+        Refuses,
     ),
     // Through an abbreviation of an abbreviation: `a = (b, c)`, `a =
     // array<(b, b)>`, `c = (a, a)`.
@@ -341,10 +348,10 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type rec a = (b as 'x, c as 'x) and b = c and c = b",
         Refuses,
     ),
-    ("type rec a = (b as 'x) and b = a", RefusesLater),
+    ("type rec a = (b as 'x) and b = a", Refuses),
     (
         "type rec a<'p> = array<('p as 'x, b<'p> as 'x)> and b<'q> = 'q",
-        RefusesLater,
+        Refuses,
     ),
     // A constructor that is its own argument (`'p0` is bound to `t1<'p0>`,
     // whose expansion is the variable of a stub): "The type variable 'b
@@ -417,7 +424,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
     (
         "type rec t0<'p, 'q> = (t1<'p> as 'x, 'p as 'x, t1<int> as 'y, list<'q> as 'y, ('p, int)) and t1<'a> = list<'a>",
-        RefusesLater,
+        Refuses,
     ),
     // The same cycle outside a recursive group, through an expansion that
     // drops the argument, is a type; no expansion has a node of its own
@@ -441,11 +448,11 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     // t0 contains a cycle: (t1<'a> as 'a)".
     (
         "type rec t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x) and t1<'a> = int",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type rec t0<'p0> = (t1<'p0> as 'x, 'p0 as 'x) and t1<'a> = array<'a>",
-        RefusesLater,
+        Refuses,
     ),
 ];
 
@@ -543,7 +550,7 @@ const TANGLED: &[(bool, &str, &[&str])] = &[
         ],
     ),
     (
-        false,
+        true,
         "The type abbreviation .. is cyclic, The definition of .. contains a cycle (R5a-6)",
         &[
             "type t0<'p0>\ntype rec t1 = (t0<t1> as 'x)",
@@ -783,12 +790,15 @@ fn a_stub_expands_to_its_variable() {
                 scopes,
                 decls,
                 st,
+                units,
+                own_paths: _,
             } = &mut side;
             let mut annot = Annot {
                 c,
                 scopes,
                 arena,
                 st,
+                units,
             };
             decls.enter(&mut annot, true, group).unwrap();
             assert!(annot.c.types.open_group);
@@ -841,12 +851,15 @@ fn a_stub_expands_to_its_variable() {
             scopes,
             decls,
             st,
+            units,
+            own_paths: _,
         } = &mut side;
         let mut annot = Annot {
             c,
             scopes,
             arena,
             st,
+            units,
         };
         let bound = annot.scopes.log.len();
         decls.enter(&mut annot, false, group).unwrap();
@@ -900,27 +913,10 @@ const USAGE: [(&str, &[&str]); 12] = [
     ("type rec a = (b, b) and b\ntype _u = a\ntype _v = a", &[]),
 ];
 
-/// The cycles of [`USAGE`] made of abbreviations only. OCaml refuses them in
-/// a step that is not built (`check_well_founded`, R5a-6), so its answer is
-/// that of the records of [`USAGE`]; the new checker reads these.
-const USAGE_OF_CYCLES: [(&str, &[&str]); 3] = [
-    ("type rec a = array<a>", &["a"]),
-    ("type rec a = array<b> and b = array<a>", &["a", "b"]),
-    (
-        "type rec a = array<c> and b = array<a> and c = array<b>\ntype _u = b",
-        &[],
-    ),
-];
-
 #[test]
 fn unused_types_are_reported_as_ocaml_does() {
     let mut side = NewSide::new();
-    let judged = USAGE
-        .into_iter()
-        .map(|(text, expected)| (text, expected, true));
-    let cycles = USAGE_OF_CYCLES.into_iter();
-    let cycles = cycles.map(|(text, expected)| (text, expected, false));
-    for (text, expected, both) in judged.chain(cycles) {
+    for (text, expected) in USAGE {
         side.check(text).expect(text);
         side.scopes.finish();
         let reported: Vec<&str> = side
@@ -937,9 +933,6 @@ fn unused_types_are_reported_as_ocaml_does() {
         assert_eq!(reported, expected, "{text}");
         side.decls
             .reset(&mut side.c, &mut side.scopes, &mut side.st);
-        if !both {
-            continue;
-        }
         // Today's checker, in a module whose types nothing exports.
         let source = format!(
             "module M: {{\n  let x: int\n}} = {{\n{}\nlet x = 1\n}}\n",
@@ -967,7 +960,7 @@ fn unused_types_are_reported_as_ocaml_does() {
 
 /// Everything a worker holds that the check of a unit can read or gives:
 /// names as text, since a worker keeps the names of the units before.
-fn state(side: &NewSide) -> Vec<String> {
+pub(super) fn state(side: &NewSide) -> Vec<String> {
     let name = |name: u32| match name {
         NONE => "-",
         name => side.scopes.names.text(Name(name)),
@@ -1021,6 +1014,7 @@ fn state(side: &NewSide) -> Vec<String> {
         ),
         format!("{:?} {:?}", side.decls.params, side.decls.prefix),
         format!("{:?}", side.decls.types),
+        side.decls.checks.contents(),
         side.decls
             .members
             .iter()
@@ -1076,7 +1070,7 @@ fn state(side: &NewSide) -> Vec<String> {
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     use Declined::{Expression, ObjectType, PolyType, RecordAttribute, VariantRuntime};
-    let first: [(&str, Option<Stop>); 26] = [
+    let first: [(&str, Option<Stop>); 31] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
             None,
@@ -1179,6 +1173,30 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             "type rec a = {x: int, y: b} and b = (int as 'x, string as 'x)",
             Some(Stop::Error),
         ),
+        // The checks of an installed group: a cycle inside a declaration,
+        // with types above it, and one in a dropped argument; one through
+        // the group, met with declarations under way; a use with other
+        // arguments, in the last declaration of a set; an unbound variable.
+        (
+            "type g<'a> = int\ntype rec a<'p> = (int, array<(a<'p>, 'p)>) and b = g<a<b>>",
+            Some(Stop::Error),
+        ),
+        (
+            "type g<'a> = int\ntype rec a<'p> = (int, g<(list<array<list<c>>>, 'p)>) and b = int and c = {x: a<b>}\ntype rec z = (g<array<w>>, z2) and w = list<w> and z2 = int",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = (b<'p>, c) and b<'p> = (c, array<d<'p>>) and c = int and d<'p> = (c, a<'p>)",
+            Some(Stop::Error),
+        ),
+        (
+            "type g<'a> = int\ntype rec a<'p, 'q> = g<(b<'q, 'p>, d<'p>)> and b<'p, 'q> = (int, c<'p, 'q>) and c<'p, 'q> = g<(b<'p, 'q>, a<'p, 'q>)> and d<'p> = g<'p>",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec c<'p> = array<'p> and a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
+            Some(Stop::Error),
+        ),
         // After installed groups, one with a parameter that is no variable.
         (
             "type c<'a> = int as 'a\ntype rec l<'p> = array<'p> and m = l<int>\ntype w = m\ntype rec z = z",
@@ -1191,7 +1209,7 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     ];
     let second = "type rec a<'p> = (list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q> and u = a<int>\n\
                   type s<'a, 'b> = ('b as 'a, u, char)\ntype v<'q> = s<'q, 'q> and w<_, 'z> = array<'z>\n\
-                  type rec g<'p> = array<h<'p>> and h<'p> = (g<int>) => 'p\ntype y = h<string>\n\
+                  type rec g<'p> = array<h<'p>> and h<'p> = {f: (g<int>) => 'p}\ntype y = h<string>\n\
                   type rec i<'p> = {x: 'p, y: j<int>, mutable z: 'q. 'q => 'p} and j<'p> = {y: i<'p>, w: (int as 'p)}\n\
                   type rec k<'p> = A('p, l) | B | C(array<l> as 'x, 'x) and l = B(k<int>) | D\n";
     for mode in [Mode::Success, Mode::Explain] {
@@ -1339,11 +1357,11 @@ fn a_swallowed_clash_leaves_no_trace() {
     assert!(side.c.expand_head(first, ExpandMode::Unif).is_err());
     assert!(!side.c.trace.is_empty());
 
-    // The same two answers for a chain that comes back, which
-    // `check_well_founded` will refuse (OCaml has no answer: its stack
+    // The same two answers for a chain that comes back, in a group that is
+    // refused only after its rows were made (OCaml has no answer: its stack
     // overflows): `Safe` ends on the cycle, past the type it was given.
     let mut side = NewSide::new();
-    side.check("type rec b = c and c = b and a = b").unwrap();
+    assert!(side.check("type rec b = c and c = b and a = b").is_err());
     let slot = side.c.g.lists.len() as u32;
     side.c.g.lists.push(Ty(NONE));
     let b = side.decls.group;
@@ -1403,7 +1421,9 @@ fn an_installed_group_has_its_final_rows() {
     assert!((first..first + 6).all(|index| side.decls.row_of(index).flags & STUB == 0));
 
     let mut side = NewSide::new();
-    side.check("type rec b<'q, 'r> = array<'q> and a<'s, 't> = (b<int, 's> as 'x, array<int> as 'x, 's as 't)").unwrap();
+    // Refused after its rows were made: a copy of `'r` is no parameter of
+    // `a` (`Unbound_type_var`).
+    assert!(side.check("type rec b<'q, 'r> = array<'q> and a<'s, 't> = (b<int, 's> as 'x, array<int> as 'x, 's as 't)").is_err());
     let (b, a) = (side.decls.group, side.decls.group + 1);
     for index in [b, a] {
         assert_eq!(side.c.types.info(index).reserved & PLAIN_PARAMS, 0);
@@ -1484,9 +1504,17 @@ pub(super) fn linear(
     let steps_at = |n: usize| {
         let mut side = NewSide::new();
         let text = make(n);
-        let mut parser = Parser::new("Case.res", &text);
-        let structure = module::parse_structure(&mut parser);
-        let arena = parser.into_arena();
+        // The parser is recursive, and not what is measured.
+        let (arena, structure) = std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || {
+                let mut parser = Parser::new("Case.res", &text);
+                let structure = module::parse_structure(&mut parser);
+                (parser.into_arena(), structure)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
         side.scopes.enter();
         steps::scope(|| {
             let mut result = Ok(());
@@ -1500,12 +1528,15 @@ pub(super) fn linear(
                     scopes,
                     decls,
                     st,
+                    units,
+                    own_paths: _,
                 } = &mut side;
                 let mut annot = Annot {
                     c,
                     scopes,
                     arena: &arena,
                     st,
+                    units,
                 };
                 result = decls.check_group(&mut annot, recursive, &types.1);
                 if result.is_err() {
@@ -1550,7 +1581,7 @@ fn groups_are_linear() {
     // stub's variable, so `cyclic_abbrev` stops there.
     let head = |at: usize| format!("t{}", at + 1);
     linear("a chain", |n| group(n, "int", head), true, 100);
-    linear("a head cycle", |n| group(n, "t0", head), true, 100);
+    linear("a head cycle", |n| group(n, "t0", head), false, 100);
     // n groups, each an alias of the one before.
     let chain = |n: usize| {
         (0..n).fold("type t0 = int\n".to_string(), |text, at| {
@@ -1630,14 +1661,14 @@ fn a_cyclic_type_in_a_group_is_linear() {
             vec!["array<'a>"; n].join(", ")
         )
     };
-    linear("a cyclic type in a group", unit, true, 100);
+    linear("a cyclic type in a group", unit, false, 100);
 }
 
 /// A use from outside marks each use recorded in the group once
 /// (`Scopes::mark_type`): a chain of n, and n uses of a group already used.
 #[test]
 fn uses_of_a_group_are_linear() {
-    let body = |at: usize| format!("(t{}, t0)", at + 1);
+    let body = |at: usize| format!("{{x: t{}, y: t0}}", at + 1);
     linear(
         "a used group",
         |n| group(n, "int", body) + "type u = t0\n",

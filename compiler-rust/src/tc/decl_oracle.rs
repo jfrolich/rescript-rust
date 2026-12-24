@@ -17,12 +17,14 @@ use super::decl::{
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::Scopes;
-use super::segment::{EXTENDED, ExtraDescriptor};
+use super::names::ModuleShape;
+use super::scope::{Key, Namespace, Scopes, UnitSource};
+use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::{Declined, Stop};
-use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use super::r4_tests::segment_of;
 use crate::cmi::portable_types::internalize_pers_struct;
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -51,6 +53,8 @@ pub(crate) enum T {
     X(u8),
     /// A name written as it stands: the faults of [`generate_fault`].
     Raw(&'static str),
+    /// A type of another unit by the path written, with its arguments.
+    Named(&'static str, Vec<T>),
     /// Parameter `i` of the declaration it stands in.
     Var(u8),
     /// Declaration `i` of the unit, with its arguments.
@@ -139,10 +143,10 @@ pub(crate) enum Starts {
 pub(crate) struct Group(pub Vec<Decl>);
 
 /// A linear congruential generator: the cases of a seed never change.
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) % n
     }
@@ -665,7 +669,7 @@ fn drop_aliases(ty: &mut T) {
 }
 
 /// The types directly below a type.
-fn parts(ty: &mut T) -> Vec<&mut T> {
+pub(crate) fn parts(ty: &mut T) -> Vec<&mut T> {
     match ty {
         T::Int | T::Str | T::Bool | T::Unit | T::Var(_) | T::X(_) | T::Raw(_) | T::Univ(_) => {
             Vec::new()
@@ -678,7 +682,7 @@ fn parts(ty: &mut T) -> Vec<&mut T> {
         T::Array(inner) | T::Option(inner) | T::List(inner) => vec![inner],
         T::As(inner, _) | T::AsParam(inner, _) => vec![inner],
         T::Result(left, right) | T::Arrow(left, right) => vec![left, right],
-        T::Tuple(types) | T::Ref(_, types) => types.iter_mut().collect(),
+        T::Tuple(types) | T::Ref(_, types) | T::Named(_, types) => types.iter_mut().collect(),
     }
 }
 
@@ -722,8 +726,18 @@ fn print_type(out: &mut String, ty: &T, parenthesize: bool) {
         T::Var(index) => {
             let _ = write!(out, "'p{index}");
         }
-        T::Ref(target, args) => {
-            let _ = write!(out, "t{target}");
+        T::Ref(..) | T::Named(..) => {
+            let args = match ty {
+                T::Ref(target, args) => {
+                    let _ = write!(out, "t{target}");
+                    args
+                }
+                T::Named(path, args) => {
+                    out.push_str(path);
+                    args
+                }
+                _ => unreachable!("one of the two"),
+            };
             if !args.is_empty() {
                 out.push('<');
                 for (at, arg) in args.iter().enumerate() {
@@ -875,17 +889,64 @@ pub(crate) enum Verdict {
     Declined(Declined),
 }
 
-/// Today's checker on a source text.
+/// Today's checker on a source text that names no other unit.
 pub(crate) fn old_judge(text: &str) -> Verdict {
-    let options = CompilerOptions {
+    old_judge_in(&ModuleRegistry::new(), text)
+}
+
+/// Today's checker on a source text that can name the units of `registry`.
+pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
+    match todays_answer(registry, text) {
+        Ok(signature) => Verdict::Accepted(signature),
+        Err(_) => Verdict::Rejected,
+    }
+}
+
+/// Whether today's checker refuses the text because an argument does not
+/// satisfy a constraint (`Constraint_failed`, compiler/ml/typedecl.ml:819),
+/// which is R5a-8's to find. `Parameters_differ` can say it first, of a type
+/// whose parameters are no plain variables, all different: "type t<string>
+/// should be t<int>". Of any other type that text is a refusal of R5a-6.
+pub(crate) fn waits_for_constraints(text: &str) -> bool {
+    todays_answer(&ModuleRegistry::new(), text).is_err_and(|error| {
+        error.contains("Constraints are not satisfied")
+            || error
+                .split_once(" should be ")
+                .is_some_and(|(_, declared)| !plain_parameters(declared))
+    })
+}
+
+/// Whether a printed type, with anything after it, has arguments that are
+/// variables, all different.
+fn plain_parameters(declared: &str) -> bool {
+    let arguments = declared.split_once('<').map_or("", |(_, rest)| rest);
+    let arguments = arguments.split('>').next().unwrap();
+    let mut seen: Vec<&str> = Vec::new();
+    arguments.split(',').map(str::trim).all(|argument| {
+        let fresh = argument.starts_with('\'')
+            && argument[1..]
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+            && !seen.contains(&argument);
+        seen.push(argument);
+        fresh
+    })
+}
+
+fn old_options() -> CompilerOptions {
+    CompilerOptions {
         check_only: true,
         nopervasives: true,
         warning_specs: vec!["-a".to_string()],
         ..Default::default()
-    };
-    let registry = ModuleRegistry::new();
-    match compile_source_in_process(text, "Case.res", "Case", &options, &registry, false, None) {
-        Err(_) => Verdict::Rejected,
+    }
+}
+
+/// The canonical signature today's checker gives a text, or its error.
+fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
+    let options = old_options();
+    match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
+        Err(error) => Err(error.to_string()),
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
             // Read into a context of its own. A shareable unit takes a page
@@ -896,8 +957,12 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
                 .shareable = false;
             let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
             let old = internalize_pers_struct(unit, &ctx);
-            Verdict::Accepted(crate::types::canonical_sig::canonical_signature(
-                &ctx, "Case", &old.ps_sig, None, None,
+            Ok(crate::types::canonical_sig::canonical_signature(
+                &ctx,
+                "Case",
+                &old.ps_sig,
+                None,
+                None,
             ))
         }
     }
@@ -914,7 +979,7 @@ fn replace_refs(ty: &mut T, removed: usize) {
         .for_each(|part| replace_refs(part, removed));
 }
 
-fn types_of(body: &mut Body) -> Vec<&mut T> {
+pub(crate) fn types_of(body: &mut Body) -> Vec<&mut T> {
     match body {
         Body::Abstract => Vec::new(),
         Body::Abbreviation(ty) => vec![ty],
@@ -1027,7 +1092,7 @@ pub(crate) fn shrink(group: &Group, differs: &dyn Fn(&Group) -> bool) -> Group {
 }
 
 /// The arguments put for the parameters of an abbreviation's body.
-fn substitute(ty: &mut T, args: &[T]) {
+pub(crate) fn substitute(ty: &mut T, args: &[T]) {
     if let T::Var(index) = ty {
         *ty = args[*index as usize].clone();
         return;
@@ -1137,7 +1202,9 @@ pub(crate) fn cyclic(group: &Group) -> bool {
                 }
             }
             T::Array(element) => reaches(group, element, target, seen),
-            T::Tuple(elements) => elements.iter().any(|e| reaches(group, e, target, seen)),
+            T::Tuple(elements) | T::Named(_, elements) => {
+                elements.iter().any(|e| reaches(group, e, target, seen))
+            }
             T::Arrow(param, result) => {
                 reaches(group, param, target, seen) || reaches(group, result, target, seen)
             }
@@ -1208,6 +1275,191 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
     Group(decls)
 }
 
+/// The abbreviations and the record that every unit of [`ring`] starts with,
+/// each a group of its own: `t0` drops its argument, `t1` is its second, `t2`
+/// swaps, `t3` repeats, `t4` drops through two others, `t5` is a record that
+/// does not use its parameter, `t6` is its argument, and `t7` drops both by
+/// giving one to `t1` and one to `t0`. `t8` drops both and has one variable
+/// for its two parameters.
+fn finished() -> Vec<Decl> {
+    let var = T::Var;
+    let bodies = [
+        (1, Body::Abbreviation(T::Int)),
+        (2, Body::Abbreviation(var(1))),
+        (2, Body::Abbreviation(T::Tuple(vec![var(1), var(0)]))),
+        (1, Body::Abbreviation(T::Tuple(vec![var(0), var(0)]))),
+        (
+            1,
+            Body::Abbreviation(T::Ref(0, vec![T::Ref(3, vec![var(0)])])),
+        ),
+        (1, Body::Record(vec![Field::plain(T::Int)])),
+        (1, Body::Abbreviation(var(0))),
+        (
+            2,
+            Body::Abbreviation(T::Ref(1, vec![var(1), T::Ref(0, vec![var(0)])])),
+        ),
+        (
+            2,
+            Body::Abbreviation(T::Ref(0, vec![T::AsParam(Box::new(var(0)), 1)])),
+        ),
+    ];
+    let decls = bodies.into_iter().map(|(arity, body)| Decl {
+        arity,
+        body,
+        starts: Starts::Type,
+    });
+    decls.collect()
+}
+
+/// A recursive group of 1 to 40 declarations (one in eight units more than
+/// 4), each naming the next and the last the first, after the types of
+/// [`finished`]. A link stands below up to 3 types: a tuple, an arrow, an
+/// array or a use of a finished type in any of its arguments; with `hidden`,
+/// one of them is an argument that the abbreviation drops, so that the ring
+/// is no cycle and only the arguments are judged. One declaration in seven
+/// is a record or a variant, through which a ring is no cycle. A link passes
+/// the parameters on, turned round where the two declarations have them the
+/// other way round; one in 30 (12 with `hidden`) passes something else,
+/// and one unit in six has declarations of any arity. One in four has a
+/// second use of any declaration of the group beside its link, one in
+/// a unit of more than 4: OCaml and today's checker visit every way through the group, and
+/// with 10 of them OCaml can need more than 10 seconds. One unit in ten has
+/// uses of `t8`: with a link in it, which declines, or with nothing of the
+/// group, which changes nothing.
+///
+/// With `wrapped`, one parameter in five is passed on through `t6`: the same
+/// unit otherwise, and the same answer. Today's checker is not asked about
+/// those: it compares the arguments of a recursive use without expanding
+/// them, where OCaml does (`Ctype.equal`, compiler/ml/typedecl.ml:1020), and
+/// refuses `type rec t<'p> = t0<t<t6<'p>>>`.
+fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
+    let salt = if hidden {
+        0x510E527FADE682D1
+    } else {
+        0x9B05688C2B3E6C1F
+    };
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ salt);
+    let mut decls = finished();
+    let first = decls.len();
+    let count = match rng.below(8) {
+        0 => 5 + rng.below(36),
+        _ => 1 + rng.below(4),
+    } as usize;
+    let arity = rng.below(3) as u8;
+    let mixed = rng.below(6) == 0;
+    // Its arity, and whether it has its parameters the other way round.
+    let shapes: Vec<(u8, bool)> = (0..count)
+        .map(|_| {
+            let arity = if mixed { rng.below(3) as u8 } else { arity };
+            (arity, rng.below(2) == 0)
+        })
+        .collect();
+    let link = |rng: &mut Rng, from: usize, to: usize| {
+        let ((own, turned), (arity, other)) = (shapes[from], shapes[to]);
+        let args = (0..arity).map(|at| {
+            if own == 0 || rng.below(if hidden { 12 } else { 30 }) == 0 {
+                return if rng.below(2) == 0 || own == 0 {
+                    T::Int
+                } else {
+                    T::Var(0)
+                };
+            }
+            let var = if turned == other { at } else { arity - 1 - at };
+            let var = T::Var(var.min(own - 1));
+            match rng.below(5) {
+                0 if wrapped => T::Ref(6, vec![var]),
+                _ => var,
+            }
+        });
+        T::Ref(first + to, args.collect())
+    };
+    // A stream of its own: the other units are what they were without it.
+    let mut ties = Rng(seed ^ 0x1F83D9ABFB41BD6B);
+    let tied = ties.below(10) == 0;
+    let mut second = 0;
+    for (index, &(arity, _)) in shapes.iter().enumerate() {
+        let mut ty = link(&mut rng, index, (index + 1) % count);
+        if rng.below(4) == 0 && (second == 0 || count <= 4) {
+            second += 1;
+            let to = rng.below(count as u64) as usize;
+            let other = link(&mut rng, index, to);
+            let other = if hidden || rng.below(2) == 0 {
+                T::Ref(0, vec![other])
+            } else {
+                other
+            };
+            ty = T::Tuple(vec![ty, other]);
+        }
+        let layers = rng.below(3);
+        let drops = if hidden {
+            rng.below(layers + 1)
+        } else {
+            layers + 1
+        };
+        if tied {
+            ty = match ties.below(4) {
+                0 => T::Ref(8, vec![ty, T::Int]),
+                _ => T::Tuple(vec![ty, T::Ref(8, vec![T::Str, T::Str])]),
+            };
+        }
+        for layer in 0..=layers {
+            if layer == drops {
+                ty = match rng.below(4) {
+                    0 => T::Ref(1, vec![ty, T::Str]),
+                    1 => T::Ref(4, vec![ty]),
+                    2 => T::Ref(7, vec![T::Int, ty]),
+                    _ => T::Ref(0, vec![ty]),
+                };
+            } else if layer != layers {
+                ty = match rng.below(12) {
+                    0 => T::Tuple(vec![T::Int, ty]),
+                    1 => T::Arrow(Box::new(ty), Box::new(T::Int)),
+                    2 => T::Arrow(Box::new(T::Int), Box::new(ty)),
+                    3 => T::Array(Box::new(ty)),
+                    4 => T::Ref(1, vec![T::Int, ty]),
+                    5 => T::Ref(2, vec![T::Int, ty]),
+                    6 => T::Ref(3, vec![ty]),
+                    7 => T::Ref(5, vec![ty]),
+                    8 => T::Ref(6, vec![ty]),
+                    9 => T::Ref(1, vec![ty, T::Int]),
+                    10 => T::Ref(0, vec![ty]),
+                    _ => T::Tuple(vec![ty, T::Str]),
+                };
+            }
+        }
+        let body = match rng.below(14) {
+            0 => Body::Record(vec![Field::plain(ty)]),
+            1 => Body::Variant(vec![Constructor {
+                name: None,
+                args: vec![ty],
+            }]),
+            _ => Body::Abbreviation(ty),
+        };
+        decls.push(Decl {
+            arity,
+            body,
+            starts: if index == 0 { Starts::Rec } else { Starts::And },
+        });
+    }
+    Group(decls)
+}
+
+/// [`ring`]: cycles of 1 to 40 members, and rings that are none.
+pub(crate) fn generate_ring(seed: u64) -> Group {
+    ring(seed, false, false)
+}
+
+/// [`ring`] with `hidden`: recursion that no expansion follows, with its own
+/// arguments and with others.
+pub(crate) fn generate_hidden_ring(seed: u64) -> Group {
+    ring(seed, true, false)
+}
+
+/// A unit of either class with wrapped parameters, and the same without.
+pub(crate) fn generate_wrapped_ring(seed: u64, hidden: bool) -> [Group; 2] {
+    [ring(seed, hidden, true), ring(seed, hidden, false)]
+}
+
 /// The slice whose bodies are being judged: what of a verdict is
 /// compared (CHECKER_REWRITE 10.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1217,7 +1469,8 @@ pub(crate) enum Stage {
     /// class of seeds whose fault these slices find
     /// ([`Refusals::OfTheSlice`]).
     Shapes,
-    /// R5a-6: the same text, and every rejection.
+    /// R5a-6: the same text, and every rejection but those of
+    /// [`waits_for_constraints`].
     WellFounded,
     /// R5a-7 on: the whole canonical text (variance, immediacy and the
     /// representation word included), and every rejection.
@@ -1254,13 +1507,32 @@ pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     out
 }
 
+/// The canonical text of today's checker without the positions `@n` it
+/// writes after the components of a path. The paths are compared as they are.
+pub(crate) fn without_positions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(next) = chars.next() {
+        let in_a_path = out.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
+        if next != '@' || !in_a_path {
+            out.push(next);
+            continue;
+        }
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+        }
+    }
+    out
+}
+
 /// What a comparison of two verdicts says at a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agreement {
     Same,
     Differ,
-    /// Today's checker refuses the group for a check the slice under
-    /// test does not build: nothing is compared.
+    /// Today's checker refuses the group for a check that is not built:
+    /// before [`Stage::WellFounded`] any, from there on
+    /// [`waits_for_constraints`] only. Nothing is compared.
     RefusedLater,
     /// The new side declined: nothing is compared, and nothing agrees.
     Declined(Declined),
@@ -1305,7 +1577,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first five
+/// What the seeds of a run without a difference said; the first six
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -1317,6 +1589,8 @@ pub(crate) struct Tally {
     pub refused_later: u32,
     /// Declined with `Declined::NotBuilt`.
     pub not_built: u32,
+    /// Declined with `Declined::TiedRecursion`.
+    pub tied: u32,
     /// Declined for any other reason.
     pub declined: u32,
     /// Of the seeds not declined, those with an abbreviation and a record or
@@ -1341,6 +1615,18 @@ pub(crate) fn first_difference(
     stage: Stage,
     judge: &dyn Fn(&str) -> Verdict,
 ) -> Result<Tally, Box<Difference>> {
+    first_difference_from(seeds, make, refusals, stage, &old_judge, judge)
+}
+
+/// [`first_difference`] with today's checker as `old_judge` drives it.
+pub(crate) fn first_difference_from(
+    seeds: std::ops::Range<u64>,
+    make: &dyn Fn(u64) -> Group,
+    refusals: Refusals,
+    stage: Stage,
+    old_judge: &dyn Fn(&str) -> Verdict,
+    judge: &dyn Fn(&str) -> Verdict,
+) -> Result<Tally, Box<Difference>> {
     let judged = |group: &Group| {
         let text = source(group);
         let new = judge(&text);
@@ -1349,7 +1635,13 @@ pub(crate) fn first_difference(
         if let Verdict::Declined(reason) = new {
             return (Agreement::Declined(reason), false);
         }
-        let agreement = agree(stage, refusals, &old_judge(&text), &new);
+        let old = old_judge(&text);
+        let mut agreement = agree(stage, refusals, &old, &new);
+        if (agreement, &old) == (Agreement::Differ, &Verdict::Rejected)
+            && waits_for_constraints(&text)
+        {
+            agreement = Agreement::RefusedLater;
+        }
         (agreement, new == Verdict::Rejected)
     };
     let mut tally = Tally::default();
@@ -1365,6 +1657,7 @@ pub(crate) fn first_difference(
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
             (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
+            (Agreement::Declined(Declined::TiedRecursion), _) => tally.tied += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| judged(group).0 == Agreement::Differ);
@@ -1390,6 +1683,73 @@ pub(crate) struct NewSide {
     pub scopes: Scopes,
     pub decls: Decls,
     pub st: AnnotState,
+    /// The units its units can name.
+    pub units: Published,
+    /// By type index, of a declaration in a module of the unit: its path. A
+    /// type without one is printed by its name.
+    pub own_paths: Vec<String>,
+}
+
+/// Units today's checker compiled, for both sides: its registry of them, and
+/// their segments.
+pub(crate) struct Library {
+    pub registry: ModuleRegistry,
+    pub segments: Vec<(String, Arc<Segment>)>,
+}
+
+impl Library {
+    /// Compile `units`, name and source, in order: each can name those
+    /// before it.
+    pub fn new(units: &[(&str, &str)]) -> Library {
+        let mut library = Library {
+            registry: ModuleRegistry::new(),
+            segments: Vec::new(),
+        };
+        for &(name, text) in units {
+            let file = format!("{name}.res");
+            let compiled = compile_source_in_process(
+                text,
+                &file,
+                name,
+                &old_options(),
+                &library.registry,
+                false,
+                None,
+            );
+            let compiled = compiled.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let unit = compiled.pers_struct.expect("a published unit");
+            library.segments.push((name.to_string(), segment_of(name, &unit)));
+            library.registry.register_module_arc(
+                name,
+                unit,
+                InMemoryModuleInfo::new(file.into(), true, Default::default(), false),
+            );
+        }
+        library
+    }
+
+    /// A worker of the new checker whose units can name these.
+    pub fn worker(&self) -> NewSide {
+        let mut side = NewSide::new();
+        side.units.list = self.segments.clone();
+        side
+    }
+}
+
+/// A [`UnitSource`] over a list of published units.
+#[derive(Default)]
+pub(crate) struct Published {
+    pub list: Vec<(String, Arc<Segment>)>,
+    /// How often a unit was asked for.
+    pub asked: u32,
+}
+
+impl UnitSource for Published {
+    fn segment(&mut self, name: &str) -> Option<Arc<Segment>> {
+        self.asked += 1;
+        let found = self.list.iter().find(|(unit, _)| unit == name);
+        found.map(|(_, segment)| segment.clone())
+    }
 }
 
 impl NewSide {
@@ -1400,6 +1760,8 @@ impl NewSide {
             scopes: Scopes::new(),
             decls: Decls::default(),
             st: AnnotState::default(),
+            units: Published::default(),
+            own_paths: Vec::new(),
         };
         side.scopes.enter();
         side.decls
@@ -1449,12 +1811,15 @@ impl NewSide {
             scopes,
             decls,
             st,
+            units,
+            own_paths: _,
         } = self;
         let mut annot = Annot {
             c,
             scopes,
             arena,
             st,
+            units,
         };
         decls.check_group(&mut annot, recursive, group)?;
         Ok(recursive)
@@ -1501,7 +1866,7 @@ impl NewSide {
     /// the same types. That two members, or a member and a parameter, share a
     /// node is read off the declaration's own nodes, which are printed with
     /// one numbering.
-    fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
+    pub fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
         let row = self.decls.row_of(type_index);
         let info = self.c.types.info(type_index);
         assert_eq!(info.arity, row.arity);
@@ -1643,6 +2008,73 @@ impl NewSide {
         assert_eq!(self.print(&instance, false), own);
     }
 
+    /// The path of a type of another unit, as its row spells it.
+    pub fn foreign_path(&self, type_index: u32) -> String {
+        let mut rows = self.st.foreign.rows.iter();
+        let row = rows.find(|row| row.type_index == type_index);
+        let row = row.expect("a type of another unit");
+        let unit = &self.scopes.units[row.unit as usize];
+        let mut out = String::new();
+        if row.spelling == NONE {
+            out.push_str(self.scopes.names.text(unit.name));
+            write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
+        } else {
+            self.write_spelling(&mut out, row.spelling);
+            write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
+        }
+        out
+    }
+
+    /// The translation of the annotations of `arena`.
+    pub fn annot<'a>(&'a mut self, arena: &'a ParseArena) -> Annot<'a> {
+        Annot {
+            c: &mut self.c,
+            scopes: &mut self.scopes,
+            arena,
+            st: &mut self.st,
+            units: &mut self.units,
+        }
+    }
+
+    /// Forget the unit (`Decls::reset`).
+    pub fn reset(&mut self) {
+        self.decls
+            .reset(&mut self.c, &mut self.scopes, &mut self.st);
+    }
+
+    /// Open the module a path names in the current scope, as an `open` item
+    /// will (R5b).
+    pub fn open(&mut self, path: &str) {
+        let names: Vec<Name> = path.split('.').map(|name| self.scopes.names.intern(name)).collect();
+        let mut modules = Vec::new();
+        let found = self.scopes.lookup_path(Namespace::Module, &names, &mut modules, &mut self.units);
+        modules.push(found.expect("a module"));
+        let root = self.st.foreign.module_spelling(&mut self.scopes, &mut self.units, &modules, NONE);
+        let shape = self.scopes.module_shape(modules.last().unwrap().item, &mut self.units);
+        let Ok(ModuleShape::Structure(table)) = shape else {
+            panic!("no structure: {path}")
+        };
+        self.scopes.open(table, 0, root, 0);
+    }
+
+    /// The path of a spelled module, from the unit it starts at.
+    fn write_spelling(&self, out: &mut String, spelling: u32) {
+        let row = self.st.foreign.spellings[spelling as usize];
+        if row.unit == NONE {
+            let key = Key(self.scopes.binders.key[row.item as usize]);
+            out.push_str(self.scopes.names.text(key.name()));
+            return;
+        }
+        let unit = &self.scopes.units[row.unit as usize];
+        if row.parent == NONE {
+            out.push_str(self.scopes.names.text(unit.name));
+            write_declared(out, &unit.segment, ExportKind::Module, row.item);
+        } else {
+            self.write_spelling(out, row.parent);
+            write_item(out, &unit.segment, ExportKind::Module, row.item);
+        }
+    }
+
     /// The types of a declaration as text, nodes and variables numbered in
     /// the order first met. `scheme` says they are the declaration's own
     /// nodes: every one is generic, and a variable's name is printed. An
@@ -1710,7 +2142,13 @@ impl NewSide {
             CONSTR => {
                 match PREDEFINED.get(node.a as usize) {
                     Some(declared) => out.push_str(declared.name),
-                    None => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                    None if self.st.foreign.rows.iter().any(|row| row.type_index == node.a) => {
+                        out.push_str(&self.foreign_path(node.a));
+                    }
+                    None => match self.own_paths.get(node.a as usize) {
+                        Some(path) if !path.is_empty() => out.push_str(path),
+                        _ => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                    },
                 }
                 if node.arity() == 0 {
                     ("", "", node.b + 1)
@@ -1760,6 +2198,45 @@ impl NewSide {
         out.push_str(close);
         out.push(')');
     }
+}
+
+/// `.` and the path of an item in its published unit, found through the
+/// export tables: the modules that declare it.
+fn write_declared(out: &mut String, segment: &Segment, kind: ExportKind, payload: u32) {
+    fn find(segment: &Segment, table: u32, wanted: (ExportKind, u32), path: &mut Vec<u32>) -> bool {
+        let range = segment.children[table as usize];
+        let items = &segment.items[range.start as usize..(range.start + range.len) as usize];
+        items.iter().any(|item| {
+            path.push(item.name);
+            let found = (item.kind, item.payload) == wanted
+                || item.kind == ExportKind::Module && {
+                    let pools = &segment.signature;
+                    let module_type = pools.modules[item.payload as usize].module_type;
+                    match pools.module_types[module_type as usize] {
+                        ModuleTypeRow::Signature(child) => find(segment, child, wanted, path),
+                        _ => false,
+                    }
+                };
+            if !found {
+                path.pop();
+            }
+            found
+        })
+    }
+    let mut path = Vec::new();
+    assert!(find(segment, 0, (kind, payload), &mut path), "an exported item");
+    for name in path {
+        out.push('.');
+        out.push_str(segment.text(name));
+    }
+}
+
+/// `.` and the name of an item of a published unit.
+fn write_item(out: &mut String, segment: &Segment, kind: ExportKind, payload: u32) {
+    let mut items = segment.items.iter();
+    let item = items.find(|item| (item.kind, item.payload) == (kind, payload));
+    out.push('.');
+    out.push_str(segment.text(item.expect("an exported item").name));
 }
 
 /// `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml) as

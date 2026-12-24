@@ -15,11 +15,8 @@
     "unsupported": {}
   },
   "tests/tests": {
-    "emitted": 714,
-    "outputs": 716,
-    "unsupported": {
-      "JSX sequence container": 1,
-      "raw literal expression statement elision": 1
-    }
+    "emitted": 717,
+    "outputs": 717,
+    "unsupported": {}
   }
 }

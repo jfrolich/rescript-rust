@@ -1,8 +1,7 @@
-- Rust compiler: keep the import of an external module whose only use is removed, keep and drop the pure parts of a value evaluated for its effect as OCaml does, read a variant's fields by position, and emit no unreachable branch after a constant test.
+- Rust compiler: read a variant's fields by position, and emit no unreachable branch after a constant test.
 - Rust compiler: read an optional field that a literal of a record type with 20 or more fields leaves out as `undefined`. It could get the value of another field.
 - Rust compiler: print an arrow function whose body had an unused declaration with braces, as the OCaml compiler does.
 - Rust compiler: drop toplevel bindings that only unused code refers to before generating JavaScript, as the OCaml compiler does.
 - Rust compiler: count a pure expression that ends the program as a use of what it reads, as the OCaml compiler does; this decides the names in a record rest pattern.
 - Rust compiler: read an element of an array literal as the element itself before the code around it is simplified (`[1, 2][0] + 1` is `2`), and keep the read of a field by an external on a record literal, as the OCaml compiler does.
 - Rust compiler: write `let b = undefined;` where the OCaml compiler does.
-- Rust compiler: assign to the item of an array literal, `[n, 1][0] = 5`. Like the OCaml compiler it wrote `n = 5`, or `1 = 5`, which does not parse.

@@ -15,7 +15,7 @@ use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, is
 use super::builder_jsx::through_some_mut;
 use super::builder_program::{Arrow, fun};
 use super::builder_shape::{argument_value_mut, element_value_mut, is_row, property_value_mut};
-use super::walk::RawContext;
+use super::raw::RawContext;
 use crate::js_ir::op::{BinOp, UsedStats};
 use crate::js_ir::printer;
 use oxc_allocator::Vec as ArenaVec;
@@ -54,7 +54,7 @@ mod place {
 }
 
 /// The bit of a [`Task::Expression`]'s level that says it is below the target
-/// of a member read (`Build::suppress_call_indent`).
+/// of a member read.
 const MEMBER: u8 = 1 << 7;
 
 /// [`Row::payload`] of a chain [`Builder::turn`] made: what stands in it are
@@ -633,8 +633,8 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The form of `expr` and its operands to visit. The levels are those of
-    /// `Build::expr_at`; indentation is read for JSX only.
+    /// The form of `expr` and its operands to visit. The levels are those
+    /// of `oxc_codegen`; indentation is read for JSX only.
     fn seal_expression<'s>(
         &mut self,
         expr: &'s mut Expression<'a>,
@@ -1082,7 +1082,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The operands of an element that stays a call (`Build::jsx_call`).
+    /// The operands of an element that stays a call.
     fn element_arguments<'s>(&mut self, node: &'s mut CallExpression<'a>, indent: u32, level: u8, walk: &mut Walk<'s, 'a>) {
         let node = &mut *node;
         walk.expression(self, &mut node.callee, indent, level & MEMBER | 15);

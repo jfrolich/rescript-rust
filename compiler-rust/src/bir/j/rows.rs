@@ -854,10 +854,6 @@ impl Js for Rows {
         self.steps += 1;
         norm::effect_value_location(a, value.0);
     }
-    fn effect_parts(&mut self, a: &mut Pools, value: E) -> Option<E> {
-        self.steps += 1;
-        norm::jm14_effect_parts(a, value.0).map(E)
-    }
     fn seq_rule(&mut self, a: &mut Pools, first: E, second: E) -> E {
         self.steps += 1;
         E(norm::jm1_js_seq(a, first.0, second.0))

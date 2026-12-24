@@ -14,6 +14,7 @@
 
 use super::Declined;
 use super::Stop;
+use super::decl_checks::Checks;
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -208,7 +209,7 @@ const FULL: u8 = 127;
 const COVARIANT: u8 = 1 | 8 | 16;
 const CONTRAVARIANT: u8 = 2 | 8 | 32;
 /// `Variance.Inj` in a stored variance.
-const INJECTIVE: u8 = 8;
+pub(super) const INJECTIVE: u8 = 8;
 
 const fn predefined(
     name: &'static str,
@@ -345,9 +346,13 @@ pub struct Decls {
     /// that a name met twice in one is found with one load. (R5a-4)
     pub member_marks: Vec<u32>,
     pub member_generation: u32,
-    /// By node: the generation of [`Decls::cyclic_abbrev`] that met it.
-    pub cycle_marks: Vec<u32>,
-    pub cycle_generation: u32,
+    /// By node: the last mark a walk over types gave it ([`Decls::marks`]),
+    /// and the next one no walk has used.
+    pub node_marks: Vec<u32>,
+    pub next_mark: u32,
+    /// What the checks of a generalized group know and use
+    /// (`decl_checks`). (R5a-6)
+    pub checks: Checks,
 }
 
 impl Decls {
@@ -420,6 +425,7 @@ impl Decls {
             let key = Key::new(name, Namespace::Type);
             let binder = scopes.binders.push(key, type_index, NONE, BinderKind::Type);
             scopes.bind(binder);
+            st.foreign.set_predefined(name, type_index);
             if declared.name == "option" {
                 st.option = type_index;
             }
@@ -530,8 +536,9 @@ impl Decls {
             first_label: _,
             member_marks: _,
             member_generation: _,
-            cycle_marks: _,
-            cycle_generation: _,
+            node_marks: _,
+            next_mark: _,
+            checks,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -543,10 +550,11 @@ impl Decls {
         *group_len = 0;
         *group_binder = 0;
         warnings.clear();
+        checks.reset();
     }
 
     /// `transl_type_decl env rec_flag sdecl_list` (compiler/ml/typedecl.ml:
-    /// 1488-1682) as far as it is built: steps 2 to 11 of CHECKER_REWRITE
+    /// 1488-1682) as far as it is built: steps 2 to 15 of CHECKER_REWRITE
     /// 10.3 for one group, in their order. Afterwards every declaration of
     /// the group has its final `TypeInfo` row and its binder is bound in
     /// the current scope.
@@ -581,14 +589,21 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
+        annot.st.tied.clear();
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
-            self.translate(annot, recursive, at as u32, declaration)?;
+            let done = self.translate(annot, recursive, at as u32, declaration);
+            if recursive && done == Err(Stop::Error) {
+                // The clash can be of the arguments tied to each other.
+                self.tied_recursion(annot.c, annot.st)?;
+            }
+            done?;
         }
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
         self.duplicates(annot.scopes, group);
         if recursive {
+            self.tied_recursion(annot.c, annot.st)?;
             self.close_stubs(annot.c)?;
         } else {
             // Step 9: `newenv` (1582-1586).
@@ -596,7 +611,7 @@ impl Decls {
         }
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
-        Ok(())
+        self.check_recursion(annot.c, &annot.st.foreign)
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -616,7 +631,12 @@ impl Decls {
     /// Cost: 2 steps a declaration, 3 in a recursive group (the binder
     /// pushed, bound), and for a stub with parameters the capture of
     /// their tuple: 2 steps a parameter. (R5a-3)
-    pub fn enter(&mut self, annot: &mut Annot<'_>, recursive: bool, group: &[TypeDeclaration]) -> Result<(), Stop> {
+    pub fn enter(
+        &mut self,
+        annot: &mut Annot<'_>,
+        recursive: bool,
+        group: &[TypeDeclaration],
+    ) -> Result<(), Stop> {
         for declaration in group {
             unbuilt(annot.arena, declaration).map_err(Stop::Declined)?;
         }
@@ -974,19 +994,13 @@ impl Decls {
     /// node that is not a constructor is false: the variable of a stub, so
     /// a cycle through another member of the group is not seen here but by
     /// `check_well_founded` (R5a-6). The path is a mark by
-    /// node in [`Decls::cycle_marks`] with [`Decls::cycle_generation`]:
+    /// node ([`Decls::mark`]):
     /// the chain never branches, so the nodes on the path are the nodes
     /// marked. It is not `Checker::marks`, which `Checker::lower` holds
     /// during an expansion. 1 step a link of the chain, plus the
     /// expansions. (R5a-3)
     pub fn cyclic_abbrev(&mut self, c: &mut Checker, type_index: u32, manifest: Ty) -> bool {
-        self.cycle_generation = match self.cycle_generation.checked_add(1) {
-            Some(generation) => generation,
-            None => {
-                self.cycle_marks.clear();
-                1
-            }
-        };
+        let met = self.marks(1);
         let mut ty = c.g.repr(manifest);
         loop {
             #[cfg(test)]
@@ -998,14 +1012,9 @@ impl Decls {
             if node.a == type_index {
                 return true;
             }
-            let at = ty.0 as usize;
-            if at >= self.cycle_marks.len() {
-                self.cycle_marks.resize(c.g.nodes.len(), 0);
-            }
-            if self.cycle_marks[at] == self.cycle_generation {
+            if std::mem::replace(self.mark(c, ty), met) == met {
                 return true;
             }
-            self.cycle_marks[at] = self.cycle_generation;
             match c.expand_once(ty, ExpandMode::Opt) {
                 Ok(Ty(NONE)) => return false,
                 Ok(next) => ty = c.g.repr(next),
@@ -1172,7 +1181,7 @@ impl Decls {
 
     /// O(1): the range of the types of every member of a declaration in
     /// [`Decls::types`]: they are translated one after the other.
-    fn types_of(&self, row: DeclRow) -> std::ops::Range<usize> {
+    pub(super) fn types_of(&self, row: DeclRow) -> std::ops::Range<usize> {
         if row.member_len == 0 {
             return 0..0;
         }
@@ -1325,7 +1334,7 @@ fn stub_manifest(c: &mut Checker, arity: u16, body: Ty) -> u32 {
 /// `TypeTable::manifests` with that row's roots (a stub's, whose arity is
 /// the same), or in a new row when `slot` is `NONE`; answers the row. Cost:
 /// `Graph::capture` of the tuple, 1 step a node and 1 a slot. (R5a-3)
-fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 {
+pub(super) fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 {
     let b = c.g.lists.len() as u32;
     c.g.lists.extend_from_slice(params);
     c.g.lists.push(body);

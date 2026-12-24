@@ -1567,7 +1567,6 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
         arena.lists.reserve_test_growth(room);
         arena.free_nodes.reserve(room);
         arena.release_stack.reserve(room);
-        arena.effect_work.reserve(room);
         arena.weights.reserve(room);
         arena.j_duplicable.reserve(room);
         arena.count_stack.reserve(room);

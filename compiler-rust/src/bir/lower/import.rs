@@ -128,8 +128,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 .resize(bundle_id.index() + 1, [None; 2]);
         }
         let known = self.external_bindings[bundle_id.index()][usize::from(default)];
-        // Lam_compile_env.add_js_module: one entry per bundle and default.
-        let first = known.is_none();
         let var = match known {
             Some(var) => var,
             None => {
@@ -157,15 +155,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 dynamic_import: dynamic,
             };
             let module = self.add_import_module(module);
-            if first {
-                self.registered_modules.push(module);
-            }
             let start = self.import_storage.keys.len() as u32;
             self.import_storage.keys.extend_from_slice(&key);
             self.import_storage.index.insert_unique(hash, (hash, module, start, key.len() as u32), |entry| entry.0);
             module
         };
         key.clear(); self.import_storage.key = key;
+        if known.is_none() {
+            // compiler/core/lam_compile_env.ml:65-95: the first reference
+            // registers the module, which is imported also when unused.
+            self.registered_modules.push(result);
+        }
         result
     }
 
@@ -189,15 +189,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     pub(super) fn compile_import(&mut self, source: &ImportSource) -> B::E {
         match source {
             ImportSource::ImportModule { module_, path } => {
-                let (_, resolved) = if let Some(&cached) = self.import_storage.resolved.get(module_) { cached } else {
+                let (module, resolved) = if let Some(&cached) = self.import_storage.resolved.get(module_) { cached } else {
                     let module = crate::js_ir::ModuleId { id: *module_, kind: crate::js_ir::Kind::Ml, dynamic_import: true };
                     let resolved = self.resolver.and_then(|r| r.resolve_module_path(&module));
                     let resolved = resolved.map(|path| self.arena.intern_text(&path));
                     let module = self.add_import_module(module);
                     self.import_storage.resolved.insert(*module_, (module, resolved));
-                    self.registered_modules.push(module);
                     (module, resolved)
                 };
+                self.registered_modules.push(module);
                 let Some(resolved) = resolved else { return self.js.undefined(&mut self.arena, false) };
                 let import = self.import_of_path(resolved);
                 if path.is_empty() { return import; }
@@ -361,7 +361,9 @@ mod tests {
             let lists = state.arena.lists.storage_shape().0; let funcs = state.arena.vars.funcs.len();
             let attrs = state.arena.pools.attrs.len(); let infos = state.arena.pools.js.len();
             run(&mut state);
-            assert_eq!(state.registered_modules.len(), 1);
+            // An external module is registered once, at its first reference.
+            assert_eq!(state.registered_modules.len(), if external { 1 } else { 10_000 });
+            assert!(state.registered_modules.iter().all(|id| *id == state.registered_modules[0]));
             state.arena.lists.reserve_test_growth(state.arena.lists.storage_shape().0 - lists);
             state.arena.vars.funcs.reserve(state.arena.vars.funcs.len() - funcs);
             state.arena.func_owners.reserve(state.arena.vars.funcs.len() - funcs);
@@ -373,7 +375,7 @@ mod tests {
             state.arena.vars.fact.reserve(20_000); state.arena.vars.printed.reserve(20_000);
             state.arena.capture_binders.reserve(20_000); state.arena.bulk_binders.reserve(20_000);
             state.arena.js_scope.as_mut().unwrap().uses.reserve(20_000); state.idents.reserve(20_000);
-            state.free.reserve_repeat();
+            state.registered_modules.reserve(10_000); state.free.reserve_repeat();
         state.arena.js_scope.as_mut().unwrap().reserve_repeat();
             let capacities = |s: &State<'_>| [s.arena.nodes.capacity(), s.arena.parents.capacity(), s.arena.free_nodes.capacity(),
                 s.arena.release_stack.capacity(), s.arena.lists.storage_shape().1, s.arena.vars.funcs.capacity(),
@@ -395,7 +397,7 @@ mod tests {
             assert_eq!(capacities(&state), before); assert_eq!(state.free.capacities(), free); assert_eq!(state.statements.capacities(), stmts);
             assert_eq!(state.source_steps - visits, 10_001);
             assert_eq!(state.primitive_steps - primitives, if external { 40_001 } else { 30_001 });
-            assert_eq!(state.registered_modules.len(), 1);
+            assert_eq!(state.registered_modules.len(), if external { 1 } else { 20_000 });
             assert!(state.import_storage.key.is_empty() && state.import_storage.binding.is_empty() && state.import_storage.flat.is_empty() && state.import_storage.export.is_empty());
         }
     }

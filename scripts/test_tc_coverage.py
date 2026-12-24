@@ -10,11 +10,15 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(counts(output), {"NotBuilt": 10000})
 
     def test_ratchet(self):
-        base = {("test", "NotBuilt"): 3}
-        self.assertEqual(increases(base, {("test", "NotBuilt"): 2}), [])
+        base = {("test", "Reason"): 3}
+        self.assertEqual(increases(base, {("test", "Reason"): 2}), [])
         self.assertEqual(increases(base, base), [])
-        self.assertEqual(increases(base, {("test", "NotBuilt"): 4}), [("test", "NotBuilt", 3, 4)])
-        self.assertEqual(increases({}, base), [("test", "NotBuilt", 0, 3)])
+        self.assertEqual(increases(base, {("test", "Reason"): 4}), [("test", "Reason", 3, 4)])
+        self.assertEqual(increases({}, base), [("test", "Reason", 0, 3)])
+
+    def test_a_new_file_is_no_regression_while_every_unit_declines(self):
+        measured = {("test", "NotBuilt"): 4, ("test", "Reason"): 1}
+        self.assertEqual(increases({("test", "NotBuilt"): 3}, measured), [("test", "Reason", 0, 1)])
 
     def test_reruns_count_once(self):
         self.assertEqual(counts("debug: tc-declined NotBuilt a.res\ndebug: tc-declined NotBuilt a.res"), {"NotBuilt": 1})
