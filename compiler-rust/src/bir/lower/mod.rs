@@ -23,6 +23,7 @@ mod konst;
 mod prim;
 mod record;
 mod rec;
+pub(crate) mod rest;
 mod tail;
 mod import;
 mod jsx;
@@ -99,21 +100,19 @@ pub struct Cx {
     pub switch_depth: u32,
     /// Visible loop-frame height.
     pub loops: LoopTop,
-    /// Enclosing function returns unit.
-    pub return_unit: bool,
     /// A conditional reads whether this output is free (1.5): a leaf stays
     /// deferred, also in the direct mode of invariant P1.
     pub probing: bool,
 }
 impl Cx {
     /// K10: C:1997 with_function_scope; no control state crosses a function.
+    /// Cost: O(1), five fields written.
     pub fn new(cont: Cont) -> Self {
         Self {
             cont,
             jumps: JumpTop(0),
             switch_depth: 0,
             loops: LoopTop(0),
-            return_unit: false,
             probing: false,
         }
     }
@@ -149,7 +148,12 @@ pub trait Realizer<B: js::Js> {
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
-    /// O:339 push_effect_expression; an effect as statements before its tail.
+    /// A slot before the statements of a tail in effect position.
+    fn hold(&mut self) -> u32;
+    /// `seq` in effect position, where the tail may have pushed statements
+    /// after `slot`.
+    fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B>;
+    /// An effect as a statement before its tail.
     fn effect(&mut self, first: B::E) -> Span;
     /// K6: C:5144 compile_if_return_output; combine lowered branches.
     fn cond(&mut self, cx: Cx, test: B::E, then_: Out<B>, else_: Out<B>) -> Out<B>;
@@ -338,6 +342,9 @@ pub(crate) struct SwitchStats {
     /// The splice of the unit.
     #[serde(flatten)]
     pub splice: splice::Spliced,
+    /// The record rests of the unit, zero in one without.
+    #[serde(flatten)]
+    pub rested: rest::Rested,
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
@@ -537,6 +544,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// located. Set by `unit::lower` when it has a table; 0 otherwise.
     source_functions: u32,
     next_order: u32,
+    /// The lowering built a record rest (`State::record_rest`): the unit has
+    /// a walk of `rest::materialize`.
+    has_rest: bool,
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
@@ -548,8 +558,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     evaluation: args::Evaluation<B::E, B::S>,
     object_scratch: record::Scratch<B::E>,
     primitive_steps: usize,
-    /// Let/Seq nodes read by row R5 step 0 of section 3.6.
-    spine_steps: usize,
     /// Reused by the J rules that push onto a vector.
     scratch: Vec<NodeId>,
     /// 4.1: the jump table, indexed by catch header; grown where a catch is
@@ -712,6 +720,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             source_steps: 0,
             direct: false,
             source_functions: 0,
+            has_rest: false,
             next_order,
             resolver: None,
             cross_module_inline: false,
@@ -720,7 +729,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_locations: Vec::new(), location_work: Vec::new(), location_steps: 0,
             sequence_steps: 0,
             primitive_steps: 0,
-            spine_steps: 0,
             scratch: Vec::new(),
             jumps: Vec::new(),
             catch_table: Vec::new(),
@@ -881,10 +889,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         });
         self.names.reserve_seal(&self.arena);
         {
-            let names::Storage { walk, plan, sealed, scratch, .. } = &mut self.names;
+            let names::Storage { walk, plan, sealed, scratch, rest, .. } = &mut self.names;
             splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
             plan.decide(&self.arena);
-            splice::substitute(&mut self.js, &mut self.arena, plan, (walk, &mut scratch.staged));
+            splice::substitute(&mut self.js, &mut self.arena, plan, (&mut *walk, &mut scratch.staged));
+            rest.done = rest::Rested::default();
+            if self.has_rest {
+                let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
+                rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));
+            }
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
@@ -923,6 +936,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_uncompared: 0,
                 sealed,
                 splice: self.names.plan.done,
+                rested: self.names.rest.done,
             },
             printed,
             name_imports,
@@ -1190,7 +1204,15 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
 impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     /// K4/K5/K6: C:6648 declare_compiled, C:6667 assign_compiled, C:6658 return_compiled.
     /// O(1): at most one statement built and pushed.
-    fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B> {
+    ///
+    /// A store used for its effect is the bare assignment, which keeps the
+    /// location (compiler/core/lam_compile_primitive.ml:30-36
+    /// ensure_value_unit); used as a value it is a pair, whose location is
+    /// dropped with the unit.
+    fn leaf(&mut self, cx: Cx, mut value: B::E) -> Out<B> {
+        if matches!(cx.cont, Cont::Effect(Tail::No)) {
+            self.js.effect_value(&mut self.arena, &mut value);
+        }
         let start = self.statements.mark();
         let mut finished = Finished::False;
         let value = match cx.cont {
@@ -1220,24 +1242,41 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
             finished,
         }
     }
-    /// K2: C:4715 append_effect_output, where the value is kept: a comma,
-    /// or the tail alone when the head has no effect. Cost: O(1), plus one
-    /// step per node released when the head has no effect.
+    /// K2: C:4715 append_effect_output, where the value is kept: a comma, or
+    /// the tail alone when the head has no effect. Cost: O(1), plus one step
+    /// per node released.
     fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
-        if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+        let value = second.value.take().expect("the tail of a kept sequence has a value");
+        second.value = Some(if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
+            value
         } else {
-            let value = second.value.take().expect("the tail of a kept sequence has a value");
-            second.value = Some(self.js.seq_rule(&mut self.arena, first, value));
-        }
+            self.js.seq_rule(&mut self.arena, first, value)
+        });
         second
     }
-    /// O:339 push_effect_expression: the head of a deferred sequence as
-    /// statements. One step per comma operand of the head.
+    /// The slot for the head of a sequence whose tail may push statements.
+    /// O(1).
+    fn hold(&mut self) -> u32 {
+        self.statements.reserve()
+    }
+    /// The head is a statement in `slot` when the tail pushed statements
+    /// (compiler/core/js_output.ml:131-137), else a comma with the tail's
+    /// value. O(1), plus the scan of a tail without statements.
+    fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
+        let run = self.statements.since(Span { start: slot, len: 0 });
+        if self.statements.has_statements(run) {
+            self.hold_effect(slot, first);
+            return Out { stmts: run, ..second };
+        }
+        self.statements.remove_empty(run);
+        let stmts = self.statements.mark();
+        self.seq(cx, first, Out { stmts, ..second })
+    }
+    /// The head of a deferred sequence as a statement. O(1).
     fn effect(&mut self, first: B::E) -> Span {
         let mark = self.statements.mark();
-        let statements = &mut self.statements;
-        self.js.effect(&mut self.arena, first, |s| statements.push(s));
+        self.push_effect_value(first);
         self.statements.since(mark)
     }
     /// R1–R5: realize a deferred conditional from its value operands.
@@ -1291,7 +1330,6 @@ mod tests {
             assert_eq!(cx.jumps, JumpTop(0));
             assert_eq!(cx.loops, LoopTop(0));
             assert_eq!(cx.switch_depth, 0);
-            assert!(!cx.return_unit);
             assert!(!cx.probing);
         }
     }

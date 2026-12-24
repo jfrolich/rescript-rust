@@ -559,7 +559,7 @@ impl<'a, 'r> Walk<'a, 'r> {
         let statement = match a.sk(s) {
             StmtKind::Block(list) => {
                 for s in a.stmts(list) {
-                    self.statement(*s, false, None)?;
+                    self.statement(*s, top, None)?;
                 }
                 return Ok(());
             }
@@ -645,7 +645,7 @@ impl<'a, 'r> Walk<'a, 'r> {
             }
             StmtKind::Debugger => self.b.debugger(),
             StmtKind::While(label, test, body) => {
-                let test = self.inner(1, |w| w.expr(test, 0))?;
+                let test = if crate::js_ir::printer::is_one(a, test) { self.b.boolean(true) } else { self.inner(1, |w| w.expr(test, 0))? };
                 let body = self.braces(body, 1)?;
                 let mut statement = self.b.while_(label.map(|_| LABEL), test, body);
                 self.label(label, &mut statement);
@@ -915,16 +915,15 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
     let statements = vec![a.stmt(StmtKind::Exp(call))];
     compared(statements, a, false, Some("delete call syntax"));
 
-    // A bigint case in another radix or with separators.
-    const RADIX: Option<&str> = Some("switch bigint radix");
-    for (digits, refused) in [("0x1F", RADIX), ("-0x1F", RADIX), ("1_000", RADIX), ("007", None)] {
+    // A bigint case with separators or zeros in front, which it writes too.
+    for digits in ["1_000", "-1_000", "007", "0"] {
         let mut a = JsArena::default();
         let scrutinee = var(&mut a, "n");
         let clause = Clause { body: a.stmt_list(&[]), should_break: true, comment: None, source_loc: None };
         let clauses = vec![StringClauseInfo { tag_type: SwitchCaseTag::BigInt(digits.into()), clause }];
         let switch = a.string_switch_id(StringSwitchInfo { clauses, default: None });
         let statements = vec![a.stmt(StmtKind::StringSwitch(scrutinee, switch))];
-        compared(statements, a, false, refused);
+        compared(statements, a, false, None);
     }
 }
 

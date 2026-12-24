@@ -306,6 +306,9 @@ fn leaves_print_as_the_legacy_printer_prints_them() {
         T::Float("1e21"),
         T::Float("1e400"),
         T::Float("-1e400"),
+        T::Float("0e1"),
+        T::Float("-007.5"),
+        T::Float("0_00.5"),
         T::Str("plain"),
         T::Str("a \"quoted\" \\ string\n"),
         T::Str("Ã©"),
@@ -1192,6 +1195,30 @@ pub(crate) mod statements {
             value = b.dot(value, name, (read % 2 == 0).then_some(read as u32), read % 5 == 0);
         }
         value
+    }
+
+    /// `printer::tag_after_dot`: the text of a tag read, and of a field read
+    /// of the same name. A label holds the bytes of its UTF-8.
+    #[test]
+    fn a_tag_read_quotes_only_what_is_no_name() {
+        for (name, tag, field) in [
+            ("TAG", ".TAG", ".TAG"),
+            ("na\u{c3}\u{af}ve", ".na\u{ef}ve", "[\"na\u{ef}ve\"]"),
+            ("my-kind", "[\"my-kind\"]", "[\"my-kind\"]"),
+            ("\\\"Foo\"", ".Foo", ".Foo"),
+        ] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            for (is_tag, text) in [(true, tag), (false, field)] {
+                let value = b.reference(0, 0);
+                let read = b.dot(value, name, None, is_tag);
+                let copy = b.copy_members(&read.expr, |_| {});
+                assert_eq!(printed(&b, read.expr), printed(&b, copy.expr));
+                let value = b.reference(0, 0);
+                let read = b.dot(value, name, None, is_tag);
+                assert!(printed(&b, read.expr).contains(text), "{text}");
+            }
+        }
     }
 
     /// The rows of a chain from its top to its leaf.

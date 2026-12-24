@@ -117,11 +117,13 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 modules: vec![],
                 side_effect: None,
             };
-            // The lowering seals and splices its lists, so the legacy
-            // program is compared after its flatten and tail-call passes.
+            // The lowering seals and splices its lists and writes its
+            // rests, so the legacy program is compared after its flatten,
+            // tail-call and record-rest passes.
             let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
             let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&arena, root);
             let expected = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(expected, &assignable);
+            let expected = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(expected);
             for preserve in [false, true] {
             let print = |p: &JsDepsProgram| {
                 crate::js_ir::print_deps_program_with_directives_and_options(
@@ -313,6 +315,60 @@ fn lets_and_sequences_in_all_contexts() {
         });
         let root = a.seq_raw(inner, tail);
         compare(a, root);
+    }
+}
+
+/// Every nesting of `parts` as a sequence, in the order given.
+fn nestings(a: &mut LamArena, parts: &[Lam]) -> Vec<Lam> {
+    if let [part] = parts {
+        return vec![*part];
+    }
+    let mut all = vec![];
+    for split in 1..parts.len() {
+        let (heads, tails) = (nestings(a, &parts[..split]), nestings(a, &parts[split..]));
+        for head in &heads {
+            for tail in &tails {
+                all.push(a.seq_raw(*head, *tail));
+            }
+        }
+    }
+    all
+}
+
+/// `if x {A} else if y {B} else {C}`, where A and B have the same parts in
+/// every pair of nestings. `S.if_` compares the statement lists of A and B,
+/// so a value that follows a statement may not be joined to the next one
+/// (compiler/core/js_output.ml:127-137). A plain `if` compares no lists.
+#[test]
+fn branches_of_an_else_if_are_one_only_with_the_same_nesting() {
+    // Bit `i` of a mask: part `i` is a conditional with pure arms, a statement.
+    for (len, count, masks) in [(3, 2, 0..8_u32), (4, 5, 2..3)] {
+        for statements in masks {
+            for pair in 0..count * count {
+                let mut a = LamArena::new();
+                let mut var = |name, stamp| a.var(Ident::new(name, stamp, IdentFlags::NONE));
+                let (x, y, f) = (var("x", 10), var("y", 11), var("f", 12));
+                let mut branch = |nesting: usize| {
+                    let parts: Vec<_> = (0..len)
+                        .map(|i| {
+                            let effect = call(&mut a, f, &[]);
+                            if statements >> i & 1 == 0 {
+                                return effect;
+                            }
+                            let one = a.const_(C::Int { i: 1, comment: None });
+                            let two = a.const_(C::Int { i: 2, comment: None });
+                            a.if_raw(effect, one, two)
+                        })
+                        .collect();
+                    nestings(&mut a, &parts)[nesting]
+                };
+                let (first, second) = (branch(pair / count), branch(pair % count));
+                let last = call(&mut a, f, &[x]);
+                let inner = a.if_raw(y, second, last);
+                let root = a.if_raw(x, first, inner);
+                compare(a, root);
+            }
+        }
     }
 }
 
@@ -905,7 +961,11 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 
 /// The text of `program` after the passes `order` of the backend in use, by
 /// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
-/// dead, as check mode does before it compares (`before`).
+/// dead, as check mode does before it compares (`before`); 8 makes a dead
+/// record rest the statement of its value, as pass 3 does where it maps one:
+/// it does not map the function literals among the arguments of a call it
+/// inlines; 9, after pass 4, spells every read of a field of such a rest
+/// `undeclared`.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -919,6 +979,52 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
             6 => shake(program),
             7 => {
                 crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut program.program);
+                program
+            }
+            8 => {
+                struct DeadRests;
+                impl crate::js_ir::walk::Mapper for DeadRests {
+                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
+                        if let StmtKind::Variable(v) = j.sk(statement)
+                            && j.var(v).ident_info.used_stats == crate::js_ir::op::UsedStats::DeadNonPure
+                            && let Some(value) = j.var(v).value
+                            && matches!(j.ek(value), crate::js_ir::arena::ExprKind::RecordRest(..))
+                        {
+                            return j.rekind_stmt(statement, StmtKind::Exp(value));
+                        }
+                        crate::js_ir::walk::map_statement_children(self, j, statement)
+                    }
+                }
+                let block = std::mem::take(&mut program.program.block);
+                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut DeadRests, &mut program.program.arena, &block);
+                program
+            }
+            9 => {
+                #[derive(Default)]
+                struct FieldsOfDeadRests(ahash::AHashSet<Ident>);
+                impl crate::js_ir::walk::Mapper for FieldsOfDeadRests {
+                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
+                        use crate::js_ir::op::UsedStats::{DeadNonPure, DeadPure};
+                        if let StmtKind::Variable(v) = j.sk(statement)
+                            && matches!(j.var(v).ident_info.used_stats, DeadNonPure | DeadPure)
+                            && let Some(value) = j.var(v).value
+                            && let crate::js_ir::arena::ExprKind::RecordRest(fields, _) = j.ek(value)
+                        {
+                            self.0.extend(j.rest(fields).iter().filter_map(|field| field.ident));
+                        }
+                        crate::js_ir::walk::map_statement_children(self, j, statement)
+                    }
+                    fn expression(&mut self, j: &mut crate::js_ir::arena::JsArena, e: crate::js_ir::arena::Expr) -> crate::js_ir::arena::Expr {
+                        if let crate::js_ir::arena::ExprKind::Var(id) = j.ek(e)
+                            && self.0.contains(&j.ident(id))
+                        {
+                            return crate::js_ir::build::exp::var(Ident::create_persistent("undeclared"), j);
+                        }
+                        crate::js_ir::walk::map_expression_children(self, j, e)
+                    }
+                }
+                let block = std::mem::take(&mut program.program.block);
+                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut FieldsOfDeadRests::default(), &mut program.program.arena, &block);
                 program
             }
             _ => unreachable!("pass number"),
@@ -989,7 +1095,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     assert!(legacy.contains("  return () => {\n    ext();\n    return 1;\n  };\n"), "{legacy}");
     // The splice takes the use of `y`; its declaration stays (P5 makes it
     // the statement `ext()`), and the text is the legacy one.
-    assert_eq!(new_text(build, None, &[2, 4, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    assert_eq!(new_text(build, None, &[2, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1615,7 +1721,7 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 /// exported `run`: lowered, then the legacy passes `order` names (as
 /// `legacy_text`), printed. Pass 2 writes the references the lowering marked
 /// as `globalThis.name` (`bridge_j::qualify`), first as the gate does; the
-/// lowering has done passes 1 and 3.
+/// lowering has done passes 1, 3 and 4.
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
     new_text_assigning(build, resolver, order, &Default::default())
 }
@@ -1655,7 +1761,6 @@ fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHas
     for pass in order {
         program = match pass {
             2 => program,
-            4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => crate::lambda::js_shake::apply_js_shake_pass(program),
             _ => unreachable!("pass number"),
@@ -1670,7 +1775,7 @@ fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHas
 /// references the lowering marked.
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
     assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 2]));
-    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
+    let (text, marked) = new_text(build, None, &[2, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
@@ -1703,7 +1808,7 @@ fn a_parameter_the_splice_replaces_shadows_no_global() {
         let inner = a.let_(LetKind::Strict, g, function, applied);
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, None, &[2, 4, 5, 6]);
+    let (text, marked) = new_text(build, None, &[2, 5, 6]);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 0);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
@@ -1864,7 +1969,7 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
         let body = ext_call(a, &[field, global]);
         a.function_(0, &[], body, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
+    let (text, marked) = new_text(build, Some(&resolver), &[2, 5, 6]);
     assert_eq!(marked, 1);
     assert!(text.contains("return ext(Other.run, globalThis.Other);"), "{text}");
 }
@@ -1894,7 +1999,7 @@ fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_glob
         let body = a.seq_raw(ignored, result);
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
-    let (new, marked) = new_text(build, Some(&resolver), &[2, 4, 5, 6]);
+    let (new, marked) = new_text(build, Some(&resolver), &[2, 5, 6]);
     assert_eq!(marked, 0);
     assert_eq!(new, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
@@ -2519,7 +2624,7 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
 /// backend in use, which runs P2 after P5 (`finish_spliced_output`:
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
-    let (text, _) = new_text(build, None, &[2, 4, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 5, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2586,7 +2691,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
         a.function_(0, &[], variable, Default::default(), LamLoc::NONE)
     };
     let assignable = std::iter::once(x).collect();
-    let (text, _) = new_text_assigning(build, None, &[2, 4, 5, 6], &assignable);
+    let (text, _) = new_text_assigning(build, None, &[2, 5, 6], &assignable);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -2992,3 +3097,5 @@ fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
 
 #[path = "splice_tests.rs"]
 mod splice_tests;
+#[path = "rest_tests.rs"]
+mod rest_tests;

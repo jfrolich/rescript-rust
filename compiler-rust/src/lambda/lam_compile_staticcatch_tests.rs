@@ -588,24 +588,22 @@ fn unit_return_staticcatch_bindings_without_handler_exits_share_fallthrough_tail
     let second = Ident::create_local("second");
     let carried = Ident::create_local("carried");
     let seen = Ident::create_local("seen");
-    let block = compiler.with_return_unit_context(true, |compiler| {
-        compiler.compile_return_block_lam(&Lambda::LstaticCatch(
-            Box::new(Lambda::if_(
-                Lambda::var(cond1),
-                Lambda::static_raise(1, vec![Lambda::var(first)]),
-                Lambda::LifThenElse(
-                    Box::new(Lambda::var(cond2)),
-                    Box::new(Lambda::static_raise(1, vec![Lambda::var(second)])),
-                    Box::new(Lambda::const_(Constant::JsUndefined { is_unit: true })),
-                ),
-            )),
-            (1, vec![carried]),
-            Box::new(Lambda::Lsequence(
-                Box::new(Lambda::Lassign(seen, Box::new(Lambda::var(carried)))),
+    let block = compiler.compile_return_block_lam(&Lambda::LstaticCatch(
+        Box::new(Lambda::if_(
+            Lambda::var(cond1),
+            Lambda::static_raise(1, vec![Lambda::var(first)]),
+            Lambda::LifThenElse(
+                Box::new(Lambda::var(cond2)),
+                Box::new(Lambda::static_raise(1, vec![Lambda::var(second)])),
                 Box::new(Lambda::const_(Constant::JsUndefined { is_unit: true })),
-            )),
-        ))
-    });
+            ),
+        )),
+        (1, vec![carried]),
+        Box::new(Lambda::Lsequence(
+            Box::new(Lambda::Lassign(seen, Box::new(Lambda::var(carried)))),
+            Box::new(Lambda::const_(Constant::JsUndefined { is_unit: true })),
+        )),
+    ));
 
     let rendered = print_stmts(&compiler.j, &block);
     assert!(
@@ -716,43 +714,41 @@ fn return_staticcatchs_keep_plain_handlers_inline_across_multiple_exit_sites() {
 fn single_case_staticcatch_wrapped_named_variant_return_switch_falls_through_to_handler() {
     let mut compiler = LambdaCompiler::new();
     let action = Ident::create_local("action");
-    let block = compiler.with_return_unit_context(true, |compiler| {
-        compiler.compile_return_block_lam(&Lambda::LstaticCatch(
-            Box::new(Lambda::Lswitch(
-                Box::new(Lambda::var(action)),
-                Box::new(LambdaSwitch {
-                    sw_consts_full: false,
-                    sw_consts: vec![(
-                        crate::lambda::SwitchKey::Constructor(
-                            crate::types::VariantConstructorCase::Constant(
-                                crate::types::VariantTag {
-                                    name: crate::name::Name::new("One"),
-                                    literal: crate::types::VariantLiteralTag::String(
-                                        "One".to_string(),
-                                    ),
-                                },
-                            ),
+    let block = compiler.compile_return_block_lam(&Lambda::LstaticCatch(
+        Box::new(Lambda::Lswitch(
+            Box::new(Lambda::var(action)),
+            Box::new(LambdaSwitch {
+                sw_consts_full: false,
+                sw_consts: vec![(
+                    crate::lambda::SwitchKey::Constructor(
+                        crate::types::VariantConstructorCase::Constant(
+                            crate::types::VariantTag {
+                                name: crate::name::Name::new("One"),
+                                literal: crate::types::VariantLiteralTag::String(
+                                    "One".to_string(),
+                                ),
+                            },
                         ),
-                        Lambda::const_(Constant::int(1)),
-                    )],
-                    sw_blocks_full: true,
-                    sw_blocks: vec![],
-                    sw_failaction: Some(Box::new(Lambda::static_raise(7, Vec::new()))),
-                    sw_dispatch: crate::lambda::SwitchDispatch::Variant(
-                        crate::types::VariantMatchingFacts {
-                            tag_name: None,
-                            block_types: vec![],
-                            literal_tags: vec![crate::types::VariantLiteralTag::String(
-                                "One".to_string().clone(),
-                            )],
-                        },
                     ),
-                }),
-            )),
-            (7, vec![]),
-            Box::new(Lambda::const_(Constant::int(2))),
-        ))
-    });
+                    Lambda::const_(Constant::int(1)),
+                )],
+                sw_blocks_full: true,
+                sw_blocks: vec![],
+                sw_failaction: Some(Box::new(Lambda::static_raise(7, Vec::new()))),
+                sw_dispatch: crate::lambda::SwitchDispatch::Variant(
+                    crate::types::VariantMatchingFacts {
+                        tag_name: None,
+                        block_types: vec![],
+                        literal_tags: vec![crate::types::VariantLiteralTag::String(
+                            "One".to_string().clone(),
+                        )],
+                    },
+                ),
+            }),
+        )),
+        (7, vec![]),
+        Box::new(Lambda::const_(Constant::int(2))),
+    ));
 
     expect_dump!(
         dump::block(&compiler.j, &block),
@@ -822,46 +818,44 @@ fn single_case_staticcatch_wrapped_named_variant_unit_handler_falls_through_like
     let action = Ident::create_local("action");
     let then_seen = Ident::create_local("then_seen");
     let else_seen = Ident::create_local("else_seen");
-    let block = compiler.with_return_unit_context(true, |compiler| {
-        compiler.compile_return_block_lam(&Lambda::LstaticCatch(
-            Box::new(Lambda::Lswitch(
-                Box::new(Lambda::var(action)),
-                Box::new(LambdaSwitch {
-                    sw_consts_full: false,
-                    sw_consts: vec![(
-                        crate::lambda::SwitchKey::Constructor(
-                            crate::types::VariantConstructorCase::Constant(
-                                crate::types::VariantTag {
-                                    name: crate::name::Name::new("One"),
-                                    literal: crate::types::VariantLiteralTag::String(
-                                        "One".to_string(),
-                                    ),
-                                },
-                            ),
+    let block = compiler.compile_return_block_lam(&Lambda::LstaticCatch(
+        Box::new(Lambda::Lswitch(
+            Box::new(Lambda::var(action)),
+            Box::new(LambdaSwitch {
+                sw_consts_full: false,
+                sw_consts: vec![(
+                    crate::lambda::SwitchKey::Constructor(
+                        crate::types::VariantConstructorCase::Constant(
+                            crate::types::VariantTag {
+                                name: crate::name::Name::new("One"),
+                                literal: crate::types::VariantLiteralTag::String(
+                                    "One".to_string(),
+                                ),
+                            },
                         ),
-                        Lambda::Lassign(then_seen, Box::new(Lambda::const_(Constant::int(1)))),
-                    )],
-                    sw_blocks_full: true,
-                    sw_blocks: vec![],
-                    sw_failaction: Some(Box::new(Lambda::static_raise(7, Vec::new()))),
-                    sw_dispatch: crate::lambda::SwitchDispatch::Variant(
-                        crate::types::VariantMatchingFacts {
-                            tag_name: None,
-                            block_types: vec![],
-                            literal_tags: vec![crate::types::VariantLiteralTag::String(
-                                "One".to_string().clone(),
-                            )],
-                        },
                     ),
-                }),
-            )),
-            (7, vec![]),
-            Box::new(Lambda::Lassign(
-                else_seen,
-                Box::new(Lambda::const_(Constant::int(2))),
-            )),
-        ))
-    });
+                    Lambda::Lassign(then_seen, Box::new(Lambda::const_(Constant::int(1)))),
+                )],
+                sw_blocks_full: true,
+                sw_blocks: vec![],
+                sw_failaction: Some(Box::new(Lambda::static_raise(7, Vec::new()))),
+                sw_dispatch: crate::lambda::SwitchDispatch::Variant(
+                    crate::types::VariantMatchingFacts {
+                        tag_name: None,
+                        block_types: vec![],
+                        literal_tags: vec![crate::types::VariantLiteralTag::String(
+                            "One".to_string().clone(),
+                        )],
+                    },
+                ),
+            }),
+        )),
+        (7, vec![]),
+        Box::new(Lambda::Lassign(
+            else_seen,
+            Box::new(Lambda::const_(Constant::int(2))),
+        )),
+    ));
 
     let rendered = print_stmts(&compiler.j, &block);
     assert!(

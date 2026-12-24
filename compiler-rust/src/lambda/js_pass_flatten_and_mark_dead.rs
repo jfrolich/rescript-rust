@@ -145,13 +145,9 @@ impl Mapper for Substitute<'_> {
 
                 bindings.push(original);
                 let bindings = j.stmt_list(&bindings);
-                return j.stmt_with(
-                    StmtKind::Block(bindings),
-                    crate::js_ir::arena::Cold {
-                        comment: None,
-                        source_loc: cold.source_loc,
-                    },
-                );
+                // `S.block`: the location stays on the original statement
+                // (compiler/core/js_pass_flatten_and_mark_dead.ml:262-268).
+                return j.stmt(StmtKind::Block(bindings));
             }
 
             // OCaml's js_pass_flatten_and_mark_dead matches

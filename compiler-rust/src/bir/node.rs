@@ -24,9 +24,6 @@ impl NodeFlags {
     pub const JS_LOC_PRESENT: u8 = 64;
     /// A JNumber carries an optional character decoration in its spare word.
     pub const JS_CHAR_PRESENT: u8 = 128;
-    /// L-only: a pure Let/Seq spine ending in the unit constant.
-    /// Shares the J strict-purity bit; L and J operations are disjoint.
-    pub const TRIVIAL_UNIT: u8 = 8;
     /// J-only: strict purity.
     pub const STRICT: u8 = 8;
     /// J-only: removable by E:146 is_pure_subexpression (not general purity).
@@ -43,7 +40,7 @@ impl NodeFlags {
     /// `JS_LOC_PRESENT`.
     pub const HAS_STATEMENT: u8 = Self::JS_LOC_PRESENT;
     /// L-only facts maintained together from immediate child flags.
-    pub(super) const CONTROL: u8 = Self::HAS_EXIT | Self::HAS_STATEMENT | Self::TRIVIAL_UNIT;
+    pub(super) const CONTROL: u8 = Self::HAS_EXIT | Self::HAS_STATEMENT;
     /// Test a flag.
     pub fn contains(self, flag: u8) -> bool {
         self.0 & flag != 0

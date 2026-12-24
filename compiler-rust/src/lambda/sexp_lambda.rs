@@ -238,7 +238,6 @@ fn field_dbg_info(info: &FieldDbgInfo) -> Sexp {
         FieldDbgInfo::PolyVarContent => Sexp::atom("Fld_poly_var_content"),
         FieldDbgInfo::Extension => Sexp::atom("Fld_extension"),
         FieldDbgInfo::Variant => Sexp::atom("Fld_variant"),
-        FieldDbgInfo::VariantTag => Sexp::atom("Fld_variant_tag"),
         FieldDbgInfo::Cons => Sexp::atom("Fld_cons"),
     }
 }

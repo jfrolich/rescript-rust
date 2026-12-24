@@ -656,20 +656,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             assert_eq!(action as usize, index - 1);
             p.pc += 1;
             if let Some(value) = out.value.take() {
-                self.drop_pure_effect(value);
+                self.push_effect_value(value);
             }
             self.unnest(out.stmts.start);
             out.stmts = self.statements.since(Span {
                 start: out.stmts.start,
                 len: 0,
             });
-            self.locate_switch_run(
-                self.untagged_storage
-                    .actions
-                    .get(&p.actions, action as usize)
-                    .source,
-                out.stmts,
-            );
+            let source = self.untagged_storage.actions.get(&p.actions, action as usize).source;
+            self.locate_switch_run(source, out.stmts);
             self.untagged_storage
                 .states
                 .get_mut(&p.states, action as usize)

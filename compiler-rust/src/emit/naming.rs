@@ -560,7 +560,7 @@ impl Names {
     ) -> Result<(), Unsupported> {
         self.charge(1)?;
         match a.sk(s) {
-            StmtKind::Block(b) => self.block(a, a.stmts(b), false, None)?,
+            StmtKind::Block(b) => self.block(a, a.stmts(b), top, None)?,
             StmtKind::Variable(v) => {
                 let d = a.var(v);
                 match walk::prints_declaration(d) {
@@ -1482,40 +1482,20 @@ mod tests {
     fn block_shape_rejections_match_builder() {
         use crate::js_ir::op::MutableFlag;
         use crate::lambda::TagInfo;
-        let TagInfo::Constructor(mut constructor) = TagInfo::constructor("A", 1) else {
-            unreachable!()
-        };
-        constructor.runtime.tag.literal = crate::types::VariantLiteralTag::Float("0x1p0".into());
-        for (tag, reason) in [
-            (
-                TagInfo::poly_var("empty"),
-                "block literal: empty polymorphic variant",
-            ),
-            (
-                TagInfo::Constructor(constructor),
-                "block literal: float tag",
-            ),
-        ] {
-            let mut a = JsArena::new();
-            let items = a.expr_list(&[]);
-            let tag = a.tag_id(tag);
-            let e = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
-            let mut n = names();
-            // The float is refused where it is written.
-            let named = if reason.ends_with("float tag") {
-                Ok(())
-            } else {
-                Err(Unsupported(reason))
-            };
-            assert_eq!(
-                n.analyze_expr(&a, e, &mut HashSet::new(), &mut HashSet::new()),
-                named
-            );
-            assert_eq!(n.expr(&a, e), named);
-            let allocator = oxc_allocator::Allocator::default();
-            let builder = super::super::build::Build::new(&allocator, &a, &n);
-            assert_eq!(builder.expr(e).err(), Some(Unsupported(reason)));
-        }
+        let reason = Unsupported("block literal: empty polymorphic variant");
+        let mut a = JsArena::new();
+        let items = a.expr_list(&[]);
+        let tag = a.tag_id(TagInfo::poly_var("empty"));
+        let e = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
+        let mut n = names();
+        assert_eq!(
+            n.analyze_expr(&a, e, &mut HashSet::new(), &mut HashSet::new()),
+            Err(reason)
+        );
+        assert_eq!(n.expr(&a, e), Err(reason));
+        let allocator = oxc_allocator::Allocator::default();
+        let builder = super::super::build::Build::new(&allocator, &a, &n);
+        assert_eq!(builder.expr(e).err(), Some(reason));
     }
     #[test]
     fn suffixes_respect_other_bases_and_raw_globals() {
