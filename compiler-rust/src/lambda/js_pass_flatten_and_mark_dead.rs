@@ -244,58 +244,49 @@ impl Mapper for Substitute<'_> {
 }
 
 impl Substitute<'_> {
-    fn try_substitute_caml_block_projection(&self, j: &JsArena, expr: Expr) -> Option<Expr> {
-        match j.ek(expr) {
+    fn try_substitute_caml_block_projection(&self, j: &mut JsArena, expr: Expr) -> Option<Expr> {
+        let (id, field, index) = match j.ek(expr) {
             ExprKind::ArrayIndex(left, right) => {
                 let ExprKind::Var(id) = j.ek(left) else {
                     return None;
                 };
-                let i = int_literal(j, right)?;
-                self.substituted_caml_block_item(j, &j.ident(id), None, i)
+                (id, None, int_literal(j, right)?)
             }
             ExprKind::StaticIndex(target, field, pos) => {
                 let index = pos.get()?;
                 let ExprKind::Var(id) = j.ek(target) else {
                     return None;
                 };
-                self.substituted_caml_block_item(j, &j.ident(id), Some(j.text(field)), index)
+                (id, Some(field), index)
             }
-            _ => None,
-        }
-    }
-
-    fn substituted_caml_block_item(
-        &self,
-        j: &JsArena,
-        id: &Ident,
-        field: Option<&str>,
-        index: i32,
-    ) -> Option<Expr> {
-        let expression = *self.substitution.get(id)?;
-        let substitutable = |item: Expr| is_simple_substituted_index_value(j, item);
-        let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag_info) = j.ek(expression) else {
+            _ => return None,
+        };
+        let block = *self.substitution.get(&j.ident(id))?;
+        let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(block) else {
             return None;
         };
-        let items = j.exprs(items);
-        let tag_info = j.tag(tag_info);
-        if let Some(field) = field {
-            match tag_info {
-                TagInfo::Record(_) | TagInfo::RecordInlined(_) => {
-                    let fields = tag_info.record_fields().expect("record block");
-                    let item =
-                        items
-                            .iter()
-                            .zip(fields.iter())
-                            .find_map(|(item, (field_name, _))| {
-                                (field_name == field).then_some(*item)
-                            })?;
-                    return substitutable(item).then_some(item);
+        // OCaml takes the element at the position, whatever the field is
+        // named: a switch arm may read a constructor of another shape
+        // (js_pass_flatten_and_mark_dead.ml:297-317).
+        let index = usize::try_from(index).ok()?;
+        let position = match (j.tag(tag), field) {
+            // A block that holds only the written fields of a record: the
+            // position is that of the record type, and a field that is not
+            // written is the `undefined` OCaml's block holds there.
+            (TagInfo::Record(record), Some(field)) if record.logical_field_count.is_some() => {
+                let name = j.text(field);
+                match record.fields.iter().position(|(written, _)| written == name) {
+                    Some(position) => position,
+                    None if Some(index) < record.logical_field_count => {
+                        return Some(crate::js_ir::build::exp::undefined(false, j));
+                    }
+                    None => return None,
                 }
-                _ => {}
             }
-        }
-        let item = *items.get(usize::try_from(index).ok()?)?;
-        substitutable(item).then_some(item)
+            _ => index,
+        };
+        let item = *j.exprs(items).get(position)?;
+        is_simple_substituted_index_value(j, item).then_some(item)
     }
 }
 
