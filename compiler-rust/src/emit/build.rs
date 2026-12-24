@@ -1617,7 +1617,6 @@ impl<'a, 'r> Build<'a, 'r> {
                 }
                 let init = decl
                     .value
-                    .filter(|e| !walk::undefined(a, *e))
                     .map(|e| self.expr(e))
                     .transpose()?;
                 out.push(self.variable(name, init));

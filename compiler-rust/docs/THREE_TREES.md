@@ -2591,7 +2591,7 @@ the arena until the unit is printed.
 | Runtime shape of blocks; `Some` as itself or through `Primitive_option.some`; templates; JSON; method `this` | when the node is built | T6c (with `Shape`), T6d |
 | Parentheses by precedence | never: `oxc_codegen` | - |
 | No parentheses for right-nested `&&`, `\|\|`, `\|`; a nested sequence flat | at the seal (finding 5) | T6e |
-| A dead pure declaration is not printed, a dead impure one prints its value; `let x = undefined` prints `let x`; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
+| A dead pure declaration is not printed, a dead impure one prints its value; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
 | Function declaration or `let`; a unit function drops its final `return`; an `else` that only returns `undefined` | at the seal: `top` and `tail` are known going down | T6e |
 | Eta reduction; arrow or `function`; expression body or block; `{}` | at the seal, where the body is final (finding 3) | T6e |
 | `for` upper bound bound to `i_finish` | when the loop is built (the bound is simple or not); its name at the replay | T6d (the loop), (d) |
@@ -8815,7 +8815,6 @@ expression, are read for JSX only.
 | `;` after `while` | 1311 | the statement's kind | an empty statement |
 | `while (true)` for `while (1)` | 1299 | the integer in the row of the test | a boolean |
 | `return;` | 1488 | the row of the value | no argument |
-| `let x` for `let x = undefined` | A.7 | the row of the value | no initialiser |
 | Last `return` of a function | 1586 | `tail`, the row of the value, `RETURN_UNIT` | nothing, or the value as `js_stmt_make.ml:47` makes a statement of it |
 | `else` that only returns `undefined` | 1586 | `tail`, the one statement of the `else` | no `else` |
 | Omitted `else`, `else if` | 1274 | the number of statements, the kind of the one | no `else`; the inner `if` |

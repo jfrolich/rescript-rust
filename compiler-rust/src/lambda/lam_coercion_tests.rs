@@ -49,7 +49,7 @@ fn coerce_toplevel_exports_reuses_existing_undefined_binding() {
     assert_eq!(exports, vec![alias, other]);
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "let[Strict] VS = undefined; let[Strict] y = 13"
+        "let[Strict] VS; let[Strict] y = 13"
     );
 }
 
@@ -94,7 +94,7 @@ fn coerce_toplevel_exports_keeps_undefined_rebound_after_later_effects() {
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "let[Strict] MyURL = undefined; Exp(Call[Na](callback; )); let[Strict] MyURL#1 = undefined"
+        "let[Strict] MyURL; Exp(Call[Na](callback; )); let[Strict] MyURL#1"
     );
     let [rebound] = exports.as_slice() else {
         panic!("expected one export, got {exports:?}");

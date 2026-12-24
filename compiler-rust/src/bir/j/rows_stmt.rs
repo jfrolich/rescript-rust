@@ -186,8 +186,11 @@ impl JsStmt for Rows {
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<E>) -> S {
         self.steps += 1;
         S(match value {
-            Some(value) => super::declare(a, kind, var, value.0),
-            None => {
+            Some(value) if !matches!(a.view(value.0), View::JUndefined) => super::declare(a, kind, var, value.0),
+            value => {
+                if let Some(value) = value {
+                    self.release(a, value);
+                }
                 let aux = kind as u16 | ((crate::js_ir::op::UsedStats::Used as u16) << 2);
                 plain::node(a, View::SDecl { var, value: None }, aux)
             }

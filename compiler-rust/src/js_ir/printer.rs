@@ -1054,29 +1054,27 @@ impl<'r> JsPrinter<'r> {
         self.write(&var_name);
 
         if let Some(value) = decl.value {
-            if !is_undefined_literal(a, value) {
-                self.write(" = ");
-                if let Some((_, info)) = fun {
-                    // OCaml reference: compiler/core/js_dump.ml:337-360 builds
-                    // `set_env` including `Name_non_top id`, then
-                    // compiler/core/js_dump.ml:411-414 prints the function in
-                    // `inner_cxt`.
-                    // That makes the function's own binding name reserved inside
-                    // the body, so body-local bindings with the same source name
-                    // get `$N` suffixes.
-                    self.print_function_expression(FunctionPrintContext {
-                        is_method: info.is_method,
-                        params: a.ident_slice(info.params),
-                        body: a.stmts(info.body),
-                        return_unit: info.return_unit,
-                        async_: info.async_,
-                        directive: info.directive.map(|d| a.text(d)),
-                        function_ident: Some(&decl.ident),
-                        reserved_idents: reserved_idents.as_deref(),
-                    });
-                } else {
-                    self.print_expression(value, 1);
-                }
+            self.write(" = ");
+            if let Some((_, info)) = fun {
+                // OCaml reference: compiler/core/js_dump.ml:337-360 builds
+                // `set_env` including `Name_non_top id`, then
+                // compiler/core/js_dump.ml:411-414 prints the function in
+                // `inner_cxt`.
+                // That makes the function's own binding name reserved inside
+                // the body, so body-local bindings with the same source name
+                // get `$N` suffixes.
+                self.print_function_expression(FunctionPrintContext {
+                    is_method: info.is_method,
+                    params: a.ident_slice(info.params),
+                    body: a.stmts(info.body),
+                    return_unit: info.return_unit,
+                    async_: info.async_,
+                    directive: info.directive.map(|d| a.text(d)),
+                    function_ident: Some(&decl.ident),
+                    reserved_idents: reserved_idents.as_deref(),
+                });
+            } else {
+                self.print_expression(value, 1);
             }
         }
 
