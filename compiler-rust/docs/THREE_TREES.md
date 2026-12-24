@@ -1239,7 +1239,7 @@ texts stay equal.
 | T5b (done; check mode only) | The naming log: scope rows and free lists recorded by the lowering, replayed over the final statement lists ("T5 part B as redesigned", "T5 part B as built") | Nothing yet; the naming pass stays the oracle until T6 prints the replay's names | T1 |
 | T4g (done) | The splice of step A ("T4g: the splice") | `apply_js_tailcall_inline_pass` | T5, T6 |
 | T4d (done) | Step B ("T4d: the record rest") | `apply_js_record_rest_pass` | T4g |
-| T4e | Steps C and D | `apply_js_flatten_and_mark_dead_pass` | T4d |
+| T4e (done) | Steps C and D ("T4e: block projections and dead declarations") | `apply_js_flatten_and_mark_dead_pass` | T4d |
 | T4f | The shake as a filter over the rows | `apply_js_shake_pass` | T4a, T4e |
 
 **The order as read after T4c**: for each legacy pass still on the new side,
@@ -1255,7 +1255,7 @@ the dependency is read from the code and no test asserts two texts for it.
 | | | P2 | `inlining_before_the_external_shadow_pass_hides_the_binding_that_shadows_a_global` |
 | | | (also: a count by origin, or no copy after a close) | `a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_it` |
 | P4 record rest | T4d (left: "T4d: the record rest") | P3: it reads the statements after the declaration as P3 left them | `a_spliced_read_is_captured_where_it_lands` |
-| P5 substitution and dead marks | T4e | P3 | `a_declaration_the_tail_call_pass_finds_dead_is_not_materialised`, `block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining`, `inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_scope` |
+| P5 substitution and dead marks | T4e (left: "T4e: block projections and dead declarations") | P3 | `a_declaration_the_tail_call_pass_finds_dead_is_not_materialised`, `block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining`, `inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_scope` |
 | | | P4: it reads the field reads P5 replaces (finding 6) | not tested |
 | P6 shake | T4f | P5: it reads the dead marks (`used_stats` in `js_shake.rs`) | not tested |
 
@@ -2591,7 +2591,7 @@ the arena until the unit is printed.
 | Runtime shape of blocks; `Some` as itself or through `Primitive_option.some`; templates; JSON; method `this` | when the node is built | T6c (with `Shape`), T6d |
 | Parentheses by precedence | never: `oxc_codegen` | - |
 | No parentheses for right-nested `&&`, `\|\|`, `\|`; a nested sequence flat | at the seal (finding 5) | T6e |
-| A dead pure declaration is not printed, a dead impure one prints its value; `let x = undefined` prints `let x`; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
+| A dead pure declaration is not printed, a dead impure one prints its value; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
 | Function declaration or `let`; a unit function drops its final `return`; an `else` that only returns `undefined` | at the seal: `top` and `tail` are known going down | T6e |
 | Eta reduction; arrow or `function`; expression body or block; `{}` | at the seal, where the body is final (finding 3) | T6e |
 | `for` upper bound bound to `i_finish` | when the loop is built (the bound is simple or not); its name at the replay | T6d (the loop), (d) |
@@ -3035,7 +3035,7 @@ through a `RESCRIPT_BACKEND=check` build.
 | T6u | F1 to F8 in the replay's walk (`bir/lower/seal.rs`); the new side stops running `apply_js_flatten_pass` | T6r | `before` is now "legacy after P1 and P2" against the lowering's program; `after` unchanged; `compare_decisions` on the lowering's own program; the tests of "T4c design" (c) and of T4b keep both texts |
 | T4g | Step A with the splice; with it the external-shadow decision sees the spliced lists, and the two tests of "T6r: the naming replay behind the interface", decision 10, are rewritten against the order 1, 3, 4, 5, 2, 6 | T6u | `after`: the new side runs P4, P5, P6; `before` moves to the legacy program after P1 and P3 ("T4g: the splice" (f)); `compare_decisions` stays (it compares what the lowering decided with what P3 decides on the legacy side) |
 | T4d (done) | Step B | T4g | `after`: the new side runs P5, P6; `before` after P4 |
-| T4e | Steps C and D | T4d | `after`: the new side runs P6; `before` after P5 |
+| T4e (done) | Steps C and D | T4d | `after`: the new side runs P6; `before` after P5 |
 | T4f | The shake over rows | T4e, T6q | `before` and `after` are the same comparison: both final. The new side runs no legacy pass |
 | T6v | The builder behind the interface, compiled for tests: the second implementation of `Js`; every rule test of `bir/lower/oracle_tests.rs` runs on both and compares the two texts after `js_reformat::reformat` | T6a to T6j, T6r; each T4 slice that landed before it | The tests; check mode is not touched |
 | T6y | The source map of the builder's output, complete ("T6: the cut of the interface, revisited") | T6d | Mappings equal to those of the printer in use on every corpus with source maps on, or a list of accepted differences by kind |
@@ -8111,12 +8111,10 @@ call, and binds the call's arguments as they are
 function that is an *argument* of a spliced call is not spliced, unless a
 later splice maps the body around it again. B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
-for its next visit: argument literals not yet visited, and declarations of
-spliced functions that the next visit removes. The second kind is visible:
-the pass marks the declaration of a spliced function dead and leaves it in
-its list, where the printer writes an empty line, and removes it when the
-list is mapped again. D writes an empty block in the first case and nothing
-in the second. Each entry and each link is read once, so B is linear.
+for its next visit: argument literals not yet visited. A declaration that
+goes leaves an empty block, as in OCaml
+(`compiler/core/js_pass_flatten_and_mark_dead.ml:183-189`): the printer writes
+nothing for it, but a function body that holds one keeps its braces. Each entry and each link is read once, so B is linear.
 
 **What differs from the pass.** A function called *above* its declaration
 (only in a recursive group) is spliced there, and the pass then maps its old
@@ -8298,6 +8296,151 @@ exactly with the plain order of the passes. Only a unit that differs there is
 compared with a dead rest made a statement first (pass 8 of `legacy_passes`), and
 the backend in use has to read a variable of a field there that nothing declares
 (`as_in_use`; pass 9 finds the read by its identifier).
+
+#### T4e: block projections and dead declarations
+
+Status: built (`bir/lower/project.rs`). After `let x = [a, f()]` the lowering
+writes `a` for `x[0]`, declares `x_1` before `x` and writes it for `x[1]`; and
+it marks the declarations nothing uses. The new side of check mode runs no
+`apply_js_flatten_and_mark_dead_pass`.
+
+**(a) Which walk carries what.** No walk is added.
+
+| What | Known | Where |
+| --- | --- | --- |
+| A declaration of an immutable block literal that is not dead | when its list closes: the value and the status do not change after that | the seal's walk, `Record::close`: one row (`project::Block`) |
+| Whether a read stands before the declaration | when the group is lowered: only a recursive group has such a read | `rec.rs`: one row per block of a group (`scope::Recursive`) |
+| What each element is | after the splice and the rests: a parameter becomes a variable or a constant, `s.a` the variable of a field | `project::project`, over the rows |
+| The reads | when they are built: a read is a site of the variable | the chain of sites, no node looked for |
+| Where the declarations of the elements go | when the list of the block is final | the replay, where it opens the list (`splice::open_list`) |
+| The status of a declaration | when the last reference came or went | the replay, where it reaches the declaration (`project::status`) |
+
+`State::finish` calls `project` after `rest::materialize` and before
+`names::settle`: a read that becomes `a` changes in which functions `a` and
+`x` are free.
+
+**(b) The substitution** is one of a node by a leaf, so depth and kind make no
+difference: the site names the reference, its owner is the read. An element is
+found by position in a dense table (`Projections::elements`); no table is keyed
+by a variable. A sparse record is the exception the pass has too: its position
+is that of the field's *name* among the written ones, so its names are put in a
+table once, at the first read of a field.
+
+- *Every element is classified before any read is replaced.* The pass looks at
+  an element as it was written: `y[0]` in `let x = [y[0], b]` is no variable,
+  so `x` declares `x_0 = y_0`. Replacing block by block would see a variable
+  there.
+- *A replacement is not read again.* `x[0][1]` with `x[0]` = `y` is `y[1]`, and
+  stays. It is a new reference, so its site is behind the last one that was
+  there when the rule started.
+- *A splice* is done, and its references renamed in place, before the rule
+  starts; a body that is moved later moves with its nodes. *A copied literal*
+  has variables and sites of its own, and prints the names of its origin. *A
+  rest* has replaced its reads: `s.a` as an element is a variable by then.
+- *A read before its block stays* (`js_pass_flatten_and_mark_dead.ml:246`: the
+  table gets the block after its elements were mapped). `let rec f = () =>
+  x.a() and x = {a: () => x.c(), c: ..} and w = {a: () => x.a()}`: the reads in
+  `f` and in `x` stay, the one in `w` is replaced. The members are lowered last
+  first, so the functions made between the start of `x` and the end of the group
+  are those of `x` and of what stands before it: two numbers per block. The
+  outermost function between a read and the declaration is asked, through the
+  rows of the naming log as the splice merged them: when `f` is spliced behind
+  `x`, its read is replaced, as in OCaml, and so is one in a function made in
+  `f`, whose parent is another than the function that declares `x`. A copied
+  function asks for its source (`Log::source`).
+- *An item that an assignment writes stays an item.* `t[0] = 5` is no read, and
+  every read of `t[0]` stays, before the assignment too ("forms where OCaml's
+  program does not run", 9). `Projections::replace` goes over the references to
+  `t` twice, first for the positions that are written.
+- *A replaced read can leave `undefined` as the value of a declaration*, which is
+  written, `let q = undefined;`. The splice declares its parameters in the
+  replay, after the rule, where the pass has declared them before
+  (`JsStmt::declare_replaced`).
+
+**(c) The elements that are declared.** Those a read cannot repeat: anything but
+a variable nothing assigns, a module or its member, a number, a string, a
+template without holes, `undefined`, and a boolean, which stays in the block and
+whose reads stay. They stand in the list of the block, before it, in the order of
+the block, as `let <variable>_<field>`. Their variables are made in the order in
+which the lists of their blocks closed; the pass makes those of a block inside an
+element first. An order shows only where a function reserves two names before
+either is declared, and no function reserves the elements of a block before the
+block's declarations: such a read stays. Their home is that of the block's
+variable. `JsStmt::name_elements` writes the literal once for all of them.
+Flattening them later is nothing: they are written into the list, where the pass
+makes a block statement that the printer and the shake flatten.
+
+**(d) The dead marks** are read from `Uses::remaining`. The pass goes over the
+program in order and notes for each identifier whether it was *mentioned*: before
+its declaration (`Recursive`) or after it. Both give `used`, and a mention in a
+declaration that is dead itself counts too, so the visit order cannot be seen and
+the count is zero exactly when there is no mention. Two things had to be made
+exact:
+
+- A reference that goes with a spliced call (`ScopeRow::GONE`) is released when
+  the replay takes the call apart, after the declarations around it were read. It
+  leaves the count where it is marked (`Scope::gone`), and its release takes
+  nothing more.
+- A copy prints as its origin, and the pass counts by identifier. A copy has the
+  uses of its origin, so both are used or neither is, and each is asked for
+  itself.
+
+The element that a reference in the block itself keeps is always used. A rest and
+its fields share one status (ml:92-100). Purity is the `STRICT` flag of the value
+where the replay reaches the declaration: the elements of its block are declared
+by then, and a read that was replaced has repaired the flags above it.
+
+**(e) What T4f reads.** The statuses are on the declarations (`JsStmt::status`),
+the exports in `VarFacts::EXPORTED`, the counts are exact, and the free lists are
+those of the final program, references in dead declarations included: the pass
+leaves these in the tree, and so does the replay. The replay names nothing in a
+declaration that is dead without an effect, but walks its functions as the
+others the names do not enter (`Replay::unnamed_literal`): their lists get their
+declarations, each with a status, so the tree is whole, and the references to
+globals in them are decided. The pass for these rewrites them too, and one that
+is left keeps its name from every variable of the unit. A declaration that is
+dead with an effect is named as its value. A dead rest is the function that makes it, whose names are its own.
+
+**The external-shadow decision** no longer spells the names the pass would make:
+the variables exist when it is taken. An element of a block in a block
+statement is entered with the list around it (`Plan::undeclared`), as its own list
+is opened later.
+
+**Cost.** One step per block, per element and per reference to a block's
+variable. Of a recursive block, one per function between a read and the
+declaration, each once: the free lists have an entry for each of them. In a unit
+that preserves JSX, one per owner of a read, each once, for the tag that stays
+as it is (#7432). A unit without a block literal reads one length. The marks read
+one count per declaration in a walk that was there.
+
+**The interface** gets `Js::read_of`, `Js::replace_read`,
+`JsStmt::declared_block`, `JsStmt::name_elements` and `JsStmt::set_status`. Rows
+have them. Owed to T6v, the builder's bodies: a read of a variable that a block
+literal declares is written when its statement is descended, from a row by the id
+of the read; the elements of such a literal are kept by its variable until it is
+written, as the body of a function is by its header.
+
+**The gate.** `before` is the legacy program after P1, P3, P4 and P5: names,
+numbers and the statuses, as far as they print, are compared exactly, and nothing
+is emptied first any more. `after` is both sides through P6, and P2 on the legacy
+side. `random_units_with_blocks_print_as_the_backend_in_use_prints_them` makes the
+units: blocks of every type, elements of every class, reads and writes of them
+everywhere, blocks of recursive groups, exported blocks, copies.
+
+**Differences found in the backend in use.**
+
+- The pass counted the uses in a test, a bound and an iterable, but wrote no
+  status to the declarations of a function there, so one that nothing uses was
+  printed. OCaml writes them (js_pass_flatten_and_mark_dead.ml:151-160); it does
+  now (`dead_declarations_in_tests.res`).
+- A repeated pure function is one shared literal in the backend in use, as in
+  OCaml, and its second visit knows the blocks of the first. In a recursive group
+  `let f = () => x[0]` then reads the `x_0` of the other copy, which is not in
+  scope. The new side copies the literal and keeps the read
+  (`a_copy_of_a_function_reads_its_own_blocks`). No source is known that gives it.
+
+**Taken over as it is.** The pass leaves an `Alias` whose elements are constants
+all the way down alone, which OCaml does not (`deep_constant`).
 
 #### T6c: the shaped literals
 
@@ -8556,8 +8699,9 @@ compiler from the source shown; `ext` and `later` are externals.
    line, which assigns another variable, and `1 = 2` for the second, which does
    not parse. The compiler in use and the new side write `[x][0] = 2`,
    `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
-   somewhere from `t`. The rule is in the pass both sides run
-   (`Substitute::assignment_target`); T4e has to take it over.
+   somewhere from `t`. The backend in use has the rule in the
+   pass (`Substitute::assignment_target`), the new side in
+   `Projections::replace`.
    `tests/build_tests/js_set_of_literal` runs the programs.
 
    ```rescript
@@ -8575,6 +8719,18 @@ compiler from the source shown; `ext` and `later` are externals.
 
    ```rescript
    type t = | @as(0b1.5) A(int) | B(int)
+   ```
+10. *A comparison of two integer constants, the left one negative.* OCaml reads
+   the left one as unsigned (`js_exp_make.ml:1524`), so for `-1` it writes
+   `false` for `< 1`, `<= 1` and `== -1`, and `true` for `> 1`, `>= 0` and
+   `!= -1`: another program. The Lambda passes fold most of these before and
+   are right, so it takes a constant that is read from a literal. The compiler
+   in use and the new side compare both as signed. With two constants that are
+   not negative the text is OCaml's
+   (`a_comparison_of_a_negative_constant_is_signed`).
+
+   ```rescript
+   let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
    ```
 
 #### T6: accepted departures where OCaml's program runs
@@ -8839,7 +8995,6 @@ expression, are read for JSX only.
 | `;` after `while` | 1311 | the statement's kind | an empty statement |
 | `while (true)` for `while (1)` | 1299 | the integer in the row of the test | a boolean |
 | `return;` | 1488 | the row of the value | no argument |
-| `let x` for `let x = undefined` | A.7 | the row of the value | no initialiser |
 | Last `return` of a function | 1586 | `tail`, the row of the value, `RETURN_UNIT` | nothing, or the value as `js_stmt_make.ml:47` makes a statement of it |
 | `else` that only returns `undefined` | 1586 | `tail`, the one statement of the `else` | no `else` |
 | Omitted `else`, `else if` | 1274 | the number of statements, the kind of the one | no `else`; the inner `if` |

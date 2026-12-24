@@ -9,7 +9,7 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
-use super::super::expand::PLAIN_PARAMS;
+use super::super::expand::{ABBREV, PLAIN_PARAMS, PRIVATE};
 use super::super::foreign::{self, ForeignTypes, Named};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
@@ -290,6 +290,10 @@ pub struct AnnotState {
     pub params_of: Vec<u32>,
     /// The generic parameter nodes `params_of` names.
     pub params: Vec<Ty>,
+    /// The uses, in the recursive group being translated, of an earlier
+    /// abbreviation whose row has no `expand::PLAIN_PARAMS`. Emptied by
+    /// `decl::Decls::check_group`, which reads it. (R5a-6)
+    pub tied: Vec<Ty>,
     /// The types of other units the unit names. (R5a-2b)
     pub foreign: ForeignTypes,
     /// The components of the path being looked up, and the modules it goes
@@ -319,6 +323,7 @@ impl AnnotState {
             underscore: _,
             params_of,
             params,
+            tied,
             foreign,
             path,
             modules,
@@ -331,6 +336,7 @@ impl AnnotState {
         values.clear();
         params_of.clear();
         params.clear();
+        tied.clear();
         foreign.reset();
         path.clear();
         modules.clear();
@@ -1193,6 +1199,10 @@ impl Annot<'_> {
                     b,
                 });
                 if !plain {
+                    let info = self.c.types.info(type_index);
+                    if self.c.types.open_group && info.flags & (ABBREV | PRIVATE) != 0 {
+                        self.st.tied.push(constr);
+                    }
                     self.unify_params(type_index, base as u32, constr)?;
                 }
                 constr

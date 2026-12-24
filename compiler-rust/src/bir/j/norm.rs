@@ -193,7 +193,6 @@ pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
         }
     }
     if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-        let (l, r) = (i64::from(l as u32), i64::from(r));
         let folded = match op {
             BinOp::Lt => Some(l < r),
             BinOp::Le => Some(l <= r),
@@ -1125,7 +1124,9 @@ pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         }
         _ => false,
     };
-    let value = if floats {
+    // js_exp_make.ml:1382.
+    let undefined = matches!((b.view(left), b.view(right)), (View::JUndefined, View::JUndefined));
+    let value = if floats || undefined {
         Some(true)
     } else {
         p::int_of(b, left)

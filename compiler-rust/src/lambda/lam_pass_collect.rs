@@ -31,8 +31,15 @@ pub(crate) fn element_of_lambda(a: &LamArena, lam: Lam) -> Element {
     }
 }
 
-/// `Lam_util.kind_of_lambda_block` (lam_util.ml:198-200).
-pub(crate) fn kind_of_lambda_block(a: &LamArena, xs: &[Lam]) -> IdKind {
+/// `Lam_util.kind_of_lambda_block` (lam_util.ml:198-200) of the immutable
+/// `Pmakeblock` `block`. One step per element, none for a sparse record.
+pub(crate) fn kind_of_lambda_block(a: &LamArena, block: Lam) -> IdKind {
+    let Some((Primitive::Pmakeblock(tag, _), xs, _)) = a.as_prim(block) else {
+        unreachable!("kind of a term that is not a block")
+    };
+    if tag.is_sparse() {
+        return IdKind::SparseRecord(block);
+    }
     IdKind::ImmutableBlock(xs.iter().map(|x| element_of_lambda(a, *x)).collect())
 }
 
@@ -314,7 +321,7 @@ impl Collector<'_, '_, '_> {
                 match primitive {
                     // lam_pass_collect.ml:61-63
                     Primitive::Pmakeblock(_, Mutable::Immutable) => {
-                        let kind = kind_of_lambda_block(a, list);
+                        let kind = kind_of_lambda_block(a, lam);
                         self.meta.ident_tbl.insert(ident, kind);
                         for x in list {
                             self.collect(a, *x);

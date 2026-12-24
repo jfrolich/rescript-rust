@@ -1657,20 +1657,26 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// The predicate of O:266: a declaration of a later export whose
-    /// initialiser equals the literal (B:237 ocaml_eq_expression). Cost:
+    /// initialiser equals the literal (B:237 ocaml_eq_expression); one without
+    /// an initialiser is `undefined` (`JsStmt::declare`). Cost:
     /// O(1) to reach the initialiser, then `Js::equal`: one step per pair of
     /// nodes it inspects, bounded by the smaller tree.
     fn equivalent_later(&self, row: u32, export: u32, value: &B::E) -> bool {
-        if !self.coercion.rows[row as usize].has(Row::DECL | Row::VALUE) {
+        if !self.coercion.rows[row as usize].has(Row::DECL) {
             return false;
         }
         let (var, binds, _) = self.declared_by(row);
-        binds == Binds::Value
-            && self.coercion.position[var.index()] > export + 1
-            && self.with_row(row, |s| {
+        if self.coercion.position[var.index()] <= export + 1 {
+            return false;
+        }
+        match binds {
+            Binds::Value => self.with_row(row, |s| {
                 let initialiser = self.js.value_of(&self.arena, s).expect("an initialiser");
                 self.js.equal(&self.arena, initialiser, B::of(value), &mut 0)
-            })
+            }),
+            Binds::Nothing => self.js.kind(&self.arena, B::of(value)) == row::Kind::Undefined,
+            Binds::Rest => false,
+        }
     }
 
     /// C:1099 coerce_toplevel_exports_with_name_reservations on the rows of
@@ -2265,12 +2271,14 @@ mod tests {
         let mut a = a;
         let mut compiler = LambdaCompiler::new();
         let before = compiler.bir_export_oracle(&mut a, root);
-        // The lowering seals and splices its lists: the legacy program is
-        // compared after its flatten and tail-call passes, and both run the
-        // passes after those, as the gate does.
+        // The lowering seals and splices its lists, replaces the reads of
+        // its blocks and marks its dead declarations: the legacy program is
+        // compared after its passes for those, and both run the passes after
+        // them, as the gate does.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
         let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
         let before = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(before);
+        let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(before, &Default::default(), false);
         let text = print(&before);
         assert_eq!(print(&new_before), text, "before the passes");
         let after = compiler.bir_passes_oracle(before);

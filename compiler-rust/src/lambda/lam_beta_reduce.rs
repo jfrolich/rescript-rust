@@ -476,8 +476,8 @@ fn propagate(
 /// (lam_beta_reduce.ml:66-73, 107-114).
 fn register_bound_param_kind(a: &LamArena, ident_tbl: &mut IdentTable, param: &Ident, arg: Lam) {
     match a.as_prim(arg) {
-        Some((Primitive::Pmakeblock(_, Mutable::Immutable), args, _)) => {
-            ident_tbl.insert(*param, kind_of_lambda_block(a, args));
+        Some((Primitive::Pmakeblock(_, Mutable::Immutable), _, _)) => {
+            ident_tbl.insert(*param, kind_of_lambda_block(a, arg));
         }
         Some((Primitive::Psome | Primitive::PsomeNotNest, [x], _)) => {
             ident_tbl.insert(*param, IdKind::NormalOptional(*x));

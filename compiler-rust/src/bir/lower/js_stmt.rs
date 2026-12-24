@@ -180,8 +180,13 @@ pub trait JsStmt: Js {
     /// and records the site.
     fn assign(&mut self, a: &mut Pools, var: VarId, value: Self::E) -> Self::S;
     /// `let var = value;` or `let var;`, with the declaration kind. Binds
-    /// the variable.
+    /// the variable. A value that is `undefined` is released: the statement
+    /// is `let var;` (js_stmt_make.ml:65 `define_variable`).
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<Self::E>) -> Self::S;
+    /// `let var = value;` as [`JsStmt::declare`], but `let var = undefined;`
+    /// for `undefined`: the declaration of a value that became `undefined`
+    /// after the pass in use has made it. O(1). (`splice.rs`, `Plan::place`.)
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Self::E) -> Self::S;
     /// `return value;`.
     fn return_(&mut self, a: &mut Pools, value: Self::E) -> Self::S;
     /// `throw value;`.
@@ -648,6 +653,31 @@ pub trait JsStmt: Js {
     /// `names.rs`, the rebuilt list of a literal's frame in which a
     /// flatten rule replaced a statement.)
     fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: Self::L);
+    /// What `read` says of the immutable block literal `var` is declared by,
+    /// with its declaration's value by reference, wherever the declaration
+    /// stands. `None` when `var` has no declaration any more or one of
+    /// another value. `var` is a key: the declaration is not handed out. O(1)
+    /// and whatever `read` costs; counts no step. An implementation that owns
+    /// its nodes keeps such a literal by its variable from
+    /// [`JsStmt::declare`] until its print form is written, as it keeps the
+    /// body of a function literal by header. (THREE_TREES 11.4, "T4e: block
+    /// projections and dead declarations": `project.rs`, the elements a read
+    /// becomes, before the list of the declaration is final.)
+    fn declared_block<R>(&self, a: &Pools, var: VarId, read: impl for<'r> FnOnce(&Self, &'r Pools, Self::Ref<'r>) -> R) -> Option<R>;
+    /// The elements of the block literal the `Declare` `s` declares, the
+    /// caller's own, for which `named` gives a variable: each is taken out,
+    /// a reference to the variable stands in its place, and the variable and
+    /// the element are appended to `out`, in the order of the literal.
+    /// `named` is given the position of each element once. The literal and
+    /// the statement keep their locations and comments. The references have
+    /// none, and are recorded in the innermost open function. One step per
+    /// element. Panics on any other statement. (`splice.rs`,
+    /// `open_list`: the elements that are declared before their block.)
+    fn name_elements(&mut self, a: &mut Pools, s: &mut Self::S, named: impl FnMut(u32) -> Option<VarId>, out: &mut Vec<(VarId, Self::E)>);
+    /// Write the status of the `Declare` or the `Rest` `s`
+    /// ([`JsStmt::status`]). O(1); counts no step. Panics on any other
+    /// statement. (`names.rs`, `Replay::statement`: the dead marks.)
+    fn set_status(&mut self, a: &mut Pools, s: &mut Self::S, status: crate::js_ir::op::UsedStats);
     /// The value of the `Declare` `s`, taken out: the statement stays and
     /// declares its variable without one. `None` when it had none. One
     /// step. Panics on any other statement. (THREE_TREES 11.4, "T4g: the
