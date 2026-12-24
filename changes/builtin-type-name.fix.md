@@ -1,0 +1,1 @@
+- Rust compiler: recognise a predefined type by its identity. A type of the program named `int`, `string`, `result` and so on was compared, wrapped in an option and returned as if it were the predefined one.

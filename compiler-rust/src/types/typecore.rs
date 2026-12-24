@@ -36,6 +36,7 @@ use crate::parser::ast::{
 };
 use crate::parser::longident::Longident;
 use crate::types::path::PathView;
+use crate::types::predef::BaseType;
 use crate::types::type_expr::TypeExprRefSet;
 use crate::types::typedtree::{
     ArrowArg, Constant, DictEntry as TypedDictEntry, DictPatternEntry as TypedDictPatternEntry,
@@ -9707,17 +9708,11 @@ fn get_unified_op_entry(path_name: &str) -> Option<UnifiedOpEntry> {
     }
 }
 
-/// Check if a resolved type is a Tconstr matching a specific type name.
-fn is_type_named(ctx: &TypeContext, ty: TypeExprRef, name: &str) -> bool {
+/// Whether the head of `ty` is the predefined type `base`
+/// (`Path.same path Predef.path_*`, typecore.ml:4369), not another of its name.
+fn is_base_type(ctx: &TypeContext, ty: TypeExprRef, base: BaseType) -> bool {
     let ty = ctx.repr(ty);
-    let desc = ctx.get_desc(ty);
-    match &*desc {
-        TypeDesc::Tconstr { path, args, .. } if args.is_empty() => match path.view() {
-            PathView::Pident(id) => id.name() == name,
-            _ => false,
-        },
-        _ => false,
-    }
+    matches!(&*ctx.borrow_desc(ty), TypeDesc::Tconstr { path, .. } if base.is(path))
 }
 
 fn unified_specialized_type_name(
@@ -9725,15 +9720,15 @@ fn unified_specialized_type_name(
     ty: TypeExprRef,
     specialization: UnifiedOpSpecialization,
 ) -> Option<&'static str> {
-    if is_type_named(ctx, ty, "int") {
+    if is_base_type(ctx, ty, BaseType::Int) {
         Some("int")
-    } else if specialization.supports_bool && is_type_named(ctx, ty, "bool") {
+    } else if specialization.supports_bool && is_base_type(ctx, ty, BaseType::Bool) {
         Some("bool")
-    } else if specialization.supports_float && is_type_named(ctx, ty, "float") {
+    } else if specialization.supports_float && is_base_type(ctx, ty, BaseType::Float) {
         Some("float")
-    } else if specialization.supports_bigint && is_type_named(ctx, ty, "bigint") {
+    } else if specialization.supports_bigint && is_base_type(ctx, ty, BaseType::Bigint) {
         Some("bigint")
-    } else if specialization.supports_string && is_type_named(ctx, ty, "string") {
+    } else if specialization.supports_string && is_base_type(ctx, ty, BaseType::String) {
         Some("string")
     } else {
         None
