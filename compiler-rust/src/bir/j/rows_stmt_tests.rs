@@ -1698,7 +1698,7 @@ mod replay {
                     r.push(theirs);
                 }
                 let (callee, theirs) = (b.reference(0, 0), r.var(&mut u.b, v(0)));
-                let ours = b.jsx(callee, mark, Element { children: Some(1), spread: false, key: false, multi: false, fragment: false }, std::iter::empty(), |_| "", 0).unwrap();
+                let ours = b.jsx(callee, mark, Element { children: Some(1), spread: false, key: false, multi: false, fragment: false }, std::iter::empty(), |_| "", 0);
                 expressions.push((ours, r.jsx_element(&mut u.b, theirs, on_rows, info, true)));
             }
             for (ours, theirs) in &expressions {
@@ -1745,7 +1745,7 @@ mod replay {
             }
             let actions = b.list(mark);
             let cases = [Some(1), Some(2), None].map(|test| Case { test: test.map(Scalar::Int), breaks: true });
-            let ours = b.switch(scrutinee, cases.into_iter(), actions, 0, false).unwrap();
+            let ours = b.switch(scrutinee, cases.into_iter(), actions, 0, false);
             let header = u.b.switch_header(SwitchInput {
                 keys: Vec::new(),
                 clauses: Vec::new(),
@@ -1791,8 +1791,8 @@ mod replay {
             let mut b = Builder::new(&allocator);
             let target = reference(&mut b, 4);
             let (left, right) = (reference(&mut b, 5), reference(&mut b, 0));
-            let sum = b.bin(crate::js_ir::BinOp::Plus, left, right).unwrap();
-            let assignment = b.bin(crate::js_ir::BinOp::Eq, target, sum).unwrap();
+            let sum = b.bin(crate::js_ir::BinOp::Plus, left, right);
+            let assignment = b.bin(crate::js_ir::BinOp::Eq, target, sum);
             assert_eq!(referenced(&mut b, &assignment), rows_referenced);
             let statement = b.exp(assignment);
             assert_eq!(found_here(&mut b, &statement, BOTH, &[4]), rows_found);
@@ -2048,7 +2048,7 @@ mod replay {
                 let object = reference(b, 4);
                 let target = b.dot(object, "name", None, false);
                 let value = reference(b, 5);
-                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value).unwrap();
+                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value);
                 b.exp(assignment)
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5)]);
@@ -2068,7 +2068,7 @@ mod replay {
                 let (object, index) = (reference(b, 4), reference(b, 5));
                 let target = b.index(object, index);
                 let value = reference(b, 6);
-                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value).unwrap();
+                let assignment = b.bin(crate::js_ir::BinOp::Eq, target, value);
                 b.exp(assignment)
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5), (false, 6)]);
@@ -2203,7 +2203,7 @@ mod replay {
             }
             fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
                 let (left, right) = (reference(b, 4), reference(b, 5));
-                let value = b.bin(crate::js_ir::BinOp::Plus, left, right).unwrap();
+                let value = b.bin(crate::js_ir::BinOp::Plus, left, right);
                 b.declare(2, LetKind::Strict as u8, Some(value))
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4), (false, 5)]);

@@ -3658,12 +3658,12 @@ mod incremental_cost_tests {
     fn hashed_payloads_preserve_float_spelling_and_primitive_identity() {
         use std::hash::{Hash, Hasher};
         let mut b = Bir::default();
-        let pos = b.intern_float("0.").unwrap();
-        let neg = b.intern_float("-0.").unwrap();
+        let pos = b.intern_float("0.");
+        let neg = b.intern_float("-0.");
         assert_ne!(pos, neg);
-        let id = b.intern_float("nan").unwrap();
-        assert_eq!(id, b.intern_float("nan").unwrap());
-        assert_ne!(id, b.intern_float("NaN").unwrap());
+        let id = b.intern_float("nan");
+        assert_eq!(id, b.intern_float("nan"));
+        assert_ne!(id, b.intern_float("NaN"));
         let nan = b.constant(id);
         let Constant::Float(value) = nan else {
             panic!("not a float")
