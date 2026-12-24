@@ -14909,7 +14909,7 @@ of the head in front of a tail that is shared. So here:
 **A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
 array's or tuple's length, a constant's number. The numbers of constants come
 from one sort of the constants of the match by `const_compare` (int and char are
-equal, `0.0` and `-0.0` too), an interval's from its two bounds. No text is
+equal, `0.0` and `-0.0` too, and `1e400` and `1e500`; `0n` and `-0n` are not), an interval's from its two bounds. No text is
 compared or hashed in a column.
 
 *Groups* (`filter_all`, 799). The group of a constructor is found by its
@@ -14954,7 +14954,8 @@ the pattern as typed again. That one is printed, and the pool is cut back.
 - A record is printed open, unless an optional field in it was rewritten
   (compiler/common/pattern_printer.ml:100-126).
 
-**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818). The second part
+**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818, the
+retry at 1851-1862). The second part
 is tried when the first fails or anything typed AFTER it does, because
 the continuation is inside the `try`. Frames that have been left cannot be
 resumed. So `possible` keeps what is still to be typed as a chain of goals in a
@@ -14984,18 +14985,31 @@ the parts of the or-patterns side by side. The same attempts are made here, in t
 | fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
 | **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
 
-*Today's checker departs in the last row*: it spends them from the first
-constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reports `C0(false)` and is silent for
-`C399(false)`. With 200 constructors both are reported by both.
+*Today's checker departed in the last row*: it spent them from the first
+constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reported `C0(false)` and was silent for
+`C399(false)`. With 200 constructors both are reported by both. Repaired there;
+`super_errors/fixtures/exhaustiveness_limit_{first,last}.res` have OCaml's text.
 
 **Cost of comparing cases with each other.** `get_mins` (1775) asks `le_pats` for
 every pair and `check_unused` asks `compats` for every pair: OCaml is quadratic in the cases.
-Here a case is entered in a chain for the head of each of its parts, and
-one for those that match anything. A pair is asked only when it shares a head or
-one side matches anything; for every other pair the answer is no by the head.
-Linear for n constructors or literals, quadratic in cases that share the first
-head, as `(A, 1)`, `(A, 2)`. A tuple or record is entered under its first
-part that is no wildcard.
+Here the cases are put in classes first (`Matrix::classify`), a tree: a class is split by
+head at the first part in which its cases differ, however deep that part is. Parts in which all
+have the same head are passed, so `(A, 1), (A, 2), ..` split at the second part and
+`Ok(X), Ok(Y), ..` below `Ok`. A case with a wildcard, an or-pattern or a range at the
+split stays at that node. A case is compared with those of its own class, those below the node it stays at
+and those that stay above it. The tree costs each case's own parts once.
+
+- *Why not a chain by the first head, or by the first two*: cases of a tuple of
+  three, or of `Ok(Some(X))`, share more than two heads, and the first part that
+  differs is found by the column code that is there anyway.
+- *Linear*: constructors, literals and tuples that differ somewhere, with any number of
+  shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
+  split, `(_, 1), (A, 2), (_, 3)`, and or-patterns of the first head,
+  `A | B`, `C | D`. OCaml is quadratic in all of them.
+- *A pair that is not asked has no other effect in OCaml*: `compat` (348) and `le_pat`
+  (1743) return a bool and raise nothing, `satisfiable` (1236), which `le_pat` falls back to,
+  only expands the type of a pattern (199, 906), and the 1,000 is counted in
+  `exhaust_gadt_aux` (1347) alone.
 
 **What has no counterpart, and why**
 
