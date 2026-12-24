@@ -591,7 +591,8 @@ impl LambdaCompiler {
             default,
         };
         let known = self.external_module_ids.get(&key).copied();
-        let module = |id| ModuleId {
+        let id = known.unwrap_or_else(|| self.id_gen.create(external_module_ident_name(module_name)));
+        let module = ModuleId {
             id,
             kind: Kind::External {
                 name: module_name.bundle.clone(),
@@ -600,13 +601,11 @@ impl LambdaCompiler {
             },
             dynamic_import,
         };
-        let Some(id) = known else {
-            let id = self.id_gen.create(external_module_ident_name(module_name));
+        if known.is_none() {
             self.external_module_ids.insert(key, id);
-            self.registered_modules.push(module(id));
-            return module(id);
-        };
-        module(id)
+            self.registered_modules.push(module.clone());
+        }
+        module
     }
 
     pub(crate) fn external_module_binding(

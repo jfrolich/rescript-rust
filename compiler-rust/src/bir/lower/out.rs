@@ -311,7 +311,7 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// B:1565 unnest_block and C:7612 statements_output replace the
+    /// B:1565 unnest_block replaces the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
     /// statement is such a slot (`only` and `first_single_slot` give it),
@@ -681,9 +681,14 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
-    /// One that has no value where only its effect counts
-    /// (`State::plain_value`), which is known when it is realized.
-    Plain(B::E),
+    /// The leaf of a function, a variable, a constant or a member of another
+    /// module: no value at all where a value is used for its effect
+    /// (js_output.ml:42, `no_effects_const`).
+    Bare(B::E),
+    /// A `Bare` after the empty block of a pure conditional. Used for its
+    /// effect it is a statement that prints nothing
+    /// (compiler/core/js_output.ml:122); read for its value it is that value.
+    BareAfterBlock(B::E),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -760,6 +765,41 @@ impl<B: Js> FreePool<B> {
         self.nodes.push(Some(free));
         id
     }
+    /// The deferred `tail` follows the empty block of a pure conditional,
+    /// which only a `Bare` leaves as it is: any other tail has a value or
+    /// statements of its own. Cost: O(1).
+    pub(super) fn after_empty_block(&mut self, tail: &FreeId) {
+        let node = &mut self.nodes[tail.0 as usize];
+        *node = match node.take() {
+            Some(Free::Bare(value)) => Some(Free::BareAfterBlock(value)),
+            node => node,
+        };
+    }
+    /// Whether the value of a deferred expression has no effect
+    /// (compiler/core/js_analyzer.ml no_side_effect_expression): none of its
+    /// parts has one. Nothing is consumed. Cost: one step per deferred part,
+    /// each a flag read, up to the first with an effect.
+    pub(super) fn is_strict(&self, js: &B, a: &Pools, root: &FreeId) -> bool {
+        let strict = |value: &B::E| js.has(a, B::of(value), crate::emit::row::flag::STRICT);
+        let mut work = smallvec::SmallVec::<[u32; 8]>::from_iter([root.0]);
+        while let Some(id) = work.pop() {
+            let value = match self.nodes[id as usize].as_ref().expect("a live deferred value") {
+                Free::Leaf(value) | Free::Bare(value) | Free::BareAfterBlock(value) => value,
+                Free::Seq { first, second } => {
+                    work.push(second.0);
+                    first
+                }
+                Free::Cond { test, then_, else_ } => {
+                    work.extend([else_.0, then_.0]);
+                    test
+                }
+            };
+            if !strict(value) {
+                return false;
+            }
+        }
+        true
+    }
     /// K2/K6: C:4715 append_effect_output / C:5144 compile_if_return_output.
     /// Explicit postorder stack: each Free is consumed once, even at depth 10k.
     /// Cost: O(F + S + J): consumes F deferred occurrences with iterative postorder frames,
@@ -782,7 +822,14 @@ impl<B: Js> FreePool<B> {
                         .expect("Free realized twice")
                     {
                         Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
-                        Free::Plain(value) => outputs.push(emit.plain(cx, value)),
+                        Free::Bare(value) => outputs.push(emit.bare(cx, value)),
+                        Free::BareAfterBlock(value) => {
+                            let mut out = emit.bare(cx, value);
+                            if out.finished == Finished::Dummy {
+                                out.finished = Finished::False;
+                            }
+                            outputs.push(out);
+                        }
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
@@ -860,7 +907,7 @@ mod tests {
             self.visits.push(value.0);
             output(Span::default(), Some(value), Finished::False)
         }
-        fn plain(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
+        fn bare(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
             self.leaf(cx, value)
         }
         fn seq(&mut self, _: Cx, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {

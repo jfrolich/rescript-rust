@@ -916,6 +916,41 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+
+    /// compiler/core/js_output.ml:131-137 opens the block of a guard after a
+    /// value: its last `throw` then ends the branch, which needs no `else`.
+    #[test]
+    fn an_unused_value_before_a_guard_does_not_hide_its_end() {
+        let source = "external throw: exn => 'a = \"%raise\"\n\
+            exception A\nlet f = (g, p, q) => {\n\
+            if p {g(1); if q {throw(A)} else {g(2); throw(A)}} else {g(3)}\n\
+            g(4)}";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Guard.res", &options)
+                    .unwrap();
+            assert!(output.contains("\n  g(3);\n  g(4);\n") && !output.contains("else"), "{output}");
+        }
+    }
+
+    /// compiler/core/lam_compile_env.ml:65-95 and 146-153: the module of an
+    /// external is imported also when its value is dropped, and has a name in
+    /// scope. Check mode compares the names of the lowering.
+    #[test]
+    fn an_unused_external_value_still_imports_its_module() {
+        let source = "@module(\"ext\") external ev: int = \"ev\"\n\
+            let f = () => {let _ = ev; 1}\n\
+            let g = \\\"Ext\" => \\\"Ext\"\n\
+            let \\\"Ext\" = 2";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Unused.res", &options)
+                    .unwrap();
+            assert!(output.contains("\"ext\"") && output.contains("let Ext$1 = 2"), "{output}");
+        }
+    }
 }
 
 /// Failure classification is preserved through the compiler's infallible IR API.

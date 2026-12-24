@@ -456,9 +456,6 @@ pub trait Js {
     /// pair `(target = value, undefined)`, gives its location to the store.
     /// One step.
     fn effect_value(&mut self, a: &mut Pools, value: &mut Self::E);
-    /// O:349 `effect_parts`: nothing for a value without effect, else a comma
-    /// without its numbers and `undefined`, in the same nesting. One step, plus one per part.
-    fn effect_parts(&mut self, a: &mut Pools, value: Self::E) -> Option<Self::E>;
     /// J-M1 `js_seq`.
     fn seq_rule(&mut self, a: &mut Pools, first: Self::E, second: Self::E) -> Self::E;
     /// J-M2 `compile_nullish_strict_comparison`; `neq` for `!==`.
