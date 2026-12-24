@@ -621,8 +621,23 @@ fn compare_facts(
 {
     let mut entries = super::l::alias::Table::new(e);
     let mut counts = std::collections::BTreeMap::new();
-    let mut work = vec![root];
-    while let Some(n) = work.pop() {
+    enum Work {
+        Node(super::NodeId),
+        Reach(super::VarId),
+    }
+    // In the order of the program, which `Table::enter_group` needs.
+    let mut work = vec![Work::Node(root)];
+    while let Some(next) = work.pop() {
+        let n = match next {
+            Work::Node(n) => n,
+            Work::Reach(var) => {
+                entries.reach(var);
+                continue;
+            }
+        };
+        if let super::View::LetRec { first, values, .. } = e.bir().view(n) {
+            entries.enter_group(first, values.len());
+        }
         for var in e.bir().binders(n) {
             let ident = idents[var.index()];
             let ours = match bir_fact(e, &mut entries, idents, globals, arities, var) {
@@ -645,7 +660,15 @@ fn compare_facts(
                 *counts.entry("arity").or_default() += 1;
             }
         }
-        work.extend(e.bir().view(n).children());
+        if let super::View::LetRec { first, values, body } = e.bir().view(n) {
+            work.push(Work::Node(body));
+            for (index, &value) in values.iter().enumerate().rev() {
+                work.push(Work::Node(value));
+                work.push(Work::Reach(super::VarId(first.0 + index as u32)));
+            }
+        } else {
+            work.extend(e.bir().view(n).children().into_iter().rev().map(Work::Node));
+        }
     }
     Ok(Ok(counts))
 }

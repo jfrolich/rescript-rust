@@ -178,6 +178,10 @@ pub(crate) struct Table {
     /// Variables from here on were created by the round: they have the
     /// entries the round registers and no other.
     fresh_from: usize,
+    /// By variable, for a member of a `let rec` of several bindings that the
+    /// walk has not reached: the first variable of the group plus one, else 0.
+    /// Empty in a unit without such a group.
+    waiting: Vec<u32>,
 }
 
 /// `Lam_util.element_of_lambda` (lam_pass_collect.rs:19-33, lam_util.ml:188-196).
@@ -217,7 +221,38 @@ impl Table {
             entries: Vec::new(),
             elems: Vec::new(),
             fresh_from: e.bir().vars().len(),
+            waiting: Vec::new(),
         }
+    }
+
+    /// The walk enters a `let rec` that binds `count` variables from `first`:
+    /// `collect_info` records them one by one, each before its value
+    /// (compiler/core/lam_pass_collect.ml:80-93, 104-109). One step per
+    /// variable, none for a single binding.
+    pub(crate) fn enter_group(&mut self, first: VarId, count: usize) {
+        if count < 2 {
+            return;
+        }
+        let end = first.index() + count;
+        if self.waiting.len() < end {
+            self.waiting.resize(end, 0);
+        }
+        self.waiting[first.index()..end].fill(first.0 + 1);
+    }
+
+    /// The walk goes on to the value of `var`. O(1).
+    pub(crate) fn reach(&mut self, var: VarId) {
+        if let Some(group) = self.waiting.get_mut(var.index()) {
+            *group = 0;
+        }
+    }
+
+    /// Whether `target` was not recorded yet when the alias `var` of it was, so
+    /// that the alias has no entry: `target` is bound further on in the group
+    /// around it. O(1).
+    fn is_recorded_after(&self, target: VarId, var: VarId) -> bool {
+        let group = |var: VarId| self.waiting.get(var.index()).copied().unwrap_or(0);
+        group(target) != 0 && !(group(target) == group(var) && target.index() < var.index())
     }
 
     fn set(&mut self, var: VarId, entry: Entry) {
@@ -256,7 +291,8 @@ impl Table {
     /// - the parameters of a static handler have the fact `Param` and no
     ///   entry (`Collector::params` runs for functions only);
     /// - an alias has the fact `Alias(y)` and the entry of `y`
-    ///   (`alias_ident_or_global`, lam_pass_collect.rs:41-52).
+    ///   (`alias_ident_or_global`, lam_pass_collect.rs:41-52), if `y` had one
+    ///   then (`is_recorded_after`).
     fn build(&mut self, e: &Engine<'_>, var: VarId) -> Entry {
         let b = e.bir();
         match e.fact(var) {
@@ -328,6 +364,7 @@ impl Table {
             }
             chain.push(at);
             match e.fact(at) {
+                Fact::Alias(target) if self.is_recorded_after(target, at) => break Entry::Na,
                 Fact::Alias(target) => at = target,
                 _ => break self.build(e, at),
             }
@@ -412,6 +449,8 @@ enum Work {
     DepthDown,
     BoundaryEnter,
     BoundaryExit,
+    /// `Table::reach`.
+    Reach(VarId),
 }
 
 struct Pass {
@@ -461,6 +500,13 @@ impl Pass {
     /// built before their values are swept, and a bound function that may
     /// be inlined is read as it is now by every later application of it.
     fn binding(&mut self, e: &Engine<'_>, n: NodeId) {
+        let group = match e.bir().view(n) {
+            View::LetRec { first, values, .. } => {
+                self.table.enter_group(first, values.len());
+                values.len() > 1
+            }
+            _ => false,
+        };
         for var in e.bir().binders(n) {
             self.table.entry(e, var);
         }
@@ -492,6 +538,9 @@ impl Pass {
             self.work.push(Work::Simpl(value));
             if guard {
                 self.work.push(Work::GuardEnter(value));
+            }
+            if group {
+                self.work.push(Work::Reach(binders[index]));
             }
         }
     }
@@ -1110,6 +1159,10 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
             }
             Work::BoundaryExit => {
                 pass.boundaries -= 1;
+                Ok(())
+            }
+            Work::Reach(var) => {
+                pass.table.reach(var);
                 Ok(())
             }
         };
@@ -1942,6 +1995,45 @@ mod tests {
         assert_eq!(stats.entered, 101);
         assert_eq!(stats.pruned, 101);
         assert!(stats.rules.is_empty());
+    }
+
+    /// A group of functions `f0(p0) = let a = ft; a(p0)`, .. in which `f0`
+    /// to `fn` each have an alias `a` of member `t`. The alias has the entry
+    /// of the member only where that is recorded before it: in the member
+    /// itself and in the later ones, and after the group.
+    #[test]
+    fn an_alias_of_a_later_member_of_a_group_has_no_entry() {
+        for (n, target) in (1..5).flat_map(|n| (0..n).map(move |target| (n, target))) {
+            for nested in [false, true] {
+                let mut a = LamArena::new();
+                let member = |i: usize| id("f", 10 + i as i32);
+                let group: Vec<(Ident, Lam)> = (0..n)
+                    .map(|i| {
+                        let (p, alias) = (id("p", 100 + i as i32), id("a", 200 + i as i32));
+                        let (vp, valias, vt) = (a.var(p), a.var(alias), a.var(member(target)));
+                        let applied = app(&mut a, valias, &[vp]);
+                        let mut body = a.let_(LetKind::Alias, alias, vt, applied);
+                        if nested {
+                            // A group of its own around the alias.
+                            let (g, h, q, r) = (
+                                id("g", 300 + i as i32), id("h", 400 + i as i32),
+                                id("q", 500 + i as i32), id("r", 600 + i as i32),
+                            );
+                            let (vq, vr) = (a.var(q), a.var(r));
+                            let (fq, fr) = (fun(&mut a, &[q], vq), fun(&mut a, &[r], vr));
+                            body = a.letrec(&[(g, fq), (h, fr)], body);
+                        }
+                        (member(i), fun(&mut a, &[p], body))
+                    })
+                    .collect();
+                let (after, one, vt) = (id("z", 700), int(&mut a, 1), a.var(member(target)));
+                let vafter = a.var(after);
+                let applied = app(&mut a, vafter, &[one]);
+                let body = a.let_(LetKind::Alias, after, vt, applied);
+                let root = a.letrec(&group, body);
+                compare(a, root);
+            }
+        }
     }
 
     /// Where the maintained fact and the legacy entry differ by design
