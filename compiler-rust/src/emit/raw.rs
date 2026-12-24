@@ -5,8 +5,8 @@ use std::ops::Range;
 
 pub(super) const PREFIX: &str = "__rescript_raw$";
 
+#[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
-    pub token: &'a str,
     pub text: &'a str,
     pub before: &'static str,
     pub after: &'static str,
@@ -37,9 +37,26 @@ pub(super) fn substitute(
     pieces: &[Piece<'_>],
     seen: &mut [bool],
     output: &mut String,
+    audit: Option<&mut Vec<RawSegment>>,
+) -> Result<(), Unsupported> {
+    fill(code, prefix, |id| pieces.get(id).copied().map(Ok), seen, output, audit)?;
+    if seen.iter().any(|seen| !seen) {
+        return Err(Unsupported("raw placeholder collision"));
+    }
+    Ok(())
+}
+
+/// [`substitute`], with the pieces looked up by `piece` and `seen` left to the
+/// caller, who knows whether a hole may be missing.
+pub(super) fn fill<'p>(
+    code: &str,
+    prefix: &str,
+    piece: impl Fn(usize) -> Option<Result<Piece<'p>, Unsupported>>,
+    seen: &mut [bool],
+    output: &mut String,
     mut audit: Option<&mut Vec<RawSegment>>,
 ) -> Result<(), Unsupported> {
-    if pieces.is_empty() {
+    if seen.is_empty() {
         output.push_str(code);
         return Ok(());
     }
@@ -59,9 +76,11 @@ pub(super) fn substitute(
         let id = code[digits_start..digits_end]
             .parse::<usize>()
             .map_err(|_| collision)?;
-        let piece = pieces.get(id).ok_or(collision)?;
+        let piece = piece(id).ok_or(collision)??;
         let mut end = digits_end + 1;
-        if seen[id] || &code[start..end] != piece.token {
+        // A hole is written without leading zeros.
+        let padded = digits_end - digits_start > 1 && code.as_bytes()[digits_start] == b'0';
+        if seen[id] || padded {
             return Err(collision);
         }
         seen[id] = true;
@@ -88,9 +107,6 @@ pub(super) fn substitute(
         }
         cursor = end;
     }
-    if seen.iter().any(|seen| !seen) {
-        return Err(collision);
-    }
     output.push_str(&code[cursor..]);
     Ok(())
 }
@@ -102,7 +118,6 @@ mod tests {
     #[test]
     fn substitution_never_scans_inserted_prefixes() {
         let pieces = [Piece {
-            token: "__rescript_raw$0$",
             text: "/* __rescript_raw$0$ */ x(  1 )",
             before: "(",
             after: ")",
@@ -126,7 +141,6 @@ mod tests {
     #[test]
     fn missing_duplicate_and_invalid_holes_are_rejected() {
         let pieces = [Piece {
-            token: "__rescript_raw$0$",
             text: "x",
             before: "",
             after: "",
@@ -136,6 +150,7 @@ mod tests {
             "missing;",
             "__rescript_raw$0$; __rescript_raw$0$;",
             "__rescript_raw$9$;",
+            "__rescript_raw$00$;",
             "__rescript_raw$not_a_hole",
         ] {
             assert_eq!(

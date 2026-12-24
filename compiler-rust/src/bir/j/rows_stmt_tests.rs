@@ -1652,6 +1652,128 @@ mod replay {
             held
         }
 
+        /// The kind and the five flags of each expression of this slice, and what the
+        /// readers of the lowering's interface say of each statement, are those of the
+        /// rows for the same form.
+        #[test]
+        fn the_rows_and_the_readers_of_the_forms_that_hold_more() {
+            use crate::bir::lower::js_stmt::Range;
+            use crate::bir::{ImportId, JsxHeader, ListId, PropertySpan, SwitchInput, VarSpan};
+            use crate::emit::builder::List;
+            use crate::emit::builder_jsx::Element;
+            use crate::emit::builder_program::{Bound, Case};
+            use crate::emit::builder_shape::Scalar;
+            use crate::js_ir::ForDirection;
+
+            fn empty_list(r: &mut Rows, a: &mut Bir) -> ListId {
+                r.list(a, 0, std::iter::empty())
+            }
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let (mut r, mut u) = (Rows::default(), arena());
+            let v = VarId;
+            // The arena binds a variable once: each form has its own.
+            let mut binders = (0..9).map(|_| fresh(&mut u)).collect::<Vec<_>>().into_iter();
+            let mut bind = || binders.next().unwrap();
+            let text_id = u.b.intern_text("a + b");
+
+            let mut expressions = Vec::new();
+            for member in [None, Some("make")] {
+                let id = member.map(|member| u.b.intern_text(member));
+                expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, 0), r.qualified(&mut u.b, ImportId(0), id)));
+            }
+            for statement in [false, true] {
+                expressions.push((b.raw("a + b", 0, statement, 99), r.raw(&mut u.b, text_id, statement)));
+            }
+            let header = u.b.function_header(VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+            let body = empty_list(&mut r, &mut u.b);
+            expressions.push((b.plain(0, List::EMPTY), r.function(&mut u.b, header, body)));
+            for preserve in [false, true] {
+                b.preserve = preserve;
+                let info = u.b.js_info(JsPayload::Jsx(JsxHeader { props: PropertySpan { start: 0, len: 0 }, children: 1, ..Default::default() }));
+                let (mark, on_rows) = (b.mark(), r.mark());
+                for _ in 0..2 {
+                    let (ours, theirs) = (b.reference(1, 0), r.var(&mut u.b, v(1)));
+                    b.push(ours);
+                    r.push(theirs);
+                }
+                let (callee, theirs) = (b.reference(0, 0), r.var(&mut u.b, v(0)));
+                let ours = b.jsx(callee, mark, Element { children: Some(1), spread: false, key: false, multi: false, fragment: false }, std::iter::empty(), |_| "", 0).unwrap();
+                expressions.push((ours, r.jsx_element(&mut u.b, theirs, on_rows, info, true)));
+            }
+            for (ours, theirs) in &expressions {
+                let node = Rows::of(theirs);
+                assert_eq!(ours.row.kind, r.kind(&u.b, node));
+                for bit in [flag::PURE, flag::STRICT, flag::DELAY_SAFE, flag::SUBEXPR, flag::DUPLICABLE] {
+                    assert_eq!(ours.row.has(bit), r.has(&u.b, node, bit), "{bit} of a {:?}", ours.row.kind);
+                }
+            }
+
+            let mut statements = Vec::new();
+            for (computed, init) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut end = b.reference(1, 0);
+                let mut theirs = r.var(&mut u.b, v(1));
+                if computed {
+                    end = b.length(end);
+                    theirs = r.length(&mut u.b, theirs, crate::js_ir::op::LengthObject::Array);
+                }
+                let first = init.then(|| b.int(0));
+                let var = bind();
+                let ours = b.for_range(None, var.0, first, Bound { end, direction: ForDirection::Upto, finish: 90 }, List::EMPTY);
+                let range = Range { init: init.then(|| r.int_literal(&mut u.b, 0)), end: theirs, direction: 0 };
+                let body = empty_list(&mut r, &mut u.b);
+                statements.push((ours, r.for_range(&mut u.b, var, range, body, None)));
+            }
+            for awaited in [false, true] {
+                let (ours, theirs) = (b.reference(1, 0), r.var(&mut u.b, v(1)));
+                let body = empty_list(&mut r, &mut u.b);
+                let var = bind();
+                statements.push((b.for_of(None, var.0, ours, List::EMPTY, awaited), r.for_of(&mut u.b, var, theirs, body, None, awaited)));
+            }
+            for (handler, finaliser) in [(true, false), (false, true), (true, true)] {
+                let var = bind();
+                let ours = b.try_(List::EMPTY, handler.then_some((var.0, List::EMPTY)), finaliser.then_some(List::EMPTY));
+                let body = empty_list(&mut r, &mut u.b);
+                let caught = handler.then(|| (var, empty_list(&mut r, &mut u.b)));
+                let last = finaliser.then(|| empty_list(&mut r, &mut u.b));
+                statements.push((ours, r.try_(&mut u.b, body, caught, last)));
+            }
+            let (scrutinee, mark) = (b.reference(1, 0), b.stage_mark());
+            for _ in 0..3 {
+                let block = b.block(List::EMPTY);
+                b.stage(block);
+            }
+            let actions = b.list(mark);
+            let cases = [Some(1), Some(2), None].map(|test| Case { test: test.map(Scalar::Int), breaks: true });
+            let ours = b.switch(scrutinee, cases.into_iter(), actions, 0, false).unwrap();
+            let header = u.b.switch_header(SwitchInput {
+                keys: Vec::new(),
+                clauses: Vec::new(),
+                constants: 0,
+                consts_full: false,
+                blocks_full: false,
+                has_default: true,
+                dispatch: crate::lambda::SwitchDispatch::Direct,
+            });
+            let blocks: Vec<_> = (0..3)
+                .map(|_| {
+                    let body = empty_list(&mut r, &mut u.b);
+                    r.block_of(&mut u.b, body)
+                })
+                .collect();
+            let actions = r.list(&mut u.b, 3, blocks.into_iter());
+            let theirs = r.var(&mut u.b, v(1));
+            statements.push((ours, r.switch(&mut u.b, theirs, actions, header, false)));
+            for (ours, theirs) in &statements {
+                assert_eq!(ours.row.kind, r.stmt_kind(&u.b, theirs));
+                let binder = r.binder(&u.b, theirs).map(|variable| variable.0);
+                assert_eq!(b.binder(ours), binder, "{:?}", ours.row.kind);
+                let range = r.range_of(&u.b, theirs).map(|(variable, kind)| (variable.map(|variable| variable.0), kind));
+                assert_eq!(b.range_of(ours), range);
+                assert_eq!(b.bodies(ours), r.bodies(&u.b, theirs), "{:?}", ours.row.kind);
+            }
+        }
+
         /// `g4 = g5 + x;`: the variable an assignment writes.
         #[test]
         fn the_variable_an_assignment_writes() {
@@ -1773,7 +1895,7 @@ mod replay {
         /// The function literal of `header` over one `v0;` on the builder.
         fn built_literal<'a>(b: &mut Builder<'a>, header: u32) -> J<'a> {
             let body = effect(b);
-            b.function(header, body)
+            b.plain(header, body)
         }
 
         /// `callee(...arguments)` on the builder.
@@ -2042,7 +2164,7 @@ mod replay {
             fn on_builder<'a>(b: &mut Builder<'a>) -> Built<'a> {
                 let test = reference(b, 4);
                 let list = effect(b);
-                b.while_(Some("name"), test, list)
+                b.while_(Some(1), test, list)
             }
             alike(on_rows, on_builder, flag::HAS_GLOBAL, &[(false, 4)]);
         }
@@ -2213,7 +2335,7 @@ mod replay {
                 b.stage(statement);
             }
             let list = b.list(mark);
-            let _literal = b.function(header.0, list);
+            let _literal = b.plain(header.0, list);
             let list = b.literal_body(header.0);
             let (first, mut second) = (b.take(list, 0), b.take(list, 1));
             b.own_statement(&mut second);
