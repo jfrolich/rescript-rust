@@ -45,9 +45,9 @@ use crate::types::decl::{LabelDescription, RecordRepresentation, ValueKind};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCoreWarning;
 use crate::types::typedtree::{
-    ApplyArg, Case, Constant as TConstant, Expression, ExpressionDesc, FunctionParam,
+    ApplyArg, Case, Constant as TConstant, EnvRef, Expression, ExpressionDesc, FunctionParam,
     ModuleCoercion, ModuleExpr, ModuleExprDesc, Partial, Pattern, PatternDesc, RecordField,
-    Structure, StructureItem, StructureItemDesc, ValueBinding, TypedArena, EnvRef,
+    Structure, StructureItem, StructureItemDesc, TypedArena, ValueBinding,
 };
 
 // Keep these aligned with compiler/ml/predef.ml's allocation order. The
@@ -3121,7 +3121,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         let rb = self.b;
         match path.view() {
@@ -3133,7 +3132,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
             }
             crate::types::path::PathView::Pdot(prefix, name, pos) => {
-                let prefix_lam = self.translate_normal_path_raw_in_env(env, prefix, loc);
+                let prefix_lam = self.translate_normal_path_raw_in_env(env, prefix);
                 // OCaml compiler/ml/lambda.ml:635-643 preserves the Pdot
                 // runtime position while translating paths. If Rust path
                 // normalization produced a synthetic -1, recover the same
@@ -3646,19 +3645,18 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    fn translate_module_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
+    fn translate_module_path_raw(&mut self, path: &crate::types::Path) -> RawLambda {
         let normalized = self.normalize_module_path_in_env(self.env, path);
-        self.translate_normal_path_raw_in_env(self.env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
 
     fn translate_module_path_raw_in_env(
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         let normalized = self.normalize_module_path_in_env(env, path);
-        self.translate_normal_path_raw_in_env(env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
     fn translate_value_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
@@ -3669,7 +3667,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
             return lam;
         }
-        self.translate_normal_path_raw_in_env(self.env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
 
     fn translate_value_path_raw_in_env(
@@ -3685,7 +3683,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
             return lam;
         }
-        self.translate_normal_path_raw_in_env(env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
     /// `Transl_path.transl_extension_path env path`
@@ -4019,10 +4017,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             ModuleCoercion::Tcoerce_alias(env_ref, path, inner) => {
                 self.name_lambda_raw(strict, arg, |this, _| {
                     let translated = if let Some(env) = this.type_ctx.get_typed_env(*env_ref) {
-                        this.translate_normal_path_raw_in_env(env.as_ref(), path, loc)
+                        this.translate_normal_path_raw_in_env(env.as_ref(), path)
                     } else {
                         let env = this.env;
-                        this.translate_normal_path_raw_in_env(env, path, loc)
+                        this.translate_normal_path_raw_in_env(env, path)
                     };
                     this.apply_coercion_raw(loc, LetKind::Alias, inner, translated)
                 })
@@ -4235,9 +4233,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             ModuleExprDesc::Tmod_ident(path, _) => {
                 let loc = module_expr.mod_loc;
                 let arg = if let Some(env) = self.env_for_module_expr(module_expr) {
-                    self.translate_module_path_raw_in_env(env.as_ref(), path, SrcLoc::from(loc))
+                    self.translate_module_path_raw_in_env(env.as_ref(), path)
                 } else {
-                    self.translate_module_path_raw(path, SrcLoc::from(loc))
+                    self.translate_module_path_raw(path)
                 };
                 self.apply_coercion_raw(loc, LetKind::Strict, cc, arg)
             }
@@ -4402,9 +4400,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
                 let loc = module_expr.mod_loc;
                 let arg = if let Some(env) = self.env_for_module_expr(module_expr) {
-                    self.translate_module_path_raw_in_env(env.as_ref(), path, SrcLoc::from(loc))
+                    self.translate_module_path_raw_in_env(env.as_ref(), path)
                 } else {
-                    self.translate_module_path_raw(path, SrcLoc::from(loc))
+                    self.translate_module_path_raw(path)
                 };
                 self.apply_coercion_raw(loc, LetKind::Strict, cc, arg)
             }
@@ -7296,7 +7294,6 @@ mod tests {
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered = converter.translate_module_path_raw(
             &crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
-            SrcLoc::from(Location::none()),
         );
 
         assert!(matches!(
@@ -7319,7 +7316,6 @@ mod tests {
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered = converter.translate_module_path_raw(
             &crate::types::path::Path::pident(side_effect),
-            SrcLoc::from(Location::none()),
         );
         let possible_required_modules = converter.take_possible_required_modules();
 

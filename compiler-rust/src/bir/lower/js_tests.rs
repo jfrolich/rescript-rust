@@ -788,7 +788,10 @@ fn await_and_spread_have_the_cold_data_of_their_operand() {
             let inner = r.operand(a, Rows::of(&node), 0);
             for part in [Rows::of(&node), inner] {
                 assert_eq!(r.located(a, part), located);
-                assert_eq!(a.cold(part).and_then(|cold| cold.comment), located.then_some(u.name));
+                assert_eq!(
+                    a.cold(part).and_then(|cold| cold.comment),
+                    located.then_some(u.name)
+                );
             }
         }
     }

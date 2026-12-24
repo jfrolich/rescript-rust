@@ -3008,7 +3008,12 @@ fn as_exit_call<B: RawLambdaBuilder>(b: &B, mut lam: RawLambda) -> Option<(i32, 
                 let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
                 return Some((label, args));
             }
-            Node::Let { kind: LetKind::Alias, id, value, body } => {
+            Node::Let {
+                kind: LetKind::Alias,
+                id,
+                value,
+                body,
+            } => {
                 let id = b.get().ident(id);
                 let value = b.subst_terms(&env, value);
                 env.insert(id, value);
