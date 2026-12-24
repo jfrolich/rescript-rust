@@ -505,7 +505,8 @@ fn is_awaited_unit(a: &LamArena, lam: Lam) -> bool {
 }
 
 /// `Lam_compile_main.awaited_units` (see `Lam_stats.awaited_units`): every
-/// local bound to an awaited compilation unit, at any depth.
+/// local bound to an awaited compilation unit, at any depth. One step per node
+/// of `lam`, none in a program without `import(...)`.
 pub fn awaited_units(a: &LamArena, lam: Lam) -> AHashSet<Ident> {
     fn collect(a: &LamArena, lam: Lam, units: &mut AHashSet<Ident>) {
         if let Node::Let { id, value, .. } = a.node(lam)
@@ -516,7 +517,9 @@ pub fn awaited_units(a: &LamArena, lam: Lam) -> AHashSet<Ident> {
         a.iter_children(lam, |child| collect(a, child, units));
     }
     let mut units = AHashSet::new();
-    collect(a, lam, &mut units);
+    if a.may_import() {
+        collect(a, lam, &mut units);
+    }
     units
 }
 
@@ -843,6 +846,27 @@ mod regression_tests {
                 Group::Nop(_) => vec![],
             })
             .collect()
+    }
+
+    /// An awaited unit is found, also in a copy of the arena, and an arena
+    /// without `import(...)` asks for no walk.
+    #[test]
+    fn awaited_units_are_found_when_the_arena_has_an_import() {
+        let mut a = LamArena::new();
+        let (unit, other) = (id("unit", 1), id("other", 2));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let plain = a.let_(LetKind::Strict, other, one, one);
+        assert!(!a.may_import());
+        assert!(awaited_units(&a, plain).is_empty());
+        let source = crate::lambda::lam_primitive::ImportSource::ImportModule {
+            module_: id("M", 0),
+            path: vec![],
+        };
+        let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);
+        let awaited = a.prim_raw(Primitive::Pawait, &[import], LamLoc::NONE);
+        let root = a.let_(LetKind::Strict, unit, awaited, plain);
+        assert_eq!(awaited_units(&a, root).into_iter().collect::<Vec<_>>(), [unit]);
+        assert_eq!(awaited_units(&a.clone(), root).len(), 1);
     }
 
     #[test]

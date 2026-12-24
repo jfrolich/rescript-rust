@@ -528,6 +528,9 @@ pub struct LamArena {
     /// and the passes that ask which variables a term assigns then need no
     /// walk (see `lambda_traverse::arena_assigned_variables`).
     has_assign: bool,
+    /// Whether an `import(...)` primitive was ever added, as `has_assign`
+    /// (see `lam_compile_main::awaited_units`).
+    has_import: bool,
 }
 
 /// A program: an arena and the root of its term.
@@ -582,6 +585,7 @@ impl LamArena {
             text: String::new(),
             catches: Vec::new(),
             has_assign: false,
+            has_import: false,
         }
     }
 
@@ -589,6 +593,12 @@ impl LamArena {
     #[inline]
     pub fn may_assign(&self) -> bool {
         self.has_assign
+    }
+
+    /// False when no term of this arena can contain an `import(...)`.
+    #[inline]
+    pub fn may_import(&self) -> bool {
+        self.has_import
     }
 
     /// Number of nodes pushed so far, reachable or not.
@@ -965,6 +975,7 @@ impl LamArena {
     /// Appends a primitive payload.
     pub fn add_prim(&mut self, primitive: Primitive, loc: LamLoc) -> PrimId {
         let i = PrimId(checked_u32(self.prims.len()));
+        self.has_import |= matches!(primitive, Primitive::Pimport(_));
         self.prims.push(PrimPayload { primitive, loc });
         i
     }
