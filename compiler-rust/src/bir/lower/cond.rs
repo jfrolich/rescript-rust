@@ -42,8 +42,6 @@ pub(super) struct Conditional {
     else_: NodeId,
     target: Target,
     kind: Kind,
-    /// Row R5 step 0 applies: only the test is lowered.
-    unit: bool,
     /// A slot for a declaration is reserved before the head slot.
     declares: bool,
     /// Row R5 step 1 may apply: neither branch holds a construct that is
@@ -65,7 +63,7 @@ pub(super) const EMPTY: Span = Span { start: 0, len: 0 };
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// K1: C:1812, rows R1 to R6 and section 3.7, on entering the node. One
-    /// call is constant, including the two cached branch facts for R5 step 0.
+    /// call costs O(1): two flag reads and at most one new variable.
     pub(super) fn conditional(
         &mut self,
         cx: Cx,
@@ -75,14 +73,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         else_: NodeId,
     ) -> Result<Conditional, Unsupported> {
         let returns = matches!(cx.cont, Cont::Effect(Tail::Return(_)));
-        // R5 step 0, C:3691 compile_if_unit_return_tail_block: decided before
-        // the branches are lowered, so nothing is lowered and discarded.
-        let unit = returns
-            && !matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. })))
-            && cx.return_unit
-            && kind == Kind::If
-            && self.trivial_unit(then_)
-            && self.trivial_unit(else_);
         let (target, declares) = match (kind, cx.cont) {
             // 3.8: the result precedes the identifiers of the branches.
             (Kind::If, Cont::Value(_)) => (Target::Result(self.fresh_variable("tmp")), true),
@@ -103,7 +93,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             else_,
             target,
             kind,
-            unit,
             declares,
             folds,
         })
@@ -125,8 +114,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// K1: C:1812. The test, then the branches unless row R5 step 0 applies.
-    /// Constant.
+    /// K1: C:1812. The test, then the branches. Cost: O(1),
+    /// at most three children pushed.
     pub(super) fn conditional_children(
         &self,
         cx: Cx,
@@ -140,9 +129,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             },
             conditional.condition,
         ));
-        if conditional.unit {
-            return;
-        }
         let branch = Self::branch_cx(cx, conditional);
         into.push((branch, conditional.then_));
         if conditional.kind == Kind::If {
@@ -169,12 +155,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.arena.vars.order[target.index()] = self.next_order;
                 self.next_order += 1;
             }
-            if !conditional.unit {
-                if conditional.declares {
-                    self.statements.reserve();
-                }
+            if conditional.declares {
                 self.statements.reserve();
             }
+            self.statements.reserve();
             out.stmts = self.statements.since(Span {
                 start: out.stmts.start,
                 len: 0,
@@ -224,11 +208,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let start = test.stmts.start;
         let end = start + test.stmts.len;
         let test = test.value.expect("test value");
-        if conditional.unit {
-            // R5 step 0, C:3691: the test alone, kept only for its effects.
-            self.push_s_if_empty(test);
-            return Probed::Out(self.output(start, None, Finished::True));
-        }
         let parts = Parts {
             start,
             head: end - 1,
@@ -855,14 +834,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         result.expect("a return statement")
     }
 
-    /// C:3662 lambda_is_trivial_unit_undefined. One cached flag read,
-    /// independent of branch size. Bir::repair records TRIVIAL_UNIT when
-    /// building/importing L nodes; Bir::validate independently checks it.
-    fn trivial_unit(&mut self, node: NodeId) -> bool {
-        self.spine_steps += 1;
-        self.source.node(node).flags().contains(NodeFlags::TRIVIAL_UNIT)
-    }
-
     /// Section 3.7 outside a return continuation: C:2918
     /// compile_short_circuit_js, C:2971 compile_short_circuit_binding_block,
     /// C:5415 for an assignment. The right operand was lowered once, as a
@@ -1285,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn r5_step0_trivial_unit_branches_of_a_unit_function() {
+    fn r5_unit_branches_of_a_unit_function() {
         for spine in [false, true] {
             check(|a| {
                 let id = Ident::new("condition", 1, IdentFlags::NONE);
@@ -1306,7 +1277,7 @@ mod tests {
         }
     }
     #[test]
-    fn r5_step0_needs_both_branches_trivial() {
+    fn r5_one_effect_in_the_branches_of_a_unit_function() {
         check(|a| {
             let id = Ident::new("condition", 1, IdentFlags::NONE);
             let condition = a.var(id);
@@ -1319,6 +1290,28 @@ mod tests {
             };
             a.function_(1, &[id], body, attr, LamLoc::NONE)
         });
+    }
+    /// `return test ? undefined : undefined` (lam_compile.ml:1533-1537): an
+    /// output called finished leaves the function. A switch case adds no
+    /// `break` after it, so without the return it runs into the next case.
+    #[test]
+    fn r5_unit_branches_end_in_a_return() {
+        use crate::bir::lower::js_stmt::JsStmt;
+        let test_only = |a: &mut LamArena| effect(a, 2);
+        let pure = |a: &mut LamArena| var(a, "condition", 1);
+        for test in [test_only as fn(&mut LamArena) -> Lam, pure] {
+            let mut a = LamArena::new();
+            let (test, yes, no) = (test(&mut a), unit(&mut a), unit(&mut a));
+            let root = a.if_raw(test, yes, no);
+            let input = bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            let probed = state.probe(Cx::returning(), node).unwrap();
+            let out = state.realize(Cx::returning(), probed);
+            assert_eq!(out.finished, Finished::True);
+            let last = state.statements.last(out.stmts).expect("a statement");
+            assert_eq!(state.js.stmt_kind(&state.arena, last), row::Kind::Return);
+        }
     }
     #[test]
     fn r5_step1_effects_before_one_return_fold_to_commas() {
@@ -1918,69 +1911,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn r5_step0_reads_each_spine_node_once() {
-        // 10,000 conditionals in a unit function, each branch a pure
-        // sequence spine of two nodes ending in the unit value.
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..DEPTH {
-            let mut arms = [unit(&mut a), unit(&mut a)];
-            for arm in &mut arms {
-                let pure = int(&mut a, level);
-                *arm = a.seq_raw(pure, *arm);
-            }
-            let conditional = if_(&mut a, level + 1, arms[0], arms[1]);
-            body = a.seq_raw(conditional, body);
-        }
-        let attr = FunctionAttribute {
-            return_unit: true,
-            ..Default::default()
-        };
-        let root = a.function_(0, &[], body, attr.clone(), LamLoc::NONE);
-        let input = bridge::import_lambda(&a, root).unwrap();
-        let root = input.root;
-        let mut state = State::new(input);
-        state.probe(Cx::value(), root).unwrap();
-        assert_eq!(state.spine_steps, 0, "an effect continuation has no step 0");
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..DEPTH {
-            let pure = int(&mut a, level);
-            body = a.seq_raw(pure, body);
-        }
-        let other = unit(&mut a);
-        let body = if_(&mut a, 1, body, other);
-        let root = a.function_(0, &[], body, attr, LamLoc::NONE);
-        let input = bridge::import_lambda(&a, root).unwrap();
-        let root = input.root;
-        let mut state = State::new(input);
-        state.probe(Cx::value(), root).unwrap();
-        assert_eq!(state.spine_steps, 2);
-        // Only the test was lowered: the conditional, its test, the function.
-        assert_eq!(state.source_steps, 3);
-    }
-
-    #[test]
-    fn r5_forty_thousand_nodes_cost_one_flag_read() {
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..20_000 {
-            let pure = int(&mut a, level);
-            body = a.seq_raw(pure, body);
-        }
-        let mut input = bridge::import_lambda(&a, body).unwrap();
-        input.arena.validate(Some(input.root)).unwrap();
-        let root = input.root;
-        let flags = input.arena.node(root).flags();
-        input.arena.nodes[root.index()].set_flags(NodeFlags(flags.0 ^ NodeFlags::TRIVIAL_UNIT));
-        assert_eq!(input.arena.validate(Some(root)), Err("stale trivial unit flag".into()));
-        input.arena.nodes[root.index()].set_flags(flags);
-        let mut state = State::new(input);
-        assert!(state.trivial_unit(root));
-        assert_eq!(state.spine_steps, 1);
     }
 
     #[test]

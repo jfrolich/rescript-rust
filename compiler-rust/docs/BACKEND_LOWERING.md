@@ -125,7 +125,6 @@ pub struct Cx {
     jumps: JumpTop,     // top of the jump stack visible here (4.1)
     switch_depth: u32,  // inherited switch scopes; a source loop preserves depth
     loops: LoopTop,     // top of the loop-frame stack visible here
-    return_unit: bool,  // the enclosing function's `return_unit` attribute
     probing: bool,      // a conditional reads whether this output is free (1.5)
 }
 pub struct Out {
@@ -325,7 +324,6 @@ against it.
 | K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block_with_fallback` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
-| K9 | Return of a function that returns unit | `with_return_unit_context` (C:3532) (`return_unit_stack`, C:416), `compile_if_unit_return_tail_block` (C:3579), `lambda_is_trivial_unit_undefined` (C:3550) | as K6, with one extra form for a conditional whose branches are both the unit value | `Cx::return_unit` (3.6, row R4) |
 | K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special cases `compile_eta_wrapped_runtime_alias` (X:443), `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
 | K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `continues_toplevel_spine` (C:1513) | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
 | K12 | Exits, explicit form | `flatten_nested_caches` (C:190), `compile_staticcatch_effect_output` (C:3378) and its three siblings, the four `compile_multi_staticcatch_effect_output` (C:3267) siblings, `emit_multi_staticcatch_prelude` (C:6441), `compile_exit_dispatch` (C:6528), `compile_static_raise_jump_output` (C:3173), `next_static_jump_exit_code` (C:6334) | `let exit = 0`, the handler parameters, the body, a dispatch on `exit` | a jump-stack entry with `order > 0`; one function for all continuations (4.1) |
@@ -400,7 +398,6 @@ Every function name of the files below, by row.
 | K6 | `compile_return_block` 2917, `compile_return_output_inner` 2924, `compile_return_output` 3067, `compile_short_circuit_return_output` 3075, `reorder_fallthrough_return_clauses` 3835, `grouped_return_string_clauses` 3847, `lambda_contains_statement_value_form` 5016, `try_fold_effect_only_return_tail` 5118, `compile_if_return_output` 5144, `compile_test_return_block` 5216, `compile_test_return_block_with_fallback` 5231, `compile_switch_return_block` 5652, `compile_switch_return_block_inner` 5666, `compile_string_switch_return_block` 5749, `compile_string_switch_return_block_inner` 5758, `return_case_needs_break` 6643, `return_compiled` 6658 |
 | K14 | `compile_staticcatch_in_return` 3091, `staticcatch_takes_pseudo_jump`, `any_child` 6614, `handler_has_static_raise_like_ocaml` 7509, `no_static_raise_in_handler_like_ocaml` 7520, `lambda_has_exit` 7524, `lambda_contains_static_raise_to_label` 7542. Deleted by S3.5 (4.6): `handler_returns_unit_undefined`, `staticcatch_handler_is_identity_binding`, `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump`, `handler_is_pure_outward_static_raise_forwarder`, `active_static_raise_target_exists`, `return_handler_requires_explicit_staticcatch_jump`, `handler_is_inlineable_pure_return_static_raise_dispatch`, `pure_return_static_raise_dispatch_has_terminal_value`, `lambda_requires_explicit_staticcatch_jump`, `lambda_contains_static_raise`, `lambda_contains_staticcatch`, `switch_cases_contain_static_raise_to_label`, `string_switch_cases_contain_static_raise_to_label`, `lambda_is_direct_static_raise_to_label`, `switch_cases_contain_nontrivial_static_raise_to_label`, `string_switch_cases_contain_nontrivial_static_raise_to_label`, `lambda_has_multiple_static_raises_to_label`, `lambda_static_raise_count_to_label`, `lambda_contains_static_raise_to_other_label` |
 | K13 | `compile_fallthrough_staticcatch_tail_loop_return_output` 3439, `compile_fallthrough_staticcatch_return_output` 3463, `compile_fallthrough_static_raise_return_output` 3485, `with_fallthrough_return_handler` 3516, `active_fallthrough_return_handler` 3831 |
-| K9 | `with_return_unit_context` 3532, `lambda_is_trivial_unit_undefined` 3550, `compile_if_unit_return_tail_block` 3579 |
 | K8 | `with_try_body_context` 3543 |
 | K15 | `should_hoist_grouped_named_string_return_tail` 3905, `compile_hoisted_named_string_return_tail` 3918, `compile_hoisted_static_raise_chain_return_tail` 3932, `with_static_handler` 6075, `resolve_static_raise` 6113 |
 | K7 | `compile_recursive_function_expr` 3989, `compile_tail_loop_return_block` 4073, `compile_tail_loop_if_return_output` 4086, `compile_short_circuit_tail_loop_return_output` 4155, `compile_tail_loop_return_output_inner` 4174, `compile_tail_loop_return_output` 4362, `compile_tail_loop_switch_return_block` 4375, `compile_tail_loop_switch_return_block_inner` 4399, `compile_tail_loop_string_switch_return_block` 4491, `compile_tail_loop_string_switch_return_block_inner` 4503, `try_compile_self_tailcall_block` 4558, `block_last_is_continue` 6735, `block_last_is_non_continue_terminal` 6741, `merge_terminal_guard_fallthrough_else` 6750, `function_has_self_tailcall` 6772, `ext_ident_cmp` 6854 |
@@ -944,9 +941,6 @@ Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
 Row R5, in order:
 
-0. in a function that returns unit, if both branches are trivially the unit
-   value (`lambda_is_trivial_unit_undefined` (C:3550)): the test alone, kept only if
-   it has effects; finished (`compile_if_unit_return_tail_block` (C:3579));
 1. if neither branch contains a form that needs statements
    (`lambda_contains_statement_value_form` (C:5016)) and both `R(t)` and `R(e)` are
    expression statements followed by one `return`
@@ -981,14 +975,14 @@ test in row R6 approximates. The new lowering therefore implements:
 | **E** | `E` | row R4 step 1 on the two `Free`s | row R4 steps 2 to 4, where a `Free` branch that is needed as statements is realized in **E** |
 | **R** | `R` | `return cond(c, t, e)`, finished | `S.if_` on the two outputs, with the block wrapper of row R5 step 3 |
 
-Rows R5 step 0, R5 step 3's wrapper and R6's guard merge are legacy forms
+Row R5 step 3's wrapper and row R6's guard merge are legacy forms
 that OCaml reaches through `S.if_` and block wrappers. They are ported as
 written and are the first place to look when `Check` reports a difference in
-a conditional. Resolved Q3: the rows differ on `(if c unit unit)` when the
-function returns unit. R5 step 0 emits nothing for a pure `c`; R6 emits
-`return;`. Inside `while (true)` the return is essential: falling through
-would repeat the loop. The context difference is meaningful, not evidence
-that one row must disagree with OCaml. Keep both rows (see section 10).
+a conditional. Row R5 had a step 0 without a counterpart in OCaml: in a
+function that returns unit, `(if c unit unit)` was the test alone, called
+finished, so a switch case ran into the next one. Both lowerings had it, so
+`Check` could not see it. It is removed; the return is left out by the printer,
+at the end of a function only (js_dump.ml `function_body`).
 
 S3.6 also found a separate legacy discrepancy: R6's value probe changed a
 short circuit under a conditional to `&&`/`||`, unlike OCaml's
@@ -1043,9 +1037,6 @@ How the rows are carried out (`bir/lower/cond.rs`):
 - in **R**, `if_` is applied in place (rules 0 to 6 of J-S3 on runs): rule 5
   and rule 6 leave the kept branch where it is. The result is wrapped in one
   block only after statements of the test;
-- row R5 step 0 is decided when the conditional is entered, from the `PURE`
-  flags along the `Let`/`Seq` spine of each branch, and then only the test is
-  lowered. Nothing is lowered and discarded;
 - row R5 step 1 reads the statements the branches produced in **R**. Its
   legacy gate, `lambda_contains_statement_value_form` (C:5139), is the L flag
   `HAS_STATEMENT` of the two branches (7.1), read when the conditional is
@@ -1838,8 +1829,7 @@ Design (`compile_recursive_let`, `lam_compile.ml:507-575`; `compile_apply`,
 
 The L arena records whether a recursive function has a self tail call during
 construction/import, not lowering. Tail candidates are concatenated in the
-same `control_facts` immediate-child fold as `HAS_EXIT`, `HAS_STATEMENT` and
-`TRIVIAL_UNIT`. Tail-position children concatenate bounded
+same `control_facts` immediate-child fold as `HAS_EXIT` and `HAS_STATEMENT`. Tail-position children concatenate bounded
 segments of pooled callee candidates; a `LetRec` matches the candidates of
 each function against its binding. Candidate cells survive node relocation,
 and the independent validator rebuilds the answer. The lowering reads this
@@ -1888,7 +1878,7 @@ Legacy differences from this design, all "read" unless marked:
 
 | Difference | Where | Consequence |
 | --- | --- | --- |
-| A conditional in a function compiled as a loop is lowered by row R6, otherwise by row R5 | 3.6 | Q3 resolved: unit returns must exit the loop |
+| A conditional in a function compiled as a loop is lowered by row R6, otherwise by row R5 | 3.6 | Q3 resolved: a unit return is kept in both |
 | The function is lowered twice when the pre-check says yes and nothing triggers | C:4027 | cost only, and the label counter (4.5) |
 
 The J1 rule (C.3) inlines a function at a final `return f(...)` after
@@ -2459,7 +2449,7 @@ reuse. `Var` is an operation of both levels and carries neither L flag.
 
 | Legacy walk | Asked by | Fact |
 | --- | --- | --- |
-| `lam_analysis::no_side_effects` | `lambda_is_trivial_unit_undefined` (C:3550), the predicates of K14 | `PURE` (B.4) |
+| `lam_analysis::no_side_effects` | the predicates of K14 | `PURE` (B.4) |
 | `has_exit_code(handler, in table)`, `has_exit_code(handler, any)`, `lambda_has_exit` (C:7524) | flattening (4.1 step 1), the cheap form's test, `break` in a return continuation (3.9 step 4, 4.1) | L flag `HAS_EXIT`: the subtree contains an `Exit` that is not under a `Fun`. Clear answers at once. Set: for "any" it is the answer; for "in table" the handler is walked, pruned by the flag |
 | `function_has_self_tailcall` (C:6772) | 5.1 | none needed: `triggered` |
 | `lambda_contains_statement_value_form` (C:5016) | 3.6 row R5 step 1 | L flag `HAS_STATEMENT`: the subtree contains, not under a `Fun`, a switch, catch, exit, try, loop, assignment, `Break` or `Continue`. `probe` does not answer it: a branch that is not free can still lower to effects followed by one return |
@@ -2504,7 +2494,6 @@ reuse. `Var` is an operation of both levels and carries neither L flag.
 | label numbers (4.5) | five integers per output that has labels; one prefix sum per group | linear in the labels and conditionals of a group that has labels |
 | `realize` | each node of a `Free` once | a `Free` is realized once |
 | a conditional (3.6) | constant, plus the statements of a branch that becomes a list (copied once) or is discarded; a branch kept as the statements after a guard is not read | each statement is written once and copied to a list once. Measured at 10,000 nested conditionals whose innermost branch needs a statement: 20,001 copies in **V** and **A**, 10,000 in **R** |
-| row R5 step 0 | one `TRIVIAL_UNIT` flag read per branch | maintained with `HAS_EXIT` and `HAS_STATEMENT` by `Bir::control_facts` during construction/import and repair; independently checked by `Bir::validate` |
 | row R5 step 1 | the expression statements that lead each branch, stopping at the first other statement | a statement leads the branch of one conditional: an enclosing branch starts with a guard or with other statements, unless a test in between is a boolean literal (rule 0 keeps its branch without a guard) |
 | `S.if_` | `norm::js3_simplify_if` takes two list-pool handles; shared rules 0 to 6 also accept statement-stack run handles so retained tails stay in place | consumed statements and shells, plus structural comparisons and J expression rules; no per-branch vectors |
 
@@ -3732,7 +3721,7 @@ Each with the experiment that settles it; resolved rows retain their measured re
 | --- | --- | --- |
 | Q1 | **Measured by S3.5: never.** A counter at the two entries of `with_static_handler` stayed at zero over the runtime library, Belt, `tests/tests` (736 modules) and a 3,735-module application. The legacy path remains until the legacy lowering is deleted; the new lowering has no counterpart (4.1). Original question: is the handler substitution of row K15 (`resolve_static_raise` (C:6113), `compile_hoisted_static_raise_chain_return_tail` (C:3932)) ever executed? By reading it needs a catch whose body has no exit to its label, which `simplify_exits` removes | count its successful returns in a `Check` build over the three in-repository corpora and the application; zero closes the row |
 | Q2 | **Resolved and implemented:** symbolic scheduling matches 512 generated shapes; real-switch conditional probes consume discarded labels, including self-tail-call branches (4.5) | OCaml/Rust parity: `tests/tests/src/lowering_conditional_loop.res` and its `.mjs`; corrected switch-context entry and value-probe order. Reference: `compiler/core/lam_compile.ml:793,1636-1644,2086-2118` |
-| Q3 (resolved) | Yes: `(if c unit unit)` in a unit-returning function. R5 drops the pure test and emits no statements; R6 emits `return;`, which exits the enclosing loop. Both rules are required. | `tail_conditional_oracle_tests::q3_unit_conditional_distinguishes_return_rows` compares the same raw Lambda under both legacy rows; `lower::tail::tests::q3_unit_branch_must_return_from_the_loop` compares the enclosing recursive function with the new lowering. 192 generated loop-conditional shapes compare new and legacy J in five continuations and both probe modes. |
+| Q3 (resolved) | No, for `(if c unit unit)`: R5 dropped the test and the return, which was wrong before another switch case. Both rows return. | `tail_conditional_oracle_tests::a_conditional_of_units_returns` for both legacy rows, `r5_unit_branches_end_in_a_return` and `q3_unit_branch_must_return_from_the_loop` for the new lowering, and the parity fixture `unit_conditional_returns.res`. 192 generated loop-conditional shapes compare new and legacy J in five continuations and both probe modes. |
 | Q4 | Is a `LetRec` reachable in the continuations where the legacy code lowers its body as a value (K2, K4, K5, K7; 3.4)? | count in a `Check` build; if reachable, compile one such unit with OCaml |
 | Q5 | **Resolved:** the self call after nested `let rec` is a loop jump; the enclosing `Tail_with_name` return label survives the nested bindings (5.1) | OCaml/Rust parity: `tests/tests/src/lowering_nested_rec.res` and its `.mjs`, with and without capture; corrected the precheck and tail-loop body lowering. Reference: `compiler/core/lam_compile.ml:525-568,1745-1752,2046-2057` |
 | Q6 | Does the cross-module inline attempt in the lowering (3.3) fire after the three inlining rounds? | count with cross-module inlining on, over a corpus built that way |

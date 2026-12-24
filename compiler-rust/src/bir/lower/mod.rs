@@ -99,21 +99,19 @@ pub struct Cx {
     pub switch_depth: u32,
     /// Visible loop-frame height.
     pub loops: LoopTop,
-    /// Enclosing function returns unit.
-    pub return_unit: bool,
     /// A conditional reads whether this output is free (1.5): a leaf stays
     /// deferred, also in the direct mode of invariant P1.
     pub probing: bool,
 }
 impl Cx {
     /// K10: C:1997 with_function_scope; no control state crosses a function.
+    /// Cost: O(1), five fields written.
     pub fn new(cont: Cont) -> Self {
         Self {
             cont,
             jumps: JumpTop(0),
             switch_depth: 0,
             loops: LoopTop(0),
-            return_unit: false,
             probing: false,
         }
     }
@@ -553,8 +551,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     evaluation: args::Evaluation<B::E, B::S>,
     object_scratch: record::Scratch<B::E>,
     primitive_steps: usize,
-    /// Let/Seq nodes read by row R5 step 0 of section 3.6.
-    spine_steps: usize,
     /// Reused by the J rules that push onto a vector.
     scratch: Vec<NodeId>,
     /// 4.1: the jump table, indexed by catch header; grown where a catch is
@@ -725,7 +721,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_locations: Vec::new(), location_work: Vec::new(), location_steps: 0,
             sequence_steps: 0,
             primitive_steps: 0,
-            spine_steps: 0,
             scratch: Vec::new(),
             jumps: Vec::new(),
             catch_table: Vec::new(),
@@ -1321,7 +1316,6 @@ mod tests {
             assert_eq!(cx.jumps, JumpTop(0));
             assert_eq!(cx.loops, LoopTop(0));
             assert_eq!(cx.switch_depth, 0);
-            assert!(!cx.return_unit);
             assert!(!cx.probing);
         }
     }
