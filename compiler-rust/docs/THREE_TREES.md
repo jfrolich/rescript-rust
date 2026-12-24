@@ -9023,7 +9023,13 @@ listed statement (`the_walk_costs_its_nodes_however_they_nest`). The descent of
 the seal (open question 1 of "T6 design"), over the 2,094 units of the corpus
 test: 35,614 steps for 22,539 expressions that are above a function literal, a
 chain or an element, 1.6 each, where at most 3 were allowed.
-INSTRUCTIONS
+Instructions of a clean build of `tests/tests` on one thread, debug build, by the
+processor's counter, the smallest of three: printing with this printer costs
+5,960 M more than with the legacy one, with the first emitter 5,741 M. A debug
+build reads the operands of every node a second time (`Builder::attach`), so this
+does not say whether the budget of "T6 design" (no more than before) holds. An
+optimized build has to: `scripts/compare_build_instructions.py` with
+`RESCRIPT_JS_PRINTER=oxc` set. The default path is not concerned.
 
 **Found for later slices.**
 
