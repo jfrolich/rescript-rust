@@ -878,7 +878,8 @@ it has an effect. `registered_modules` holds the modules in the order in which
 they were first asked for: by a pass that reads its exports, by the lowering of a
 member, by the first reference to an external module, or by `import`. The first
 entry decides whether the import is static (lam_compile_env.ml:51-160): `A.x`
-before `import(A.y)` keeps the static import, `A.x` after it does not. Such an
+before `import(A.y)` keeps the static import, `A.x` after it does not. The
+modules that only the source names come last (`Options::mentioned`). Such an
 import shadows no global, since only a module the program reads does
 (js_pass_external_shadow.ml:60-75).
 

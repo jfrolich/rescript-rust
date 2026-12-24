@@ -31,6 +31,14 @@ pub(crate) enum BranchCont<'r> {
     Effect,
 }
 
+/// The variable the branches of a switch assign, with its kind when the
+/// switch declares it.
+#[derive(Clone, Copy)]
+pub(crate) struct Assigned<'r> {
+    pub(crate) result: &'r Ident,
+    pub(crate) declaration: Option<LetKind>,
+}
+
 impl BranchCont<'_> {
     /// The same continuation for one more branch. O(1).
     pub(crate) fn reborrow(&mut self) -> BranchCont<'_> {
@@ -764,8 +772,7 @@ impl LambdaCompiler {
 
         prelude.extend(self.compile_named_string_switch_assignment(
             a,
-            &tmp,
-            Some(LetKind::Strict),
+            Assigned { result: &tmp, declaration: Some(LetKind::Strict) },
             scrut_compiled.expr,
             &borrowed_cases,
             default,
@@ -1003,13 +1010,13 @@ impl LambdaCompiler {
     pub(crate) fn compile_small_string_switch_assignment(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
-        declaration: Option<LetKind>,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
         complete: bool,
     ) -> Option<Block> {
+        let Assigned { result, declaration } = assigned;
         match cases {
             [] => Some(match (default, declaration) {
                 (Some(fallback), _) => self.compile_only_branch(a, declaration, result, fallback),
@@ -1146,12 +1153,12 @@ impl LambdaCompiler {
     fn compile_named_string_switch_assignment_general(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
-        declaration: Option<LetKind>,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
     ) -> Block {
+        let Assigned { result, declaration } = assigned;
         // compiler/core/lam_compile.ml:793: only actual JS switch arms
         // enter the switch context; small conditional dispatch does not.
         self.with_switch_depth(|this| {
@@ -1196,8 +1203,7 @@ impl LambdaCompiler {
     pub(crate) fn compile_named_string_switch_assignment(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
-        declaration: Option<LetKind>,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
@@ -1212,13 +1218,13 @@ impl LambdaCompiler {
         // hit the 1-case-Default S.if_ arm, where OCaml stays in the
         // switch arm and emits `switch { case "Pow": 1; default: -1 }`.
         match self.compile_small_string_switch_assignment(
-            a, result, declaration, test, cases, default, complete,
+            a, assigned, test, cases, default, complete,
         )
         {
             Some(block) => block,
             None => {
                 self.compile_named_string_switch_assignment_general(
-                    a, result, declaration, test, cases, default,
+                    a, assigned, test, cases, default,
                 )
             }
         }
@@ -1550,8 +1556,7 @@ impl LambdaCompiler {
         } else {
             self.compile_named_string_switch_assignment(
                 a,
-                result,
-                None,
+                Assigned { result, declaration: None },
                 scrut_expr,
                 &const_cases,
                 const_default,
@@ -1566,8 +1571,7 @@ impl LambdaCompiler {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);
             self.compile_named_string_switch_assignment(
                 a,
-                result,
-                None,
+                Assigned { result, declaration: None },
                 tag_expr,
                 &block_cases,
                 block_default,

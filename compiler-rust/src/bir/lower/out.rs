@@ -290,8 +290,9 @@ impl<B: JsStmt> StatementStack<B> {
     /// B:1565 unnest_block replaces the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
-    /// statement is such a slot (`only` gives it), and its statement is moved out of the hold. O(1): one write, two
-    /// for a hold. Panics on any other slot.
+    /// statement is such a slot (`only` gives it), and its statement is
+    /// moved out of the hold. O(1): one write, two for a hold. Panics on any
+    /// other slot.
     pub(super) fn take(&mut self, slot: u32) -> B::S {
         match self.slots[slot as usize].replace(Slot::Dead(1)) {
             Some(Slot::Statement(s)) => s,
