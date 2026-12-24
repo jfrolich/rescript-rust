@@ -11485,7 +11485,8 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    (typedecl.ml:1383-1428) runs until nothing changes; it ends because
    each round can only clear bits of a finite set of flags. The walks of
    well-foundedness end by OCaml's own `visited` sets. R5a-6 and R5a-7
-   write that argument beside their loops and bound nothing.
+   write that argument beside their loops and bound nothing. (As built,
+   R5a-6 has no parent sets: each node is entered once. 10.16.)
 8. **`globalize_used_variables` visits the used variables in the
    increasing order of their names' bytes, and skips one that does not
    unify.** (Where this decision says OCaml "skips", the new checker
@@ -11615,17 +11616,17 @@ annotation node (N).
 | 3 | `enter_type` each into `temp_env` (1526; 67-103): `Nonrec_gadt` at the constructor (75); a nonrecursive group enters nothing (78-81) | in step 2: a nonrecursive group's binders are bound in step 9, not here | | in 2 |
 | 4 | `id_slots`: the usage slots of a recursive group (1528-1548), made for every declaration before any is translated | R4's `arm` of each binder; a use of a type of the group while one of its declarations is translated is recorded for that declaration and marks nothing until the declaration is used (`Scopes::mark_type`; 10.13, decision 24) | binder, `GroupUse` | 1 D, 1 a use inside the group |
 | 5 | `transl_declaration` each, in order, under the declaration's warning scope (1549-1557). ITS OWN raise sites, in the order it runs: `Repeated_parameter` (`make_params`, 168, at the parameter's `ptyp_loc`); the kind: `Duplicate_constructor` (487-488, at `sdecl.ptype_loc`, before any constructor is translated), `Duplicate_label` inside one record (`transl_labels` 176, at the second label's NAME, before any field is translated; 683, at `sdecl.ptype_loc`, after spreads are expanded, so behind `RecordSpread`); the manifest; `Inconsistent_constraint` (757-763, at the constraint's location); `end_def`; `Recursive_abbrev` through `Ctype.cyclic_abbrev` (773-778, at `sdecl.ptype_loc`) | `Decls::translate`: parameters (R5a-3), the members (R5a-4 labels, R5a-5 constructors, each with its duplicate test inside ONE declaration, a dense mark by `Name`), the manifest (R5a-3), the constraints (R5a-8; declined before), then `Decls::cyclic_abbrev` (R5a-3) | `DeclRow`, `MemberRow`, nodes | 1 D + 2 M + N + the chain of 5a |
-| 5a | `cyclic_abbrev env id ty` (ctype.ml:4259-4274): from the manifest, while the node is a constructor: true if its path is the declaration's own identifier, or the node is on the PATH so far (`List.memq ty seen`, 4267: a list pushed on the way down of one chain that never branches, so no entry is ever popped before the answer), else go on with `expand_abbrev_opt env ty` (`Cannot_expand`: false; `Unify`: true). It sees a cycle of ONE member only, directly or through finished abbreviations (`type rec t = id<t>`): another member's expansion is its stub's variable, so a cycle of two or more is step 13's (10.11, item 1) | `Decls::cyclic_abbrev`, for a recursive group: the same chain; not called for a group that is not recursive, whose manifests name finished types only (10.13, decision 26); the path is a mark by node in `Decls::cycle_marks` with a generation (a chain that never branches makes "on the path" and "marked" the same set). Not `Checker::marks`: `expand_once` under it can run `Checker::lower`, which holds a generation of `marks` | nodes | 1 a link of the chain; OCaml's `memq` makes it quadratic in the chain, the mark linear |
+| 5a | `cyclic_abbrev env id ty` (ctype.ml:4259-4274): from the manifest, while the node is a constructor: true if its path is the declaration's own identifier, or the node is on the PATH so far (`List.memq ty seen`, 4267: a list pushed on the way down of one chain that never branches, so no entry is ever popped before the answer), else go on with `expand_abbrev_opt env ty` (`Cannot_expand`: false; `Unify`: true). It sees a cycle of ONE member only, directly or through finished abbreviations (`type rec t = id<t>`): another member's expansion is its stub's variable, so a cycle of two or more is step 13's (10.11, item 1) | `Decls::cyclic_abbrev`, for a recursive group: the same chain; not called for a group that is not recursive, whose manifests name finished types only (10.13, decision 26); the path is a mark by node (`Decls::marks`) (a chain that never branches makes "on the path" and "marked" the same set). Not `Checker::marks`: `expand_once` under it can run `Checker::lower`, which holds a generation of `marks` | nodes | 1 a link of the chain; OCaml's `memq` makes it quadratic in the chain, the mark linear |
 | 6 | `inline_types` gathered (1558-1571); `expand_dummy_constructor_args` (1572-1574) | declined (`InlineRecord`, `VariantSpread`) | | 0 |
 | 7 | `current_slot := None`; `check_duplicates` (1575-1577; 1441-1470): raises NOTHING. It prints warning 30 (`Duplicate_definitions`, 1451, 1463) at the SECOND member's location when two declarations of the group share a constructor or a label name | `Decls::duplicates`: over the group's members, a dense table by `Name` of the declaration that first had the name (one for constructors, one for labels); a second meeting pushes a `DeclWarning` row. It returns nothing. See "Warnings and a later decline" below | `MemberRow` | 2 M (the second empties the table: 10.14, decision 35) |
 | 8 | `Variant_layout.resolve_shapes ~env` (1580) | nothing: a declaration's shape is what its own attribute states, else `Unstated` (variant_layout.ml:62-80), and a declaration with an attribute declines (10.15, decision 41) | | 0 |
 | 9 | `newenv`: `Env.add_type ~check:true` each, folded from the right (1582-1586) | the group's binders bound (nonrecursive); the rows of step 2 stand for the declarations (before step 11 a row holds the declaration's own nodes: 10.13, decision 23). The fold is from the RIGHT, so of a group that is not recursive the LAST declaration's unused warning is reported first | binder | 1 D |
 | 10 | `update_type` each, recursive only (1588-1593; 105-119): for a stub that has a manifest variable `ty`, unify `newconstr path (a new variable a parameter)` with `ty`, in `newenv`. It does NOT unify the stub's variable with the declaration's manifest | `Decls::close_stubs`: per stub with a variable, one constructor node of the declaration's type index over new variables at the current level, unified with the stub's variable (corrected in the second turn). OCaml's `newenv` holds the declarations BEFORE they are generalized; so does the table (10.13, decision 23), and `Type_clash` is reachable | stubs | 2 D + arity |
 | 11 | `end_def`; `generalize_decl` each (1595-1596; 794-799) | `end_def`; `generalize` of parameters, member types, manifest; then `Decls::install` captures the templates | all | N |
-| 12 | `check_well_founded_manifest` each (1601-1606) | R5a-6 | nodes | N |
-| 13 | `check_well_founded_decl` each (1611-1616); raises `Recursive_abbrev`, `Cycle_in_def` (942-943) | R5a-6 | nodes | N |
-| 14 | `check_abbrev_recursion` each (1617); raises `Parameters_differ` | R5a-6 | nodes | N |
-| 15 | `closed_type_decl` each, raising `Unbound_type_var` at `sdecl.ptype_loc` (1619-1625) | R5a-6 | nodes | N |
+| 12 | `check_well_founded_manifest` each (1601-1606) | `Decls::check_recursion`, one walk for steps 12, 13 and 15 (10.16, decision 43): a node met below itself, then the uses inside the group in the order of their expansions | `Checks` | 2 N, 1 a use |
+| 13 | `check_well_founded_decl` each (1611-1616); raises `Recursive_abbrev`, `Cycle_in_def` (942-943) | in step 12: what 12 refuses, 13 refuses | `Checks` | in 12 |
+| 14 | `check_abbrev_recursion` each (1617); raises `Parameters_differ`, and `Constraint_failed` (1046), which step 18 finds too | `Decls::same_parameters`, only for a group with a use that an expansion drops (10.16, decision 46) | `Checks` | 1 a use, 1 an argument, 6 a parameter |
+| 15 | `closed_type_decl` each, raising `Unbound_type_var` at `sdecl.ptype_loc` (1619-1625) | in step 12: a variable that no parameter holds | nodes | in 12 |
 | 16 | variant layouts: `check_tag_field_conflicts`, `layout_from_type_variant`, `complete_layout` (1628-1649); can raise `Ast_untagged_variants.Error` | nothing: the plain layout is the constructors' names and which have arguments, and `check_invariant` cannot fail on it (10.15, decision 39); `@unboxed`, `@tag`, `@as` decline | | 0 |
 | 17 | `check_manifest_annotation` each (1650-1653; 355-360, `Ast_untagged_variants.Error`) | nothing in R5a: it reads attributes that decline | | 0 |
 | 18 | `check_constraints` each (1654); raises `Unavailable_type_constructor` (817), `Constraint_failed` (819) | R5a-8 | nodes | N |
@@ -11817,7 +11818,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
   | R5a-3 | `Shapes` | `type tN Trec..`, `params [..] arity=N Public`, `manifest ..`, `abstract` | as written by the second turn: compared only for a class built to be refused in the steps of R5a-3 (`generate_one_member_cycle`, `generate_fault`: both must refuse); any other refusal of today's checker is counted as REFUSED LATER, R5a-6's or R5a-8's. A refusal of the NEW side is always compared (corrected as built: 10.11 item 1, 10.13 decision 27) |
   | R5a-4 | `Shapes` | the same and `record RecordRegular`, the `label ..` lines | the same |
   | R5a-5 | `Shapes` | the same and the `variant ..` line with its layout, the `constructor ..` and `args ..` lines | the same |
-  | R5a-6 | `WellFounded` | the same | every refusal: both must refuse |
+  | R5a-6 | `WellFounded` | the same | every refusal but `Constraint_failed`, which is R5a-8's and is counted as refused later by its message (`waits_for_constraints`) |
   | R5a-7 | `Properties` | the whole item text: `immediate=`, the representation word, `variance [..]` | every refusal |
   | R5a-8 | `Properties` | the whole item text, on groups with constraints (a generator class R5a-8's design turn adds) | every refusal |
 
@@ -11874,7 +11875,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-3 (built, 10.13) | A group entered, abstract types and abbreviations, parameters (`Repeated_parameter`), stubs and their closing (`Type_clash`), the uses inside a group, `cyclic_abbrev` (`Recursive_abbrev` at step 5), `generalize_decl`, `install`, `mark_group`, the predefined types whole, the per-unit reset | `decl.rs`, `walk/typetexp.rs`, `names.rs`, `scope.rs`, `expand.rs`, `unify.rs` | R5a-2a | generated groups at `Shapes` (10.6), a table of programs with OCaml's answers | a group, a chain, a head cycle and a chain of groups of 10,000; the chain and the cycle under an alias; 10,000 parameters | 600 planned |
 | R5a-4 (built, 10.14) | Records: label rows, schemes, `Duplicate_label` inside one record, warning 30 for labels (`Decls::duplicates`), the representation | `decl.rs`, `decl_oracle.rs` | R5a-3 | generated groups at `Shapes`. End state: of the seeds 0 to 1,999 of `generate` at least 590 judged (322 before the slice, and 271 have a record and no variant), and, because only 15 of those have an abbreviation and a record that name each other (9 accepted), a generator class of that shape with at least 200 units judged and 100 accepted by both; the counts asserted and printed | 10,000 fields; 10,000 parameters and fields; 10,000 fields with a binder; a group of 10,000 records with one label, and with a label each | 400 planned |
 | R5a-5 (built, 10.15) | Variants: constructor rows, schemes, `Duplicate_constructor` inside one variant, warning 30 for constructors, the plain layout, the members of the predefined variants | `decl.rs`, `decl_oracle.rs` | R5a-3 | generated groups at `Shapes`. End state: all 1,407 of the seeds 0 to 1,999 of `generate` that have a variant judged once R5a-4 is built too (`not_built` is 0), at least 110 of them with an abbreviation and a record or variant that name each other and at least 75 of those accepted by both (114 and 78 by today's checker); the counts asserted and printed | 10,000 constant constructors, constructors with an argument, parameters and constructors, arguments of one constructor; a group of 10,000 variants with one constructor name, and with one each | 450 planned |
-| R5a-6 | Well-foundedness, recursion, closed declarations | `decl.rs` | R5a-5 | generated groups at `WellFounded` (cycles of 1, of 40, with parameters, through arrows) | a chain of 10,000 abbreviations | 550 |
+| R5a-6 (built, 10.16) | Well-foundedness, recursion, closed declarations | `decl_checks.rs`, `decl.rs` | R5a-5 | generated groups at `WellFounded`: every class before it, and two of rings of 1 to 40 members, kept and dropped | chains in both orders, rings, n rings of 2, members used twice, 10,000 uses, nesting, one long argument, parameters | 550 planned |
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints`, and a declaration without `PLAIN_PARAMS` from source (decision 5) | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
 | R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
@@ -13344,3 +13345,168 @@ scope over the types built here. GADT constructors, and a pattern on
 `Unknown`: R6c.
 Runtime attributes, spreads and inline records: R6e. The checks of a
 generalized group: R5a-6 to R5a-8.
+
+### 10.16 R5a-6 as built
+
+The numbers follow 10.15's. "OCaml" is a compiler built from the current
+`compiler/`, each program a file of its own. The code is
+`src/tc/decl_checks.rs`, called once a group after `install`.
+
+43. **When a cycle is refused.** Take the types of a declaration as they
+    stand after `generalize_decl`, and read below them: from a type to its
+    parts, and from a use of an abbreviation of the same group both to its
+    arguments, all of them, and to that abbreviation's manifest. A type that is
+    reached from itself is a cycle. There are two exceptions. A record, a
+    variant or an abstract type has no manifest, so nothing is read through
+    it, but its arguments are read (`type r<'a> = {x: int}` and
+    `type rec t = r<t>` is refused). And below a use of an abbreviation of an
+    EARLIER group stand only the arguments that its full expansion still has.
+    The others are read too, but as types of their own: with
+    `type g<'a> = int`, `type rec t = g<t>` is accepted and
+    `type rec t = g<u> and u = array<u>` is refused, for `u`. In one group
+    with `g` both are refused (`type rec g<'a> = int and t = g<t>`), because
+    there every argument counts.
+44. **One walk for steps 12, 13 and 15.** `Decls::visit` goes over the
+    declaration's own generic nodes with a stack of its own and a mark by
+    node: on the way, or done. It makes no copy and expands nothing. A use
+    of an abbreviation of the group becomes a row (`Checks::uses`), kept or
+    dropped, and `Decls::order_group` looks for a cycle of kept uses. What an
+    abbreviation's full expansion keeps (`Checks::kept`, a bool a
+    parameter), and which parameter it is, if it is one (`Checks::heads`),
+    is computed in the order of that walk, each after those it names, and
+    read by later groups. A variable that no parameter holds is
+    `Unbound_type_var`. Steps 12 and 13 are one because 13 reads every type
+    12 does.
+    *Why it refuses what OCaml refuses.* OCaml walks an instance, expands
+    each use and carries the set of types above (933-986). An instance has
+    the shape of its declaration, and the expansion of a use has the shape
+    of the manifest with the arguments put in; so a type is met below itself
+    exactly when a node is, or when a chain of uses comes back. The
+    arguments of a use inside the group are read before it is expanded, with
+    the types above them, and an error there is raised (`if to_check p then
+    may raise arg_exn`): all count. For any other constructor such an
+    error is dropped, the arguments are read again with nothing above them,
+    and the expansion is read with everything: what the expansion keeps is
+    below the use, what it drops is a type of its own.
+45. **A parameter that is no variable needs no rule.** The argument of
+    `type a<'p, 'q> = (array<'q> as 'p, ..)` at `'p` is kept when that node
+    occurs in the expansion, like any other, and dropped when it does not. The
+    variables inside `array<'q>` are parameters too, or the declaration is
+    not closed, and the use unified them with the parts of the argument when
+    it was made, so those parts are read as the argument of `'q`. The first
+    draft walked the parameter beside the argument; nothing it found was
+    new, and it is gone. A constraint that is written can hold a variable
+    that is no parameter: R5a-8 has to look at this again.
+46. **`Parameters_differ` is a labelling.** OCaml starts at each abbreviation
+    with parameters, follows the expansions inside the group, each
+    constructor once on a way (`prev_exp`), and wherever it meets the
+    abbreviation again compares the arguments with the parameters
+    (`Ctype.equal`, no renaming, 1020). After decision 44 a way back
+    has a dropped use, so a group without one is done. Otherwise the
+    declarations that reach each other are taken together (Tarjan's walk),
+    and `Decls::same_labels` gives each variable of each a position of the first
+    one's parameters: two variables of a declaration never the same, and the
+    argument of every use, expanded, the variable with the position of the
+    parameter it stands for.
+    *Why this is the same.* If the positions exist, a use maps a position to
+    itself, so every way back gives each parameter to itself. Conversely, let
+    every way back do that. A way that comes back through one declaration
+    several times is made of ways that do not, so any closed way does it. Let
+    `p` lead from the first declaration to B, and `q` back. `p` then `q`, and `q` then `p`,
+    change nothing, so `p` gives B's variables distinct variables of the
+    first, and any other way to B gives the same ones, the inverse of `q`'s:
+    those are the positions. A declaration without parameters, which OCaml
+    does not start from, has no position to give, and
+    `type rec t = g<u<int>> and u<'b> = g<t>` is refused from `u`.
+    An error stops the check, as in OCaml, at whichever use is met first.
+    OCaml's other error here, `Constraint_failed` (1046), is
+    `check_constraints`' too: R5a-8.
+47. **Marks.** `Decls::marks` hands out numbers that no walk has used, and a
+    table by node holds the last one a node got. `cyclic_abbrev` uses them
+    too. Nothing is cleared between declarations or on the way out of an error.
+48. **The oracle compares every refusal but one.** At `WellFounded` a unit
+    that today's checker refuses and the new one accepts is a difference,
+    unless today's message is that a constraint is not satisfied
+    (`refused_later`, R5a-8).
+
+**What the task's reading of OCaml said, checked.**
+
+| Claim | Found |
+|---|---|
+| `check_well_founded` keeps sets of parents, and reads a node again when they grow | yes; a chain of 200, 400 and 800 abbreviations takes 0.16, 0.65 and 4.8 seconds |
+| the arguments of a constructor outside the group are read again with no parents | yes, but only after an error below them (959-980) |
+| a `Unify` is swallowed (982-986) | yes; such a use fails `check_constraints`, or a cycle is found first |
+| `check_recursion` is slow where each member uses the next twice | exponential: 11, 12 and 13 members take 0.2, 1.2 and 3.8 seconds, 16 more than 10; `prev_exp` is a way, not a set of what was done. Only with parameters: without, the check returns at once |
+| a clash of a parameter there is `Constraint_failed` | yes (1036-1049) |
+| `Unbound_type_var` cannot be reached | it can: `type rec a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>`. The expansion of `b` was a variable when the alias was made, and step 10 leaves a new variable for `'r` in `a`. Step 15 is a real check: it refuses 589 of 2,500 units of `generate_abbreviations` |
+
+**Cost.** Per element at 1,000 and 10,000, the whole group with its
+translation, the same at both:
+
+| Shape | Steps |
+|---|---:|
+| a chain, the last first | 30 |
+| a chain with a parameter | 66 |
+| a ring of n dropped uses | 88 |
+| each member uses the next twice, kept / dropped | 89 / 115 |
+| one cycle of n | 62 |
+| n cycles of 2, dropped | 178 a pair |
+| a cycle of 2 after n - 1 others | 146 a pair |
+| n uses of one member, kept / dropped | 25 / 24 |
+| a type nested n deep, kept / dropped | 13 / 12 |
+| an arrow nested to the right / to the left | 19 |
+| n uses of itself that share one argument n deep | 43 |
+| n parameters | 32 |
+
+The last but one is why `Decls::position` writes its answer on the nodes it
+passed. No set, no allocation a node, no recursion.
+
+**Evidence.** Generated units against today's checker, no difference; the
+tests assert these numbers. `not_built` is 0.
+
+| Class | Seeds | Accepted by both | Refused by both | Refused later | Declined |
+|---|---:|---:|---:|---:|---:|
+| `generate_ring`, cycles of 1 to 40 | 2,500 | 1,226 | 1,274 | 0 | 0 |
+| `generate_hidden_ring`, recursion below a dropped argument | 2,500 | 2,152 | 348 | 0 | 0 |
+| `generate` | 2,000 | 1,642 | 358 | 0 | 0 |
+| `generate_abbreviations` | 2,000 | 881 | 1,113 | 6 | 0 |
+| `generate_records` | 800 | 428 | 288 | 33 | 51 |
+| `generate_mutual` | 500 | 170 | 261 | 36 | 33 |
+| `generate_variants` | 800 | 422 | 331 | 27 | 20 |
+| `generate_mutual_variants` | 500 | 160 | 295 | 34 | 11 |
+
+2,069 rings that pass a parameter on through an abbreviation that is its
+argument get the answer today's checker gives the same ring without it
+(1,395 accepted, 674 refused).
+
+OCaml, asked once. Of the units it refuses for a constraint, those accepted
+here are R5a-8's; there is no other unit on which the two differ.
+
+| Class | Units | Accepted by both | Refused by both | Refused by OCaml for a constraint | Declined |
+|---|---:|---:|---:|---:|---:|
+| rings, both classes, passed on through an abbreviation or not | 10,000 | 6,756 | 3,244 | 0 | 0 |
+| `generate` | 2,500 | 2,035 | 465 | 0 | 0 |
+| `generate_abbreviations` | 2,500 | 1,128 | 1,370 | 2 | 0 |
+| `generate_records` | 2,500 | 1,308 | 936 | 63 | 193 |
+| `generate_mutual` | 2,500 | 875 | 1,231 | 155 | 239 |
+| `generate_variants` | 2,500 | 1,287 | 1,094 | 76 | 43 |
+| `generate_mutual_variants` | 2,500 | 799 | 1,480 | 178 | 43 |
+| `generate_expansion` | 1,500 | 602 | 871 | 27 | 0 |
+
+5,000 more rings with any number of second uses gave the same answers,
+except for 16 on which OCaml did not answer in 10 seconds. The generator
+draws one second use in a ring of more than 4 for that reason. The 49
+programs of `r5a6_tests::PROGRAMS` have OCaml's verdict and its printed
+declarations.
+
+**Today's checker differs from OCaml** in one more way: it compares the
+arguments of a recursive use without expanding them. The smallest:
+`type g<'a> = int`, `type i<'a> = 'a` and `type rec t<'a> = g<t<i<'a>>>`, which OCaml
+accepts and it refuses. Four such programs are in
+`r5a6_tests::OLD_DIFFERS_FROM_OCAML`. R5c removes it.
+
+**Owed.** A constraint that is written, and with it a variable of a
+parameter that is no parameter (decision 45): R5a-8. A cycle through an
+object type or a polymorphic variant, which starts with nothing above it
+(`rec_ok`, 953-957): the slice that builds rows, R6b. `check_recursion` with
+a private abbreviation: R6f.
