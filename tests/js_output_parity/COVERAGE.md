@@ -55,6 +55,9 @@ cross-module optimization modes.
   `namespace_project_patterns/`, `config_output_patterns.res`.
 - File-level and nested directives:
   `control_module_patterns.res`, `tella_directive_import_patterns.res`.
+- Empty and nearly empty function bodies, with and without a directive, `async`
+  and `@this`, `while` on the integer 1, and the source map after them:
+  `function_body_patterns.res`, `function_body_source_map/`.
 
 ## FFI And Imports
 

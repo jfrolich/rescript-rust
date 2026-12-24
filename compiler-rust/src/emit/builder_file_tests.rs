@@ -559,7 +559,7 @@ impl<'a, 'r> Walk<'a, 'r> {
         let statement = match a.sk(s) {
             StmtKind::Block(list) => {
                 for s in a.stmts(list) {
-                    self.statement(*s, false, None)?;
+                    self.statement(*s, top, None)?;
                 }
                 return Ok(());
             }
@@ -645,7 +645,7 @@ impl<'a, 'r> Walk<'a, 'r> {
             }
             StmtKind::Debugger => self.b.debugger(),
             StmtKind::While(label, test, body) => {
-                let test = self.inner(1, |w| w.expr(test, 0))?;
+                let test = if crate::js_ir::printer::is_one(a, test) { self.b.boolean(true) } else { self.inner(1, |w| w.expr(test, 0))? };
                 let body = self.braces(body, 1)?;
                 let mut statement = self.b.while_(label.map(|_| LABEL), test, body);
                 self.label(label, &mut statement);
