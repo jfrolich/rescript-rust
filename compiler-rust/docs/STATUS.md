@@ -31,6 +31,9 @@ How to read it.
   slices of K.6 (C1 to C3) and five of the eleven world slices of J.4 (W1 to
   W4 whole or nearly, W5 in part). The old mechanisms J.2 lists as "gone" are
   still there in 10 of 13 rows.
+- **That decision was reversed after this audit.** CHECKER_REWRITE builds a
+  new checker beside today's (`src/tc`), and it checks no unit yet. Its
+  state by slice is in section 1.6.
 - **The backend's new structures exist beside the old ones and none is on the
   default path.** The new lowering handles 1,453 of 1,454 units of the three
   in-repository corpora completely in check mode; every build still runs the
@@ -202,6 +205,14 @@ $ git show --shortstat 99abad390 -- compiler-rust/src   # C2, #199
   (#180), P2 -0.83% (#132), C3 -0.39% (#186); W5 +0.36% with one worker and
   -1.86% with 8 workers (#208, and "W5 as built"). These were measured
   against different bases and are not added up here.
+
+### 1.6 The checker beside it (CHECKER_REWRITE)
+
+Added after the audit; the row is kept by the pull request that changes it.
+
+| Slice | End state in the document | Code today | Status | Pull requests |
+| --- | --- | --- | --- | --- |
+| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-4 to R5a-10 are not started | #430, #435, #436, #438, #444 |
 
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 

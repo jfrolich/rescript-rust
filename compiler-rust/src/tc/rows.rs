@@ -72,6 +72,63 @@ pub struct Extras {
     pub poly: PolyCopy,
 }
 
+impl Extras {
+    /// Forget the unit (`Checker::reset`): every row and every scratch pool,
+    /// O(1) a pool, no pool freed. The pattern names every field. `poly.call`
+    /// only grows: a stamp of an older call is none. (R5a-3)
+    pub(super) fn reset(&mut self) {
+        let Extras {
+            descriptors,
+            variants,
+            row_fields,
+            packages,
+            names: NameTexts { bytes, spans },
+            fields,
+            session,
+            holders,
+            row_scratch,
+            copying,
+            passive_variants,
+            rigid_variants,
+            open_polys,
+            univars,
+            poly:
+                PolyCopy {
+                    slots,
+                    edges,
+                    binders,
+                    delayed,
+                    fields: poly_fields,
+                    types,
+                    call: _,
+                    depth,
+                },
+        } = self;
+        descriptors.clear();
+        variants.clear();
+        row_fields.clear();
+        packages.clear();
+        bytes.clear();
+        spans.clear();
+        fields.clear();
+        session.clear();
+        holders.clear();
+        row_scratch.clear();
+        *copying = false;
+        *passive_variants = false;
+        *rigid_variants = false;
+        open_polys.clear();
+        *univars = 0;
+        slots.clear();
+        edges.clear();
+        binders.clear();
+        delayed.clear();
+        poly_fields.clear();
+        types.clear();
+        *depth = 0;
+    }
+}
+
 /// Names as text: one buffer and a span per name index. For a graph made
 /// from a segment these are the segment's `bytes` and `strings`.
 #[derive(Default)]
