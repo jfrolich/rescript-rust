@@ -7761,30 +7761,6 @@ fn expand_heads_unif(
     ))
 }
 
-/// OCaml `expand_head` in `unify`'s fully expanded comparison: that of
-/// [`expand_head`] while no instance can be expanded (one load and one
-/// branch), otherwise the traced one, which refuses an ambiguous GADT
-/// instance.
-#[inline]
-fn expand_head_in_unify(
-    ctx: &TypeContext,
-    env: &Env,
-    ty: TypeExprRef,
-) -> Result<TypeExprRef, HeadClash> {
-    let ty = ctx.repr(ty);
-    if !has_constructor_head(ctx, ty) {
-        return Ok(ty);
-    }
-    if expands_gadt_instances(ctx, env) {
-        return expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::General)
-            .map_err(|clash| clash.into_clash(ctx));
-    }
-    match expand_head_plain(ctx, env, ty, ExpandHeadMode::General) {
-        Ok(expanded) => Ok(expanded),
-        Err(clash) => Ok(clash.last_head()),
-    }
-}
-
 /// OCaml's `Unify [(ty, newvar2 level)]` for an ambiguous GADT instance
 /// `ty` (compiler/ml/ctype.ml:589, 1225). Cost: one fresh variable and a
 /// one-pair trace vector; only on the error path.
@@ -9416,9 +9392,7 @@ fn unify_types(
                 let (exp1, exp2) = expand_heads_unif(ctx, env, t1, t2)?;
                 return unify_after_expansion(ctx, state, t1, exp1, t2, exp2);
             }
-            if occur_check(ctx, state.env(), state.mode, var, ty).is_err() {
-                return Err(TypeError::Unify(vec![]));
-            }
+            occur_check(ctx, state.env(), state.mode, var, ty)?;
         }
         if let Some(env) = state.env()
             && !facts.is_some_and(|facts| facts.univar_free)
@@ -9933,12 +9907,12 @@ fn unify_types(
                     // An ambiguous GADT instance fails as in OCaml's
                     // `expand_head_unif` (ctype.ml:2291-2292).
                     let exp1 = if is_constr1 {
-                        expand_head_in_unify(ctx, env, t1)?
+                        expand_head_unif(ctx, env, t1)?
                     } else {
                         t1
                     };
                     let exp2 = if is_constr2 {
-                        expand_head_in_unify(ctx, env, t2)?
+                        expand_head_unif(ctx, env, t2)?
                     } else {
                         t2
                     };
@@ -12309,13 +12283,7 @@ pub(crate) fn equal_type_exprs_without_renaming(
     left: TypeExprRef,
     right: TypeExprRef,
 ) -> bool {
-    let mut type_pairs = EqtypeState {
-        pairs: HashSet::new(),
-        subst: Vec::new(),
-        rename: false,
-        univars: UnivarPairs::default(),
-    };
-    equal_type_exprs_without_renaming_rec(ctx, env, &mut type_pairs, left, right).is_ok()
+    equal(ctx, env, false, &[left], &[right])
 }
 
 /// `type_pairs`, `subst` and `rename` of OCaml `eqtype`
@@ -12328,7 +12296,12 @@ pub(crate) struct EqtypeState {
     univars: UnivarPairs,
 }
 
-/// `Ctype.equal env rename tyl1 tyl2` (ctype.ml:3161-3165).
+/// `Ctype.equal env rename tyl1 tyl2` (ctype.ml:3357-3372): whether two
+/// lists of types are the same, with `rename` up to one renaming of the
+/// variables of all of them. It leaves the types as they were: expanding a
+/// type whose parameter has a constraint unifies the parameter with the
+/// argument, which changes the argument (ctype.ml:3359-3363). Cost: one
+/// snapshot and the walk.
 pub(crate) fn equal(
     ctx: &TypeContext,
     env: &Env,
@@ -12336,13 +12309,21 @@ pub(crate) fn equal(
     left: &[TypeExprRef],
     right: &[TypeExprRef],
 ) -> bool {
+    if left.is_empty() && right.is_empty() {
+        return true;
+    }
     let mut state = EqtypeState {
         pairs: HashSet::new(),
         subst: Vec::new(),
         rename,
         univars: UnivarPairs::default(),
     };
-    equal_type_expr_lists_without_renaming(ctx, env, &mut state, left.into(), right.into()).is_ok()
+    let snapshot = ctx.snapshot_type_state();
+    let equal =
+        equal_type_expr_lists_without_renaming(ctx, env, &mut state, left.into(), right.into())
+            .is_ok();
+    ctx.restore_type_state(snapshot);
+    equal
 }
 
 /// The `Tvar _, Tvar _ when rename` case of `eqtype`: the renaming must stay
@@ -12661,7 +12642,7 @@ fn equal_rows_without_renaming(
 ) -> TypeResult<()> {
     // ctype.ml:3147-3150 `eqtype_row`: try expanding the right row's
     // `row_more` first (needed when called from Includecore.type_manifest).
-    let right_more = ctx.repr(expand_head_rigid(ctx, env, right.row_more));
+    let right_more = ctx.repr(expand_head_rigid(ctx, env, btype::row_more(ctx, right)));
     let expanded_right = match &*ctx.get_desc(right_more) {
         TypeDesc::Tvariant(row) => Some(*row),
         _ => None,
@@ -12796,12 +12777,14 @@ fn equal_object_fields_without_renaming(
     let same_row = left_rest == right_rest
         || type_pairs.pairs.contains(&(left_rest, right_rest))
         || (type_pairs.rename && type_pairs.subst.contains(&(left_rest, right_rest)));
-    if !same_row {
-        // ctype.ml:3114.
-        let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
-        if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
-            return equal_object_fields_without_renaming(ctx, env, type_pairs, left, *fields);
-        }
+    // The same row is taken as equal with its fields (ctype.ml:3278-3284).
+    if same_row {
+        return Ok(());
+    }
+    // ctype.ml:3287-3288.
+    let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
+    if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
+        return equal_object_fields_without_renaming(ctx, env, type_pairs, left, *fields);
     }
 
     let (pairs, missing_left, missing_right) = associate_fields(left_fields, right_fields);
