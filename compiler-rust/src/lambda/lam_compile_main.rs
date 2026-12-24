@@ -9,7 +9,7 @@ use ahash::{AHashMap, AHashSet};
 
 use crate::cmi::persistent_env::CmjExportArity;
 use crate::ident::Ident;
-use crate::lambda::arena::{Lam, LamArena, Node};
+use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
@@ -137,24 +137,67 @@ pub fn simplify_in_arena(
 /// group; the JS compiler here walks one term, so those groups become `let`s
 /// just outside the block, the first export's outermost.
 fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
+    let mut groups = Vec::new();
+    let last = toplevel_groups(a, &mut groups, lam);
+    let mut result = bind_exports(a, meta, last);
+    for group in groups.into_iter().rev() {
+        result = match group {
+            Group::Single(kind, id, value) => a.let_with(kind, id, value, result),
+            Group::Recursive(ids, values) => a.letrec_with(ids, values, result),
+            Group::Nop(first) => a.seq_raw(first, result),
+        };
+    }
+    result
+}
+
+/// A toplevel group (`Lam_group.t`).
+enum Group {
+    Single(LetKind, IdentId, Lam),
+    Recursive(IdentId, LamList),
+    Nop(Lam),
+}
+
+/// `Lam_coercion.flatten` (lam_coercion.ml:174-184): the bindings and
+/// sequences on the toplevel spine of `lam`, those in a bound value and in the
+/// head of a sequence too, appended to `groups`; gives what is left. One step
+/// per group; recursive only in the nesting of values and heads.
+fn toplevel_groups(a: &LamArena, groups: &mut Vec<Group>, mut lam: Lam) -> Lam {
+    loop {
+        match a.node(lam) {
+            Node::Let {
+                kind,
+                id,
+                value,
+                body,
+            } => {
+                let value = toplevel_groups(a, groups, value);
+                groups.push(Group::Single(kind, id, value));
+                lam = body;
+            }
+            Node::LetRec { ids, values, body } => {
+                groups.push(Group::Recursive(ids, values));
+                lam = body;
+            }
+            Node::Sequence(first, second) => {
+                let first = toplevel_groups(a, groups, first);
+                // `Lam_group.nop_cons` (lam_group.ml:36-39).
+                if !matches!(
+                    a.node(first),
+                    Node::Var(_) | Node::Const(_) | Node::Function { .. }
+                ) {
+                    groups.push(Group::Nop(first));
+                }
+                lam = second;
+            }
+            _ => return lam,
+        }
+    }
+}
+
+/// `Lam_coercion.handle_exports` on the trailing module-export block `lam`.
+/// O(exports); any other term is given back.
+fn bind_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
     match a.node(lam) {
-        Node::Let {
-            kind,
-            id,
-            value,
-            body,
-        } => {
-            let body = handle_exports(a, meta, body);
-            a.let_with(kind, id, value, body)
-        }
-        Node::LetRec { ids, values, body } => {
-            let body = handle_exports(a, meta, body);
-            a.letrec_with(ids, values, body)
-        }
-        Node::Sequence(first, second) => {
-            let second = handle_exports(a, meta, second);
-            a.seq_raw(first, second)
-        }
         Node::Prim { args, info }
             if matches!(
                 a.prim_payload(info).primitive,
