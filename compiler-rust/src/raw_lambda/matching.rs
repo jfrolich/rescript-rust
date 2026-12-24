@@ -2994,34 +2994,49 @@ fn apply_catch_delayed<B: RawLambdaBuilder>(
 // as_exit_call: a jump to a static exit, with its arguments
 // ============================================================================
 
+/// What a jump under its alias bindings is to the handler of one exit.
+#[derive(Debug, PartialEq)]
+enum ExitCall {
+    /// It jumps to the handler, with these arguments.
+    ToHandler(Vec<RawLambda>),
+    /// It jumps to another exit.
+    Elsewhere,
+}
+
 /// The static raise `lam` is under its alias bindings, or `None`. The
-/// bindings are dropped with `lam`, so they are substituted into the
-/// arguments, which keep their locations (matching.ml:2553 `as_exit_call`;
-/// a `make_key` has none). Cost: one step per binding, plus the size of the
-/// bound values and the arguments when there is a binding.
-fn as_exit_call<B: RawLambdaBuilder>(b: &B, mut lam: RawLambda) -> Option<(i32, Vec<RawLambda>)> {
-    let mut env = crate::fast_hash::AHashMap::default();
-    loop {
-        match b.node(lam) {
-            Node::StaticRaise { label, args } => {
-                let args = b.list(args);
-                let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
-                return Some((label, args));
-            }
+/// bindings are dropped with `lam`, so for the handler of `exit` they are
+/// substituted into the arguments, which keep their locations
+/// (matching.ml:2553 `as_exit_call`; a `make_key` has none). Cost: one step
+/// per binding, plus, for that handler and with a binding, the size of the
+/// bound values and the arguments as they stand: a substituted term is
+/// shared, not walked again.
+fn as_exit_call<B: RawLambdaBuilder>(b: &B, lam: RawLambda, exit: i32) -> Option<ExitCall> {
+    let mut end = lam;
+    let args = loop {
+        match b.node(end) {
+            Node::StaticRaise { label, args } if label == exit => break b.list(args),
+            Node::StaticRaise { .. } => return Some(ExitCall::Elsewhere),
             Node::Let {
                 kind: LetKind::Alias,
-                id,
-                value,
                 body,
-            } => {
-                let id = b.get().ident(id);
-                let value = b.subst_terms(&env, value);
-                env.insert(id, value);
-                lam = body;
-            }
+                ..
+            } => end = body,
             _ => return None,
         }
+    };
+    let mut env = crate::fast_hash::AHashMap::default();
+    let mut lam = lam;
+    while let Node::Let {
+        id, value, body, ..
+    } = b.node(lam)
+    {
+        let id = b.get().ident(id);
+        let value = b.subst_terms(&env, value);
+        env.insert(id, value);
+        lam = body;
     }
+    let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
+    Some(ExitCall::ToHandler(args))
 }
 
 // ============================================================================
@@ -4050,6 +4065,9 @@ struct Split<'p, 'a, B: RawLambdaBuilder> {
     argo: &'a Option<Ident>,
     args: &'a MatchArgs,
     next_raise: &'a mut i32,
+    /// An or-pattern names the whole value, which no variable is bound to
+    /// (`argo`): the result is of no use (`split_precompile`).
+    cannot_flatten: bool,
 }
 
 impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
@@ -4065,9 +4083,6 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
             pa,
             arena,
             args,
-    /// An or-pattern names the whole value, which no variable is bound to
-    /// (`argo`): the result is of no use (`split_precompile`).
-    cannot_flatten: bool,
             ..
         } = *self;
         let cls = simplify_cases(ctx_ref, pa, arena, args, cls);
@@ -4547,6 +4562,7 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                                 argo: &argo,
                                 args: &arg_tail,
                                 next_raise: &mut *self.next_raise,
+                                cannot_flatten: false,
                             }
                             .split_or(var_cls, var_def);
 
@@ -4562,7 +4578,6 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                                     }),
                                     top_default: rebuild_default(pa, &nexts, def),
                                 };
-                                cannot_flatten: false,
                                 let rnexts = rebuild_nexts(&av, nexts, k);
                                 (rfirst, rnexts)
                             }
@@ -4747,6 +4762,11 @@ pub fn split_precompile<'p, B: RawLambdaBuilder>(
         argo,
         args: &pm.args,
         next_raise,
+        cannot_flatten: false,
+    };
+    let (info, nexts) = split.split_or(pm.cases.clone(), pm.default.clone());
+    if split.cannot_flatten {
+        return Err(CannotFlatten);
     }
     Ok((info.me, nexts))
 }
@@ -4761,11 +4781,6 @@ fn rev_deque_to_vec<T>(v: VecDeque<T>) -> Vec<T> {
 }
 
 // ============================================================================
-        cannot_flatten: false,
-    };
-    let (info, nexts) = split.split_or(pm.cases.clone(), pm.default.clone());
-    if split.cannot_flatten {
-        return Err(CannotFlatten);
 // Layer 5: General divide functions (lines 1094-1131)
 // ============================================================================
 
@@ -8079,8 +8094,8 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                 match compile_fun(ctx_i, pm) {
                     Ok((handler_i, total_i)) => {
                         add_raised_exits(&*b.get(), raised, handler_i);
-                        match as_exit_call(b, r) {
-                            Some((j, args)) if j == *i => {
+                        match as_exit_call(b, r, *i) {
+                            Some(ExitCall::ToHandler(args)) => {
                                 let body = vars
                                     .iter()
                                     .zip(args.iter())
@@ -8097,10 +8112,9 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                                     rem,
                                 )
                             }
-                            Some((_, args)) => {
-                                // matching.ml:2597: `r` jumps elsewhere, so
-                                // the handler is skipped.
-                                drop(args);
+                            // matching.ml:2597: `r` jumps elsewhere, so
+                            // the handler is skipped.
+                            Some(ExitCall::Elsewhere) => {
                                 do_rec(cx, compile_fun, raised, (r, total_r), ctx, rem)
                             }
                             None => do_rec(
@@ -8511,6 +8525,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
                 argo: &argo,
                 args: &new_args,
                 next_raise: next_raise_count,
+                cannot_flatten: false,
             }
             .split_or(cases, default);
             let first_match = info.me;
@@ -8525,7 +8540,6 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
 
             let (lam, total) =
                 comp_match_handlers(cx, &mut comp_fn, partial, ctx, &newarg, &first_match, &rem)?;
-                cannot_flatten: false,
             // matching.ml:2800-2808: a mutable field or array element is read
             // once into `v` here. The code that the exits jump to reads it
             // again and may see another value, as a guard may have changed
@@ -9726,6 +9740,75 @@ mod tests {
                 right: Vec::new(),
             })
             .collect()
+    }
+
+    /// `alias x0 = arg; alias x1 = f(x0); ...; raise 7 (x_n)`, with a located
+    /// `f`, and its bindings.
+    fn aliased_raise(b: &RawArena, n: i32) -> super::RawLambda {
+        use super::*;
+        let ids: Vec<Ident> = (0..=n)
+            .map(|i| Ident::new("x", 100 + i, crate::ident::IdentFlags::NONE))
+            .collect();
+        let raise = b.static_raise(7, &[b.var(ids[n as usize])]);
+        (0..=n as usize).rev().fold(raise, |body, i| {
+            let read = b.var(if i == 0 {
+                Ident::new("arg", 1, crate::ident::IdentFlags::NONE)
+            } else {
+                ids[i - 1]
+            });
+            let value = b.prim(
+                crate::raw_lambda::Primitive::Pnot,
+                &[read],
+                crate::lambda::LamLoc::NONE,
+            );
+            b.let_(LetKind::Alias, ids[i], value, body)
+        })
+    }
+
+    #[test]
+    fn an_exit_call_is_seen_through_its_aliases() {
+        use super::*;
+        let b = &RawArena::new();
+        // Another handler's jump: nothing is built.
+        let raise = aliased_raise(b, 2);
+        let before = b.get().node_count();
+        assert_eq!(as_exit_call(b, raise, 8), Some(ExitCall::Elsewhere));
+        assert_eq!(b.get().node_count(), before);
+        // This handler's: `not (not (not arg))`, no alias left.
+        let Some(ExitCall::ToHandler(args)) = as_exit_call(b, raise, 7) else {
+            panic!("a jump to the handler")
+        };
+        let [mut arg] = args[..] else {
+            panic!("one argument")
+        };
+        for _ in 0..3 {
+            let Node::Prim { args, .. } = b.node(arg) else {
+                panic!("a bound value")
+            };
+            arg = b.list(args)[0];
+        }
+        assert_eq!(b.as_var(arg).unwrap().name(), "arg");
+        // A strict binding is no alias, and a value is no jump.
+        let x = Ident::create_local("x");
+        let strict = b.let_(LetKind::Strict, x, b.unit(), raise);
+        assert_eq!(as_exit_call(b, strict, 7), None);
+        assert_eq!(as_exit_call(b, b.unit(), 7), None);
+    }
+
+    /// Each binding is walked once: what an earlier one was replaced by is
+    /// shared, not walked again.
+    #[test]
+    fn an_exit_call_costs_the_same_per_alias() {
+        use super::*;
+        let made = [1_000, 10_000].map(|n| {
+            let b = &RawArena::new();
+            let raise = aliased_raise(b, n);
+            let before = b.get().node_count();
+            as_exit_call(b, raise, 7).expect("a jump");
+            b.get().node_count() - before
+        });
+        // One value rebuilt per alias, but for the first, which reads none.
+        assert_eq!(made, [1_000, 10_000]);
     }
 
     fn keys(jumps: &super::Jumps<'_>) -> Vec<(i32, usize)> {
