@@ -535,7 +535,7 @@ jobs:
           : > "$log"
           for project in "$RESCRIPT_RUNTIME" "$root/tests/tests"; do
             if ! (cd "$project" && "$rescript" clean . && "$rescript" -vv build .) >> "$log" 2>&1; then
-              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' "$log" | tail -n 100
+              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' -e 'tc-checked ' "$log" | tail -n 100
               echo "::error::The RESCRIPT_CHECKER=both build of $project failed"
               exit 1
             fi
