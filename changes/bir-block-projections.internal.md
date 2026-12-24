@@ -1,0 +1,1 @@
+- Replace the reads of blocks and mark the dead declarations in the new backend lowering, so check mode runs one pass of the backend in use on its output instead of two.

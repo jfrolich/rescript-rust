@@ -89,7 +89,8 @@ pub(crate) struct ScopeRow {
     pub(crate) free_start: u32,
     /// The row of the function around the literal.
     pub(crate) parent: u32,
-    /// `CLOSED`, `FIRST_READ`.
+    /// `CLOSED`, `FIRST_READ`, `MERGED`; from `SOURCE_SHIFT` on the row the
+    /// function was copied from plus one, zero for none.
     pub(crate) flags: u32,
 }
 impl ScopeRow {
@@ -103,6 +104,7 @@ impl ScopeRow {
     /// The function was spliced: its statements stand in the function of
     /// `parent`, and what is bound in it is bound there.
     pub(crate) const MERGED: u32 = 4;
+    const SOURCE_SHIFT: u32 = 4;
     /// `Site::row` of a reference that goes where the replay opens its list:
     /// it is read in no function.
     pub(crate) const GONE: u32 = u32::MAX;
@@ -208,6 +210,21 @@ impl Log {
         self.steps += 1;
     }
 
+    /// The function `copy` was copied from `source`, or from what that one
+    /// was copied from. Nothing for a function without a row. Cost: O(1).
+    pub(crate) fn set_source(&mut self, copy: FuncId, source: FuncId) {
+        let (Some(copy), Some(source)) = (self.scope(copy), self.scope(source)) else { return };
+        let source = self.source(source.0) + 1;
+        assert!(source < 1 << (32 - ScopeRow::SOURCE_SHIFT), "scope row capacity");
+        self.rows[copy.0 as usize].flags |= source << ScopeRow::SOURCE_SHIFT;
+    }
+
+    /// The row the function of `row` was copied from, itself when it is no
+    /// copy. Cost: O(1).
+    pub(crate) fn source(&self, row: u32) -> u32 {
+        (self.rows[row as usize].flags >> ScopeRow::SOURCE_SHIFT).checked_sub(1).unwrap_or(row)
+    }
+
     /// The literal `enter_copy` entered last is done. Cost: O(1).
     pub(crate) fn leave_copy(&mut self) {
         self.open.pop().expect("a copied literal is open");
@@ -235,6 +252,15 @@ impl Log {
         ScopeId(self.homes[var.index()])
     }
 
+    /// `resolve` of a home `settle` has read. Cost: O(1): that call left the
+    /// path at one step.
+    fn standing(&self, mut home: u32) -> usize {
+        while self.rows[home as usize].flags & ScopeRow::MERGED != 0 {
+            home = self.rows[home as usize].parent;
+        }
+        home as usize
+    }
+
     /// Give `var` the home `home`. O(1).
     pub(crate) fn set_home(&mut self, var: VarId, home: ScopeId) {
         self.homes[var.index()] = home.0;
@@ -254,7 +280,7 @@ impl Log {
     /// The row of the function the statements of `row` stand in. Shortens
     /// the path over the spliced functions, so all calls together cost one
     /// step per row besides O(1) each.
-    fn resolve(&mut self, row: u32) -> u32 {
+    pub(crate) fn resolve(&mut self, row: u32) -> u32 {
         let merged = |log: &Self, at: u32| log.rows.get(at as usize).is_some_and(|row| row.flags & ScopeRow::MERGED != 0);
         let mut last = row;
         while merged(self, last) {
@@ -695,6 +721,9 @@ pub(crate) struct Scratch<B: JsStmt> {
     /// literal the names enter, the header with `UNNAMED` of one walked
     /// for the external-shadow decision alone.
     literals: Vec<u32>,
+    /// Per row of the log whether the names entered its function: not that
+    /// of a function in a declaration that is not printed.
+    entered: Vec<bool>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
@@ -708,6 +737,7 @@ impl<B: JsStmt> Default for Scratch<B> {
             held: Vec::new(),
             staged: Vec::new(),
             literals: Vec::new(),
+            entered: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
         }
@@ -805,8 +835,8 @@ pub(crate) struct Replayed {
     /// Statements taken out of a list and staged for its rebuild: what
     /// "moves equal statements" counts.
     pub(crate) moves: usize,
-    /// Variables with a live reference, a stamp and no name at the end: a
-    /// use the pass would have named.
+    /// Variables with a live reference, a stamp and no name at the end,
+    /// bound in a function that is printed: a use the pass would have named.
     pub(crate) unnamed_references: usize,
 }
 impl Replayed {
@@ -926,6 +956,9 @@ pub(crate) fn replay<B: JsStmt>(
     if want != 0 {
         js.reserve_below(bir);
     }
+    scratch.entered.clear();
+    scratch.entered.resize(log.rows.len(), false);
+    scratch.entered[ScopeId::PROGRAM.0 as usize] = true;
     let mut replay = Replay {
         js: &mut *js,
         bir: &mut *bir,
@@ -957,13 +990,18 @@ pub(crate) fn replay<B: JsStmt>(
     }
     // A use names nothing here: a variable that is referenced and has no
     // name is one the pass would have named at the use, unless it is a
-    // parameter of a function the printer eta-reduces, which no side names.
+    // parameter of a function the printer eta-reduces, or bound in a function
+    // that is not printed: no side names these.
     let mut unnamed = 0;
     {
         let scope = replay.bir.js_scope.as_ref().expect("lowering scope");
         for var in 0..variables {
             let referenced = scope.uses.get(var).is_some_and(|uses| uses.remaining > 0);
-            if referenced && replay.printed.names[var].is_none() && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0) {
+            if referenced
+                && replay.printed.names[var].is_none()
+                && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0)
+                && replay.scratch.entered[log.standing(scope.names.homes[var])]
+            {
                 unnamed += 1;
             }
         }
@@ -1031,7 +1069,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
         self.open(list, changed, ScopeId::NONE.0);
         if self.globals.active {
-            self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+            self.globals.enter_list(&mut *self.js, self.bir, self.plan, list);
         }
         while let Some(&frame) = self.scratch.frames.last() {
             let len = self.js.len(self.bir, frame.list);
@@ -1148,7 +1186,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                         self.globals.enter(var);
                     }
                     if !matches!(kind, Kind::Block | Kind::Switch) {
-                        self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+                        self.globals.enter_list(&mut *self.js, self.bir, self.plan, list);
                     }
                 }
                 return;
@@ -1163,7 +1201,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
     }
 
-    /// Reach `statement`, taken out of its list: name its binders, then
+    /// Reach `statement`, taken out of its list: write its status when it is
+    /// a declaration (`project::status`), name its binders, then
     /// find its function literals (`JsStmt::below`) and open them and its
     /// lists, or stage it when it has none. A literal is kept by the row
     /// its header has in the log, when that row is closed: a literal
@@ -1172,6 +1211,10 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// and one per literal found, one push.
     fn statement(&mut self, mut statement: B::S) {
         let kind = self.js.stmt_kind(self.bir, &statement);
+        if matches!(kind, Kind::Declare | Kind::Rest) {
+            let status = super::project::status(&*self.js, self.bir, self.plan, &statement);
+            self.js.set_status(self.bir, &mut statement, status);
+        }
         let quiet = self.quiet != 0;
         match kind {
             // Below a literal the names do not enter nothing is named; a
@@ -1199,10 +1242,12 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                     }
                 }
             },
+            // A dead rest is the function that makes it, whose names are its
+            // own.
+            Kind::Rest if self.declaration(&statement) == Declaration::Effect => {}
             // The fields before the variable (naming.rs `stmt`,
             // `walk::rest_declaration`).
             Kind::Rest => {
-                debug_assert_eq!(self.declaration(&statement), Declaration::Binding, "a rest has an effect and a dead one is no declaration");
                 let info = self.js.rest_info(self.bir, &statement);
                 let &crate::bir::JsPayload::Rest(fields) = self.bir.javascript(info) else { unreachable!("the information of a rest is its fields") };
                 for at in 0..fields.len as usize {
@@ -1296,9 +1341,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// How the printer writes the declaration `statement`
     /// (`walk::prints_declaration`, from the status the declaration
     /// carries): not at all when it is dead and pure, as its value alone
-    /// when it is dead and has an effect, else with its binder. The
-    /// lowering writes every declaration as used; the decisions that mark
-    /// one dead are applied before the replay from T4g on. Cost: O(1), one
+    /// when it is dead and has an effect, else with its binder. The replay
+    /// wrote the status when it reached the declaration (`project::status`).
+    /// Cost: O(1), one
     /// read of the node's status bits.
     fn declaration(&self, statement: &B::S) -> Declaration {
         use crate::js_ir::op::UsedStats;
@@ -1349,6 +1394,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// `Tables::add` per parameter and for the binder, `Tables::enter`, one
     /// push.
     fn literal(&mut self, row: u32) -> bool {
+        self.scratch.entered[row as usize] = true;
         let info = self.log.rows[row as usize];
         let header = info.function;
         let held = self.scratch.held.last().expect("a held statement");
@@ -1442,7 +1488,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let param = self.bir.function_parameter(header, i);
             self.globals.enter(param);
         }
-        self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+        self.globals.enter_list(&mut *self.js, self.bir, self.plan, list);
     }
 
     /// The declarations of every case of the held `switch`, entered
@@ -1458,7 +1504,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let held = self.scratch.held.last_mut().expect("a held switch");
             let list = self.js.body(self.bir, &mut held.statement, case);
             let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
-            self.globals.enter_list(&mut *self.js, self.bir, self.idents, list);
+            self.globals.enter_list(&mut *self.js, self.bir, self.plan, list);
             let held = self.scratch.held.last_mut().expect("a held switch");
             if changed {
                 self.js.set_body_adopting(self.bir, &mut held.statement, case, list);
@@ -1684,8 +1730,11 @@ mod tests {
             let values: Vec<NodeId> = vars.iter().map(|&var| self.b.new_node(View::Var { var }, 0)).collect();
             self.b.new_node(View::JArray { values: &values }, 0)
         }
-        /// `let var = value`, used, as the lowering writes a declaration.
+        /// `let var = value`, used, as the lowering writes a declaration:
+        /// one use is counted that is no reference in the unit, so that the
+        /// replay does not find it dead.
         fn declare(&mut self, var: VarId, value: NodeId) -> NodeId {
+            self.b.js_scope.as_mut().unwrap().uses[var.index()].remaining += 1;
             crate::bir::j::declare(&mut self.b, LetKind::Strict, var, value)
         }
         fn ret(&mut self, value: NodeId) -> NodeId {
@@ -1819,6 +1868,7 @@ mod tests {
                 if flatten {
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(js);
                     js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default());
+                    js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(js, &Default::default(), false);
                 }
                 let text = crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false);
                 let js = crate::lambda::lam_compile::LambdaCompiler::new().bir_passes_oracle(js);
@@ -1828,7 +1878,10 @@ mod tests {
             let expected = print(&imported, true);
             let Imported { arena: mut b, idents, .. } = imported;
             let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[] };
+            let mut idents = idents;
             let (mut plan, sealed) = splice(&mut b, root);
+            let mut next_order = idents.len() as u32 + 1;
+            crate::bir::lower::project::project(&mut Rows::default(), &mut b, &mut plan, crate::bir::lower::rest::Fresh { idents: &mut idents, next_order: &mut next_order });
             settle(&Rows::default(), &mut b, &idents);
             let replayed = super::replay(&mut Rows::default(), &mut b, &mut Rows::stmt_from_node(root), &idents, &program, (&mut Tables::default(), &mut Scratch::default(), &mut plan), &mut Printed::default());
             b.validate(Some(root)).expect("the sealed tree is whole");
@@ -2012,23 +2065,29 @@ mod tests {
     fn the_replay_names_nothing_of_a_declaration_the_printer_omits() {
         // `let dead = () => { let v = [] }` with the status dead and pure
         // is not printed: neither its binder nor anything in its function
-        // is named. With the status dead and impure it prints as its
-        // value: the function is entered, its binder is not named. The
+        // is named. As `let dead = [f(), () => ..]` it is dead and impure and
+        // prints as its value: the function is entered, its binder is not named. The
         // declaration after it is `v` in the first case (the function was
         // not entered, and its `v` would not leak anyway) and both sides
         // agree on every name.
         use crate::js_ir::op::UsedStats;
         for status in [UsedStats::DeadPure, UsedStats::DeadNonPure] {
             let mut u = Unit::new();
-            let (dead, inner, later) = (u.local("dead"), u.local("v"), u.local("v"));
+            let (dead, inner, later, f) = (u.local("dead"), u.local("v"), u.local("v"), u.local("f"));
+            let declare_f = u.declare_read(f, &[]);
             let header = u.header(None, 0);
             open(&mut u.b);
             let declare_inner = u.declare_read(inner, &[]);
             let (function, _) = u.function(header, &[declare_inner]);
-            let aux = LetKind::Strict as u16 | ((status as u16) << 2);
-            let declare_dead = u.b.new_node(View::SDecl { var: dead, value: Some(function) }, aux);
+            let value = if status == UsedStats::DeadPure {
+                function
+            } else {
+                let call = u.call(f);
+                u.b.new_node(View::JArray { values: &[call, function] }, 0)
+            };
+            let declare_dead = u.b.new_node(View::SDecl { var: dead, value: Some(value) }, LetKind::Strict as u16);
             let declare_later = u.declare_read(later, &[]);
-            let (names, _) = u.agrees(&[declare_dead, declare_later], &[], &[], &[]);
+            let (names, _) = u.agrees(&[declare_f, declare_dead, declare_later], &[], &[], &[]);
             assert_eq!(name(&names, dead), None);
             assert_eq!(name(&names, inner), (status == UsedStats::DeadNonPure).then_some("v"));
             assert_eq!(name(&names, later), Some("v"));

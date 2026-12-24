@@ -117,13 +117,15 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 modules: vec![],
                 side_effect: None,
             };
-            // The lowering seals and splices its lists and writes its
-            // rests, so the legacy program is compared after its flatten,
-            // tail-call and record-rest passes.
+            // The lowering seals and splices its lists, writes its rests,
+            // replaces the reads of its blocks and marks its dead
+            // declarations, so the legacy program is compared after its
+            // passes for all of these.
             let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
             let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&arena, root);
             let expected = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(expected, &assignable);
             let expected = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(expected);
+            let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(expected, &assignable, false);
             for preserve in [false, true] {
             let print = |p: &JsDepsProgram| {
                 crate::js_ir::print_deps_program_with_directives_and_options(
@@ -1095,7 +1097,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     assert!(legacy.contains("  return () => {\n    ext();\n    return 1;\n  };\n"), "{legacy}");
     // The splice takes the use of `y`; its declaration stays (P5 makes it
     // the statement `ext()`), and the text is the legacy one.
-    assert_eq!(new_text(build, None, &[2, 5, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+    assert_eq!(new_text(build, None, &[2, 6]).0, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -1551,7 +1553,7 @@ fn a_pure_branch_the_flatten_rules_drop_takes_an_occurrence() {
     let (stats, rows) = step_a(build);
     assert_eq!(rows, vec![("x".to_string(), UsedStats::DeadNonPure, false, 0)]);
     agrees(&stats);
-    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3]));
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 4, 5]));
 }
 
 #[test]
@@ -1721,14 +1723,8 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 /// exported `run`: lowered, then the legacy passes `order` names (as
 /// `legacy_text`), printed. Pass 2 writes the references the lowering marked
 /// as `globalThis.name` (`bridge_j::qualify`), first as the gate does; the
-/// lowering has done passes 1, 3 and 4.
+/// lowering has done passes 1, 3, 4 and 5.
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
-    new_text_assigning(build, resolver, order, &Default::default())
-}
-
-/// `new_text` with `assignable` given to P3 and P5, as check mode gives the
-/// new side the backend in use's set (`finish_spliced_output`).
-fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> (String, usize) {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let exported = Ident::new("run", 900, IdentFlags::NONE);
@@ -1752,16 +1748,15 @@ fn new_text_assigning(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&cr
         bridge_j::qualify(&mut program, &qualified);
     }
     let program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
-    (new_passes(program, order, assignable), qualified.len())
+    (new_passes(program, order), qualified.len())
 }
 
 /// The text of `program` after the passes `order` check mode still runs on
 /// the new side; 2 stands for the shadowed globals the caller qualified.
-fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+fn new_passes(mut program: JsDepsProgram, order: &[u8]) -> String {
     for pass in order {
         program = match pass {
             2 => program,
-            5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             6 => crate::lambda::js_shake::apply_js_shake_pass(program),
             _ => unreachable!("pass number"),
         };
@@ -1774,8 +1769,8 @@ fn new_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHas
 /// and after all passes. Returns the final text and the number of
 /// references the lowering marked.
 fn shadow_rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usize) {
-    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 2]));
-    let (text, marked) = new_text(build, None, &[2, 5, 6]);
+    assert_eq!(new_text(build, None, &[2]).0, legacy_text(build, &[1, 3, 4, 5, 2]));
+    let (text, marked) = new_text(build, None, &[2, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     (text, marked)
 }
@@ -1808,7 +1803,7 @@ fn a_parameter_the_splice_replaces_shadows_no_global() {
         let inner = a.let_(LetKind::Strict, g, function, applied);
         a.function_(1, &[arg], inner, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, None, &[2, 5, 6]);
+    let (text, marked) = new_text(build, None, &[2, 6]);
     assert_eq!(text, "\n\n\nfunction run(a) {\n  return ext(a, location);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
     assert_eq!(marked, 0);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
@@ -1969,7 +1964,7 @@ fn an_imported_module_shadows_the_global_of_its_name_everywhere() {
         let body = ext_call(a, &[field, global]);
         a.function_(0, &[], body, Default::default(), LamLoc::NONE)
     };
-    let (text, marked) = new_text(build, Some(&resolver), &[2, 5, 6]);
+    let (text, marked) = new_text(build, Some(&resolver), &[2, 6]);
     assert_eq!(marked, 1);
     assert!(text.contains("return ext(Other.run, globalThis.Other);"), "{text}");
 }
@@ -1999,7 +1994,7 @@ fn a_module_whose_only_reference_the_flatten_rules_drop_does_not_shadow_the_glob
         let body = a.seq_raw(ignored, result);
         a.function_(1, &[c], body, Default::default(), LamLoc::NONE)
     };
-    let (new, marked) = new_text(build, Some(&resolver), &[2, 5, 6]);
+    let (new, marked) = new_text(build, Some(&resolver), &[2, 6]);
     assert_eq!(marked, 0);
     assert_eq!(new, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     assert_eq!(new, "\n\n\nfunction run(c) {\n  if (!c) {\n    ext();\n  }\n  return ext(Other);\n}\n\nexport {\n  run,\n}\n/* No side effect */\n");
@@ -2624,7 +2619,7 @@ fn the_naming_log_agrees_on_a_closure_dropped_before_the_function_around_it_clos
 /// backend in use, which runs P2 after P5 (`finish_spliced_output`:
 /// P1, P3, P4, P5, P2, P6). Returns the text.
 fn shadow_after_substitution(build: impl Fn(&mut LamArena) -> Lam + Copy) -> String {
-    let (text, _) = new_text(build, None, &[2, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     text
 }
@@ -2691,7 +2686,7 @@ fn an_assigned_element_the_substitution_pass_binds_shadows_the_global() {
         a.function_(0, &[], variable, Default::default(), LamLoc::NONE)
     };
     let assignable = std::iter::once(x).collect();
-    let (text, _) = new_text_assigning(build, None, &[2, 5, 6], &assignable);
+    let (text, _) = new_text(build, None, &[2, 6]);
     assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     assert!(text.contains("  let t_0 = x;\n"), "{text}");
     assert!(text.contains("ext(t_0, globalThis.t_0)"), "{text}");
@@ -2940,7 +2935,9 @@ fn block_declarations(a: &mut LamArena, count: usize, global: &str) -> Lam {
     use crate::lambda::{LamLoc, TagInfo};
     let mut body = a.const_(C::Int { i: 0, comment: None });
     for i in 0..count {
-        let t = Ident::new("t", 1_000 + i as i32, IdentFlags::NONE);
+        // Names of more than eight bytes at any count: the buffer they are
+        // spelled in then grows as often.
+        let t = Ident::new("tuple", 1_000 + i as i32, IdentFlags::NONE);
         let (element, second) = (ext_call(a, &[]), a.const_(C::String("b".into())));
         let block = a.prim_raw(Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &[element, second], LamLoc::NONE);
         let target = a.var(t);
@@ -2959,7 +2956,7 @@ fn ten_thousand_block_declarations_are_decided_in_linear_steps() {
     // qualified, and each declaration costs the same steps (its
     // statement read where the list is entered, its two elements, the
     // binding entered and left, the nodes the descent reads).
-    assert_eq!(shadow_steps_are_linear(|a, count| block_declarations(a, count, "t_0")), 10_000);
+    assert_eq!(shadow_steps_are_linear(|a, count| block_declarations(a, count, "tuple_0")), 10_000);
 }
 
 /// `let location = ext(); ext(<global global>); ...; return ext(location, location)`.
@@ -2986,7 +2983,7 @@ fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_an
     // 10,000 as at 1,000.
     use crate::lambda::LamLoc;
     type Shape = fn(&mut LamArena, usize, &str) -> Lam;
-    let shapes: [(Shape, &str); 2] = [(references_under_one_declaration, "location"), (block_declarations, "t_0")];
+    let shapes: [(Shape, &str); 2] = [(references_under_one_declaration, "location"), (block_declarations, "tuple_0")];
     let allocations = |build: Shape, count: usize, global: &str, qualified: usize| {
         let mut a = LamArena::new();
         let body = build(&mut a, count, global);
@@ -3099,6 +3096,8 @@ fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
 mod splice_tests;
 #[path = "rest_tests.rs"]
 mod rest_tests;
+#[path = "project_tests.rs"]
+mod project_tests;
 
 /// js_exp_make.ml:530 `array_index`: the element of an array literal without
 /// effect replaces the read as it is built, so the addition sees a literal.

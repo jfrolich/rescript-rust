@@ -45,9 +45,16 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let var = VarId(first + i as u32);
                 let mode = self.recursive_mode(source, var, first, count as u32);
                 if functions { self.register_tail_function(source, var); }
+                if mode == Mode::Declare && matches!(self.source.view(source), View::Prim { primitive, .. }
+                    if matches!(self.arena.primitive(primitive).primitive, Primitive::Pmakeblock(..))) {
+                    self.arena.js_scope.as_mut().expect("lowering scope").recursive_block(var);
+                }
                 self.rec_members.push(Member { source, var, code: None, placeholder: None,
                     end: 0, finished: Finished::False, mode });
             }
+        }
+        if let Some(last) = self.rec_members.last() {
+            self.arena.js_scope.as_mut().expect("lowering scope").recursive_starts(last.var);
         }
         Ok(Group { node, base, start: self.statements.mark() })
     }
@@ -172,6 +179,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let list = self.statements.take_list(&mut self.js, &mut self.arena, span);
         self.rec_members[member].code = Some(list);
         self.rec_members[member].finished = out.finished;
+        let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+        if index + 1 < count {
+            scope.recursive_starts(self.rec_members[member - 1].var);
+        } else {
+            for i in group.base as usize..group.base as usize + count {
+                scope.recursive_ends(self.rec_members[i].var);
+            }
+        }
         if index + 1 == count {
             let mut finished = Finished::False;
             for i in group.base as usize..group.base as usize + count {
