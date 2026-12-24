@@ -1584,9 +1584,8 @@ pub(crate) mod statements {
         assert_eq!(b.alias_at(id(&alias)), None);
     }
 
-    /// A leaf constructor leaves the operand stack alone: operands pushed
-    /// before leaves are made are the arguments of the call, in order.
-    /// (`Js::release` has no body on the builder until T6e.)
+    /// A leaf constructor and a release leave the operand stack alone:
+    /// operands pushed before are the arguments of the call, in order.
     #[test]
     fn a_leaf_leaves_the_operand_stack_alone() {
         let allocator = Allocator::default();
@@ -1603,7 +1602,8 @@ pub(crate) mod statements {
         b.boolean(false);
         b.string("s", 0);
         b.int(1);
-        b.number(&float).unwrap();
+        let dead = b.number(&float).unwrap();
+        assert_eq!(b.release(dead, |_| panic!("a number holds nothing")), 1);
         let second = b.reference(2, 0);
         b.push(second);
         let call = b.call(callee, mark, 0, false);
