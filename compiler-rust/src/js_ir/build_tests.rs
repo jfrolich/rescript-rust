@@ -435,6 +435,37 @@ fn test_if_statement_merges_matching_assignments_into_a_conditional_assignment()
     expect_dump!(dump::stmt(&j, stmt), "Exp(Eq(result, Cond(cond, 1, 2)))");
 }
 
+/// js_stmt_make.ml:277-306 merges assignments to one local variable only.
+#[test]
+fn if_keeps_assignments_to_a_field_or_an_item_in_their_branches() {
+    let mut j = JsArena::new();
+    let object = Ident::create_local("o");
+    let field = j.str("f");
+    let targets: [fn(Expr, StrId, &mut JsArena) -> ExprKind; 2] = [
+        |object, field, _| ExprKind::StaticIndex(object, field, FieldPos::NONE),
+        |object, _, j| {
+            let index = JE::number(Number::int(0), j);
+            ExprKind::ArrayIndex(object, index)
+        },
+    ];
+    for target in targets {
+        let [then_, else_] = [1, 2].map(|value| {
+            let object = JE::var(object, &mut j);
+            let kind = target(object, field, &mut j);
+            let target = j.expr(kind);
+            let value = JE::number(Number::int(value), &mut j);
+            let assign = JE::bin(BinOp::Eq, target, value, &mut j);
+            JS::exp(assign, &mut j)
+        });
+        let test = JE::var(Ident::create_local("cond"), &mut j);
+        let stmt = JS::if_(test, &[then_], &[else_], &mut j);
+        let StmtKind::Exp(value) = j.sk(stmt) else {
+            panic!("an expression statement");
+        };
+        assert!(matches!(j.ek(value), ExprKind::Cond(..)), "{}", dump::stmt(&j, stmt));
+    }
+}
+
 #[test]
 fn test_statement_exp_drops_trivial_literals_like_ocaml() {
     let mut j = JsArena::new();

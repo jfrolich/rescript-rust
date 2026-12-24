@@ -2279,7 +2279,7 @@ limit: the bound is the smaller tree's node count plus compared literal bytes.
 | | | 4: each branch is exactly one `return` | `return cond(test, a, b)` |  |
 | | | 5: else is exactly one `return` | one block: `if (!test) return b;` followed by then |  |
 | | | 6: then ends in `return`, `throw`, `continue` or `break` | one block: `if (test) then` followed by else |  |
-| | | 7: each branch is exactly one assignment, to the same target (`same_assignment_target` (B:1522)) | `target = cond(test, a, b)` |  |
+| | | 7: each branch is exactly one assignment, to the same local variable (`same_assigned_variable`; `js_stmt_make.ml:277-306`) | `target = cond(test, a, b)` |  |
 | | | 8: each branch is exactly one expression statement | the statement `cond(test, a, b)` |  |
 | | | 9: then is exactly `if (c2) t2 else e2`, and `e2` equals else, or `t2` (not empty) equals else | `if_(test && c2, t2, e2)`; `if_(test && !c2, e2, t2)` |  |
 | | | 10: else is exactly `if (c2) t2 else e2`, and then (not empty) equals `t2`, or equals `e2` | `if_(test \|\| c2, then, e2)`; `if_(test \|\| !c2, then, t2)` |  |
