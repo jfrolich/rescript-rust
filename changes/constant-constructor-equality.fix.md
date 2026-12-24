@@ -1,0 +1,1 @@
+- Decide an equality of two constant constructors, `A == B`, at compile time again.

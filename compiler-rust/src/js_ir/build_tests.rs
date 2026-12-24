@@ -246,17 +246,21 @@ fn test_strict_eq_optional_blocks_compares_inner_values() {
     expect_dump!(dump::expr(&j, expr), "true");
 }
 
+/// js_exp_make.ml:785 `bin` keeps two string literals; `string_equal` (:1505)
+/// compares them.
 #[test]
-fn test_strict_eq_simple_string_literals_fold_false() {
+fn only_string_equal_folds_string_literals() {
     let mut j = JsArena::new();
-    let expr = JE::bin(
-        BinOp::EqEqEq,
-        JE::string("A", &mut j),
-        JE::string("B", &mut j),
-        &mut j,
-    );
+    let two = |j: &mut JsArena, right: &str| (JE::string("A", j), JE::string(right, j));
+    let (l, r) = two(&mut j, "B");
+    let kept = JE::bin(BinOp::EqEqEq, l, r, &mut j);
+    let different = JE::string_equal(l, r, &mut j);
+    let (l, r) = two(&mut j, "A");
+    let same = JE::string_equal(l, r, &mut j);
 
-    expect_dump!(dump::expr(&j, expr), "false");
+    assert!(matches!(j.ek(kept), ExprKind::Bin(BinOp::EqEqEq, ..)));
+    expect_dump!(dump::expr(&j, different), "false");
+    expect_dump!(dump::expr(&j, same), "true");
 }
 
 #[test]
@@ -1519,51 +1523,16 @@ fn test_cond_merges_nested_alternate_to_keep_only_boolean_typeof_guard() {
     );
 }
 
+/// js_exp_make.ml:785 `bin` keeps an order of two integers; `int_comp` (:1521)
+/// folds it, here `compile_int_comparison`.
 #[test]
-fn test_bin_folds_relational_int_comparisons_as_signed() {
+fn bin_keeps_an_order_of_two_integers() {
     let mut j = JsArena::new();
-    let gt = JE::bin(
-        BinOp::Gt,
-        JE::number(Number::int(-299), &mut j),
-        JE::number(Number::int(99), &mut j),
-        &mut j,
-    );
-    let lt = JE::bin(
-        BinOp::Lt,
-        JE::number(Number::int(-311), &mut j),
-        JE::number(Number::int(85), &mut j),
-        &mut j,
-    );
-    let ge = JE::bin(
-        BinOp::Ge,
-        JE::number(Number::int(304), &mut j),
-        JE::number(Number::int(1), &mut j),
-        &mut j,
-    );
-
-    // OCaml gives the opposite: it reads the left constant as unsigned
-    // (js_exp_make.ml:1524), left from a range test it no longer writes.
-    expect_dump!(dump::expr(&j, gt), "false");
-    expect_dump!(dump::expr(&j, lt), "true");
-    expect_dump!(dump::expr(&j, ge), "true");
-}
-
-#[test]
-fn test_cond_folds_after_relational_int_comparison() {
-    let mut j = JsArena::new();
-    let expr = JE::cond(
-        JE::bin(
-            BinOp::Gt,
-            JE::number(Number::int(-299), &mut j),
-            JE::number(Number::int(99), &mut j),
-            &mut j,
-        ),
-        JE::string("then branch", &mut j),
-        JE::string("else branch", &mut j),
-        &mut j,
-    );
-
-    expect_dump!(dump::expr(&j, expr), "\"else branch\"");
+    for op in [BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge] {
+        let (l, r) = (JE::number(Number::int(-299), &mut j), JE::number(Number::int(99), &mut j));
+        let kept = JE::bin(op, l, r, &mut j);
+        assert!(matches!(j.ek(kept), ExprKind::Bin(kind, left, right) if (kind, left, right) == (op, l, r)));
+    }
 }
 
 #[test]

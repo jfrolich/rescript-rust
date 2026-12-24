@@ -548,12 +548,17 @@ pub(crate) fn value_shape(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> Value
             return decl.type_shape.clone();
         }
         // `Ctype.try_expand_once_opt`.
-        match crate::types::ctype::expand_abbrev_opt_once(ctx, env, t_repr) {
-            Some(expanded) => {
+        match crate::types::ctype::expand_abbrev_opt_once(
+            ctx,
+            env,
+            t_repr,
+            crate::types::ctype::Clash::Undo,
+        ) {
+            Ok(Some(expanded)) => {
                 t = expanded;
                 fuel -= 1;
             }
-            None => return ValueShape::Unstated,
+            Ok(None) | Err(_) => return ValueShape::Unstated,
         }
     }
 }

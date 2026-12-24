@@ -196,9 +196,10 @@ impl<'a> Builder<'a> {
             program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
         }
         let mark = self.hole();
-        // A debug build prints a variable without a name as a hole of none.
+        // A variable without a name is printed as a hole of none: the naming pass
+        // and the seal decide apart what is printed, and this finds them at odds.
         let unnamed = format!("{mark}$");
-        let mut scoping = Self::scoping(names.map(|name| if cfg!(debug_assertions) && name.is_empty() { &unnamed } else { name }));
+        let mut scoping = Self::scoping(names.map(|name| if name.is_empty() { &unnamed } else { name }));
         for (index, raw) in self.raws.iter().enumerate().filter(|(_, raw)| raw.own.is_none()) {
             self.text.clear();
             write!(self.text, "{mark}{index}$").expect("writing a String cannot fail");
@@ -209,7 +210,7 @@ impl<'a> Builder<'a> {
         seen.resize(self.raws.len(), false);
         // A piece that is not seen was dropped with what it stood in.
         let file = write(&program, scoping, text, tail, source_map, |code, text| {
-            debug_assert!(!code.contains(&unnamed), "a variable without a name is printed");
+            assert!(!code.contains(&unnamed), "a variable without a name is printed");
             raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit)
         });
         self.seen = seen;

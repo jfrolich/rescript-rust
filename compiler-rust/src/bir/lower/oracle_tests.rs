@@ -3222,7 +3222,6 @@ fn an_assigned_item_of_an_array_literal_is_not_read() {
 #[test]
 fn a_comparison_of_a_negative_constant_is_signed() {
     use crate::js_ir::arena::ExprKind;
-    use crate::js_ir::{BinOp, arena::JsArena, build::exp as E};
     use crate::lambda::lam_primitive::Primitive;
     use crate::lambda::{Comparison, LamLoc};
     for (comparison, left, right, expected) in [
@@ -3242,13 +3241,6 @@ fn a_comparison_of_a_negative_constant_is_signed() {
         let mut compiler = LambdaCompiler::new();
         let value = compiler.compile_expr(&mut a, root).expr;
         assert!(matches!(compiler.j.ek(value), ExprKind::Bool(value) if value == expected));
-    }
-    // The rule of a plain binary operation.
-    for (op, expected) in [(BinOp::Lt, true), (BinOp::Le, true), (BinOp::Gt, false), (BinOp::Ge, false)] {
-        let mut j = JsArena::new();
-        let (left, right) = (E::int(-1, &mut j), E::int(1, &mut j));
-        let value = E::bin(op, left, right, &mut j);
-        assert!(matches!(j.ek(value), ExprKind::Bool(value) if value == expected));
     }
 }
 
