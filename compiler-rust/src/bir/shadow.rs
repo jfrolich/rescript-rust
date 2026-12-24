@@ -904,7 +904,8 @@ mod tests {
     /// value: its last `throw` then ends the branch, which needs no `else`.
     #[test]
     fn an_unused_value_before_a_guard_does_not_hide_its_end() {
-        let source = "exception A\nlet f = (g, p, q) => {\n\
+        let source = "external throw: exn => 'a = \"%raise\"\n\
+            exception A\nlet f = (g, p, q) => {\n\
             if p {g(1); if q {throw(A)} else {g(2); throw(A)}} else {g(3)}\n\
             g(4)}";
         for backend in [BackendMode::Legacy, BackendMode::Check] {
@@ -912,7 +913,7 @@ mod tests {
             let output =
                 crate::driver::compile_source_to_js_with_options(source, "Guard.res", &options)
                     .unwrap();
-            assert!(output.contains("  g(3);\n  return g(4);") && !output.contains("else"), "{output}");
+            assert!(output.contains("\n  g(3);\n  g(4);\n") && !output.contains("else"), "{output}");
         }
     }
 
