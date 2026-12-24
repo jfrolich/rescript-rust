@@ -22,7 +22,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 break true;
             }
             match self.js.kind(&self.arena, root) {
-                Kind::Dot => root = self.js.operand(&self.arena, root, 0),
+                // A field. The tag of a block (js_analyzer.ml:378) is held.
+                Kind::Dot if self.js.aux(&self.arena, root) == 0 => {
+                    root = self.js.operand(&self.arena, root, 0)
+                }
                 Kind::Qualified
                 | Kind::Bool
                 | Kind::Str
@@ -924,6 +927,28 @@ mod tests {
                 );
                 oracle_tests::compare(a, root);
             }
+        }
+    }
+
+    /// js_analyzer.ml:378 `is_okay_to_duplicate`: a field is, the tag of a
+    /// block is not. With statements before it, the tag gets a variable.
+    #[test]
+    fn a_receiver_that_reads_a_tag_is_held() {
+        for tag in [true, false] {
+            let mut a = LamArena::new();
+            let unit = a.const_(Constant::Int { i: 0, comment: None });
+            let condition = a.const_(Constant::JsTrue);
+            let head = a.while_(condition, unit);
+            let value = a.var(Ident::new("v", 10, crate::ident::IdentFlags::NONE));
+            let read = if tag {
+                Primitive::Pobjtag
+            } else {
+                Primitive::Pfield(0, crate::lambda::FieldDbgInfo::Module { name: "x".into() })
+            };
+            let read = a.prim_raw(read, &[value], LamLoc::NONE);
+            let receiver = a.seq_raw(head, read);
+            let root = a.prim_raw(Primitive::PjsObjectGet("len".into()), &[receiver], LamLoc::NONE);
+            oracle_tests::compare(a, root);
         }
     }
 

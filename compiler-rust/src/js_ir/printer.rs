@@ -2109,8 +2109,14 @@ impl<'r> JsPrinter<'r> {
 
             ExprKind::CamlBlockTag(e, tag) => {
                 self.with_indent(1, |this| this.print_expression(e, 15));
-                self.write_char('.');
-                self.write(a.text(tag));
+                let name = a.text(tag);
+                match tag_after_dot(name) {
+                    Some(name) => {
+                        self.write_char('.');
+                        self.write(&name);
+                    }
+                    None => self.print_property_access(name),
+                }
             }
         }
     }
@@ -3582,6 +3588,23 @@ fn op_precedence(op: BinOp) -> (u8, u8, u8) {
         BinOp::Pow => (13, 14, 13), // Right-associative
         BinOp::Bnot => (13, 13, 13),
     }
+}
+
+/// The name a read of a block's tag prints after a dot; `None` for a label
+/// that prints in brackets, as a field's does. OCaml prints every label after
+/// a dot (js_dump.ml:952), which for a name with letters outside ASCII is
+/// another text than a field's. For a label that is no JavaScript name at all
+/// (`@tag("my-kind")`) its program does not parse or reads another property.
+/// O(length of the name); allocates only for a name outside ASCII.
+pub(crate) fn tag_after_dot(name: &str) -> Option<Cow<'_, str>> {
+    if property_access_uses_dot(name) {
+        return Some(Cow::Borrowed(unwrap_uppercase_exotic(name)));
+    }
+    if name.is_ascii() {
+        return None;
+    }
+    let name = String::from_utf8(crate::string_literal::bytes_of(name).into_owned()).ok()?;
+    oxc_syntax::identifier::is_identifier_name(&name).then_some(Cow::Owned(name))
 }
 
 pub(crate) fn property_access_uses_dot(s: &str) -> bool {
@@ -6433,6 +6456,31 @@ mod tests {
         );
 
         assert_eq!(print_expr(&j, call), "f(({\n  _5: 3\n}).TAG)");
+    }
+
+    /// OCaml prints `.` and the label whatever it is (js_dump.ml:952). For
+    /// the last five that is another program: one with a `-` is a
+    /// subtraction, `v.a.b` reads another property, the others do not parse.
+    #[test]
+    fn test_print_a_tag_read_quotes_only_what_is_no_name() {
+        for (label, text) in [
+            ("TAG", "v.TAG"),
+            ("class", "v.class"),
+            // The bytes of UTF-8, as the parser keeps them.
+            ("na\u{c3}\u{af}ve", "v.na\u{ef}ve"),
+            ("na\u{c3}\u{af}-ve", "v[\"na\u{ef}-ve\"]"),
+            ("my-kind", "v[\"my-kind\"]"),
+            ("a.b", "v[\"a.b\"]"),
+            ("0", "v[0]"),
+            // `@tag("\\\"Foo\"")`, as an exotic name is kept.
+            ("\\\"Foo\"", "v.Foo"),
+        ] {
+            let mut j = JsArena::new();
+            let value = JE::var(Ident::create_local("v"), &mut j);
+            let name = JE::str_id(label, &mut j);
+            let read = JE::new(ExprKind::CamlBlockTag(value, name), &mut j);
+            assert_eq!(print_expr(&j, read), text);
+        }
     }
 
     #[test]

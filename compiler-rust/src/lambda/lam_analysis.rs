@@ -483,8 +483,6 @@ pub(crate) fn primitive_is_delay_safe(primitive: &Primitive) -> bool {
             | FieldDbgInfo::PolyVarContent
             | FieldDbgInfo::Extension
             | FieldDbgInfo::Variant
-            // The tag of a variant block, which is immutable like its fields.
-            | FieldDbgInfo::VariantTag
             | FieldDbgInfo::Cons => true,
             FieldDbgInfo::Record { .. }
             | FieldDbgInfo::RecordInline { .. }

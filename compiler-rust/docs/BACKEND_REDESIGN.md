@@ -371,7 +371,7 @@ Before `compile_expr`, on the simplified Lambda:
 | --- | --- |
 | Statement or expression: `if` as `?:`, `&&`, `\|\|` or an `if` statement; a value that needs statements gets a declared temporary | `compile_if_*`, `compile_short_circuit_*`, `compile_declared_if_block`, `lambda_contains_statement_value_form` |
 | `let` becomes a declaration; merging a declaration with the assignment that follows | `compile_let_binding_output`, `prepend_declaration_or_fold_final_assignment` |
-| Return context: `return e`, falling off the end for unit, `return` folded into branches | `compile_return_output_inner`, `compile_if_return_output`, `with_return_unit_context`, `try_fold_effect_only_return_tail` |
+| Return context: `return e`, falling off the end for unit, `return` folded into branches | `compile_return_output_inner`, `compile_if_return_output`, `try_fold_effect_only_return_tail` |
 | Self tail calls become a loop with parameter reassignment | `function_has_self_tailcall`, `try_compile_self_tailcall_block`, `compile_tail_loop_*`, `TailLoopState` |
 | Static catch: inline handler, fallthrough, or an `exit` variable and a dispatch `switch`; which labels share one dispatch | `compile_staticcatch_*`, `flatten_nested_caches`, `uses_fallthrough_staticcatch_return`, `emit_multi_staticcatch_prelude`, `compile_exit_dispatch`, `return_staticcatch_requires_explicit_jump` |
 | Switch form: `switch` statement, `if` chain, grouping of equal cases, case order, `default`, where `break` is needed | `compile_switch_*`, `grouped_switch_cases`, `stable_group_switch_cases`, `return_case_needs_break`, `lam_compile_variant.rs` |

@@ -8358,7 +8358,18 @@ compiler from the source shown; `ext` and `later` are externals.
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
    ```
-4. *A float with zeros in front that OCaml drops wrongly* (`js_number.ml`,
+4. *A `@tag` label that is no JavaScript name.* OCaml writes a dot and the
+   label for every read (js_dump.ml:952). `v.my-kind` and `v.a.b` parse and read
+   something else; a label such as `0` or `a b`, and an exotic name (`\"Foo"`),
+   do not parse. The new side and the compiler in use write `v["my-kind"]`,
+   `v["a.b"]`, `v[0]` and `v.Foo`, the keys the constructor writes
+   (`test_print_a_tag_read_quotes_only_what_is_no_name`).
+
+   ```rescript
+   @tag("my-kind") type v = A({x: int}) | B({y: int})
+   let f = v => switch v { | A({x}) => x | B({y}) => y }
+   ```
+5. *A float with zeros in front that OCaml drops wrongly* (`js_number.ml`,
    `transform`). It drops zeros up to a digit that is not zero or to the last one
    before a point, does not expect an exponent, a separator or a sign there, and
    writes the name `e1` for `0e1`, and `-007.5` and `00.5`, which do not parse in
@@ -9872,7 +9883,7 @@ Do exactly this, one commit each, in this order, each pushed when made:
    - `named_scrutinee`: `self.js.var_of(.., B::at(value))` and
      `self.js.var`.
    - `advance_variant`: the tag read is `self.js.dot(.., value,
-     plan.tag_name, FieldPos::NONE, false)`; a value that is not used is
+     plan.tag_name, FieldPos::NONE, true)`; a value that is not used is
      `self.js.release`.
    - `named_literal_test`: `null`, `undefined`, `self.js.bin` for every
      comparison and disjunction, `self.js.typeof_plain`,

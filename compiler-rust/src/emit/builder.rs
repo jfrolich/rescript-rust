@@ -442,17 +442,28 @@ impl<'a> Builder<'a> {
         Expression::new_numeric_literal(SPAN, value, None, NumberBase::Decimal, &self.ast)
     }
 
+    /// `target`'s tag `name` (`printer::tag_after_dot`). O(length of the
+    /// name).
+    fn tag_read(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        match crate::js_ir::printer::tag_after_dot(name) {
+            Some(name) => self.dot_member(target, &name),
+            None => self.member(target, name),
+        }
+    }
+
+    /// `target.name`. O(length of the name).
+    fn dot_member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        let property = IdentifierName::new(SPAN, self.ast.allocator().alloc_str(name), &self.ast);
+        Expression::new_static_member_expression(SPAN, target, property, false, &self.ast)
+    }
+
     /// `target.name`, or `target[name]` with a numeric or string key when
     /// the name is no identifier (`Build::member`). O(length of the name):
     /// the name is copied into the arena.
     pub(super) fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
         let (name, dot) = walk::member_form(name);
         if dot {
-            let property =
-                IdentifierName::new(SPAN, self.ast.allocator().alloc_str(name), &self.ast);
-            return Expression::new_static_member_expression(
-                SPAN, target, property, false, &self.ast,
-            );
+            return self.dot_member(target, name);
         }
         let key = match walk::numeric_member(name) {
             Some(index) => {
@@ -852,7 +863,7 @@ impl<'a> Builder<'a> {
     /// name).
     pub fn dot(&mut self, object: J<'a>, name: &str, position: Option<u32>, tag: bool) -> J<'a> {
         let row = Self::dot_row(object.row, position.map_or(0, |p| p + 1), u8::from(tag));
-        let expr = self.member(object.expr, name);
+        let expr = if tag { self.tag_read(object.expr, name) } else { self.member(object.expr, name) };
         self.attach(expr, row)
     }
 
