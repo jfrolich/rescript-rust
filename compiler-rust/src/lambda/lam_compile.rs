@@ -1313,22 +1313,20 @@ impl LambdaCompiler {
         (exports, name_reservations)
     }
 
-    fn compile_apply_call(
-        &mut self,
-        a: &mut LamArena,
-        func: Lam,
-        args: LamList,
-        info: ApplyId,
-    ) -> Compiled {
-        let mut compiled = self.compile_apply_call_inner(a, func, args, info);
-        if self.j.expr_loc(compiled.expr).is_none() {
-            let loc = self.source_loc(&a.apply_payload(info).info.loc);
-            compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
+    /// `with_source_loc appinfo.ap_loc` (lam_compile.ml:495): the position of
+    /// an application, for its call only. What is left of an inlined function
+    /// has none from it. Cost: O(1).
+    fn locate_call(&mut self, a: &LamArena, call: Expr, info: ApplyId) -> Expr {
+        if self.j.expr_loc(call).is_some() {
+            return call;
         }
-        compiled
+        let loc = self.source_loc(&a.apply_payload(info).info.loc);
+        self.j.with_expr_loc(call, loc)
     }
 
-    fn compile_apply_call_inner(
+    /// An application in an expression. Cost: its parts, and for a function of
+    /// another module that is inlined, one copy of its body.
+    fn compile_apply_call(
         &mut self,
         a: &mut LamArena,
         func: Lam,
@@ -1366,14 +1364,15 @@ impl LambdaCompiler {
         let (func_expr, compiled_args) = values.split_first().expect("compiled callee");
         let func_expr = *func_expr;
 
+        let call = JE::call(
+            func_expr,
+            compiled_args,
+            call_info_of_apply_status(apply.info.status),
+            &mut self.j,
+        );
         Compiled {
             prelude,
-            expr: JE::call(
-                func_expr,
-                compiled_args,
-                call_info_of_apply_status(apply.info.status),
-                &mut self.j,
-            ),
+            expr: self.locate_call(a, call, info),
             finished: OutputFinished::False,
         }
     }
@@ -1528,7 +1527,7 @@ impl LambdaCompiler {
         };
         Some(Compiled {
             prelude,
-            expr,
+            expr: self.locate_call(a, expr, info),
             finished: OutputFinished::False,
         })
     }
@@ -1743,12 +1742,7 @@ impl LambdaCompiler {
                 finished: OutputFinished::False,
             },
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
-                compiled
+                self.compile_apply_call(a, func, args, info)
             }
             Node::Function { body, info } => {
                 let f = a.func_payload(info);
@@ -3178,12 +3172,7 @@ impl LambdaCompiler {
                 recursive.append(body)
             }
             Node::Apply { func, args, info } => {
-                let mut compiled = self.compile_apply_call(a, func, args, info);
-                // lam_compile.ml:1606-1609: `with_source_loc ap_loc (E.call ...)`.
-                if self.j.expr_loc(compiled.expr).is_none() {
-                    let loc = self.source_loc(&a.apply_payload(info).info.loc);
-                    compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
-                }
+                let compiled = self.compile_apply_call(a, func, args, info);
                 return_compiled(&mut self.j, compiled)
             }
             Node::If { cond, then_, else_ } => {
@@ -4623,6 +4612,9 @@ impl LambdaCompiler {
         }
     }
 
+    /// `S.if_ ~declaration` (js_stmt_make.ml:255): a conditional whose
+    /// branches give the value of `id`. Cost: O(1) besides the constructors it
+    /// calls and one look at the only statement of each branch.
     pub(crate) fn compile_declared_if_block(
         &mut self,
         kind: LetKind,
@@ -4705,7 +4697,8 @@ impl LambdaCompiler {
     /// Every earlier statement in `body` was produced BEFORE `id` was brought
     /// into scope (scrut prelude, switch dispatch, etc.), so none of them can
     /// reference `id`; moving the declaration past them preserves semantics
-    /// while matching OCaml's shape.
+    /// while matching OCaml's shape. Cost: O(1) when it folds, else one copy of
+    /// the statement list.
     pub(crate) fn prepend_declaration_or_fold_final_assignment(
         &mut self,
         kind: LetKind,

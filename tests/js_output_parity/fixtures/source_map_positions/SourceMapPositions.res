@@ -181,3 +181,55 @@ let nullishMember = (object: {"member": Nullable.t<int>}) =>
 let nullishField = (record: nullable) =>
   call(record.field === Nullable.null || record.field === Nullable.undefined)
 let objectArgument = () => call({"b": 1, "c": {"d": call(1)}})
+
+// So is a value of another module.
+let valueOfModule = () => {
+  call({"left": SourceMapPositionsLib.held, "right": call(SourceMapPositionsLib.held)})
+  {contents: SourceMapPositionsLib.held}
+}
+
+// And a whole module, here with the position of the read.
+@module external path: string = "path"
+let moduleOfLiteral = y => call({"left": [path, y]->Array.getUnsafe(0), "right": path})
+
+// Two equal cases of which only the name of a variable differs are one case,
+// with the position of the first in the order of the strings.
+let mergedStrings = f =>
+  switch call(0) {
+  | "s" => {
+      let first = f(1)
+      call(first)
+    }
+  | "" => {
+      let second = f(1)
+      call(second)
+    }
+  | _ => call(2)
+  }
+
+// The scanner counts characters and the map bytes, so a column after a
+// character outside ASCII is OCaml's, not the true one.
+/* 日本語 */ let afterComment = roll()
+let japanese = f => { f("日本語"); f("é😀"); /* é😀 */ f(call(1)) }
+let afterwards = f => f(roll())
+
+// An or-pattern that names the whole tuple.
+let namedWhole = (a, b) =>
+  switch (call(a), call(b)) {
+  | (0, 1) => call((1, 1))
+  | ((1, _) | (_, 2)) as whole => call(whole)
+  | (3, _) => call((3, 3))
+  | _ => call((0, 0))
+  }
+
+// What is left of an inlined function has no position of the call.
+let inlinedToVariable = (x, y) => SourceMapPositionsLib.second(x, y)
+let inlinedInPlaces = (x, y) => {
+  let z = SourceMapPositionsLib.second(call(x), y)
+  call(SourceMapPositionsLib.second(x, y))
+  if call(x) {
+    SourceMapPositionsLib.second(x, y)
+  } else {
+    z + z
+  }
+}

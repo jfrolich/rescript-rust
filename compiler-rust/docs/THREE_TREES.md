@@ -3542,6 +3542,10 @@ fixtures of the JavaScript parity test. The new lowering gives the same
 mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
 (check mode with source maps on). The fixture `source_map_positions` has one
 form per kind of place that differed before; check mode compares it in CI.
+What is left of a function inlined from another module, such as a variable,
+has no position of the call (`lam_compile.ml:487`). The column is OCaml's also
+after a character outside ASCII, where it is not the true one: the scanner
+counts characters and `js_source_map.ml:151` bytes.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
