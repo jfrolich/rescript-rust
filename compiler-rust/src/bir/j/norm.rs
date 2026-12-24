@@ -1292,7 +1292,8 @@ pub fn jm10_int_bnot(b: &mut Bir, value: NodeId) -> NodeId {
 }
 
 /// J-M11, E:664/E:695/E:711 pure literal projections. `field` is authoritative
-/// on records; a missing named record field never falls back to the index.
+/// on records; a missing named record field never falls back to the index. One
+/// that a sparse literal does not write is `undefined` (js_exp_make.ml:565).
 /// On success consumes the target and returns its retained element; on failure
 /// leaves the target unchanged for the caller's plain field-access constructor.
 pub fn jm11_projection(
@@ -1308,10 +1309,16 @@ pub fn jm11_projection(
         View::JBlockLit { values, info } => {
             let tag = b.block_tag(info);
             if let (Some(field), Some(fields)) = (field, tag.record_fields()) {
-                values
+                let found = values
                     .iter()
                     .zip(fields)
-                    .find_map(|(&v, (name, _))| (name == field).then_some(v))
+                    .find_map(|(&v, (name, _))| (name == field).then_some(v));
+                let unwritten = index.is_some_and(|index| tag.is_sparse_at(index));
+                if found.is_none() && unwritten {
+                    b.release(target);
+                    return Some(p::node(b, View::JUndefined, 0));
+                }
+                found
             } else {
                 values.get(usize::try_from(index?).ok()?).copied()
             }

@@ -321,7 +321,7 @@ against it.
 | K3 | Effect, not tail, as a block | `compile_effect_block_output` (C:2554), `compile_if_effect_output` (C:4761), `compile_switch_effect_block` (C:5800), `compile_effect_if` (V:1123) | `BlockOutput` | `Cont::Effect(Tail::No)` followed by `output_as_block` |
 | K4 | Declare | `compile_let_binding_output` (C:2411), `compile_if_binding_block` (C:2699), `compile_switch_binding_block` (C:2750), `compile_string_switch_binding_block` (C:2775), `compile_short_circuit_binding_block` (C:2859) | `BlockOutput` ending in the declaration of `id` | `Cont::Declare(kind, id)` |
 | K5 | Assign | `compile_assign_to_target_output` (C:5331), `compile_if_assignment_block` (C:4873), `compile_test_assignment_block` (C:4895), `compile_switch_assignment_block` (C:5485), `compile_switch_value_block` (C:5306) | `BlockOutput` assigning `id` on every path that falls through | `Cont::Assign(id)` |
-| K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block_with_fallback` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
+| K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
 | K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special case `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
@@ -2319,7 +2319,7 @@ of 1.3.
 | J-M8 | `int32_lsr` (E:596), `int32_bxor` (E:614), `int32_band` (E:631) | two integer literals for lsr/xor only (band does not fold literals); `(x >>> n) >>> 0`; `(x \| 0) >>> 0`; `x ^ (y >>> 0)`; `(x \| 0) & y` | the result; the redundant operation dropped | `jm8_int32_lsr`, `jm8_int32_bxor`, `jm8_int32_band` |
 | J-M9 | `ocaml_typeof_expr` (E:640) | a number or length; a string; an array; a boolean | `"number"`, `"string"`, `"object"`, `"boolean"` | `jm9_typeof` |
 | J-M10 | `int_bnot` (E:835) | an integer literal | the result | `jm10_int_bnot` |
-| J-M11 | `pure_indexed_block_item` (E:664), `pure_record_field_item` (E:695), `direct_projection_from_pure_literal` (E:711), `poly_var_tag_access` (E:740), `poly_var_value_access` (E:750) (called from `compile_field_access` (K:186)) | a field of a strictly pure array or block literal | the element | `jm11_projection`, `jm11_poly_var_access` |
+| J-M11 | `pure_indexed_block_item` (E:664), `pure_record_field_item` (E:695), `array_index` (E:711), `poly_var_tag_access` (E:740), `poly_var_value_access` (E:750) (called from `compile_field_access` (K:186)) | a field of a strictly pure array or block literal | the element | `jm11_projection`, `jm11_poly_var_access` |
 | J-M12 | `interpolated_template` (E:844) | a value that is a string or template literal without a comment | merged into the neighbouring segments; with no value left, a template literal | `jm12_interpolated_template` |
 | J-M13 | `int32_div_expr` (C:6174, formerly C:6033), `int32_mod_expr` (C:6190, formerly C:6049) | `len / 2`; nonzero integer divisor; two integer literals | Division: `len >> 1`; plain division with `\| 0`; wrapped quotient. Modulo stays a plain `%`, without coercion or literal folding. A divisor that may be zero: `Primitive_int.div`/`mod_` when checks are on | `jm13_int32_div`, `jm13_int32_mod` |
 | J-M14 | `push_effect_expression` (O:339), `push_s_exp` (O:368) | a value used as a statement | nothing for a strictly pure value (`push_effect_expression`), else J-S1 of the whole value: a pure part of a sequence stays, and the seal splits it (js_output.ml:64) | `jm14_push_effect_expression`, `jm14_push_s_exp` |
@@ -2330,8 +2330,7 @@ Not rewriting: the comparison helpers of E (`comparison_to_binop` (E:161),
 the comparison arms of `compile_primitive_js` (P:188) fold; `iife` (E:780),
 `fun_expr` (E:786), `string_switch_iife` (E:807), `raw_typeof_comparison` (E:653) and
 `is_type_object_expr` (E:831) build nodes; `js_stmt_make.rs` holds predicates only
-(`block_terminates` (S:9), `strict_single_return_expr` (S:18),
-`block_finishes_output` (S:29)).
+(`block_terminates` (S:9), `block_finishes_output` (S:29)).
 
 The lowering also builds nodes without a constructor, on purpose: a plain
 `If` at C:4147 so that rule 2 of J-S3 does not swap it back, a plain `===` in
@@ -3559,6 +3558,14 @@ lowering is never made to differ from its oracle.
 
 ### 8.2 Exports
 
+`lam_compile_main::handle_exports` prepares the Lambda term both lowerings read.
+It splits the program into its toplevel groups, drops the functions, aliases and
+pure bindings that nothing reaches (`remove_unreachable`, lam_dce.ml:41), binds
+the exports, and makes one group of the expressions that end the program
+(`join_last_expressions`, js_output.ml:140): a pure expression there is a use of
+what it reads. A flat `make` alias is a group after them, so with one there is no
+such end.
+
 Export extraction and coercion are not lowering of a construct: they run
 after `compile_expr`, on the JS IR
 (`extract_toplevel_exports` (O:209), `coerce_toplevel_exports_with_name_reservations` (C:987),
@@ -3731,6 +3738,45 @@ Each with the experiment that settles it; resolved rows retain their measured re
 | Q9 | The exact order and holding rules of external arguments (S3.8) | the table S3.8 writes first, from X |
 | Q10 | Termination measures for J-E7 and J-S3 (section 6) | S3.2 |
 | Q11 | Whether invariant P1 (1.5) holds for every construct: `probe` then `realize` equals a direct lowering | the debug assertion, on from S3.3 |
+
+### 10.1 Programs that OCaml writes differently
+
+Found by programs of two and three files, generated at random. Both lowerings
+write the same text. Each program does what OCaml's does, but for the first,
+where an import of `a` or `f` fails. None is accepted: each is open.
+
+1. *A `throw` that ends the program.* The declarations before it that only an
+   export reads and the export list are gone; OCaml keeps them.
+
+   ```rescript
+   let a = eff(1)
+   let f = () => a
+   throw(Not_found)
+   ```
+2. *A pair in a pair.* `let l14 = eff(3); log(l14)`, where OCaml writes
+   `log(eff(3))`; the same for an element of an array. In a branch of a
+   conditional, the declaration also takes the `else` away: the branch is
+   written after the `if`.
+
+   ```rescript
+   let _ = log({let (l12, _) = {let (l14, _) = (eff(3), 2); (l14, l14)}; l12})
+   ```
+3. *A test of two switches.* The temporary of `&&`, `let tmp = false`, is
+   declared after the first test and not before it. Nothing reads or writes it
+   before its declaration: the first test uses a temporary of its own.
+
+   ```rescript
+   type v = V0 | V1(int) | V3(int)
+   let test = (x: v) =>
+     if (switch x { | V0 | V3(_) => true | _ => false }) &&
+        (switch x { | V1(_) | V3(_) => true | _ => flag }) { log(2) }
+   ```
+4. *One name in a module and at the toplevel.* With `module Q = {let al = M.x}`
+   before `let al = M.x`, OCaml declares and exports `al$1`, and this compiler
+   exports the first `al`, which has the same value. In larger programs only.
+5. *A function that calls a member of another module with its parameters.*
+   `function f(n) { return A.r2(n); }`, where OCaml writes `let f = A.r2`. In
+   larger programs only, where the function is the argument of a functor.
 
 ### S3.6 measured lowering work
 

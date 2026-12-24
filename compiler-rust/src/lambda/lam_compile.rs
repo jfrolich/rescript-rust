@@ -785,7 +785,7 @@ impl LambdaCompiler {
         self.cmj_lambda_cache.clear();
         self.if_return_finished.clear();
         self.j = JsArena::new();
-        let mut simplified =
+        let simplified =
             crate::timing::measure(crate::timing::Phase::LambdaOptimization, || {
                 let _phase = info_span!("compiler.lambda_simplify").entered();
                 let jsx_preserve = self.jsx_preserve;
@@ -854,12 +854,9 @@ impl LambdaCompiler {
                     jsx_preserve,
                     &mut external_inline,
                     &mut external_arity,
+                    &self.flat_make_paths,
                 )
             });
-        crate::lambda::lam_compile_main::add_flat_make_aliases(
-            &mut simplified,
-            &self.flat_make_paths,
-        );
         self.awaited_units =
             crate::lambda::lam_compile_main::awaited_units(&simplified.arena, simplified.lam);
         self.assignable = crate::lambda::lambda_traverse::arena_assigned_variables(
