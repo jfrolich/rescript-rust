@@ -4154,7 +4154,7 @@ fn print_value_description_prim<W: Write>(
     };
     match prim {
         None => {}
-        Some(PrimitiveRepr::PrimName(s)) => {
+        Some(PrimitiveRepr::PrimName(s) | PrimitiveRepr::PrimRefused { name: s, .. }) => {
             f.space();
             f.string("=");
             f.space();

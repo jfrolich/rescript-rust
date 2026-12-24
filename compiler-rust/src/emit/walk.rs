@@ -1,5 +1,6 @@
 //! Shared token-shape decisions. Unsupported decisions reject the entire module.
 use super::Unsupported;
+use super::raw::Eats;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
 use crate::js_ir::op::{BinOp, Number, UsedStats};
 use crate::js_ir::{CallArity, CallKind};
@@ -319,15 +320,15 @@ pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String
 }
 
 impl RawClass {
-    /// What stands before and after the text, and whether the `;` after it
-    /// goes. O(1).
+    /// What stands before and after the text, and what goes with its hole.
+    /// O(1).
     pub(super) fn wrapping(
         self,
         context: RawContext,
-    ) -> Result<(&'static str, &'static str, bool), Unsupported> {
+    ) -> Result<(&'static str, &'static str, Eats), Unsupported> {
         let grouped = match (self, context) {
-            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", false)),
-            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", true)),
+            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", Eats::Nothing)),
+            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", Eats::Semicolon)),
             (RawClass::Statement | RawClass::Comment, _) => {
                 return Err(Unsupported("raw statement in expression position"));
             }
@@ -341,9 +342,9 @@ impl RawClass {
         };
         let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
         Ok(match (grouped, outer) {
-            (false, false) => ("", "", false),
-            (true, true) => ("((", "))", false),
-            _ => ("(", ")", false),
+            (false, false) => ("", "", Eats::Nothing),
+            (true, true) => ("((", "))", Eats::Nothing),
+            _ => ("(", ")", Eats::Nothing),
         })
     }
 }
@@ -351,7 +352,7 @@ impl RawClass {
 pub(super) fn raw_wrapping(
     info: &crate::js_ir::JsRawInfo,
     context: RawContext,
-) -> Result<(&'static str, &'static str, bool), Unsupported> {
+) -> Result<(&'static str, &'static str, Eats), Unsupported> {
     raw_class(&info.code, info.is_stmt).0.wrapping(context)
 }
 
@@ -481,23 +482,6 @@ pub(super) fn statement_children(
     Ok(())
 }
 
-/// The legacy uncached header prints its initializer at precedence zero. A
-/// sequence there parses as additional declarators, not a sequence initializer.
-/// Keep that exceptional shape on the legacy path rather than changing tokens
-/// (the builder writes the parentheses: THREE_TREES.md, "Forms where OCaml's
-/// program does not run").
-pub(super) fn range_supported(
-    a: &JsArena,
-    f: crate::js_ir::arena::ForRangeInfo,
-) -> Result<(), Unsupported> {
-    if !finish_binding(a, f.end) && f.init.is_some_and(|e| matches!(a.ek(e), ExprKind::Seq(..))) {
-        return Err(Unsupported(
-            "range initializer sequence without cached bound",
-        ));
-    }
-    Ok(())
-}
-
 /// Legacy OptionalBlock(false) spells Primitive_option.some, a fixed global
 /// (not a named IR identifier), followed by the operand except synthetic unit.
 /// Calls supply the parentheses; no synthetic identifier enters naming.
@@ -598,17 +582,15 @@ pub(super) fn numeric_member(name: &str) -> Option<i64> {
     canonical.then(|| name.parse::<i64>().ok()).flatten()
 }
 
-/// A legacy call of the external `delete` parses as a unary operator, not a
-/// call. Raw support exposes this previously hidden shape; keep it on fallback
-/// until its separate AST rule is implemented rather than relaxing fixed points.
-pub(super) fn call_supported(a: &JsArena, callee: Expr) -> Result<(), Unsupported> {
-    if let ExprKind::Var(id) = a.ek(callee) {
-        let id = a.ident(id);
-        if id.name() == "delete" && (id.stamp() == 0 || id.is_js()) {
-            return Err(Unsupported("delete call syntax"));
-        }
-    }
-    Ok(())
+/// The name of the prefix operator a call is: an external named as one, with
+/// operands (`printer::is_operator_name`). OCaml writes `void(x)`, which is no
+/// call. O(arguments).
+pub(super) fn operator_call<'a>(a: &'a JsArena, callee: Expr, args: &[Expr]) -> Option<&'a str> {
+    let ExprKind::Var(id) = a.ek(callee) else { return None };
+    let operator = crate::js_ir::printer::is_operator_name(a, callee)
+        && !args.is_empty()
+        && !args.iter().any(|arg| matches!(a.ek(*arg), ExprKind::Spread(_)));
+    operator.then(|| a.ident(id).name())
 }
 
 /// Identity options print their payload unchanged. Legacy arrow bodies group a

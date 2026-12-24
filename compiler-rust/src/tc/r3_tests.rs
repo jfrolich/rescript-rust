@@ -6560,6 +6560,50 @@ fn a_label_shares_its_record_parameters_with_its_argument() {
     assert_ne!(slot_of(&mut c, result, 0), parameter);
 }
 
+/// `instance_constructor` copies the result and the arguments in one
+/// session (compiler/ml/ctype.ml:978-979), and a field below an argument
+/// gets a cell of its own when its row ends in a generic variable
+/// (`copy_type_desc` for `Tfield`, compiler/ml/btype.ml:516-532).
+///
+/// Witness: `box<'r>` with a constructor of one argument `{"x": int, ..'r}`,
+/// an object type, which declines in a declaration before R6b. Two uses
+/// have two cells, neither the declaration's: else the first use that sets
+/// the field would make it settable in the declaration and in every other
+/// use. Seen to fail without `Checker::poly_pass` in the function: both
+/// uses have the declaration's cell. (R5a-5)
+#[test]
+fn a_constructor_gives_each_use_the_cells_of_its_own_fields() {
+    let mut c = poly_checker();
+    c.g.level = GENERIC;
+    let rest = var_at(&mut c, GENERIC);
+    let result = constr_at(&mut c, GENERIC, BOX, &[rest]);
+    let int = constr_at(&mut c, GENERIC, INT, &[]);
+    let (argument, fields) = obj(&mut c, &[("x", true, int)], rest);
+    c.g.level = 3;
+    let cell_of = |c: &Checker, field: Ty| {
+        let ExtraDescriptor::Field { mutability, .. } =
+            c.extras.descriptors[c.g.nodes[field.0 as usize].a as usize]
+        else {
+            panic!("not a field");
+        };
+        cell_repr(&c.g, Ty(mutability))
+    };
+    let declared = cell_of(&c, fields[0]);
+    let mut cells = vec![declared];
+    for _ in 0..2 {
+        let mut copies = Vec::new();
+        let result = c.instance_constructor(&[argument], result, &mut copies);
+        let field = slot_of(&mut c, copies[0], 0);
+        assert_eq!(slot_of(&mut c, field, 1), slot_of(&mut c, result, 0));
+        assert_ne!(slot_of(&mut c, result, 0), rest);
+        let cell = cell_of(&c, field);
+        assert!(cell_mutable(&c.g, cell));
+        assert!(!cells.contains(&cell), "{cells:?} {cell:?}");
+        cells.push(cell);
+    }
+    assert_eq!(cell_of(&c, fields[0]), declared);
+}
+
 /// The cell of a copied field (`copy_type_desc` for `Tfield`,
 /// compiler/ml/btype.ml:516-532):
 ///

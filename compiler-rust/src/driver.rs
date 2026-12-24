@@ -1139,8 +1139,9 @@ fn preprocess_signature_for_typecheck_with_source(
     };
 
     if file_config.no_builtin_ppx(options) {
-        ppx::resolve_top_level_externals_signature(signature, arena)
-            .map_err(|e| ppx_error_to_anyhow(e, arena, source, filename))
+        let mut signature = signature;
+        ppx::prepare_signature_without_ppx(&mut signature, arena);
+        Ok(signature)
     } else {
         arena.set_builtin_spice(options.builtin_spice());
         let (rewritten, warnings) =
@@ -2948,6 +2949,9 @@ fn type_mod_error_to_anyhow_styled(
             2,
         )
         .into(),
+        TypeModError::RefusedExternal { error } => {
+            ppx_error_to_anyhow((**error).clone(), arena, source, filename)
+        }
         TypeModError::ReservedInlinePrimitive { loc } => UserDiagnostic::new(
             format_compiler_error_report(
                 arena,
@@ -6527,8 +6531,9 @@ pub fn run_implementation_frontend(
     };
 
     let structure = if file_config.no_builtin_ppx(options) {
-        ppx::resolve_top_level_externals_structure(structure, parser.arena_mut())
-            .map_err(|e| ppx_error_to_anyhow(e, parser.arena(), source, filename))?
+        let mut structure = structure;
+        ppx::prepare_structure_without_ppx(&mut structure, parser.arena_mut());
+        structure
     } else {
         // OCaml `Ast_config.process_str` marks the leading `@@config` before
         // the builtin mapper runs (compiler/frontend/ppx_entry.ml:48-50).
@@ -9590,7 +9595,7 @@ pub fn typecheck_interface_source_in_process(
         registry,
     )?;
     if frontend.warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }
@@ -9677,7 +9682,7 @@ pub fn compile_source_in_process(
     // Like the direct compile: a frontend warning configured as an error fails
     // the compilation once type checking has reported its own diagnostics.
     if warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }

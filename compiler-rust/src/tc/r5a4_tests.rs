@@ -4,7 +4,7 @@
 //! each file alone.
 
 use super::Declined;
-use super::decl::{DeclWarning, LABEL_WARNING};
+use super::decl::{DeclWarning, LABEL_WARNING, RECORD};
 use super::decl_oracle::*;
 use super::expand::DATATYPE;
 use super::graph::NONE;
@@ -353,6 +353,13 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
                 ""
             };
             *last.unwrap() += &format!("; {mutable}{name}: {ty}");
+        } else if line.starts_with("variant ") {
+            *last.unwrap() += " variant";
+        } else if let Some(constructor) = line.strip_prefix("constructor ") {
+            let name = constructor.strip_suffix(" tag=None").unwrap();
+            *last.unwrap() += &format!("; {name}");
+        } else if let Some(args) = line.strip_prefix("args ") {
+            *last.unwrap() += args;
         }
     }
     out
@@ -424,13 +431,17 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
+        ("type t<'a> = {x: 'a} constraint 'a = int", Constraint),
+        (
+            "type rec s = {t: t<int>} and t<'a> = {x: 'a} constraint 'a = int",
+            Constraint,
+        ),
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
         ("@foo @tag(\"x\") type t = {x: int}", VariantRuntime),
         ("@foo type t = {x: int}", RecordAttribute),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
-        ("type t = {x: int} and u = B", NotBuilt),
     ] {
         assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
     }
@@ -482,7 +493,7 @@ fn span(arena: &ParseArena, loc: u32) -> String {
 /// The warnings of the unit the worker has checked, in the order raised:
 /// the rows of `Scopes::warnings` with those of `Decls::warnings` put in at
 /// their places, as OCaml prints them.
-pub(super) fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
+fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
     let member = |row: &DeclWarning| {
         let name = |name: Name| side.scopes.names.text(name);
         let owner = |index: u32| name(side.decls.row_of(index).name);
@@ -594,8 +605,14 @@ const WARNINGS: &[(&str, &[&str])] = &[
 /// places among the warnings the translation raised are what OCaml prints.
 #[test]
 fn a_label_of_two_types_is_reported_as_ocaml_does() {
+    reports_are_ocamls(WARNINGS);
+}
+
+/// Both checkers report for every unit what OCaml does, in its order, and
+/// the new one leaves the first-name tables empty.
+pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
     let mut side = NewSide::new();
-    for (unit, expected) in WARNINGS {
+    for (unit, expected) in units {
         // The new checker declines the attribute: the type gets the bit.
         side.check("type old = int").unwrap();
         let old = side.scopes.binders.len() as usize - 1;
@@ -708,8 +725,8 @@ fn groups_of_records_are_linear() {
 }
 
 /// Steps of using every member of the last declaration of `text` once
-/// (`Checker::instance_label`), at 1,000 and at 10,000 members: linear, at
-/// most `per_member` a member. A use that copies more of the declaration
+/// (`Checker::instance_label`, `Checker::instance_constructor`), at 1,000
+/// and at 10,000 members: linear, at most `per_member` a member. A use that copies more of the declaration
 /// than its member is quadratic and fails.
 pub(super) fn uses_are_linear(shape: &str, make: impl Fn(usize) -> String, per_member: u64) {
     let steps_at = |n: usize| {
@@ -722,8 +739,13 @@ pub(super) fn uses_are_linear(shape: &str, make: impl Fn(usize) -> String, per_m
         let mut vars = Vec::new();
         super::steps::scope(|| {
             for member in &members {
-                let ty = side.decls.types[member.types().start];
-                side.c.instance_label(false, ty, member.result, &mut vars);
+                let types = &side.decls.types[member.types()];
+                if row.kind == RECORD {
+                    side.c
+                        .instance_label(false, types[0], member.result, &mut vars);
+                } else {
+                    side.c.instance_constructor(types, member.result, &mut vars);
+                }
             }
         })
     };
