@@ -37,8 +37,8 @@ fn generated_variants_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 422,
-            refused: 298,
-            refused_later: 60,
+            refused: 331,
+            refused_later: 27,
             not_built: 0,
             declined: 20,
             mutual: 23,
@@ -65,8 +65,8 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
         tally,
         Tally {
             accepted: 160,
-            refused: 270,
-            refused_later: 59,
+            refused: 295,
+            refused_later: 34,
             not_built: 0,
             declined: 11,
             mutual: 489,
@@ -75,14 +75,14 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
     );
 }
 
-/// Of the first 800 units of `generate_variants`, how many have a
+/// Of the first 1,200 units of `generate_variants`, how many have a
 /// constructor twice in one variant (and are refused), and how many are
 /// accepted with a constructor of two variants of a group.
 #[test]
 fn the_generator_draws_constructors_met_twice() {
     let mut counts = [0; 2];
     let mut side = NewSide::new();
-    for seed in 0..800 {
+    for seed in 0..1200 {
         let group = generate_variants(seed);
         let inside = group.0.iter().any(|decl| match &decl.body {
             Body::Variant(constructors) => constructors.iter().enumerate().any(|(at, row)| {
@@ -263,7 +263,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type t = A | B\ntype u = B | A(t)",
         Accepts(&[" | variant; A; B", " | variant; B; A(&0(t))"]),
     ),
-    ("type rec a = array<a> and v = A(a)", RefusesLater),
+    ("type rec a = array<a> and v = A(a)", Refuses),
     (
         "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x, array<int> as 'x) | B(b<string>)",
         RefusesLater,
