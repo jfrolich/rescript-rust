@@ -1,0 +1,1 @@
+- Remove unused top-level statements in the new backend lowering, so check mode runs no pass of the backend in use on its output and compares the programs that are printed.

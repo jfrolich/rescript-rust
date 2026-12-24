@@ -199,7 +199,7 @@ fn a_statement_goes_when_nothing_in_it_has_an_effect() {
     let [f, _, _, x, y] = F();
     let i = id("i", 50);
     let mut left = Vec::new();
-    for kind in 0..9 {
+    for kind in 0..10 {
         for effect in [false, true] {
             let (text, _) = shaken(|a| {
                 let function = reads(a, &[]);
@@ -220,7 +220,10 @@ fn a_statement_goes_when_nothing_in_it_has_an_effect() {
                         a.if_raw(test, yes, no)
                     }
                     // The bound of a loop is read.
-                    _ => { let (from, to, body) = (int(a, 0), a.var(y), part(a)); a.for_(i, from, to, crate::lambda::DirectionFlag::Downto, body) }
+                    8 => { let (from, to, body) = (int(a, 0), a.var(y), part(a)); a.for_(i, from, to, crate::lambda::DirectionFlag::Downto, body) }
+                    // The first value is held before the statements of the
+                    // bound: a declaration that only the loop refers to.
+                    _ => { let body = part(a); held_loop(a, i, y, body) }
                 };
                 let (test, one) = (ext_call(a, &[]), int(a, 1));
                 (vec![declare(y, test), declare(f, function), Do(item), declare(x, one)], vec![x])
@@ -229,6 +232,50 @@ fn a_statement_goes_when_nothing_in_it_has_an_effect() {
         }
     }
     assert!(left.iter().any(|&(_, effect, stays)| effect && stays) && left.iter().any(|&(_, effect, stays)| !effect && !stays), "{left:?}");
+}
+
+/// `for i in of.a to (try of catch { | _ => 1 }) { body }`, which prints as `let
+/// i = of.a; .. for (; i <= tmp; ++i) ..`.
+fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
+    let (record, tried, caught) = (a.var(of), a.var(of), int(a, 1));
+    let from = super::splice_tests::member(a, record, "a");
+    let to = a.try_(tried, id("e", i.stamp() + 500_000), caught);
+    a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body)
+}
+
+#[test]
+fn a_loop_keeps_the_declaration_of_its_variable() {
+    // One loop after the other and one in the bound of the other; the body is
+    // an effect, or nothing and all of it goes.
+    let [f, _, _, x, y] = F();
+    let (i, k) = (id("i", 60), id("k", 61));
+    for nested in [false, true] {
+        for effect in [false, true] {
+            let (text, _) = shaken(|a| {
+                let value = ext_call(a, &[]);
+                let part = |a: &mut LamArena| if effect { ext_call(a, &[]) } else { a.unit() };
+                let (one, two) = (part(a), part(a));
+                let (first, second) = (held_loop(a, i, y, one), held_loop(a, k, y, two));
+                let mut items = vec![declare(y, value)];
+                if nested {
+                    // `for f in y.a to { first; second; 3 }`.
+                    let three = int(a, 3);
+                    let rest = a.seq_raw(second, three);
+                    let to = a.seq_raw(first, rest);
+                    let record = a.var(y);
+                    let from = super::splice_tests::member(a, record, "a");
+                    let body = part(a);
+                    items.push(Do(a.for_(f, from, to, crate::lambda::DirectionFlag::Upto, body)));
+                } else {
+                    items.extend([Do(first), Do(second)]);
+                }
+                let one = int(a, 1);
+                items.push(declare(x, one));
+                (items, vec![x])
+            }, "held loops");
+            assert_eq!((has(&text, "i"), has(&text, "k"), has(&text, "f")), (effect, effect, effect && nested), "{text}");
+        }
+    }
 }
 
 #[test]
@@ -302,6 +349,63 @@ fn a_module_that_only_a_removed_statement_names_is_imported_for_its_effect() {
             }, at);
             assert_eq!(text.contains(&format!("\"./{name}.js\"")), imported, "{name} {at} {text}");
         }
+    }
+}
+
+#[test]
+fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
+    // The file `Primitive_option.res`, in a unit that also unwraps an option:
+    // `let x = Primitive_option.m(); let y = <valFromOption>(ext())`. OCaml writes
+    // one import for both, and the program calls a function the import does
+    // not have ("forms where OCaml's program does not run", 12). The names of
+    // the imports are the replay's, which no printer reads yet: they are
+    // written into the program here, and the program is run.
+    let name = "Primitive_option";
+    let [_, _, _, x, y] = F();
+    let files = [("./Own.js", "exports.m = () => 1;\n"), ("./Runtime.js", "exports.valFromOption = value => value + 1;\n")];
+    for own_first in [true, false] {
+        let mut a = LamArena::new();
+        let member = module(&mut a, name);
+        let own = call(&mut a, member, &[]);
+        let option = ext_call(&mut a, &[]);
+        let unwrapped = a.prim_raw(Primitive::PvalFromOption, &[option], LamLoc::NONE);
+        let mut items = vec![declare(x, own), declare(y, unwrapped)];
+        if !own_first { items.reverse() }
+        let root = program(&mut a, items, &[x, y]);
+        let mut paths = resolver();
+        paths.set_bir_test_path(name, files[0].0);
+        let input = bridge::import_for_lowering(&a, root).0.unwrap();
+        let mut lowered = lower_with(input, Options { resolver: Some(&paths), ..Options::default() }).unwrap();
+        assert_eq!(lowered.modules.len(), 2);
+        let mut names: Vec<_> = Vec::new();
+        for (at, given) in lowered.printed.modules.iter().enumerate() {
+            let module = &mut lowered.program.arena.pools.j_modules[at];
+            let given = given.as_ref().expect("both are named").to_string();
+            let runtime = matches!(module.kind, crate::js_ir::Kind::Runtime);
+            paths.set_module_path_override(&given, files[usize::from(runtime)].0.to_string());
+            module.id = Ident::create_persistent(&given);
+            names.push(given);
+        }
+        names.sort();
+        assert_eq!(names, [name, "Primitive_option$1"]);
+        let modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
+        let exported = bridge_j::export_lowered(&lowered.program).unwrap().program;
+        let mut unit = LambdaCompiler::bir_coerced_program(exported.program.arena, exported.program.block, lowered.coerced.exports.clone(), lowered.coerced.reservations.clone());
+        unit.modules = modules;
+        let text = crate::js_ir::print_deps_program_with_directives_and_options(&unit, Some(&paths), &[], false, false, false);
+        let main = "globalThis.ext = () => 5;\nconst unit = require(\"./Unit.js\");\nconsole.log(unit.x, unit.y);\n";
+        let directory = std::env::temp_dir().join(format!("rescript-own-module-{}-{own_first}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let written = [files[0], files[1], ("./Unit.js", text.as_str()), ("./main.js", main)];
+        for (file, text) in written {
+            std::fs::write(directory.join(file), text).unwrap();
+        }
+        let run = std::process::Command::new("node").arg(directory.join("main.js")).output().expect("node runs");
+        for (file, _) in written {
+            std::fs::remove_file(directory.join(file)).unwrap();
+        }
+        std::fs::remove_dir(&directory).unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "1 6\n", "{text}\n{}", String::from_utf8_lossy(&run.stderr));
     }
 }
 
@@ -543,8 +647,14 @@ fn random_program(a: &mut LamArena, seed: u64) -> Lam {
                 let test = value(a, &mut next, &vars, &shapes, 0..at, seed, &mut units);
                 let (yes, no) = (value(a, &mut next, &vars, &shapes, 0..at, seed, &mut units), a.unit());
                 let pure = lambda(a, &[], yes);
-                items.push(Do(match next(3) {
+                items.push(Do(match next(4) {
                     0 => test,
+                    // A statement of no effect, or of one, in a loop whose
+                    // variable is declared before it.
+                    3 if at > 0 => {
+                        let body = if next(2) == 0 { pure } else { ext_call(a, &[]) };
+                        held_loop(a, id("i", 250_000 + items.len() as i32 * 100), vars[next(at as u64) as usize], body)
+                    }
                     1 => { let test = a.var(Ident::new("ext", 13, IdentFlags::NONE)); a.if_raw(test, pure, no) }
                     _ => { let (from, to) = (int(a, 0), int(a, 2)); a.for_(id("i", 200_000 + at as i32 + items.len() as i32 * 100), from, to, crate::lambda::DirectionFlag::Upto, pure) }
                 }));
@@ -681,6 +791,18 @@ fn a_reference_at_each_of_ten_thousand_levels_passes_each_level_once() {
             assert!(large.shaken_climbed <= 30_010, "{functions} {live} {}", large.shaken_climbed);
         }
     }
+}
+
+#[test]
+fn ten_thousand_loops_over_a_held_variable_cost_a_few_steps_each() {
+    let [_, large] = linear(steps_of(|a, count| {
+        let y = id("y", 24);
+        let value = ext_call(a, &[]);
+        let mut items = vec![declare(y, value)];
+        items.extend((0..count).map(|at| { let body = ext_call(a, &[]); Do(held_loop(a, nth(at), y, body)) }));
+        (items, vec![])
+    }));
+    assert_eq!(large.shaken_removed, 0);
 }
 
 #[test]

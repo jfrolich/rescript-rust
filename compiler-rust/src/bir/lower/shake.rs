@@ -107,6 +107,11 @@ pub(crate) struct Shake<B: JsStmt> {
     of_scope: Standing,
     /// What one climb passes.
     path: Vec<u32>,
+    /// The range loops of the list: the row and the variable, which a
+    /// declaration of the list can hold (`finish_loop`).
+    loops: Vec<(u32, u32)>,
+    /// By variable the row that declares it, in a unit with such a loop.
+    of_var: Standing,
     /// Per origin the last row that declares it, in a unit with copies.
     of_origin: Vec<u32>,
     /// The variables of the declarations that left. They cover the references
@@ -131,6 +136,8 @@ impl<B: JsStmt> Default for Shake<B> {
             of_node: Standing::default(),
             of_scope: Standing::default(),
             path: Vec::new(),
+            loops: Vec::new(),
+            of_var: Standing::default(),
             of_origin: Vec::new(),
             removed: Vec::new(),
             #[cfg(test)]
@@ -160,6 +167,7 @@ pub(crate) fn shake<B: JsStmt>(js: &mut B, a: &mut Pools, root: &mut B::S, plan:
     storage.done = Shaken::default();
     storage.rows.clear();
     storage.edges.clear();
+    storage.loops.clear();
     storage.removed.clear();
     let list = js.body(a, root, 0);
     let (list, mut changed) = splice::open_list(js, a, plan, list);
@@ -216,6 +224,9 @@ impl<B: JsStmt> Shake<B> {
             var = js.declared(a, &statement).expect("a declaration declares").0;
             status == UsedStats::Exported || kind == Kind::Rest || js.value_of(a, &statement).is_some_and(|value| !js.has(a, value, flag::STRICT))
         } else {
+            if kind == Kind::ForRange && let Some(var) = js.binder(a, &statement) {
+                self.loops.push((index(self.rows.len()), var.0));
+            }
             !js.effect_free(a, &statement, |a, var| plan.is_gone(a, var))
         };
         let row = index(self.rows.len());
@@ -278,6 +289,7 @@ impl<B: JsStmt> Shake<B> {
         for (row, statement) in self.statements.iter().enumerate() {
             self.of_node.set(js.stmt_id(a, statement), index(row + 1));
         }
+        self.loop_variables(a);
         for row in 0..self.rows.len() {
             let Row { var, live, .. } = self.rows[row];
             if live || var == NONE {
@@ -292,14 +304,9 @@ impl<B: JsStmt> Shake<B> {
                     continue;
                 }
                 let from = self.row_of(js, a, site) as usize;
-                if self.rows[from].live {
-                    self.mark(row);
+                self.edge(from, row);
+                if self.rows[row].live {
                     break;
-                }
-                if from != row {
-                    let edge = index(self.edges.len());
-                    let next = std::mem::replace(&mut self.rows[from].edges, edge);
-                    self.edges.push(Edge { to: index(row), next });
                 }
             }
         }
@@ -311,6 +318,42 @@ impl<B: JsStmt> Shake<B> {
                 next = edge.next;
                 self.mark(edge.to as usize);
             }
+        }
+    }
+
+    /// The references no site records: a range loop reads and writes the
+    /// variable a declaration of the same list holds for it. Cost: O(1) in a
+    /// unit without a range loop in its list; else one step per row and one per
+    /// loop.
+    fn loop_variables(&mut self, a: &Pools) {
+        if self.loops.is_empty() {
+            return;
+        }
+        self.of_var.size(a.vars.len());
+        for (row, declared) in self.rows.iter().enumerate() {
+            if declared.var != NONE {
+                self.of_var.set(declared.var, index(row + 1));
+            }
+        }
+        for at in 0..self.loops.len() {
+            let (from, var) = self.loops[at];
+            let row = self.of_var.row[var as usize];
+            if row != 0 {
+                self.edge(from as usize, row as usize - 1);
+            }
+        }
+        self.of_var.clear();
+    }
+
+    /// The row `from` refers to the variable of `to`. Cost: O(1), and
+    /// [`Shake::mark`] when `from` lives.
+    fn edge(&mut self, from: usize, to: usize) {
+        if self.rows[from].live {
+            self.mark(to);
+        } else if from != to {
+            let edge = index(self.edges.len());
+            let next = std::mem::replace(&mut self.rows[from].edges, edge);
+            self.edges.push(Edge { to: index(to), next });
         }
     }
 

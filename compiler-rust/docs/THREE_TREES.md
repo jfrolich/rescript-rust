@@ -8501,7 +8501,7 @@ the variable. References are the live sites of the variable
 | A copied function | has variables and sites of its own |
 | A reference in a declaration that is dead inside a statement that stays | an edge, as in OCaml (js_analyzer.ml reads every declaration) |
 | A reference in a statement or a literal that was dropped | released: no edge |
-| The variable of a range loop over an existing variable | a reference: an edge from the loop |
+| The variable of a range loop that a declaration before the loop holds (`finish_loop`) | no site records it: the loops of the top-level list are kept with their variables, and each is an edge from the loop (`Shake::loop_variables`). The declaration and the loop always stand in one list |
 | JSX that is preserved | an edge, printed or not |
 
 A row that only itself refers to is not live. Rows whose variables have one
@@ -8633,8 +8633,19 @@ once the storage has held such a unit.
 for both, the one mentioned first (`Lam_module_ident.Cmp`), and the program calls a
 function that import does not have: it does not run in either order. Ruled:
 the new side prints what was meant, two modules and two imports, the second
-under a name of its own. The list is keyed by kind and name. The backend in use
-stays as OCaml.
+under a name of its own ("forms where OCaml's program does not run", 12). The
+list is keyed by kind and name; the resolver tells the two apart by the kind.
+Two entries of one file are one import (`Scope::printed_import`): a unit of the
+runtime that names a runtime module as its own. The backend in use stays as
+OCaml, whose names are given by identifier. The replay's names of the imports
+are read by no printer before the flip, so the test that runs the program writes
+them into it
+(`a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own`).
+
+*Owed to T6v:* a `Some(value)` that prints as a call refers to
+`Primitive_option` without a reference that names an import (`JOptional`). The
+module is in the list by a count (`Scope::wrapped_options`); the builder has to
+take the name of that entry, not the name `Primitive_option`.
 
 #### T6c: the shaped literals
 
@@ -8810,7 +8821,7 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
-flip differs in 1 and 2; the printer in use writes the others as the new side
+flip differs in 1, 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
 not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
@@ -8990,6 +9001,18 @@ compiler from the source shown; `ext` and `later` are externals.
        and p = {a: () => n, b: () => f()}
        f() + p.b()
      }))]
+   ```
+12. *A module of the unit's own named like a runtime module the compiler asks
+   for* (T4f). Modules are compared by name (`Lam_module_ident.Cmp`), so OCaml
+   writes one import for both, that of the one mentioned first, and calls a
+   function it does not have. With the file `Primitive_option.res`,
+   `let foo = () => 1`, the new side writes two imports, the second as
+   `Primitive_option$1`. The compiler in use writes OCaml's text.
+
+   ```rescript
+   @val external find: unit => option<option<int>> = "find"
+   let x = Primitive_option.foo()
+   let y = switch find() { | Some(v) => v | None => None }
    ```
 
 #### T6: accepted departures where OCaml's program runs
