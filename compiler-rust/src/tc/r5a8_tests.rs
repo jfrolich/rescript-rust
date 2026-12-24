@@ -503,6 +503,23 @@ const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
         "type rec t0<'p0> = int constraint 'p0 = t1<string> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<string>",
         Refuses,
     ),
+    // The variable of the body is all an abbreviation leaves of the parameter.
+    (
+        "type s<'p> = 'p\ntype t<'p> = 'y constraint 'p = s<'y>\ntype u = (t<int> as 'k, bool as 'k)",
+        Refuses,
+    ),
+    (
+        "type s<'p> = 'p\ntype t<'p> = 'y constraint 'p = s<'y>\ntype u = (t<int> as 'k, int as 'k)",
+        Accepts,
+    ),
+    (
+        "type s<'p> = 'p\ntype t<'p> = array<'y> constraint 'p = s<s<'y>>\ntype u = (t<int> as 'k, array<bool> as 'k)",
+        Refuses,
+    ),
+    (
+        "type fst<'p, 'q> = 'p\ntype t<'p> = 'y constraint 'p = array<fst<'y, int>>\ntype u = (t<array<int>> as 'k, bool as 'k)",
+        Refuses,
+    ),
 ];
 
 #[test]

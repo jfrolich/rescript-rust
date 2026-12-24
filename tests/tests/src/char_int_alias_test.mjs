@@ -23,6 +23,61 @@ function mixed(x) {
   }
 }
 
+function bothSpellings(x) {
+  switch (x) {
+    case 97 :
+      return 1;
+    case 98 :
+      return 2;
+    case 99 :
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function pair(x, y) {
+  if (x !== 97) {
+    if (x !== 98 || y !== 2) {
+      return 5;
+    } else {
+      return 3;
+    }
+  }
+  switch (y) {
+    case 1 :
+      return 1;
+    case 2 :
+      return 2;
+    case 3 :
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+function nested(x) {
+  if (x === undefined) {
+    return 4;
+  }
+  let match = x[0];
+  if (match >= 98) {
+    if (match >= 101) {
+      return 4;
+    } else {
+      return 3;
+    }
+  } else if (match >= 97) {
+    if (x[1]) {
+      return 1;
+    } else {
+      return 2;
+    }
+  } else {
+    return 4;
+  }
+}
+
 function isDigitAt(s, i) {
   let match = s.codePointAt(i);
   if (match !== undefined) {
@@ -71,39 +126,77 @@ function isControl(c) {
 
 Mocha.describe("Char_int_alias_test", () => {
   Mocha.test("conversions", () => {
-    Test_utils.eq("File \"char_int_alias_test.res\", line 50, characters 7-14", 65, /* 'A' */65);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 51, characters 7-14", toInt, 98);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 76, characters 7-14", 65, /* 'A' */65);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 77, characters 7-14", toInt, 98);
   });
   Mocha.test("mixed patterns", () => {
-    Test_utils.eq("File \"char_int_alias_test.res\", line 55, characters 7-14", "a", "a");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 56, characters 7-14", mixed(/* 'b' */98), "b");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 57, characters 7-14", mixed(/* 'd' */100), "c-e");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 58, characters 7-14", mixed(/* 'f' */102), "f-g");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 59, characters 7-14", "f-g", "f-g");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 60, characters 7-14", "other", "other");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 61, characters 7-14", "other", "other");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 81, characters 7-14", "a", "a");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 82, characters 7-14", mixed(/* 'b' */98), "b");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 83, characters 7-14", mixed(/* 'd' */100), "c-e");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 84, characters 7-14", mixed(/* 'f' */102), "f-g");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 85, characters 7-14", "f-g", "f-g");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 86, characters 7-14", "other", "other");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 87, characters 7-14", "other", "other");
+  });
+  Mocha.test("one constant in both spellings", () => {
+    Test_utils.eq("File \"char_int_alias_test.res\", line 91, characters 7-14", [
+      97,
+      98,
+      99,
+      100
+    ].map(bothSpellings), [
+      1,
+      2,
+      3,
+      4
+    ]);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 92, characters 7-14", [
+      1,
+      2,
+      3,
+      4
+    ].map(y => pair(97, y)), [
+      1,
+      2,
+      4,
+      5
+    ]);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 93, characters 7-14", pair(/* 'b' */98, 2), 3);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 94, characters 7-14", nested([
+      /* 'a' */97,
+      true
+    ]), 1);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 95, characters 7-14", nested([
+      97,
+      false
+    ]), 2);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 96, characters 7-14", nested([
+      100,
+      false
+    ]), 3);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 97, characters 7-14", nested(undefined), 4);
   });
   Mocha.test("code points", () => {
-    Test_utils.eq("File \"char_int_alias_test.res\", line 65, characters 7-14", isDigitAt("a1", 0), false);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 66, characters 7-14", isDigitAt("a1", 1), true);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 67, characters 7-14", isDigitAt("a1", 2), false);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 101, characters 7-14", isDigitAt("a1", 0), false);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 102, characters 7-14", isDigitAt("a1", 1), true);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 103, characters 7-14", isDigitAt("a1", 2), false);
   });
   Mocha.test("emoji", () => {
-    Test_utils.eq("File \"char_int_alias_test.res\", line 71, characters 7-14", /* '😀' */128512, 128512);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 72, characters 7-14", "😀".codePointAt(0), /* '😀' */128512);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 73, characters 7-14", emoji(/* '😀' */128512), "grinning");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 74, characters 7-14", emoji(/* '😂' */128514), "face");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 75, characters 7-14", emoji(/* '👋' */128075), "wave");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 76, characters 7-14", emoji(/* '🚀' */128640), "other");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 77, characters 7-14", emojiAt("a😀", 1), "grinning");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 80, characters 7-14", emojiAt("a😀", 2), "other");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 81, characters 7-14", emojiAt(String.fromCharCode(55357), 0), "high surrogate");
-    Test_utils.eq("File \"char_int_alias_test.res\", line 82, characters 7-14", emojiAt("a😀", 3), "none");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 107, characters 7-14", /* '😀' */128512, 128512);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 108, characters 7-14", "😀".codePointAt(0), /* '😀' */128512);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 109, characters 7-14", emoji(/* '😀' */128512), "grinning");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 110, characters 7-14", emoji(/* '😂' */128514), "face");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 111, characters 7-14", emoji(/* '👋' */128075), "wave");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 112, characters 7-14", emoji(/* '🚀' */128640), "other");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 113, characters 7-14", emojiAt("a😀", 1), "grinning");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 116, characters 7-14", emojiAt("a😀", 2), "other");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 117, characters 7-14", emojiAt(String.fromCharCode(55357), 0), "high surrogate");
+    Test_utils.eq("File \"char_int_alias_test.res\", line 118, characters 7-14", emojiAt("a😀", 3), "none");
   });
   Mocha.test("negative values", () => {
-    Test_utils.eq("File \"char_int_alias_test.res\", line 86, characters 7-14", true, true);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 87, characters 7-14", false, false);
-    Test_utils.eq("File \"char_int_alias_test.res\", line 88, characters 7-14", false, false);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 122, characters 7-14", true, true);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 123, characters 7-14", false, false);
+    Test_utils.eq("File \"char_int_alias_test.res\", line 124, characters 7-14", false, false);
   });
 });
 
@@ -113,6 +206,9 @@ export {
   fromInt,
   toInt,
   mixed,
+  bothSpellings,
+  pair,
+  nested,
   isDigitAt,
   emoji,
   emojiAt,
