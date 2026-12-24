@@ -2528,6 +2528,27 @@ fn the_naming_log_agrees_on_a_preserved_element_whose_runtime_callee_is_not_prin
 }
 
 #[test]
+fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
+    // `let \"Ext" = () => { ignore(ev); 1 }` with `ev` from the module `ext`:
+    // no reference to the module is left, but its import takes the name
+    // (compiler/core/lam_compile_env.ml:65-95), so the function is `Ext$1`.
+    use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, ModuleBindName, ModuleSource, Primitive as P};
+    use crate::lambda::LamLoc;
+    let mut a = LamArena::new();
+    let f = Ident::new("Ext", 1, IdentFlags::NONE);
+    let module = ExternalModuleName { bundle: "ext".into(), module_bind_name: ModuleBindName::PhintNothing, import_attributes: None };
+    let decl = ExternalDecl { kind: DeclKind::DeclVal { name: "ev".into() }, module_: Some(ModuleSource::ModuleNamed(module)), scopes: vec![], variadic: false, effective_arity: 0 };
+    let call = crate::lambda::lam_primitive::JsCall { prim_name: "ev".into(), arg_types: vec![], ffi: decl };
+    let value = a.prim_raw(P::PjsCall(Box::new(call)), &[], LamLoc::NONE);
+    let one = a.const_(C::Int { i: 1, comment: None });
+    let body = a.seq_raw(value, one);
+    let function = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+    let end = export_of(&mut a, f);
+    let root = a.let_(LetKind::Strict, f, function, end);
+    names_agree(a, root, None, false);
+}
+
+#[test]
 fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_moved_after_the_element_is_built() {
     // In a unit that preserves JSX, whether JSX can name the tag of an
     // element is read where the element is built (THREE_TREES 11.4, T6r
@@ -3217,6 +3238,22 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let test = call(&mut a, "g", &[]);
     let root = a.while_(test, body);
     assert_eq!(effect_text(a, root), "while (g()) { f(); };");
+
+    // The block of a guard is opened after a value, so its last `throw` ends
+    // the branch, which needs no `else` (js_output.ml:131-137).
+    let mut a = LamArena::new();
+    let throw = |a: &mut LamArena| {
+        let value = x(a);
+        a.prim_raw(Primitive::Praise, &[value], LamLoc::NONE)
+    };
+    let (test, inner, first) = (x(&mut a), x(&mut a), call(&mut a, "f", &[]));
+    let (yes, last, effect) = (throw(&mut a), throw(&mut a), call(&mut a, "g", &[]));
+    let no = a.seq_raw(effect, last);
+    let guard = a.if_raw(inner, yes, no);
+    let then_ = a.seq_raw(first, guard);
+    let else_ = call(&mut a, "h", &[]);
+    let root = a.if_raw(test, then_, else_);
+    assert_eq!(effect_text(a, root), "if (x) { f(); if (x) { throw x; } g(); throw x; } h();");
 
     // Read for its value such a sequence is its unit, so a conditional of two
     // is a value as well (lam_compile.ml:1645-1662).
