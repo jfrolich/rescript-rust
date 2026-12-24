@@ -15059,7 +15059,7 @@ pub(crate) fn copy_type_cached(
                         }
                         _ => copy_type_cached(ctx, more, cache),
                     };
-                    // PR#6163 (ctype.ml:825-831): a row over a constructor is
+                    // PR#6163 (ctype.ml:825-830): a row over a constructor is
                     // fixed, before the test that opens a row.
                     let mut changed_row = None;
                     if !row.row_fixed
@@ -15068,7 +15068,7 @@ pub(crate) fn copy_type_cached(
                         changed_row = Some(RowDesc { row_fixed: true, ..row.clone() });
                     }
                     if let Some(partial) = cache.partial.as_ref().filter(|partial| !partial.keep) {
-                        // ctype.ml:839-849: EVERY row of the copy, opened or
+                        // ctype.ml:836-843: EVERY row of the copy, opened or
                         // not, ends in a variable of its own. A copy that
                         // kept the source's would let two matches on one
                         // value refine one row.
@@ -15078,7 +15078,7 @@ pub(crate) fn copy_type_cached(
                         }
                         let is_either =
                             |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
-                        // ctype.ml:855-867.
+                        // ctype.ml:849-863.
                         if row.row_closed
                             && !changed_row.as_ref().unwrap_or(row).row_fixed
                             && !partial.holds_univar(ty)
@@ -16678,8 +16678,8 @@ mod tests {
 
     /// `instance ~partial:false` (compiler/ml/ctype.ml:744-887): a node that
     /// is not generic but holds a universal variable is copied as a generic
-    /// one (764), not shared; its row is not opened (858) and ends in a new
-    /// variable at the level of the source's (841-849).
+    /// one (764), not shared; its row is not opened (851) and ends in a new
+    /// variable at the level of the source's (836-843).
     #[test]
     fn a_partial_copy_copies_what_holds_a_universal_variable() {
         let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
@@ -16702,8 +16702,8 @@ mod tests {
         assert_eq!(ctx.get_level(end), 1);
     }
 
-    /// PR#6163 (compiler/ml/ctype.ml:825-831): a row over a constructor is
-    /// fixed before the test that opens a row (855-858), so it keeps its
+    /// PR#6163 (compiler/ml/ctype.ml:825-830): a row over a constructor is
+    /// fixed before the test that opens a row (849-852), so it keeps its
     /// `Reither` tags; over a variable the same row is opened.
     #[test]
     fn a_partial_copy_does_not_open_a_row_over_a_constructor() {
