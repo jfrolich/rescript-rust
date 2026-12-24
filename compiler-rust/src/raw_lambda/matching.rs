@@ -4065,6 +4065,9 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
             pa,
             arena,
             args,
+    /// An or-pattern names the whole value, which no variable is bound to
+    /// (`argo`): the result is of no use (`split_precompile`).
+    cannot_flatten: bool,
             ..
         } = *self;
         let cls = simplify_cases(ctx_ref, pa, arena, args, cls);
@@ -4559,6 +4562,7 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                                     }),
                                     top_default: rebuild_default(pa, &nexts, def),
                                 };
+                                cannot_flatten: false,
                                 let rnexts = rebuild_nexts(&av, nexts, k);
                                 (rfirst, rnexts)
                             }
@@ -4678,10 +4682,10 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                             orp,
                         );
 
-                        let new_body = match exploded {
-                            Ok(b) => b,
-                            Err(_) => panic!("do_cases_or: Cannot_flatten"),
-                        };
+                        let new_body = exploded.unwrap_or_else(|CannotFlatten| {
+                            self.cannot_flatten = true;
+                            Vec::new()
+                        });
 
                         let mat = vec![vec![*orp]];
                         let mut new_handlers = vec![(mat, or_num, vars, orpm)];
@@ -4725,7 +4729,9 @@ fn dont_precompile_var<'p>(
 }
 
 /// Top-level split_precompile.
-/// Equivalent to OCaml's `split_precompile`.
+/// Equivalent to OCaml's `split_precompile`. `CannotFlatten` when an
+/// or-pattern names the whole value and `argo` is `None`
+/// (matching.ml:695).
 pub fn split_precompile<'p, B: RawLambdaBuilder>(
     ctx_ref: Option<&TypeContext>,
     pa: &'p PatArena<'p>,
@@ -4733,8 +4739,8 @@ pub fn split_precompile<'p, B: RawLambdaBuilder>(
     argo: &Option<Ident>,
     pm: &PatternMatching<'p>,
     next_raise: &mut i32,
-) -> (PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>) {
-    let (info, nexts) = Split {
+) -> Result<(PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>), CannotFlatten> {
+    let mut split = Split {
         ctx_ref,
         pa,
         arena,
@@ -4742,8 +4748,7 @@ pub fn split_precompile<'p, B: RawLambdaBuilder>(
         args: &pm.args,
         next_raise,
     }
-    .split_or(pm.cases.clone(), pm.default.clone());
-    (info.me, nexts)
+    Ok((info.me, nexts))
 }
 
 /// OCaml compiler/ml/matching.ml:814-846 accumulates rows with `::` and
@@ -4756,6 +4761,11 @@ fn rev_deque_to_vec<T>(v: VecDeque<T>) -> Vec<T> {
 }
 
 // ============================================================================
+        cannot_flatten: false,
+    };
+    let (info, nexts) = split.split_or(pm.cases.clone(), pm.default.clone());
+    if split.cannot_flatten {
+        return Err(CannotFlatten);
 // Layer 5: General divide functions (lines 1094-1131)
 // ============================================================================
 
@@ -8515,6 +8525,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
 
             let (lam, total) =
                 comp_match_handlers(cx, &mut comp_fn, partial, ctx, &newarg, &first_match, &rem)?;
+                cannot_flatten: false,
             // matching.ml:2800-2808: a mutable field or array element is read
             // once into `v` here. The code that the exits jump to reads it
             // again and may see another value, as a guard may have changed
@@ -9336,20 +9347,17 @@ fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
     }
 }
 
-/// Cannot_flatten exception — used by flatten_pattern.
-struct CannotFlattenExn;
-
 /// Flatten a pattern into its tuple components.
 /// Equivalent to OCaml's `flatten_pattern`.
 fn flatten_pattern<'p>(
     pa: &PatArena<'p>,
     size: usize,
     p: &'p Pattern,
-) -> Result<Vec<&'p Pattern>, CannotFlattenExn> {
+) -> Result<Vec<&'p Pattern>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_tuple(args) => Ok(pa.pats(*args).collect()),
         PatternDesc::Tpat_any => Ok(omegas(size)),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9360,7 +9368,7 @@ fn flatten_pat_line<'p>(
     size: usize,
     p: &'p Pattern,
     k: Vec<Vec<&'p Pattern>>,
-) -> Result<Vec<Vec<&'p Pattern>>, CannotFlattenExn> {
+) -> Result<Vec<Vec<&'p Pattern>>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_any => {
             let mut result = vec![omegas(size)];
@@ -9377,7 +9385,7 @@ fn flatten_pat_line<'p>(
             flatten_pat_line(pa, size, pa.pat(*p1), k)
         }
         PatternDesc::Tpat_alias(p, _, _) => flatten_pat_line(pa, size, pa.pat(*p), k),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9387,12 +9395,12 @@ fn flatten_cases<'p>(
     pa: &PatArena<'p>,
     size: usize,
     cases: &[Clause<'p>],
-) -> Result<Vec<Clause<'p>>, CannotFlattenExn> {
+) -> Result<Vec<Clause<'p>>, CannotFlatten> {
     cases
         .iter()
         .map(|(ps, action)| match ps.as_slice() {
             [p] => Ok((flatten_pattern(pa, size, p)?, action.clone())),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
         .collect()
 }
@@ -9403,12 +9411,12 @@ fn flatten_matrix<'p>(
     pa: &PatArena<'p>,
     size: usize,
     pss: &Matrix<'p>,
-) -> Result<Matrix<'p>, CannotFlattenExn> {
+) -> Result<Matrix<'p>, CannotFlatten> {
     pss.iter()
         .rev()
         .try_fold(Vec::new(), |r, ps| match ps.as_slice() {
             [p] => flatten_pat_line(pa, size, p, r),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
 }
 
@@ -9418,7 +9426,7 @@ fn flatten_def<'p>(
     pa: &PatArena<'p>,
     size: usize,
     def: &DefaultEnv<'p>,
-) -> Result<DefaultEnv<'p>, CannotFlattenExn> {
+) -> Result<DefaultEnv<'p>, CannotFlatten> {
     def.iter()
         .map(|(pss, i)| Ok((flatten_matrix(pa, size, pss)?, *i)))
         .collect()
@@ -9431,7 +9439,7 @@ fn flatten_pm<'p>(
     size: usize,
     args: MatchArgs,
     pm: &PatternMatching<'p>,
-) -> Result<PatternMatching<'p>, CannotFlattenExn> {
+) -> Result<PatternMatching<'p>, CannotFlatten> {
     Ok(PatternMatching {
         args,
         cases: flatten_cases(pa, size, &pm.cases)?,
@@ -9446,7 +9454,7 @@ fn flatten_precompiled<'p>(
     size: usize,
     args: &MatchArgs,
     pmh: PmHalfCompiled<'p>,
-) -> Result<PmHalfCompiled<'p>, CannotFlattenExn> {
+) -> Result<PmHalfCompiled<'p>, CannotFlatten> {
     match pmh {
         PmHalfCompiled::Pm(pm) => Ok(PmHalfCompiled::Pm(flatten_pm(pa, size, args.clone(), &pm)?)),
         PmHalfCompiled::PmOr(por) => {
@@ -9460,7 +9468,7 @@ fn flatten_precompiled<'p>(
                     let flat_mat = flatten_matrix(pa, size, &mat)?;
                     Ok((flat_mat, i, vars, pm))
                 })
-                .collect::<Result<_, CannotFlattenExn>>()?;
+                .collect::<Result<_, CannotFlatten>>()?;
             let flat_or_matrix = flatten_matrix(pa, size, &or_matrix)?;
             Ok(PmHalfCompiled::PmOr(PmOrCompiled {
                 body: flat_body,
@@ -9558,9 +9566,9 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
     };
 
     // Try flatten optimization first
-    let result = (|| -> Result<RawLambda, CannotFlattenExn> {
+    let result = (|| -> Result<RawLambda, CannotFlatten> {
         let (next, nexts) =
-            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count);
+            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count)?;
 
         let size = paraml.len();
 
@@ -9578,7 +9586,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
                 let flat = flatten_precompiled(pa, size, &args, pm)?;
                 Ok((e, flat))
             })
-            .collect::<Result<_, CannotFlattenExn>>()?;
+            .collect::<Result<_, CannotFlatten>>()?;
 
         let mut compile_fn = |partial: &Partial,
                               ctx: CtxId,
@@ -9598,7 +9606,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
             &flat_next,
             &flat_nexts,
         )
-        .map_err(|_| CannotFlattenExn)?;
+        .map_err(|_| CannotFlatten)?;
 
         let result = idl.iter().zip(paraml.iter()).rev().fold(
             match &partial {
@@ -9620,7 +9628,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
 
     match result {
         Ok(lam) => lam,
-        Err(CannotFlattenExn) => {
+        Err(CannotFlatten) => {
             // Fallback: compile without flattening
             match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm1, next_raise_count) {
                 Ok((lambda, total)) => match &partial {
@@ -9891,7 +9899,8 @@ mod tests {
         let mut next_raise = 0;
         let mut default_rows = Vec::new();
         let steps = row_comparisons(|| {
-            let (first, nexts) = split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
             let PmHalfCompiled::Pm(first) = first else {
                 panic!("the first group is a plain matching");
             };
@@ -9920,7 +9929,7 @@ mod tests {
             let mut next_raise = 0;
             let steps = row_comparisons(|| {
                 let (first, nexts) =
-                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
                 assert!(nexts.is_empty());
                 let PmHalfCompiled::Pm(first) = first else {
                     panic!("one plain matching");
@@ -9953,7 +9962,8 @@ mod tests {
         ) -> u64 {
             let before = WORK_LIST_STEPS.with(|steps| steps.get());
             let mut next_raise = 0;
-            let (first, nexts) = split_precompile(None, pa, arena, &None, pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, pa, arena, &None, pm, &mut next_raise).unwrap();
             assert!(nexts.is_empty());
             assert_eq!(next_raise, 0);
             let PmHalfCompiled::Pm(first) = first else {
