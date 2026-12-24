@@ -553,7 +553,11 @@ where
                 modules: &file_config.open_modules(unit.options),
             },
         },
-        |type_ctx| unit_persistent_env(type_ctx, registry, module_name, &options),
+        || {
+            let type_ctx = TypeContext::new(std::sync::Arc::new(unit_id_generator()));
+            let env = unit_persistent_env(&type_ctx, registry, module_name, &options);
+            (type_ctx, env)
+        },
     );
     match &answer {
         Ok(Ok(())) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
@@ -563,7 +567,36 @@ where
         }
         Err(error) => log::debug!(target: "rescript_checker", "tc-failed {filename} {error}"),
     }
+    #[cfg(test)]
+    let answer = checker_probe::pass(answer);
     answer
+}
+
+/// What the new checker answered for the last unit of this thread, and an
+/// answer to give for the next one: how the tests of `tc::driver_tests` see
+/// that a compile asks it and compares.
+#[cfg(test)]
+pub(crate) mod checker_probe {
+    use std::cell::RefCell;
+    pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
+    thread_local! {
+        static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn pass(answer: Answer) -> Answer {
+        LAST.set(Some(answer.clone()));
+        NEXT.take().unwrap_or(answer)
+    }
+
+    /// The answer since the last call, `None` when the checker was not asked.
+    pub(crate) fn last() -> Option<Answer> {
+        LAST.take()
+    }
+
+    pub(crate) fn answer_next(answer: Answer) {
+        NEXT.set(Some(answer));
+    }
 }
 
 /// Under `Both`: a unit the new checker answered for has today's verdict. The
@@ -7790,7 +7823,11 @@ fn load_interface_unit(
     if !pers.load_path_contains(&source_dir) {
         pers.add_load_path(source_dir);
     }
-    let _ = pers.find_pers_struct(module_name, type_ctx);
+    if pers.is_compiling_module(module_name) {
+        pers.load_own_interface(module_name, type_ctx);
+    } else {
+        let _ = pers.find_pers_struct(module_name, type_ctx);
+    }
 }
 
 /// Output of [`run_interface_frontend`].
@@ -10197,13 +10234,17 @@ pub fn compile_preprocessed_structure_in_process_with_signature_hook(
     finish_preprocessed_structure_in_process_from_js_boundary(pre_js, options, js_registry)
 }
 
+/// The stamps of a unit, clear of those of the predefined types: a context
+/// that starts among them takes a declaration of its own for `int`.
+fn unit_id_generator() -> IdGenerator {
+    IdGenerator::with_start_stamp(crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START)
+}
+
 /// A fresh type context with the stamp counter where OCaml's starts.
 /// Cost: one context allocation/setup per unit attempt.
 fn fresh_type_context() -> TypeContext {
     crate::ident::Ident::set_current_time(OCAML_NON_PREDEF_STAMP_START);
-    let id_gen = IdGenerator::with_start_stamp(
-        crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START,
-    );
+    let id_gen = unit_id_generator();
     // Match OCaml's Parmatch.extra_pat which eagerly calls Ident.create "+"
     // at module initialization, consuming stamp 1000 before any compilation.
     let _ = id_gen.next_stamp();
