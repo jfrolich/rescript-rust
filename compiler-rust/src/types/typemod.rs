@@ -1770,12 +1770,12 @@ fn included_path_is_direct_child(
 /// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
 /// besides `Tconstr` paths (always rewritten).
 #[derive(Clone, Copy)]
-struct TypePathRewriteSites {
+pub(crate) struct TypePathRewriteSites {
     /// Rewrite `Tpackage` paths.
-    package_path: bool,
+    pub(crate) package_path: bool,
     /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
     /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    row_name: bool,
+    pub(crate) row_name: bool,
 }
 
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
@@ -1783,7 +1783,7 @@ struct TypePathRewriteSites {
 /// `rewrite` returns `Some(new_path)` to replace a path. Each node is visited
 /// once (tracked in `visited`); a node is rewritten before its children, and
 /// children are visited in descriptor order.
-fn rewrite_type_paths_in_place(
+pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
     sites: TypePathRewriteSites,
@@ -2069,9 +2069,10 @@ fn rewrite_included_signature_paths_to_local(
                 }
             }
             crate::types::decl::SignatureItem::SigModule(id, md, _) => {
-                if md.md_path.is_none() {
-                    md.md_path = Some(Path::pident(*id));
-                }
+                // `Env.add_signature` (typemod.ml:1590) binds the item by its
+                // own identifier, as for a type above; the path it had is one
+                // of the module it was taken from.
+                md.md_path = Some(Path::pident(*id));
                 let keep_strengthened_alias_target = match &md.md_type {
                     crate::types::decl::ModuleType::MtyAlias(..)
                     | crate::types::decl::ModuleType::MtyIdent(_) => {
@@ -16043,6 +16044,23 @@ fn type_module_type_of_ident<'a>(
                         ),
                     ));
                 }
+            };
+
+            // `find_module` (env.ml:865-882) gives the module's own module
+            // type, whose items name each other locally; a loaded signature
+            // names them from its unit.
+            let semantic_mty = match semantic_mty {
+                crate::types::decl::ModuleType::MtySignature(sig)
+                    if matches!(path.view(), PathView::Pdot(..)) =>
+                {
+                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                        tctx.type_ctx,
+                        tctx.persistent_env.as_ref(),
+                        &sig,
+                        &path,
+                    ))
+                }
+                other => other,
             };
 
             Ok(ModuleExpr {

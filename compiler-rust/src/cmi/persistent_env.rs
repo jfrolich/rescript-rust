@@ -2202,13 +2202,7 @@ impl PersistentEnv {
     ) -> PersStruct {
         let module_path = Path::pident(Ident::create_persistent(name));
 
-        // Apply path substitution: rewrite Tconstr paths from internal
-        // (e.g., Pident "ref") to qualified (e.g., Pdot(Pident "Pervasives") "ref").
-        substitute_type_paths_in_sig(&signature, &module_path, ctx);
-        qualify_unit_sig_decl_paths_in_place(&mut signature, &module_path, ctx);
-
-        // Also recursively substitute paths in sub-module signatures.
-        substitute_submodule_paths(&signature, &module_path, ctx);
+        qualify_loaded_signature(&mut signature, &module_path, ctx);
 
         // OCaml compiler/ml/env.ml:677 and env.ml:1970 store `ps_sig` as
         // `Subst.signature Subst.identity sign`. Alias path rewriting is applied
@@ -5563,11 +5557,9 @@ fn substitute_sig_decl_paths_in_place_with_maps_rec(
             }
             SignatureItem::SigModule(_, md, _) => {
                 if let Some(path) = md.md_path.as_mut() {
-                    *path = substitute_type_path(
+                    *path = substitute_module_path(
                         ctx,
                         path,
-                        &maps.type_stamp_map,
-                        &maps.type_name_map,
                         &maps.module_stamp_map,
                         &maps.module_name_map,
                         maps.protected_module_head.as_ref(),
@@ -5612,7 +5604,7 @@ pub fn substitute_sig_decl_paths_in_place(
 /// Qualify the declaration paths Rust caches on a loaded unit's signature
 /// (`type_path`, `val_path`, `md_path`), keeping module alias targets raw as
 /// OCaml's `ps_sig` keeps them (see `AliasTargets::KeepRaw`).
-pub fn qualify_unit_sig_decl_paths_in_place(
+fn qualify_unit_sig_decl_paths_in_place(
     sig_items: &mut [SignatureItem],
     module_path: &Path,
     ctx: &TypeContext,
@@ -5651,81 +5643,86 @@ fn substitute_type_paths_in_sig_items(
     }
 
     for item in sig_items {
-        match item {
-            SignatureItem::SigValue(_id, desc) => {
-                substitute_type_expr_path(desc.val_type, maps.paths(), ctx, visited);
-            }
-            SignatureItem::SigType(_id, decl, _) => {
-                for &param in &decl.type_params {
-                    substitute_type_expr_path(param, maps.paths(), ctx, visited);
-                }
-
-                if let Some(manifest) = decl.type_manifest {
-                    substitute_type_expr_path(manifest, maps.paths(), ctx, visited);
-                }
-
-                match &decl.type_kind {
-                    TypeKind::TypeVariant(constrs, _) => {
-                        for cd in constrs {
-                            match &cd.cd_args {
-                                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                                    for &arg in args {
-                                        substitute_type_expr_path(arg, maps.paths(), ctx, visited);
-                                    }
-                                }
-                                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                                    for lbl in labels {
-                                        substitute_type_expr_path(
-                                            lbl.ld_type,
-                                            maps.paths(),
-                                            ctx,
-                                            visited,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(res) = cd.cd_res {
-                                substitute_type_expr_path(res, maps.paths(), ctx, visited);
-                            }
-                        }
-                    }
-                    TypeKind::TypeRecord(labels, _) => {
-                        for lbl in labels {
-                            substitute_type_expr_path(lbl.ld_type, maps.paths(), ctx, visited);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            SignatureItem::SigTypext(_id, ext, _) => {
-                for &param in &ext.ext_type_params {
-                    substitute_type_expr_path(param, maps.paths(), ctx, visited);
-                }
-                match &ext.ext_args {
-                    crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                        for &arg in args {
-                            substitute_type_expr_path(arg, maps.paths(), ctx, visited);
-                        }
-                    }
-                    crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                        for lbl in labels {
-                            substitute_type_expr_path(lbl.ld_type, maps.paths(), ctx, visited);
-                        }
-                    }
-                }
-                if let Some(ret) = ext.ext_ret_type {
-                    substitute_type_expr_path(ret, maps.paths(), ctx, visited);
-                }
-            }
-            SignatureItem::SigModule(_id, md, _) => {
-                if recurse && let ModuleType::MtySignature(sub_sig) = &md.md_type {
-                    substitute_type_paths_in_sig_items(sub_sig, maps, ctx, visited, true);
-                }
-            }
-            SignatureItem::SigModtype(..)
-            | SignatureItem::SigClass
-            | SignatureItem::SigClassType => {}
+        for_each_item_type(item, &mut |ty| {
+            substitute_type_expr_path(ty, maps.paths(), ctx, visited);
+        });
+        if recurse
+            && let SignatureItem::SigModule(_, md, _) = item
+            && let ModuleType::MtySignature(sub_sig) = &md.md_type
+        {
+            substitute_type_paths_in_sig_items(sub_sig, maps, ctx, visited, true);
         }
+    }
+}
+
+/// The type expressions `item` itself holds, in declaration order; those of
+/// a nested signature are its items'. Cost: one call each.
+pub(super) fn for_each_item_type(item: &SignatureItem, visit: &mut impl FnMut(TypeExprRef)) {
+    match item {
+        SignatureItem::SigValue(_id, desc) => {
+            visit(desc.val_type);
+        }
+        SignatureItem::SigType(_id, decl, _) => {
+            for &param in &decl.type_params {
+                visit(param);
+            }
+
+            if let Some(manifest) = decl.type_manifest {
+                visit(manifest);
+            }
+
+            match &decl.type_kind {
+                TypeKind::TypeVariant(constrs, _) => {
+                    for cd in constrs {
+                        match &cd.cd_args {
+                            crate::types::decl::ConstructorArguments::CstrTuple(args) => {
+                                for &arg in args {
+                                    visit(arg);
+                                }
+                            }
+                            crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
+                                for lbl in labels {
+                                    visit(lbl.ld_type);
+                                }
+                            }
+                        }
+                        if let Some(res) = cd.cd_res {
+                            visit(res);
+                        }
+                    }
+                }
+                TypeKind::TypeRecord(labels, _) => {
+                    for lbl in labels {
+                        visit(lbl.ld_type);
+                    }
+                }
+                _ => {}
+            }
+        }
+        SignatureItem::SigTypext(_id, ext, _) => {
+            for &param in &ext.ext_type_params {
+                visit(param);
+            }
+            match &ext.ext_args {
+                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
+                    for &arg in args {
+                        visit(arg);
+                    }
+                }
+                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
+                    for lbl in labels {
+                        visit(lbl.ld_type);
+                    }
+                }
+            }
+            if let Some(ret) = ext.ext_ret_type {
+                visit(ret);
+            }
+        }
+        SignatureItem::SigModule(..)
+        | SignatureItem::SigModtype(..)
+        | SignatureItem::SigClass
+        | SignatureItem::SigClassType => {}
     }
 }
 
@@ -7869,11 +7866,22 @@ fn rewrite_sig_by_path_prefix_index(
     }
 }
 
+/// Name what the signature of a unit read from a file or taken from a compile
+/// binds by its path from the unit: every type expression, every declared
+/// path, and in nested signatures what an enclosing one binds. The alias
+/// targets that name a sibling stay (`AliasTargets::KeepRaw`).
+pub(crate) fn qualify_loaded_signature(sig: &mut Signature, unit: &Path, ctx: &TypeContext) {
+    substitute_type_paths_in_sig(sig, unit, ctx);
+    qualify_unit_sig_decl_paths_in_place(sig, unit, ctx);
+    substitute_submodule_paths(sig, unit, ctx);
+    super::enclosing_names::qualify_enclosing_names(sig, unit, ctx);
+}
+
 /// Recursively substitute type paths in sub-module signatures.
 /// For a module like Belt with sub-modules Array, Map, etc.,
 /// the types in Belt.Array should have paths like Pdot(Pdot(Pident "Belt") "Array") "t"
 /// instead of Pident "t".
-pub fn substitute_submodule_paths(
+fn substitute_submodule_paths(
     sig_items: &[SignatureItem],
     module_path: &Path,
     ctx: &TypeContext,

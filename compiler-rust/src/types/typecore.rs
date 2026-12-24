@@ -22302,7 +22302,9 @@ where
                             ),
                             md_attributes: md.md_attributes.clone(),
                             md_loc: md.md_loc,
-                            md_path: md.md_path.as_ref().map(type_path),
+                            md_path: md
+                                .md_path
+                                .map(|path| *module_path(&std::sync::Arc::new(path))),
                         },
                         *rec_status,
                     )

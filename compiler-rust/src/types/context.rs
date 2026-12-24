@@ -4892,13 +4892,7 @@ impl TypeContext {
         // persistent structure's component lazy. Loading whichever CMI the
         // force requested lets the Rust force point consume the same
         // `Subst.signature` stamps instead of special-casing one module family.
-        crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, &module_path, self);
-        crate::cmi::persistent_env::qualify_unit_sig_decl_paths_in_place(
-            &mut sig,
-            &module_path,
-            self,
-        );
-        crate::cmi::persistent_env::substitute_submodule_paths(&sig, &module_path, self);
+        crate::cmi::persistent_env::qualify_loaded_signature(&mut sig, &module_path, self);
         Some(Arc::new(sig))
     }
 
