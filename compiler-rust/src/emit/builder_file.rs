@@ -51,7 +51,7 @@ pub(crate) struct File<'f> {
 
 impl<'a> Builder<'a> {
     /// A string literal without a row. O(length).
-    fn text_of(&self, text: &str) -> StringLiteral<'a> {
+    pub(super) fn text_literal(&self, text: &str) -> StringLiteral<'a> {
         StringLiteral::new(SPAN, literal::arena_string(text, self.ast.allocator()), None, &self.ast)
     }
 
@@ -67,8 +67,8 @@ impl<'a> Builder<'a> {
         let attributes = (!import.attributes.is_empty()).then(|| {
             let mut entries = ArenaVec::with_capacity_in(import.attributes.len(), &self.ast);
             entries.extend(import.attributes.iter().map(|(key, value)| {
-                let key = ImportAttributeKey::StringLiteral(self.text_of(key));
-                ImportAttribute::new(SPAN, key, self.text_of(value), &self.ast)
+                let key = ImportAttributeKey::StringLiteral(self.text_literal(key));
+                ImportAttribute::new(SPAN, key, self.text_literal(value), &self.ast)
             }));
             WithClause::boxed(SPAN, WithClauseKeyword::With, entries, &self.ast)
         });
@@ -77,7 +77,7 @@ impl<'a> Builder<'a> {
         Statement::new_import_declaration(
             SPAN,
             Some(specifiers),
-            self.text_of(import.path),
+            self.text_literal(import.path),
             None,
             attributes,
             ImportOrExportKind::Value,
@@ -90,7 +90,7 @@ impl<'a> Builder<'a> {
     fn require(&self, import: &Import<'_>) -> Statement<'a> {
         let require = Expression::new_identifier(SPAN, "require", &self.ast);
         let mut arguments = ArenaVec::with_capacity_in(1, &self.ast);
-        arguments.push(Argument::StringLiteral(ArenaBox::new_in(self.text_of(import.path), &self.ast)));
+        arguments.push(Argument::StringLiteral(ArenaBox::new_in(self.text_literal(import.path), &self.ast)));
         let mut value = Expression::new_call_expression(SPAN, require, None, arguments, false, &self.ast);
         if import.default {
             value = self.member(value, "default");
@@ -129,7 +129,7 @@ impl<'a> Builder<'a> {
         all.extend(statements);
         let mut directives = ArenaVec::new_in(&self.ast);
         if file.commonjs {
-            directives.push(Directive::new(SPAN, self.text_of("use strict"), "use strict", &self.ast));
+            directives.push(Directive::new(SPAN, self.text_literal("use strict"), "use strict", &self.ast));
             for export in file.exports {
                 let value = Expression::Identifier(ArenaBox::new_in(self.occurrence(export.variable), &self.ast));
                 all.push(self.set_export(&js_export_name_cow(export.name), value));
@@ -203,7 +203,7 @@ impl<'a> Builder<'a> {
         // A debug build prints a variable without a name as a hole of none.
         let unnamed = format!("{mark}$");
         let mut scoping = Self::scoping(names.map(|name| if cfg!(debug_assertions) && name.is_empty() { &unnamed } else { name }));
-        for (index, raw) in self.raws.iter().enumerate() {
+        for (index, raw) in self.raws.iter().enumerate().filter(|(_, raw)| raw.own.is_none()) {
             self.text.clear();
             write!(self.text, "{mark}{index}$").expect("writing a String cannot fail");
             scoping.set_symbol_name(SymbolId::from_usize(raw.variable as usize), self.text.as_str().into());
