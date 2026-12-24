@@ -2653,6 +2653,18 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
             View::Let(kind, x, ex, body) => {
                 self.write_let(Some(a), kind, &x, ex, KeyBody::Raw(body), out)
             }
+            // `Lsequence (arg, lambda_unit)` in OCaml (lambda.ml:1256-1258).
+            View::Prim(Primitive::Pignore, &[arg], _) => {
+                out.byte(key_tag::SEQUENCE);
+                self.write_raw(a, arg, out)?;
+                self.count += 1;
+                if self.count > MAX_RAW {
+                    return None;
+                }
+                out.byte(key_tag::CONST);
+                crate::lambda::lam_constant::Constant::JsUndefined { is_unit: true }.encode(out);
+                Some(())
+            }
             View::Prim(primitive, args, _) => {
                 charge_logical_record_fields(&mut self.count, primitive, args.len())?;
                 out.byte(key_tag::PRIM);
@@ -8298,14 +8310,18 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
     )
 }
 
-/// Check if v approximately appears in lam.
-/// Equivalent to OCaml's `approx_present`.
-/// matching.ml `approx_present`: anything but a constant, a static raise,
-/// a primitive, an alias let or a variable (including `Lglobal_module`)
-/// counts as present.
+/// matching.ml:2621 `approx_present`: whether `v` may appear in `lam`.
+/// Anything but a constant, a static raise, a primitive, an alias let or a
+/// variable (including `Lglobal_module`) counts as present. So does
+/// `%ignore`: it is a primitive only here, and in OCaml the sequence
+/// `Lsequence (arg, lambda_unit)` (lambda.ml:1256-1258). It is the only
+/// primitive of the raw terms that OCaml has as another node: `%identity`
+/// is gone before matching (`mk_builtin`), and `PextensionSlotEq` stands
+/// for two nested primitives with the same operands. O(nodes read).
 fn approx_present(a: &impl RawLambdaRead, v: &Ident, lam: RawLambda) -> bool {
     match a.view(lam) {
         View::Const(_) => false,
+        View::Prim(Primitive::Pignore, ..) => true,
         View::StaticRaise(_, args) | View::Prim(_, args, _) => {
             args.iter().any(|arg| approx_present(a, v, *arg))
         }
@@ -8320,7 +8336,7 @@ fn approx_present(a: &impl RawLambdaRead, v: &Ident, lam: RawLambda) -> bool {
 /// Lower a binding into the appropriate branch.
 /// Equivalent to OCaml's `lower_bind`.
 fn lower_bind<B: RawLambdaBuilder>(b: &B, v: &Ident, arg: &RawLambda, lam: RawLambda) -> RawLambda {
-    // OCaml `compiler/ml/matching.ml:2413-2435` rebuilds only the branch that
+    // OCaml `compiler/ml/matching.ml:2630-2654` rebuilds only the branch that
     // needs the alias binding.
     let present = |l: RawLambda| approx_present(&*b.get(), v, l);
     match b.node(lam) {
@@ -8332,11 +8348,11 @@ fn lower_bind<B: RawLambdaBuilder>(b: &B, v: &Ident, arg: &RawLambda, lam: RawLa
                 (false, false, false) => lam,
                 (false, true, false) => {
                     let then_ = lower_bind(b, v, arg, then_);
-                    b.if_raw(cond, then_, else_)
+                    b.if_(cond, then_, else_)
                 }
                 (false, false, true) => {
                     let else_ = lower_bind(b, v, arg, else_);
-                    b.if_raw(cond, then_, else_)
+                    b.if_(cond, then_, else_)
                 }
                 _ => bind(b, LetKind::Alias, v, arg, lam),
             }
@@ -8373,7 +8389,7 @@ fn lower_bind<B: RawLambdaBuilder>(b: &B, v: &Ident, arg: &RawLambda, lam: RawLa
                 })
             }
         }
-        // matching.ml:2407-2410: eliminate `let v = arg in v`; lower_bind is
+        // matching.ml:2650-2653: eliminate `let v = arg in v`; lower_bind is
         // only used for alias bindings, so `arg` is pure.
         Node::Var(_) if matches!(b.as_var(lam), Some(u) if u.same(v)) => *arg,
         _ => bind(b, LetKind::Alias, v, arg, lam),
@@ -10442,6 +10458,24 @@ mod tests {
         assert_eq!(table.entries.len(), count);
     }
 
+    /// matching.ml:2621-2654: a binding moves into the one branch of an `if`
+    /// that may use it. `ignore(1)` is a sequence in OCaml, which may.
+    #[test]
+    fn a_binding_stays_above_a_conditional_with_an_ignore() {
+        use crate::lambda::lam_constant::Constant;
+        let b = RawArena::new();
+        let p = Ident::create_local("p");
+        let (field, one) = (b.var(Ident::create_local("v")), b.const_(Constant::int(1)));
+        let field = b.prim(Primitive::Pnegint, &[field], LamLoc::NONE);
+        let cond = b.var(Ident::create_local("c"));
+        let ignored = b.prim(Primitive::Pignore, &[one], LamLoc::NONE);
+        for (other, moves) in [(one, true), (ignored, false)] {
+            let lam = b.if_raw(cond, b.var(p), other);
+            let lowered = lower_bind(&b, &p, &field, lam);
+            assert_eq!(matches!(b.get().view(lowered), View::If(..)), moves);
+        }
+    }
+
     /// The classes of `Lambda.make_key` (`compiler/ml/lambda.ml:432-466`).
     #[test]
     fn keys_follow_make_key_normalization() {
@@ -10511,6 +10545,9 @@ mod tests {
         );
         assert_ne!(key(b.seq(int(1), int(2))), key(add(int(1), int(2))));
         assert_ne!(key(int(1)), key(b.const_(Constant::string("1"))));
+        // `%ignore` is `Lsequence (arg, lambda_unit)` in OCaml.
+        let ignored = b.prim(Primitive::Pignore, &[int(1)], LamLoc::NONE);
+        assert_eq!(key(ignored), key(b.seq(int(1), b.unit())));
         // Locations are not part of a key.
         let located = b.prim(Primitive::Paddint, &[int(1), int(2)], LamLoc::for_test(7));
         assert_eq!(key(located), key(add(int(1), int(2))));

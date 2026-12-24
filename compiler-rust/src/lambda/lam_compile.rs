@@ -4219,7 +4219,8 @@ impl LambdaCompiler {
                 // 1315-1344). Compile the body through the normal return path
                 // so direct self calls inside `try` stay as calls, while the
                 // handler can still trigger the self-tailcall loop.
-                let body_block = self.compile_return_block(a, body);
+                let body_block =
+                    self.with_try_body_context(|this| this.compile_return_block(a, body));
                 let handler_block = self.compile_tail_loop_return_block(a, handler, tail_loop);
                 BlockOutput::make(vec![self.try_statement(body_block, &exn, handler_block)])
             }
@@ -4228,7 +4229,9 @@ impl LambdaCompiler {
                     a,
                     body,
                     finally,
-                    |this, a, lam| this.compile_return_block(a, lam),
+                    |this, a, lam| {
+                        this.with_try_body_context(|this| this.compile_return_block(a, lam))
+                    },
                 )])
             }
             Node::Switch {

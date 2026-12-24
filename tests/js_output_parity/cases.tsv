@@ -59,6 +59,7 @@ tests/js_output_parity/fixtures/argument_evaluation_order_patterns.res
 tests/js_output_parity/fixtures/self_tail_loop_labels.res
 tests/js_output_parity/fixtures/inherited_loop_labels.res
 tests/js_output_parity/fixtures/unit_conditional_returns.res	
+tests/js_output_parity/fixtures/conditional_order.res	
 tests/js_output_parity/fixtures/flatten_cond_predicate_closure.res	
 tests/js_output_parity/fixtures/tailcall_inline_closure_argument.res	
 tests/js_output_parity/fixtures/tailcall_inline_facts.res	
@@ -72,6 +73,8 @@ tests/js_output_parity/fixtures/record_rest_reads.res
 tests/js_output_parity/fixtures/record_rest_jsx_reads.res	-bs-jsx 4
 tests/js_output_parity/fixtures/variant_tag_reads.res	
 tests/js_output_parity/fixtures/record_rest_source_map	
+tests/js_output_parity/fixtures/function_body_patterns.res	
+tests/js_output_parity/fixtures/function_body_source_map	
 tests/js_output_parity/fixtures/runtime_tag_literals.res	
 tests/js_output_parity/fixtures/integer_tag_literals.res	
 tests/js_output_parity/fixtures/effect_values.res	

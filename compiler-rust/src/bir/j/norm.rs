@@ -275,30 +275,12 @@ pub fn je6_js_or(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
     p::bin(b, BinOp::Or, left, right)
 }
 
-/// J-E7, B:512 cond. A loop removes one nested conditional, leading negation,
+/// J-E7, B:512 cond: the rules of `econd` in OCaml's order
+/// (js_exp_make.ml:1336-1377), equal branches last. A loop removes one nested conditional, leading negation,
 /// or comma suffix per successful iteration; suffix reconstruction is iterative.
 pub fn je7_cond(b: &mut Bir, mut test: NodeId, mut yes: NodeId, mut no: NodeId) -> NodeId {
     let mut suffixes = 0;
     let value = loop {
-        if let (
-            View::JSeq {
-                first: y,
-                second: yu,
-            },
-            View::JSeq {
-                first: n,
-                second: nu,
-            },
-        ) = (b.view(yes), b.view(no))
-        {
-            if p::undefined(b, yu) && p::undefined(b, nu) {
-                p::retain(b, &[yes, no], &[y, n]);
-                yes = y;
-                no = n;
-                suffixes += 1;
-                continue;
-            }
-        }
         let selected = match b.view(test) {
             View::JBool => Some(if p::bool_of(b, test) == Some(true) {
                 yes
@@ -320,14 +302,6 @@ pub fn je7_cond(b: &mut Bir, mut test: NodeId, mut yes: NodeId, mut no: NodeId) 
         if p::bool_of(b, yes) == Some(true) && p::bool_of(b, no) == Some(false) {
             p::retain(b, &[test, yes, no], &[test]);
             break test;
-        }
-        if p::equal(b, yes, no) {
-            b.release(no);
-            if p::pure(b, test) {
-                b.release(test);
-                break yes;
-            }
-            break p::seq(b, test, yes);
         }
         if let View::JCond {
             condition: c,
@@ -369,36 +343,56 @@ pub fn je7_cond(b: &mut Bir, mut test: NodeId, mut yes: NodeId, mut no: NodeId) 
                 continue;
             }
         }
-        if let View::JNot { value: inner } = b.view(test) {
+        if let View::JNot { value: inner } = b.view(test)
+            && p::int_of(b, no) != Some(0)
+            && !p::undefined(b, no)
+        {
             p::retain(b, &[test], &[inner]);
-            if p::int_of(b, no) != Some(0) && !p::undefined(b, no) {
-                test = inner;
-                std::mem::swap(&mut yes, &mut no);
+            test = inner;
+            std::mem::swap(&mut yes, &mut no);
+            continue;
+        }
+        if let (
+            View::JSeq {
+                first: y,
+                second: yu,
+            },
+            View::JSeq {
+                first: n,
+                second: nu,
+            },
+        ) = (b.view(yes), b.view(no))
+        {
+            if p::undefined(b, yu) && p::undefined(b, nu) {
+                p::retain(b, &[yes, no], &[y, n]);
+                yes = y;
+                no = n;
+                suffixes += 1;
                 continue;
             }
-            test = p::node(b, View::JNot { value: inner }, 0);
-            break p::node(
-                b,
-                View::JCond {
-                    condition: test,
-                    then_: yes,
-                    else_: no,
-                },
-                0,
-            );
         }
-        if p::bool_of(b, no) == Some(false) && p::pure(b, test) && p::pure(b, yes) {
-            if let Some(value) = je9_simplify_and(b, test, yes, &mut 0) {
+        if p::bool_of(b, no) == Some(false) {
+            if p::pure(b, test)
+                && p::pure(b, yes)
+                && let Some(value) = je9_simplify_and(b, test, yes, &mut 0)
+            {
                 b.release(no);
                 break value;
             }
-        }
-        if p::bool_of(b, yes) == Some(false) {
+        } else if p::bool_of(b, yes) == Some(false) {
             // A failed speculative simplification must preserve the original test.
             if let Some(value) = super::logic::negated_and(b, test, no, &mut 0) {
                 b.release(yes);
                 break value;
             }
+        }
+        if p::equal(b, yes, no) {
+            b.release(no);
+            if p::pure(b, test) {
+                b.release(test);
+                break yes;
+            }
+            break jm1_js_seq(b, test, yes);
         }
         break p::node(
             b,
@@ -413,7 +407,7 @@ pub fn je7_cond(b: &mut Bir, mut test: NodeId, mut yes: NodeId, mut no: NodeId) 
     let mut value = value;
     for _ in 0..suffixes {
         let u = p::node(b, View::JUndefined, 0);
-        value = p::seq(b, value, u);
+        value = jm1_js_seq(b, value, u);
     }
     value
 }
