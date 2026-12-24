@@ -368,11 +368,11 @@ pub struct Template {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[repr(C)]
 pub(crate) struct TemplatePools {
-    lists: u32,
-    params: u32,
-    param_len: u32,
-    externals: u32,
-    external_len: u32,
+    pub(super) lists: u32,
+    pub(super) params: u32,
+    pub(super) param_len: u32,
+    pub(super) externals: u32,
+    pub(super) external_len: u32,
 }
 
 /// O(1): the list slots of `template` in `lists` (`Graph::template_lists`

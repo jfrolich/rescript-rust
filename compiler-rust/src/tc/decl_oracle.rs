@@ -17,7 +17,8 @@ use super::decl::{
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::{Key, Scopes, UnitSource};
+use super::names::ModuleShape;
+use super::scope::{Key, Namespace, Scopes, UnitSource};
 use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -1745,6 +1746,55 @@ impl NewSide {
         assert_eq!(self.print(&instance, false), own);
     }
 
+    /// The path of a type of another unit, as its row spells it.
+    pub fn foreign_path(&self, type_index: u32) -> String {
+        let mut rows = self.st.foreign.rows.iter();
+        let row = rows.find(|row| row.type_index == type_index);
+        let row = row.expect("a type of another unit");
+        let unit = &self.scopes.units[row.unit as usize];
+        let mut out = String::new();
+        if row.spelling == NONE {
+            out.push_str(self.scopes.names.text(unit.name));
+            write_declared(&mut out, &unit.segment, ExportKind::Type, row.declaration);
+        } else {
+            self.write_spelling(&mut out, row.spelling);
+            write_item(&mut out, &unit.segment, ExportKind::Type, row.declaration);
+        }
+        out
+    }
+
+    /// The translation of the annotations of `arena`.
+    pub fn annot<'a>(&'a mut self, arena: &'a ParseArena) -> Annot<'a> {
+        Annot {
+            c: &mut self.c,
+            scopes: &mut self.scopes,
+            arena,
+            st: &mut self.st,
+            units: &mut self.units,
+        }
+    }
+
+    /// Forget the unit (`Decls::reset`).
+    pub fn reset(&mut self) {
+        self.decls
+            .reset(&mut self.c, &mut self.scopes, &mut self.st);
+    }
+
+    /// Open the module a path names in the current scope, as an `open` item
+    /// will (R5b).
+    pub fn open(&mut self, path: &str) {
+        let names: Vec<Name> = path.split('.').map(|name| self.scopes.names.intern(name)).collect();
+        let mut modules = Vec::new();
+        let found = self.scopes.lookup_path(Namespace::Module, &names, &mut modules, &mut self.units);
+        modules.push(found.expect("a module"));
+        let root = self.st.foreign.module_spelling(&mut self.scopes, &mut self.units, &modules, NONE);
+        let shape = self.scopes.module_shape(modules.last().unwrap().item, &mut self.units);
+        let Ok(ModuleShape::Structure(table)) = shape else {
+            panic!("no structure: {path}")
+        };
+        self.scopes.open(table, 0, root, 0);
+    }
+
     /// The path of a spelled module, from the unit it starts at.
     fn write_spelling(&self, out: &mut String, spelling: u32) {
         let row = self.st.foreign.spellings[spelling as usize];
@@ -1830,22 +1880,10 @@ impl NewSide {
             CONSTR => {
                 match PREDEFINED.get(node.a as usize) {
                     Some(declared) => out.push_str(declared.name),
-                    None => match self.st.foreign.rows.iter().find(|row| row.type_index == node.a) {
-                        Some(row) => {
-                            if row.spelling == NONE {
-                                let unit = &self.scopes.units[row.unit as usize];
-                                out.push_str(self.scopes.names.text(unit.name));
-                                write_declared(out, &unit.segment, ExportKind::Type, row.declaration);
-                            } else {
-                                self.write_spelling(out, row.spelling);
-                                let segment = &self.scopes.units[row.unit as usize].segment;
-                                write_item(out, segment, ExportKind::Type, row.declaration);
-                            }
-                        }
-                        None => {
-                            out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name));
-                        }
-                    },
+                    None if self.st.foreign.rows.iter().any(|row| row.type_index == node.a) => {
+                        out.push_str(&self.foreign_path(node.a));
+                    }
+                    None => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
                 }
                 if node.arity() == 0 {
                     ("", "", node.b + 1)

@@ -167,6 +167,13 @@ impl ForeignTypes {
         params.clear();
     }
 
+    /// The entries that name something, counted over the whole tables: what a
+    /// reset leaves 0.
+    #[cfg(test)]
+    pub fn live(&self) -> usize {
+        self.slots.iter().filter(|&&slot| slot != NONE).count() + self.spelled.len()
+    }
+
     /// Amortized O(1), once a predefined type and worker: `name` is the
     /// predefined type `type_index`.
     pub fn set_predefined(&mut self, name: Name, type_index: u32) {

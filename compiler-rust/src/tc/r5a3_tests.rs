@@ -971,7 +971,7 @@ fn unused_types_are_reported_as_ocaml_does() {
 
 /// Everything a worker holds that the check of a unit can read or gives:
 /// names as text, since a worker keeps the names of the units before.
-fn state(side: &NewSide) -> Vec<String> {
+pub(super) fn state(side: &NewSide) -> Vec<String> {
     let name = |name: u32| match name {
         NONE => "-",
         name => side.scopes.names.text(Name(name)),
