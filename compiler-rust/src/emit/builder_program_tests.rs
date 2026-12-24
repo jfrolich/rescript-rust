@@ -750,7 +750,7 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
 
 /// A variable that is printed has a name; one that is not needs none.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "a variable without a name is printed"))]
+#[should_panic(expected = "a variable without a name is printed")]
 fn a_variable_without_a_name_is_not_printed() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
