@@ -2637,7 +2637,7 @@ fn refine_arg_type(nolabel: bool, typ: &CoreType, arena: &ParseArena) -> Attr {
                 arena.mark_used_attribute(attr);
                 // Try int first (mirrors OCaml's is_single_int check first)
                 if let Some(i) = get_payload_int(payload, arena) {
-                    return Attr::ArgCst(Cst::ArgIntLit(i as i64));
+                    return Attr::ArgCst(Cst::ArgIntLit(i));
                 }
                 // Then a semantic string, then a `json` literal.
                 match checked(get_payload_string_or_json(payload, arena)) {
@@ -2868,7 +2868,8 @@ fn get_as_int_attr(attrs: &[Attribute], arena: &ParseArena) -> Option<i64> {
                             if matches!(suffix, Some('n')) {
                                 return None;
                             }
-                            let v = arena.get_string(*s).parse::<i64>().ok();
+                            let source = arena.get_string(*s);
+                            let v = crate::types::decl::parse_ocaml_int_literal(source);
                             if v.is_some() {
                                 arena.mark_used_attribute(attr);
                             }
@@ -3128,7 +3129,8 @@ fn map_row_fields_into_ints(row_fields: &[RowField], arena: &ParseArena) -> Vec<
                 // Check for @as(int) attribute
                 let value = match get_as_int_attr(attrs, arena) {
                     Some(v) => {
-                        counter = v + 1; // Next default value is one more
+                        // Next default value is one more
+                        counter = crate::types::decl::wrap_ocaml_int(v + 1);
                         v
                     }
                     None => {
@@ -4120,11 +4122,14 @@ fn return_wrapper_config_warning(
     }
 }
 
-/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int)
+/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int,
+/// whose `int_of_string` takes a radix prefix and `_`). The value keeps its 63
+/// bits, which signature inclusion compares; the lowering prints an int32
+/// (compiler/core/lam_compile_const.ml:70).
 fn get_payload_int_result(
     payload: &current::Payload,
     arena: &ParseArena,
-) -> PpxResult<Option<i32>> {
+) -> PpxResult<Option<i64>> {
     match payload {
         current::Payload::PStr(items) if items.len() == 1 => {
             if let StructureItemDesc::Pstr_eval(eval_inner) = &items[0].pstr_desc {
@@ -4136,11 +4141,9 @@ fn get_payload_int_result(
                     if matches!(suffix, Some('n')) {
                         return Ok(None);
                     }
-                    return arena
-                        .get_string(*name)
-                        .parse::<i32>()
+                    return crate::types::decl::parse_ocaml_int_literal(arena.get_string(*name))
                         .map(Some)
-                        .map_err(|_| PpxError::int_of_string_failure());
+                        .ok_or_else(PpxError::int_of_string_failure);
                 }
             }
             Ok(None)
@@ -4149,7 +4152,7 @@ fn get_payload_int_result(
     }
 }
 
-fn get_payload_int(payload: &current::Payload, arena: &ParseArena) -> Option<i32> {
+fn get_payload_int(payload: &current::Payload, arena: &ParseArena) -> Option<i64> {
     get_payload_int_result(payload, arena).ok().flatten()
 }
 

@@ -8384,9 +8384,6 @@ the legacy printer in each; the tests hold both texts.
   quotes off (`js_dump_property.ml`, `property_key`) and writes the plain
   key. `Build`'s `Object` compares after and writes the computed one.
 - A `[Symbol.for("name")]` key: `Build` gives the file up.
-- `1e400`: `Build::number` writes `Infinity`; `Builder::number` did too.
-- A float tag with a separator, `@as(1_000.5)`: `Build` gives the file up;
-  the builder writes `1000.5`, as OCaml does.
 
 One text is not the legacy printer's: it writes the source of a record
 rest at level 0 (`js_dump.ml:592`), so `(a, b)` becomes two arguments and
@@ -8396,7 +8393,7 @@ printer. The one program tried has its comma moved out before (`g(),
 
 **What moved out of `walk.rs`, and what stays there until T6f.** Decided by
 the constructors now: `optional_argument`, `template_supported`,
-`block_supported`, `block_float_tag`, `block_elements`, and of
+`block_supported`, `block_elements`, and of
 `build.rs` `caml_block`, `block_property`, `block_tag`, `throw_value`,
 `record_rest`, `template`, `json`. All of them stay as they are while
 `emit/build.rs` and the naming pass call them; T6f deletes them from
@@ -8483,7 +8480,6 @@ compiler from the source shown; `ext` and `later` are externals.
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
    ```
-
 4. *A `@tag` label that is no JavaScript name.* OCaml writes a dot and the
    label for every read (js_dump.ml:952). `v.my-kind` and `v.a.b` parse and read
    something else; a label such as `0` or `a b`, and an exotic name (`\"Foo"`),
@@ -8495,11 +8491,21 @@ compiler from the source shown; `ext` and `later` are externals.
    @tag("my-kind") type v = A({x: int}) | B({y: int})
    let f = v => switch v { | A({x}) => x | B({y}) => y }
    ```
+5. *A float with zeros in front that OCaml drops wrongly* (`js_number.ml`,
+   `transform`). It drops zeros up to a digit that is not zero or to the last one
+   before a point, does not expect an exponent, a separator or a sign there, and
+   writes the name `e1` for `0e1`, and `-007.5` and `00.5`, which do not parse in
+   strict code. Every printer writes the number that was meant: `0e1`, `-7.5`,
+   `0.5` (`normalize_float_literal_for_js`; the table of spellings is in
+   `a_float_is_ocaml_s_text_where_that_is_a_number`). The printer in use does
+   this too, so the comparison at the flip does not differ here; the one with
+   OCaml does.
 
-The tag `@as(0x1.8) A(int)` is not one of them: OCaml writes `TAG: 1.5`, and so
-does the builder. The printer in use writes `TAG: 0x1.8` and `case 0x1.8`, which
-is no JavaScript: a defect of that printer, to be corrected before the flip, or
-the comparison differs there too.
+   ```rescript
+   let a = 0e1
+   let b = -007.5
+   let c = 0_00.5
+   ```
 
 #### T6d: statements, functions, JSX and the program
 
@@ -8606,7 +8612,7 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
    (`is_same_import`), not the import's id: two ids can name one value.
 
 **What moves out of `walk.rs`, `build.rs` and `program.rs`** to the
-constructors: `finish_binding`, `range_supported`, `switch_tag_supported`,
+constructors: `finish_binding`, `range_supported`,
 `rest_declaration`, the static half of `jsx_form`, `raw_wrapping` (split into
 the classification and the wrapping, shared), `Build::{params, range, case,
 switch_tag, raw, jsx_call, jsx_element, jsx_children, jsx_tag, label}`, and the
@@ -8641,10 +8647,10 @@ not proved.
 | JSX sequence container | `write_element` | two outputs of the corpus: `{(a, b)}` in kept JSX | T6e: `oxc_codegen` drops the parentheses, so it needs another form of the node |
 | non-string function directive | `function` | `@directive("use strict")` | T6e: OCaml writes the text as a statement, which raw JavaScript can hold |
 | source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | T6y |
-| float literal | `scalar`, `number` | none: a tag is made a number as a constant is, `0x1.8` too, and the parser refuses what is no number | T6f asserts it |
+| float literal | `scalar`, `number` | `@as(0b1.5) A(int)`, `let a = 0o1.5`, `0b1e3`: the parser lets a point or an exponent through behind the prefixes `0b` and `0o`, and OCaml writes `b1.5`. Check mode panics on them (`bir/lower/konst.rs`, `untagged.rs`, `variant.rs`: "valid ... float") | T6f, which decides what they are: no other printer is left after the flip |
 | standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
 | assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
-| non-decimal bigint | `number` | none: the parser refuses the literal | T6f asserts it |
+| non-decimal bigint | `number` | none: the parser refuses the literal, in a constant and in a tag | T6f asserts it |
 | block literal: size of a polymorphic variant | `block_literal` | none: `#a(1, 2)` holds one tuple | T6f asserts it |
 | template segment count; invalid JSON expression | `template`, `tagged`, `json` | none: the parser and the external's check | T6f asserts it |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
