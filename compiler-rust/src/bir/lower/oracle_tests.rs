@@ -967,7 +967,7 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// record rest the statement of its value, as pass 3 does where it maps one:
 /// it does not map the function literals among the arguments of a call it
 /// inlines; 9, after pass 4, spells every read of a field of such a rest
-/// `undeclared`.
+/// `undeclared`; 10 is pass 5 in a unit that preserves JSX.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -978,6 +978,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
             3 => crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, assignable),
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
+            10 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, true),
             6 => shake(program),
             7 => {
                 crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut program.program);

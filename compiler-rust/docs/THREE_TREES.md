@@ -8381,8 +8381,9 @@ exact:
   the replay takes the call apart, after the declarations around it were read. It
   leaves the count where it is marked (`Scope::gone`), and its release takes
   nothing more.
-- A copy prints as its origin, so in a unit with a copy the counts are summed by
-  origin (`Plan::count_remaining`), as the splice does with `built`.
+- A copy prints as its origin, and the pass counts by identifier. A copy has the
+  uses of its origin, so both are used or neither is, and each is asked for
+  itself.
 
 The element that a reference in the block itself keeps is always used. A rest and
 its fields share one status (ml:92-100). Purity is the `STRICT` flag of the value

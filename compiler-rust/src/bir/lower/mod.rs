@@ -929,7 +929,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             }
             let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
             project::project(&mut self.js, &mut self.arena, plan, fresh);
-            plan.count_remaining(&self.arena);
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);

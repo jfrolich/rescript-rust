@@ -512,22 +512,24 @@ fn deep_constant<'r, B: Js>(js: &B, a: &'r Pools, item: B::Ref<'r>, steps: &mut 
 /// (`mark_dead_code`, js_pass_flatten_and_mark_dead.ml:34-165): exported, used,
 /// or dead, with an effect or without. The pass counts a use wherever it
 /// stands, also in a declaration that is dead itself, so the count of a
-/// variable is all there is to ask: no order, and no second round. It is
+/// variable is all there is to ask: no order, and no second round. A copy of a
+/// function has the uses of its origin, so each answers for itself. It is
 /// asked where the replay reaches the declaration, when the elements of its
 /// block are declared (`splice::open_list`) and the value is what it stays.
 /// The rest and its fields share one status (ml:92-100). A rest has an effect.
 /// Cost: O(1), one read per field of a rest.
-pub(crate) fn status<B: JsStmt>(js: &B, a: &Pools, plan: &Plan<B>, statement: &B::S) -> UsedStats {
+pub(crate) fn status<B: JsStmt>(js: &B, a: &Pools, statement: &B::S) -> UsedStats {
     let var = js.declared(a, statement).expect("a declaration declares");
     let scope = a.js_scope.as_ref().expect("lowering scope");
     let rest = js.stmt_kind(a, statement) == Kind::Rest;
     if scope.facts[a.vars.j_origin[var.index()].index()].state & VarFacts::EXPORTED != 0 {
         return UsedStats::Exported;
     }
-    let used = plan.uses(a, var) != 0
+    let is_used = |var: VarId| scope.uses[var.index()].remaining != 0;
+    let used = is_used(var)
         || (rest && {
             let JsPayload::Rest(fields) = a.javascript(js.rest_info(a, statement)) else { unreachable!("the information of a rest is its fields") };
-            a.rest_fields(*fields).iter().any(|field| field.binding.is_some_and(|field| plan.uses(a, field) != 0))
+            a.rest_fields(*fields).iter().any(|field| field.binding.is_some_and(is_used))
         });
     if used {
         UsedStats::Used

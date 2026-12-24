@@ -212,8 +212,7 @@ pub(crate) struct Plan<B: JsStmt> {
     visits: Vec<Visit>,
     waiting: Vec<(Wait, u32)>,
     tasks: Vec<Task>,
-    /// Uses by origin, for a unit with copies: those built, then those that
-    /// remain ([`Plan::count_remaining`]).
+    /// Uses built, by origin, for a unit with copies.
     totals: Vec<u32>,
     /// A variable of the unit prints as another.
     copied: bool,
@@ -601,29 +600,6 @@ impl<B: JsStmt> Plan<B> {
             }
         }
         scope.close_steps += self.calls.len() + scope.decisions.len();
-    }
-
-    /// The uses by origin once no reference comes or goes any more but with a
-    /// call the replay takes apart (`ScopeRow::GONE`, which none counts):
-    /// what [`Plan::uses`] reads. Cost: O(1); one read per variable in a unit
-    /// with a copy.
-    pub(crate) fn count_remaining(&mut self, a: &Pools) {
-        if self.copied {
-            let origins = &a.vars.j_origin;
-            self.totals.clear();
-            self.totals.resize(origins.len(), 0);
-            for (uses, origin) in a.js_scope.as_ref().expect("lowering scope").uses.iter().zip(origins) {
-                self.totals[origin.index()] += uses.remaining;
-            }
-        }
-    }
-
-    /// The uses of what `var` prints as in the final lists, but for the
-    /// reference that stands in the place of an element
-    /// (`JsStmt::name_elements`) in a unit with a copy. O(1).
-    pub(crate) fn uses(&self, a: &Pools, var: VarId) -> u32 {
-        let remaining = a.js_scope.as_ref().expect("lowering scope").uses[var.index()].remaining;
-        if self.copied { self.totals[a.vars.j_origin[var.index()].index()].max(remaining) } else { remaining }
     }
 
     /// Elements of the block `row`, the value of `var`, are declared before

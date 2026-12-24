@@ -1225,7 +1225,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     fn statement(&mut self, mut statement: B::S) {
         let kind = self.js.stmt_kind(self.bir, &statement);
         if matches!(kind, Kind::Declare | Kind::Rest) {
-            let status = super::project::status(&*self.js, self.bir, self.plan, &statement);
+            let status = super::project::status(&*self.js, self.bir, &statement);
             self.js.set_status(self.bir, &mut statement, status);
         }
         // Not printed: nothing in it is named. Its functions are walked all the

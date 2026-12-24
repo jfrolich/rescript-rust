@@ -1593,7 +1593,6 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
             allocation_counter::measure(|| {
                 let fresh = rest::Fresh { idents: &mut state.idents, next_order: &mut state.next_order };
                 project::project(&mut js, &mut state.arena, plan, fresh);
-                plan.count_remaining(&state.arena);
             }),
         ].map(|info| info.count_total);
     }

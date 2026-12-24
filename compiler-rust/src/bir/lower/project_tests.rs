@@ -304,6 +304,96 @@ fn an_element_that_an_assignment_writes_is_read_from_its_block() {
 }
 
 #[test]
+fn a_read_that_a_replacement_made_stays() {
+    // `let y = [a, 1]; ext(y); ext(() => { let x = [y, 2]; ext(x);
+    // ext(x[0][0]) })`: the list of `x` closes before that of `y`, so the
+    // read `y[0]` is there when the reads of `y` are replaced. The pass does
+    // not look at what it put in place.
+    let (x, y) = (id("x", 10), id("y", 11));
+    let (text, done) = projected(|a| {
+        let read = item(a, x, 0);
+        let read = Shape::Tuple.read(a, read, 0);
+        let (last, used) = (ext_call(a, &[read]), ext_of(a, &[x]));
+        let body = a.seq_raw(used, last);
+        let elements = [a.var(y), int(a, 2)];
+        let body = let_block(a, LetKind::Strict, x, Shape::Tuple, &elements, body);
+        let inner = lambda(a, &[], body);
+        let (last, used) = (ext_call(a, &[inner]), ext_of(a, &[y]));
+        let body = a.seq_raw(used, last);
+        let elements = [a.var(first()), int(a, 1)];
+        let body = let_block(a, LetKind::Strict, y, Shape::Tuple, &elements, body);
+        lambda(a, &[first()], body)
+    });
+    assert!(text.contains("return ext(y[0]);"), "{text}");
+    assert_eq!(done.projected_reads, 1);
+}
+
+#[test]
+fn a_field_of_a_rest_that_is_written_is_copied() {
+    // `let {k, ...rest} = s; let t = [s.k, ext()]; s.k = 5; ext(t, t[0],
+    // rest)`: the pass asks which variables the source assigns, and `k` is
+    // none. No source gives it: a rest needs a record without mutable fields.
+    let (s, rest, t) = (id("s", 24), id("rest", 25), id("t", 10));
+    let (text, _) = projected(|a| {
+        let args = [a.var(t), item(a, t, 0), a.var(rest)];
+        let used = ext_call(a, &args);
+        let (source, value) = (a.var(s), int(a, 5));
+        let write = super::splice_tests::set_member(a, source, "k", value);
+        let body = a.seq_raw(write, used);
+        let source = a.var(s);
+        let elements = [member(a, source, "k"), ext_call(a, &[])];
+        let body = let_block(a, LetKind::Strict, t, Shape::Tuple, &elements, body);
+        let source = a.var(s);
+        let value = rest_of(a, source, &["k"]);
+        let body = a.let_(LetKind::Strict, rest, value, body);
+        lambda(a, &[first(), s], body)
+    });
+    assert!(text.contains("k = 5;") && text.contains("ext(t, k, rest)"), "{text}");
+}
+
+#[test]
+fn an_item_in_the_tag_of_a_preserved_element_stays() {
+    // `let t = [a, 1]; <t[0] title={t[0]} />`: where JSX is preserved the tag
+    // stays an item, which no lowercase name can take the place of (#7432).
+    // The property is a read like any other.
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, JsxElement, ModuleBindName, ModuleSource, Primitive as P};
+    let t = id("t", 10);
+    let build = |a: &mut LamArena| {
+        let runtime = ModuleSource::ModuleNamed(ExternalModuleName { bundle: "react/jsx-runtime".into(), module_bind_name: ModuleBindName::PhintNothing, import_attributes: None });
+        let jsx = JsxElement {
+            jsx_name: "jsx".into(),
+            jsx_ffi: ExternalDecl { kind: DeclKind::DeclVal { name: "jsx".into() }, module_: Some(runtime), scopes: vec![], variadic: false, effective_arity: 2 },
+            jsx_multi: false,
+            jsx_fragment: false,
+            jsx_spread: false,
+            jsx_props: vec![("title".into(), false)],
+            jsx_children: None,
+            jsx_key: false,
+        };
+        let reads = [item(a, t, 0), item(a, t, 0)];
+        let element = a.prim_raw(P::Pjsx(Box::new(jsx)), &reads, LamLoc::NONE);
+        let elements = [a.var(first()), int(a, 1)];
+        let body = let_block(a, LetKind::Strict, t, Shape::Tuple, &elements, element);
+        lambda(a, &[first()], body)
+    };
+    let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    for (preserve, pass, stay) in [(false, 5, 0), (true, 10, 1)] {
+        let mut a = LamArena::new();
+        let (run, function) = (id("run", 900), build(&mut a));
+        let end = export_of(&mut a, run);
+        let root = a.let_(LetKind::Strict, run, function, end);
+        let lowered = lower_for_names(&a, root, &resolver, false, preserve);
+        let program = bridge_j::export_lowered(&lowered.program).expect("the lowered program exports").program;
+        let text = crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false);
+        let legacy = legacy_text_assigning(build, &[1, 3, 4, pass], &Default::default());
+        assert_eq!([&text, &legacy].map(|text| text.matches("t[0]").count()), [stay; 2], "{text}\n{legacy}");
+        assert!(text.contains("title") && legacy.contains("title"), "{text}\n{legacy}");
+        assert_eq!(lowered.switch_stats.projected.projected_reads, 2 - stay);
+    }
+}
+
+#[test]
 fn an_argument_that_becomes_undefined_is_written() {
     // `let t = [undefined, ext()]; ext(t); let f = (p, q) => ext(p, p, q);
     // return f(t[0], undefined)`: the pass declares `p` before it replaces the
