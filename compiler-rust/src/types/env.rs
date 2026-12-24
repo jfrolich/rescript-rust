@@ -3347,13 +3347,14 @@ pub(crate) fn predef_declarations(ctx: &TypeContext) -> Vec<crate::types::world:
     }
 
     // predef.ml build_initial_env: `char` is an alias of `int`, so a char
-    // literal is its code point.
+    // literal is its code point. It is not immediate (`{decl_abstr with
+    // type_manifest = ..}`, predef.ml:443).
     add_type_with_constrs(
         &mut env,
         predef::ident_char(),
         TypeDeclaration {
             type_manifest: Some(ctx.new_generic_predef_constr(predef::path_int(), vec![])),
-            ..decl_abstr(0, true)
+            ..decl_abstr(0, false)
         },
         ctx,
     );

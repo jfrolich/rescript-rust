@@ -1,0 +1,1 @@
+- Checker rewrite R5a-3: the new checker enters, translates, generalizes and installs a group of abstract types and abbreviations (parameters, stubs, the uses inside a recursive group, `Recursive_abbrev`, `Type_clash`), and one function forgets a unit. It checks no unit of a build yet.

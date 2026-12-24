@@ -10,7 +10,10 @@
 //!
 //! Slices: T6a is the handle, the table, the leaves and the operators, calls
 //! and members; T6b is statements and statement lists; T6c, the literals
-//! whose form depends on their shape, is `emit/builder_shape.rs`.
+//! whose form depends on their shape, is `emit/builder_shape.rs`; T6d, the
+//! loops, `switch`, `try`, functions and raw JavaScript, is
+//! `emit/builder_program.rs`, JSX `emit/builder_jsx.rs`, and the file they are printed as is
+//! `emit/builder_file.rs`.
 //!
 //! # The flags of a node
 //!
@@ -39,9 +42,10 @@
 //! | `New` | no | no | no | no |
 //! | `Fun` | yes (a literal runs nothing, whatever its body is) | yes | no | no |
 //!
-//! The kinds of T6c have their table in `emit/builder_shape.rs`.
+//! The kinds of T6c have their table in `emit/builder_shape.rs`, those of
+//! T6d in `emit/builder_program.rs`.
 //!
-//! `HAS_FUN`, `SEAL` and `HAS_GLOBAL` hold for a node, and for a statement,
+//! `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX` hold for a node, and for a statement,
 //! when they hold for anything it is built from. `SEAL` is set where it
 //! starts: by [`Builder::bin`] for `&&`, `||` and `|` whose right operand is
 //! a `Bin` of the same operator, and by [`Builder::seq`] when an operand is
@@ -49,7 +53,10 @@
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
+use super::builder_jsx::{each_part, each_part_mut};
+use super::builder_program::{Raw, ends_case};
 use super::builder_shape::{self as shape, Omitted, Shape};
+use super::walk::RawContext;
 use super::{Unsupported, literal, walk};
 use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::normalize_float_literal_for_js_into;
@@ -61,7 +68,6 @@ use oxc_syntax::{
     number::{BigintBase, NumberBase},
     operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator},
     reference::ReferenceId,
-    symbol::SymbolId,
 };
 
 /// The five facts a literal has (`Number`, `Str`).
@@ -78,9 +84,9 @@ const FLOAT_ZERO_TEXT: u32 = 1;
 /// alike (except `Bin`'s `STRICT`).
 pub(super) const PURITY: u16 = flag::PURE | flag::STRICT;
 
-/// `HAS_FUN`, `SEAL` and `HAS_GLOBAL`: what a node holds when an operand
-/// holds it.
-pub(super) const INHERITED: u16 = flag::HAS_FUN | flag::SEAL | flag::HAS_GLOBAL;
+/// `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX`: what a node holds when an
+/// operand holds it.
+pub(super) const INHERITED: u16 = flag::HAS_FUN | flag::SEAL | flag::HAS_GLOBAL | flag::JSX;
 
 /// The flags of a node with one operand whose `kept` flags hold when they
 /// hold for the operand. O(1).
@@ -185,10 +191,8 @@ pub(crate) struct S<'a> {
 impl<'a> S<'a> {
     /// The expression the statement evaluates first, read in place: the
     /// value of an expression statement, of a `return`, of a `throw` and of
-    /// a declaration that has one; the test of an `if` and of a `while`.
-    /// `None` for every other statement. (The lowering's `JsStmt::value_of`
-    /// also gives the scrutinee of a `switch`: the builder makes no
-    /// `switch` yet, and the slice that adds one adds its scrutinee here.)
+    /// a declaration that has one; the test of an `if` and of a `while`; the
+    /// scrutinee of a `switch`. `None` for every other statement.
     /// Its row is [`Builder::row`] of it.
     /// O(1): the statement's node and one field of it.
     pub fn value(&self) -> Option<&Expression<'a>> {
@@ -199,6 +203,7 @@ impl<'a> S<'a> {
             Statement::VariableDeclaration(declaration) => declaration.declarations.first()?.init.as_ref(),
             Statement::IfStatement(statement) => Some(&statement.test),
             Statement::WhileStatement(statement) => Some(&statement.test),
+            Statement::SwitchStatement(statement) => Some(&statement.discriminant),
             _ => None,
         }
     }
@@ -259,6 +264,14 @@ pub(crate) struct Builder<'a> {
     /// the unit, set where the builder is made and kept by
     /// [`Builder::clear`].
     pub debug: bool,
+    /// The unit prints JSX as JSX (`Build::jsx_preserve`), set as
+    /// [`Builder::debug`] is.
+    pub preserve: bool,
+    /// The raw JavaScript of the unit, by the payload of its row.
+    pub(super) raws: Vec<Raw<'a>>,
+    /// The longest run of the bell in the text the unit keeps as it was
+    /// written ([`Builder::keep_verbatim`]).
+    pub(super) bells: u32,
     /// The member reads [`Builder::copy_members`] has still to write, the
     /// innermost last: the copied property of each with the `aux` and the
     /// payload of its row. Empty between calls and kept, so that a copy
@@ -354,6 +367,9 @@ impl<'a> Builder<'a> {
             shapes: Vec::new(),
             omitted: Vec::new(),
             debug: false,
+            preserve: false,
+            raws: Vec::new(),
+            bells: 0,
             members: Vec::new(),
             aliases: Vec::new(),
             path: Vec::new(),
@@ -380,6 +396,8 @@ impl<'a> Builder<'a> {
         self.literals.clear();
         self.shapes.clear();
         self.omitted.clear();
+        self.raws.clear();
+        self.bells = 0;
         self.steps = 0;
     }
 
@@ -398,11 +416,12 @@ impl<'a> Builder<'a> {
     /// O(1): one store into the node and one push onto the table. A debug
     /// build reads the operands ([`Builder::operands_have_rows`],
     /// [`Builder::spreads_are_written`]): each has a row, or is a leaf of
-    /// the printed form, and a spread stands where `...` is written. A JSON literal is
-    /// one node of any size, whose parts have no row.
+    /// the printed form, and a spread stands where `...` is written. A JSON
+    /// literal is one node of any size and an imported value one of two, whose
+    /// parts have no row.
     pub(super) fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
         debug_assert!(
-            row.kind == Kind::Json || Self::operands_have_rows(&expr),
+            matches!(row.kind, Kind::Json | Kind::Qualified) || Self::operands_have_rows(&expr),
             "an operand without a row that is no leaf of a printed form: the descent would stop at it"
         );
         debug_assert!(row.kind == Kind::Json || self.spreads_are_written(&expr), "{MISPLACED_SPREAD}");
@@ -441,7 +460,7 @@ impl<'a> Builder<'a> {
     /// `target.name`, or `target[name]` with a numeric or string key when
     /// the name is no identifier (`Build::member`). O(length of the name):
     /// the name is copied into the arena.
-    fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+    pub(super) fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
         let (name, dot) = walk::member_form(name);
         if dot {
             return self.dot_member(target, name);
@@ -535,11 +554,13 @@ impl<'a> Builder<'a> {
         self.attach(expr, Row { flags, kind: Kind::Bool, aux: u8::from(value), payload: 0 })
     }
 
-    /// A string literal. O(length): the text is copied into the arena.
-    pub fn string(&mut self, value: &str) -> J<'a> {
+    /// The string literal `value`, `id` its id in the lowering's pool, which
+    /// the row holds: the rules on strings read it. O(length): the text is
+    /// copied into the arena.
+    pub fn string(&mut self, value: &str, id: u32) -> J<'a> {
         let text = literal::arena_string(value, self.ast.allocator());
         let expr = Expression::new_string_literal(SPAN, text, None, &self.ast);
-        self.attach(expr, Row { flags: LITERAL, kind: Kind::Str, aux: 0, payload: 0 })
+        self.attach(expr, Row { flags: LITERAL, kind: Kind::Str, aux: 0, payload: id })
     }
 
     /// An integer literal; a negative one is `-n`. O(1).
@@ -752,6 +773,7 @@ impl<'a> Builder<'a> {
                         (&l.left, &r.left),
                         (Expression::Identifier(x), Expression::Identifier(y)) if x.name == y.name
                     ),
+                    (Kind::Qualified, Kind::Qualified) => super::builder_program::is_same_import(&l.left, &r.left),
                     _ => false,
                 };
                 if !same {
@@ -870,14 +892,14 @@ impl<'a> Builder<'a> {
     /// interpolation, whose text is copied into the arena: O(length). The
     /// tree of a JSON literal is copied by recursion on its nesting, as
     /// [`Builder::json`] parses it.
-    /// Panics when `leaf` is not a `Var`, `Named`, `Number`, `Str`, `Bool`,
+    /// Panics when `leaf` is not a `Var`, `Named`, `Qualified`, `Number`, `Str`, `Bool`,
     /// `Null`, `Undefined`, `Json` or a `Template` without interpolation.
     pub fn copy_leaf(&mut self, leaf: &Expression<'a>) -> J<'a> {
         let row = self.row(leaf);
         assert!(
             matches!(
                 row.kind,
-                Kind::Var | Kind::Named | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined | Kind::Json
+                Kind::Var | Kind::Named | Kind::Qualified | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined | Kind::Json
             ) || (row.kind == Kind::Template && row.aux == 1),
             "a copy of a leaf that is a {:?}",
             row.kind
@@ -1048,9 +1070,13 @@ impl<'a> Builder<'a> {
 
     /// Give `stmt` the next `node_id`, push its row and count the step: the
     /// statement twin of [`Builder::attach`]. O(1).
-    fn attach_statement(&mut self, stmt: Statement<'a>, row: Row) -> S<'a> {
+    pub(super) fn attach_statement(&mut self, stmt: Statement<'a>, row: Row) -> S<'a> {
         debug_assert!(
-            Self::own(&stmt).is_none_or(|value| self.row(value).kind != Kind::Spread),
+            {
+                let mut placed = true;
+                Self::each_own(&stmt, |value| placed &= self.row(value).kind != Kind::Spread);
+                placed
+            },
             "{MISPLACED_SPREAD}"
         );
         stmt.set_node_id(NodeId::from_usize(self.rows.len()));
@@ -1063,7 +1089,7 @@ impl<'a> Builder<'a> {
     /// of exactly that length, and the union of their rows' flags (read in
     /// the pool, not the table). One step and one move of 24 bytes per
     /// statement; panics on a statement taken before.
-    fn drain(&mut self, list: List) -> (ArenaVec<'a, Statement<'a>>, u16) {
+    pub(super) fn drain(&mut self, list: List) -> (ArenaVec<'a, Statement<'a>>, u16) {
         let mut body = ArenaVec::with_capacity_in(list.len(), &self.ast);
         let mut flags = 0;
         let start = list.start as usize;
@@ -1079,19 +1105,14 @@ impl<'a> Builder<'a> {
     /// `{ list }` as a block statement of the print form, without a row of
     /// its own (the row is that of the constructor that writes it), and the
     /// union of its statements' flags. As [`Builder::drain`].
-    fn block_of(&mut self, list: List) -> (Statement<'a>, u16) {
+    pub(super) fn block_of(&mut self, list: List) -> (Statement<'a>, u16) {
         let (body, flags) = self.drain(list);
         (Statement::new_block_statement(SPAN, body, &self.ast), flags)
     }
 
-    /// The label `name`. O(length of the name): copied into the arena.
-    fn label(&self, name: &str) -> LabelIdentifier<'a> {
-        LabelIdentifier::new(SPAN, self.ast.allocator().alloc_str(name), &self.ast)
-    }
-
     /// The row of a statement of `kind` that holds what has `flags`: their
     /// `HAS_FUN`, `SEAL` and `HAS_GLOBAL`, and no other flag. O(1).
-    fn statement(kind: Kind, flags: u16) -> Row {
+    pub(super) fn statement(kind: Kind, flags: u16) -> Row {
         Row { flags: flags & INHERITED, kind, aux: 0, payload: 0 }
     }
 
@@ -1157,8 +1178,10 @@ impl<'a> Builder<'a> {
         self.drain(list).0
     }
 
-    /// The expression statement `value;`, as given (J-S1 is a rule). O(1).
+    /// The expression statement `value;`, as given (J-S1 is a rule). Raw
+    /// JavaScript is written as a statement there. O(1).
     pub fn exp(&mut self, value: J<'a>) -> S<'a> {
+        self.place(value.row, RawContext::Statement);
         let row = Self::statement(Kind::Exp, value.row.flags);
         let stmt = Statement::new_expression_statement(SPAN, value.expr, &self.ast);
         self.attach_statement(stmt, row)
@@ -1195,20 +1218,7 @@ impl<'a> Builder<'a> {
             }
         }
         let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Declare, flags) };
-        let binder = BindingIdentifier::new_with_symbol_id(
-            SPAN,
-            "",
-            SymbolId::from_usize(variable as usize),
-            &self.ast,
-        );
-        let declarator = VariableDeclarator::new(
-            SPAN,
-            BindingPattern::BindingIdentifier(oxc_allocator::Box::new_in(binder, &self.ast)),
-            None,
-            value.map(|value| value.expr),
-            false,
-            &self.ast,
-        );
+        let declarator = self.declarator(variable, value.map(|value| value.expr));
         let mut declarations = ArenaVec::with_capacity_in(1, &self.ast);
         declarations.push(declarator);
         let stmt = Statement::new_variable_declaration(
@@ -1239,27 +1249,26 @@ impl<'a> Builder<'a> {
         self.attach_statement(stmt, Self::statement(Kind::Block, flags))
     }
 
-    /// `while (test) { body }`, under `label` when given. One step per
-    /// statement of the body.
-    pub fn while_(&mut self, label: Option<&str>, test: J<'a>, body: List) -> S<'a> {
+    /// `while (test) { body }`, under the label of the id `label` when given
+    /// ([`Builder::write_label`]). One step per statement of the body.
+    pub fn while_(&mut self, label: Option<u32>, test: J<'a>, body: List) -> S<'a> {
         let (body, body_flags) = self.block_of(body);
         let row = Self::statement(Kind::While, test.row.flags | body_flags);
-        let mut stmt = Statement::new_while_statement(SPAN, test.expr, body, &self.ast);
-        if let Some(label) = label {
-            stmt = Statement::new_labeled_statement(SPAN, self.label(label), stmt, &self.ast);
-        }
+        let stmt = Statement::new_while_statement(SPAN, test.expr, body, &self.ast);
+        let stmt = self.labelled(label, stmt);
         self.attach_statement(stmt, row)
     }
 
-    /// `break;` or `break label;`. O(length of the label).
-    pub fn break_(&mut self, label: Option<&str>) -> S<'a> {
+    /// `break;` or `break label;`, the label by its id
+    /// ([`Builder::write_label`]). O(1).
+    pub fn break_(&mut self, label: Option<u32>) -> S<'a> {
         let label = label.map(|label| self.label(label));
         let stmt = Statement::new_break_statement(SPAN, label, &self.ast);
         self.attach_statement(stmt, Self::statement(Kind::Break, 0))
     }
 
-    /// `continue;` or `continue label;`. O(length of the label).
-    pub fn continue_(&mut self, label: Option<&str>) -> S<'a> {
+    /// `continue;` or `continue label;`, as [`Builder::break_`]. O(1).
+    pub fn continue_(&mut self, label: Option<u32>) -> S<'a> {
         let label = label.map(|label| self.label(label));
         let stmt = Statement::new_continue_statement(SPAN, label, &self.ast);
         self.attach_statement(stmt, Self::statement(Kind::Continue, 0))
@@ -1427,7 +1436,18 @@ impl<'a> Builder<'a> {
                     let id = statement.node_id().index() as u32;
                     path.push(id);
                     match statement {
-                        Statement::ExpressionStatement(node) => work.push(Pending::Expression(&mut node.expression)),
+                        Statement::ExpressionStatement(node) => {
+                            // Raw JavaScript is written as a statement here.
+                            if self.is_reference(&node.expression, variable) {
+                                let copy = make(self);
+                                self.place(copy.row, RawContext::Statement);
+                                added |= self.inherit(&path, copy.row);
+                                node.expression = copy.expr;
+                                replaced += 1;
+                            } else {
+                                work.push(Pending::Expression(&mut node.expression));
+                            }
+                        }
                         Statement::ReturnStatement(node) => {
                             work.extend(node.argument.as_mut().map(Pending::Expression))
                         }
@@ -1462,6 +1482,46 @@ impl<'a> Builder<'a> {
                             work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::LabeledStatement(node) => work.push(Pending::Statement(&mut node.body)),
+                        Statement::ForStatement(node) => {
+                            let node = &mut **node;
+                            // The row of a labelled loop is its label's.
+                            let row = path.iter().rev().find(|id| **id != 0).copied().expect("the row of the loop");
+                            let replace = |b: &mut Self| {
+                                (replaced < uses).then(|| {
+                                    let copy = make(b);
+                                    added |= b.inherit(&path, copy.row);
+                                    replaced += 1;
+                                    copy
+                                })
+                            };
+                            let made = self.rows.len();
+                            self.substitute_range(node, row as usize, variable, replace);
+                            Self::each_of_range_mut(&mut node.init, &mut node.test, |value| {
+                                // What `make` gave is not entered.
+                                if value.node_id().index() < made {
+                                    work.push(Pending::Expression(value));
+                                }
+                            });
+                            work.push(Pending::Statement(&mut node.body));
+                        }
+                        Statement::ForOfStatement(node) => {
+                            let node = &mut **node;
+                            work.push(Pending::Expression(&mut node.right));
+                            work.push(Pending::Statement(&mut node.body));
+                        }
+                        Statement::SwitchStatement(node) => {
+                            let node = &mut **node;
+                            work.push(Pending::Expression(&mut node.discriminant));
+                            let statements = node.cases.iter_mut().flat_map(|case| case.consequent.iter_mut());
+                            work.extend(statements.filter(|statement| !ends_case(statement)).map(Pending::Statement));
+                        }
+                        Statement::TryStatement(node) => {
+                            let node = &mut **node;
+                            let handler = node.handler.as_mut().map(|handler| &mut handler.body);
+                            for block in [Some(&mut node.block), handler, node.finalizer.as_mut()].into_iter().flatten() {
+                                work.extend(block.body.iter_mut().map(Pending::Statement));
+                            }
+                        }
                         Statement::BreakStatement(_)
                         | Statement::ContinueStatement(_)
                         | Statement::DebuggerStatement(_)
@@ -1486,7 +1546,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let row = self.row(expr);
-            if row.kind == Kind::Json {
+            if matches!(row.kind, Kind::Json | Kind::Qualified) {
                 continue;
             }
             // The nodes from here on are what `make` gives: not entered.
@@ -1563,7 +1623,9 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     work.push(Pending::Expression(&mut node.callee));
-                    work.extend(node.arguments.iter_mut().map(|argument| Pending::Expression(shape::argument_value_mut(argument))));
+                    for argument in node.arguments.iter_mut() {
+                        each_part_mut(shape::argument_value_mut(argument), &mut |value| work.push(Pending::Expression(value)));
+                    }
                 }
                 Expression::NewExpression(node) => {
                     let node = &mut **node;
@@ -1628,7 +1690,8 @@ impl<'a> Builder<'a> {
             }
         }
         drop(work);
-        statement.row.flags |= added;
+        // A loop whose bound was replaced has another kind of bound.
+        statement.row = self.statement_row(&statement.stmt);
         path.clear();
         depths.clear();
         (self.path, self.depths) = (path, depths);
@@ -1706,7 +1769,7 @@ impl<'a> Builder<'a> {
                     each(callee);
                 }
                 for argument in &node.arguments {
-                    each(shape::argument_value(argument));
+                    each_part(shape::argument_value(argument), &mut each);
                 }
             }
             Expression::NewExpression(node) => {
@@ -1816,7 +1879,7 @@ impl<'a> Builder<'a> {
                 Kind::Var => visit(self, Reference::Var { variable: row.payload, id }),
                 Kind::Named => visit(self, Reference::Named { id }),
                 Kind::Fun => visit(self, Reference::Function(row.payload)),
-                Kind::Json => {}
+                Kind::Json | Kind::Qualified | Kind::Raw => {}
                 _ => {
                     // The identifier an assignment writes is no operand
                     // of the node: it is read here, before the value.
@@ -1856,6 +1919,9 @@ impl<'a> Builder<'a> {
         let Expression::AssignmentExpression(node) = expr else { return None };
         let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
         let id = target.node_id.get().index();
+        if self.rows[id].kind == Kind::Qualified {
+            return None;
+        }
         debug_assert!(self.rows[id].kind == Kind::Var, "an assignment to an identifier that is no reference to a variable");
         Some(id as u32)
     }
@@ -1880,7 +1946,7 @@ impl<'a> Builder<'a> {
 
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
     /// variable. O(1): the node's `node_id` and its row.
-    fn is_reference(&self, expr: &Expression<'a>, variable: u32) -> bool {
+    pub(super) fn is_reference(&self, expr: &Expression<'a>, variable: u32) -> bool {
         let row = self.row(expr);
         row.kind == Kind::Var && row.payload == variable
     }
@@ -1892,9 +1958,7 @@ impl<'a> Builder<'a> {
 ///
 /// The readers of a statement in hand answer from its row alone
 /// ([`S::row`]): a constructor writes the row as [`Kind`] says for its
-/// kind, and the builder has no constructor yet for a loop over a range or
-/// an iterable, a `try`, a `switch` and a rest declaration (T6d adds
-/// them, each with the row these readers read).
+/// kind.
 impl<'a> Builder<'a> {
     /// The variable the statement binds (the lowering's `JsStmt::binder`):
     /// the payload of a `Declare`, a `Rest`, a `ForRange`, a `ForOf` and a
@@ -1949,8 +2013,15 @@ impl<'a> Builder<'a> {
             stmt = &node.body;
         }
         match stmt {
-            Statement::BlockStatement(_) | Statement::WhileStatement(_) => 1,
+            Statement::BlockStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::ForStatement(_)
+            | Statement::ForOfStatement(_) => 1,
             Statement::IfStatement(node) => 1 + u32::from(node.alternate.is_some()),
+            Statement::TryStatement(node) => {
+                1 + u32::from(node.handler.is_some()) + u32::from(node.finalizer.is_some())
+            }
+            Statement::SwitchStatement(node) => node.cases.len() as u32,
             Statement::ExpressionStatement(_)
             | Statement::ReturnStatement(_)
             | Statement::ThrowStatement(_)
@@ -1975,6 +2046,20 @@ impl<'a> Builder<'a> {
             (Statement::IfStatement(node), 0) => Some(&mut node.consequent),
             (Statement::IfStatement(node), 1) => node.alternate.as_mut(),
             (Statement::WhileStatement(node), 0) => Some(&mut node.body),
+            (Statement::ForStatement(node), 0) => Some(&mut node.body),
+            (Statement::ForOfStatement(node), 0) => Some(&mut node.body),
+            (Statement::SwitchStatement(node), index) => return &mut node.cases[index].consequent,
+            (Statement::TryStatement(node), index) => {
+                let handler = node.handler.is_some();
+                return match index {
+                    0 => &mut node.block.body,
+                    1 if handler => &mut node.handler.as_mut().expect("a handler").body.body,
+                    index if index == 1 + usize::from(handler) && node.finalizer.is_some() => {
+                        &mut node.finalizer.as_mut().expect("a finaliser").body
+                    }
+                    _ => panic!("statement list {index} of a statement that has no such list"),
+                };
+            }
             _ => None,
         };
         match block {
@@ -1998,8 +2083,10 @@ impl<'a> Builder<'a> {
     pub fn take_body(&mut self, statement: &mut S<'a>, index: usize) -> List {
         let Self { rows, pool, .. } = self;
         let body = Self::list_of(&mut statement.stmt, index);
-        let (start, len) = (pool.len() as u32, body.len() as u32);
-        pool.extend(body.drain(..).map(|stmt| {
+        // The `break` of a case is no statement of its list: it stays.
+        let count = body.len() - usize::from(body.last().is_some_and(ends_case));
+        let (start, len) = (pool.len() as u32, count as u32);
+        pool.extend(body.drain(..count).map(|stmt| {
             let row = rows[stmt.node_id().index()];
             Some(S { stmt, row })
         }));
@@ -2018,55 +2105,24 @@ impl<'a> Builder<'a> {
     /// `list` taken before.
     pub fn set_body(&mut self, statement: &mut S<'a>, index: usize, list: List) {
         let body = Self::list_of(&mut statement.stmt, index);
+        let exit = if body.last().is_some_and(ends_case) { body.pop() } else { None };
         assert!(body.is_empty(), "a statement list put back that was not taken");
         let start = list.start as usize;
         body.extend(self.pool[start..start + list.len()].iter_mut().map(|slot| slot.take().expect("a statement taken twice").stmt));
+        body.extend(exit);
         self.steps += 1 + list.len() as u64;
     }
 
-    /// The function literal of `header` with `body` (the lowering's
-    /// `JsStmt::function`). The node is an arrow function without
-    /// parameters and with an empty body: the print form (the parameters,
-    /// an arrow or a method, a body of statements or of one expression) is
-    /// the seal's, which reads the header in the lowering's pools. Until
-    /// then the body stays the list in flight it was given as, in
-    /// [`Builder::literals`] by header, so that the naming replay takes it
-    /// and puts it back in O(1). The row is `Fun` with the header as its
-    /// payload, strictly pure and delay-safe whatever the body is, with
-    /// `HAS_FUN`; it has none of the body's flags (the body is not below
-    /// the node: who walks it takes it by header and reads its
-    /// statements' rows).
-    ///
-    /// O(1): one node; the list is adopted, not read. The table grows to
-    /// the largest header seen, 8 bytes a header: an allocation only when
-    /// it grows ([`Builder::reserve_literals`]). Panics on a header that
-    /// has a literal.
-    pub fn function(&mut self, header: u32, body: List) -> J<'a> {
+    /// `body` is the body of the new function literal of `header`
+    /// ([`Builder::function`]). O(1), but for the growth of the table. Panics
+    /// on a header that has a literal.
+    pub(super) fn adopt_literal(&mut self, header: u32, body: List) {
         let at = header as usize;
         if self.literals.len() <= at {
             self.literals.resize(at + 1, List::NONE);
         }
         assert!(self.literals[at] == List::NONE, "two function literals of one header");
         self.literals[at] = body;
-        let parameters = FormalParameters::new(
-            SPAN,
-            FormalParameterKind::FormalParameter,
-            ArenaVec::new_in(&self.ast),
-            None,
-            &self.ast,
-        );
-        let empty = FunctionBody::new(SPAN, ArenaVec::new_in(&self.ast), ArenaVec::new_in(&self.ast), &self.ast);
-        let expr = Expression::new_arrow_function_expression(
-            SPAN,
-            false,
-            None,
-            oxc_allocator::Box::new_in(parameters, &self.ast),
-            None,
-            ArrowFunctionBody::FunctionBody(oxc_allocator::Box::new_in(empty, &self.ast)),
-            &self.ast,
-        );
-        let flags = PURITY | flag::DELAY_SAFE | flag::HAS_FUN;
-        self.attach(expr, Row { flags, kind: Kind::Fun, aux: 0, payload: header })
     }
 
     /// Room for the bodies of the function literals with a header below
@@ -2144,31 +2200,34 @@ impl<'a> Builder<'a> {
         self.set_literal_body(header, body);
     }
 
-    /// The expression of the statement `stmt` itself, as apart from the
-    /// statements of its lists: the value of an expression statement, a
-    /// `return`, a `throw` and a declaration that has one; the test of an
-    /// `if` and of a `while`, labelled or not. O(1). Panics on a statement
-    /// no constructor of the builder makes: the slice that adds a
-    /// constructor adds its arm (a range loop has two expressions, its
-    /// bounds, and a loop over a variable declared before it a third,
-    /// the reference to that variable, read first: rows read it, and the
-    /// lowering's `JsStmt::below` lists it).
-    fn own<'s>(stmt: &'s Statement<'a>) -> Option<&'s Expression<'a>> {
+    /// The expressions of the statement `stmt` itself, as apart from the
+    /// statements of its lists, each given to `each` in the order they are
+    /// evaluated: the value of an expression statement, a `return`, a `throw`
+    /// and a declaration that has one; the test of an `if` and of a `while`,
+    /// the scrutinee of a `switch`, the iterable of a `for of`; those of a
+    /// range loop ([`Builder::each_of_range`]). Of a labelled loop those of
+    /// the loop. O(1). Panics on a statement no constructor of the builder
+    /// makes.
+    fn each_own<'s>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         let mut stmt = stmt;
         if let Statement::LabeledStatement(node) = stmt {
             stmt = &node.body;
         }
         match stmt {
-            Statement::ExpressionStatement(node) => Some(&node.expression),
-            Statement::ReturnStatement(node) => node.argument.as_ref(),
-            Statement::ThrowStatement(node) => Some(&node.argument),
-            Statement::VariableDeclaration(node) => node.declarations.first()?.init.as_ref(),
-            Statement::IfStatement(node) => Some(&node.test),
-            Statement::WhileStatement(node) => Some(&node.test),
+            Statement::ExpressionStatement(node) => each(&node.expression),
+            Statement::ReturnStatement(node) => node.argument.iter().for_each(each),
+            Statement::ThrowStatement(node) => each(&node.argument),
+            Statement::VariableDeclaration(node) => node.declarations[0].init.iter().for_each(each),
+            Statement::IfStatement(node) => each(&node.test),
+            Statement::WhileStatement(node) => each(&node.test),
+            Statement::SwitchStatement(node) => each(&node.discriminant),
+            Statement::ForOfStatement(node) => each(&node.right),
+            Statement::ForStatement(node) => Self::each_of_range(node, each),
             Statement::BlockStatement(_)
+            | Statement::TryStatement(_)
             | Statement::BreakStatement(_)
             | Statement::ContinueStatement(_)
-            | Statement::DebuggerStatement(_) => None,
+            | Statement::DebuggerStatement(_) => {}
             _ => unreachable!("a statement no constructor of the builder makes"),
         }
     }
@@ -2204,10 +2263,10 @@ impl<'a> Builder<'a> {
         if statement.row.flags & want == 0 {
             return 0;
         }
-        let Some(own) = Self::own(&statement.stmt) else { return 0 };
         let mut work: Vec<&Expression<'a>> = recycle(std::mem::take(&mut self.spare));
         let mut read = 0;
-        work.push(own);
+        Self::each_own(&statement.stmt, |value| work.push(value));
+        work.reverse();
         while let Some(expr) = work.pop() {
             read += 1;
             // A node of a printed form without a row of its own has the

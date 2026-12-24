@@ -315,7 +315,8 @@ impl<'a, 'r> Build<'a, 'r> {
         id: crate::js_ir::arena::JsxId,
         level: u8,
     ) -> Result<Expression<'a>, Unsupported> {
-        let (jsx, form) = walk::jsx_form(self.arena, id, self.jsx_preserve)?;
+        let (jsx, form) = walk::jsx_form(self.arena, id, self.jsx_preserve);
+        walk::jsx_supported(self.arena, &jsx, &form)?;
         match form {
             walk::JsxForm::Fragment => {
                 return Ok(Expression::new_jsx_fragment(
@@ -1127,7 +1128,6 @@ impl<'a, 'r> Build<'a, 'r> {
         write!(&mut token, "{}$", pieces.len()).expect("arena string write");
         let token = token.into_str();
         pieces.push(super::raw::Piece {
-            token,
             text: literal::arena_raw(&info.code, self.b.allocator()),
             before,
             after,
@@ -1238,28 +1238,9 @@ impl<'a, 'r> Build<'a, 'r> {
         }
         let mut directives = self.b.vec();
         if let Some(directive) = info.directive {
-            // Legacy prints the supplied text followed by a semicolon, even
-            // when it already ends in one. Retain resulting empty statements.
-            let source = literal::arena_string(self.arena.text(directive), self.b.allocator());
-            let source = self.text(&format!("{source};"));
-            let parsed =
-                oxc_parser::Parser::new(self.b.allocator(), source, oxc_span::SourceType::mjs())
-                    .parse();
-            if !parsed.diagnostics.is_empty()
-                || parsed.program.directives.len() != 1
-                || !parsed.program.comments.is_empty()
-                || !parsed
-                    .program
-                    .body
-                    .iter()
-                    .all(|s| matches!(s, Statement::EmptyStatement(_)))
-            {
-                return Err(Unsupported("non-string function directive"));
-            }
-            directives = parsed.program.directives;
-            let mut prefix = parsed.program.body;
-            prefix.extend(statements);
-            statements = prefix;
+            let mut prologue = literal::directive(self.arena.text(directive), &self.b)?;
+            prologue.empty.extend(statements);
+            (directives, statements) = (prologue.directives, prologue.empty);
         }
         Ok(self
             .b

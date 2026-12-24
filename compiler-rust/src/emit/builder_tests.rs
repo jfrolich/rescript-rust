@@ -13,6 +13,13 @@ use crate::js_ir::op::{FloatLit, LengthObject};
 use crate::js_ir::CallInfo;
 use js_reformat::{ReformatOptions, reformat};
 
+impl<'a> Builder<'a> {
+    /// A function literal without parameters, for a test of its body.
+    pub(crate) fn plain(&mut self, header: u32, body: List) -> J<'a> {
+        self.function(header, std::iter::empty(), 0, None, body).unwrap()
+    }
+}
+
 /// An expression, described once.
 #[derive(Clone)]
 enum T {
@@ -100,7 +107,7 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
         T::Js(name) => b.named(name, true),
         T::Int(i) => b.int(*i),
         T::Float(f) => b.number(&Number::Float(FloatLit { f: (*f).into() })).unwrap(),
-        T::Str(s) => b.string(s),
+        T::Str(s) => b.string(s, 0),
         T::Bool(v) => b.boolean(*v),
         T::Null => b.null(),
         T::Undefined(unit) => b.undefined(*unit),
@@ -559,7 +566,7 @@ fn wide<'a>(b: &mut Builder<'a>, width: usize) -> (u64, usize) {
         b.push(member);
         let one = b.int(1);
         b.push(one);
-        let s = b.string("s");
+        let s = b.string("s", 0);
         b.push(s);
         let call = b.call(f, mark, 0, false);
         b.push(call);
@@ -585,7 +592,7 @@ fn deep<'a>(b: &mut Builder<'a>, depth: usize) -> (u64, usize) {
 /// A string concatenation of `terms` terms, left-nested.
 fn concatenation<'a>(b: &mut Builder<'a>, terms: usize) -> (u64, usize) {
     let (steps, nodes) = (b.steps, b.nodes());
-    let mut value = b.string("s");
+    let mut value = b.string("s", 0);
     for _ in 1..terms {
         let next = b.named("x", false);
         value = b.str_append(value, next);
@@ -944,13 +951,17 @@ pub(crate) mod statements {
         assert_eq!(b.statement_row(&block.body[1]).kind, Kind::Break);
         assert_eq!(b.statement_row(&block.body[2]).kind, Kind::Continue);
         let test = b.named("c", false);
-        let statement = b.while_(Some("loop"), test, List::EMPTY);
+        let mut statement = b.while_(Some(5), test, List::EMPTY);
         assert_eq!(statement.row.kind, Kind::While);
+        let name = |id| if id == 5 { "loop" } else { "another" };
+        b.write_label(&mut statement.stmt, name);
         let Statement::LabeledStatement(node) = &statement.stmt else { panic!("a label") };
         assert_eq!(node.label.name, "loop");
-        let exit = b.break_(Some("loop"));
+        let mut exit = b.break_(Some(5));
+        b.write_label(&mut exit.stmt, name);
         assert!(matches!(&exit.stmt, Statement::BreakStatement(node) if node.label.as_ref().is_some_and(|l| l.name == "loop")));
-        let next = b.continue_(Some("loop"));
+        let mut next = b.continue_(Some(5));
+        b.write_label(&mut next.stmt, name);
         assert!(matches!(&next.stmt, Statement::ContinueStatement(node) if node.label.as_ref().is_some_and(|l| l.name == "loop")));
         assert_eq!(b.debugger().row.kind, Kind::Debugger);
     }
@@ -1279,7 +1290,7 @@ pub(crate) mod statements {
             b.undefined(true),
             b.null(),
             b.boolean(true),
-            b.string("text"),
+            b.string("text", 0),
             b.int(-7),
             b.number(&float).unwrap(),
         ];
@@ -1455,7 +1466,7 @@ pub(crate) mod statements {
                             b.stage(statement);
                             b.list(mark)
                         };
-                        let inner = b.while_(Some("l"), test, body);
+                        let inner = b.while_(Some(9), test, body);
                         let mark = b.stage_mark();
                         b.stage(inner);
                         let list = b.list(mark);
@@ -1613,7 +1624,7 @@ pub(crate) mod statements {
         b.undefined(false);
         b.null();
         b.boolean(false);
-        b.string("s");
+        b.string("s", 0);
         b.int(1);
         b.number(&float).unwrap();
         let second = b.reference(2, 0);
@@ -1737,13 +1748,13 @@ mod walks {
 /// T6r-c).
 pub(crate) mod replay {
     use super::*;
+    use crate::emit::builder_program::Bound;
+    use crate::js_ir::ForDirection;
     use crate::lambda::lam_compat::LetKind;
 
-    /// A statement with the row `row`: the readers of a statement in hand
-    /// read the row alone, and the builder has no constructor yet for the
-    /// kinds T6d adds.
-    fn with_row<'a>(b: &Builder<'a>, kind: Kind, aux: u8, payload: u32) -> S<'a> {
-        S { stmt: Statement::new_debugger_statement(SPAN, &b.ast), row: Row { flags: 0, kind, aux, payload } }
+    /// The bound of a range loop: `end`, counted up to, under variable 90.
+    pub(crate) fn up_to(end: J<'_>) -> Bound<'_> {
+        Bound { end, direction: ForDirection::Upto, finish: 90 }
     }
 
     #[test]
@@ -1757,13 +1768,33 @@ pub(crate) mod replay {
         let steps = b.steps;
         assert_eq!(b.binder(&declaration), Some(4));
         assert_eq!(b.binder(&bare), Some(5));
-        // The kinds a constructor of T6d writes: the row as `Kind` says.
-        for kind in [Kind::Rest, Kind::ForRange, Kind::ForOf, Kind::ForAwaitOf] {
-            assert_eq!(b.binder(&with_row(&b, kind, 0, 7)), Some(7), "{kind:?}");
+        let value = b.reference(1, 0);
+        let rest = b.rest(7, 0, [("a", Some(6))].into_iter(), value);
+        let (init, end) = (b.int(0), b.int(9));
+        let range = b.for_range(Some(3), 7, Some(init), up_to(end), List::EMPTY);
+        let end = b.int(9);
+        let bare_range = b.for_range(None, 7, None, up_to(end), List::EMPTY);
+        let iterable = b.reference(1, 0);
+        let each = b.for_of(None, 7, iterable, List::EMPTY, false);
+        let iterable = b.reference(1, 0);
+        let awaited = b.for_of(Some(3), 7, iterable, List::EMPTY, true);
+        let caught = b.try_(List::EMPTY, Some((7, List::EMPTY)), None);
+        for (statement, kind) in [
+            (rest, Kind::Rest),
+            (range, Kind::ForRange),
+            (bare_range, Kind::ForRange),
+            (each, Kind::ForOf),
+            (awaited, Kind::ForAwaitOf),
+            (caught, Kind::Try),
+        ] {
+            assert_eq!(statement.row.kind, kind);
+            assert_eq!(b.binder(&statement), Some(7), "{kind:?}");
         }
-        assert_eq!(b.binder(&with_row(&b, Kind::Try, 0, 8)), Some(7));
-        assert_eq!(b.binder(&with_row(&b, Kind::Try, 0, 0)), None);
-        assert_eq!(b.binder(&with_row(&b, Kind::ForRangeExisting, 0, 8)), None);
+        let finished = b.try_(List::EMPTY, None, Some(List::EMPTY));
+        assert_eq!(b.binder(&finished), None);
+        let (target, end) = (b.reference(7, 0), b.int(9));
+        let existing = b.for_range_existing(None, target, up_to(end), List::EMPTY).unwrap();
+        assert_eq!((existing.row.kind, b.binder(&existing)), (Kind::ForRangeExisting, None));
         // No other statement binds.
         let value = b.reference(4, 0);
         let effect = b.exp(value);
@@ -1790,7 +1821,9 @@ pub(crate) mod replay {
             // reads them.
             assert_eq!(declaration.row.aux & 0b11, LetKind::Alias as u8);
             assert_eq!(b.steps, steps);
-            assert_eq!(b.status(&with_row(&b, Kind::Rest, (status as u8) << 2 | 1, 4)), status as u8);
+            let value = b.reference(1, 0);
+            let rest = b.rest(4, LetKind::Alias as u8 | (status as u8) << 2, std::iter::empty(), value);
+            assert_eq!(b.status(&rest), status as u8);
         }
     }
 
@@ -1808,14 +1841,36 @@ pub(crate) mod replay {
     fn a_range_loop_gives_its_variable_and_the_kind_of_its_bound_from_its_row() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
+        fn bound<'a>(b: &mut Builder<'a>, kind: Kind) -> J<'a> {
+            match kind {
+                Kind::Number => b.int(9),
+                Kind::Var => b.reference(1, 0),
+                Kind::Qualified => b.qualified(1, &crate::js_ir::op::Kind::Ml, Some("size"), 0),
+                Kind::Dot => {
+                    let object = b.reference(1, 0);
+                    b.dot(object, "size", None, false)
+                }
+                Kind::Call => {
+                    let (callee, mark) = (b.reference(1, 0), b.mark());
+                    b.call(callee, mark, 0, false)
+                }
+                _ => unreachable!("a bound of this test"),
+            }
+        }
         // Every kind a bound can have is told by its number.
-        for bound in [Kind::Number, Kind::Var, Kind::Qualified, Kind::Dot, Kind::Call] {
-            let own = with_row(&b, Kind::ForRange, bound as u8, 6);
-            assert_eq!(b.range_of(&own), Some((Some(6), bound)));
-            let existing = with_row(&b, Kind::ForRangeExisting, bound as u8, 7);
-            assert_eq!(b.range_of(&existing), Some((Some(6), bound)));
-            let target = with_row(&b, Kind::ForRangeExisting, bound as u8, 0);
-            assert_eq!(b.range_of(&target), Some((None, bound)));
+        for kind in [Kind::Number, Kind::Var, Kind::Qualified, Kind::Dot, Kind::Call] {
+            let computed = matches!(kind, Kind::Dot | Kind::Call).then_some(90);
+            for label in [None, Some(3)] {
+                let (init, end) = (b.int(0), bound(&mut b, kind));
+                let own = b.for_range(label, 6, Some(init), up_to(end), List::EMPTY);
+                assert_eq!((b.range_of(&own), b.finish_of(&own)), (Some((Some(6), kind)), computed));
+                let (target, end) = (b.reference(6, 0), bound(&mut b, kind));
+                let existing = b.for_range_existing(label, target, up_to(end), List::EMPTY).unwrap();
+                assert_eq!((b.range_of(&existing), b.finish_of(&existing)), (Some((Some(6), kind)), computed));
+                let (target, end) = (b.named("i", false), bound(&mut b, kind));
+                let named = b.for_range_existing(label, target, up_to(end), List::EMPTY).unwrap();
+                assert_eq!((b.range_of(&named), b.finish_of(&named)), (Some((None, kind)), computed));
+            }
         }
         // The number of a kind is its place in `Kind::ALL`.
         for (place, kind) in Kind::ALL.into_iter().enumerate() {
@@ -1824,14 +1879,16 @@ pub(crate) mod replay {
         // No other statement is a range loop, and nothing counts a step.
         let one = b.int(1);
         let declaration = b.declare(4, 0, Some(one));
+        let iterable = b.reference(1, 0);
+        let each = b.for_of(None, 6, iterable, List::EMPTY, false);
         let steps = b.steps;
-        assert_eq!(b.range_of(&declaration), None);
-        assert_eq!(b.range_of(&with_row(&b, Kind::ForOf, 0, 6)), None);
+        assert_eq!((b.range_of(&declaration), b.finish_of(&declaration)), (None, None));
+        assert_eq!((b.range_of(&each), b.finish_of(&each)), (None, None));
         assert_eq!(b.steps, steps);
     }
 
     /// The list of `len` statements `v0;`.
-    fn effects<'a>(b: &mut Builder<'a>, len: usize) -> List {
+    pub(crate) fn effects<'a>(b: &mut Builder<'a>, len: usize) -> List {
         let mark = b.stage_mark();
         for _ in 0..len {
             let value = b.reference(0, 0);
@@ -1852,7 +1909,7 @@ pub(crate) mod replay {
         let (test, list) = (b.reference(0, 0), effects(&mut b, 2));
         let looped = b.while_(None, test, list);
         let (test, list) = (b.reference(0, 0), effects(&mut b, 2));
-        let labelled = b.while_(Some("l"), test, list);
+        let labelled = b.while_(Some(9), test, list);
         let value = b.reference(0, 0);
         let effect = b.exp(value);
         let value = b.reference(0, 0);
@@ -1866,14 +1923,14 @@ pub(crate) mod replay {
 
     /// The ids of the statements of list `index` of `statement`, read in
     /// the node.
-    fn listed<'a>(statement: &mut S<'a>, index: usize) -> Vec<usize> {
+    pub(crate) fn listed<'a>(statement: &mut S<'a>, index: usize) -> Vec<usize> {
         Builder::list_of(&mut statement.stmt, index).iter().map(|stmt| stmt.node_id().index()).collect()
     }
 
     /// Take list `index` of `statement`, take each statement of it, list
     /// them again and put the list back, as the replay does. Returns the
     /// ids of the statements taken, in order.
-    fn walk<'a>(b: &mut Builder<'a>, statement: &mut S<'a>, index: usize) -> Vec<usize> {
+    pub(crate) fn walk<'a>(b: &mut Builder<'a>, statement: &mut S<'a>, index: usize) -> Vec<usize> {
         let list = b.take_body(statement, index);
         let mark = b.stage_mark();
         let mut ids = Vec::new();
@@ -1901,7 +1958,7 @@ pub(crate) mod replay {
         let (test, list) = (b.reference(0, 0), effects(&mut b, 2));
         let looped = b.while_(None, test, list);
         let (test, list) = (b.reference(0, 0), effects(&mut b, 4));
-        let labelled = b.while_(Some("l"), test, list);
+        let labelled = b.while_(Some(9), test, list);
         for mut statement in [block, conditional, looped, labelled] {
             let (row, id) = (statement.row, statement.stmt.node_id());
             for index in 0..b.bodies(&statement) as usize {
@@ -1978,18 +2035,18 @@ pub(crate) mod replay {
 
     /// Operands for [`built_over`]: operand number `at` of a run is the
     /// special one, every other is a reference to a local variable.
-    struct Operands<'a> {
+    pub(crate) struct Operands<'a> {
         special: fn(&mut Builder<'a>) -> J<'a>,
-        at: u32,
-        next: u32,
+        pub at: u32,
+        pub next: u32,
     }
 
     impl<'a> Operands<'a> {
-        fn next(&mut self, b: &mut Builder<'a>) -> J<'a> {
+        pub(crate) fn next(&mut self, b: &mut Builder<'a>) -> J<'a> {
             self.next += 1;
             if self.next - 1 == self.at { (self.special)(b) } else { b.reference(1, 0) }
         }
-        fn list(&mut self, b: &mut Builder<'a>, len: usize) -> List {
+        pub(crate) fn list(&mut self, b: &mut Builder<'a>, len: usize) -> List {
             let mark = b.stage_mark();
             for _ in 0..len {
                 let value = self.next(b);
@@ -2070,7 +2127,7 @@ pub(crate) mod replay {
             b.if_(test, then, otherwise)
         });
         statement!("block", { let list = o.list(b, 2); b.block(list) });
-        statement!("while", { let test = o.next(b); let list = o.list(b, 2); b.while_(Some("l"), test, list) });
+        statement!("while", { let test = o.next(b); let list = o.list(b, 2); b.while_(Some(9), test, list) });
         made
     }
 
@@ -2083,11 +2140,11 @@ pub(crate) mod replay {
 
     /// The nodes and statements a list of forms makes from the operands
     /// it draws ([`built_over`]).
-    type Built = for<'a> fn(&mut Builder<'a>, &mut Operands<'a>) -> Vec<(&'static str, u16, bool)>;
+    pub(crate) type Built = for<'a> fn(&mut Builder<'a>, &mut Operands<'a>) -> Vec<(&'static str, u16, bool)>;
 
     /// What [`inherited_by_every_constructor`] asserts, of the nodes and
     /// statements `built` makes.
-    fn inherited_by(built: Built, special: for<'a> fn(&mut Builder<'a>) -> J<'a>, flag: u16) -> u32 {
+    pub(crate) fn inherited_by(built: Built, special: for<'a> fn(&mut Builder<'a>) -> J<'a>, flag: u16) -> u32 {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let mut count = Operands { special, at: u32::MAX, next: 0 };
@@ -2141,9 +2198,9 @@ pub(crate) mod replay {
         let (long, short) = (effects(&mut b, 3), effects(&mut b, 1));
         let (long_ids, short_ids) = (ids(&b, long), ids(&b, short));
         let steps = b.steps;
-        let first = b.function(7, long);
+        let first = b.plain(7, long);
         assert_eq!(b.steps - steps, 1, "the list is adopted, not read");
-        let second = b.function(2, short);
+        let second = b.plain(2, short);
         for (literal, header) in [(&first, 7), (&second, 2)] {
             assert_eq!((literal.row.kind, literal.row.payload), (Kind::Fun, header));
             // Strictly pure and delay-safe whatever the body is; not a
@@ -2187,7 +2244,7 @@ pub(crate) mod replay {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
             let list = effects(&mut b, width);
-            let _literal = b.function(0, list);
+            let _literal = b.plain(0, list);
             let (before, slots, arena) = (b.steps, b.pool.len(), allocator.used_bytes());
             let allocations = allocation_counter::measure(|| {
                 let body = b.literal_body(0);
@@ -2206,7 +2263,7 @@ pub(crate) mod replay {
         fn literal<'a>(b: &mut Builder<'a>) -> J<'a> {
             let header = b.literals.len() as u32;
             let body = effects(b, 1);
-            b.function(header, body)
+            b.plain(header, body)
         }
         inherited_by_every_constructor(literal, flag::HAS_FUN);
         // A global reference in the body of a literal does not mark the
@@ -2219,7 +2276,7 @@ pub(crate) mod replay {
         assert!(statement.row.has(flag::HAS_GLOBAL));
         b.stage(statement);
         let body = b.list(mark);
-        assert!(!b.function(0, body).row.has(flag::HAS_GLOBAL));
+        assert!(!b.plain(0, body).row.has(flag::HAS_GLOBAL));
     }
 
     /// `Builder::references` gives a function literal by its header and
@@ -2239,7 +2296,7 @@ pub(crate) mod replay {
         let body = b.list(mark);
         let callee = b.reference(1, 0);
         let arguments = b.mark();
-        let literal = b.function(4, body);
+        let literal = b.plain(4, body);
         b.push(literal);
         let argument = b.reference(2, 0);
         b.push(argument);
@@ -2267,7 +2324,7 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let body = effects(&mut b, 1);
-        let _literal = b.function(0, body);
+        let _literal = b.plain(0, body);
         b.literal_body(0);
         b.literal_body(0);
     }
@@ -2278,7 +2335,7 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let body = effects(&mut b, 1);
-        let _literal = b.function(3, body);
+        let _literal = b.plain(3, body);
         b.literal_body(1);
     }
 
@@ -2288,7 +2345,7 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let body = effects(&mut b, 1);
-        let _literal = b.function(0, body);
+        let _literal = b.plain(0, body);
         let other = effects(&mut b, 1);
         b.set_literal_body(0, other);
     }
@@ -2299,8 +2356,8 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let (first, second) = (effects(&mut b, 1), effects(&mut b, 1));
-        let _literal = b.function(0, first);
-        b.function(0, second);
+        let _literal = b.plain(0, first);
+        b.plain(0, second);
     }
 
     #[test]
@@ -2309,7 +2366,7 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let body = effects(&mut b, 1);
-        let literal = b.function(0, body);
+        let literal = b.plain(0, body);
         let mut statement = b.exp(literal);
         b.substitute(&mut statement, 0, 1, |b| b.int(1));
     }
@@ -2318,7 +2375,7 @@ pub(crate) mod replay {
     fn literal<'a>(b: &mut Builder<'a>) -> (J<'a>, u32) {
         let header = b.literals.len() as u32;
         let body = effects(b, 1);
-        (b.function(header, body), header)
+        (b.plain(header, body), header)
     }
 
     /// `callee(...arguments)`.
@@ -2332,7 +2389,7 @@ pub(crate) mod replay {
 
     /// What `below` gives for `statement` with `want`, qualifying the
     /// globals of `qualify`, and the rows it read.
-    fn found<'a>(b: &mut Builder<'a>, statement: &S<'a>, want: u16, qualify: &[u32]) -> (Vec<Below>, u32) {
+    pub(crate) fn found<'a>(b: &mut Builder<'a>, statement: &S<'a>, want: u16, qualify: &[u32]) -> (Vec<Below>, u32) {
         let mut found = Vec::new();
         let steps = b.steps;
         let read = b.below(statement, want, |below| {
@@ -2402,7 +2459,7 @@ pub(crate) mod replay {
         let (test, then, otherwise) = (b.reference(8, var::GLOBAL), inside(&mut b), inside(&mut b));
         let conditional = b.if_(test, then, otherwise);
         let (test, list) = (b.reference(8, var::GLOBAL), inside(&mut b));
-        let looped = b.while_(Some("l"), test, list);
+        let looped = b.while_(Some(9), test, list);
         // A test without either: the statement has the flags of its
         // lists, and the row of its test is all that is read.
         let (test, list) = (b.reference(1, 0), inside(&mut b));
@@ -2643,7 +2700,7 @@ pub(crate) mod replay {
             // inherited flag: a function literal, a reference to a
             // global, a sequence that is not in print form.
             let body = effects(&mut b, 1);
-            let literal = b.function(u32::from(adopting), body);
+            let literal = b.plain(u32::from(adopting), body);
             let literal = b.exp(literal);
             let global = b.reference(1, var::GLOBAL);
             let global = b.exp(global);
@@ -2710,7 +2767,7 @@ pub(crate) mod replay {
         let mut b = Builder::new(&allocator);
         b.reserve_literals(4);
         let body = effects(&mut b, 2);
-        let literal = b.function(3, body);
+        let literal = b.plain(3, body);
         let row = literal.row;
         let list = b.literal_body(3);
         let (first, mut second) = (b.take(list, 0), b.take(list, 1));
@@ -2893,7 +2950,7 @@ pub(crate) mod replay {
         fn literal<'a>(b: &mut Builder<'a>) -> J<'a> {
             let header = b.literals.len() as u32;
             let body = effects(b, 1);
-            b.function(header, body)
+            b.plain(header, body)
         }
         let global = inherited_by(|b, o| built_over_the_rest(b, o, true), |b| b.reference(3, var::GLOBAL), flag::HAS_GLOBAL);
         // The target and the value; the callee; the test and two

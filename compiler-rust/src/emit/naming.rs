@@ -110,6 +110,11 @@ impl Names {
         &self.printed[id]
     }
 
+    #[cfg(test)]
+    pub(super) fn is_named(&self, id: &Ident) -> bool {
+        self.printed.contains_key(id)
+    }
+
     pub(super) fn finish(&self, s: Stmt) -> &str {
         &self.finishes[&s]
     }
@@ -1346,7 +1351,6 @@ fn children(
             visit(f)?;
         }
         ExprKind::Call(f, args, _) => {
-            walk::call_supported(a, f)?;
             visit(f)?;
             for e in a.exprs(args) {
                 visit(*e)?;
@@ -1379,7 +1383,7 @@ fn children(
         }
         ExprKind::RawJsCode(_) => {}
         ExprKind::Jsx(id) => {
-            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve)?;
+            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve);
             if matches!(form, walk::JsxForm::Runtime) {
                 visit(jsx.callee)?;
             }
@@ -1497,11 +1501,17 @@ mod tests {
             let tag = a.tag_id(tag);
             let e = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
             let mut n = names();
+            // The float is refused where it is written.
+            let named = if reason.ends_with("float tag") {
+                Ok(())
+            } else {
+                Err(Unsupported(reason))
+            };
             assert_eq!(
                 n.analyze_expr(&a, e, &mut HashSet::new(), &mut HashSet::new()),
-                Err(Unsupported(reason))
+                named
             );
-            assert_eq!(n.expr(&a, e), Err(Unsupported(reason)));
+            assert_eq!(n.expr(&a, e), named);
             let allocator = oxc_allocator::Allocator::default();
             let builder = super::super::build::Build::new(&allocator, &a, &n);
             assert_eq!(builder.expr(e).err(), Some(Unsupported(reason)));

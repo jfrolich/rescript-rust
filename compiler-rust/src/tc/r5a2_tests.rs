@@ -107,13 +107,19 @@ const SELF_ALIASES_OCAML_REFUSES: [&str; 6] = [
 /// 'a => int`), `'a. (int as 'a) => int` is refused with "The universal
 /// type variable 'a cannot be generalized: it is not a variable", and
 /// `'a. ('a as 'b) => 'b` is accepted.
-const FIELDS: [(&str, Option<&str>); 12] = [
+const FIELDS: [(&str, Option<&str>); 13] = [
     ("'a. 'a => 'a", Some("&0(poly[!0:a] &1((!0:a) => !0:a))")),
     // typetexp.ml:556-567: only a variable that occurs is bound.
     ("'a 'b. 'a => int", Some("&0(poly[!0:a] &1((!0:a) => &2(int)))")),
     ("'a 'b. ('b, 'a)", Some("&0(poly[!0:a, !1:b] &1(tuple(!1:b, !0:a)))")),
     // `List.assoc` finds the first of two variables of one name (308).
     ("'a 'a. 'a => 'a", Some("&0(poly[!0:a] &1((!0:a) => !0:a))")),
+    // A bound variable's name goes through `validate_name` too (548): one
+    // that is no identifier is dropped, and still found by its uses.
+    (
+        "'\\\"1a\". '\\\"1a\" => int",
+        Some("&0(poly[!0] &1((!0) => &2(int)))"),
+    ),
     // A field without a binder is no `Ptyp_poly`: the type itself.
     ("int => int", Some("&0((&1(int)) => &2(int))")),
     ("'a. array<'a> => k<'a>", Some("&0(poly[!0:a] &1((&2(array<!0:a>)) => &3(k<!0:a>)))")),
@@ -191,7 +197,7 @@ fn field(annotation: &str) -> String {
 /// prefix, or `None` when it rejects the program.
 fn old_line(program: &str, prefix: &str) -> Option<String> {
     match old_judge(program) {
-        Verdict::Rejected => None,
+        super::decl_oracle::Verdict::Rejected | super::decl_oracle::Verdict::Declined(_) => None,
         Verdict::Accepted(signature) => Some(
             signature
                 .lines()
