@@ -621,7 +621,7 @@ impl<'a, 'r> Build<'a, 'r> {
                 Expression::new_null_literal(SPAN, &self.b),
             ));
         }
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor) {
+        if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor | BinOp::Bxor | BinOp::Band) {
             let mut pending = self.chain_tasks.take();
             pending.extend([r, l]);
             let result = (|| {
@@ -634,14 +634,18 @@ impl<'a, 'r> Build<'a, 'r> {
                     let right = self.high_expr(e)?;
                     value = Some(match value {
                         None => right,
-                        Some(left) if op == BinOp::Bor => self.binary(B::BitwiseOR, left, right),
-                        Some(left) => Expression::new_logical_expression(
-                            SPAN,
-                            left,
-                            if op == BinOp::And { L::And } else { L::Or },
-                            right,
-                            &self.b,
-                        ),
+                        Some(left) => match op {
+                            BinOp::Bor => self.binary(B::BitwiseOR, left, right),
+                            BinOp::Bxor => self.binary(B::BitwiseXOR, left, right),
+                            BinOp::Band => self.binary(B::BitwiseAnd, left, right),
+                            _ => Expression::new_logical_expression(
+                                SPAN,
+                                left,
+                                if op == BinOp::And { L::And } else { L::Or },
+                                right,
+                                &self.b,
+                            ),
+                        },
                     });
                 }
                 Ok(value.expect("binary chain has operands"))
@@ -669,8 +673,6 @@ impl<'a, 'r> Build<'a, 'r> {
             BinOp::Le | BinOp::FloatLe => B::LessEqualThan,
             BinOp::Gt | BinOp::FloatGt => B::GreaterThan,
             BinOp::Ge | BinOp::FloatGe => B::GreaterEqualThan,
-            BinOp::Bxor => B::BitwiseXOR,
-            BinOp::Band => B::BitwiseAnd,
             BinOp::Lsl => B::ShiftLeft,
             BinOp::Lsr => B::ShiftRightZeroFill,
             BinOp::Asr => B::ShiftRight,
@@ -681,7 +683,7 @@ impl<'a, 'r> Build<'a, 'r> {
             BinOp::Mod => B::Remainder,
             BinOp::Pow => B::Exponential,
             BinOp::InstanceOf => B::Instanceof,
-            BinOp::And | BinOp::Or | BinOp::Bor => unreachable!(),
+            BinOp::And | BinOp::Or | BinOp::Bor | BinOp::Bxor | BinOp::Band => unreachable!(),
         };
         Ok(self.binary(operator, self.high_expr(l)?, self.high_expr(r)?))
     }
@@ -1126,7 +1128,7 @@ impl<'a, 'r> Build<'a, 'r> {
             return Err(Unsupported("source map: verbatim raw JavaScript"));
         }
         let info = self.arena.raw(id);
-        let (before, after, remove_semicolon) = walk::raw_wrapping(info, context)?;
+        let (before, after, eats) = walk::raw_wrapping(info, context)?;
         let mut pieces = self.raw_pieces.borrow_mut();
         let mut token =
             oxc_allocator::StringBuilder::from_str_in(self.raw_prefix, self.b.allocator());
@@ -1136,7 +1138,7 @@ impl<'a, 'r> Build<'a, 'r> {
             text: literal::arena_raw(&info.code, self.b.allocator()),
             before,
             after,
-            remove_semicolon,
+            eats,
         });
         Ok(Expression::new_identifier(SPAN, token, &self.b))
     }
@@ -1264,15 +1266,8 @@ impl<'a, 'r> Build<'a, 'r> {
                 } else {
                     self.expr(e)?
                 };
-                // Legacy groups Fun bodies. oxc records parenthesized functions
-                // as PIFEs even with preserve_parens=false; a ParenthesizedExpression
-                // alone is ignored by codegen and does not reproduce these tokens.
                 if walk::arrow_function_body(self.arena, e) {
-                    match &mut value {
-                        Expression::ArrowFunctionExpression(f) => f.pife = true,
-                        Expression::FunctionExpression(f) => f.pife = true,
-                        _ => {} // Eta reduction prints an identifier, not a function.
-                    }
+                    parenthesized(&mut value);
                 }
                 ArrowFunctionBody::from(value)
             }
@@ -1330,10 +1325,9 @@ impl<'a, 'r> Build<'a, 'r> {
             } else {
                 self.expr(e)?
             };
-            // js_dump.ml:219 `exp_need_paren`: a function that is a statement
-            // is in parentheses, which `oxc_codegen` reads on the function.
-            if let Expression::ArrowFunctionExpression(function) = &mut expression {
-                function.pife = matches!(self.arena.ek(e), ExprKind::Fun(_));
+            // In parentheses (js_dump.ml:1254), as the body of an arrow.
+            if let ExprKind::Fun(_) = self.arena.ek(e) {
+                parenthesized(&mut expression);
             }
             out.push(self.expression_statement(expression));
         }
@@ -1812,6 +1806,18 @@ pub(super) trait Allocate<'a>: GetAllocator<'a> {
     }
 }
 impl<'a> Allocate<'a> for AstBuilder<'a> {}
+
+/// Write the function `value` in parentheses. oxc records parenthesized
+/// functions as PIFEs even with preserve_parens=false; a ParenthesizedExpression
+/// alone is ignored by codegen and does not reproduce these tokens. An
+/// eta-reduced function is an identifier, which needs none.
+fn parenthesized(value: &mut Expression<'_>) {
+    match value {
+        Expression::ArrowFunctionExpression(f) => f.pife = true,
+        Expression::FunctionExpression(f) => f.pife = true,
+        _ => {}
+    }
+}
 
 #[cfg(test)]
 mod block_tests {

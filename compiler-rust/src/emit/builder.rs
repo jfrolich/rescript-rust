@@ -47,14 +47,15 @@
 //!
 //! `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX` hold for a node, and for a statement,
 //! when they hold for anything it is built from. `SEAL` is set where it
-//! starts: by [`Builder::bin`] for `&&`, `||` and `|` whose right operand is
-//! a `Bin` of the same operator, and by [`Builder::seq`] when an operand is
-//! a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
+//! starts: by [`Builder::bin`] for an operation the seal may print in another
+//! form ([`nests`]), and by [`Builder::seq`] when an operand is a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
+use super::builder_copy::Scratch;
 use super::builder_program::{Raw, ends_case};
+use super::builder_seal::is_operator_name;
 use super::builder_shape::{self as shape, Omitted, Shape};
 use super::walk::RawContext;
 use super::{Unsupported, literal, walk};
@@ -98,6 +99,44 @@ pub(super) fn of_operand(operand: Row, kept: u16) -> u16 {
 /// hold for both. O(1).
 fn of_both(left: Row, right: Row, kept: u16) -> u16 {
     (left.flags & right.flags & kept) | ((left.flags | right.flags) & INHERITED)
+}
+
+/// The operators whose chains print without parentheses, however they nest:
+/// both operands stand at the level of the operator (`js_op_util.ml:31`,
+/// `op_prec`).
+const CHAINED: [u8; 5] = [BinOp::And as u8, BinOp::Or as u8, BinOp::Bor as u8, BinOp::Bxor as u8, BinOp::Band as u8];
+
+/// Whether a `Bin` is of an operator of [`CHAINED`]. O(1).
+pub(super) fn chains(row: Row) -> bool {
+    row.kind == Kind::Bin && CHAINED.contains(&row.aux)
+}
+
+/// Whether `row` is the zero that `0 - x` prints as `-x` for: `0` or a float
+/// written `0.` (`walk::negation_form`). O(1).
+pub(super) fn is_zero(row: Row) -> bool {
+    row.int() == Some(0) || row.kind == Kind::Number && row.aux & num::CLASS == num::FLOAT && row.payload == FLOAT_ZERO_TEXT
+}
+
+/// Whether the node `row` is `left === right`. O(1).
+pub(super) fn is_strict_equality(row: Row) -> bool {
+    row.kind == Kind::Bin && row.aux == BinOp::EqEqEq as u8
+}
+
+/// Whether the node `parent` is not in print form over the operand `operand`:
+/// a chain of one operator (its right operand; a left one is reported too and
+/// costs a visit), also under a `Some` that prints as its value; a sequence in
+/// a sequence; and what may be a print form of two nodes, the `===` of a
+/// `||` (`x == null`) and the zero of a `-` (`-x`). O(1).
+pub(super) fn nests(parent: Row, operand: Row) -> bool {
+    match parent.kind {
+        Kind::Bin if chains(parent) => {
+            operand.kind == Kind::Bin && operand.aux == parent.aux
+                || operand.kind == Kind::Optional && operand.aux == 1
+                || parent.aux == BinOp::Or as u8 && is_strict_equality(operand)
+        }
+        Kind::Bin => parent.aux == BinOp::Minus as u8 && is_zero(operand),
+        kind => kind == Kind::Seq && operand.kind == Kind::Seq,
+    }
 }
 
 /// E:15 `js_expr_no_side_effects` of `**`, `/` and `%`: the right operand
@@ -223,7 +262,15 @@ impl List {
     /// In [`Builder::literals`]: no function literal has this header.
     const NONE: List = List { start: u32::MAX, len: 0 };
     /// In [`Builder::literals`]: the body is out ([`Builder::literal_body`]).
-    const TAKEN: List = List { start: u32::MAX, len: 1 };
+    pub(super) const TAKEN: List = List { start: u32::MAX, len: 1 };
+    /// The list in a pool `base` statements were put before. O(1).
+    pub(super) fn after(self, base: u32) -> List {
+        List { start: self.start + base, len: self.len }
+    }
+    /// Its slots in `pool`. O(1).
+    pub(super) fn of<T>(self, pool: &[T]) -> &[T] {
+        &pool[self.start as usize..][..self.len as usize]
+    }
     /// O(1).
     pub fn len(self) -> usize {
         self.len as usize
@@ -243,9 +290,9 @@ pub(crate) struct Builder<'a> {
     /// Operands of the list constructors, pushed by the caller.
     pub(super) operands: Vec<J<'a>>,
     /// Statements staged for the next [`Builder::list`].
-    staged: Vec<S<'a>>,
+    pub(super) staged: Vec<S<'a>>,
     /// The statements of the lists in flight; `None` once taken.
-    pool: Vec<Option<S<'a>>>,
+    pub(super) pool: Vec<Option<S<'a>>>,
     /// Unit operations: one per node built and one per operand of a list.
     pub steps: u64,
     /// The text a constructor normalizes before it is copied into the arena:
@@ -281,7 +328,7 @@ pub(crate) struct Builder<'a> {
     /// the statement, variable of the reference), in the order they were
     /// made: sorted by id, since ids ascend. What [`Builder::alias_at`]
     /// reads.
-    aliases: Vec<(u32, u32)>,
+    pub(super) aliases: Vec<(u32, u32)>,
     /// The ids of the nodes from the statement [`Builder::substitute`]
     /// walks down to the node it has in hand, and the depth of each node
     /// it has still to read (beside its work stack). Empty between calls
@@ -295,13 +342,28 @@ pub(crate) struct Builder<'a> {
     /// written, so that the replay takes it and puts it back in O(1)
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
-    literals: Vec<List>,
+    pub(super) literals: Vec<List>,
     /// The allocation of the work stack of [`Builder::references`] and
     /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
     /// builder keeps the storage as words and each walk takes it as an
     /// empty vector of references ([`recycle`]). Always empty.
-    spare: Vec<usize>,
+    pub(super) spare: Vec<usize>,
+    /// The same for stacks whose entries are a reference with something
+    /// beside it, 16 bytes: the seal's, a copy's and a release's.
+    pub(super) tasks: Vec<[usize; 2]>,
+    /// A reference of the unit prints as `globalThis.name`
+    /// (`var::QUALIFIED`): only then does the seal look for them.
+    pub(super) qualified: bool,
+    /// The statements of blocks and the parts of sequences the seal has still
+    /// to put in the list around them. Empty between calls and kept.
+    pub(super) spliced: Vec<Statement<'a>>,
+    pub(super) parts: Vec<Expression<'a>>,
+    /// A line break and the deepest indentation written so far
+    /// (`emit/builder_jsx.rs`, `line`).
+    pub(super) indentation: &'a str,
+    /// What a release and a copy keep (`emit/builder_copy.rs`).
+    pub(super) scratch: Scratch<'a>,
 }
 
 /// An empty vector of `U` over the allocation of `from`, which is cleared:
@@ -310,7 +372,7 @@ pub(crate) struct Builder<'a> {
 /// alignment (the standard library collects a mapped `Vec` iterator into
 /// the vector it came from); with other types the result is a new, empty
 /// vector. O(1).
-fn recycle<T, U>(mut from: Vec<T>) -> Vec<U> {
+pub(super) fn recycle<T, U>(mut from: Vec<T>) -> Vec<U> {
     from.clear();
     from.into_iter().map(|_| unreachable!("the vector is empty")).collect()
 }
@@ -333,6 +395,10 @@ pub(crate) enum Below {
     Function(u32),
     Global(u32),
 }
+
+/// In `Builder::aliases`: a declaration whose value is no reference any more,
+/// or that was released.
+const NO_ALIAS: u32 = u32::MAX;
 
 /// What a debug build says of a [`Kind::Spread`] that is no element or
 /// argument.
@@ -376,6 +442,12 @@ impl<'a> Builder<'a> {
             depths: Vec::new(),
             literals: Vec::new(),
             spare: Vec::new(),
+            tasks: Vec::new(),
+            qualified: false,
+            spliced: Vec::new(),
+            parts: Vec::new(),
+            indentation: "",
+            scratch: Scratch::default(),
         }
     }
 
@@ -398,6 +470,9 @@ impl<'a> Builder<'a> {
         self.omitted.clear();
         self.raws.clear();
         self.bells = 0;
+        self.qualified = false;
+        self.spliced.clear();
+        self.parts.clear();
         self.steps = 0;
     }
 
@@ -519,6 +594,9 @@ impl<'a> Builder<'a> {
         } else {
             flags |= flag::HAS_GLOBAL;
         }
+        if known & var::OPERATOR != 0 {
+            flags |= flag::SEAL;
+        }
         self.attach(expr, Row { flags, kind: Kind::Var, aux: known, payload: variable })
     }
 
@@ -527,9 +605,10 @@ impl<'a> Builder<'a> {
     /// stamp zero): B:164 reads it. O(length of the name): the name is
     /// copied into the arena.
     pub fn named(&mut self, name: &str, js: bool) -> J<'a> {
+        let operator = if is_operator_name(name) { flag::SEAL } else { 0 };
         let name = self.ast.allocator().alloc_str(name);
         let expr = Expression::new_identifier(SPAN, name, &self.ast);
-        let flags = flag::PURE | flag::STRICT | flag::SUBEXPR;
+        let flags = flag::PURE | flag::STRICT | flag::SUBEXPR | operator;
         self.attach(expr, Row { flags, kind: Kind::Named, aux: u8::from(js), payload: 0 })
     }
 
@@ -724,73 +803,19 @@ impl<'a> Builder<'a> {
         self.attach(expr, row)
     }
 
-    /// The binary operation as given (J-E4 is a rule, not this constructor),
-    /// with the printer's decisions of A.7 that depend on the node alone:
-    /// `0 - x` is `-x`; `x === null || x === undefined` on one variable is
-    /// `x == null`; `=` is an assignment. A logical or `|` chain whose right
-    /// operand is a chain of the same operator is marked for the seal, which
-    /// writes it in print form. O(1).
+    /// The binary operation as given (J-E4 is a rule, not this constructor);
+    /// `=` is an assignment. What prints in another form is marked for the
+    /// seal, which writes it, since a substitution can still complete it: a
+    /// chain whose right operand is a chain of the same operator, `0 - x` and
+    /// `x === null || x === undefined`. O(1).
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> Result<J<'a>, Unsupported> {
         if left.row.kind == Kind::Spread || right.row.kind == Kind::Spread {
             return Err(Unsupported("standalone spread"));
         }
         let mut flags = bin_flags(op, left.row, right.row);
-        // A chain the lowering built right-nested is not in print form.
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor)
-            && right.row.kind == Kind::Bin
-            && right.row.aux == op as u8
-        {
-            flags |= flag::SEAL;
-        }
         let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
-        // `0 - x` prints `-x` (`walk::negation_form`).
-        if op == BinOp::Minus
-            && left.row.kind == Kind::Number
-            && match left.row.aux & num::CLASS {
-                num::INT => left.row.payload == 0,
-                num::FLOAT => left.row.payload == FLOAT_ZERO_TEXT,
-                _ => false,
-            }
-        {
-            let expr = self.negation(right.expr);
-            return Ok(self.attach(expr, row(flags)));
-        }
-        // `x === null || x === undefined` prints `x == null`
-        // (`walk::nullish_target`).
-        let strict_equality = |row: Row| row.kind == Kind::Bin && row.aux == BinOp::EqEqEq as u8;
-        if op == BinOp::Or && strict_equality(left.row) && strict_equality(right.row) {
-            let (Expression::BinaryExpression(l), Expression::BinaryExpression(r)) =
-                (&left.expr, &right.expr)
-            else {
-                unreachable!("a `===` is built as a binary expression")
-            };
-            let pair = (self.row(&l.right).kind, self.row(&r.right).kind);
-            if matches!(pair, (Kind::Null, Kind::Undefined) | (Kind::Undefined, Kind::Null)) {
-                let (x, y) = (self.row(&l.left), self.row(&r.left));
-                let same = match (x.kind, y.kind) {
-                    (Kind::Var, Kind::Var) => x.payload == y.payload,
-                    (Kind::Named, Kind::Named) => matches!(
-                        (&l.left, &r.left),
-                        (Expression::Identifier(x), Expression::Identifier(y)) if x.name == y.name
-                    ),
-                    (Kind::Qualified, Kind::Qualified) => super::builder_program::is_same_import(&l.left, &r.left),
-                    _ => false,
-                };
-                if !same {
-                    return Err(Unsupported("nullish comparison target equality"));
-                }
-                let Expression::BinaryExpression(l) = left.expr else { unreachable!() };
-                let target = l.unbox().left;
-                let null = Expression::new_null_literal(SPAN, &self.ast);
-                let expr = Expression::new_binary_expression(
-                    SPAN,
-                    target,
-                    BinaryOperator::Equality,
-                    null,
-                    &self.ast,
-                );
-                return Ok(self.attach(expr, row(flags)));
-            }
+        if nests(row(0), right.row) || op == BinOp::Minus && is_zero(left.row) {
+            flags |= flag::SEAL;
         }
         let expr = match op {
             BinOp::And | BinOp::Or => {
@@ -1179,12 +1204,8 @@ impl<'a> Builder<'a> {
     }
 
     /// The expression statement `value;`, as given (J-S1 is a rule). Raw
-    /// JavaScript is written as a statement there, a function in parentheses
-    /// (js_dump.ml:219 `exp_need_paren`). O(1).
-    pub fn exp(&mut self, mut value: J<'a>) -> S<'a> {
-        if let Expression::ArrowFunctionExpression(function) = &mut value.expr {
-            function.pife = true;
-        }
+    /// JavaScript is written as a statement there. O(1).
+    pub fn exp(&mut self, value: J<'a>) -> S<'a> {
         self.place(value.row, RawContext::Statement);
         let row = Self::statement(Kind::Exp, value.row.flags);
         let stmt = Statement::new_expression_statement(SPAN, value.expr, &self.ast);
@@ -1360,21 +1381,23 @@ impl<'a> Builder<'a> {
     /// reference: O(log of their number); counts no step.
     pub fn alias_at(&self, id: u32) -> Option<u32> {
         let at = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration).ok()?;
-        Some(self.aliases[at].1)
+        Some(self.aliases[at].1).filter(|variable| *variable != NO_ALIAS)
+    }
+
+    /// The declaration `id` binds no alias any more. O(log of the alias
+    /// declarations): its entry stays, dead.
+    pub(super) fn forget_alias(&mut self, id: u32) {
+        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
+            self.aliases[at].1 = NO_ALIAS;
+        }
     }
 
     /// Record that the initialiser of the declaration `id` is now `value`:
     /// what [`Builder::substitute`] does when it replaces one. O(log of
-    /// the alias declarations), and the entries after it moved when the
-    /// declaration stops being an alias.
+    /// the alias declarations).
     fn realias(&mut self, id: u32, value: Row) {
-        let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) else {
-            return;
-        };
-        if value.kind == Kind::Var {
-            self.aliases[at].1 = value.payload;
-        } else {
-            self.aliases.remove(at);
+        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
+            self.aliases[at].1 = if value.kind == Kind::Var { value.payload } else { NO_ALIAS };
         }
     }
 
@@ -1705,11 +1728,15 @@ impl<'a> Builder<'a> {
     /// Give the rows of the nodes of `path` the flags a node holds when
     /// an operand holds them, of the row `brought` of an expression put
     /// below them ([`Builder::substitute`]); returns those flags. A node
-    /// of a printed form without a row of its own (id 0) is passed. O(1)
-    /// when the expression has none of the flags; else one store per
+    /// of a printed form without a row of its own (id 0) is passed. `SEAL`
+    /// starts here when the node above the expression is not in print form
+    /// over it, as in the node's constructor ([`nests`]). O(1)
+    /// when there is no flag to give; else one store per
     /// node of the path.
     fn inherit(&mut self, path: &[u32], brought: Row) -> u16 {
-        let flags = brought.flags & INHERITED;
+        let parent = path.iter().rev().find(|id| **id != 0).map(|id| self.rows[*id as usize]);
+        let seal = if parent.is_some_and(|parent| nests(parent, brought)) { flag::SEAL } else { 0 };
+        let flags = brought.flags & INHERITED | seal;
         if flags != 0 {
             for &id in path {
                 if id != 0 {
@@ -1734,7 +1761,7 @@ impl<'a> Builder<'a> {
     /// function: its parts are no operands, and its row's kind tells it.
     /// Panics on a node no constructor of the builder makes: the slice
     /// that adds a constructor adds its arm.
-    fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
+    pub(super) fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         match expr {
             Expression::UnaryExpression(node) => each(&node.argument),
             Expression::BinaryExpression(node) => {
@@ -1916,7 +1943,7 @@ impl<'a> Builder<'a> {
     /// `JsStmt::assign` from a variable (THREE_TREES 11.4, "T6r",
     /// decision 27, lists the sites); [`Builder::bin`] itself takes any
     /// identifier.
-    fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
+    pub(super) fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
         if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
             return None;
         }
@@ -1928,24 +1955,6 @@ impl<'a> Builder<'a> {
         }
         debug_assert!(self.rows[id].kind == Kind::Var, "an assignment to an identifier that is no reference to a variable");
         Some(id as u32)
-    }
-
-    /// What `x === null || x === undefined` on one variable tests, when
-    /// the node `expr` of row `row` is the one test [`Builder::bin`]
-    /// writes for it (`x == null`): the lowering built two references to
-    /// `x`, of which the node keeps one, and counts two (the arena's use
-    /// counts, the sites of the naming log, the marks of the
-    /// external-shadow decision). [`Builder::below`] gives the reference
-    /// twice, as rows give the two `Var` nodes; [`Builder::references`]
-    /// gives it once, because its caller builds a set. O(1): two
-    /// comparisons for a node that is no `||`, and the node's form (a
-    /// `||` that is no such pair is a logical expression).
-    fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
-        if row.kind != Kind::Bin || row.aux != BinOp::Or as u8 {
-            return None;
-        }
-        let Expression::BinaryExpression(node) = expr else { return None };
-        Some(&node.left)
     }
 
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
@@ -2212,7 +2221,7 @@ impl<'a> Builder<'a> {
     /// range loop ([`Builder::each_of_range`]). Of a labelled loop those of
     /// the loop. O(1). Panics on a statement no constructor of the builder
     /// makes.
-    fn each_own<'s>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
+    pub(super) fn each_own<'s>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         let mut stmt = stmt;
         if let Statement::LabeledStatement(node) = stmt {
             stmt = &node.body;
@@ -2247,10 +2256,7 @@ impl<'a> Builder<'a> {
     /// not read. `visit` is given no builder: it can start no walk. The
     /// identifier an assignment writes is read by its row, before the
     /// assigned value ([`Builder::assigned`]): a global there is found as
-    /// rows find the `Var` child of the assignment. A global tested
-    /// by `x === null || x === undefined`, which is one node here, is
-    /// given twice ([`Builder::nullish_pair`]): the finds are the
-    /// references the lowering built, on both implementations.
+    /// rows find the `Var` child of the assignment.
     /// Returns the number of rows read.
     ///
     /// Pruned by the flags: a statement whose row has none of the flags
@@ -2286,6 +2292,7 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Var => {
                     if visit(Below::Global(row.payload)) {
+                        self.qualified = true;
                         self.rows[id].aux |= var::QUALIFIED;
                     }
                 }
@@ -2297,14 +2304,9 @@ impl<'a> Builder<'a> {
                         read += 1;
                         let reference = self.rows[target as usize];
                         if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                            self.qualified = true;
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }
-                    }
-                    // `x === null || x === undefined` on one variable is
-                    // one test of `x` here and two references where the
-                    // lowering built them: the variable is given twice.
-                    if let Some(tested) = Self::nullish_pair(expr, row) {
-                        work.push(tested);
                     }
                     // The last operand is popped first: turn the run
                     // around so that the operands are read in order.

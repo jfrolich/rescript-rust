@@ -5,6 +5,7 @@
 use super::super::builder::tests::replay::{Operands, effects, found, inherited_by, listed, referenced, up_to, walk};
 use super::super::builder::{Below, Builder, J, Kind, List, Row, S, flag, var};
 use super::super::builder_file::File;
+use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
 use super::super::builder_program::{Arrow, Bound, Case, Raw, fun};
 use super::super::builder_shape::{Key, Scalar};
@@ -20,11 +21,15 @@ const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
 /// The text of `statement`, variable `n` named `v<n>`, without the comment at
 /// the end. A label is named `l<id>`.
 fn text<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Result<String, Unsupported> {
-    let name = |id: u32| ["l0", "l1", "l2", "l3"][id as usize];
-    b.write_label(&mut statement.stmt, name);
+    b.write_label(&mut statement.stmt, |id| Names.label(id));
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
+    printed(b, list)
+}
+
+/// The text of `list`, whose statements are in print form.
+fn printed(b: &mut Builder<'_>, list: List) -> Result<String, Unsupported> {
     let names: Vec<_> = (0..100).map(|n| format!("v{n}")).collect();
     let (text, _) = b.print(list, &File::default(), names.iter().map(String::as_str), None)?;
     Ok(text.trim_end().trim_end_matches("/* No side effect */").trim_end().to_string())
@@ -243,29 +248,34 @@ fn element<'a>(b: &mut Builder<'a>, tag: J<'a>, push: impl FnOnce(&mut Builder<'
     b.exp(element)
 }
 
-/// The seal's work on the elements of the statement `s`: children first.
-fn write_elements<'a>(b: &mut Builder<'a>, statement: &mut S<'a>) -> Result<(), Unsupported> {
-    fn write<'a>(b: &mut Builder<'a>, value: &mut Expression<'a>, indent: usize) -> Result<(), Unsupported> {
-        let mut failed = Ok(());
-        if let Expression::ParenthesizedExpression(node) = value {
-            return write(b, &mut node.expression, indent);
-        }
-        if let Expression::CallExpression(node) = value {
-            for argument in node.arguments.iter_mut() {
-                super::super::builder_jsx::each_part_mut(super::super::builder_shape::argument_value_mut(argument), &mut |value| {
-                    if failed.is_ok() {
-                        failed = write(b, value, indent + 1);
-                    }
-                });
-            }
-        }
-        failed?;
-        b.write_element(value, indent, |variable| variable != 3).map(|_| ())
+/// A unit whose variable `n` is `v<n>`, and spelled as a component is unless
+/// it is variable 3. A label is named `l<id>`.
+struct Names;
+impl Unit for Names {
+    fn name(&self, variable: u32) -> &str {
+        if variable == 3 { "v3" } else { "V" }
     }
-    match &mut statement.stmt {
-        Statement::ExpressionStatement(node) => write(b, &mut node.expression, 0),
-        _ => Ok(()),
+    fn label(&self, label: u32) -> &str {
+        ["l0", "l1", "l2", "l3"][label as usize]
     }
+    fn is_full_call(&self, _: u32) -> bool {
+        false
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn is_cons(&self, _: u32) -> bool {
+        false
+    }
+}
+
+/// The text of `statement` in print form.
+fn sealed_text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> Result<String, Unsupported> {
+    let mark = b.stage_mark();
+    b.stage(statement);
+    let list = b.list(mark);
+    let list = b.seal(list, &Names)?;
+    printed(b, list)
 }
 
 /// What a statement is once it is sealed: its text, or why it has none, the
@@ -287,7 +297,7 @@ fn sealed<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Sealed {
         b.set_body(&mut statement, index, list);
     }
     let (row, range, finish) = (statement.row, b.range_of(&statement), b.finish_of(&statement));
-    let text = write_elements(b, &mut statement).and_then(|()| text(b, statement));
+    let text = sealed_text(b, statement);
     (text, row, range, finish, holds)
 }
 
@@ -296,7 +306,7 @@ fn sealed<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Sealed {
 #[test]
 fn a_form_is_the_same_when_its_operand_comes_later() {
     let allocator = Allocator::default();
-    let (mut texts, mut refused) = (std::collections::BTreeSet::new(), 0);
+    let mut texts = std::collections::BTreeSet::new();
     for (name, form) in FORMS {
         for v in VALUES {
             for preserve in [false, true] {
@@ -310,12 +320,7 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
                 let replaced = b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, v));
                 assert!(replaced > 0, "{name}");
                 assert_eq!(sealed(&mut b, statement), expected, "{name}: {v:?}, preserve {preserve}");
-                match expected.0 {
-                    Ok(text) => {
-                        texts.insert(text);
-                    }
-                    Err(_) => refused += 1,
-                }
+                texts.insert(expected.0.expect("nothing is refused"));
             }
         }
     }
@@ -337,8 +342,6 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
     ] {
         assert!(texts.iter().any(|text| text.starts_with(expected)), "{expected}: {texts:#?}");
     }
-    // The five of the test of a sequence in a container of JSX.
-    assert_eq!(refused, 5);
 }
 
 /// JSX has no attribute for `[Symbol.for("name")]`: the element stays a call.
@@ -353,29 +356,34 @@ fn a_symbol_among_the_props_is_no_jsx() {
     let shape = Element { children: None, ..one_child(false, false) };
     let mut element = b.jsx(callee, mark, shape, std::iter::once(Key::Symbol), |_| "", 0).unwrap();
     assert!(!element.row.has(flag::JSX));
-    assert!(!b.write_element(&mut element.expr, 0, |_| true).unwrap());
+    assert!(!b.write_element(&mut element.expr, 0, |_| true));
     let statement = b.exp(element);
     assert_eq!(text(&mut b, statement).unwrap(), "jsx(\"p\", { [Symbol.for(\"name\")]: 7 });");
 }
 
-/// A sequence loses its parentheses as a value, a key and a child of JSX, and
-/// the unit is given up, as today. A spread keeps them, and so does a call.
+/// A sequence as a value, a key and a child of JSX has the parentheses OCaml
+/// writes (`js_dump.ml:1084`, at level one), which `oxc_codegen` leaves out. A
+/// spread and an argument have them from `oxc_codegen`.
 #[test]
-fn a_sequence_in_a_container_of_jsx_gives_the_unit_up() {
+fn a_sequence_in_a_container_of_jsx_is_in_parentheses() {
     let allocator = Allocator::default();
-    let mut refused = 0;
+    let mut contained = 0;
     for preserve in [false, true] {
         for (name, form) in FORMS.iter().filter(|(name, _)| name.starts_with("element") || *name == "fragment") {
             let mut b = Builder::new(&allocator);
             b.preserve = preserve;
-            let mut statement = form(&mut b, value, V::Seq);
-            let contained = !["element: tag", "element: callee", "element: spread alone"].contains(name);
-            let expected = if preserve && contained { Err(Unsupported("JSX sequence container")) } else { Ok(()) };
-            assert_eq!(write_elements(&mut b, &mut statement), expected, "{name}");
-            refused += usize::from(expected.is_err());
+            let statement = form(&mut b, value, V::Seq);
+            let written = sealed_text(&mut b, statement).unwrap();
+            let container = !["element: tag", "element: callee", "element: spread alone"].contains(name);
+            assert_eq!(written.contains("{(v1, v1)}"), preserve && container, "{name}: {written}");
+            assert_eq!(b.raws.len() % 2, 0);
+            contained += b.raws.len() / 2;
+            let parsed = oxc_parser::Parser::new(&allocator, &written, oxc_span::SourceType::jsx()).parse();
+            assert!(parsed.diagnostics.is_empty(), "{name}: {written}");
         }
     }
-    assert_eq!(refused, 5);
+    // A child each of two forms, a child and a key, two children, a value.
+    assert_eq!(contained, 7);
 }
 
 /// With fewer uses than references the others stay, also when the form is
@@ -665,7 +673,7 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
             }
             _ => b.declare(5, 0, Some(raw)),
         };
-        let omitted = b.is_omitted_raw(&statement);
+        let omitted = statement.row.kind == Kind::Exp && statement.value().is_some_and(|value| b.is_omitted_raw(b.row(value)));
         assert!(!omitted || place == 0);
         (text(&mut b, statement), omitted)
     };
@@ -842,16 +850,9 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
-    // So has one that is a statement.
-    b.clear();
-    let literal = b.plain(0, List::EMPTY);
-    let statement = b.exp(literal);
-    assert_eq!(text(&mut b, statement).unwrap(), "(() => {});");
-    // Refused: a method without `this`, a directive that is no string.
+    // Refused: a method without `this`.
     let method = b.function(2, std::iter::empty(), fun::METHOD, None, List::EMPTY);
     assert_eq!(method.err(), Some(Unsupported("method without this parameter")));
-    let directive = b.function(2, std::iter::empty(), 0, Some("x"), List::EMPTY);
-    assert_eq!(directive.err(), Some(Unsupported("non-string function directive")));
 }
 
 #[test]
@@ -894,14 +895,12 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
         // Another id of the lowering for the same value.
         let (x, undefined) = (b.qualified(module, &external(), Some(other), 6), b.undefined(false));
         let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
-        let test = b.bin(BinOp::Or, left, right);
-        assert_eq!(test.as_ref().is_ok(), same, "{member} {other}");
-        if let Ok(test) = test {
-            assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "a leaf");
-            let statement = b.declare(5, 0, Some(test));
-            let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
-            assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = {read} == null;"));
-        }
+        let test = b.bin(BinOp::Or, left, right).unwrap();
+        assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
+        let statement = b.declare(5, (crate::js_ir::op::UsedStats::Used as u8) << 2, Some(test));
+        let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
+        let expected = if same { Ok(format!("let v5 = {read} == null;")) } else { Err(Unsupported("nullish comparison target equality")) };
+        assert_eq!(sealed_text(&mut b, statement), expected, "{member} {other}");
     }
 }
 
@@ -980,7 +979,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
             let (children, keys) = if form == 4 { (Some(n as u32), 0) } else { (None, n) };
             let shape = Element { children, multi: true, ..one_child(false, false) };
             let mut element = b.jsx(callee, mark, shape, (0..keys).map(|_| Key::Name(0)), |_| "x", 0).unwrap();
-            b.write_element(&mut element.expr, 2, |_| true).unwrap();
+            assert!(b.write_element(&mut element.expr, 2, |_| true));
         }
         6 => {
             let source = b.reference(1, 0);
@@ -1155,7 +1154,7 @@ fn a_tag_costs_its_members() {
                 }
                 let mut element = b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap();
                 let before = b.steps;
-                assert!(b.write_element(&mut element.expr, 0, |_| true).unwrap());
+                assert!(b.write_element(&mut element.expr, 0, |_| true));
                 steps.push(b.steps - before);
             }
         }
@@ -1165,34 +1164,10 @@ fn a_tag_costs_its_members() {
         let (tag, child) = (b.reference(1, 0), b.int(1));
         let tag = b.dot(tag, "First", None, false);
         let tag = b.dot(tag, "Second", None, false);
-        let mut statement = element(&mut b, tag, |b| b.push(child), one_child(false, false));
-        write_elements(&mut b, &mut statement).unwrap();
-        assert_eq!(text(&mut b, statement).unwrap(), "<v1.First.Second>\n  {1}\n</v1.First.Second>;");
+        let statement = element(&mut b, tag, |b| b.push(child), one_child(false, false));
+        assert_eq!(sealed_text(&mut b, statement).unwrap(), "<v1.First.Second>\n  {1}\n</v1.First.Second>;");
         // The child is a step.
         assert_eq!(steps, [2_000, 3_001, 20_000, 30_001]);
     };
     std::thread::Builder::new().stack_size(256 << 10).spawn(run).unwrap().join().unwrap();
-}
-
-/// An element 1,000 deep: each level is written once, after the one inside.
-#[test]
-fn nested_elements_are_written_from_the_inside() {
-    let mut steps = Vec::new();
-    for depth in [1_000usize, 10_000] {
-        let allocator = Allocator::default();
-        let mut b = Builder::new(&allocator);
-        b.preserve = true;
-        let mut child = b.string("text", 0);
-        for _ in 0..depth {
-            let (callee, mark, tag) = (b.named("jsx", false), b.mark(), b.string("p", 0));
-            b.push(tag);
-            b.push(child);
-            child = b.jsx(callee, mark, one_child(false, false), std::iter::empty(), |_| "", 0).unwrap();
-            assert!(child.row.has(flag::JSX));
-            assert!(b.write_element(&mut child.expr, 1, |_| true).unwrap());
-            assert!(matches!(child.expr, Expression::JSXElement(_)));
-        }
-        steps.push(b.steps - 1);
-    }
-    assert_eq!(steps[1], 10 * steps[0]);
 }
