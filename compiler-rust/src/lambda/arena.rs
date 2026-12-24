@@ -1464,6 +1464,12 @@ impl LamArena {
                             _ => !eq,
                         })
                     }
+                    // compiler/ml/lambda.ml:1042-1053: by their runtime values.
+                    (
+                        Primitive::Pintcomp(op @ (Comparison::Eq | Comparison::Neq)),
+                        Constant::Constructor(x),
+                        Constant::Constructor(y),
+                    ) => b(crate::types::variant_runtime::same_literal_value(&x.literal, &y.literal) == (*op == Comparison::Eq)),
                     (
                         Primitive::Paddint
                         | Primitive::Psubint
