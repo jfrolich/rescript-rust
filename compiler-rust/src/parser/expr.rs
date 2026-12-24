@@ -907,13 +907,10 @@ fn parse_parameters(p: &mut Parser<'_>) -> Vec<super::core::FundefParameter> {
             p.next();
 
             // Skip deprecated uncurried marker.
-            let had_dot = if p.token == Token::Dot {
+            if p.token == Token::Dot {
                 p.warn_uncurried_dot_syntax();
                 p.next();
-                true
-            } else {
-                false
-            };
+            }
 
             if p.token == Token::Rparen {
                 // Unit parameter: () or (.)
@@ -938,85 +935,14 @@ fn parse_parameters(p: &mut Parser<'_>) -> Vec<super::core::FundefParameter> {
                         start_pos_idx: lparen_pos_idx,
                     },
                 ));
-            } else if had_dot {
-                // We had a dot but there are more tokens - parse parameters
-                p.leave_breadcrumb(Grammar::ParameterList);
-                while p.token != Token::Rparen && p.token != Token::Eof {
-                    if let Some(param) = parse_parameter(p) {
-                        params.push(param);
-                    } else {
-                        // No param parsed - check if we should continue or stop
-                        if recover::should_abort_list_parse(p) {
-                            break;
-                        }
-                        // Unexpected token - report error and skip
-                        p.err_unexpected();
-                        p.next();
-                        continue;
-                    }
-
-                    // Check for comma or handle missing comma like OCaml
-                    if p.token == Token::Comma {
-                        p.next();
-                    } else if p.token == Token::Rparen || p.token == Token::Eof {
-                        break;
-                    } else if grammar::is_parameter_start(&p.token) {
-                        // Token looks like another param but no comma - missing comma case
-                        p.expect(Token::Comma);
-                    } else {
-                        // res_core.ml `parse_comma_delimited_region`: report a
-                        // missing comma unless the token ends/aborts the list,
-                        // skip a `;`, and keep looping either way.
-                        if !recover::should_abort_list_parse(p) {
-                            p.expect(Token::Comma);
-                        }
-                        if p.token == Token::Semicolon {
-                            p.next();
-                        }
-                    }
-                }
-                p.eat_breadcrumb();
-                p.expect(Token::Rparen);
-                let rparen_end_pos_idx = p.prev_end_pos_idx();
-                // Set paren positions on the first type param (if any)
-                set_first_type_param_paren_pos_idx(&mut params, lparen_pos_idx, rparen_end_pos_idx);
             } else {
-                p.leave_breadcrumb(Grammar::ParameterList);
-                while p.token != Token::Rparen && p.token != Token::Eof {
-                    if let Some(param) = parse_parameter(p) {
-                        params.push(param);
-                    } else {
-                        // No param parsed - check if we should continue or stop
-                        if recover::should_abort_list_parse(p) {
-                            break;
-                        }
-                        // Unexpected token - report error and skip
-                        p.err_unexpected();
-                        p.next();
-                        continue;
-                    }
-
-                    // Check for comma or handle missing comma like OCaml
-                    if p.token == Token::Comma {
-                        p.next();
-                    } else if p.token == Token::Rparen || p.token == Token::Eof {
-                        break;
-                    } else if grammar::is_parameter_start(&p.token) {
-                        // Token looks like another param but no comma - missing comma case
-                        p.expect(Token::Comma);
-                    } else {
-                        // res_core.ml `parse_comma_delimited_region`: report a
-                        // missing comma unless the token ends/aborts the list,
-                        // skip a `;`, and keep looping either way.
-                        if !recover::should_abort_list_parse(p) {
-                            p.expect(Token::Comma);
-                        }
-                        if p.token == Token::Semicolon {
-                            p.next();
-                        }
-                    }
-                }
-                p.eat_breadcrumb();
+                // `parse_parameter_list` (res_core.ml:1940-1946).
+                params = super::core::parse_comma_delimited_region(
+                    p,
+                    Grammar::ParameterList,
+                    Token::Rparen,
+                    parse_parameter,
+                );
                 p.expect(Token::Rparen);
                 let rparen_end_pos_idx = p.prev_end_pos_idx();
                 // Set paren positions on the first type param (if any)
