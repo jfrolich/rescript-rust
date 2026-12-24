@@ -767,7 +767,14 @@ impl<'a> Builder<'a> {
     /// control character), once more in a row than any text has it that is
     /// printed as it is written.
     pub(super) fn hole(&self) -> String {
-        char::from(BELL).to_string().repeat(self.bells as usize + 1)
+        let mut hole = String::new();
+        self.write_hole(&mut hole);
+        hole
+    }
+
+    /// [`Builder::hole`] at the end of `out`.
+    fn write_hole(&self, out: &mut String) {
+        out.extend(std::iter::repeat_n(char::from(BELL), self.bells as usize + 1));
     }
 
     /// Text of the print form that no tree says: an identifier without a row
@@ -778,9 +785,12 @@ impl<'a> Builder<'a> {
         use std::fmt::Write;
         let index = self.raws.len();
         self.raws.push(Raw { text, comment: None, id: 0, variable: u32::MAX, own: Some(eats), class: RawClass::Plain, place: RawContext::Expression });
-        let mut name = self.hole();
+        let mut name = std::mem::take(&mut self.text);
+        name.clear();
+        self.write_hole(&mut name);
         write!(name, "{index}$").expect("writing a String cannot fail");
-        Expression::new_identifier(SPAN, self.ast.allocator().alloc_str(&name), &self.ast)
+        self.text = name;
+        Expression::new_identifier(SPAN, self.ast.allocator().alloc_str(&self.text), &self.ast)
     }
 
     /// Say where the raw JavaScript of the row `row` stands; nothing for

@@ -895,14 +895,12 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
         // Another id of the lowering for the same value.
         let (x, undefined) = (b.qualified(module, &external(), Some(other), 6), b.undefined(false));
         let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
-        let test = b.bin(BinOp::Or, left, right);
-        assert_eq!(test.as_ref().is_ok(), same, "{member} {other}");
-        if let Ok(test) = test {
-            assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "a leaf");
-            let statement = b.declare(5, 0, Some(test));
-            let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
-            assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = {read} == null;"));
-        }
+        let test = b.bin(BinOp::Or, left, right).unwrap();
+        assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
+        let statement = b.declare(5, (crate::js_ir::op::UsedStats::Used as u8) << 2, Some(test));
+        let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
+        let expected = if same { Ok(format!("let v5 = {read} == null;")) } else { Err(Unsupported("nullish comparison target equality")) };
+        assert_eq!(sealed_text(&mut b, statement), expected, "{member} {other}");
     }
 }
 

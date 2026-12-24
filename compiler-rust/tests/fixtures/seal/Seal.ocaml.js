@@ -206,6 +206,47 @@ function globals(window) {
   return window;
 }
 
+function ands(x, y, z) {
+  return x & y & z;
+}
+
+function xors(x, y, z) {
+  return x ^ y ^ z ^ x;
+}
+
+function dropped() {
+  num();
+  (x => x);
+  g();
+}
+
+function two(x, y) {
+  use(x);
+  use(y);
+  return num();
+}
+
+let top;
+
+try {
+  g();
+  top = two;
+} catch (exn) {
+  top = two;
+}
+
+let call = top;
+
+function negated(x) {
+  use(1);
+  while (bool()) {
+    g();
+    use(x);
+  };
+  g();
+  return - x;
+}
+
 exports.run = run;
 exports.twice = twice;
 exports.alias = alias;
@@ -228,4 +269,11 @@ exports.make = make;
 exports.empty = empty;
 exports.drop = drop;
 exports.globals = globals;
+exports.ands = ands;
+exports.xors = xors;
+exports.dropped = dropped;
+exports.two = two;
+exports.top = top;
+exports.call = call;
+exports.negated = negated;
 /* value Not a pure module */

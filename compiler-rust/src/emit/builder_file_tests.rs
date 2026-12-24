@@ -39,6 +39,8 @@ struct Tables<'r> {
     list_cells: Vec<bool>,
     /// By header.
     this: Vec<Option<u32>>,
+    /// The variables a copy made its own of.
+    asked: Vec<u32>,
 }
 
 impl Tables<'_> {
@@ -516,6 +518,7 @@ fn name<'r>(a: &'r JsArena, props: &[(PropName, Expr)], at: u32) -> &'r str {
 /// label and a header like those of its original.
 impl Fresh for Tables<'_> {
     fn variable(&mut self, source: u32) -> u32 {
+        self.asked.push(source);
         let name = self.printed[source as usize].clone();
         self.add(&name)
     }
@@ -545,6 +548,7 @@ fn released(b: &mut Builder<'_>, list: List) -> (u32, Vec<Released>) {
 /// [`Builder::release`]: it gives back every reference, binder and header the
 /// walk made, and of a copy as much as of its original.
 fn copied<'a>(b: &mut Builder<'a>, tables: &mut Tables<'_>, list: List) -> List {
+    let bound = tables.printed.len();
     let (nodes, rows) = (b.nodes(), |b: &Builder<'a>, from: usize| {
         let mut kinds = b.rows[from + 1..].iter().map(|row| row.kind as u8).collect::<Vec<_>>();
         kinds.sort_unstable();
@@ -556,11 +560,14 @@ fn copied<'a>(b: &mut Builder<'a>, tables: &mut Tables<'_>, list: List) -> List 
     let (count, given) = released(b, list);
     let vars = given.iter().filter(|given| matches!(given, Released::Var { .. })).count();
     let of = |kinds: &[u8], kind: Kind| kinds.iter().filter(|k| **k == kind as u8).count();
-    // Each `x === null || x === undefined` is one node of two references.
-    let ids = given.iter().filter_map(|given| if let Released::Var { id, .. } = given { Some(*id) } else { None });
-    let distinct = ids.collect::<std::collections::BTreeSet<_>>().len();
-    assert_eq!(distinct, of(&copy_rows, Kind::Var), "the references of a copy are those released");
-    assert!(vars >= distinct && of(&made, Kind::Var) >= distinct);
+    assert_eq!(vars, of(&copy_rows, Kind::Var), "the references of a copy are those released");
+    assert!(of(&made, Kind::Var) >= vars);
+    // The names of a copy are its original's, so the text does not tell.
+    let mut own = vec![true; bound];
+    tables.asked.drain(..).for_each(|source| own[source as usize] = false);
+    for row in b.rows[nodes + 1..].iter().filter(|row| row.kind == Kind::Var) {
+        assert!(own.get(row.payload as usize) != Some(&false), "a reference of the copy to a variable its original binds");
+    }
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Function(_))).count(), of(&copy_rows, Kind::Fun));
     assert!(b.literals[..].iter().filter(|body| **body == List::TAKEN).count() >= of(&copy_rows, Kind::Fun));
     assert!(count as usize <= copy_rows.len());
@@ -662,6 +669,9 @@ pub(in crate::emit) fn reformatted(text: &str) -> std::result::Result<String, St
     reformat(text, ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() })
 }
 
+/// Why today's emitter refuses a range loop whose first value is a sequence.
+const RANGE: &str = "range initializer sequence without cached bound";
+
 /// Give a file of `emit::program` to the builder: the same text and the same
 /// source map. A file today's emitter refuses is compared with the legacy
 /// printer after `reformat`, without its source map, when the builder writes
@@ -685,7 +695,9 @@ pub(in crate::emit) fn compare(
     match built(program, resolver, directives, options, None) {
         Ok((text, _)) => {
             let (written, legacy) = (reformatted(&text), reformatted(&legacy_text(program, resolver, directives, options)));
-            if written.is_ok() && legacy.is_err() {
+            // The legacy text of a range loop whose first value is a sequence
+            // is JavaScript when the sequence ends in a name: another program.
+            if written.is_ok() && (legacy.is_err() || reason == RANGE && written != legacy) {
                 return OUTCOMES.with_borrow_mut(|outcomes| outcomes.mended.entry(reason).or_default().push(text));
             }
             assert_eq!(written, legacy, "{reason}: the builder's file is not the legacy printer's");
@@ -777,9 +789,9 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
 fn where_ocaml_writes_no_javascript_the_builder_does() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
     use crate::emit::{PrinterMode, PrinterStats};
-    const RANGE: &str = "range initializer sequence without cached bound";
     for (source, ocaml, expected) in [
         ("let f = (g, n) => for i in {g(); 1} to n { g() }", "let i = g(), 1;", "for (let i = (g(), 1); i <= n; ++i) {"),
+        ("let f = (g, n) => for i in {g(); n} to 3 { g() }", "let i = g(), n;", "for (let i = (g(), n); i <= 3; ++i) {"),
         ("let f = (g, n) => for i in {g(); 9} downto 0 { n(i) }", "let i = g(), 9;", "for (let i = (g(), 9); i >= 0; --i) {"),
     ] {
         let compiled = |js_printer| {
@@ -798,27 +810,59 @@ fn where_ocaml_writes_no_javascript_the_builder_does() {
     }
 }
 
-/// "Forms where OCaml's program does not run", 4: an object that is not used
-/// is a statement in parentheses, in today's emitter too. A call of `delete` is
-/// OCaml's text even where a member is read of it.
+/// The forms of the last statement of a function, or of the function an
+/// argument is, that the design lists: what OCaml writes (the legacy printer
+/// writes it too), and what the builder and today's emitter write.
 #[test]
-fn an_object_that_is_not_used_is_no_block() {
+fn where_the_builder_departs_from_ocaml_s_text() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
     use crate::emit::{PrinterMode, PrinterStats};
-    const NUM: &str = "external num: unit => int = \"num\"\nexternal ignore: 'a => unit = \"%ignore\"\n";
-    const REMOVE: &str = "type box = {content: int}\nexternal remove: 'a => box = \"delete\"\n";
-    for (source, expected) in [
-        (format!("{NUM}let f = () => {{ ignore(Some({{\"a\": num(), \"b\": num()}})); num() }}"), "({ a: num(), b: num() });"),
-        (format!("{REMOVE}let f = x => remove(x).content"), "return delete(x).content;"),
-    ] {
+    const EXTERNALS: &str = "external num: unit => int = \"num\"\nexternal use: 'a => unit = \"use\"\n\
+        external ignore: 'a => unit = \"%ignore\"\nexternal pow: (float, float) => float = \"%pow\"\n\
+        external neg: float => float = \"%negfloat\"\nexternal subf: (float, float) => float = \"%subfloat\"\n\
+        external isTrue: float => bool = \"%identity\"\nexternal not: bool => bool = \"%boolnot\"\n\
+        external typeof: 'a => string = \"%typeof\"\n";
+    let forms = [
+        // "Forms where OCaml's program does not run".
+        ("let f = () => use(() => Some({ignore(num()); num()}))", "use(() => num(), num());", "use(() => (num(), num()));"),
+        ("let f = () => { ignore(Some({\"a\": num(), \"b\": num()})); num() }", " { a: num(), b: num() };", "({ a: num(), b: num() });"),
+        ("let f = (x, y) => neg(pow(x, y))", "return - x ** y;", "return -(x ** y);"),
+        ("let f = (x, y) => subf(0., pow(x, y))", "return - x ** y;", "return -(x ** y);"),
+        ("let f = (x, y) => not(isTrue(pow(x, y)))", "return !x ** y;", "return !(x ** y);"),
+        ("let f = (x, y) => typeof(pow(x, y))", "return typeof x ** y;", "return typeof (x ** y);"),
+        // "Accepted departures where OCaml's program runs".
+        ("let f = () => { ignore(Some({\"a\": num()})); num() }", " { a: num() };", "({ a: num() });"),
+        ("let f = () => { ignore((Some(\"use strict\"), num())); num() }", " \"use strict\";", "(\"use strict\");"),
+    ];
+    for (source, ocaml, expected) in forms {
+        let compiled = |js_printer| {
+            let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
+            let text = compile_source_to_js_with_options(&format!("{EXTERNALS}{source}"), "Form.res", &options).unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let legacy = compiled(PrinterMode::Legacy);
+        assert!(legacy.contains(ocaml), "{legacy}");
         OUTCOMES.take();
-        let js_printer = PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default()));
-        let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
-        let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
-        assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains(expected), "{text}");
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-        assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
+        let text = compiled(PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())));
+        assert!(text.contains(expected), "{text}");
+        assert!(reformatted(&text).is_ok(), "{text}");
+        assert_eq!(OUTCOMES.take().emitter, 1, "the builder writes what is returned here");
     }
+}
+
+/// A call of `delete` is OCaml's text even where a member is read of it.
+#[test]
+fn a_member_of_a_call_of_an_operator_is_ocaml_s_text() {
+    use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    let source = "type box = {content: int}\nexternal remove: 'a => box = \"delete\"\nlet f = x => remove(x).content";
+    OUTCOMES.take();
+    let js_printer = PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default()));
+    let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
+    let text = compile_source_to_js_with_options(source, "Form.res", &options).unwrap();
+    assert!(text.contains("return delete(x).content;"), "{text}");
+    let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+    assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
 }
 
 /// Two sources that reach the decisions of the seal, against what the OCaml

@@ -11,7 +11,7 @@
 //! The body of a function literal is a list by header, so a function is
 //! visited once, where its literal is found.
 use super::Unsupported;
-use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, nests, recycle, var};
+use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, is_strict_equality, is_zero, nests, recycle, var};
 use super::builder_jsx::through_some_mut;
 use super::builder_program::{Arrow, fun};
 use super::builder_shape::{argument_value_mut, element_value_mut, is_row, property_value_mut};
@@ -21,7 +21,10 @@ use crate::js_ir::printer;
 use oxc_allocator::Vec as ArenaVec;
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, SPAN};
-use oxc_syntax::{node::NodeId, operator::UnaryOperator};
+use oxc_syntax::{
+    node::NodeId,
+    operator::{BinaryOperator, LogicalOperator, UnaryOperator},
+};
 
 /// What the seal asks of the unit it seals. Each answer is O(1).
 pub(crate) trait Unit {
@@ -59,6 +62,10 @@ mod place {
 /// The bit of a [`Task::Expression`]'s level that says it is below the target
 /// of a member read (`Build::suppress_call_indent`).
 const MEMBER: u8 = 1 << 7;
+
+/// [`Row::payload`] of a chain [`Builder::turn`] made: what stands in it are
+/// operands OCaml has in two nodes, so it is no `x === null || x === undefined`.
+const TURNED: u32 = 1;
 
 /// What is still to be visited, with its levels of indentation. 16 bytes.
 enum Task<'s, 'a> {
@@ -428,6 +435,11 @@ impl<'a> Builder<'a> {
             Statement::ExpressionStatement(node) => {
                 // `js_dump.ml:1254`: in parentheses, a level deeper.
                 let deeper = self.is_grouped(&node.expression);
+                // `oxc_codegen` puts an object in parentheses by itself. The
+                // function keeps this in the form it is given.
+                if let Expression::ArrowFunctionExpression(function) = &mut node.expression {
+                    function.pife = true;
+                }
                 walk.expression(self, &mut node.expression, indent + u32::from(deeper), 0);
             }
             Statement::ReturnStatement(node) => {
@@ -540,10 +552,10 @@ impl<'a> Builder<'a> {
     /// The function `literal` over `body` is, when it only calls it
     /// (`js_dump.ml:384`, the first case of `pp_function`): the callee of
     /// `return callee(parameters)`, a full call of a ReScript function that is
-    /// no parameter. OCaml does not ask whether the callee is assigned later:
-    /// a call of such a variable is never a full one there. The naming replay
-    /// takes the same decision (`bir/lower/names.rs`, `eta_shape`). One step
-    /// per parameter.
+    /// no parameter. Whether the callee is assigned after its declaration is
+    /// not asked: `let top; try { top = two } ...` with a full call of `top` is
+    /// reduced. The naming replay takes the same decision
+    /// (`bir/lower/names.rs`, `eta_shape`). One step per parameter.
     fn reduced(&mut self, literal: &Expression<'a>, body: List, unit: &impl Unit) -> Option<Expression<'a>> {
         let Expression::ArrowFunctionExpression(function) = literal else { unreachable!("a function literal") };
         if self.row(literal).aux & (fun::METHOD | fun::ASYNC | fun::DIRECTIVE) != 0 || body.len() != 1 {
@@ -554,7 +566,7 @@ impl<'a> Builder<'a> {
         let call = self.row(value);
         let Expression::CallExpression(node) = value else { return None };
         let callee = self.row(&node.callee);
-        let callee_is_name = is_name(callee) && callee.kind != Kind::Named && (callee.kind != Kind::Var || callee.aux & var::ASSIGNED == 0);
+        let callee_is_name = is_name(callee) && callee.kind != Kind::Named;
         let (parameters, arguments) = (&function.params.items, &node.arguments);
         if call.kind != Kind::Call
             || call.aux != 0
@@ -656,8 +668,7 @@ impl<'a> Builder<'a> {
             }
             // The module under it is no operand.
             Kind::Named | Kind::Qualified | Kind::Json => return Ok(()),
-            Kind::Bin if chains(row) && row.has(flag::SEAL) => self.turn(expr, row),
-            Kind::Bin if row.aux == BinOp::Eq as u8 => self.qualify_target(expr, unit),
+            Kind::Bin if row.has(flag::SEAL) => self.seal_binary(expr, row)?,
             Kind::Seq if row.has(flag::SEAL) => self.flatten(expr),
             Kind::Call if row.has(flag::SEAL) => self.write_operator(expr, unit),
             _ => {}
@@ -702,7 +713,12 @@ impl<'a> Builder<'a> {
                         walk.expression(self, &mut target.object, indent, 15 | MEMBER);
                         walk.expression(self, &mut target.expression, indent, member);
                     }
-                    _ => {}
+                    // The lowering assigns to variables of its own only.
+                    AssignmentTarget::AssignmentTargetIdentifier(target) => {
+                        let row = self.rows[target.node_id.get().index()];
+                        assert!(row.kind != Kind::Var || row.aux & var::QUALIFIED == 0, "an assignment to a JavaScript global");
+                    }
+                    _ => unreachable!("an assignment target no constructor of the builder makes"),
                 }
                 walk.expression(self, &mut node.right, indent, member);
             }
@@ -782,14 +798,74 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Turn a chain of `&&`, `||` or `|` until its right operand is none:
+    /// The print form of a binary operation the constructor or a substitution
+    /// marked. O(1), and what [`Builder::turn`] costs.
+    fn seal_binary(&mut self, expr: &mut Expression<'a>, row: Row) -> Result<(), Unsupported> {
+        if chains(row) {
+            if row.payload != TURNED && self.is_nullish_pair(expr)? {
+                let (test, _) = sides(expr);
+                let (target, _) = sides(test);
+                let target = std::mem::replace(target, Expression::new_null_literal(SPAN, &self.ast));
+                let null = Expression::new_null_literal(SPAN, &self.ast);
+                let test = Expression::new_binary_expression(SPAN, target, BinaryOperator::Equality, null, &self.ast);
+                self.rewrite(expr, test);
+                return Ok(());
+            }
+            return self.turn(expr, row);
+        }
+        if row.aux == BinOp::Minus as u8 {
+            let (left, right) = sides(expr);
+            if is_zero(self.row(left)) {
+                let value = std::mem::replace(right, Expression::new_null_literal(SPAN, &self.ast));
+                let value = self.negation(value);
+                self.rewrite(expr, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// `expr` is written as `form`, under its id. O(1).
+    fn rewrite(&self, expr: &mut Expression<'a>, form: Expression<'a>) {
+        let id = expr.node_id();
+        *expr = form;
+        expr.set_node_id(id);
+    }
+
+    /// Whether the `||` of `expr` is `x === null || x === undefined`, in
+    /// either order, which is one test (`js_dump.ml:811`, `when e1 = e2`).
+    /// `Err` when the two targets are no names, whose equality is not decided
+    /// here. O(1), and the depth of an imported value.
+    fn is_nullish_pair(&self, expr: &Expression<'a>) -> Result<bool, Unsupported> {
+        let Expression::LogicalExpression(node) = expr else { return Ok(false) };
+        let (Expression::BinaryExpression(l), Expression::BinaryExpression(r)) = (&node.left, &node.right) else { return Ok(false) };
+        if node.operator != LogicalOperator::Or || ![&node.left, &node.right].into_iter().all(|side| is_strict_equality(self.row(side))) {
+            return Ok(false);
+        }
+        let pair = (self.row(&l.right).kind, self.row(&r.right).kind);
+        if !matches!(pair, (Kind::Null, Kind::Undefined) | (Kind::Undefined, Kind::Null)) {
+            return Ok(false);
+        }
+        let (x, y) = (self.row(&l.left), self.row(&r.left));
+        let same = match (x.kind, y.kind) {
+            (Kind::Var, Kind::Var) => x.payload == y.payload,
+            (Kind::Named, Kind::Named) => matches!(
+                (&l.left, &r.left),
+                (Expression::Identifier(x), Expression::Identifier(y)) if x.name == y.name
+            ),
+            (Kind::Qualified, Kind::Qualified) => super::builder_program::is_same_import(&l.left, &r.left),
+            _ => false,
+        };
+        if same { Ok(true) } else { Err(Unsupported("nullish comparison target equality")) }
+    }
+
+    /// Turn a chain of an operator until its right operand is none:
     /// `a && (b && c)` is `(a && b) && c`, which prints without parentheses
     /// (`js_op_util.ml:31`, `op_prec`: both operands at the level of the
     /// operator). The left operand is turned when it is visited. A `Some` that
     /// prints as its value is no node to OCaml. One step per turn: each puts
     /// one operator on the left for good, so a chain costs its length however
     /// it nests.
-    fn turn(&mut self, expr: &mut Expression<'a>, row: Row) {
+    fn turn(&mut self, expr: &mut Expression<'a>, row: Row) -> Result<(), Unsupported> {
         loop {
             let (left, right) = sides(expr);
             while self.row(right).kind == Kind::Optional
@@ -801,11 +877,8 @@ impl<'a> Builder<'a> {
             let id = right.node_id().index();
             let inner = self.rows[id];
             // `x == null` for `x === null || x === undefined` is one test.
-            let chain = inner.kind == Kind::Bin
-                && inner.aux == row.aux
-                && (matches!(right, Expression::LogicalExpression(_)) || row.aux == BinOp::Bor as u8);
-            if !chain {
-                return;
+            if inner.kind != Kind::Bin || inner.aux != row.aux || self.is_nullish_pair(right)? {
+                return Ok(());
             }
             self.steps += 1;
             let (second, third) = sides(right);
@@ -815,6 +888,7 @@ impl<'a> Builder<'a> {
             let (first, second) = (self.row(second), self.row(third));
             let seal = if nests(inner, second) { flag::SEAL } else { 0 };
             self.rows[id].flags = (first.flags | second.flags) & INHERITED | seal;
+            self.rows[id].payload = TURNED;
             std::mem::swap(left, right);
         }
     }
@@ -857,25 +931,6 @@ impl<'a> Builder<'a> {
         *expr = self.member(global.expr, unit.name(row.payload));
         expr.set_node_id(id);
         self.rows[id.index()] = Row { kind: Kind::Dot, aux: 0, payload: 0, ..row };
-    }
-
-    /// [`Builder::qualify`] for the name an assignment writes.
-    fn qualify_target(&mut self, expr: &mut Expression<'a>, unit: &impl Unit) {
-        let Expression::AssignmentExpression(node) = expr else { unreachable!("an assignment") };
-        let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return };
-        let id = target.node_id.get();
-        let row = self.rows[id.index()];
-        if row.kind != Kind::Var || row.aux & var::QUALIFIED == 0 {
-            return;
-        }
-        let mut read = Expression::Identifier(oxc_allocator::Box::new_in(self.occurrence(row.payload), &self.ast));
-        read.set_node_id(id);
-        self.qualify(&mut read, row, unit);
-        node.left = match read {
-            Expression::StaticMemberExpression(read) => AssignmentTarget::StaticMemberExpression(read),
-            Expression::ComputedMemberExpression(read) => AssignmentTarget::ComputedMemberExpression(read),
-            _ => unreachable!("a member read"),
-        };
     }
 
     /// A call of a global named as an operator is that operator: OCaml writes

@@ -47,9 +47,8 @@
 //!
 //! `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX` hold for a node, and for a statement,
 //! when they hold for anything it is built from. `SEAL` is set where it
-//! starts: by [`Builder::bin`] for `&&`, `||` and `|` whose right operand is
-//! a `Bin` of the same operator, and by [`Builder::seq`] when an operand is
-//! a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
+//! starts: by [`Builder::bin`] for an operation the seal may print in another
+//! form ([`nests`]), and by [`Builder::seq`] when an operand is a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
@@ -102,19 +101,40 @@ fn of_both(left: Row, right: Row, kept: u16) -> u16 {
     (left.flags & right.flags & kept) | ((left.flags | right.flags) & INHERITED)
 }
 
-/// Whether a `Bin` is of an operator whose chains print without parentheses,
-/// however they nest. O(1).
+/// The operators whose chains print without parentheses, however they nest:
+/// both operands stand at the level of the operator (`js_op_util.ml:31`,
+/// `op_prec`).
+const CHAINED: [u8; 5] = [BinOp::And as u8, BinOp::Or as u8, BinOp::Bor as u8, BinOp::Bxor as u8, BinOp::Band as u8];
+
+/// Whether a `Bin` is of an operator of [`CHAINED`]. O(1).
 pub(super) fn chains(row: Row) -> bool {
-    row.kind == Kind::Bin && [BinOp::And as u8, BinOp::Or as u8, BinOp::Bor as u8].contains(&row.aux)
+    row.kind == Kind::Bin && CHAINED.contains(&row.aux)
+}
+
+/// Whether `row` is the zero that `0 - x` prints as `-x` for: `0` or a float
+/// written `0.` (`walk::negation_form`). O(1).
+pub(super) fn is_zero(row: Row) -> bool {
+    row.int() == Some(0) || row.kind == Kind::Number && row.aux & num::CLASS == num::FLOAT && row.payload == FLOAT_ZERO_TEXT
+}
+
+/// Whether the node `row` is `left === right`. O(1).
+pub(super) fn is_strict_equality(row: Row) -> bool {
+    row.kind == Kind::Bin && row.aux == BinOp::EqEqEq as u8
 }
 
 /// Whether the node `parent` is not in print form over the operand `operand`:
 /// a chain of one operator (its right operand; a left one is reported too and
-/// costs a visit), also under a `Some` that prints as its value, and a
-/// sequence in a sequence. O(1).
+/// costs a visit), also under a `Some` that prints as its value; a sequence in
+/// a sequence; and what may be a print form of two nodes, the `===` of a
+/// `||` (`x == null`) and the zero of a `-` (`-x`). O(1).
 pub(super) fn nests(parent: Row, operand: Row) -> bool {
     match parent.kind {
-        Kind::Bin if chains(parent) => operand.kind == Kind::Bin && operand.aux == parent.aux || operand.kind == Kind::Optional && operand.aux == 1,
+        Kind::Bin if chains(parent) => {
+            operand.kind == Kind::Bin && operand.aux == parent.aux
+                || operand.kind == Kind::Optional && operand.aux == 1
+                || parent.aux == BinOp::Or as u8 && is_strict_equality(operand)
+        }
+        Kind::Bin => parent.aux == BinOp::Minus as u8 && is_zero(operand),
         kind => kind == Kind::Seq && operand.kind == Kind::Seq,
     }
 }
@@ -783,70 +803,19 @@ impl<'a> Builder<'a> {
         self.attach(expr, row)
     }
 
-    /// The binary operation as given (J-E4 is a rule, not this constructor),
-    /// with the printer's decisions of A.7 that depend on the node alone:
-    /// `0 - x` is `-x`; `x === null || x === undefined` on one variable is
-    /// `x == null`; `=` is an assignment. A logical or `|` chain whose right
-    /// operand is a chain of the same operator is marked for the seal, which
-    /// writes it in print form. O(1).
+    /// The binary operation as given (J-E4 is a rule, not this constructor);
+    /// `=` is an assignment. What prints in another form is marked for the
+    /// seal, which writes it, since a substitution can still complete it: a
+    /// chain whose right operand is a chain of the same operator, `0 - x` and
+    /// `x === null || x === undefined`. O(1).
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> Result<J<'a>, Unsupported> {
         if left.row.kind == Kind::Spread || right.row.kind == Kind::Spread {
             return Err(Unsupported("standalone spread"));
         }
         let mut flags = bin_flags(op, left.row, right.row);
         let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
-        // A chain the lowering built right-nested is not in print form.
-        if nests(row(0), right.row) {
+        if nests(row(0), right.row) || op == BinOp::Minus && is_zero(left.row) {
             flags |= flag::SEAL;
-        }
-        // `0 - x` prints `-x` (`walk::negation_form`).
-        if op == BinOp::Minus
-            && left.row.kind == Kind::Number
-            && match left.row.aux & num::CLASS {
-                num::INT => left.row.payload == 0,
-                num::FLOAT => left.row.payload == FLOAT_ZERO_TEXT,
-                _ => false,
-            }
-        {
-            let expr = self.negation(right.expr);
-            return Ok(self.attach(expr, row(flags)));
-        }
-        // `x === null || x === undefined` prints `x == null`
-        // (`walk::nullish_target`).
-        let strict_equality = |row: Row| row.kind == Kind::Bin && row.aux == BinOp::EqEqEq as u8;
-        if op == BinOp::Or && strict_equality(left.row) && strict_equality(right.row) {
-            let (Expression::BinaryExpression(l), Expression::BinaryExpression(r)) =
-                (&left.expr, &right.expr)
-            else {
-                unreachable!("a `===` is built as a binary expression")
-            };
-            let pair = (self.row(&l.right).kind, self.row(&r.right).kind);
-            if matches!(pair, (Kind::Null, Kind::Undefined) | (Kind::Undefined, Kind::Null)) {
-                let (x, y) = (self.row(&l.left), self.row(&r.left));
-                let same = match (x.kind, y.kind) {
-                    (Kind::Var, Kind::Var) => x.payload == y.payload,
-                    (Kind::Named, Kind::Named) => matches!(
-                        (&l.left, &r.left),
-                        (Expression::Identifier(x), Expression::Identifier(y)) if x.name == y.name
-                    ),
-                    (Kind::Qualified, Kind::Qualified) => super::builder_program::is_same_import(&l.left, &r.left),
-                    _ => false,
-                };
-                if !same {
-                    return Err(Unsupported("nullish comparison target equality"));
-                }
-                let Expression::BinaryExpression(l) = left.expr else { unreachable!() };
-                let target = l.unbox().left;
-                let null = Expression::new_null_literal(SPAN, &self.ast);
-                let expr = Expression::new_binary_expression(
-                    SPAN,
-                    target,
-                    BinaryOperator::Equality,
-                    null,
-                    &self.ast,
-                );
-                return Ok(self.attach(expr, row(flags)));
-            }
         }
         let expr = match op {
             BinOp::And | BinOp::Or => {
@@ -1988,24 +1957,6 @@ impl<'a> Builder<'a> {
         Some(id as u32)
     }
 
-    /// What `x === null || x === undefined` on one variable tests, when
-    /// the node `expr` of row `row` is the one test [`Builder::bin`]
-    /// writes for it (`x == null`): the lowering built two references to
-    /// `x`, of which the node keeps one, and counts two (the arena's use
-    /// counts, the sites of the naming log, the marks of the
-    /// external-shadow decision). [`Builder::below`] gives the reference
-    /// twice, as rows give the two `Var` nodes; [`Builder::references`]
-    /// gives it once, because its caller builds a set. O(1): two
-    /// comparisons for a node that is no `||`, and the node's form (a
-    /// `||` that is no such pair is a logical expression).
-    pub(super) fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
-        if row.kind != Kind::Bin || row.aux != BinOp::Or as u8 {
-            return None;
-        }
-        let Expression::BinaryExpression(node) = expr else { return None };
-        Some(&node.left)
-    }
-
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
     /// variable. O(1): the node's `node_id` and its row.
     pub(super) fn is_reference(&self, expr: &Expression<'a>, variable: u32) -> bool {
@@ -2305,10 +2256,7 @@ impl<'a> Builder<'a> {
     /// not read. `visit` is given no builder: it can start no walk. The
     /// identifier an assignment writes is read by its row, before the
     /// assigned value ([`Builder::assigned`]): a global there is found as
-    /// rows find the `Var` child of the assignment. A global tested
-    /// by `x === null || x === undefined`, which is one node here, is
-    /// given twice ([`Builder::nullish_pair`]): the finds are the
-    /// references the lowering built, on both implementations.
+    /// rows find the `Var` child of the assignment.
     /// Returns the number of rows read.
     ///
     /// Pruned by the flags: a statement whose row has none of the flags
@@ -2359,12 +2307,6 @@ impl<'a> Builder<'a> {
                             self.qualified = true;
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }
-                    }
-                    // `x === null || x === undefined` on one variable is
-                    // one test of `x` here and two references where the
-                    // lowering built them: the variable is given twice.
-                    if let Some(tested) = Self::nullish_pair(expr, row) {
-                        work.push(tested);
                     }
                     // The last operand is popped first: turn the run
                     // around so that the operands are read in order.

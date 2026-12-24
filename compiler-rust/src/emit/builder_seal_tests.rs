@@ -1,7 +1,7 @@
 //! The decisions of the seal (THREE_TREES 11.4, "T6e: the print forms").
 use super::super::builder::tests::replay::up_to;
 use super::super::builder::{Builder, J, List, S, var};
-use super::super::builder_copy::{Fresh, Released};
+use super::super::builder_copy::{Fresh, Node, Released};
 use super::super::builder_file::File;
 use super::super::builder_file::tests::{built, legacy_text, reformatted};
 use super::super::builder_jsx::Element;
@@ -144,6 +144,65 @@ impl Random {
         }
     }
 
+    /// Not a power, for which OCaml writes no parentheses there ("Forms where
+    /// OCaml's program does not run"), nor another `0 - x`: of integers, whose
+    /// `--x` would be a decrement, the lowering makes `-(-x | 0)`.
+    fn operand_of_prefix(&mut self, depth: u32) -> Expr {
+        loop {
+            let value = self.expr(depth);
+            if !matches!(self.a.ek(value), ExprKind::Bin(BinOp::Pow | BinOp::Minus, ..)) {
+                return value;
+            }
+        }
+    }
+
+    /// What an assignment writes.
+    fn assigned(&mut self, depth: u32) -> Expr {
+        let variables: Vec<_> = self.scope.iter().filter(|(_, bound)| *bound == Bound::Value).map(|(id, _)| *id).collect();
+        let kind = match self.below(3) {
+            0 if !variables.is_empty() => {
+                let at = self.below(variables.len() as u32) as usize;
+                return self.var(variables[at]);
+            }
+            1 => ExprKind::ArrayIndex(self.target(), self.expr(depth)),
+            _ => {
+                let name = self.a.str("field");
+                ExprKind::StaticIndex(self.target(), name, FieldPos::new(None))
+            }
+        };
+        self.a.expr(kind)
+    }
+
+    /// Whether `e` is under a `Some` that prints as its value and is
+    /// something, looking through every one, that needs parentheses where OCaml
+    /// writes none.
+    fn is_some_of(&self, mut e: Expr, bad: impl Fn(ExprKind) -> bool) -> bool {
+        let mut some = false;
+        while let ExprKind::OptionalBlock(inner, true) = self.a.ek(e) {
+            (e, some) = (inner, true);
+        }
+        some && bad(self.a.ek(e))
+    }
+
+    /// Whether `e` is an object or a method under a `Some`, which OCaml begins a
+    /// statement with ("Forms where OCaml's program does not run").
+    fn is_no_statement(&self, e: Expr) -> bool {
+        self.is_some_of(e, |kind| match kind {
+            ExprKind::Object(..) => true,
+            ExprKind::Fun(function) => self.a.fun(function).is_method,
+            _ => false,
+        })
+    }
+
+    fn effect_statement(&mut self) -> StmtKind {
+        loop {
+            let value = self.value(2);
+            if !self.is_no_statement(value) {
+                return StmtKind::Exp(value);
+            }
+        }
+    }
+
     /// A value where nothing stands around it: a function or an object that
     /// is an operand has no parentheses in the legacy text.
     fn value(&mut self, depth: u32) -> Expr {
@@ -164,9 +223,6 @@ impl Random {
             }
             4 => {
                 let value = self.value(depth - 1);
-                if matches!(self.a.ek(value), ExprKind::Seq(..)) {
-                    return value;
-                }
                 ExprKind::OptionalBlock(value, true)
             }
             5 => return self.element(depth - 1),
@@ -180,18 +236,40 @@ impl Random {
             return self.leaf();
         }
         let depth = depth - 1;
-        let kind = match self.below(18) {
+        let kind = match self.below(20) {
             0..=2 => {
-                let op = [BinOp::And, BinOp::Or, BinOp::Bor][self.below(3) as usize];
+                let op = [BinOp::And, BinOp::Or, BinOp::Bor, BinOp::Bxor, BinOp::Band][self.below(5) as usize];
                 ExprKind::Bin(op, self.expr(depth), self.expr(depth))
             }
             3 | 4 => {
-                // No `<`: `reformat` does not parse it after an element.
-                let op = [BinOp::Plus, BinOp::NotEqEq, BinOp::EqEqEq, BinOp::Mul][self.below(4) as usize];
-                ExprKind::Bin(op, self.expr(depth), self.expr(depth))
+                const OPERATORS: [BinOp; 10] = [
+                    BinOp::Plus,
+                    BinOp::NotEqEq,
+                    BinOp::EqEqEq,
+                    BinOp::Mul,
+                    BinOp::Minus,
+                    BinOp::Lsl,
+                    BinOp::Asr,
+                    BinOp::Lsr,
+                    BinOp::Pow,
+                    BinOp::Lt,
+                ];
+                // JavaScript has no `<` after an element, which begins another.
+                let op = OPERATORS[self.below(if self.preserve { 9 } else { 10 }) as usize];
+                // Nor a prefix operator before `**`, which OCaml writes.
+                let left = if op == BinOp::Pow { self.target() } else { self.expr(depth) };
+                ExprKind::Bin(op, left, self.expr(depth))
+            }
+            18 => {
+                let zero = self.number(0);
+                ExprKind::Bin(BinOp::Minus, zero, self.operand_of_prefix(depth))
+            }
+            19 => {
+                let target = self.assigned(depth);
+                ExprKind::Bin(BinOp::Eq, target, self.value(depth))
             }
             5..=7 => ExprKind::Seq(self.expr(depth), self.expr(depth)),
-            8 => ExprKind::JsNot(self.expr(depth)),
+            8 => ExprKind::JsNot(self.operand_of_prefix(depth)),
             9 => ExprKind::Cond(self.expr(depth), self.expr(depth), self.expr(depth)),
             10..=12 => {
                 let (callee, args) = (self.target(), self.values(3, depth));
@@ -271,7 +349,8 @@ impl Random {
         let mut body = self.statements(2);
         let last = body.last().map(|last| self.a.sk(*last));
         // Flat statements have no sequence alone either.
-        let sequence = body.len() == 1 && matches!(last, Some(StmtKind::Exp(e)) if matches!(self.a.ek(e), ExprKind::Seq(..)));
+        let sequence = body.len() == 1
+            && matches!(last, Some(StmtKind::Exp(e)) if matches!(self.a.ek(e), ExprKind::Seq(..)) || self.is_some_of(e, |kind| matches!(kind, ExprKind::Seq(..))));
         if sequence
             || !matches!(last, Some(StmtKind::If(..) | StmtKind::Return(_) | StmtKind::Exp(_) | StmtKind::Try(_)))
             || self.once_in(3)
@@ -283,12 +362,16 @@ impl Random {
         body
     }
 
-    /// A sequence is no value of a `return` once the statements are flat, and a
-    /// value that becomes a statement is none that needs parentheses there.
+    /// A sequence is no value of a `return` once the statements are flat. Under
+    /// a `Some` it is, but as all of an arrow's body OCaml writes it without
+    /// parentheses; an object there may be a statement.
     fn return_(&mut self) -> Stmt {
         let value = loop {
-            let value = if self.at.unit { self.expr(2) } else { self.value(2) };
-            if !matches!(self.a.ek(value), ExprKind::Seq(..)) {
+            let value = self.value(2);
+            let refused = matches!(self.a.ek(value), ExprKind::Seq(..))
+                || self.is_some_of(value, |kind| matches!(kind, ExprKind::Seq(..)))
+                || self.is_no_statement(value);
+            if !refused {
                 break value;
             }
         };
@@ -349,7 +432,7 @@ impl Random {
             let (function, count) = self.function_of(false, 0);
             (Some(function), Bound::Function(count))
         } else if self.once_in(5) {
-            (Some(self.undefined(false)), Bound::Value)
+            (if self.once_in(2) { Some(self.undefined(false)) } else { None }, Bound::Value)
         } else if used_stats == UsedStats::DeadNonPure || self.at.top_block {
             (Some(self.expr(2)), Bound::Value)
         } else {
@@ -365,7 +448,7 @@ impl Random {
         self.at.depth += 1;
         let kind = match self.below(if outer.depth > 3 { 9 } else { 20 }) {
             0..=2 => self.declaration(),
-            3..=6 => StmtKind::Exp(self.expr(2)),
+            3..=6 => self.effect_statement(),
             7 if outer.function => return self.return_(),
             7 | 8 => StmtKind::Exp(self.leaf()),
             9..=11 => self.if_(),
@@ -437,7 +520,7 @@ impl Random {
 #[test]
 fn random_units_print_as_the_legacy_printer_writes_them() {
     let resolver = ModulePathResolver::from_compile_options(None, None, Some(ModuleFormat::EsModule), None, None, None, false);
-    let (mut compared, mut differs) = (0, Vec::new());
+    let (mut compared, mut strings, mut differs) = (0, 0, Vec::new());
     // `reformat` keeps the blank lines before the comment at the end.
     let lines = |text: &str| reformatted(text).map(|text| text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n"));
     for seed in 0..10_000 {
@@ -450,6 +533,13 @@ fn random_units_print_as_the_legacy_printer_writes_them() {
         let legacy_text = legacy_text(&program, &resolver, &[], options);
         let (written, legacy) = (lines(&text), lines(&legacy_text));
         compared += 1;
+        // "Accepted departures where OCaml's program runs", 2: a string under a
+        // `Some` that begins a body.
+        if text.contains("(\"text\");") && written != legacy {
+            strings += 1;
+            assert_eq!(written.unwrap().replace("(\"text\");", "\"text\";"), legacy.unwrap());
+            continue;
+        }
         if written.is_err() || written != legacy {
             differs.push((seed, text, legacy_text, written.err().or(legacy.err())));
         }
@@ -459,6 +549,8 @@ fn random_units_print_as_the_legacy_printer_writes_them() {
         println!("--- {seed} {error:?}\n{text}\n--- legacy\n{legacy}");
     }
     assert_eq!((differs.len(), compared), (0, 10_000));
+    assert!(strings > 0, "no string begins a body");
+    println!("{strings} units with a string that begins a body");
 }
 
 /// A unit whose variable `n` is `v<n>`, or an operator from 30 on. The call of
@@ -640,6 +732,14 @@ fn a_dead_declaration_is_its_value_when_that_has_an_effect() {
     prints("(({ a: __unused0, ...__rest }) => __rest)(v5());", |b, when| {
         [when.over(b, |b| call(b, 5), |b, value| b.rest(6, IMPURE_DEAD, [("a", None)].into_iter(), value))]
     });
+    // Raw JavaScript is written as the statement it becomes: a literal is its
+    // comment.
+    for (code, text) in [("/* c */ 12", "v1(); /* c */ v2();"), ("a + b", "v1(); ((a + b)); v2();")] {
+        prints(text, |b, _| {
+            let raw = b.raw(code, 0, false, 50);
+            [run(b, 1), b.declare(6, IMPURE_DEAD, Some(raw)), run(b, 2)]
+        });
+    }
     // One that is read stays, without a value when that is `undefined`.
     prints("let v5; let v6 = 7;", |b, when| {
         [when.over(b, |b| b.undefined(false), |b, value| let_(b, 5, value)), when.over(b, |b| b.int(7), |b, value| let_(b, 6, value))]
@@ -841,6 +941,32 @@ fn the_statement_before_a_dropped_return_is_not_the_last() {
     });
 }
 
+/// The last statement of a block at the end of a function is not the function's
+/// last: `function_body` prints the block as any statement (`js_dump.ml:1603`).
+#[test]
+fn the_last_statement_of_a_block_is_not_that_of_the_function() {
+    prints("function v9() { v1(); if (v5) { v1(); } else { return; } }", |b, when| {
+        let inner = when.over(
+            b,
+            |b| b.undefined(false),
+            |b, value| {
+                let nothing = b.return_(value);
+                if_else(b, [nothing])
+            },
+        );
+        let body = [run(b, 1), inner];
+        let body = list(b, body);
+        let body = [b.block(body)];
+        [within(b, 0, body)]
+    });
+    prints("function v9() { v1(); return; }", |b, _| {
+        let body = [run(b, 1), return_undefined(b)];
+        let body = list(b, body);
+        let body = [b.block(body)];
+        [within(b, 0, body)]
+    });
+}
+
 /// `js_dump.ml:384`: a function that only calls another one.
 #[test]
 fn a_function_that_only_calls_another_is_that_one() {
@@ -860,9 +986,10 @@ fn a_function_that_only_calls_another_is_that_one() {
     let callees: [(Value, &str); 6] = [
         (|b| b.reference(5, 0), "let v9 = v5;"),
         (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), 5), "let v9 = v3.make;"),
-        // A parameter, one that is assigned, and what is no name.
+        // One that is assigned after its declaration too (`js_dump.ml:384`
+        // does not ask); no parameter, and nothing that is no name.
+        (|b| b.reference(5, var::ASSIGNED), "let v9 = v5;"),
         (|b| b.reference(1, 0), "function v9(v1, v2) { return v1(v1, v2); }"),
-        (|b| b.reference(5, var::ASSIGNED), "function v9(v1, v2) { return v5(v1, v2); }"),
         (|b| b.named("name", true), "function v9(v1, v2) { return name(v1, v2); }"),
         (|b| call(b, 5), "function v9(v1, v2) { return v5()(v1, v2); }"),
     ];
@@ -919,6 +1046,20 @@ fn a_function_that_only_calls_another_is_that_one() {
         let literal = function(b, 1..2, 0, [body]);
         [let_(b, 9, literal)]
     });
+    // Without parameters; not with the unit value, which is an argument that is
+    // not printed.
+    for (unit, text) in [(false, "let v9 = v5;"), (true, "function v9() { return v5(); }")] {
+        prints(text, |b, _| {
+            let (callee, mark) = (b.reference(5, 0), b.mark());
+            if unit {
+                let unit = b.undefined(true);
+                b.push(unit);
+            }
+            let value = b.call(callee, mark, 1, false);
+            let body = b.return_(value);
+            [within(b, 0, [body])]
+        });
+    }
     // First the reduction, then the form of the body: the function around
     // this one returns the callee.
     prints("v6(() => v5);", |b, _| {
@@ -993,6 +1134,359 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
     });
 }
 
+/// A directive that is no string is a statement, whose text is nobody's string:
+/// in an arrow and in a declaration.
+#[test]
+fn a_directive_that_is_no_string_is_a_statement() {
+    prints("v6(() => { use strict; return 7; });", |b, _| {
+        let literal = bare_directive(b);
+        [call_of(b, literal)]
+    });
+    prints("function v9() { use strict; return 7; }", |b, _| {
+        let literal = bare_directive(b);
+        [let_(b, 9, literal)]
+    });
+}
+
+/// `() => 7` with the directive `use strict`, without quotes.
+fn bare_directive<'a>(b: &mut Builder<'a>) -> J<'a> {
+    let value = b.int(7);
+    let body = b.return_(value);
+    let body = list(b, [body]);
+    let header = b.literals.len() as u32;
+    b.function(header, 0..0, 0, Some("use strict"), body).unwrap()
+}
+
+/// `js_dump.ml:1254`: a function that is a statement stands in parentheses; not
+/// one under a `Some`, which JavaScript reads without them too.
+#[test]
+fn a_function_that_is_a_statement_stands_in_parentheses() {
+    let arrow: Value = |b| {
+        let body = run(b, 1);
+        function(b, 0..0, 0, [body])
+    };
+    prints("(() => v1());", |b, when| [when.over(b, arrow, |b, value| b.exp(value))]);
+    // As the value of a unit function, and of a declaration nobody reads.
+    prints("function v9() { v2(); (() => v1()); }", |b, when| {
+        let body = [run(b, 2), when.over(b, arrow, |b, value| b.return_(value))];
+        [within(b, fun::RETURN_UNIT, body)]
+    });
+    prints("(() => v1());", |b, when| [when.over(b, arrow, |b, value| b.declare(5, IMPURE_DEAD, Some(value)))]);
+    // A method under a `Some` too: OCaml writes `function () {...};`, a
+    // declaration without a name.
+    for some in [false, true] {
+        prints("(function() { let v1 = this; v2(); v1(); });", |b, when| {
+            let method: Value = |b| {
+                let body = [run(b, 2), run(b, 1)];
+                function(b, 1..2, fun::METHOD, body)
+            };
+            [when.over(b, method, |b, value| {
+                let value = if some { b.optional(value, true) } else { value };
+                b.exp(value)
+            })]
+        });
+    }
+    prints("() => v1();", |b, when| {
+        [when.over(b, arrow, |b, value| {
+            let some = b.optional(value, true);
+            b.exp(some)
+        })]
+    });
+}
+
+/// `js_dump.ml:779`: `0 - x` is `-x`, whichever of the two came last.
+#[test]
+fn zero_minus_a_value_is_its_negation() {
+    let zeros: [(Value, &str); 4] = [
+        (|b| b.int(0), "- v5();"),
+        (|b| b.number(&Number::float("0.")).unwrap(), "- v5();"),
+        (|b| b.number(&Number::float("0.0")).unwrap(), "0 - v5();"),
+        (|b| b.int(1), "1 - v5();"),
+    ];
+    for (zero, text) in zeros {
+        prints(&text.replace("- v5();", if text.starts_with('-') { "-v5();" } else { "- v5();" }), |b, when| {
+            [when.over(b, zero, |b, zero| {
+                let value = call(b, 5);
+                let value = b.bin(BinOp::Minus, zero, value).unwrap();
+                b.exp(value)
+            })]
+        });
+    }
+    prints("-(v1() + v2());", |b, when| {
+        let sum: Value = |b| {
+            let (l, r) = (call(b, 1), call(b, 2));
+            b.bin(BinOp::Plus, l, r).unwrap()
+        };
+        [when.over(b, sum, |b, sum| {
+            let zero = b.int(0);
+            let value = b.bin(BinOp::Minus, zero, sum).unwrap();
+            b.exp(value)
+        })]
+    });
+    prints("v5() - 0;", |b, when| {
+        [when.over(
+            b,
+            |b| b.int(0),
+            |b, zero| {
+                let value = call(b, 5);
+                let value = b.bin(BinOp::Minus, value, zero).unwrap();
+                b.exp(value)
+            },
+        )]
+    });
+}
+
+/// "Forms where OCaml's program does not run", 8: a power below a prefix
+/// operator, and a prefix operator OCaml has no level for on the left of one.
+/// `reformat` reads the text: it is JavaScript. The rest is OCaml's text.
+#[test]
+fn a_power_and_a_prefix_operator_stand_apart() {
+    fn power<'a>(b: &mut Builder<'a>, left: J<'a>) -> J<'a> {
+        let two = call(b, 2);
+        b.bin(BinOp::Pow, left, two).unwrap()
+    }
+    let one: Value = |b| {
+        let left = call(b, 1);
+        power(b, left)
+    };
+    type Around = for<'a> fn(&mut Builder<'a>, J<'a>) -> J<'a>;
+    let over: [(Around, &str); 6] = [
+        (|b, x| b.not(x), "!(v1() ** v2());"),
+        (|b, x| b.bnot(x), "~(v1() ** v2());"),
+        (|b, x| b.typeof_(x), "typeof (v1() ** v2());"),
+        (|b, x| b.await_(x), "await (v1() ** v2());"),
+        (
+            |b, x| {
+                let zero = b.number(&Number::float("0.")).unwrap();
+                b.bin(BinOp::Minus, zero, x).unwrap()
+            },
+            "-(v1() ** v2());",
+        ),
+        (|b, x| call_operator(b, x), "delete (v1() ** v2());"),
+    ];
+    for (around, text) in over {
+        prints(text, |b, when| {
+            [when.over(b, one, |b, value| {
+                let value = around(b, value);
+                b.exp(value)
+            })]
+        });
+        assert!(reformatted(text).is_ok(), "{text}");
+    }
+    let left: [(Value, &str); 8] = [
+        (
+            |b| {
+                let x = call(b, 1);
+                b.not(x)
+            },
+            "(!v1()) ** v2();",
+        ),
+        (
+            |b| {
+                let x = call(b, 1);
+                b.bnot(x)
+            },
+            "(~v1()) ** v2();",
+        ),
+        (
+            |b| {
+                let x = call(b, 1);
+                b.typeof_(x)
+            },
+            "(typeof v1()) ** v2();",
+        ),
+        (
+            |b| {
+                let x = call(b, 1);
+                b.await_(x)
+            },
+            "(await v1()) ** v2();",
+        ),
+        (
+            |b| {
+                let x = call(b, 1);
+                call_operator(b, x)
+            },
+            "(delete v1()) ** v2();",
+        ),
+        (|b| b.int(-2), "(-2) ** v2();"),
+        (|b| b.number(&Number::float("-2.5")).unwrap(), "(-2.5) ** v2();"),
+        (
+            |b| {
+                let (zero, x) = (b.int(0), call(b, 1));
+                b.bin(BinOp::Minus, zero, x).unwrap()
+            },
+            "(-v1()) ** v2();",
+        ),
+    ];
+    for (value, text) in left {
+        prints(text, |b, when| {
+            [when.over(b, value, |b, value| {
+                let value = power(b, value);
+                b.exp(value)
+            })]
+        });
+        assert!(reformatted(text).is_ok(), "{text}");
+    }
+    // The zero that makes the left operand a negation comes last.
+    prints("(-v1()) ** v2();", |b, when| {
+        [when.over(
+            b,
+            |b| b.int(0),
+            |b, zero| {
+                let x = call(b, 1);
+                let value = b.bin(BinOp::Minus, zero, x).unwrap();
+                let value = power(b, value);
+                b.exp(value)
+            },
+        )]
+    });
+    prints("v1() ** v3() ** v2();", |b, when| {
+        let right: Value = |b| {
+            let left = call(b, 3);
+            power(b, left)
+        };
+        [when.over(b, right, |b, right| {
+            let left = call(b, 1);
+            let value = b.bin(BinOp::Pow, left, right).unwrap();
+            b.exp(value)
+        })]
+    });
+}
+
+/// `delete(value)`, which is the operator.
+fn call_operator<'a>(b: &mut Builder<'a>, value: J<'a>) -> J<'a> {
+    let (callee, mark) = (b.reference(30, var::GLOBAL | var::OPERATOR), b.mark());
+    b.push(value);
+    b.call(callee, mark, 0, false)
+}
+
+/// `js_dump.ml:811`: one test, whichever part completes it; of two variables, or
+/// of the parts OCaml has in two nodes, it is two.
+#[test]
+fn two_strict_tests_of_a_name_are_one_loose_test() {
+    fn test<'a>(b: &mut Builder<'a>, left: J<'a>, right: J<'a>) -> J<'a> {
+        b.bin(BinOp::EqEqEq, left, right).unwrap()
+    }
+    let is_null: Value = |b| {
+        let (x, null) = (b.reference(5, 0), b.null());
+        test(b, x, null)
+    };
+    let is_undefined: Value = |b| {
+        let (x, undefined) = (b.reference(5, 0), b.undefined(false));
+        test(b, x, undefined)
+    };
+    // Each of the four operands, and each of the two tests.
+    prints("v5 == null;", |b, when| {
+        [when.over(
+            b,
+            |b| b.reference(5, 0),
+            |b, x| {
+                let null = b.null();
+                let (left, right) = (test(b, x, null), is_undefined(b));
+                let value = b.bin(BinOp::Or, left, right).unwrap();
+                b.exp(value)
+            },
+        )]
+    });
+    prints("v5 == null;", |b, when| {
+        [when.over(
+            b,
+            |b| b.null(),
+            |b, null| {
+                let x = b.reference(5, 0);
+                let (right, left) = (test(b, x, null), is_undefined(b));
+                let value = b.bin(BinOp::Or, left, right).unwrap();
+                b.exp(value)
+            },
+        )]
+    });
+    prints("v5 == null;", |b, when| {
+        [when.over(b, is_undefined, |b, right| {
+            let left = is_null(b);
+            let value = b.bin(BinOp::Or, left, right).unwrap();
+            b.exp(value)
+        })]
+    });
+    prints("v5 == null;", |b, when| {
+        [when.over(b, is_null, |b, left| {
+            let right = is_undefined(b);
+            let value = b.bin(BinOp::Or, left, right).unwrap();
+            b.exp(value)
+        })]
+    });
+    // Two references until then: both are replaced, and one alone.
+    for (uses, text) in [(2, "v5 == null;"), (1, "")] {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (x, null) = (b.reference(LATER, 0), b.null());
+        let left = test(&mut b, x, null);
+        let (x, undefined) = (b.reference(LATER, 0), b.undefined(false));
+        let right = test(&mut b, x, undefined);
+        let value = b.bin(BinOp::Or, left, right).unwrap();
+        let mut statement = b.exp(value);
+        assert_eq!(b.substitute(&mut statement, LATER, uses, |b| b.reference(5, 0)), uses);
+        if uses == 2 {
+            assert_eq!(seal(&mut b, [statement]), text);
+        } else {
+            let unit = list(&mut b, [statement]);
+            assert!(b.seal(unit, &Names::new()).is_err(), "two names");
+        }
+    }
+    // As an operand of a chain, on either side.
+    prints("v1() || v5 == null || v2();", |b, when| {
+        [when.over(b, is_undefined, |b, right| {
+            let (one, left) = (call(b, 1), is_null(b));
+            let pair = b.bin(BinOp::Or, left, right).unwrap();
+            let two = call(b, 2);
+            let rest = b.bin(BinOp::Or, pair, two).unwrap();
+            let value = b.bin(BinOp::Or, one, rest).unwrap();
+            b.exp(value)
+        })]
+    });
+    // `x === null || (x === undefined || v1())` holds no such pair.
+    prints("v5 === null || v5 === undefined || v1();", |b, when| {
+        [when.over(b, is_undefined, |b, second| {
+            let (first, one) = (is_null(b), call(b, 1));
+            let rest = b.bin(BinOp::Or, second, one).unwrap();
+            let value = b.bin(BinOp::Or, first, rest).unwrap();
+            b.exp(value)
+        })]
+    });
+    // Of two targets nobody has said to be one, or not.
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let (left, other, undefined) = (is_null(&mut b), b.reference(6, 0), b.undefined(false));
+    let right = test(&mut b, other, undefined);
+    let value = b.bin(BinOp::Or, left, right).unwrap();
+    let statement = b.exp(value);
+    let unit = list(&mut b, [statement]);
+    assert_eq!(b.seal(unit, &Names::new()).err().map(|reason| reason.0), Some("nullish comparison target equality"));
+}
+
+/// The parts of the nodes nothing is decided about are visited: the index an
+/// assignment writes at, the values of a tagged template.
+#[test]
+fn what_an_assignment_and_a_tagged_template_hold_is_sealed() {
+    let chained: Value = |b| chain(b, BinOp::Bor);
+    prints("v5[v2() | v3() | v4()] = 7;", |b, when| {
+        [when.over(b, chained, |b, index| {
+            let object = b.reference(5, 0);
+            let (target, value) = (b.index(object, index), b.int(7));
+            let value = b.bin(BinOp::Eq, target, value).unwrap();
+            b.exp(value)
+        })]
+    });
+    prints("v5`a${v2() | v3() | v4()}b`;", |b, when| {
+        [when.over(b, chained, |b, value| {
+            let (tag, mark) = (b.reference(5, 0), b.mark());
+            b.push(value);
+            let value = b.tagged(tag, ["a", "b"].into_iter(), mark, 0).unwrap();
+            b.exp(value)
+        })]
+    });
+}
+
 /// `v6(value);`.
 fn call_of<'a>(b: &mut Builder<'a>, value: J<'a>) -> S<'a> {
     let (callee, mark) = (b.reference(6, 0), b.mark());
@@ -1012,11 +1506,13 @@ fn chain<'a>(b: &mut Builder<'a>, op: BinOp) -> J<'a> {
 /// nest, and two operators that do not mix.
 #[test]
 fn chains_and_sequences_are_flat() {
-    for (op, sign) in [(BinOp::And, "&&"), (BinOp::Or, "||"), (BinOp::Bor, "|")] {
+    for (op, sign) in [(BinOp::And, "&&"), (BinOp::Or, "||"), (BinOp::Bor, "|"), (BinOp::Bxor, "^"), (BinOp::Band, "&")] {
         let inner: Value = match op {
             BinOp::And => |b| chain(b, BinOp::And),
             BinOp::Or => |b| chain(b, BinOp::Or),
-            _ => |b| chain(b, BinOp::Bor),
+            BinOp::Bor => |b| chain(b, BinOp::Bor),
+            BinOp::Bxor => |b| chain(b, BinOp::Bxor),
+            _ => |b| chain(b, BinOp::Band),
         };
         prints(&format!("v1() {sign} v2() {sign} v3() {sign} v4();"), |b, when| {
             [when.over(b, inner, |b, inner| {
@@ -1064,20 +1560,34 @@ fn chains_and_sequences_are_flat() {
         )]
     });
     // Under a `Some` that prints as its value.
-    prints("v1() && v2() && v3();", |b, when| {
+    prints("v1() | v2() | v3();", |b, when| {
         [when.over(
             b,
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
-                let value = b.bin(BinOp::And, l, r).unwrap();
+                let value = b.bin(BinOp::Bor, l, r).unwrap();
                 b.optional(value, true)
             },
             |b, inner| {
                 let one = call(b, 1);
-                let value = b.bin(BinOp::And, one, inner).unwrap();
+                let value = b.bin(BinOp::Bor, one, inner).unwrap();
                 b.exp(value)
             },
         )]
+    });
+    // `v1() | ((v2() | v3()) | v4())`: the first turn makes `v1() | (v2() |
+    // v3())`, which is turned in its turn.
+    prints("v1() | v2() | v3() | v4();", |b, when| {
+        let left: Value = |b| {
+            let (two, three, four) = (call(b, 2), call(b, 3), call(b, 4));
+            let inner = b.bin(BinOp::Bor, two, three).unwrap();
+            b.bin(BinOp::Bor, inner, four).unwrap()
+        };
+        [when.over(b, left, |b, inner| {
+            let one = call(b, 1);
+            let value = b.bin(BinOp::Bor, one, inner).unwrap();
+            b.exp(value)
+        })]
     });
     let pair: Value = |b| {
         let (l, r) = (call(b, 2), call(b, 3));
@@ -1099,19 +1609,21 @@ fn chains_and_sequences_are_flat() {
     });
 }
 
-/// `oxc_codegen` writes a chain of `&&` that nests right without parentheses
-/// too, but one call deeper for each operand; one that nests left is a loop
-/// there. On a stack of 256 kB.
+/// `oxc_codegen` writes a chain of `&&` that nests right, and a sequence of
+/// sequences, without parentheses too, but one call deeper for each operand; a
+/// chain that nests left is a loop there, and one list. On a stack of 256 kB.
 #[test]
 fn a_long_chain_is_printed_without_recursion() {
     let run = || {
-        let allocator = Allocator::default();
-        let mut b = Builder::new(&allocator);
-        let unit = shape(&mut b, "chains nested right", 10_000);
-        let statement = b.take(unit, 0);
-        let text = seal(&mut b, [statement]);
-        assert_eq!(text.matches("&&").count(), 10_000);
-        assert!(!text.contains("(v"));
+        for (name, sign) in [("chains nested right", " && "), ("sequences nested right", ", "), ("sequences nested left", ", ")] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let unit = shape(&mut b, name, 10_000);
+            let statement = b.take(unit, 0);
+            let text = seal(&mut b, [statement]);
+            assert_eq!(text.matches(sign).count(), 10_000, "{name}");
+            assert!(!text.contains("(v"), "{name}");
+        }
     };
     std::thread::Builder::new().stack_size(256 << 10).spawn(run).unwrap().join().unwrap();
 }
@@ -1140,8 +1652,7 @@ fn a_call_of_an_operator_is_the_operator() {
     }
 }
 
-/// `js_pass_external_shadow.ml:29`: a member read to every decision, also as
-/// the name an assignment writes.
+/// `js_pass_external_shadow.ml:29`: a member read to every decision.
 #[test]
 fn a_hidden_global_is_a_member_of_global_this() {
     fn hidden<'a>(b: &mut Builder<'a>, statement: S<'a>) -> S<'a> {
@@ -1153,12 +1664,6 @@ fn a_hidden_global_is_a_member_of_global_this() {
         let (first, second) = (when.over(b, window, |b, value| b.exp(value)), when.over(b, window, call_of));
         [hidden(b, first), hidden(b, second)]
     });
-    prints("globalThis.window = 7;", |b, _| {
-        let (target, value) = (window(b), b.int(7));
-        let value = b.bin(BinOp::Eq, target, value).unwrap();
-        let statement = b.exp(value);
-        [hidden(b, statement)]
-    });
     prints("function v9(v1) { return globalThis.window(v1); }", |b, _| {
         let (callee, mark, argument) = (window(b), b.mark(), b.reference(1, 0));
         b.push(argument);
@@ -1168,6 +1673,20 @@ fn a_hidden_global_is_a_member_of_global_this() {
         let literal = function(b, 1..2, 0, [body]);
         [let_(b, 9, literal)]
     });
+}
+
+/// The lowering assigns to variables of its own: a global it wrote to would
+/// need the member as the target.
+#[test]
+#[should_panic(expected = "an assignment to a JavaScript global")]
+fn a_hidden_global_is_not_assigned_to() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let (target, value) = (b.reference(32, var::GLOBAL), b.int(7));
+    let value = b.bin(BinOp::Eq, target, value).unwrap();
+    let statement = b.exp(value);
+    b.below(&statement, super::flag::HAS_GLOBAL, |_| true);
+    seal(&mut b, [statement]);
 }
 
 /// `jsx("p", {children: value})`.
@@ -1213,6 +1732,7 @@ fn an_element_stands_in_an_element() {
 fn sizes() {
     assert_eq!(std::mem::size_of::<Task<'_, '_>>(), 16);
     assert_eq!(std::mem::size_of::<Released>(), 12);
+    assert_eq!(std::mem::size_of::<Node<'_, '_>>(), 16);
 }
 
 /// Fresh variables from 50 on, labels and headers after those of the unit.
@@ -1287,6 +1807,35 @@ fn a_copy_binds_its_own_variables() {
     );
 }
 
+/// The span of what an assignment writes, a name or a member, is in the copy.
+#[test]
+fn a_copy_keeps_the_span_of_an_assigned_target() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let span = oxc_span::Span::new(3, 4);
+    let targets: [Value; 3] = [
+        |b| b.reference(5, var::ASSIGNED),
+        |b| {
+            let object = b.reference(5, 0);
+            b.dot(object, "field", None, false)
+        },
+        |b| {
+            let (object, index) = (b.reference(5, 0), b.int(1));
+            b.index(object, index)
+        },
+    ];
+    for target in targets {
+        let (mut target, value) = (target(&mut b), b.int(7));
+        *oxc_span::GetSpanMut::span_mut(&mut target.expr) = span;
+        let value = b.bin(BinOp::Eq, target, value).unwrap();
+        let copy = b.copy(&value.expr, &mut Counter { variables: vec![], labels: vec![], headers: 0 });
+        for made in [&value.expr, &copy.expr] {
+            let oxc_ast::ast::Expression::AssignmentExpression(node) = made else { unreachable!() };
+            assert_eq!(oxc_span::GetSpan::span(&node.left), span);
+        }
+    }
+}
+
 /// What a release gives back, and what is left: no alias, no body, no hole.
 #[test]
 fn a_release_gives_back_what_the_tree_held() {
@@ -1305,7 +1854,7 @@ fn a_release_gives_back_what_the_tree_held() {
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Named { .. })).count(), 1);
     assert_eq!((given.len(), given[0]), (3, Released::Function(0)));
 
-    // A test for `null` and `undefined` is one node of two references.
+    // A test for `null` and `undefined` is of two references.
     let (left, right, null, undefined) = (b.reference(5, 0), b.reference(5, 0), b.null(), b.undefined(false));
     let (left, right) = (b.bin(BinOp::EqEqEq, left, null).unwrap(), b.bin(BinOp::EqEqEq, right, undefined).unwrap());
     let test = b.bin(BinOp::Or, left, right).unwrap();
@@ -1337,7 +1886,7 @@ fn a_release_gives_back_what_the_tree_held() {
 }
 
 /// One form of `n` parts, sealed; the last two released and copied.
-const SHAPES: [&str; 14] = [
+const SHAPES: [&str; 16] = [
     "statements",
     "sequences nested left",
     "sequences nested right",
@@ -1348,6 +1897,8 @@ const SHAPES: [&str; 14] = [
     "functions side by side",
     "no function",
     "elements nested",
+    "sequences in elements",
+    "directives that are statements",
     "blocks nested",
     "dead declarations",
     "release",
@@ -1362,6 +1913,20 @@ fn shape<'a>(b: &mut Builder<'a>, name: &str, n: usize) -> List {
             for _ in 0..n {
                 let value = call(b, 1);
                 statements.push(b.declare(5, IMPURE_DEAD, Some(value)));
+            }
+        }
+        "sequences in elements" => {
+            for _ in 0..n {
+                let (first, second) = (call(b, 1), call(b, 2));
+                let pair = b.seq(first, second);
+                let value = element(b, pair);
+                statements.push(b.exp(value));
+            }
+        }
+        "directives that are statements" => {
+            for _ in 0..n {
+                let literal = bare_directive(b);
+                statements.push(let_(b, 9, literal));
             }
         }
         "functions side by side" => {
@@ -1427,7 +1992,7 @@ fn shape<'a>(b: &mut Builder<'a>, name: &str, n: usize) -> List {
     list(b, statements)
 }
 
-/// Each shape at 1,000 and at 10,000 parts: the steps grow with the parts, a
+/// Each shape at 1,000 and at 10,000 parts: the steps it is known to cost, a
 /// builder that did it once allocates nothing outside the arena, and nothing
 /// recurses, on a stack of 256 kB.
 #[test]
@@ -1469,17 +2034,29 @@ fn the_seal_costs_its_parts_however_they_nest() {
         })
     };
     let costs = std::thread::Builder::new().stack_size(256 << 10).spawn(measured).unwrap().join().unwrap();
-    for (name, [small, large]) in costs {
-        // An expression nothing below needs is passed over whole; a chain
-        // that nests left is in print form.
-        if ["no function", "chains nested left"].contains(&name) {
-            assert_eq!(small, large, "{name}");
-            assert!(small <= 50, "{name}: {small}");
-            continue;
-        }
-        let each = (large - small) / 9_000;
-        assert!((1..=9).contains(&each) && large.abs_diff(10 * small) <= 100, "{name}: {small}, {large}");
-    }
+    // Both numbers of each, as the document has them: a second visit of a part
+    // costs at least one step for each.
+    let expected = [
+        ("statements", [5_000, 50_000]),
+        ("sequences nested left", [3_007, 30_007]),
+        ("sequences nested right", [3_007, 30_007]),
+        // In print form.
+        ("chains nested left", [5, 5]),
+        ("chains nested right", [1_006, 10_006]),
+        ("else if", [5_006, 50_006]),
+        ("functions nested", [8_996, 89_996]),
+        ("functions side by side", [9_000, 90_000]),
+        // An expression nothing below needs is passed over whole.
+        ("no function", [50, 50]),
+        ("elements nested", [2_005, 20_005]),
+        ("sequences in elements", [7_000, 70_000]),
+        ("directives that are statements", [10_000, 100_000]),
+        ("blocks nested", [1_005, 10_005]),
+        ("dead declarations", [5_000, 50_000]),
+        ("release", [5_997, 59_997]),
+        ("copy", [6_996, 69_996]),
+    ];
+    assert_eq!(costs, expected);
 }
 
 /// What the legacy printer of this repository writes other than OCaml, whose

@@ -220,6 +220,34 @@ pub(crate) fn mode() -> ReformatOptions {
     ReformatOptions { drop_decoration_comments: true, ..Default::default() }
 }
 
+/// `value` in print form.
+fn sealed<'a>(b: &mut Builder<'a>, value: J<'a>) -> Result<Expression<'a>, Unsupported> {
+    struct Nameless;
+    impl super::super::builder_seal::Unit for Nameless {
+        fn name(&self, _: u32) -> &str {
+            "v"
+        }
+        fn label(&self, _: u32) -> &str {
+            "l"
+        }
+        fn is_full_call(&self, _: u32) -> bool {
+            false
+        }
+        fn this(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn is_cons(&self, _: u32) -> bool {
+            false
+        }
+    }
+    let (statement, mark) = (b.throw(value), b.stage_mark());
+    b.stage(statement);
+    let list = b.list(mark);
+    let list = b.seal(list, &Nameless)?;
+    let Statement::ThrowStatement(node) = b.take(list, 0).stmt else { unreachable!("a throw") };
+    Ok(node.unbox().argument)
+}
+
 /// The oracle: same text as the legacy printer, same purity as the legacy
 /// predicates, and a row in the table equal to the handle's.
 fn oracle(t: &T) {
@@ -241,7 +269,8 @@ fn oracle(t: &T) {
         crate::lambda::js_exp_make::js_expr_no_side_effects(&a, e),
         "{text}: STRICT"
     );
-    let actual = printed(&b, j.expr);
+    let value = sealed(&mut b, j).unwrap();
+    let actual = printed(&b, value);
     assert_eq!(expected, actual, "{text}");
     assert_eq!(reformat(&actual, mode()).unwrap(), actual, "{text}: a fixed point");
 }
@@ -395,9 +424,10 @@ fn two_nullish_tests_of_different_targets_have_no_rule() {
     );
     let T::Bin(op, l, r) = &t else { unreachable!() };
     let (l, r) = (built(l, &mut b), built(r, &mut b));
+    let value = b.bin(*op, l, r).unwrap();
     // The emitter's rule today (`walk::nullish_target`): the whole unit falls
     // back. The reason must stay the same string.
-    assert_eq!(b.bin(*op, l, r).err(), Some(Unsupported("nullish comparison target equality")));
+    assert_eq!(sealed(&mut b, value).err(), Some(Unsupported("nullish comparison target equality")));
 }
 
 #[test]
@@ -488,16 +518,6 @@ fn a_reference_carries_the_index_of_its_variable() {
         assert!(j.row.has(flag::PURE | flag::STRICT | flag::SUBEXPR));
         assert_eq!(b.row(&j.expr), j.row);
     }
-    // The nullish form compares variables by index.
-    fn test<'a>(b: &mut Builder<'a>, v: u32, null: bool) -> J<'a> {
-        let (x, y) = (b.reference(v, 0), if null { b.null() } else { b.undefined(false) });
-        b.bin(BinOp::EqEqEq, x, y).unwrap()
-    }
-    let (l, r) = (test(&mut b, 3, true), test(&mut b, 3, false));
-    let same = b.bin(BinOp::Or, l, r).unwrap();
-    assert!(matches!(&same.expr, Expression::BinaryExpression(e) if e.operator == BinaryOperator::Equality));
-    let (l, r) = (test(&mut b, 3, true), test(&mut b, 4, false));
-    assert!(b.bin(BinOp::Or, l, r).is_err());
 }
 
 #[test]
@@ -540,7 +560,7 @@ fn a_chain_or_a_sequence_that_is_not_in_print_form_is_marked_for_the_seal() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let seal = |b: &mut Builder<'_>, t: &T| built(t, b).row.has(flag::SEAL);
-    for op in [BinOp::And, BinOp::Or, BinOp::Bor] {
+    for op in [BinOp::And, BinOp::Or, BinOp::Bor, BinOp::Bxor, BinOp::Band] {
         // Left-nested is the print form; right-nested is what the rules build.
         assert!(!seal(&mut b, &bin(op, bin(op, n("a"), n("b")), n("c"))), "{op:?}");
         assert!(seal(&mut b, &bin(op, n("a"), bin(op, n("b"), n("c")))), "{op:?}");
@@ -2879,28 +2899,22 @@ pub(crate) mod replay {
         b.bin(BinOp::Or, left, right).unwrap()
     }
 
-    /// `x === null || x === undefined` on one variable is one test of
-    /// `x` on the builder and two references in the lowering: the node
-    /// has the flag of the global it tests, the descent gives the global
-    /// twice (the count the replay takes is of the references built) and
-    /// marks the one reference the node kept; the walk of references,
-    /// whose caller builds a set, gives it once.
+    /// `x === null || x === undefined` prints as one test of `x` and is two
+    /// references until the seal: the node has the flag of the global it
+    /// tests, and the descent gives the global twice (the count the replay
+    /// takes is of the references built) and marks both.
     #[test]
     fn a_global_tested_for_null_and_undefined_is_two_references_of_the_descent() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let test = nullish(&mut b, 8, var::GLOBAL);
-        assert!(matches!(&test.expr, Expression::BinaryExpression(node) if node.operator == BinaryOperator::Equality));
         assert!(test.row.has(flag::HAS_GLOBAL));
-        let Expression::BinaryExpression(node) = &test.expr else { unreachable!() };
-        let kept = node.left.node_id().index();
-        assert_eq!(referenced(&mut b, &test), [8]);
-        // The test, the reference and the `null` of the printed form.
-        assert_eq!(b.references(&test, |_, _| {}), 3);
+        // The `||`, the two tests, and two operands of each.
+        assert_eq!(b.references(&test, |_, _| {}), 7);
         let statement = b.exp(test);
-        // The test, the reference twice and the `null`.
-        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 4));
-        assert_eq!(b.rows[kept].aux, var::GLOBAL | var::QUALIFIED);
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 7));
+        let marked = b.rows.iter().filter(|row| row.kind == Kind::Var && row.aux == var::GLOBAL | var::QUALIFIED);
+        assert_eq!(marked.count(), 2);
         // A local variable tested: no flag, nothing read.
         let test = nullish(&mut b, 1, 0);
         assert!(!test.row.has(flag::HAS_GLOBAL));
@@ -3032,18 +3046,13 @@ pub(crate) mod replay {
         b.number(&Number::BigInt(BigIntLit { positive: false, value: "7".into() })).unwrap();
         b.number(&Number::Float(FloatLit { f: "-1.5".into() })).unwrap();
         b.number(&Number::Float(FloatLit { f: "-inf".into() })).unwrap();
-        // `g8[-1] == null`, and `0 - g8` written `-g8`.
+        // `g8[-1] == null`.
         let object = b.reference(8, var::GLOBAL);
         let member = b.dot(object, "-1", None, false);
         assert!(matches!(&member.expr, Expression::ComputedMemberExpression(_)));
         let test = b.is_nullish(member);
         let statement = b.exp(test);
         assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 5));
-        let (zero, global) = (b.int(0), b.reference(9, var::GLOBAL));
-        let negated = b.bin(BinOp::Minus, zero, global).unwrap();
-        assert!(matches!(&negated.expr, Expression::UnaryExpression(_)));
-        let statement = b.exp(negated);
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(9)], 2));
     }
 
     /// A constructor that wrapped an operand in a node without a row

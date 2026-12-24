@@ -181,3 +181,39 @@ let globals = window => {
   use(window)
   %raw(`window`)
 }
+
+// Chains of `&` and `^`, a function that is a statement, a callee that is
+// assigned, and a zero a splice brings.
+external land: (int, int) => int = "%andint"
+external lxor: (int, int) => int = "%xorint"
+external subf: (float, float) => float = "%subfloat"
+let ands = (x, y, z) => land(x, land(y, z))
+let xors = (x, y, z) => lxor(x, lxor(lxor(y, z), x))
+let dropped = () => {
+  ignore((num(), (x: int) => x))
+  g()
+}
+let two = (x: int, y: int) => {
+  use(x)
+  use(y)
+  num()
+}
+let top = try {
+  g()
+  two
+} catch {
+| _ => two
+}
+let call = (x: int, y: int) => top(x, y)
+let negated = x => {
+  let sb = (z, x) => {
+    while bool() {
+      g()
+      use(x)
+    }
+    g()
+    subf(z, x)
+  }
+  use(1)
+  sb(0., x)
+}

@@ -51,7 +51,7 @@ pub(crate) trait Fresh {
 
 /// A node to read. 16 bytes.
 #[derive(Clone, Copy)]
-enum Node<'s, 'a> {
+pub(super) enum Node<'s, 'a> {
     Expression(&'s Expression<'a>),
     Statement(&'s Statement<'a>),
 }
@@ -194,8 +194,7 @@ impl<'a> Builder<'a> {
                 Node::Expression(expr) => expr,
                 Node::Statement(stmt) => {
                     self.release_binders(stmt, given);
-                    Self::each_own(stmt, |value| work.push(Node::Expression(value)));
-                    each_list(stmt, |list| work.extend(statements(list).map(Node::Statement)));
+                    Self::each_part(node, |part| work.push(part));
                     continue;
                 }
             };
@@ -215,27 +214,32 @@ impl<'a> Builder<'a> {
                         count += 1;
                         given(Released::Var { variable: self.rows[target as usize].payload, id: target });
                     }
-                    // The lowering counted two references where one node is.
-                    if let Some(tested) = Self::nullish_pair(expr, row) {
-                        let id = tested.node_id().index() as u32;
-                        let row = self.rows[id as usize];
-                        match row.kind {
-                            Kind::Var => given(Released::Var { variable: row.payload, id }),
-                            Kind::Named => given(Released::Named { id }),
-                            _ => {}
-                        }
-                    }
-                    Self::each_operand(expr, |operand| {
-                        if is_row(operand) {
-                            work.push(Node::Expression(operand));
-                        }
-                    });
+                    Self::each_part(node, |part| work.push(part));
                 }
             }
         }
         self.tasks = recycle(work);
         self.steps += u64::from(count);
         count
+    }
+
+    /// The nodes with a row directly below `node`: the operands of an
+    /// expression; the expressions of a statement, then its statements. The
+    /// body of a function literal is a list by header and is not among them; a
+    /// JSON literal and an imported value have parts that are no nodes of the
+    /// unit, and are not to be given. O(their number).
+    fn each_part<'s>(node: Node<'s, 'a>, mut each: impl FnMut(Node<'s, 'a>)) {
+        match node {
+            Node::Statement(stmt) => {
+                Self::each_own(stmt, |value| each(Node::Expression(value)));
+                each_list(stmt, |list| statements(list).map(Node::Statement).for_each(&mut each));
+            }
+            Node::Expression(expr) => Self::each_operand(expr, |operand| {
+                if is_row(operand) {
+                    each(Node::Expression(operand));
+                }
+            }),
+        }
     }
 
     fn release_binders(&mut self, stmt: &Statement<'a>, given: &mut impl FnMut(Released)) {
@@ -299,24 +303,16 @@ impl<'a> Builder<'a> {
             while let Some(node) = work.pop() {
                 order.push(node);
                 self.freshen(node, fresh);
-                match node {
-                    Node::Statement(stmt) => {
-                        Self::each_own(stmt, |value| work.push(Node::Expression(value)));
-                        each_list(stmt, |list| work.extend(statements(list).map(Node::Statement)));
+                if let Node::Expression(expr) = node
+                    && let row = self.row(expr)
+                    && matches!(row.kind, Kind::Fun | Kind::Json | Kind::Qualified)
+                {
+                    if row.kind == Kind::Fun {
+                        work.extend(in_flight(&source, self.body_of(row.payload)));
                     }
-                    Node::Expression(expr) => {
-                        let row = self.row(expr);
-                        match row.kind {
-                            Kind::Fun => work.extend(in_flight(&source, self.body_of(row.payload))),
-                            Kind::Json | Kind::Qualified => {}
-                            _ => Self::each_operand(expr, |operand| {
-                                if is_row(operand) {
-                                    work.push(Node::Expression(operand));
-                                }
-                            }),
-                        }
-                    }
+                    continue;
                 }
+                Self::each_part(node, |part| work.push(part));
             }
             for node in order.iter().rev() {
                 match node {
@@ -434,7 +430,7 @@ impl<'a> Builder<'a> {
                 let bare = self.unstacked(row);
                 let trailing = usize::from(bare.is_some());
                 row = bare.unwrap_or(row);
-                self.copy_node(src, row, trailing)
+                self.copy_node(src, trailing)
             }
         };
         *expr.span_mut() = span;
@@ -468,7 +464,7 @@ impl<'a> Builder<'a> {
     /// The node of `src`, of a kind with operands. What the print form adds
     /// beside the operands has no row and is copied as it is, but for the last
     /// `trailing` properties of an object, which are left out.
-    fn copy_node(&mut self, src: &Expression<'a>, row: Row, trailing: usize) -> Expression<'a> {
+    fn copy_node(&mut self, src: &Expression<'a>, trailing: usize) -> Expression<'a> {
         let mut count = 0;
         Self::each_operand(src, |operand| count += usize::from(is_row(operand)));
         let from = self.operands.len() - count;
@@ -518,13 +514,13 @@ impl<'a> Builder<'a> {
                 let target = match &node.left {
                     AssignmentTarget::StaticMemberExpression(target) => {
                         let object = part(&target.object);
-                        let read = StaticMemberExpression::new(SPAN, object, target.property.clone_in(allocator), false, ast);
+                        let read = StaticMemberExpression::new(target.span, object, target.property.clone_in(allocator), false, ast);
                         read.node_id.set(target.node_id.get());
                         AssignmentTarget::StaticMemberExpression(ArenaBox::new_in(read, ast))
                     }
                     AssignmentTarget::ComputedMemberExpression(target) => {
                         let object = part(&target.object);
-                        let read = ComputedMemberExpression::new(SPAN, object, part(&target.expression), false, ast);
+                        let read = ComputedMemberExpression::new(target.span, object, part(&target.expression), false, ast);
                         read.node_id.set(target.node_id.get());
                         AssignmentTarget::ComputedMemberExpression(ArenaBox::new_in(read, ast))
                     }
@@ -540,33 +536,14 @@ impl<'a> Builder<'a> {
                     }
                     callee => part(callee),
                 };
-                let mut arguments = ArenaVec::with_capacity_in(node.arguments.len(), ast);
-                for argument in &node.arguments {
-                    let value = argument_value(argument);
-                    let copy = match value {
-                        Expression::ObjectExpression(props) if row.kind == Kind::Jsx && !is_row(value) => copy_props(props, &mut part, ast),
-                        value => part(value),
-                    };
-                    arguments.push(match argument.is_spread() {
-                        true => Argument::SpreadElement(super::builder_shape::spread(copy, ast)),
-                        false => Argument::from(copy),
-                    });
-                }
+                let arguments = copy_arguments(&node.arguments, &mut part, ast);
                 let mut call = CallExpression::new(SPAN, callee, None, arguments, false, ast);
                 call.pure = node.pure;
                 Expression::CallExpression(ArenaBox::new_in(call, ast))
             }
             Expression::NewExpression(node) => {
                 let callee = part(&node.callee);
-                let mut arguments = ArenaVec::with_capacity_in(node.arguments.len(), ast);
-                arguments.extend(node.arguments.iter().map(|argument| {
-                    let copy = part(argument_value(argument));
-                    if argument.is_spread() {
-                        Argument::SpreadElement(super::builder_shape::spread(copy, ast))
-                    } else {
-                        Argument::from(copy)
-                    }
-                }));
+                let arguments = copy_arguments(&node.arguments, &mut part, ast);
                 Expression::new_new_expression(SPAN, callee, None, arguments, ast)
             }
             Expression::ParenthesizedExpression(node) => Expression::new_parenthesized_expression(SPAN, part(&node.expression), ast),
@@ -609,7 +586,8 @@ impl<'a> Builder<'a> {
             self.again(target)
         };
         let copy = self.attach(Expression::Identifier(ArenaBox::new_in(copy, &self.ast)), row);
-        let Expression::Identifier(copy) = copy.expr else { unreachable!("just made") };
+        let Expression::Identifier(mut copy) = copy.expr else { unreachable!("just made") };
+        copy.span = target.span;
         AssignmentTarget::AssignmentTargetIdentifier(copy)
     }
 
@@ -757,6 +735,27 @@ impl<'a> Builder<'a> {
 /// The statements of `list`, a run of `pool`.
 fn in_flight<'s, 'a>(pool: &'s [Option<S<'a>>], list: List) -> impl Iterator<Item = Node<'s, 'a>> {
     list.of(pool).iter().map(|slot| Node::Statement(&slot.as_ref().expect("a statement taken twice").stmt))
+}
+
+/// The arguments of a call or of a `new`. The props of an element, the one
+/// object without a row among them, are made of the copies in them.
+fn copy_arguments<'a>(
+    arguments: &[Argument<'a>],
+    part: &mut impl FnMut(&Expression<'a>) -> Expression<'a>,
+    ast: &oxc_ast::builder::AstBuilder<'a>,
+) -> ArenaVec<'a, Argument<'a>> {
+    let mut copies = ArenaVec::with_capacity_in(arguments.len(), ast);
+    copies.extend(arguments.iter().map(|argument| {
+        let copy = match argument_value(argument) {
+            value @ Expression::ObjectExpression(props) if !is_row(value) => copy_props(props, part, ast),
+            value => part(value),
+        };
+        match argument.is_spread() {
+            true => Argument::SpreadElement(super::builder_shape::spread(copy, ast)),
+            false => Argument::from(copy),
+        }
+    }));
+    copies
 }
 
 fn copy_elements<'a>(

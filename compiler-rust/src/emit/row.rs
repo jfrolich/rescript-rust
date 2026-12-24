@@ -17,9 +17,9 @@ pub mod flag {
     pub const DUPLICABLE: u16 = 1 << 4;
     /// A function literal is at or below this node.
     pub const HAS_FUN: u16 = 1 << 5;
-    /// The seal may have work at or below this node: a logical or `|` chain
-    /// or a sequence that is not in print form, or a call of a global that is
-    /// an operator.
+    /// The seal may have work at or below this node: a chain or a sequence
+    /// that nests, an operation with a print form of its own (`x == null`,
+    /// `-x`), or a call of a global that is an operator.
     pub const SEAL: u16 = 1 << 6;
     /// A JSX element printed as JSX is at or below this node: the seal
     /// writes its indentation (THREE_TREES 11.4, "T6: the interface" (e)).
