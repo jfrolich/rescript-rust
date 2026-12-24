@@ -233,3 +233,11 @@ let inlinedInPlaces = (x, y) => {
     z + z
   }
 }
+
+// Named in each alternative the tuple has to be made, so that the match
+// cannot be split into its parts.
+let namedInAlternatives = (a, b) =>
+  switch (call(a), call(b)) {
+  | (1, _) as whole | (_, 2) as whole => call(whole)
+  | _ => call(0)
+  }
