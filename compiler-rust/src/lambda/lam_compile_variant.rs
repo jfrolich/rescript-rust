@@ -863,12 +863,15 @@ impl LambdaCompiler {
         .unwrap_or_else(|| "TAG".to_string())
     }
 
+    /// A scrutinee that is read more than once: a variable, one of another module
+    /// too (`J.Var _`, lam_compile.ml:903), as it is, any other value bound to a
+    /// temporary. Cost: O(1).
     pub(crate) fn bind_switch_scrutinee_once(
         &mut self,
         mut prelude: Block,
         expr: Expr,
     ) -> (Block, Expr) {
-        if matches!(self.j.ek(expr), ExprKind::Var(_)) {
+        if matches!(self.j.ek(expr), ExprKind::Var(_) | ExprKind::Qualified(_)) {
             return (prelude, expr);
         }
 

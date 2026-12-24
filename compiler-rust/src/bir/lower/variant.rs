@@ -291,7 +291,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// selected at entry needs at most one binding, even for a pure expression.
     fn bind_named_scrutinee(&mut self, plan: &mut Plan<B::E>, value: B::E) {
         plan.value = Some(
-            if plan.mixed && self.js.kind(&self.arena, B::of(&value)) != crate::emit::row::Kind::Var {
+            if plan.mixed && !matches!(self.js.kind(&self.arena, B::of(&value)), row::Kind::Var | row::Kind::Qualified) {
                 let var = self.fresh_variable("tmp");
                 let statement =
                     self.js.declare(&mut self.arena, LetKind::Strict, var, Some(value));
@@ -303,12 +303,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         );
     }
 
-    /// Read the shared scrutinee without cloning a tree. O(1).
+    /// Read the shared scrutinee, a variable or one of another module. O(1).
     fn named_scrutinee(&mut self, plan: &mut Plan<B::E>) -> B::E {
         if plan.mixed {
             let value = plan.value.as_ref().unwrap();
-            let var = self.js.var_of(&self.arena, B::of(value)).expect("bound mixed scrutinee");
-            self.js.var(&mut self.arena, var)
+            match self.js.var_of(&self.arena, B::of(value)) {
+                Some(var) => self.js.var(&mut self.arena, var),
+                None => self.js.copy_leaf(&mut self.arena, B::of(value)),
+            }
         } else {
             plan.value.take().unwrap()
         }
