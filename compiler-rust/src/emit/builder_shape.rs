@@ -819,25 +819,30 @@ impl<'a> Builder<'a> {
     /// The value of a `throw` that is dropped: an exception loses the field
     /// [`Builder::with_stack`] gave it. O(1), as that function.
     pub(super) fn without_stack(&mut self, mut value: J<'a>) -> J<'a> {
-        if value.row.kind != Kind::BlockLit {
-            return value;
-        }
-        let shape = self.shapes[value.row.payload as usize];
-        if !shape.exception || shape.trailing == 0 {
-            return value;
-        }
+        let Some(row) = self.unstacked(value.row) else { return value };
         let Expression::ObjectExpression(object) = &mut value.expr else {
             unreachable!("an exception is built as an object")
         };
         object.properties.pop();
-        value.row.payload = self.shapes.len() as u32;
-        self.shapes.push(Shape {
-            trailing: 0,
-            ..shape
-        });
-        self.rows[value.expr.node_id().index()] = value.row;
+        value.row = row;
+        self.rows[value.expr.node_id().index()] = row;
         value
     }
+
+    /// The row `row` of a block without the field [`Builder::with_stack`]
+    /// gave it; `None` when it has none. O(1).
+    pub(super) fn unstacked(&mut self, row: Row) -> Option<Row> {
+        if row.kind != Kind::BlockLit {
+            return None;
+        }
+        let shape = self.shapes[row.payload as usize];
+        if !shape.exception || shape.trailing == 0 {
+            return None;
+        }
+        self.shapes.push(Shape { trailing: 0, ..shape });
+        Some(Row { payload: self.shapes.len() as u32 - 1, ..row })
+    }
+
 
     /// The shape of a block literal by its row. O(1).
     pub fn shape(&self, row: Row) -> Shape {

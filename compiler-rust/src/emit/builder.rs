@@ -54,6 +54,7 @@
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
+use super::builder_copy::Scratch;
 use super::builder_program::{Raw, ends_case};
 use super::builder_seal::is_operator_name;
 use super::builder_shape::{self as shape, Omitted, Shape};
@@ -241,7 +242,15 @@ impl List {
     /// In [`Builder::literals`]: no function literal has this header.
     const NONE: List = List { start: u32::MAX, len: 0 };
     /// In [`Builder::literals`]: the body is out ([`Builder::literal_body`]).
-    const TAKEN: List = List { start: u32::MAX, len: 1 };
+    pub(super) const TAKEN: List = List { start: u32::MAX, len: 1 };
+    /// The list in a pool `base` statements were put before. O(1).
+    pub(super) fn after(self, base: u32) -> List {
+        List { start: self.start + base, len: self.len }
+    }
+    /// Its slots in `pool`. O(1).
+    pub(super) fn of<T>(self, pool: &[T]) -> &[T] {
+        &pool[self.start as usize..][..self.len as usize]
+    }
     /// O(1).
     pub fn len(self) -> usize {
         self.len as usize
@@ -330,6 +339,8 @@ pub(crate) struct Builder<'a> {
     /// to put in the list around them. Empty between calls and kept.
     pub(super) spliced: Vec<Statement<'a>>,
     pub(super) parts: Vec<Expression<'a>>,
+    /// What a release and a copy keep (`emit/builder_copy.rs`).
+    pub(super) scratch: Scratch<'a>,
 }
 
 /// An empty vector of `U` over the allocation of `from`, which is cleared:
@@ -361,6 +372,10 @@ pub(crate) enum Below {
     Function(u32),
     Global(u32),
 }
+
+/// In `Builder::aliases`: a declaration whose value is no reference any more,
+/// or that was released.
+const NO_ALIAS: u32 = u32::MAX;
 
 /// What a debug build says of a [`Kind::Spread`] that is no element or
 /// argument.
@@ -408,6 +423,7 @@ impl<'a> Builder<'a> {
             qualified: false,
             spliced: Vec::new(),
             parts: Vec::new(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -1381,21 +1397,23 @@ impl<'a> Builder<'a> {
     /// reference: O(log of their number); counts no step.
     pub fn alias_at(&self, id: u32) -> Option<u32> {
         let at = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration).ok()?;
-        Some(self.aliases[at].1)
+        Some(self.aliases[at].1).filter(|variable| *variable != NO_ALIAS)
+    }
+
+    /// The declaration `id` binds no alias any more. O(log of the alias
+    /// declarations): its entry stays, dead.
+    pub(super) fn forget_alias(&mut self, id: u32) {
+        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
+            self.aliases[at].1 = NO_ALIAS;
+        }
     }
 
     /// Record that the initialiser of the declaration `id` is now `value`:
     /// what [`Builder::substitute`] does when it replaces one. O(log of
-    /// the alias declarations), and the entries after it moved when the
-    /// declaration stops being an alias.
+    /// the alias declarations).
     fn realias(&mut self, id: u32, value: Row) {
-        let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) else {
-            return;
-        };
-        if value.kind == Kind::Var {
-            self.aliases[at].1 = value.payload;
-        } else {
-            self.aliases.remove(at);
+        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
+            self.aliases[at].1 = if value.kind == Kind::Var { value.payload } else { NO_ALIAS };
         }
     }
 

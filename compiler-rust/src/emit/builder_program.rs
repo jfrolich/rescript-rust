@@ -83,6 +83,7 @@ pub(crate) enum Arrow<'a> {
 }
 
 /// One piece of raw JavaScript. 48 bytes a piece in `Builder::raws`.
+#[derive(Clone, Copy)]
 pub(super) struct Raw<'a> {
     text: &'a str,
     /// The comment before a literal: what is printed of it as a statement.
@@ -99,6 +100,13 @@ pub(super) struct Raw<'a> {
     /// Where the piece stands: an operand unless [`Builder::exp`] or
     /// [`Builder::write_arrow`] said otherwise.
     place: RawContext,
+}
+
+impl Raw<'_> {
+    /// The same text with the hole `variable`. O(1).
+    pub(super) fn named(self, variable: u32) -> Self {
+        Self { variable, ..self }
+    }
 }
 
 const BELL: u8 = 7;
@@ -158,7 +166,7 @@ impl<'a> Builder<'a> {
     }
 
     /// [`Builder::binding`] as a pattern. O(1).
-    fn pattern(&self, variable: u32) -> BindingPattern<'a> {
+    pub(super) fn pattern(&self, variable: u32) -> BindingPattern<'a> {
         BindingPattern::BindingIdentifier(ArenaBox::new_in(self.binding(variable), &self.ast))
     }
 
@@ -450,7 +458,6 @@ impl<'a> Builder<'a> {
         fields: impl ExactSizeIterator<Item = (&'s str, Option<u32>)>,
         value: J<'a>,
     ) -> S<'a> {
-        let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Rest, value.row.flags) };
         let mut properties = ArenaVec::with_capacity_in(fields.len(), &self.ast);
         for (label, field) in fields {
             let binder = match field {
@@ -462,6 +469,12 @@ impl<'a> Builder<'a> {
             properties.push(BindingProperty::new(SPAN, key, binder, false, computed, &self.ast));
         }
         self.steps += properties.len() as u64;
+        self.rest_of(variable, kind, properties, value)
+    }
+
+    /// [`Builder::rest`] of the fields of its pattern. One step.
+    pub(super) fn rest_of(&mut self, variable: u32, kind: u8, properties: ArenaVec<'a, BindingProperty<'a>>, value: J<'a>) -> S<'a> {
+        let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Rest, value.row.flags) };
         let rest = BindingRestElement::new(SPAN, self.pattern(variable), &self.ast);
         let pattern = ObjectPattern::new(SPAN, properties, Some(ArenaBox::new_in(rest, &self.ast)), &self.ast);
         let pattern = BindingPattern::ObjectPattern(ArenaBox::new_in(pattern, &self.ast));

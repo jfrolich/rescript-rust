@@ -7,6 +7,8 @@ pub(crate) mod builder_file;
 #[cfg(test)]
 pub(crate) mod builder_jsx;
 #[cfg(test)]
+pub(crate) mod builder_copy;
+#[cfg(test)]
 pub(crate) mod builder_seal;
 #[cfg(test)]
 pub(crate) mod builder_program;

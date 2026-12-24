@@ -9,6 +9,7 @@
 use super::super::builder::{Builder, J, Kind, List, Mark, S, var};
 use super::super::builder_jsx::Element;
 use super::super::builder_program::{Bound, Case, fun};
+use super::super::builder_copy::{Fresh, Released};
 use super::super::builder_seal::{Unit, is_operator_name};
 use super::super::builder_shape::{Key, Scalar};
 use super::super::naming::Names;
@@ -510,6 +511,61 @@ fn name<'r>(a: &'r JsArena, props: &[(PropName, Expr)], at: u32) -> &'r str {
     a.text(name)
 }
 
+/// What the copy of a unit asks for, from the tables of the unit: a name, a
+/// label and a header like those of its original.
+impl Fresh for Tables<'_> {
+    fn variable(&mut self, source: u32) -> u32 {
+        let name = self.printed[source as usize].clone();
+        self.add(&name)
+    }
+    fn label(&mut self, source: u32) -> u32 {
+        self.labels.push(self.labels[source as usize]);
+        self.labels.len() as u32 - 1
+    }
+    fn this(&self, source: u32) -> Option<u32> {
+        self.this[source as usize]
+    }
+    fn function(&mut self, source: u32, this: Option<u32>) -> u32 {
+        assert_eq!(this.is_some(), self.this[source as usize].is_some());
+        self.this.push(this);
+        self.this.len() as u32 - 1
+    }
+}
+
+/// What a release says of `list`, sorted.
+fn released(b: &mut Builder<'_>, list: List) -> (u32, Vec<Released>) {
+    let mut given = Vec::new();
+    let count = b.release_list(list, |released| given.push(released));
+    given.sort_unstable();
+    (count, given)
+}
+
+/// A copy of the statements of a unit, after two checks of
+/// [`Builder::release`]: it gives back every reference, binder and header the
+/// walk made, and of a copy as much as of its original.
+fn copied<'a>(b: &mut Builder<'a>, tables: &mut Tables<'_>, list: List) -> List {
+    let (nodes, rows) = (b.nodes(), |b: &Builder<'a>, from: usize| {
+        let mut kinds = b.rows[from + 1..].iter().map(|row| row.kind as u8).collect::<Vec<_>>();
+        kinds.sort_unstable();
+        kinds
+    });
+    let made = rows(b, 0);
+    let copy = b.copy_list(list, tables);
+    let copy_rows = rows(b, nodes);
+    let (count, given) = released(b, list);
+    let vars = given.iter().filter(|given| matches!(given, Released::Var { .. })).count();
+    let of = |kinds: &[u8], kind: Kind| kinds.iter().filter(|k| **k == kind as u8).count();
+    // Each `x === null || x === undefined` is one node of two references.
+    let ids = given.iter().filter_map(|given| if let Released::Var { id, .. } = given { Some(*id) } else { None });
+    let distinct = ids.collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!(distinct, of(&copy_rows, Kind::Var), "the references of a copy are those released");
+    assert!(vars >= distinct && of(&made, Kind::Var) >= distinct);
+    assert_eq!(given.iter().filter(|given| matches!(given, Released::Function(_))).count(), of(&copy_rows, Kind::Fun));
+    assert!(b.literals[..].iter().filter(|body| **body == List::TAKEN).count() >= of(&copy_rows, Kind::Fun));
+    assert!(count as usize <= copy_rows.len());
+    copy
+}
+
 /// The file of `program`, through the builder.
 pub(in crate::emit) fn built(
     program: &JsDepsProgram,
@@ -557,7 +613,8 @@ pub(in crate::emit) fn built(
         side_effect: program.side_effect.as_deref(),
         empty,
     };
-    let Walk { mut b, tables, .. } = walk;
+    let Walk { mut b, mut tables, .. } = walk;
+    let body = copied(&mut b, &mut tables, body);
     let body = b.seal(body, &tables)?;
     b.print(body, &file, tables.printed.iter().map(String::as_str), source_map.zip(spans.as_ref()))
 }
