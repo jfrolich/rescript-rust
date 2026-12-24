@@ -796,7 +796,7 @@ fn ocaml_string_of_float(f: f64) -> String {
     }
 }
 
-/// `some_other_tag` (parmatch.ml:1008).
+/// `some_other_tag` (parmatch.ml:1068).
 pub(crate) const SOME_OTHER_TAG: &str = "<some other tag>";
 
 /// Result of `exhaust` (parmatch.ml:1233-1236).

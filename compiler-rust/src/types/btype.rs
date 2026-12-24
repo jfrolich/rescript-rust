@@ -203,18 +203,14 @@ pub fn row_field(ctx: &TypeContext, tag: &str, row: &RowDesc) -> RowField {
     }
 }
 
-/// Check if a row is fixed.
+/// Check if a row is fixed (compiler/ml/btype.ml:153-160): the last row of a
+/// chain says so (`row_repr`), or what it ends in.
 pub fn row_fixed(ctx: &TypeContext, row: &RowDesc) -> bool {
-    if row.row_fixed {
-        return true;
-    }
-
     let more = ctx.repr(row.row_more);
     match &*ctx.borrow_desc(more) {
         TypeDesc::Tvariant(inner_row) => row_fixed(ctx, &ctx.row_desc(inner_row)),
-        TypeDesc::Tvar(_) | TypeDesc::Tnil => false,
         TypeDesc::Tunivar(_) | TypeDesc::Tconstr { .. } => true,
-        _ => false,
+        _ => row.row_fixed,
     }
 }
 
