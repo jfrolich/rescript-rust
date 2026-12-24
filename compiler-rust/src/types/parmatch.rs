@@ -191,6 +191,9 @@ pub(crate) enum Desc<'a> {
         has_rest: bool,
     },
     Array(Vec<P>),
+    /// A dict pattern of a counter-example as typed again; those of the cases
+    /// are lowered.
+    Dict,
     Or(P, P),
 }
 
@@ -237,6 +240,11 @@ pub(crate) struct Parmatch<'a, O: Oracle> {
     extra: P,
     zero: P,
 }
+
+/// `do_match` met a dict pattern in a counter-example, where OCaml's
+/// `normalize_pat` stops (parmatch.ml:661).
+#[derive(Debug)]
+struct DictPattern;
 
 /// `Empty` (parmatch.ml:321): an empty or-pattern was requested.
 #[derive(Debug)]
@@ -976,6 +984,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 };
                 self.make_pat_like(desc, q)
             }
+            Desc::Dict => crate::misc::fatal_error("Parmatch.normalize_pat: dict pattern"),
             Desc::Or(..) => crate::misc::fatal_error("Parmatch.normalize_pat"),
         }
     }
@@ -1685,7 +1694,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     }
                 }
             }
-            Desc::Any | Desc::Var(_) | Desc::Constant(_) | Desc::Interval(..) => true,
+            Desc::Any | Desc::Var(_) | Desc::Constant(_) | Desc::Interval(..) | Desc::Dict => true,
             Desc::Alias(p) => self.has_instance(p),
             Desc::Or(p1, p2) => self.has_instance(p1) || self.has_instance(p2),
             Desc::Construct { args: ps, .. } | Desc::Tuple(ps) | Desc::Array(ps) => {
@@ -2532,8 +2541,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 has_rest: rest.is_some(),
             },
             PatternDesc::Tpat_array(items) => Desc::Array(self.import_scratch_list(*items)),
-            // Callers lower dict patterns to records first (`Dict_pattern`).
-            PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Parmatch.import: dict pattern"),
+            PatternDesc::Tpat_dict(_) => Desc::Dict,
             PatternDesc::Tpat_or(left, right, _) => {
                 Desc::Or(self.import_scratch(*left), self.import_scratch(*right))
             }
@@ -2573,6 +2581,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             None => self.oracle.none_type(),
         };
         let desc = match node.desc {
+            Desc::Dict => crate::misc::fatal_error("Parmatch.export: a counter-example as typed again"),
             Desc::Any | Desc::Var(VarKind::Extra) => PatternDesc::Tpat_any,
             Desc::Var(VarKind::Source) => match node.src.map(|src| &src.pat_desc) {
                 Some(PatternDesc::Tpat_var(id, name)) => PatternDesc::Tpat_var(*id, name.clone()),
@@ -2668,17 +2677,20 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     }
 
     /// `do_match pss qs` (parmatch.ml:1835-1856).
-    fn do_match(&mut self, pss: Vec<(Row, LocIdx)>, qs: &[P]) -> Option<LocIdx> {
+    fn do_match(&mut self, pss: Vec<(Row, LocIdx)>, qs: &[P]) -> Result<Option<LocIdx>, DictPattern> {
         let Some((&q, qs_rest)) = qs.split_first() else {
-            return match pss.first() {
+            return Ok(match pss.first() {
                 Some((row, loc)) if row.is_empty() => Some(*loc),
                 _ => None,
-            };
+            });
         };
         match self.desc(q).clone() {
-            Desc::Or(q1, q2) => self
-                .do_match(pss.clone(), &prepend(q1, qs_rest))
-                .or_else(|| self.do_match(pss, &prepend(q2, qs_rest))),
+            Desc::Or(q1, q2) => match self.do_match(pss.clone(), &prepend(q1, qs_rest))? {
+                None => self.do_match(pss, &prepend(q2, qs_rest)),
+                found => Ok(found),
+            },
+            // `normalize_pat` (parmatch.ml:661).
+            Desc::Dict => Err(DictPattern),
             Desc::Any => {
                 // do_filter_var: stops at the first empty row.
                 let mut filtered = Vec::new();
@@ -2728,10 +2740,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     }
 
     /// `check_partial_all v casel` (parmatch.ml:1858-1862).
-    fn check_partial_all(&mut self, v: &Pattern, casel: &[CaseRef<'a>]) -> Option<LocIdx> {
+    ///
+    /// `Err` when `v` has a dict pattern on the way: `normalize_pat` stops at
+    /// one (parmatch.ml:661).
+    fn check_partial_all(&mut self, v: &Pattern, casel: &[CaseRef<'a>]) -> Result<Option<LocIdx>, DictPattern> {
         // initial_all raises NoGuard when no clause has a guard.
         if casel.iter().all(|case| !case.guarded) {
-            return None;
+            return Ok(None);
         }
         let pss: Vec<(Row, LocIdx)> = casel
             .iter()
@@ -2775,7 +2790,8 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 {
                     let mut errmsg = String::from("| ");
                     errmsg.push_str(&self.oracle.print_pattern(&v));
-                    if self.check_partial_all(&v, casel).is_some() {
+                    let guarded = self.check_partial_all(&v, casel);
+                    if let Ok(Some(_)) = guarded {
                         errmsg.push_str("\n(However, some guarded clause may match this value.)");
                     }
                     if contains_extension(self.oracle.scratch(), &v) {
@@ -2788,6 +2804,11 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     {
                         errmsg.push_str("\n\n  ");
                         errmsg.push_str(hint);
+                    }
+                    // OCaml builds the text under `try .. with _ -> ""`
+                    // (parmatch.ml:2110-2134).
+                    if guarded.is_err() {
+                        errmsg.clear();
                     }
                     self.oracle.warn(loc, ParmatchWarning::PartialMatch(errmsg));
                 }
@@ -2903,7 +2924,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
 
     fn children(&self, p: P) -> Vec<P> {
         match self.desc(p) {
-            Desc::Any | Desc::Var(_) | Desc::Constant(_) | Desc::Interval(..) => Vec::new(),
+            Desc::Any | Desc::Var(_) | Desc::Constant(_) | Desc::Interval(..) | Desc::Dict => Vec::new(),
             Desc::Alias(p) => vec![*p],
             Desc::Tuple(ps) | Desc::Array(ps) => ps.clone(),
             Desc::Construct { args, .. } => args.clone(),
@@ -2986,7 +3007,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             let ty = node.ty.or(enclosing);
             match &node.desc {
                 Desc::Any | Desc::Var(_) => wildcard_types.push(ty),
-                Desc::Constant(_) | Desc::Interval(_, _) => {}
+                Desc::Constant(_) | Desc::Interval(_, _) | Desc::Dict => {}
                 Desc::Alias(p) => todo.push((*p, ty)),
                 Desc::Tuple(ps) | Desc::Array(ps) => todo.extend(ps.iter().map(|p| (*p, ty))),
                 Desc::Or(p1, p2) => todo.extend([(*p1, ty), (*p2, ty)]),
