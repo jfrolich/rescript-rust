@@ -639,10 +639,7 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
         ExprKind::Str(_) | ExprKind::TemplateLiteral(_) => E::string("string", j),
         ExprKind::Array(_, _) => E::string("object", j),
         ExprKind::Bool(_) => E::string("boolean", j),
-        _ => {
-            let inner = j.with_expr_loc(expr, None);
-            j.expr(ExprKind::Typeof(inner))
-        }
+        _ => j.expr(ExprKind::Typeof(expr)),
     }
 }
 

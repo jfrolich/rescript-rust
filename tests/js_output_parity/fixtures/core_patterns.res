@@ -88,3 +88,10 @@ let nestedModules = {
 
   Inner.make(3)
 }
+
+// An or-pattern that names the whole tuple needs the tuple.
+let named_tuple = (a, b, test) =>
+  switch (a, b) {
+  | ((_, _) as x) | x | x if test(x) => 1
+  | _ => 2
+  }

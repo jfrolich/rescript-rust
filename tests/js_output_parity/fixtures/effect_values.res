@@ -235,6 +235,24 @@ let inFunction = () => {
   1
 }
 
+// A declaration that nothing reads becomes its value without the `undefined`
+// of the assignment, unless the last read goes with a later pass.
+type written = {mutable field: int}
+let unreadAssignment = (r: written) => {
+  let x = r.field = 1
+  let rec y = n => {
+    ignore(x)
+    y(n)
+  }
+  2
+}
+let unreadAssignmentLater = (r: written) => {
+  let x = r.field = 1
+  let y = {"a": () => x}
+  ignore(y)
+  2
+}
+
 // A recursive value that is no function keeps what it reads.
 let read = f(1)
 type rec ring = {v: int, next: unit => ring}
