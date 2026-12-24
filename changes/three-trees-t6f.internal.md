@@ -1,0 +1,1 @@
+- The opt-in JavaScript printer (`RESCRIPT_JS_PRINTER=oxc`) writes through the JavaScript builder, and its own copy of the printing decisions is gone.

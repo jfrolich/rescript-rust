@@ -160,13 +160,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let number = self.js.number(&mut self.arena, value);
         self.strict(number)
     }
-    /// H12: K:60 compile_constant, float payload has already been validated by import.
+    /// H12: K:60 compile_constant, float payload.
     /// Cost: O(spelling bytes): the spelling is parsed and interned; one leaf built.
     fn float(&mut self, spelling: &str) -> B::E {
-        let value = self
-            .arena
-            .intern_float(spelling)
-            .expect("valid imported float");
+        let value = self.arena.intern_float(spelling);
         let number = self.js.number(&mut self.arena, value);
         self.strict(number)
     }
