@@ -12926,6 +12926,74 @@ mod tests {
         assert!(err.contains("Some required record fields are missing: b d."), "{err}");
     }
 
+    /// The place and the message of the error that refuses `source`, compiled
+    /// as `Cyclic.res`, as the build prints them without colours.
+    fn refusal(source: &str) -> (String, String) {
+        let options = super::CompilerOptions {
+            nopervasives: true,
+            ..Default::default()
+        };
+        let error = super::compile_source_in_process(
+            source,
+            "Cyclic.res",
+            "Cyclic",
+            &options,
+            &crate::cmi::persistent_env::ModuleRegistry::new(),
+            false,
+            None,
+        )
+        .map(|_| ())
+        .expect_err(source);
+        let coloured = format!("{error:#}");
+        let mut parts = coloured.split('\u{1b}');
+        let mut text = parts.next().unwrap().to_string();
+        for part in parts {
+            text.push_str(part.split_once('m').unwrap().1);
+        }
+        let place = text.split("Cyclic.res:").nth(1).unwrap().lines().next().unwrap();
+        let message = text.trim_end().rsplit("\n\n").next().unwrap();
+        let message: Vec<_> = message.lines().map(str::trim).collect();
+        (place.to_string(), message.join("\n"))
+    }
+
+    /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
+    /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
+    /// (ctype.ml:1267-1285), so no fixture can hold these.
+    #[test]
+    fn a_cycle_met_while_a_constraint_is_expanded_is_refused() {
+        assert_eq!(
+            refusal("type rec t1<'p0> = 'p0 constraint 'p0 = t2\nand t2 = t1<int>\n"),
+            (
+                "1:1-42".to_string(),
+                "The definition of t1 contains a cycle:\nt2".to_string()
+            )
+        );
+        assert_eq!(
+            refusal("type rec t2 = t1<int>\nand t1<'p0> = 'p0 constraint 'p0 = t2\n"),
+            (
+                "1:1-21".to_string(),
+                "The definition of t2 contains a cycle:\nt1<int>".to_string()
+            )
+        );
+    }
+
+    /// The same with a cycle longer than any fixed number of heads.
+    #[test]
+    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
+        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+        for alias in 0..25 {
+            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+        }
+        source.push_str("and a25 = t1<int>\n");
+        assert_eq!(
+            refusal(&source),
+            (
+                "1:1-42".to_string(),
+                "The definition of t1 contains a cycle:\na0".to_string()
+            )
+        );
+    }
+
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an
     /// inline record's fields explains the first such constructor, naming
     /// its records `v1.C` and `v2.C` (printtyp.ml prints the source record
