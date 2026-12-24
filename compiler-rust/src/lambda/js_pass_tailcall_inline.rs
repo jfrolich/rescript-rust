@@ -65,8 +65,9 @@ pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, 
 /// Put an empty block in the place of every declaration the pass marked dead
 /// and left in the tree: it prints as the declaration does, an empty line,
 /// and what stood in it reserves no name. The pass that follows removes both.
-/// For check mode, which compares the texts between the two passes; the
-/// default build never calls it. One walk of the program.
+/// For the tests that compare the texts between the two passes. One walk of
+/// the program.
+#[cfg(test)]
 pub(crate) fn empty_dead_declarations(program: &mut Program) {
     struct Empty;
     impl Mapper for Empty {

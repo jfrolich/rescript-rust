@@ -183,8 +183,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if index + 1 < count {
             scope.recursive_starts(self.rec_members[member - 1].var);
         } else {
-            for i in group.base as usize..group.base as usize + count {
-                scope.recursive_ends(self.rec_members[i].var);
+            for member in &self.rec_members[group.base as usize..group.base as usize + count] {
+                scope.recursive_ends(member.var);
             }
         }
         if index + 1 == count {

@@ -227,9 +227,7 @@ impl Projections {
     /// states for a recursive block, for a sparse record and for JSX.
     fn replace<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, at: usize, last: u32) {
         let Block { var, first, .. } = self.blocks[at];
-        let scope = a.js_scope.as_ref().expect("lowering scope");
-        let recursive = scope.facts[a.vars.j_origin[var.index()].index()].recursive();
-        let head = scope.site_heads[var.index()];
+        let head = a.js_scope.as_ref().expect("lowering scope").site_heads[var.index()];
         let mut sparse = Sparse::Unread;
         self.written.clear();
         let mut next = head;
@@ -239,7 +237,7 @@ impl Projections {
             let reference = row.node.0;
             if js.read_is_target(a, reference)
                 && let Some((position, _)) = self.read(js, a, at, &mut sparse, reference)
-                && !self.stays(js, a, at, recursive, site, row.row, reference)
+                && !self.stays(js, a, at, site, row)
             {
                 let position = position as usize;
                 if self.written.len() <= position {
@@ -264,7 +262,7 @@ impl Projections {
                 Some((element, Element::Copy)) => Replacement::Element(element),
                 Some((_, Element::Own(variable))) => Replacement::Var(variable),
             };
-            if !self.stays(js, a, at, recursive, site, row.row, reference) {
+            if !self.stays(js, a, at, site, row) {
                 self.done.projected_reads += 1;
                 js.replace_read(a, reference, with);
             }
@@ -304,17 +302,19 @@ impl Projections {
         (element < len).then_some((position, Some(element)))
     }
 
-    /// Whether the read around `reference` is one the pass does not replace:
+    /// Whether the read around the reference `row` is one the pass does not replace:
     /// it stands before the declaration of its block, or in a JSX tag that is
     /// printed. Cost: O(1), [`stands_before`] for a recursive block,
     /// [`in_tag`] in a unit that preserves JSX.
-    fn stays<B: JsStmt>(&mut self, js: &B, a: &mut Pools, at: usize, recursive: Option<usize>, site: u32, row: u32, reference: u32) -> bool {
-        if let Some(recursive) = recursive
-            && self.stands_before(a, at, recursive, site, row)
+    fn stays<B: JsStmt>(&mut self, js: &B, a: &mut Pools, at: usize, site: u32, row: Site) -> bool {
+        let scope = a.js_scope.as_ref().expect("lowering scope");
+        let var = self.blocks[at].var;
+        if let Some(recursive) = scope.facts[a.vars.j_origin[var.index()].index()].recursive()
+            && self.stands_before(a, at, recursive, site, row.row)
         {
             return true;
         }
-        a.js_scope.as_ref().expect("lowering scope").names.jsx_preserve && self.in_tag(js, a, reference)
+        a.js_scope.as_ref().expect("lowering scope").names.jsx_preserve && self.in_tag(js, a, row.node.0)
     }
 
     /// Whether a reference recorded at `site` in the function of `row` stands
