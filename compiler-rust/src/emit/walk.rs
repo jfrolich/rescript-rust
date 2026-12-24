@@ -483,23 +483,6 @@ pub(super) fn statement_children(
     Ok(())
 }
 
-/// The legacy uncached header prints its initializer at precedence zero. A
-/// sequence there parses as additional declarators, not a sequence initializer.
-/// Keep that exceptional shape on the legacy path rather than changing tokens
-/// (the builder writes the parentheses: THREE_TREES.md, "Forms where OCaml's
-/// program does not run").
-pub(super) fn range_supported(
-    a: &JsArena,
-    f: crate::js_ir::arena::ForRangeInfo,
-) -> Result<(), Unsupported> {
-    if !finish_binding(a, f.end) && f.init.is_some_and(|e| matches!(a.ek(e), ExprKind::Seq(..))) {
-        return Err(Unsupported(
-            "range initializer sequence without cached bound",
-        ));
-    }
-    Ok(())
-}
-
 /// Legacy OptionalBlock(false) spells Primitive_option.some, a fixed global
 /// (not a named IR identifier), followed by the operand except synthetic unit.
 /// Calls supply the parentheses; no synthetic identifier enters naming.

@@ -1379,7 +1379,6 @@ impl<'a, 'r> Build<'a, 'r> {
         use crate::js_ir::ForDirection;
         let a = self.arena;
         let f = a.for_range(id);
-        walk::range_supported(a, f)?;
         let name = self.names.get(&a.ident(f.ident));
         let finish = walk::finish_binding(a, f.end).then(|| self.names.finish(s));
         let mut declarations = self.b.vec();

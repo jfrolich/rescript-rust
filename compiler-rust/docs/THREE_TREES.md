@@ -8446,7 +8446,8 @@ node kept, and `Js::refill` is the constructor again with that id.
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere. The new side writes the program that
-was meant, so the comparison at the flip differs in them. A difference that is
+was meant, so the comparison at the flip differs in 1 and 2; the printer in use
+writes the others as the new side does. A difference that is
 not in this list is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
@@ -8474,8 +8475,9 @@ compiler from the source shown; `ext` and `later` are externals.
    ```
 3. *A range loop whose first value is a sequence, before a bound that is not
    computed* (T6d). OCaml writes `for (let i = g(), 1; i <= n; ++i)`, which does
-   not parse; the builder writes `let i = (g(), 1)`: `g` runs once, before the
-   loop (`where_ocaml_writes_no_javascript_the_builder_does`).
+   not parse, and for `{g(); n}` declares `n` again. Every printer writes `let i
+   = (g(), 1)`: `g` runs once, before the loop
+   (`where_ocaml_writes_no_javascript_every_printer_does`).
 
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
@@ -8506,6 +8508,29 @@ compiler from the source shown; `ext` and `later` are externals.
    let b = -007.5
    let c = 0_00.5
    ```
+6. *Parentheses OCaml leaves out.* js_dump.ml decides them from the kind of the
+   node or from a level that is not the one JavaScript has. Its text does not
+   parse, or parses as another program (marked †). Every printer writes the
+   parentheses (`parentheses_ocaml_leaves_out`), and
+   `tests/build_tests/js_operand_parentheses` runs the programs.
+
+   | Form | OCaml | Written |
+   | --- | --- | --- |
+   | A sequence under a `Some` that is all of an arrow's body † | `f(x => g(x), x)` | `f(x => (g(x), x))` |
+   | An object of two or more fields under a `Some` that is not used; also one whose field is no label (`class`, `"a-b"`), or holds such an object; also a sequence that begins with an object | `{ a: f(), b: g() };` | `({ a: f(), b: g() });` |
+   | A power below `-`, `~`, `!`, `typeof`, `await`, and `0. -. x ** y` | `- x ** y` | `- (x ** y)` |
+   | `typeof`, or a call of `delete` or `void`, on the left of a power | `typeof x ** y` | `(typeof x) ** y` |
+   | A member of a `typeof` † | `typeof x.length` | `(typeof x).length` |
+   | A test for a key, whose operands are printed as if they were alone and which is itself one of a tighter operator † | `"k" in c ? a : b`, `x < "k" in d` | `"k" in (c ? a : b)`, `x < ("k" in d)` |
+   | An arrow function as an operand, a condition, or the object of a member read, and a callee or the operand of `typeof` under a `Some` | `f === x => x` | `f === (x => x)` |
+   | A sequence a `for ... of` runs over | `for (let x of f(), xs)` | `for (let x of (f(), xs))` |
+
+   ```rescript
+   let f = xs => xs->Array.filterMap(x => Some({log(x); x + 1}))
+   let g = (a, b, first) => Dict.has(first ? a : b, "k")
+   ```
+   The object of one field under a `Some` keeps OCaml's text, `{ a: f() };`: a
+   label and a call, which does the same.
 
 #### T6d: statements, functions, JSX and the program
 
