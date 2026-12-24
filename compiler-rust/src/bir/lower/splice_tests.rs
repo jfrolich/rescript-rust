@@ -1275,12 +1275,12 @@ fn ten_thousand_scopes_that_splice_into_each_other_are_rewritten_once() {
     for (lowered, count) in [(&small, 1_000), (&large, 10_000)] {
         let done = lowered.switch_stats.splice;
         assert_eq!(done.spliced, count);
-        // One `ext(p)` per scope.
-        assert_eq!(done.splice_statements, count, "{done:?}");
+        // One `ext(p)` per scope, and the empty block of each declaration.
+        assert_eq!(done.splice_statements, 2 * count - 1, "{done:?}");
     }
     for (lowered, n) in [(&small, 1_000), (&large, 10_000)] {
         let stats = &lowered.switch_stats;
-        assert_eq!([stats.splice.splice_steps, stats.close_steps, stats.name_log_steps, stats.name_replay_steps], [4 * n - 2, 6 * n + 2, 10 * n - 1, n + 5]);
+        assert_eq!([stats.splice.splice_steps, stats.close_steps, stats.name_log_steps, stats.name_replay_steps], [2 * n + 1, 6 * n + 2, 10 * n - 1, 2 * n + 4]);
     }
 }
 

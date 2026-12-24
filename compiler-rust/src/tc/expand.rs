@@ -90,6 +90,13 @@ pub const PLAIN_PARAMS: u8 = 2;
 /// predefined types; R5a-7, whose fixpoint reads it, writes it for a
 /// declaration of the unit.
 pub const IMMEDIATE_TYPE: u8 = 4;
+/// [`TypeInfo::reserved`]: the type is `M.t#row`, the abstract type a fixed
+/// row type `M.t` ends in (`is_constr_row ~allow_ident:false`,
+/// compiler/ml/btype.ml:218-223: a path through a module, so not a type of
+/// the unit being checked). [`TypeTable::row_owners`] has `M.t`. Set with
+/// [`TypeTable::set_row_owner`] by the slice that builds and reads fixed
+/// row types (R6b); no table has it before.
+pub const ROW_TYPE: u8 = 8;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -171,6 +178,8 @@ pub struct TypeTable {
     /// parameters are all variables ([`TypeTable::constrained`]). Filled
     /// by the caller that owns the table (R5a). (R3h)
     pub constrained_bits: Vec<u32>,
+    /// `[M.t#row, M.t]` for each type with [`ROW_TYPE`], by the first.
+    pub row_owners: Vec<[u32; 2]>,
     /// Whether a recursive group is open: from `Decls::enter` to
     /// `Decls::install` an abbreviation of the group has a body that is no
     /// instance, but a node of the unit. Read by the occurrence test
@@ -179,6 +188,28 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
+    /// O(1) amortized: `row` is the abstract type the fixed row type `owner`
+    /// ends in ([`ROW_TYPE`]). Called by ascending `row`, as types are
+    /// entered: a row type comes first in its group (compiler/ml/typedecl.ml:
+    /// 1490-1503).
+    pub fn set_row_owner(&mut self, row: u32, owner: u32) {
+        debug_assert!(self.row_owners.last().is_none_or(|last| last[0] < row));
+        self.rows[row as usize].reserved |= ROW_TYPE;
+        self.row_owners.push([row, owner]);
+    }
+
+    /// One load for a type without [`ROW_TYPE`], else a binary search: the
+    /// type whose row type `ty` is, or `NONE`.
+    pub fn row_owner(&self, ty: u32) -> u32 {
+        match self.rows.get(ty as usize) {
+            Some(row) if row.reserved & ROW_TYPE != 0 => {
+                let at = self.row_owners.binary_search_by_key(&ty, |pair| pair[0]).expect("an owner for each");
+                self.row_owners[at][1]
+            }
+            _ => NONE,
+        }
+    }
+
     /// O(paths + type declarations + strings of the segment), no hashing:
     /// one dense row per segment string ([`own_types`]), then one pass with a
     /// row per `paths` row; the rows of the unit's own type declarations
@@ -430,7 +461,7 @@ impl TypeTable {
 
     /// Forget the unit (`Checker::reset`): every pool cut back to the
     /// worker's predefined types, O(1) a pool. `scoped` counts rows of the
-    /// unit: no predefined type has a scope. (R5a-3)
+    /// unit: no predefined type has a scope, and none is a row type. (R5a-3)
     pub(super) fn reset(&mut self, prefix: &super::unify::Prefix) {
         let TypeTable {
             rows,
@@ -442,6 +473,7 @@ impl TypeTable {
             scoped,
             injective_bits,
             constrained_bits,
+            row_owners,
             open_group,
         } = self;
         rows.truncate(prefix.rows as usize);
@@ -451,6 +483,7 @@ impl TypeTable {
         variances.truncate(prefix.variances as usize);
         occurs.truncate(prefix.occurs as usize);
         *scoped = 0;
+        row_owners.clear();
         *open_group = false;
         injective_bits.truncate(prefix.injective_bits as usize);
         constrained_bits.truncate(prefix.constrained_bits as usize);

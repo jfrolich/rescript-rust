@@ -289,9 +289,9 @@ impl<'a> TailcallInlineState<'a> {
         }
     }
 
-    fn transform_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Option<Stmt> {
+    fn transform_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
         let StmtKind::Variable(v) = j.sk(stmt) else {
-            return Some(map_statement_children(self, j, stmt));
+            return map_statement_children(self, j, stmt);
         };
         let mut decl = j.var(v).clone();
         if let Some(value) = decl.value {
@@ -316,13 +316,23 @@ impl<'a> TailcallInlineState<'a> {
         }
         decl.ident_info.used_stats = status;
         match status {
-            UsedStats::DeadPure => None,
-            UsedStats::DeadNonPure => decl
-                .value
-                .map(|value| j.rekind_stmt(stmt, StmtKind::Exp(value))),
+            // OCaml keeps the declaration and its next pass writes an empty
+            // block (js_pass_flatten_and_mark_dead.ml:183-184), which counts
+            // where the printer asks for a body of one statement.
+            UsedStats::DeadPure => {
+                let empty = j.empty_block();
+                j.rekind_stmt(stmt, StmtKind::Block(empty))
+            }
+            UsedStats::DeadNonPure => {
+                let kind = match decl.value {
+                    Some(value) => StmtKind::Exp(value),
+                    None => StmtKind::Block(j.empty_block()),
+                };
+                j.rekind_stmt(stmt, kind)
+            }
             _ => {
                 let v = j.var_id(decl);
-                Some(j.rekind_stmt(stmt, StmtKind::Variable(v)))
+                j.rekind_stmt(stmt, StmtKind::Variable(v))
             }
         }
     }
@@ -414,7 +424,7 @@ impl Mapper for TailcallInlineState<'_> {
                 transformed.extend(inlined);
                 continue;
             }
-            transformed.extend(self.transform_statement(j, *stmt));
+            transformed.push(self.transform_statement(j, *stmt));
         }
         transformed
     }

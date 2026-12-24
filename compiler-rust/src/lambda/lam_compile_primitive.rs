@@ -4,7 +4,7 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    bool_literal, both_bigint_literals, both_bool_literals, both_float_literals, both_int_literals,
+    array_index, bool_literal, both_bigint_literals, both_bool_literals, both_float_literals, both_int_literals,
     both_string_literals, compare_bigint_literals, compare_bool_literals, compare_string_literals,
     comparison_to_binop, comparison_to_float_binop, comparison_to_runtime_member,
     compile_int_equality, compile_nullish_strict_comparison, compile_raw_comparison, int_bnot,
@@ -246,7 +246,7 @@ impl LambdaCompiler {
                 self.runtime_call_expr("Primitive_string", "getChar", compiled_args.into_vec())
             }
             Parrayrefu => match <[Expr; 2]>::try_from(compiled_args.as_slice()) {
-                Ok([array, index]) => JE::new(ExprKind::ArrayIndex(array, index), &mut self.j),
+                Ok([array, index]) => array_index(array, index, &mut self.j),
                 _ => JE::undefined(false, &mut self.j),
             },
             Parrayrefs => {
@@ -254,6 +254,8 @@ impl LambdaCompiler {
             }
             Parraysetu => match <[Expr; 3]>::try_from(compiled_args.as_slice()) {
                 Ok([array, index, value]) => {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     let target = JE::new(ExprKind::ArrayIndex(array, index), &mut self.j);
                     let assign = JE::bin(BinOp::Eq, target, value, &mut self.j);
                     let unit = JE::undefined(false, &mut self.j);

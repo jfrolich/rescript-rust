@@ -7217,7 +7217,8 @@ programs were put to a `bsc` built from this tree with `dune build`
      the three arms above, the join. That is a design with a skeleton,
      which this turn may not make; it must exist before R5b types a
      `switch` (the two call sites are the scrutinee's type). `State:`
-     owed to the next design turn, with these lines as its start.
+     closed: built as section 8.14, which corrects these lines on the
+     object and on the new row variable.
 
 134. **`moregen` reads no current level** (item 7 of the tenth turn's
      list, its last part). The item said `build_variant` makes the
@@ -9201,7 +9202,7 @@ designed differs from OCaml, where one is known.
    `Unify` in several places (2496-2499 is one).
    State: still owed, to the next design turn; the tenth turn ended
    in R3i (decision 118) and did not look at it.
-6. OWED, three places where the kernel as designed ACCEPTS where
+6. Closed, three places where the kernel as designed ACCEPTED where
    OCaml refuses, each with a hand-built case and then its build:
    the lowerings under tracing (`unify_fields`, ctype.ml:2486;
    `set_more`, 2606-2607); a member whose representative is a
@@ -9220,9 +9221,7 @@ designed differs from OCaml, where one is known.
    `the_lowerings_under_tracing_at_ten_thousand`) and `bind_leaf`
    asks the sets (decision 132; test
    `a_member_that_is_a_variable_is_not_lowered_below_its_set`). The
-   third is STILL OWED: the kernel has no copy with `partial` at all
-   (decision 133 says what OCaml's does, from the file); it is a
-   design with a skeleton, due before R5b types a `switch`.
+   third is closed too: `Checker::instance_partial` (8.14).
 7. OWED, decision 109, the chain through a parent with arguments:
    the kernel makes a node where OCaml links, and `has_own_expansion`
    reads false where `has_cached_expansion` reads through `Mlink`
@@ -10424,7 +10423,7 @@ places of A3 and said so).
    variable that is a member of an instance set is the shape decision
    132 corrects for `bind_leaf`: a case first, then the same load and
    branch.
-4. OWED, a slice with a skeleton, before R5b types the cases of a
+4. Closed (8.14): a slice, before R5b types the cases of a
    function or of a `switch`: the copy with `partial` (decision 133).
    Its design says which of the four arms the copy with the
    environment (`copy_in`, decision 107) already does: the join at
@@ -10470,6 +10469,221 @@ places of A3 and said so).
     `nest` and `rec3` (`rec1` and `rec2` were); no source program was
     run for the two lowerings (the fixtures of pull request 385 are
     the programs, the tests are the kernel's forms of them).
+
+### 8.14 The copy of a scrutinee's type (`instance ~partial:false`)
+
+`State:` built, with this section (`src/tc/partial.rs`; tests in
+`src/tc/partial_tests.rs`). It closes decision 133. Nothing calls it yet: its
+callers are R5b's.
+
+**What it is for.** The cases of a `switch` and the parameters of a function
+whose patterns have a polymorphic variant are typed against a copy in which
+the scrutinee says only what is certain, so that a case may name a tag the
+scrutinee's bounded row lacks. The two callers (`type_function`,
+compiler/ml/typecore.ml:4052-4065; `type_cases`, 4799-4848) do the same three
+things: ask `contains_variant_either ty`; when it says yes, replace the type by
+`correct_levels ty`; and take one `instance ~partial:false env` of that a
+pattern. `~partial:true` has no caller, and the kernel has no such mode.
+
+**The rule** (compiler/ml/ctype.ml:744-887), for a representative node:
+
+1. *Generic*: copied at the current level, one copy a node, as `copy` does.
+2. *Not generic, no universal variable free below it*: FORGOTTEN. Each use is a
+   new variable at the current level. `copy` returns at 767, before
+   `save_desc`, so two uses of one node are two variables.
+3. *Not generic, a universal variable free below it*: copied as a generic one.
+4. *A variant* has one copy for its row variable. A row that is closed, not
+   fixed, has a `Reither` field and no universal variable free below it is
+   OPENED: without those fields, not closed, without its name (848-864). Any
+   other row keeps its fields, flags and name.
+5. Under a local constraint the copy of a member of an instance set joins the
+   set (770-774).
+
+**The readings, confirmed or corrected.**
+
+- *"Reaches a universal variable"* is not the test of 2, 3 and 4. A polymorphic
+  type stops the variables it binds ITSELF (699) and no others, so a node may
+  reach one and be free of it. Corrected.
+- *A forgotten node shares nothing.* Confirmed; so does the level: `keep` is
+  false, so it is the current one (761).
+- *The new row variable is not a part of the opening.* EVERY row of the copy has
+  a row variable that is not the source's (841-849). Where the source's is not
+  generic the new one is at the SOURCE's level, and the row still shares the
+  source's references (`keep`, 814; btype.ml:374). Corrected.
+- *The object arm* (`Tobject ty1 when partial <> None -> Tobject (copy ty1)`,
+  868) changes nothing. The ordinary arm is `Tobject (f ty)` with the same
+  function (btype.ml:508-540), and `f` is this copy, with its `partial`. No
+  test and no program can tell them apart, and the kernel has one arm.
+  Corrected: decision 133 lists it as a fourth behaviour.
+- *The join* is `copy`'s, with `partial` and without. Confirmed. No source
+  program reaches it with `partial`: `correct_levels` runs first in both
+  callers, and the nodes it makes are in no set. It SHARES variables
+  (subst.ml:135-143), and a variable can be a member (decision 132); but one
+  becomes a member only as the expansion of a member, and the `unify3` that
+  added it links it to a type at once, so no variable is a member when a
+  `switch` is typed. By reading; no program was found. The join is built,
+  because it is one branch, and tested by hand-made sets only.
+- *After `correct_levels` every node that is not a variable is generic*, so what
+  2 forgets in a program is a variable, and what 3 keeps is a universal
+  variable or nothing. The kernel does not assume it.
+
+**What became of the four arms of decision 133.** The forgotten node and the
+kept one are the two branches of `Checker::partial_child`; the opened row is
+`Checker::partial_row`; the object has no arm; the join is
+`Checker::join_copies`, the second half of `copy_in`, which both copies call.
+
+**One form.** `Checker::instance_partial(ty) -> Ty`: one copy generation of
+`Graph::forward`, `Graph::work` as a queue, no recursion. `Checker::copy` was
+not given a flag. It copies a node before it knows its children, in passes over
+the nodes made, and shares what is not generic; this copy decides per CHILD
+SLOT, since two slots with one node differ. A flag would be read at every slot
+of every instance of the program. The two share what is a unit of its own: the
+row builder (`copy_flat_row`, taken out of `copy_sep_row`), the end of a row,
+the cell of a field (`row_ends`, `own_cell`, taken out of `dup_cell`), the join.
+
+*A variant's row variable* forwards to the VARIANT with bit 31 set
+(`ROW_COPIED`), as OCaml's `Tsubst (Ttuple [more'; t])` holds both (866): a
+second variant over the row variable becomes a link to the first copy
+(806-812). Slot 0 of the copied variant is its row variable. The queue meets
+the first of two such variants breadth first and OCaml depth first: with the
+same references, which is how a copy makes such a pair, the answer is one.
+Programs make pairs: `(x: [< #A | #B]) => (x, x)`. OPEN: `duplicate_type`,
+`Checker::copy` and a template's instance do not merge a pair over a GENERIC
+row variable (subst.ml:183-189, ctype.ml:803-812).
+
+*Freeness* costs one load of `Extras::univars` when the unit has no universal
+variable. Otherwise the first question of a call runs `mark_holders` over the
+whole type, once. That is a second walk, and it is needed: whether a node is
+copied or forgotten is decided before its children are seen and depends on all
+that is below them, through sharing and cycles. `mark_holders` is R3q's walk,
+generalized: it answers for a type with free universal variables and for a
+variable several binders bind.
+
+**Cost.** One step a node copied, one a variable made, one or two a field.
+Freeness: one step a node and one edge (8 bytes) a slot, then one step a node
+for each CLASS of variables free below it: linear unless variables of many
+binders are free far above them, at most nodes times classes, as OCaml's sets.
+`contains_variant_either`: at most two steps a node and one a field; a chain of
+rows is read once however many rows lead into it. No table is hashed and nothing
+is allocated a node. Steps at 1,000 and at 10,000
+(`the_operations_are_linear_at_ten_thousand`):
+
+| Shape | copy | `correct_levels` | the question |
+|---|---:|---:|---:|
+| deep, n tuples | 1,001 / 10,001 | 2,002 / 20,002 | 1,001 / 10,001 |
+| wide, n nodes | 1,001 / 10,001 | 2,002 / 20,002 | 1,001 / 10,001 |
+| one node with n parents | 1,002 / 10,002 | 2,004 / 20,004 | 1,002 / 10,002 |
+| a row of n tags | 1,004 / 10,004 | 1,008 / 10,008 | 3 / 3 |
+| n polymorphic types inside each other | 3,001 / 30,001 | 8,002 / 80,002 | 3,001 / 30,001 |
+| the same, not generic | 10,003 / 100,003 | 10,002 / 100,002 | 3,001 / 30,001 |
+| an open object of n fields | 4,003 / 40,003 | 8,008 / 80,008 | 2,003 / 20,003 |
+| a chain of n rows | 3,001 / 30,001 | 3,006 / 30,006 | 2,003 / 20,003 |
+| n rows into one chain of n rows | - | - | 5,003 / 50,003 |
+
+`Checker::copy`, `copy_in` and `instance` have the bodies they had, and
+`the_plain_copies_take_the_steps_they_took` holds seven shapes to the counts
+read on the commit before this section. The figures of 8.7 were NOT measured
+again: they need an optimized build under a counter of instructions. What
+changed on a path of 8.7 is nothing; on a copy with a row, one compare a field
+that shares references (`keep`), and `dup_cell` is two functions.
+
+**`correct_levels`** is `Subst.type_expr Subst.identity` (675), which the kernel
+has as `duplicate_type` (R3i). That body took a type without generic nodes; it
+now takes any (its doc comment names the three places).
+
+**The judge.** `generated_schemes_agree_with_todays_checker`: 17,000 generated
+cases of four plans, equal up to renaming with the sharing of nodes, cells and
+references, and levels. All agree but one seed, where a UNIFICATION of the
+case differs and today's checker departs from OCaml (`OLD_DIFFERS`). How often
+each arm was taken:
+
+| Arm | Times |
+|---|---:|
+| a generic node copied | 47,488 |
+| a node forgotten | 15,185 |
+| a node kept for a free universal variable | 1,244 |
+| a new row variable for one that is not generic | 3,317 |
+| a second variant over one row variable | 290 |
+| a row opened | 5,499 |
+| not opened: open | 627 |
+| not opened: fixed | 610 |
+| not opened: a free universal variable | 521 |
+| not opened: no `Reither` field | 624 |
+| a field's cell shared | 3,436 |
+| a field's cell duplicated | 212 |
+| a copy joined to a set | 255 |
+
+**Where today's checker departed** from OCaml (`ctype::instance_partial`). This
+section's oracle found two arms, the fix a third; all are corrected in
+`src/types`, and the oracle takes the function as it is.
+
+1. A row that is not opened kept its row variable; OCaml makes a new one. This
+   was UNSOUND, not only a printed type: two matches on one value could give one
+   tag's argument two types, and a program that adds 1 to a string was accepted
+   (`super_errors`, `partial_copy_row_variable.res`).
+2. A node that is not generic and holds a free universal variable was shared;
+   OCaml copies it (764). No program was found that shows it.
+3. A row over a constructor was made fixed after the test that opens a row
+   (825-830). No program was found that shows it.
+
+It takes no environment still, so nothing joins a set: no program shows it, for
+the reason under "The join".
+
+`subst_identity_copy` shares `Tnil` where OCaml copies it (decision 77).
+
+**Found beside it**, both in code this section did not change:
+
+- *The plain copy drops the name of a row variable.* OCaml's row variable is
+  `newty more.desc` (826), which keeps `Some "r"`, where every other variable
+  loses its name. `let g = (x: [< #A | #B] as 'r, y: 'r) => (x, y)` has type
+  `(([< #A | #B] as 'r), 'r) => ('r, 'r)`; the kernel's instance has no `'r`.
+  This copy keeps it. `Graph::instance`, `Graph::copy`: owner R6b, the first
+  slice with a row in a scheme.
+- *Today's shortcut for two nullary constructors of one path* accepted a member
+  of a set above the other's level, where OCaml's `update_level` (2256) refuses
+  it. Corrected (`gadt_instance_same_path_ambiguous.res`).
+
+**Programs for R5b.** `partial_tests::PROGRAMS`: eleven programs with OCaml's
+verdict and type, each with what the compiler says when its arm is broken. They
+cannot run through the new checker yet; until R5b they are held to today's.
+
+**Wrong bodies tried**, each on the whole of `partial_tests`:
+
+| Wrong body | Tests that fail |
+|---|---|
+| sharing kept between two uses of a node that is not generic | uses, generated |
+| the node itself kept | object, free, uses, generated, calls |
+| opened when fixed | rows |
+| opened without a `Reither` field | rows, generated |
+| opened over a free universal variable | rows, generated |
+| the name kept on an opened row | rows, generated |
+| a node over a free universal variable forgotten | free, generated, steps, calls |
+| a polymorphic type's own variable taken as free | free, generated, steps, calls |
+| the object's fields by the plain copy, which shares | object, generated |
+| the copy of a member not joined | generated, join |
+| the answers about universal variables kept between two calls | calls |
+| the copies kept between two calls | generated, calls |
+| second variant copied again | generated, second variant |
+| new row variable at the current level | generated, row variable |
+| the source's row variable kept | generated, row variable |
+| references not shared | generated, row variable |
+| cell shared by an open row's copy | object, generated |
+| the question: the first row of a chain says whether it is fixed | question |
+| `correct_levels`: a generic variable copied | generated |
+
+The tests by these names: *rows* `a_row_is_opened_when_each_condition_holds`,
+*uses* `each_use_of_a_node_that_is_not_generic_is_a_variable`, *free*
+`a_node_is_kept_for_a_universal_variable_free_below_it`, *object*
+`a_field_of_an_object_is_forgotten_like_any_other_node`, *calls*
+`two_calls_share_no_mark`, *join* `the_copy_of_a_member_joins_its_set`,
+*steps* `the_operations_are_linear_at_ten_thousand`, *generated*
+`generated_schemes_agree_with_todays_checker`, *second variant*
+`two_variants_over_one_row_variable_have_one_copy`, *row variable*
+`the_row_variable_and_the_references_of_a_copied_row`, *question*
+`the_question_reads_the_whole_row`.
+
+No generated case has a row that is fixed and holds no free universal
+variable, so *opened when fixed* rests on the test by hand.
 
 ## 9. R4 as designed
 
@@ -11754,7 +11968,7 @@ another session changes one count of one line, as today
 | `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `ForeignConstraint` | a type of another unit with a parameter that is no variable, or two that are one | R5a-8 |
-| `MissingType` | a type of another unit whose manifest names a type that is not there | stays (10.18, F9) |
+| `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
@@ -11887,7 +12101,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints` (which has to refuse also what OCaml refuses at step 14 because an argument is no instance of a parameter, with the text of `Parameters_differ`: 10.16, decision 46), and a declaration without `PLAIN_PARAMS` from source (decision 5). It takes the decline `TiedRecursion` away: which verdict does a group get that gives a member to an earlier abbreviation with tied parameters, when OCaml's depends on the order of the arguments (10.16, decision 49)? | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
 | R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
-| R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
+| R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons (then `REPORTED_ONLY` in `scripts/tc_coverage.py` is empty) | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
 
 R5a-3 needs R5a-2a only: a declaration's annotations name types of
 its own unit until R5a-2b. R5a-4 and R5a-5 can be built side by side after R5a-3 (different
@@ -13852,9 +14066,21 @@ was written with.
 Each is `Stop::Error`, with the kind, the component and `lid.loc` in
 `AnnotState::unbound` for the slice that writes the text.
 
-A MANIFEST that names something missing is accepted by OCaml, which then
-does not expand it. A row here cannot hold a path without a declaration, so
-it declines (`MissingType`). No file of the corpora has one.
+A MANIFEST that names something missing is accepted by OCaml. With `type t =
+int` in `Gone`, `type viaGone = Gone.t` in `Dep`, both compiled and the
+interface of `Gone` then removed:
+
+| Program | OCaml |
+|---|---|
+| `type a = (Dep.viaGone, int)` | accepted |
+| `external v: Dep.viaGone = "v"`, `let g: Dep.viaGone = v` | accepted |
+| the same `v`, `let g: int = v` | refused: "This has type: Dep.viaGone (defined as Gone.t)", "But it's expected to have type: int" |
+
+So the type expands to `Gone.t`, and that one is a type nothing is known of. A
+row here cannot hold a path without a declaration, so the unit declines
+(`MissingType`). No file of the corpora has one. That is allowed only while
+today's checker can take the unit: R6d builds the row of a type without a
+declaration.
 
 **F10. The checks of a recursive group (10.16) know its expansion.** They
 read of an earlier abbreviation which parameters its full expansion keeps and
@@ -13961,4 +14187,4 @@ are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
 (F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
 variant, an object or a package, the only ones the corpora have being
 polymorphic variants, 15 declarations; types through a module type or a
-functor. R6d: `AliasedLocalType`.
+functor. R6d: `AliasedLocalType`, and `MissingType` with the answers of F9.

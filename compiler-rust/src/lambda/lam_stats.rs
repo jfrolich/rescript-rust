@@ -30,6 +30,10 @@ pub enum IdKind {
     OptionalBlock(Lam, BoxedNullable),
     /// An immutable block with these elements.
     ImmutableBlock(Vec<Element>),
+    /// The construction of a record of which the block holds only some
+    /// fields (`RecordTag::logical_field_count`). A field is found by its
+    /// name: its position is that in the record type, not in the block.
+    SparseRecord(Lam),
     /// A mutable block with these elements.
     MutableBlock(Vec<Element>),
     /// A constant.
