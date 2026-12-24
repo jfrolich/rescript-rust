@@ -112,6 +112,9 @@ impl Unit for Names {
     fn is_cons(&self, _: u32) -> bool {
         false
     }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
+    }
 }
 
 fn v(index: u32) -> T {
@@ -322,27 +325,16 @@ fn variables<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<u32> {
     found
 }
 
-/// `v9 = value;`. `None` for `x === null || y === undefined` of two targets
-/// that are no names, which the seal refuses: whether they are one is owed.
-fn sealed_text<'a>(b: &mut Builder<'a>, value: J<'a>) -> Option<String> {
+/// `v9 = value;`.
+fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let (mark, name) = (b.stage_mark(), b.reference(9, 0));
     let assignment = b.bin(BinOp::Eq, name, value);
     let statement = b.exp(assignment);
     b.stage(statement);
     let list = b.list(mark);
-    let list = match b.seal(list, &Names::new()) {
-        Ok(list) => list,
-        Err(reason) => {
-            assert_eq!(reason.0, "nullish comparison target equality");
-            return Option::None;
-        }
-    };
+    let list = b.seal(list, &Names::new()).unwrap();
     let body = b.statements_of(list);
-    Option::Some(print_program(b, body, 100))
-}
-
-fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
-    sealed_text(b, value).expect("a text")
+    print_program(b, body, 100)
 }
 
 fn legacy_text(a: &JsArena, value: Expr) -> String {
@@ -402,11 +394,6 @@ fn substituted<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
     b.held(node.unbox().expression)
 }
 
-thread_local! {
-    /// The results of this test the seal refused.
-    static REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 type Old<'f> = &'f dyn Fn(&mut JsArena, &[Expr]) -> Expr;
 type New<'f> = &'f dyn for<'a> Fn(&mut Builder<'a>, Vec<J<'a>>, &mut Pool) -> J<'a>;
 
@@ -446,10 +433,7 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
         before.sort_unstable();
         after.sort_unstable();
         assert_eq!(before, after, "{operands:?}: the references kept and given back are all");
-        match sealed_text(&mut b, result) {
-            Option::Some(text) => assert_eq!(text, wanted, "{operands:?}, substitution {substitution}"),
-            Option::None => REFUSED.with(|refused| refused.set(refused.get() + 1)),
-        }
+        assert_eq!(text(&mut b, result), wanted, "{operands:?}, substitution {substitution}");
     }
     wanted
 }
@@ -710,9 +694,6 @@ fn generated_operands_agree_with_the_rules_in_use() {
         decided[4] += usize::from(not_oracle(&x) != plain(&not(x)));
     }
     assert!(decided.iter().all(|count| *count > 100), "{decided:?}");
-    // Of the 15,000 results.
-    let refused = REFUSED.with(std::cell::Cell::get);
-    assert!(refused < 150, "{refused}");
 }
 
 fn plain(t: &T) -> String {

@@ -1,0 +1,1 @@
+- A `switch` whose cases name one GADT constructor below a polymorphic variant tag, as in `#K(Int)`, warns about the constructors it leaves out and throws `Match_failure` for them, unless the type of the value rules them out.
