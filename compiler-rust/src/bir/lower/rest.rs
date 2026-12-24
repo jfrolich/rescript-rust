@@ -296,9 +296,11 @@ impl<B: JsStmt> Materialize<'_, B> {
 }
 
 /// The rest `statement` declares or returns, and its source when that is a
-/// variable. The pass takes a source as it stands before the rests above it
-/// rewrite it; one that a replaced read turned into a field's variable would
-/// capture nothing either, as no read is of such a variable. O(1).
+/// variable. Whether it is asked before or after the reads in `statement` are
+/// replaced makes no difference: a source that became a field's variable
+/// would capture its members, but no member of such a variable is looked up.
+/// `s.a.b` is visited from the outside in, once, and its object is a read and
+/// not a variable then. O(1).
 fn rest_of<B: JsStmt>(js: &B, a: &Pools, statement: &B::S) -> Option<(JsId, Option<VarId>)> {
     if !matches!(js.stmt_kind(a, statement), Kind::Declare | Kind::Return) {
         return None;

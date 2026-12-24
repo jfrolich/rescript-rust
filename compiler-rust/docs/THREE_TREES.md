@@ -8167,8 +8167,9 @@ end of its list, and below every statement on the way, each of its fields is
 lookup. A later rest of the same source covers the entry and the end of its
 list gives it back, so a read belongs to the last rest before it whose list it
 stands in, as in the pass. A source that a rest above it turned into a variable
-(`{...s.a} without b` prints as `{...a} without b`) captures nothing: no read
-is of that variable. The declaration made of a returned rest captures nothing:
+(`{...s.a} without b` prints as `{...a} without b`) captures nothing: a later
+`s.a.b` is looked up from the outside in, so its object is a read and no variable
+then, and it prints as `a.b`. The declaration made of a returned rest captures nothing:
 the pass rewrites the `return` alone (js_pass_record_rest.ml:103-118), and
 statements can stand after one, where the splice decided the test of a guard.
 The walk offers that declaration again as final (`Mode::Off`), and that is what
