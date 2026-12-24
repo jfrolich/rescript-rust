@@ -342,7 +342,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         let this = (info.is_method && self.names.method_this_used(f)).then(|| self.names.variable(&parameters[0]));
         let header = self.facts.function(this);
         let parameters = parameters.iter().map(|id| self.names.variable(id));
-        self.b.function(header, parameters, form, directive, body)
+        Ok(self.b.function(header, parameters, form, directive, body))
     }
 
     /// The statements of `block`. One step per statement beside what is in it.

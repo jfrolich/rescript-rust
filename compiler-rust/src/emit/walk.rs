@@ -65,31 +65,28 @@ pub(super) enum FunctionForm {
     Method,
     ArrowEmpty,
 }
-pub(super) fn function_form(a: &JsArena, f: FunId, top: bool) -> Result<FunctionForm, Unsupported> {
+pub(super) fn function_form(a: &JsArena, f: FunId, top: bool) -> FunctionForm {
     if let Some(target) = eta_target(a, f) {
-        return Ok(FunctionForm::Eta(target));
+        return FunctionForm::Eta(target);
     }
     let f = a.fun(f);
-    if f.is_method && a.ident_slice(f.params).is_empty() {
-        return Err(Unsupported("method without this parameter"));
-    }
     if top {
-        return Ok(FunctionForm::Declaration);
+        return FunctionForm::Declaration;
     }
     if f.is_method {
-        return Ok(FunctionForm::Method);
+        return FunctionForm::Method;
     }
     if let [stmt] = a.stmts(f.body) {
         match a.sk(*stmt) {
             // Without its directive, if it has one (js_dump.ml:468).
-            StmtKind::Return(e) if undefined(a, e) => return Ok(FunctionForm::ArrowEmpty),
+            StmtKind::Return(e) if undefined(a, e) => return FunctionForm::ArrowEmpty,
             StmtKind::Return(e) | StmtKind::Exp(e) if f.directive.is_none() => {
-                return Ok(FunctionForm::ArrowExpression(e));
+                return FunctionForm::ArrowExpression(e);
             }
             _ => {}
         }
     }
-    Ok(FunctionForm::ArrowBlock)
+    FunctionForm::ArrowBlock
 }
 pub(super) fn undefined(a: &JsArena, e: Expr) -> bool {
     matches!(a.ek(e), ExprKind::Undefined { .. })
