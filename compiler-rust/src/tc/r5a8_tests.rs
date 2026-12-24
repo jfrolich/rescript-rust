@@ -1,4 +1,4 @@
-//! Tests of slice R5a-8 (CHECKER_REWRITE 10.19): constraints on type
+//! Tests of slice R5a-8 (CHECKER_REWRITE 10.21): constraints on type
 //! parameters. The fixed programs carry the answers of an OCaml built from
 //! `compiler/`: its verdict and, for an error, the text at its location and
 //! the types it names.
@@ -557,7 +557,6 @@ fn generated_constraints_agree_with_todays_checker() {
             tied: 3,
             shared: 1,
             spelled: 6,
-            not_built: 0,
             declined: 0,
             mutual: 54,
             mutual_accepted: 18
@@ -657,7 +656,7 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        128,
+        129,
     );
     linear(
         "n later declarations",
@@ -672,7 +671,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        73,
+        75,
     );
     // The walk for the error of a refused group.
     linear(
@@ -685,7 +684,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        108,
+        109,
     );
     linear(
         "an irregular group whose expansions double",
@@ -697,7 +696,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        153,
+        154,
     );
     const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
     linear(
@@ -737,7 +736,7 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        204,
+        205,
     );
     linear(
         "n variables below a parameter",

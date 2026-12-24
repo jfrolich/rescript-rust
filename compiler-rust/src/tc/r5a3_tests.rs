@@ -15,7 +15,7 @@ use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
 use super::scope::{Key, WarningKind};
 use super::steps;
-use super::walk::typetexp::{Annot, TypeVars};
+use super::walk::typetexp::TypeVars;
 use super::{Declined, Stop};
 use crate::parser::ast::StructureItemDesc;
 use crate::parser::{Parser, module};
@@ -84,7 +84,6 @@ fn generated_groups_agree_with_todays_checker() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            not_built: 0,
             declined: 0,
             mutual: 129,
             mutual_accepted: 87,
@@ -778,21 +777,7 @@ fn a_stub_expands_to_its_variable() {
     with_group(
         "type rec a<'p, 'q> = array<b> and b and c = int",
         |arena, group| {
-            let NewSide {
-                c,
-                scopes,
-                decls,
-                st,
-                units,
-                own_paths: _,
-            } = &mut side;
-            let mut annot = Annot {
-                c,
-                scopes,
-                arena,
-                st,
-                units,
-            };
+            let (decls, mut annot) = side.parts(arena);
             decls.enter(&mut annot, true, group).unwrap();
             assert!(annot.c.types.open_group);
             assert_eq!(annot.c.g.level, 2);
@@ -839,21 +824,7 @@ fn a_stub_expands_to_its_variable() {
     let mut side = NewSide::new();
     side.scopes.enter();
     with_group("type a = int and b = string", |arena, group| {
-        let NewSide {
-            c,
-            scopes,
-            decls,
-            st,
-            units,
-            own_paths: _,
-        } = &mut side;
-        let mut annot = Annot {
-            c,
-            scopes,
-            arena,
-            st,
-            units,
-        };
+        let (decls, mut annot) = side.parts(arena);
         let bound = annot.scopes.log.len();
         decls.enter(&mut annot, false, group).unwrap();
         assert!(!annot.c.types.open_group);
@@ -924,8 +895,7 @@ fn unused_types_are_reported_as_ocaml_does() {
             })
             .collect();
         assert_eq!(reported, expected, "{text}");
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         // Today's checker, in a module whose types nothing exports.
         let source = format!(
             "module M: {{\n  let x: int\n}} = {{\n{}\nlet x = 1\n}}\n",
@@ -1277,18 +1247,14 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             // An item of a later slice may stop with its level raised.
             worker.c.g.begin_def();
             worker.c.types.open_group = true;
-            worker
-                .decls
-                .reset(&mut worker.c, &mut worker.scopes, &mut worker.st);
+            worker.reset();
             assert_eq!(state(&worker), start, "{text}");
             let found = fresh(&mut worker);
             assert_eq!(found.0, expected.0, "{text}");
             for (found, expected) in found.1.iter().zip(&expected.1) {
                 assert_eq!(found, expected, "{text}");
             }
-            worker
-                .decls
-                .reset(&mut worker.c, &mut worker.scopes, &mut worker.st);
+            worker.reset();
         }
         // Only a mode that keeps no trace sets the flag.
         assert_eq!(unexplained > 0, mode == Mode::Success, "{mode:?}");
@@ -1334,10 +1300,11 @@ fn a_swallowed_clash_leaves_no_trace() {
     });
     let b = side.c.g.lists.len() as u32;
     side.c.g.lists.extend([Ty(NONE), string]);
-    let node = side.c.g.push(Node {
+    let worker = &mut side.worker;
+    let node = worker.c.g.push(Node {
         head: CONSTR | 1 << 8,
         level: 1,
-        a: side.decls.group,
+        a: worker.decls.group,
         b,
     });
     side.c.trace.clear();
@@ -1549,34 +1516,8 @@ pub(super) fn linear(
             .unwrap()
             .join()
             .unwrap();
-        side.scopes.enter();
         steps::scope(|| {
-            let mut result = Ok(());
-            for item in &structure {
-                let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
-                    panic!("a type declaration")
-                };
-                let recursive = types.0 == crate::parser::ast::RecFlag::Recursive;
-                let NewSide {
-                    c,
-                    scopes,
-                    decls,
-                    st,
-                    units,
-                    own_paths: _,
-                } = &mut side;
-                let mut annot = Annot {
-                    c,
-                    scopes,
-                    arena: &arena,
-                    st,
-                    units,
-                };
-                result = decls.check_group(&mut annot, recursive, &types.1);
-                if result.is_err() {
-                    break;
-                }
-            }
+            let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
             assert_eq!(result.is_ok(), accepted, "{shape}: {result:?}");
         })
     };

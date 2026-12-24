@@ -16,7 +16,7 @@ use super::unify::Checker;
 use super::Stop;
 use crate::fast_hash::AHashMap;
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{Attribute, Payload, TypeDeclaration, Variance};
+use crate::parser::ast::{Attribute, TypeDeclaration, Variance};
 
 /// The bits of a variance besides `MAY_POS` and `MAY_NEG`
 /// (`Variance.single`, compiler/ml/types.ml:104-111).
@@ -409,12 +409,13 @@ pub fn of_parameter(v: u8, stated: Stated) -> u8 {
     v
 }
 
-/// Whether the attributes of a declaration are one `@immediate`, which has
-/// no payload (`Builtin_attributes.immediate` reads the name only, and the
-/// row keeps no more). O(1).
+/// `Builtin_attributes.immediate` (compiler/ml/builtin_attributes.ml:178-181):
+/// an attribute has the name, whatever its payload. One comparison an
+/// attribute.
 pub(super) fn is_immediate(arena: &ParseArena, attributes: &[Attribute]) -> bool {
-    matches!(attributes, [(name, Payload::PStr(items))]
-        if items.is_empty() && arena.get_string(name.txt) == "immediate")
+    attributes
+        .iter()
+        .any(|(name, _)| arena.get_string(name.txt) == "immediate")
 }
 
 /// `is_hash` (compiler/ml/typedecl.ml:1360-1362). O(1).

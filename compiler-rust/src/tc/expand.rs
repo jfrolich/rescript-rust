@@ -1645,7 +1645,7 @@ impl Checker {
     /// An argument that has to be expanded for a row, and is itself a use of
     /// such a type, waits on a stack of its own: uses nested n deep need no
     /// machine stack. No row of a declaration that is accepted needs the
-    /// expansion it belongs to (CHECKER_REWRITE 10.19), so it ends.
+    /// expansion it belongs to (CHECKER_REWRITE 10.21), so it ends.
     ///
     /// A use whose argument has another structure is no instance: its
     /// arguments are unified as `subst` does it, which binds a variable or is

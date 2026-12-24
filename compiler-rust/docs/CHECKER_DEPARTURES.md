@@ -29924,7 +29924,7 @@ errors of today's checker, which refuses what OCaml accepts.
 ### Accepted here and not by OCaml, and the other way round
 
 The new checker's own departures in recursive groups, from the units put to
-OCaml while R5a-8 was built (CHECKER_REWRITE 10.19, decision 62). With
+OCaml while R5a-8 was built (CHECKER_REWRITE 10.21, decision 74). With
 
 ```rescript
 type g<'a> = int

@@ -222,9 +222,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.js.push(right);
         self.runtime_call("Primitive_object", member, mark)
     }
-    /// O(1): copy a literal leaf using existing payload handles, preserving cold
+    /// O(1): copy a leaf using existing payload handles, preserving cold
     /// decoration. No generic subtree copier, hash table or variable-use repair.
-    fn primitive_literal_copy(&mut self, node: B::Ref<'_>) -> B::E {
+    pub(super) fn primitive_leaf_copy(&mut self, node: B::Ref<'_>) -> B::E {
         let mut copy = self.js.copy_leaf(&mut self.arena, node);
         self.js.copy_cold(&mut self.arena, node, &mut copy);
         copy
@@ -255,8 +255,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             _ => unreachable!("comparison type"),
         };
         if literals {
-            let l = self.primitive_literal_copy(B::of(&left));
-            let r = self.primitive_literal_copy(B::of(&right));
+            let l = self.primitive_leaf_copy(B::of(&left));
+            let r = self.primitive_leaf_copy(B::of(&right));
             let op = comparison_op(
                 if max { Comparison::Gt } else { Comparison::Lt },
                 kind != "bigint",

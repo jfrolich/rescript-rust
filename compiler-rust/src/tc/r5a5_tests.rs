@@ -41,7 +41,6 @@ fn generated_variants_agree_with_todays_checker() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            not_built: 0,
             declined: 20,
             mutual: 23,
             mutual_accepted: 6,
@@ -72,7 +71,6 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            not_built: 0,
             declined: 11,
             mutual: 489,
             mutual_accepted: 160,
@@ -105,8 +103,7 @@ fn the_generator_draws_constructors_met_twice() {
                 .warnings
                 .iter()
                 .any(|row| row.second & super::decl::LABEL_WARNING == 0);
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         if inside {
             assert_ne!(
                 std::mem::discriminant(&side.judge(&text)),
@@ -304,10 +301,10 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @as(\"b\") B", VariantRuntime),
         ("A | @as(1) B(int)", VariantRuntime),
         ("A | @tag(\"b\") B(int)", VariantRuntime),
-        ("A | @deprecated B", VariantRuntime),
+        ("A | @as([1]) B", VariantRuntime),
         ("A | @unboxed B(int)", Unboxed),
         ("A | @foo @unboxed B(int)", Unboxed),
-        ("A | @foo B(int)", VariantRuntime),
+        ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
         ("private A | B", PrivateType),
@@ -367,8 +364,7 @@ fn an_arity_of_more_than_sixteen_bits_is_not_built() {
     let row = side.decls.row_of(side.decls.group);
     let member = side.decls.members[row.members as usize];
     assert_eq!(member.types().len(), 65_535);
-    side.decls
-        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    side.reset();
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
     for text in [constructor(65_536), declaration] {
         assert!(side.judge(&text) == Verdict::Declined(Declined::Arity));
@@ -513,7 +509,8 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
         let members = members.map(|at| {
             let member = side.decls.members[at];
             let mut copies = Vec::new();
-            let types = &side.decls.types[member.types()];
+            let types = side.decls.types[member.types()].to_vec();
+                let types = &types[..];
             let result = side
                 .c
                 .instance_constructor(types, member.result, &mut copies);
@@ -554,8 +551,7 @@ fn predefined_constructors_agree_with_todays_checker() {
     );
     let mut side = NewSide::new();
     assert_eq!(new_constructors(&mut side), today);
-    side.decls
-        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    side.reset();
     let unit = "type rec t<'a> = None | Some('a, t<'a>) and r = {x: t<int>, y: r}";
     assert!(matches!(side.judge(unit), Verdict::Accepted(_)));
     assert_eq!(new_constructors(&mut side), today);

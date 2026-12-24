@@ -1,6 +1,6 @@
 //! The checks of a generalized group of type declarations that read its
 //! types and write none (steps 12 to 15 of CHECKER_REWRITE 10.3; 10.16,
-//! 10.19): no abbreviation is its own expansion, an abbreviation that names
+//! 10.21): no abbreviation is its own expansion, an abbreviation that names
 //! itself where that is allowed does so with its own parameters, and every
 //! variable is a parameter. (R5a-6, R5a-8)
 //!
@@ -1059,7 +1059,7 @@ impl Decls {
     /// Steps 12 to 15 for the group just installed (compiler/ml/typedecl.ml:
     /// 1601-1625): `Stop::Error` for `Recursive_abbrev`, `Cycle_in_def`,
     /// `Parameters_differ` and `Unbound_type_var`. CHECKER_REWRITE 10.16 and
-    /// 10.19 have the rules and why they refuse what OCaml's walks refuse.
+    /// 10.21 have the rules and why they refuse what OCaml's walks refuse.
     ///
     /// Cost: 2 steps a node of each declaration ([`Decls::visit`]), those of
     /// [`Decls::new_parts`], and of [`Decls::walk`] for every manifest; and
@@ -1750,7 +1750,7 @@ impl Decls {
     /// Of `type rec t<'a> = int constraint 'a = t<'x>` a use `t<int>` has the
     /// argument `t<'x>` with a new `'x`, since both are `int`. No expansion
     /// reads it, and OCaml leaves a type that holds itself there, without a
-    /// variable (CHECKER_REWRITE 10.19, decision 62): such an argument is not
+    /// variable (CHECKER_REWRITE 10.21, decision 74): such an argument is not
     /// asked for a parameter. One where the parameter is a variable is.
     /// O(arguments).
     fn push_arguments(&mut self, c: &mut Checker, node: Node, index: u32, member: bool) {

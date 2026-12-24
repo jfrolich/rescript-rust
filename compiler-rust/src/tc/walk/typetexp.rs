@@ -20,6 +20,7 @@ use super::super::scope::{
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
+use super::super::unit::changes_warnings_any;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -412,8 +413,8 @@ impl Annot<'_> {
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
     /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path
     /// [`Annot::find_type`] cannot follow or whose type it cannot enter, an
-    /// object, a polymorphic variant, a package, an extension, and a node or
-    /// a parameter with an attribute (`TypeAttribute`).
+    /// object, a polymorphic variant, a package, an extension, and a node whose
+    /// attribute changes the warnings (`WarningAttribute`).
     ///
     /// On `Err` the two stacks are emptied, the graph's level is put back
     /// to what it was at entry (a binder raised it) and the universal
@@ -540,7 +541,7 @@ impl Annot<'_> {
                     .map_err(Stop::Declined)?;
                 Ok((found.item.0, type_index))
             }
-            _ => Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         }
     }
 
@@ -620,9 +621,8 @@ impl Annot<'_> {
     /// which is `unify_var`, 2767).
     ///
     /// The declared parameters are the `arity` nodes of
-    /// [`AnnotState::declared`] for `type_index`
-    /// on, generic; a type index without an entry is
-    /// `Declined::NotBuilt`. `args` is where the translated arguments
+    /// [`AnnotState::declared`] for `type_index` on, generic: every row
+    /// without `PLAIN_PARAMS` has them. `args` is where the translated arguments
     /// start in [`AnnotState::values`], `node` the constructor node,
     /// which the caller has made (nothing can tell that it is made
     /// before the unifications: CHECKER_REWRITE 10.2, decision 12). The
@@ -642,10 +642,11 @@ impl Annot<'_> {
     /// the unifications. No allocation beyond the growth of the pools.
     /// (R5a-2, R5a-8)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
-        let start = match self.st.declared.of.get(type_index as usize) {
-            Some(&start) if start != NONE => start,
-            _ => return Err(Stop::Declined(Declined::NotBuilt)),
-        };
+        let start = self.st.declared.of[type_index as usize];
+        debug_assert!(
+            start != NONE,
+            "a type without PLAIN_PARAMS has its parameters"
+        );
         let arity = u32::from(self.c.types.info(type_index).arity);
         let mark = self.st.values.len();
         let fits = self.fits(type_index, arity, args);
@@ -831,7 +832,8 @@ impl Annot<'_> {
     ///   `validate_name`.
     ///
     /// The parser writes nothing else there (264, `assert false`). A
-    /// parameter with an attribute declines (`TypeAttribute`). The names a
+    /// parameter whose attribute changes the warnings declines
+    /// (`WarningAttribute`, 266-270). The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
     pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {
@@ -839,8 +841,8 @@ impl Annot<'_> {
         super::super::steps::tick();
         let arena = self.arena;
         let core = arena.get_core_type(node);
-        if !core.ptyp_attributes.is_empty() {
-            return Err(Stop::Declined(Declined::TypeAttribute));
+        if changes_warnings_any(arena, &core.ptyp_attributes) {
+            return Err(Stop::Declined(Declined::WarningAttribute));
         }
         let global = self.st.vars.global_level;
         let ty = match &core.ptyp_desc {
@@ -861,7 +863,7 @@ impl Annot<'_> {
                 self.add_declared(name, ty, core.ptyp_loc.0);
                 ty
             }
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         };
         self.set_row(node, CoreTypeRow { ty, resolved: NONE });
         Ok(ty)
@@ -916,12 +918,10 @@ impl Annot<'_> {
     }
 }
 
-/// What the helpers of [`Annot::transl_type`] answer for a frame whose
-/// node is not a tuple, a constructor or an arrow, and for a
-/// constructor's row whose `Resolved` is not a binder. `Annot::enter`
-/// pushes no such frame and writes no such row, so no program reaches
-/// it; the helpers stay total without a panic.
-const NOT_A_FRAME: Stop = Stop::Declined(Declined::NotBuilt);
+/// Why the helpers of [`Annot::transl_type`] meet no other node: `Annot::enter`
+/// pushes a frame for a tuple, a constructor, an arrow, an alias and a binder
+/// only, and a name in the type namespace is a type.
+const NOT_A_FRAME: &str = "a node without a frame";
 
 /// `validate_name` (compiler/ml/typetexp.ml:224-231): the name field of a
 /// new variable written `text`, whose [`Name`] is `name`: the name when its
@@ -1026,7 +1026,7 @@ impl Annot<'_> {
     /// [`AnnotState::values`]; a tuple, an arrow or a constructor gets
     /// its row (a constructor's with its `Resolved`, found here before
     /// any argument) and a frame. Every other description, and a node
-    /// with an attribute, declines here, before its children. O(1) plus,
+    /// whose attribute changes the warnings, declines here, before its children. O(1) plus,
     /// for a variable, one [`StrNames::name`] and one
     /// [`TypeVars::used`] (and `Checker::copy` of a generic node), for a
     /// constructor one [`StrNames::name`] and [`Annot::find_type`] (3
@@ -1037,9 +1037,9 @@ impl Annot<'_> {
         let arena = self.arena;
         let core = arena.get_core_type(node);
         // `Builtin_attributes.warning_scope` (typetexp.ml:281-282) is not
-        // built: CHECKER_REWRITE 10.4.
-        if !core.ptyp_attributes.is_empty() {
-            return Err(Stop::Declined(Declined::TypeAttribute));
+        // built: CHECKER_REWRITE 10.4. It is all that reads an attribute here.
+        if changes_warnings_any(arena, &core.ptyp_attributes) {
+            return Err(Stop::Declined(Declined::WarningAttribute));
         }
         let leaf = match &core.ptyp_desc {
             // typetexp.ml:296-303.
@@ -1173,9 +1173,8 @@ impl Annot<'_> {
     /// constructor's arguments in order with the one `_` of a type of two
     /// or more parameters given once per parameter (360-365), an arrow's
     /// parameters in order and then its result (321-352). A fixed
-    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) and a
-    /// parameter with an attribute declines (`TypeAttribute`), both when
-    /// the walk reaches them. O(1): for an arrow one read of the arena's
+    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) when the
+    /// walk reaches it; a parameter's own attributes are not read (326-332). O(1): for an arrow one read of the arena's
     /// table of grouped arrows; for a repeated `_` one `TypeInfo` load.
     fn child(&self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
         let arena = self.arena;
@@ -1201,15 +1200,12 @@ impl Annot<'_> {
                         if param.fixed.is_some() {
                             return Err(Stop::Error);
                         }
-                        if !param.attrs.is_empty() {
-                            return Err(Stop::Declined(Declined::TypeAttribute));
-                        }
                         Some(param.typ)
                     }
                     None => (next == params.len()).then_some(*ret),
                 }
             }
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         })
     }
 
@@ -1345,7 +1341,7 @@ impl Annot<'_> {
                 }
             }
             CoreTypeDesc::Ptyp_poly(poly) => self.leave_poly(base, poly.0.len())?,
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         })
     }
 

@@ -1,4 +1,4 @@
-//! Step 18 of a group of type declarations (CHECKER_REWRITE 10.3, 10.19):
+//! Step 18 of a group of type declarations (CHECKER_REWRITE 10.3, 10.21):
 //! every use of a constructor whose declared parameters are not distinct
 //! variables has arguments that are an instance of them
 //! (`check_constraints`, compiler/ml/typedecl.ml:801-893). (R5a-8)

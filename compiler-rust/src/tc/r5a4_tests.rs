@@ -35,7 +35,6 @@ fn generated_records_agree_with_todays_checker() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            not_built: 0,
             declined: 51,
             mutual: 18,
             mutual_accepted: 6,
@@ -66,7 +65,6 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            not_built: 0,
             declined: 33,
             mutual: 467,
             mutual_accepted: 170,
@@ -93,8 +91,7 @@ fn the_generator_draws_every_feature() {
         });
         let _ = side.check(&text);
         let warned = !side.decls.warnings.is_empty();
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         for (count, drawn) in counts.iter_mut().zip([
             accepted && text.contains("mutable "),
             accepted && text.contains("'u0. ") && text.contains("'u0,"),
@@ -411,18 +408,17 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{x: int, y?: int}", RecordAttribute),
+        ("{x: int, y?: int}", OptionalField),
         ("{x: int, @as(\"z\") y: int}", RecordAttribute),
-        ("{x: int, @deprecated y: int}", RecordAttribute),
-        ("{x: int, @deprecated(\"no\") y: int}", RecordAttribute),
-        ("{x: int, /** doc */ y: int}", RecordAttribute),
+        ("{x: int, @as(\"z\") @as(\"w\") y: int}", RecordAttribute),
+        ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{...k, x: int}", RecordSpread),
         ("{x: int, ...k}", RecordSpread),
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: {\"z\": int}}", ObjectType),
-        ("{x: int, y: @deprecated int}", TypeAttribute),
+        ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
             format!("type k = {{x: int}}\ntype t = {body}\n"),
@@ -434,8 +430,8 @@ fn what_is_not_built_declines_under_its_name() {
     for (text, reason) in [
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
-        ("@foo @tag(\"x\") type t = {x: int}", VariantRuntime),
-        ("@foo type t = {x: int}", RecordAttribute),
+        ("@foo @instanceOf(\"X\") type t = {x: int}", RuntimeAnnotation),
+        ("@foo @deprecated type t = {x: int}", DeprecatedType),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
     ] {
@@ -611,6 +607,7 @@ pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
     for (unit, expected) in units {
         // The new checker declines the attribute: the type gets the bit.
         side.check("type old = int").unwrap();
+        side.groups.clear();
         let old = side.scopes.binders.len() as usize - 1;
         side.scopes.binders.used[old] |= DEPRECATED;
         // The rest of the unit is another arena to this test.
@@ -621,8 +618,7 @@ pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
         for table in [&side.decls.first_label, &side.decls.first_constructor] {
             assert!(table.iter().all(|&first| first == NONE), "{unit}");
         }
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         let text = format!("@deprecated type old = int\n{unit}\n");
         let old = old_checker(&Program {
             deps: &[],
@@ -735,7 +731,8 @@ pub(super) fn uses_are_linear(shape: &str, make: impl Fn(usize) -> String, per_m
         let mut vars = Vec::new();
         super::steps::scope(|| {
             for member in &members {
-                let types = &side.decls.types[member.types()];
+                let types = side.decls.types[member.types()].to_vec();
+                let types = &types[..];
                 if row.kind == RECORD {
                     side.c
                         .instance_label(false, types[0], member.result, &mut vars);
