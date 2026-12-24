@@ -1,0 +1,1 @@
+- Drop a declaration that nothing uses when its function stands in the test of an `if`, `while` or `switch`, in the bounds of a `for` loop or in the iterable of a `for...of` loop, as the OCaml compiler does.

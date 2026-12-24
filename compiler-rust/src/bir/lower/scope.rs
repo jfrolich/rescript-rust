@@ -38,7 +38,8 @@ pub(crate) struct VarFacts {
     /// The row of its declaration in the splice's plan, `u32::MAX` without
     /// one.
     pub(crate) declaration: u32,
-    /// `EXPORTED`, `TAIL_CALLED`.
+    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`; from `RECURSIVE_SHIFT` on the row of
+    /// `Scope::recursive` plus one, zero for none.
     pub(crate) state: u32,
 }
 impl VarFacts {
@@ -47,12 +48,33 @@ impl VarFacts {
     pub(crate) const EXPORTED: u32 = 1;
     /// A `return` that ends a list calls it.
     pub(crate) const TAIL_CALLED: u32 = 2;
+    /// A parameter of a spliced function that is given a constant.
+    pub(crate) const CONSTANT: u32 = 4;
+    const RECURSIVE_SHIFT: u32 = 8;
+    /// The row of `Scope::recursive` of a block literal of a recursive
+    /// group. O(1).
+    pub(crate) fn recursive(self) -> Option<usize> {
+        ((self.state >> Self::RECURSIVE_SHIFT) as usize).checked_sub(1)
+    }
 }
 impl Default for VarFacts {
     /// No declaration, no state. Cost: O(1).
     fn default() -> Self {
         Self { declaration: u32::MAX, state: 0 }
     }
+}
+
+/// What a recursive group writes before the end of the declaration of one of
+/// its block literals: the functions and the references made from the start
+/// of that member to the end of the group. The lowering takes the members last
+/// first (`State::recursive_children`), so these are the literal's own and
+/// those of the members that stand before it. 16 bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Recursive {
+    /// Rows of the naming log.
+    pub(crate) rows: (u32, u32),
+    /// Rows of `Scope::sites`.
+    pub(crate) sites: (u32, u32),
 }
 
 /// What the seal's walk decides for one declaration where its list closes:
@@ -100,6 +122,8 @@ pub(crate) struct Scope {
     pub(crate) import_heads: Vec<u32>,
     /// Dense by VarId.
     pub(crate) facts: Vec<VarFacts>,
+    /// One per block literal of a recursive group.
+    pub(crate) recursive: Vec<Recursive>,
     /// One per declaration, in the order the lists close.
     pub(crate) decisions: Vec<Decision>,
     /// Statements read where a list closes, arguments recorded, and
@@ -202,6 +226,52 @@ impl Scope {
         index
     }
 
+    /// `var` is declared by a block literal of a recursive group: a row for
+    /// it, which `recursive_starts` and `recursive_ends` fill. Cost: O(1).
+    pub(crate) fn recursive_block(&mut self, var: VarId) {
+        self.recursive.push(Recursive::default());
+        let row = u32::try_from(self.recursive.len()).ok().filter(|row| *row < 1 << (32 - VarFacts::RECURSIVE_SHIFT)).expect("recursive block capacity");
+        self.facts[var.index()].state |= row << VarFacts::RECURSIVE_SHIFT;
+    }
+    /// The lowering starts the member `var`. Cost: O(1).
+    pub(crate) fn recursive_starts(&mut self, var: VarId) {
+        if let Some(row) = self.facts[var.index()].recursive() {
+            let (rows, sites) = self.made();
+            (self.recursive[row].rows.0, self.recursive[row].sites.0) = (rows, sites);
+        }
+    }
+    /// The members of the group of `var` are lowered. Cost: O(1).
+    pub(crate) fn recursive_ends(&mut self, var: VarId) {
+        if let Some(row) = self.facts[var.index()].recursive() {
+            let (rows, sites) = self.made();
+            (self.recursive[row].rows.1, self.recursive[row].sites.1) = (rows, sites);
+        }
+    }
+    /// The functions and the references made so far. Cost: O(1).
+    fn made(&self) -> (u32, u32) {
+        (self.names.rows.len() as u32, self.sites.len() as u32)
+    }
+
+    /// The reference to `var` recorded at `site` goes with a call that is
+    /// spliced (`ScopeRow::GONE`): it is no use that remains, whenever its
+    /// node is released. Cost: O(1).
+    pub(crate) fn gone(&mut self, var: VarId, site: u32) {
+        let row = &mut self.sites[site as usize].row;
+        if std::mem::replace(row, super::names::ScopeRow::GONE) != super::names::ScopeRow::GONE {
+            let uses = &mut self.uses[var.index()];
+            uses.remaining = uses.remaining.checked_sub(1).expect("an uncounted JS use is gone");
+        }
+    }
+
+    /// Release the reference to `var` recorded at `site`. Cost: O(1).
+    pub(crate) fn released(&mut self, var: VarId, site: u32) {
+        // What `gone` took is given back first: the count cannot pass zero.
+        let gone = self.sites[site as usize].row == super::names::ScopeRow::GONE;
+        self.uses[var.index()].remaining += u32::from(gone);
+        self.occurrence(var, false);
+        self.sites[site as usize].node = NodeId(u32::MAX);
+    }
+
     /// Account for one constructed or released Var occurrence. Cost: O(1).
     /// Normalising away an occurrence changes both the pre-substitution JS
     /// count and the remaining count; merely moving a node changes neither.
@@ -231,6 +301,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Site>(), 12);
         assert_eq!(std::mem::size_of::<VarFacts>(), 8);
         assert_eq!(std::mem::size_of::<Decision>(), 8);
+        assert_eq!(std::mem::size_of::<Recursive>(), 16);
     }
 
     #[test]
