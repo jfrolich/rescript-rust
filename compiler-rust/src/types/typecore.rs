@@ -2462,14 +2462,22 @@ pub(crate) fn parse_bigint_literal_into(s: &str, out: &mut String) -> bool {
     positive
 }
 
-/// OCaml `Ext_string.is_valid_hash_number`.
-fn is_valid_hash_number(value: &str) -> bool {
+/// OCaml `Ext_string.is_valid_hash_number` (ext_string.ml:109): the name of a
+/// polymorphic variant that is a number at run time. `08` and `-5` are strings.
+/// O(length).
+pub(crate) fn is_valid_hash_number(value: &str) -> bool {
     match value.as_bytes() {
         [] => false,
         [b'0'..=b'9'] => true,
         [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
         _ => false,
     }
+}
+
+/// The number a polymorphic variant's name is at run time, if it is one
+/// (`Ext_string.hash_number_as_i32_exn`). O(length).
+pub(crate) fn hash_number_as_i32(name: &str) -> Option<i32> {
+    if is_valid_hash_number(name) { name.parse().ok() } else { None }
 }
 
 /// OCaml `Typecore.check_polyvar_name` (typecore.ml:290-297): a numeric

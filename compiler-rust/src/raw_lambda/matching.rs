@@ -7775,7 +7775,9 @@ fn value_test_defaults_on_undefined<B: RawLambdaBuilder>(
         // name is already a `Const_int` (lambda.ml `const_polyvar`, as in
         // `lower_constant`).
         View::Const(crate::lambda::Constant::Int { comment, .. }) => match comment.as_deref() {
-            Some(PointerInfo::PolyVariant(name)) => name.parse::<i32>().is_ok(),
+            Some(PointerInfo::PolyVariant(name)) => {
+                crate::types::typecore::is_valid_hash_number(name)
+            }
             _ => true,
         },
         view => matches!(
