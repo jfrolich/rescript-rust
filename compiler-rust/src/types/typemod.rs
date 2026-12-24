@@ -6387,6 +6387,27 @@ fn check_well_founded(
     }
 
     impl WellFounded<'_> {
+        /// The error for a cycle met while checking `ty0`
+        /// (typedecl.ml:938-944).
+        fn cycle(&self, ty0: TypeExprRef) -> TypeModError {
+            let is_path = matches!(
+                &*self.ctx.get_desc(self.ctx.repr(ty0)),
+                TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
+            );
+            if is_path {
+                TypeModError::RecursiveAbbrev {
+                    loc: self.loc,
+                    name: self.path.name(),
+                }
+            } else {
+                TypeModError::CycleInDef {
+                    loc: self.loc,
+                    name: self.path.name(),
+                    ty: ty0,
+                }
+            }
+        }
+
         fn check(
             &mut self,
             ty0: TypeExprRef,
@@ -6396,22 +6417,7 @@ fn check_well_founded(
             let ctx = self.ctx;
             let ty = ctx.repr(ty);
             if parents.contains(&ty) {
-                let is_path = matches!(
-                    &*ctx.get_desc(ctx.repr(ty0)),
-                    TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
-                );
-                return Err(Stop::Error(if is_path {
-                    TypeModError::RecursiveAbbrev {
-                        loc: self.loc,
-                        name: self.path.name(),
-                    }
-                } else {
-                    TypeModError::CycleInDef {
-                        loc: self.loc,
-                        name: self.path.name(),
-                        ty: ty0,
-                    }
-                }));
+                return Err(Stop::Error(self.cycle(ty0)));
             }
             let (fini, parents) = match self.visited.get(&ty) {
                 Some(prev) if parents.is_subset(prev) => (true, parents.clone()),
@@ -6465,6 +6471,13 @@ fn check_well_founded(
                             self.check(ty0, &parents.update(ty), expanded)
                         }
                         Ok(None) => arg_exn,
+                        // The constraint of a parameter is a type whose own
+                        // expansion needs this one: `t1<int>` for
+                        // `t1<'p> = 'p constraint 'p = t2 and t2 = t1<int>`.
+                        // OCaml expands it until its stack overflows.
+                        Err(error) if matches!(*error, crate::types::TypeError::CyclicAbbreviation) => {
+                            Err(Stop::Error(self.cycle(ty0)))
+                        }
                         Err(_) => Err(Stop::Clash),
                     }
                 }
@@ -6528,6 +6541,10 @@ fn check_well_founded(
         // `check_constraints`: nothing of the walk is left.
         Err(Stop::Clash) => {
             ctx.restore_type_state(snapshot);
+            // `backtrack` forgets the memorized expansions (btype.ml:779).
+            // Those of a clash must not stay: the next walk would read the
+            // expansion that clashed as if it had succeeded.
+            ctx.clear_abbrev_memos();
             Ok(())
         }
         Err(Stop::Error(error)) => Err(error),
