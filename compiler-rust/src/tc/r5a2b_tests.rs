@@ -759,6 +759,80 @@ fn a_path_that_names_nothing_says_which_component() {
     }
 }
 
+/// Units `U0`, `U1`, ... of which each names the module `N` of the next as its
+/// own `N`, and the last that of `U{back}`: an interface that was replaced
+/// after the units above it were compiled. `back` is `None` for a last unit
+/// with a structure.
+fn chain_of_units(count: usize, back: Option<usize>) -> Vec<(String, Arc<Segment>)> {
+    let alias = |next: usize| format!("module N = U{next}.N\n");
+    let mut texts = vec![(
+        format!("U{}", count - 1),
+        "module N = {\n  type t = int\n}\n".to_string(),
+    )];
+    texts.extend(
+        (0..count - 1)
+            .rev()
+            .map(|at| (format!("U{at}"), alias(at + 1))),
+    );
+    // Compiled when `U{back}` was still a structure of its own.
+    let texts: Vec<_> = texts
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let mut segments = Library::new(&texts).segments;
+    if let Some(back) = back {
+        let target = format!("U{back}");
+        let last = Library::new(&[
+            (&target, "module N = {\n  type t = int\n}\n"),
+            ("Last", &alias(back)),
+        ]);
+        segments[0].1 = last.segments[1].1.clone();
+    }
+    segments
+}
+
+/// An alias that comes back to itself names no module: of itself, of a ring,
+/// and entered from outside the ring. A chain as long is followed to its end.
+/// OCaml's `normalize_path` (compiler/ml/env.ml:854-880) does not end on one.
+#[test]
+fn an_alias_that_comes_back_to_itself_is_missing() {
+    let steps_of = |count: usize, back: Option<usize>| {
+        let mut worker = NewSide::new();
+        worker.units.list = chain_of_units(count, back);
+        let text = "type a = U0.N.t\n";
+        let steps = steps::scope(|| match back {
+            None => worker.check_only(text),
+            Some(_) => assert_eq!(worker.check(text), Err(Stop::Error), "{count}, {back:?}"),
+        });
+        if back.is_some() {
+            let error = worker.st.unbound.expect("the path's error").error;
+            assert_eq!(
+                (error.kind, error.component),
+                (PathErrorKind::MissingAlias, 1),
+                "{count}, {back:?}"
+            );
+        }
+        steps
+    };
+    for (count, back) in [
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (7, 0),
+        (2, 1),
+        (9, 5),
+        (9, 8),
+        (20, 3),
+    ] {
+        steps_of(count, Some(back));
+    }
+    // Each alias is one step, and a ring is found within three rounds.
+    let (small, large) = (steps_of(20, None), steps_of(200, None));
+    assert!(large - small <= 8 * 180, "{small}, {large}");
+    let ring = steps_of(200, Some(0));
+    assert!(ring <= 4 * large, "{ring}, {large}");
+}
+
 /// An error that is no path's has no row, also after one that was.
 #[test]
 fn another_error_has_no_path() {
