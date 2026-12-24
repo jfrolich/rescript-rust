@@ -9284,8 +9284,13 @@ pub(crate) fn is_closed_type(ctx: &TypeContext, ty: TypeExprRef) -> bool {
     closed_parameterized_type(ctx, std::iter::empty(), ty)
 }
 
+/// OCaml `has_cached_expansion` (ctype.ml:1688-1692): whether the chain `memo`
+/// memorizes an expansion of `path`. Cost: one step per cell before it, all
+/// cells for a miss.
 fn has_cached_expansion(ctx: &TypeContext, path: &Path, mut memo: AbbrevMemoRef) -> bool {
-    for _ in 0..128 {
+    loop {
+        #[cfg(test)]
+        crate::tc::steps::tick();
         match ctx.get_abbrev_memo(memo) {
             AbbrevMemo::Mnil => return false,
             AbbrevMemo::Mcons {
@@ -9303,7 +9308,6 @@ fn has_cached_expansion(ctx: &TypeContext, path: &Path, mut memo: AbbrevMemoRef)
             }
         }
     }
-    false
 }
 
 /// Internal unification logic: OCaml's `unify3` (compiler/ml/ctype.ml:2304-2440)
@@ -17485,6 +17489,33 @@ mod tests {
         assert_eq!(steps, 1);
         assert!(has_cached_expansion(&ctx, &paths[9_998], memo));
         assert!(!has_cached_expansion(&ctx, &paths[9_999], memo));
+    }
+
+    /// A lookup reaches the oldest entry of a chain of any length, one step a
+    /// cell.
+    #[test]
+    fn memo_lookups_reach_the_end_of_a_chain_of_ten_thousand() {
+        for length in [1_000usize, 10_000] {
+            let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+            let memo = ctx.alloc_abbrev_nil();
+            let path =
+                |i| Path::pident(crate::ident::Ident::create_persistent(format!("t{i}")));
+            let types: Vec<_> = (0..length).map(|_| ctx.new_var(None)).collect();
+            for (i, &ty) in types.iter().enumerate() {
+                ctx.memorize_abbrev_expansion(memo, PrivateFlag::Public, path(i), ty, ty);
+            }
+            let oldest = path(0);
+            let steps = crate::tc::steps::scope(|| {
+                assert_eq!(
+                    ctx.find_abbrev_expansion(memo, PrivateFlag::Public, &oldest),
+                    Some(types[0])
+                );
+            });
+            assert_eq!(steps, length as u64);
+            let steps =
+                crate::tc::steps::scope(|| assert!(has_cached_expansion(&ctx, &oldest, memo)));
+            assert_eq!(steps, length as u64);
+        }
     }
 
     #[test]

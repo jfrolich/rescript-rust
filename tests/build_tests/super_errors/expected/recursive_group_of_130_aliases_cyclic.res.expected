@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/recursive_group_of_130_aliases_cyclic.res[0m:[2m1:1-16[0m
+
+  [1;31m1[0m [2m│[0m [1;31mtype rec a0 = a1[0m
+  2 [2m│[0m and a1 = a2
+  3 [2m│[0m and a2 = a3
+
+  The definition of a0 contains a cycle:
+  a1
