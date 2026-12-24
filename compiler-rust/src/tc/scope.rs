@@ -285,8 +285,10 @@ pub const OPEN_OVERRIDE: u32 = 2;
 pub struct Open {
     /// The location of the `open`, where its warnings are reported.
     pub loc: u32,
-    /// The opened path as the caller names it (a handle the reporter
-    /// prints); R4 stores it and never reads it.
+    /// The spelling of the opened path when it goes through a module alias
+    /// (`foreign::ForeignTypes::module_spelling`), else [`NONE`]: a name
+    /// found through the open has the opened path before it. R4 stores it;
+    /// the lookup of a type reads it (R5a-2b).
     pub root: u32,
     /// First [`ShadowNote`] of this open, or [`NONE`].
     pub shadowed: u32,
@@ -477,6 +479,9 @@ pub struct Scopes {
     /// By [`Name`]: the unit's index, [`NONE`] when never asked, [`MISSING`].
     pub unit_heads: Vec<u32>,
     pub imported_tables: Vec<Table>,
+    /// Parallel to `imported_tables`: the signature of the unit whose export
+    /// table it is (`Segment::children`). (R5a-2b)
+    pub imported_signatures: Vec<u32>,
     pub imported_members: Vec<Member>,
     /// `table_index[unit.tables + s]`: the imported [`TableId`] of export
     /// table `s` of the unit, or [`NONE`] while this worker has not
@@ -796,6 +801,13 @@ impl Scopes {
         }
     }
 
+    /// The keys of a table and what they name, in the table's order.
+    #[cfg(test)]
+    pub fn members_of(&self, table: TableId) -> Vec<(Key, u32)> {
+        let (pool, first) = self.rows(table);
+        pool[first..].iter().map(|row| (Key(row.key), row.target)).collect()
+    }
+
     /// The lookup of `key` among the binder `head` (or [`NONE`]) and the
     /// layers from `layer` through `older`: one [`Scopes::search`] per
     /// layer whose mark is above `head` (every layer when `head` is
@@ -1028,6 +1040,7 @@ impl Scopes {
             names,
             units,
             imported_tables,
+            imported_signatures,
             imported_members,
             table_index,
             ..
@@ -1040,7 +1053,7 @@ impl Scopes {
             #[cfg(test)]
             super::steps::tick();
             let item = segment.items[index as usize];
-            let name = names.intern(segment_string(segment, item.name));
+            let name = names.intern(segment.text(item.name));
             // `ExportKind`'s discriminants are `Namespace`'s.
             imported_members.push(Member {
                 key: name.0 << 3 | item.kind as u32,
@@ -1057,6 +1070,7 @@ impl Scopes {
             len: range.len,
             unit,
         });
+        imported_signatures.push(signature);
         table_index[slot] = id;
         TableId(id | IMPORTED)
     }
@@ -1068,12 +1082,6 @@ impl Scopes {
         let segment = &*self.units[(member.origin & UNIT_MASK) as usize].segment;
         (segment, &segment.items[member.target as usize])
     }
-}
-
-/// O(len), no allocation: the text of string `index` of a segment's string
-/// pool. Names are written from Rust strings, so the bytes are UTF-8.
-fn segment_string(segment: &Segment, index: u32) -> &str {
-    std::str::from_utf8(segment_bytes(segment, index)).expect("a segment string is UTF-8")
 }
 
 /// O(attributes of the item's declaration), no step, no allocation:

@@ -60,6 +60,10 @@ tests/js_output_parity/fixtures/self_tail_loop_labels.res
 tests/js_output_parity/fixtures/inherited_loop_labels.res
 tests/js_output_parity/fixtures/unit_conditional_returns.res	
 tests/js_output_parity/fixtures/conditional_order.res	
+tests/js_output_parity/fixtures/unused_values.res	
+tests/js_output_parity/fixtures/unused_members	
+tests/js_output_parity/fixtures/unused_externals.res	
+tests/js_output_parity/fixtures/recursive_in_a_branch.res	
 tests/js_output_parity/fixtures/flatten_cond_predicate_closure.res	
 tests/js_output_parity/fixtures/tailcall_inline_closure_argument.res	
 tests/js_output_parity/fixtures/tailcall_inline_facts.res	
@@ -75,6 +79,7 @@ tests/js_output_parity/fixtures/record_rest_jsx_reads.res	-bs-jsx 4
 tests/js_output_parity/fixtures/variant_tag_reads.res	
 tests/js_output_parity/fixtures/record_rest_source_map	
 tests/js_output_parity/fixtures/function_body_patterns.res	
+tests/js_output_parity/fixtures/unused_object_statements.res	
 tests/js_output_parity/fixtures/function_body_source_map	
 tests/js_output_parity/fixtures/runtime_tag_literals.res	
 tests/js_output_parity/fixtures/integer_tag_literals.res	
@@ -82,3 +87,4 @@ tests/js_output_parity/fixtures/integer_constant_edges.res
 tests/js_output_parity/fixtures/no_builtin_ppx_externals.res	-bs-no-builtin-ppx
 tests/js_output_parity/fixtures/no_builtin_ppx_externals_no_interface.res	-bs-no-builtin-ppx -bs-jsx 4
 tests/js_output_parity/fixtures/numeric_polyvar_names.res	
+tests/js_output_parity/fixtures/relative_external_exports.res	

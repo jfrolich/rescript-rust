@@ -15,7 +15,7 @@ use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, is
 use super::builder_jsx::through_some_mut;
 use super::builder_program::{Arrow, fun};
 use super::builder_shape::{argument_value_mut, element_value_mut, is_row, property_value_mut};
-use super::walk::RawContext;
+use super::raw::RawContext;
 use crate::js_ir::op::{BinOp, UsedStats};
 use crate::js_ir::printer;
 use oxc_allocator::Vec as ArenaVec;
@@ -43,12 +43,6 @@ pub(crate) trait Unit {
     fn is_cons(&self, info: u32) -> bool;
 }
 
-/// Whether a call of the global `name` is an operator in the text OCaml
-/// writes: `delete(x)`.
-pub(crate) fn is_operator_name(name: &str) -> bool {
-    matches!(name, "delete" | "void" | "typeof" | "await")
-}
-
 /// Where a list stands, as bits.
 mod place {
     /// The unit's own statements, and those of a block spliced among them.
@@ -60,7 +54,7 @@ mod place {
 }
 
 /// The bit of a [`Task::Expression`]'s level that says it is below the target
-/// of a member read (`Build::suppress_call_indent`).
+/// of a member read.
 const MEMBER: u8 = 1 << 7;
 
 /// [`Row::payload`] of a chain [`Builder::turn`] made: what stands in it are
@@ -644,8 +638,8 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The form of `expr` and its operands to visit. The levels are those of
-    /// `Build::expr_at`; indentation is read for JSX only.
+    /// The form of `expr` and its operands to visit. The levels are those
+    /// of `oxc_codegen`; indentation is read for JSX only.
     fn seal_expression<'s>(
         &mut self,
         expr: &'s mut Expression<'a>,
@@ -789,10 +783,19 @@ impl<'a> Builder<'a> {
 
     /// Whether an expression statement of `expr` is in parentheses
     /// (`js_dump.ml:219`, `exp_need_paren`; a block literal does not get here,
-    /// rule F2). O(1).
+    /// rule F2), or is under a `Some` and would be no JavaScript without them.
+    /// One read per `Some`.
     fn is_grouped(&self, expr: &Expression<'a>) -> bool {
-        match (self.row(expr).kind, expr) {
-            (Kind::Fun | Kind::Object | Kind::Json, _) => true,
+        let mut value = expr;
+        while let (Row { kind: Kind::Optional, .. }, Expression::ParenthesizedExpression(node)) = (self.row(value), value) {
+            value = &node.expression;
+        }
+        let some = !std::ptr::eq(value, expr);
+        match (self.row(value).kind, value) {
+            (Kind::Fun, _) => !some || self.row(value).aux & fun::METHOD != 0,
+            (Kind::Object, Expression::ObjectExpression(node)) => !some || node.properties.len() > 1,
+            (Kind::Object | Kind::Json, _) => !some,
+            _ if some => false,
             (Kind::Call, Expression::CallExpression(node)) => self.row(&node.callee).kind == Kind::Raw,
             _ => false,
         }
@@ -1084,7 +1087,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The operands of an element that stays a call (`Build::jsx_call`).
+    /// The operands of an element that stays a call.
     fn element_arguments<'s>(&mut self, node: &'s mut CallExpression<'a>, indent: u32, level: u8, walk: &mut Walk<'s, 'a>) {
         let node = &mut *node;
         walk.expression(self, &mut node.callee, indent, level & MEMBER | 15);

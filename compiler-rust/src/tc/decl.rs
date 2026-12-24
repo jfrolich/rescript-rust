@@ -209,7 +209,7 @@ const FULL: u8 = 127;
 const COVARIANT: u8 = 1 | 8 | 16;
 const CONTRAVARIANT: u8 = 2 | 8 | 32;
 /// `Variance.Inj` in a stored variance.
-const INJECTIVE: u8 = 8;
+pub(super) const INJECTIVE: u8 = 8;
 
 const fn predefined(
     name: &'static str,
@@ -425,6 +425,7 @@ impl Decls {
             let key = Key::new(name, Namespace::Type);
             let binder = scopes.binders.push(key, type_index, NONE, BinderKind::Type);
             scopes.bind(binder);
+            st.foreign.set_predefined(name, type_index);
             if declared.name == "option" {
                 st.option = type_index;
             }
@@ -610,7 +611,7 @@ impl Decls {
         }
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
-        self.check_recursion(annot.c)
+        self.check_recursion(annot.c, &annot.st.foreign)
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -1333,7 +1334,7 @@ fn stub_manifest(c: &mut Checker, arity: u16, body: Ty) -> u32 {
 /// `TypeTable::manifests` with that row's roots (a stub's, whose arity is
 /// the same), or in a new row when `slot` is `NONE`; answers the row. Cost:
 /// `Graph::capture` of the tuple, 1 step a node and 1 a slot. (R5a-3)
-fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 {
+pub(super) fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u32) -> u32 {
     let b = c.g.lists.len() as u32;
     c.g.lists.extend_from_slice(params);
     c.g.lists.push(body);

@@ -1340,22 +1340,103 @@ fn primitive_description_from_value_decl(
     }
 }
 
-/// The kind of an external declared in a signature (typedecl.ml
-/// `transl_value_decl`): other modules call an external with a relative path
-/// through the value its module exports, so in a signature it is a regular
-/// value (`Primitive.no_cross_module_inline`). A structure exports it through
-/// the include the built-in PPX wraps it in.
-fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::types::decl::ValueKind {
-    use crate::types::decl::{PrimKind, ValueKind};
+/// `Primitive.no_cross_module_inline`: other modules call an external with a
+/// relative path through the value its module exports. O(1).
+fn no_cross_module_inline(prim: &crate::types::PrimitiveDescription) -> bool {
+    use crate::types::decl::PrimKind;
     use crate::types::external_ffi_types::{ExternalFfi, is_relative};
-    match &prim.prim_kind {
-        PrimKind::KindExternal(spec)
-            if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)) =>
-        {
-            ValueKind::ValReg
-        }
-        _ => ValueKind::ValPrim(std::sync::Arc::new(prim)),
+    matches!(&prim.prim_kind, PrimKind::KindExternal(spec)
+        if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)))
+}
+
+/// The kind of an external declared in a signature (typedecl.ml
+/// `transl_value_decl`): one other modules do not inline is a regular value.
+fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::types::decl::ValueKind {
+    use crate::types::decl::ValueKind;
+    if no_cross_module_inline(&prim) {
+        ValueKind::ValReg
+    } else {
+        ValueKind::ValPrim(std::sync::Arc::new(prim))
     }
+}
+
+/// What typing a structure item gives: the item, its signature and the
+/// environment after it.
+type TypedStructureItem = (StructureItem, Vec<crate::types::decl::SignatureItem>, Env);
+
+/// The typed `external` item of a structure, exported (typemod.ml:1476).
+/// One with a relative path must not be inlined in other modules, so the
+/// module exports it as a value, through
+/// `include (struct external x: t = ... end: {let x: t})`. The include is made
+/// here from the typed declaration, so `t` is translated once.
+/// One test of the primitive's kind for any other external.
+fn export_external<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    typed: TypedStructureItem,
+) -> TypeModResult<TypedStructureItem> {
+    use crate::types::decl::{ModuleType, SignatureItem, ValueDescription, ValueKind};
+    let (item, signature, new_env) = typed;
+    let [SignatureItem::SigValue(id, external)] = signature.as_slice() else {
+        unreachable!("an external declares one value")
+    };
+    if !matches!(&external.val_kind, ValueKind::ValPrim(prim) if no_cross_module_inline(prim)) {
+        return Ok((item, signature, new_env));
+    }
+    let loc = item.str_loc;
+    let value = ValueDescription {
+        val_kind: ValueKind::ValReg,
+        ..external.clone()
+    };
+    let value_mty = ModuleType::MtySignature(std::sync::Arc::new(vec![SignatureItem::SigValue(
+        *id,
+        value.clone(),
+    )]));
+    // Rename the identifier, as an `include` does.
+    let exported_id = tctx.type_ctx.create_ident(id.name());
+    let structure_mty = ModuleType::MtySignature(std::sync::Arc::new(signature.clone()));
+    let structure = ModuleExpr {
+        mod_desc: ModuleExprDesc::Tmod_structure(Structure {
+            str_items: tctx.typed.push_structure_items(vec![item]),
+            str_type: signature,
+            str_final_env: EnvRef(0),
+        }),
+        mod_loc: loc,
+        mod_type: structure_mty.clone(),
+        mod_env: tctx.type_ctx.store_typed_env(env),
+        mod_attributes: Attributes::new(),
+    };
+    let module = wrap_checked_constraint(
+        tctx,
+        env,
+        structure,
+        &structure_mty,
+        &value_mty,
+        ConstraintNode {
+            mty: value_mty.clone(),
+            explicit: crate::types::typedtree::ModuleTypeConstraint::Tmodtype_implicit,
+            loc,
+            attributes: Attributes::new(),
+        },
+    )?;
+    let mut new_env = env.clone();
+    new_env.add_value(exported_id, value.clone());
+    let signature = vec![SignatureItem::SigValue(exported_id, value)];
+    let include = StructureItemDesc::Tstr_include(IncludeDeclaration {
+        incl_mod: tctx.typed.push_module_expr(module),
+        incl_type: signature.clone(),
+        incl_attributes: Attributes::new(),
+        incl_loc: loc,
+    });
+    Ok((
+        StructureItem {
+            str_desc: include,
+            str_loc: loc,
+            str_env: EnvRef(0),
+        },
+        signature,
+        new_env,
+    ))
 }
 
 /// The attributes of a value declaration in the order they are written: the
@@ -17775,7 +17856,8 @@ fn type_structure_item<'a>(
                 vec![sig_item],
                 new_env,
             ))
-        }),
+        })
+        .and_then(|typed| export_external(tctx, env, typed)),
 
         ParsedStructureItemDesc::Pstr_type(inner) => {
             let (ref rec_flag, ref decls) = **inner;

@@ -322,7 +322,7 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
             L::Float(s) => {
                 let spelling = graph.metadata.text(s);
                 let text = arena.intern_text(spelling);
-                let value = arena.intern_float(spelling).expect("valid literal float");
+                let value = arena.intern_float(spelling);
                 (CaseKey::Float(text), LiteralValue::Number(value))
             }
             L::BigInt(s) => {

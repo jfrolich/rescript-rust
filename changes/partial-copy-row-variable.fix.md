@@ -1,0 +1,1 @@
+- A `switch` over a tuple with a polymorphic variant no longer accepts a program that gives the argument of one tag two types: its copy of the matched type shared the row variable of the original. A type refined by a GADT case can no longer leave the case through a second type with the same name.

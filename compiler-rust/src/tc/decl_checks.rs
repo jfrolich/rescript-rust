@@ -11,8 +11,9 @@
 //! known from two facts of its declaration, [`Checks::kept`] and
 //! [`Checks::heads`].
 
-use super::decl::{Decls, NOT_LOCAL};
-use super::expand::{ABBREV, PRIVATE};
+use super::decl::{DeclRow, Decls, NO_DECL};
+use super::expand::{ABBREV, ALIAS, PRIVATE};
+use super::foreign::ForeignTypes;
 use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::unify::{Checker, childless};
 use super::walk::typetexp::AnnotState;
@@ -41,6 +42,9 @@ pub struct Checks {
     /// By type index: of an abbreviation whose full expansion is one of its
     /// parameters, that parameter's position; else `NONE`, as beyond the end.
     pub heads: Vec<u32>,
+    /// How many of `ForeignTypes::rows` have their two facts
+    /// ([`Decls::facts_of_other_units`]).
+    others: u32,
     /// Types still to visit; [`LEAVE`] marks a node whose children are done.
     work: Vec<Ty>,
     /// Arguments an expansion drops, visited after everything that is kept.
@@ -74,9 +78,10 @@ impl Checks {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             self.kept,
             self.heads,
+            self.others,
             self.work,
             self.dropped,
             self.uses,
@@ -96,6 +101,7 @@ impl Checks {
         let Checks {
             kept,
             heads,
+            others,
             work,
             dropped,
             uses,
@@ -108,6 +114,7 @@ impl Checks {
         } = self;
         kept.clear();
         heads.clear();
+        *others = 0;
         work.clear();
         dropped.clear();
         uses.clear();
@@ -163,7 +170,7 @@ impl Decls {
     }
 
     /// O(1): the type index is one of the group's. One above them is of a type
-    /// of another unit that an annotation of the group named first (R5a-2b).
+    /// of another unit that an annotation of the group named first.
     fn in_group(&self, type_index: u32) -> bool {
         (self.group..self.group + self.group_len).contains(&type_index)
     }
@@ -176,17 +183,19 @@ impl Decls {
     /// Cost: 2 steps a node of each declaration, 1 a node a manifest keeps,
     /// 1 a use of an abbreviation of the group, and 3 a declaration; and
     /// [`Decls::same_parameters`] for a group that has a use an expansion
-    /// drops.
-    pub(super) fn check_recursion(&mut self, c: &mut Checker) -> Result<(), Stop> {
+    /// drops. Before that, once for each type of another unit,
+    /// [`Decls::facts_of_other_units`].
+    pub(super) fn check_recursion(
+        &mut self,
+        c: &mut Checker,
+        foreign: &ForeignTypes,
+    ) -> Result<(), Stop> {
+        self.facts_of_other_units(c, foreign);
         let checks = &mut self.checks;
         checks.work.clear();
         checks.dropped.clear();
         checks.uses.clear();
         checks.starts.clear();
-        checks.kept.resize(self.params.len(), false);
-        checks
-            .heads
-            .resize((self.group + self.group_len) as usize, NONE);
         for type_index in self.group..self.group + self.group_len {
             self.checks.starts.push(self.checks.uses.len() as u32);
             self.visit_declaration(c, type_index)?;
@@ -202,6 +211,121 @@ impl Decls {
             self.same_parameters(c)?;
         }
         Ok(())
+    }
+
+    /// [`Checks::kept`] and [`Checks::heads`] of the abbreviations of other
+    /// units entered since the last group, each with a [`DeclRow`] that has
+    /// its parameters and its manifest and nothing else. An abbreviation is
+    /// done when those its expansion goes through are: the walk of one stops
+    /// at a use of another that has no facts and does that one first, with
+    /// its own stack. What an expansion drops is not followed, and nothing
+    /// published reaches itself any other way.
+    ///
+    /// Cost: 1 step a row, once a unit, and for an abbreviation 1 step a
+    /// node its expansion keeps, 1 more a use of one done meanwhile, 2 a
+    /// parameter and 1 an abbreviation at the head of its manifest.
+    fn facts_of_other_units(&mut self, c: &mut Checker, foreign: &ForeignTypes) {
+        /// In [`Checks::heads`]: the facts are still to be found.
+        const PENDING: u32 = NONE - 1;
+        let new = self.checks.others as usize..foreign.rows.len();
+        self.checks.others = new.end as u32;
+        // A type of another unit that a group names first comes after the
+        // group's own rows.
+        self.rows.resize(c.types.rows.len(), NO_DECL);
+        self.checks.heads.resize(c.types.rows.len(), NONE);
+        for at in new.clone() {
+            #[cfg(test)]
+            super::steps::tick();
+            let Some((params, manifest)) = foreign.manifest_of(at) else {
+                continue;
+            };
+            let index = foreign.rows[at].type_index as usize;
+            self.rows[index] = DeclRow {
+                arity: params.len() as u16,
+                params: self.params.len() as u32,
+                manifest,
+                ..NO_DECL
+            };
+            self.params.extend_from_slice(params);
+            self.checks.heads[index] = PENDING;
+        }
+        self.checks.kept.resize(self.params.len(), false);
+        let met = self.marks(1);
+        self.checks.path.clear();
+        for row in &foreign.rows[new] {
+            if self.checks.heads[row.type_index as usize] != PENDING {
+                continue;
+            }
+            let mut next = Some(row.type_index);
+            loop {
+                if let Some(index) = next.take() {
+                    self.checks.heads[index as usize] = NONE;
+                    let below = self.checks.work.len() as u32;
+                    self.checks.path.push([index, below, 0]);
+                    self.checks.work.push(self.rows[index as usize].manifest);
+                }
+                let Some(&[index, below, _]) = self.checks.path.last() else {
+                    break;
+                };
+                if self.checks.work.len() as u32 == below {
+                    self.checks.path.pop();
+                    self.keep_marked(c, index, met);
+                    self.checks.heads[index as usize] = self.head_of(c, index);
+                    continue;
+                }
+                #[cfg(test)]
+                super::steps::tick();
+                let ty = c.g.repr(self.checks.work.pop().unwrap());
+                let node = c.g.nodes[ty.0 as usize];
+                let other = abbreviation(c, node);
+                if let Some(other) = other
+                    && self.checks.heads[other as usize] == PENDING
+                {
+                    self.checks.work.push(ty);
+                    next = Some(other);
+                    continue;
+                }
+                if std::mem::replace(self.mark(c, ty), met) == met {
+                    continue;
+                }
+                match other {
+                    Some(other) => self.push_kept(c, node, other, false),
+                    None => self.push_children(c, node),
+                }
+            }
+        }
+    }
+
+    /// The position of the parameter that the manifest of a declaration of
+    /// another unit is, expanded, or `NONE`: [`Checks::heads`]. 1 step an
+    /// abbreviation passed and 1 a parameter.
+    fn head_of(&self, c: &mut Checker, index: u32) -> u32 {
+        let row = self.rows[index as usize];
+        let mut ty = c.g.repr(row.manifest);
+        while let Some(argument) = self.head(c, ty) {
+            #[cfg(test)]
+            super::steps::tick();
+            ty = argument;
+        }
+        let params = &self.params[row.params as usize..][..usize::from(row.arity)];
+        let found = params.iter().position(|&param| {
+            #[cfg(test)]
+            super::steps::tick();
+            param == ty
+        });
+        found.map_or(NONE, |at| at as u32)
+    }
+
+    /// [`Checks::kept`] of a declaration whose expansion's nodes have the
+    /// mark `met`. 1 step a parameter.
+    fn keep_marked(&mut self, c: &mut Checker, index: u32, met: u32) {
+        let row = self.rows[index as usize];
+        for slot in row.params..row.params + u32::from(row.arity) {
+            #[cfg(test)]
+            super::steps::tick();
+            let param = c.g.repr(self.params[slot as usize]);
+            self.checks.kept[slot as usize] = *self.mark(c, param) == met;
+        }
     }
 
     /// `count` marks by node that no walk has used, the first of them
@@ -305,15 +429,15 @@ impl Decls {
                 }
                 *mark = walk + ENTERED;
                 self.checks.work.push(Ty(ty.0 | LEAVE));
-                if !expands(c, node) {
-                    self.push_children(c, node);
-                } else if self.in_group(node.a) {
-                    if uses {
-                        self.checks.uses.push(Use { ty, dropped });
+                match abbreviation(c, node) {
+                    None => self.push_children(c, node),
+                    Some(index) if self.in_group(index) => {
+                        if uses {
+                            self.checks.uses.push(Use { ty, dropped });
+                        }
+                        self.push_children(c, node);
                     }
-                    self.push_children(c, node);
-                } else {
-                    self.push_kept(c, node, true);
+                    Some(index) => self.push_kept(c, node, index, true),
                 }
             }
             next = self.checks.dropped.pop();
@@ -331,7 +455,7 @@ impl Decls {
         }
     }
 
-    /// The arguments of a use of a finished abbreviation: on
+    /// The arguments of a use of a finished abbreviation, `index`: on
     /// [`Checks::work`] those its full expansion keeps ([`Checks::kept`]),
     /// and with `rest` the others on [`Checks::dropped`]. O(arguments).
     ///
@@ -341,12 +465,8 @@ impl Decls {
     /// inside the argument is ONE node with that parameter's own argument:
     /// the use unified them when it was made (`Annot::unify_params`;
     /// compiler/ml/typetexp.ml:372-389).
-    fn push_kept(&mut self, c: &Checker, node: Node, rest: bool) {
-        let row = self.rows[node.a as usize];
-        // A predefined abbreviation has no parameter. R5a-2b gives one of
-        // another unit its two facts.
-        debug_assert!(row.kind != NOT_LOCAL || node.arity() == 0);
-        let first = row.params;
+    fn push_kept(&mut self, c: &Checker, node: Node, index: u32, rest: bool) {
+        let first = self.rows[index as usize].params;
         for at in 0..node.arity() {
             let argument = c.g.lists[(node.b + 1 + at) as usize];
             if self.checks.kept[(first + at) as usize] {
@@ -416,12 +536,9 @@ impl Decls {
     /// ([`Checks::heads`]).
     fn head(&self, c: &mut Checker, ty: Ty) -> Option<Ty> {
         let node = c.g.nodes[ty.0 as usize];
-        if !expands(c, node) {
-            return None;
-        }
-        match self.checks.heads.get(node.a as usize) {
-            Some(&at) if at != NONE => Some(c.g.repr(c.g.lists[(node.b + 1 + at) as usize])),
-            _ => None,
+        match self.checks.heads[abbreviation(c, node)? as usize] {
+            NONE => None,
+            at => Some(c.g.repr(c.g.lists[(node.b + 1 + at) as usize])),
         }
     }
 
@@ -498,18 +615,13 @@ impl Decls {
                 continue;
             }
             let node = c.g.nodes[ty.0 as usize];
-            if expands(c, node) {
-                self.push_kept(c, node, false);
-            } else if !childless(node) {
-                self.push_children(c, node);
+            match abbreviation(c, node) {
+                Some(index) => self.push_kept(c, node, index, false),
+                None if childless(node) => {}
+                None => self.push_children(c, node),
             }
         }
-        for slot in row.params..row.params + u32::from(row.arity) {
-            #[cfg(test)]
-            super::steps::tick();
-            let param = c.g.repr(self.params[slot as usize]);
-            self.checks.kept[slot as usize] = *self.mark(c, param) == met;
-        }
+        self.keep_marked(c, type_index, met);
     }
 
     /// `check_abbrev_recursion` of the group (compiler/ml/typedecl.ml:
@@ -706,8 +818,19 @@ impl Decls {
 /// with.
 const SET: u32 = u32::MAX;
 
-/// O(1): the node is a constructor whose type has a manifest
-/// (`find_type_expansion_opt`, compiler/ml/env.ml: a private one too).
-fn expands(c: &Checker, node: Node) -> bool {
-    node.tag() == CONSTR && c.types.info(node.a).flags & (ABBREV | PRIVATE) != 0
+/// O(1): of a constructor whose type has a manifest, that type
+/// (`find_type_expansion_opt`, compiler/ml/env.ml: a private one too). A
+/// spelling of a private abbreviation of another unit (`expand::ALIAS`)
+/// expands to the declaration, and that one on.
+fn abbreviation(c: &Checker, node: Node) -> Option<u32> {
+    if node.tag() != CONSTR {
+        return None;
+    }
+    let mut index = node.a;
+    let mut info = c.types.info(index);
+    if info.flags & ALIAS != 0 {
+        index = info.manifest;
+        info = c.types.info(index);
+    }
+    (info.flags & (ABBREV | PRIVATE) != 0).then_some(index)
 }

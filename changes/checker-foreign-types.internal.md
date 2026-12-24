@@ -1,0 +1,1 @@
+- Enter types of other units, also through module aliases, in the new Rust checker's type declarations.
