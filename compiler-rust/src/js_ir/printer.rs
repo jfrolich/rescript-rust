@@ -20,7 +20,6 @@ use crate::lambda::TagInfo;
 use crate::name::Name;
 use crate::types::VariantBlock;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
-use smallvec::SmallVec;
 use std::borrow::Cow;
 
 /// `Ext_pp_scope.t`: the printed names of one function scope. Lookups of
@@ -930,7 +929,7 @@ impl<'r> JsPrinter<'r> {
         if matches!(a.ek(expr), ExprKind::Var(_) | ExprKind::Qualified(_)) {
             return;
         }
-        let needs_paren = self.expr_needs_paren(expr);
+        let needs_paren = Self::statement_needs_paren(a, expr, &mut 0);
         if needs_paren {
             // OCaml js_dump.ml:1351-1353 wraps expression statements with
             // P.paren_group f 1, so multiline object/function bodies inherit
@@ -1464,128 +1463,83 @@ impl<'r> JsPrinter<'r> {
         self.print_case_body(&clause.clause);
     }
 
-    /// Check if an expression needs parentheses when used as a statement.
-    /// OCaml (`exp_need_paren`) does not look through a `Some` here, so an
-    /// object under one is a block and a method a declaration without a name.
-    /// O(1), or the leading parts of a sequence and nested objects of one field.
-    fn expr_needs_paren(&self, expr: Expr) -> bool {
-        let a = self.a;
-        match a.ek(expr) {
-            ExprKind::OptionalBlock(inner, true) => match a.ek(strip_some(a, inner)) {
-                ExprKind::Fun(f) => a.fun(f).is_method,
-                ExprKind::Object(_) | ExprKind::CamlBlock(..) => {
-                    self.arrow_expr_needs_paren(inner) && !self.is_labelled_block(inner)
-                }
-                ExprKind::JsonLiteral(source) => a.text(source).trim_start().starts_with('{'),
-                ExprKind::Seq(..) => self.expr_needs_paren(strip_some(a, inner)),
-                _ => false,
-            },
-            // What the first part begins with begins the statement.
-            ExprKind::Seq(first, _) => match a.ek(strip_some(a, first)) {
-                ExprKind::Fun(f) => a.fun(f).is_method,
-                ExprKind::JsonLiteral(source) => a.text(source).trim_start().starts_with('{'),
-                ExprKind::Seq(..) => self.expr_needs_paren(strip_some(a, first)),
-                ExprKind::Object(_) | ExprKind::CamlBlock(..) => self.arrow_expr_needs_paren(first),
-                _ => false,
-            },
-            ExprKind::Call(func, _, _) => matches!(a.ek(func), ExprKind::RawJsCode(_)),
-            ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
-            ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
-            _ => false,
-        }
-    }
-
-    /// Whether an object that is a statement does as a block what it does as an
-    /// object: `{ a: f() }` is a label and a call. OCaml writes that one of an
-    /// object under a `Some`, and its text stays. Any second field, and a name
-    /// that is no label, make the text no JavaScript.
-    /// O(depth of the objects of one field).
-    fn is_labelled_block(&self, expr: Expr) -> bool {
-        let a = self.a;
-        let mut labels: SmallVec<[&str; 2]> = SmallVec::new();
-        let mut value = strip_some(a, expr);
+    /// Whether an expression that is a statement needs parentheses: whether its
+    /// text begins as another statement does. OCaml (`exp_need_paren`) asks only
+    /// for the kind of the whole expression. The operand that begins it decides:
+    /// below a level that puts it in parentheses, none does.
+    ///
+    /// One step per node on the way to that operand, and the fields of an
+    /// object there up to the second that prints; `steps` counts both. The names
+    /// of nested labels are hashed, once each: only an unused object of one
+    /// field under a `Some` has any.
+    fn statement_needs_paren(a: &JsArena, expr: Expr, steps: &mut usize) -> bool {
+        // Most statements are a call of a name or of a member of one.
+        let mut at = expr;
+        let mut level = 0;
+        // The object of one field that is a block, and the names it is in.
+        let mut labels: HashSet<&str> = HashSet::default();
+        let mut under_some = false;
+        let mut whole = true;
         loop {
-            let mut fields: SmallVec<[(&str, Option<Expr>); 2]> = SmallVec::new();
-            match a.ek(value) {
-                ExprKind::Object(props) => {
-                    for (name, value) in a.props(props).iter().take(2) {
-                        match name {
-                            PropName::Lit(name) => fields.push((a.text(*name), Some(*value))),
-                            PropName::Spread | PropName::RecordSpread | PropName::Symbol => {
-                                return false;
-                            }
+            *steps += 1;
+            (at, level) = match a.ek(at) {
+                ExprKind::Var(_) | ExprKind::Qualified(_) => return false,
+                ExprKind::Call(callee, ..) => match a.ek(callee) {
+                    ExprKind::Var(_) | ExprKind::Qualified(_) => return false,
+                    // The callee has parentheses of its own.
+                    ExprKind::Fun(_) => return false,
+                    ExprKind::RawJsCode(_) => return whole,
+                    _ => (callee, 15),
+                },
+                ExprKind::StaticIndex(object, ..)
+                | ExprKind::ArrayIndex(object, _)
+                | ExprKind::Length(object, _)
+                | ExprKind::CamlBlockTag(object, _)
+                | ExprKind::FlatCall(object, _)
+                | ExprKind::TaggedTemplate(object, ..) => (object, 15),
+                ExprKind::OptionalBlock(inner, true) => {
+                    under_some |= whole;
+                    at = inner;
+                    continue;
+                }
+                ExprKind::Fun(f) => return a.fun(f).is_method || whole && !under_some,
+                ExprKind::RawJsCode(info) => return whole && !under_some && !a.raw(info).is_stmt,
+                ExprKind::JsonLiteral(_) => return whole && !under_some,
+                ExprKind::Seq(first, _) if level == 0 => (first, 0),
+                ExprKind::Cond(test, ..) if level <= 1 => (test, 3),
+                ExprKind::Bin(op, left, _) => {
+                    let (out, lft, _) = op_precedence(op);
+                    let shift = matches!(op, BinOp::Lsl | BinOp::Lsr | BinOp::Asr);
+                    if level > out || shift || is_zero(a, op, left) {
+                        return false;
+                    }
+                    (left, lft)
+                }
+                ExprKind::StringAppend(left, _) if level <= 11 => (left, 11),
+                ExprKind::IsNullOrUndefined(value) if level <= 8 => (value, 8),
+                ExprKind::In(key, _) if level <= 9 => (key, 9),
+                ExprKind::Object(_) | ExprKind::CamlBlock(..) if level <= 1 => {
+                    if !under_some {
+                        return is_object(a, at);
+                    }
+                    match labelled_field(a, at, steps) {
+                        Labelled::Empty => return false,
+                        Labelled::Tag => return false,
+                        Labelled::No => return is_object(a, at),
+                        Labelled::Field(label, _) if !labels.insert(label) => return true,
+                        // The field is a statement in its turn.
+                        Labelled::Field(_, value) => {
+                            at = value;
+                            level = 1;
+                            continue;
                         }
                     }
                 }
-                ExprKind::CamlBlock(elements, _, tag) => {
-                    let elements = a.exprs(elements);
-                    let mut record = |names: &'r [(String, bool)]| {
-                        fields.extend(
-                            elements
-                                .iter()
-                                .zip(names)
-                                .filter(|(value, (_, optional))| {
-                                    !(*optional && is_undefined_literal(a, **value))
-                                })
-                                .map(|(value, (name, _))| (name.as_str(), Some(*value)))
-                                .take(2),
-                        );
-                    };
-                    match a.tag(tag) {
-                        TagInfo::Record(info) if !info.array => record(&info.fields),
-                        TagInfo::RecordInlined(info) => {
-                            record(&info.fields);
-                            if let VariantBlock::Tagged(tag) = &*info.runtime {
-                                fields.push((tag.tag_name.as_deref().unwrap_or("TAG"), None));
-                            }
-                        }
-                        TagInfo::Module(names) => fields.extend(
-                            elements
-                                .iter()
-                                .zip(names)
-                                .map(|(value, name)| (name.as_str(), Some(*value)))
-                                .take(2),
-                        ),
-                        // `RE_EXN_ID`, and one more for each argument.
-                        TagInfo::Extension | TagInfo::RecordExt { .. } => {
-                            return matches!(elements, [_]);
-                        }
-                        // An array, or a tag and a payload.
-                        _ => return false,
-                    }
-                }
-                ExprKind::Fun(f) => return !a.fun(f).is_method,
-                ExprKind::JsonLiteral(source) => {
-                    return !a.text(source).trim_start().starts_with('{');
-                }
-                _ => return true,
-            }
-            let [(label, field)] = fields[..] else {
-                return fields.is_empty();
+                _ => return false,
             };
-            if !property_access_uses_dot(label)
-                || label == "__proto__"
-                || oxc_syntax::keyword::is_reserved_keyword(label)
-                || matches!(
-                    label,
-                    "await"
-                        | "yield"
-                        | "let"
-                        | "static"
-                        | "implements"
-                        | "interface"
-                        | "package"
-                        | "private"
-                        | "protected"
-                        | "public"
-                )
-                || labels.contains(&label)
-            {
-                return false;
-            }
-            let Some(field) = field else { return true };
-            labels.push(label);
-            value = strip_some(a, field);
+            whole = false;
+            // What begins a longer text is no block with a label.
+            under_some = false;
         }
     }
 
@@ -1608,27 +1562,12 @@ impl<'r> JsPrinter<'r> {
 
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
-        match a.ek(expr) {
+        match a.ek(strip_some(a, expr)) {
             // `Some({f(); x})`: OCaml writes `() => f(), x`, two arguments.
             ExprKind::Seq(..) => true,
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
-            // An array record prints as an array literal, which needs no
-            // parentheses (compiler/core/js_dump.ml `exp_need_paren`).
-            ExprKind::CamlBlock(_, _, tag_info) => match a.tag(tag_info) {
-                crate::lambda::TagInfo::Record(record) => !record.array,
-                crate::lambda::TagInfo::Module(_)
-                | crate::lambda::TagInfo::PolyVar(_)
-                | crate::lambda::TagInfo::Extension
-                | crate::lambda::TagInfo::RecordExt { .. }
-                | crate::lambda::TagInfo::RecordInlined(_)
-                | crate::lambda::TagInfo::Constructor(_) => true,
-                crate::lambda::TagInfo::Tuple
-                | crate::lambda::TagInfo::ModuleExport(_)
-                | crate::lambda::TagInfo::Some
-                | crate::lambda::TagInfo::SomeNotNested => false,
-            },
-            ExprKind::OptionalBlock(inner, true) => self.arrow_expr_needs_paren(inner),
+            ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
             _ => false,
         }
     }
@@ -3042,6 +2981,126 @@ fn variant_tag_to_switch(tag: &crate::types::VariantTag) -> Option<SwitchCaseTag
         crate::types::VariantLiteralTag::Null => Some(SwitchCaseTag::Null),
         crate::types::VariantLiteralTag::Undefined => Some(SwitchCaseTag::Undefined),
     }
+}
+
+/// Whether `left` and `op` print as a minus alone: `0 - x` is `-x`.
+fn is_zero(a: &JsArena, op: BinOp, left: Expr) -> bool {
+    op == BinOp::Minus
+        && match a.ek(left) {
+            ExprKind::Number(n) => match a.number(n) {
+                Number::Int { i, .. } => *i == 0,
+                Number::Float(float) => float.f == "0.",
+                Number::BigInt(_) => false,
+            },
+            _ => false,
+        }
+}
+
+/// Whether an object or a block prints as an object literal and not as an array
+/// (js_dump.ml `exp_need_paren`). O(1).
+fn is_object(a: &JsArena, expr: Expr) -> bool {
+    match a.ek(expr) {
+        ExprKind::Object(_) => true,
+        ExprKind::CamlBlock(_, _, tag) => match a.tag(tag) {
+            TagInfo::Record(record) => !record.array,
+            TagInfo::Module(_)
+            | TagInfo::PolyVar(_)
+            | TagInfo::Extension
+            | TagInfo::RecordExt { .. }
+            | TagInfo::RecordInlined(_)
+            | TagInfo::Constructor(_) => true,
+            TagInfo::Tuple
+            | TagInfo::ModuleExport(_)
+            | TagInfo::Some
+            | TagInfo::SomeNotNested => false,
+        },
+        _ => false,
+    }
+}
+
+/// An object as the block its text is where a statement begins.
+enum Labelled<'a> {
+    /// `{}`.
+    Empty,
+    /// `{ a: f() }`: a label and a statement.
+    Field(&'a str, Expr),
+    /// One field that is a name or a constant: `{ RE_EXN_ID: A }`.
+    Tag,
+    /// Two fields, or one whose name is no label: no JavaScript.
+    No,
+}
+
+/// The block an object prints as. OCaml writes that for an unused object under
+/// a `Some`, and its text stays where it does the same. O(fields), one of
+/// `steps` each, up to the second that prints.
+fn labelled_field<'a>(a: &'a JsArena, expr: Expr, steps: &mut usize) -> Labelled<'a> {
+    let mut only = Labelled::Empty;
+    // Another field, or `false` when there is one already.
+    let mut field = |name: &'a str, value: Option<Expr>| {
+        *steps += 1;
+        let first = matches!(only, Labelled::Empty);
+        only = match value {
+            _ if !first || !is_label(name) => Labelled::No,
+            Some(value) => Labelled::Field(name, value),
+            None => Labelled::Tag,
+        };
+        !matches!(only, Labelled::No)
+    };
+    match a.ek(expr) {
+        ExprKind::Object(props) => {
+            for (name, value) in a.props(props) {
+                let name = match name {
+                    PropName::Lit(name) => a.text(*name),
+                    // No label.
+                    PropName::Spread | PropName::RecordSpread | PropName::Symbol => "",
+                };
+                if !field(name, Some(*value)) {
+                    break;
+                }
+            }
+        }
+        ExprKind::CamlBlock(elements, _, tag) => {
+            let elements = a.exprs(elements);
+            let mut record = |names: &'a [(String, bool)]| {
+                for (value, (name, optional)) in elements.iter().zip(names) {
+                    let omitted = *optional && is_undefined_literal(a, *value);
+                    if !omitted && !field(name, Some(*value)) {
+                        break;
+                    }
+                }
+            };
+            match a.tag(tag) {
+                TagInfo::Record(info) => record(&info.fields),
+                TagInfo::RecordInlined(info) => {
+                    record(&info.fields);
+                    if let VariantBlock::Tagged(tag) = &*info.runtime {
+                        field(tag.tag_name.as_deref().unwrap_or("TAG"), None);
+                    }
+                }
+                TagInfo::Module(names) => {
+                    for (value, name) in elements.iter().zip(names) {
+                        if !field(name, Some(*value)) {
+                            break;
+                        }
+                    }
+                }
+                TagInfo::Extension | TagInfo::RecordExt { .. } if elements.len() == 1 => {
+                    field("RE_EXN_ID", None);
+                }
+                // A tag and a payload.
+                _ => only = Labelled::No,
+            }
+        }
+        _ => unreachable!("not an object"),
+    }
+    only
+}
+
+/// Whether `name` is a label in a module and in a script. O(length).
+fn is_label(name: &str) -> bool {
+    property_access_uses_dot(name)
+        && name != "__proto__"
+        && !oxc_syntax::keyword::is_reserved_keyword(name)
 }
 
 /// What prints for `expr`: a `Some` whose value needs no box prints as the
@@ -4507,8 +4566,15 @@ external has: ('a, string) => bool = "%dict_has"
 external eq: ('a, 'a) => bool = "%eq"
 external void: 'a => float = "void"
 @get external length: 'a => int = "length"
+external subint: (int, int) => int = "%subint"
+external less: (int, int) => bool = "%lessthan"
+external isType: 'a => string = "typeof"
+@val external sql: taggedTemplate<'a, 'b> = "sql"
 type box = {content: int, other: int}
-type shape = Circle(int) | Dot
+type optional = {maybe: int, more?: int}
+type tag = taggedTemplate<int, int>
+type shape = Circle(int) | Inline({x: int}) | Dot
+exception Failed(int)
 "#;
         let changed = [
             (
@@ -4614,6 +4680,23 @@ type shape = Circle(int) | Dot
                 "let f = n => for i in {g(); n} to 3 { use(i) }",
                 "for (let i = (g(), n); i <= 3; ++i) {",
             ),
+            // The operand that begins the statement decides.
+            (
+                r#"let f = () => { ignore(any(Some({ignore(Some({"a": num()})); num()}))); g() }"#,
+                "({ a: num() }, num());",
+            ),
+            (
+                r#"let f = () => { ignore(Some(Inline({x: num()}))); g() }"#,
+                r#"({ TAG: "Inline", x: num() });"#,
+            ),
+            (
+                r#"let f = () => { ignore(Some(Failed(num()))); g() }"#,
+                "({ RE_EXN_ID: Failed, _1: num() });",
+            ),
+            (
+                r#"let f = () => { ignore(Some({"__proto__": num()})); g() }"#,
+                r#"({ ["__proto__"]: num() });"#,
+            ),
         ];
         let kept = [
             (
@@ -4642,6 +4725,10 @@ type shape = Circle(int) | Dot
                 "let f = (x, y) => use(bool() ? any(z => pow(z, x)) : y)",
                 "use(bool() ? z => z ** x : y);",
             ),
+            (
+                r#"let f = () => { ignore(Some(({maybe: num()}: optional))); g() }"#,
+                "{ { maybe: num() }; g(); }",
+            ),
         ];
         for (source, expected) in changed.into_iter().chain(kept) {
             let options = CompilerOptions {
@@ -4653,6 +4740,69 @@ type shape = Circle(int) | Dot
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains(expected), "{expected}\n{text}");
         }
+    }
+
+    /// Steps of the question whether a statement needs parentheses, in the nodes
+    /// it reads: linear, and without recursion on a small stack.
+    #[test]
+    fn a_statement_reads_what_begins_it_once() {
+        fn steps(depth: usize, make: impl Fn(&mut JsArena, Expr, usize) -> Expr) -> (bool, usize) {
+            let mut a = JsArena::new();
+            let x = Ident::create_local("x");
+            let mut value = JE::call(JE::var(x, &mut a), &[], CallInfo::default(), &mut a);
+            for at in 0..depth {
+                value = make(&mut a, value, at);
+            }
+            let mut steps = 0;
+            (
+                JsPrinter::statement_needs_paren(&a, value, &mut steps),
+                steps,
+            )
+        }
+        fn run() {
+            for depth in [1_000, 10_000] {
+                let labels = |a: &mut JsArena, value, at| {
+                    let name = a.str(&format!("a{at}"));
+                    let props = a.prop_list(&[(PropName::Lit(name), value)]);
+                    let object = JE::new(ExprKind::Object(props), a);
+                    JE::new(ExprKind::OptionalBlock(object, true), a)
+                };
+                assert_eq!(steps(depth, labels), (false, 3 * depth + 1), "labels");
+                let somes =
+                    |a: &mut JsArena, value, _| JE::new(ExprKind::OptionalBlock(value, true), a);
+                assert_eq!(steps(depth, somes), (false, depth + 1), "Somes");
+                let firsts = |a: &mut JsArena, value, _| JE::new(ExprKind::Seq(value, value), a);
+                assert_eq!(steps(depth, firsts), (false, depth + 1), "first parts");
+                let members =
+                    |a: &mut JsArena, value, _| JE::new(ExprKind::ArrayIndex(value, value), a);
+                assert_eq!(steps(depth, members), (false, depth + 1), "members");
+            }
+            // The second field that prints ends the question.
+            let wide = |a: &mut JsArena, value, _| {
+                let name = a.str("a");
+                let props = a.prop_list(&[(PropName::Lit(name), value); 10_000]);
+                let object = JE::new(ExprKind::Object(props), a);
+                JE::new(ExprKind::OptionalBlock(object, true), a)
+            };
+            assert_eq!(steps(1, wide), (true, 4), "fields");
+        }
+        let run = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(run);
+        run.unwrap().join().unwrap();
+    }
+
+    /// A sequence has parentheses as the source of a record rest that is an
+    /// argument.
+    #[test]
+    fn the_source_of_a_record_rest_is_one_argument() {
+        let mut j = JsArena::new();
+        let (x, y) = (Ident::create_local("x"), Ident::create_local("y"));
+        let (x, y) = (JE::var(x, &mut j), JE::var(y, &mut j));
+        let both = JE::new(ExprKind::Seq(x, y), &mut j);
+        let fields = j.rest_id(vec![]);
+        let rest = JE::new(ExprKind::RecordRest(fields, both), &mut j);
+        assert_eq!(print_expr(&j, rest), "(({...__rest}) => __rest)((x, y))");
     }
 
     /// A tag of kept JSX is a name and dots. OCaml writes the first two as an
