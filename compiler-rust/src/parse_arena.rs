@@ -89,7 +89,7 @@ const SYNTHETIC_LOCATION_BASE: u32 = 0x8000_0000;
 const SYNTHETIC_POSITION_BASE: u32 = 0x8000_0000;
 /// First index of expressions appended while the arena is shared
 /// ([`ParseArena::push_shared_expr`]).
-const SHARED_EXPRESSION_BASE: u32 = 0x8000_0000;
+pub(crate) const SHARED_EXPRESSION_BASE: u32 = 0x8000_0000;
 /// First index of core types appended while the arena is shared.
 const SHARED_CORE_TYPE_BASE: u32 = 0x8000_0000;
 /// First index of strings appended through a shared arena
