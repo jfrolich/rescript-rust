@@ -29,14 +29,13 @@ use crate::lambda::{
     SetFieldDbgInfo,
 };
 use crate::location::Location;
-use crate::parse_arena::{LidentIdx, LocIdx, ParseArena};
+use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::MutableFlag as ParserMutableFlag;
 use crate::raw_lambda::RawLambda;
 use crate::raw_lambda::matching as full_matching;
 use crate::raw_lambda::typeopt::{
-    constructor_case, constructor_has_optional_shape, constructor_payload_is_unboxed,
-    is_base_type as typeopt_is_base_type, type_cannot_contain_undefined,
-    type_cannot_contain_undefined_no_env,
+    constructor_has_optional_shape, is_base_type as typeopt_is_base_type,
+    type_cannot_contain_undefined,
 };
 use crate::types::path::PathView;
 use crate::types::SignatureItem;
@@ -46,9 +45,9 @@ use crate::types::decl::{LabelDescription, RecordRepresentation, ValueKind};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 use crate::types::typecore::TypeCoreWarning;
 use crate::types::typedtree::{
-    ApplyArg, Case, Constant as TConstant, Expression, ExpressionDesc, FunctionParam,
+    ApplyArg, Case, Constant as TConstant, EnvRef, Expression, ExpressionDesc, FunctionParam,
     ModuleCoercion, ModuleExpr, ModuleExprDesc, Partial, Pattern, PatternDesc, RecordField,
-    Structure, StructureItem, StructureItemDesc, ValueBinding, TypedArena, TPatIdx, EnvRef,
+    Structure, StructureItem, StructureItemDesc, TypedArena, ValueBinding,
 };
 
 // Keep these aligned with compiler/ml/predef.ml's allocation order. The
@@ -455,10 +454,6 @@ impl From<Location> for SrcLoc {
         SrcLoc::Decl(loc)
     }
 }
-
-/// A record label as `resolve_all_record_labels` reports it: name, position,
-/// mutability and record representation.
-type RecordLabelInfo = (String, i32, TypeMutableFlag, RecordRepresentation);
 
 /// An error found while translating to raw Lambda.
 #[derive(Debug, Clone)]
@@ -989,31 +984,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             .iter()
             .find_map(|case| self.id_of_pattern(self.ta.pattern(case.c_lhs)))
             .unwrap_or_else(|| self.fresh_ident(default))
-    }
-
-    /// The labels of `lbl.lbl_all`: OCaml's make_record_matching iterates
-    /// over every field of the record.
-    fn resolve_all_record_labels(&self, lbl: &LabelDescription) -> Option<Vec<RecordLabelInfo>> {
-        // `lbl.lbl_all`: every pattern label carries its record's array.
-        let labels = self.type_ctx.label_all(lbl.lbl_all).unwrap_or_else(|| {
-            panic!(
-                "record pattern label `{}` carries no lbl_all array ({:?})",
-                lbl.lbl_name, lbl.lbl_all
-            )
-        });
-        Some(
-            labels
-                .into_iter()
-                .map(|label| {
-                    (
-                        label.lbl_runtime_name.to_string(),
-                        label.lbl_pos,
-                        label.lbl_mut,
-                        label.lbl_repres,
-                    )
-                })
-                .collect(),
-        )
     }
 
     fn global_path(&self) -> Option<crate::types::Path> {
@@ -3151,7 +3121,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         let rb = self.b;
         match path.view() {
@@ -3163,7 +3132,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
             }
             crate::types::path::PathView::Pdot(prefix, name, pos) => {
-                let prefix_lam = self.translate_normal_path_raw_in_env(env, prefix, loc);
+                let prefix_lam = self.translate_normal_path_raw_in_env(env, prefix);
                 // OCaml compiler/ml/lambda.ml:635-643 preserves the Pdot
                 // runtime position while translating paths. If Rust path
                 // normalization produced a synthetic -1, recover the same
@@ -3182,7 +3151,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         },
                     ),
                     &[prefix_lam],
-                    self.lam_loc(loc),
+                    // transl_path.ml:30-35: a path's reads have no location.
+                    LamLoc::NONE,
                 )
             }
             crate::types::path::PathView::Papply(_, _) => rb.unit(),
@@ -3378,12 +3348,14 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     fn module_declaration_for_path_normalization<'e>(
         env: &'e crate::types::env::Env,
         path: &crate::types::Path,
-    ) -> Option<&'e crate::types::decl::ModuleDeclaration> {
+    ) -> Option<std::borrow::Cow<'e, crate::types::decl::ModuleDeclaration>> {
         match path.view() {
             // OCaml Env.find_module resolves Pident through IdTbl.find_same
             // (compiler/ml/env.ml:865-875). Do not let an opened same-name
             // component answer for an already-selected persistent root.
-            crate::types::path::PathView::Pident(id) => env.find_module_same(id).ok(),
+            crate::types::path::PathView::Pident(id) => {
+                env.find_module_same(id).ok().map(std::borrow::Cow::Borrowed)
+            }
             crate::types::path::PathView::Pdot(..) => env.lookup_module(path).ok(),
             crate::types::path::PathView::Papply(..) => None,
         }
@@ -3675,19 +3647,18 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    fn translate_module_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
+    fn translate_module_path_raw(&mut self, path: &crate::types::Path) -> RawLambda {
         let normalized = self.normalize_module_path_in_env(self.env, path);
-        self.translate_normal_path_raw_in_env(self.env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
 
     fn translate_module_path_raw_in_env(
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         let normalized = self.normalize_module_path_in_env(env, path);
-        self.translate_normal_path_raw_in_env(env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
     fn translate_value_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
@@ -3698,7 +3669,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
             return lam;
         }
-        self.translate_normal_path_raw_in_env(self.env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
 
     fn translate_value_path_raw_in_env(
@@ -3714,7 +3685,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
             return lam;
         }
-        self.translate_normal_path_raw_in_env(env, &normalized, loc)
+        self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
     /// `Transl_path.transl_extension_path env path`
@@ -4048,10 +4019,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             ModuleCoercion::Tcoerce_alias(env_ref, path, inner) => {
                 self.name_lambda_raw(strict, arg, |this, _| {
                     let translated = if let Some(env) = this.type_ctx.get_typed_env(*env_ref) {
-                        this.translate_normal_path_raw_in_env(env.as_ref(), path, loc)
+                        this.translate_normal_path_raw_in_env(env.as_ref(), path)
                     } else {
                         let env = this.env;
-                        this.translate_normal_path_raw_in_env(env, path, loc)
+                        this.translate_normal_path_raw_in_env(env, path)
                     };
                     this.apply_coercion_raw(loc, LetKind::Alias, inner, translated)
                 })
@@ -4264,9 +4235,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             ModuleExprDesc::Tmod_ident(path, _) => {
                 let loc = module_expr.mod_loc;
                 let arg = if let Some(env) = self.env_for_module_expr(module_expr) {
-                    self.translate_module_path_raw_in_env(env.as_ref(), path, SrcLoc::from(loc))
+                    self.translate_module_path_raw_in_env(env.as_ref(), path)
                 } else {
-                    self.translate_module_path_raw(path, SrcLoc::from(loc))
+                    self.translate_module_path_raw(path)
                 };
                 self.apply_coercion_raw(loc, LetKind::Strict, cc, arg)
             }
@@ -4431,9 +4402,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
                 let loc = module_expr.mod_loc;
                 let arg = if let Some(env) = self.env_for_module_expr(module_expr) {
-                    self.translate_module_path_raw_in_env(env.as_ref(), path, SrcLoc::from(loc))
+                    self.translate_module_path_raw_in_env(env.as_ref(), path)
                 } else {
-                    self.translate_module_path_raw(path, SrcLoc::from(loc))
+                    self.translate_module_path_raw(path)
                 };
                 self.apply_coercion_raw(loc, LetKind::Strict, cc, arg)
             }
@@ -5333,28 +5304,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         exn_id,
                     )
                 } else {
-                    // For single-case matches with unboxed constructor patterns,
-                    // use the irrefutable path which correctly handles transparent field access.
-                    if cases.len() == 1 && self.ta.cases(*cases)[0].c_guard.is_none() {
-                        if let PatternDesc::Tpat_construct(_, cstr, _) =
-                            &self.ta.pattern(self.ta.cases(*cases)[0].c_lhs).pat_desc
-                        {
-                            if matches!(
-                                cstr.cstr_kind,
-                                crate::types::ConstructorKind::Ordinary(reference)
-                                    if matches!(reference.representation(self.type_ctx),
-                                        crate::types::VariantConstructorCase::Block(ref block)
-                                            if block.is_untagged())
-                            ) {
-                                if let Some(result) = self.compile_irrefutable_match_raw(
-                                    self.ta.expr(*scrut),
-                                    self.ta.cases(*cases),
-                                ) {
-                                    return result;
-                                }
-                            }
-                        }
-                    }
                     let partial = *partial;
                     let loc = expr.exp_loc;
                     // Use full matching compiler (ported from OCaml's matching.ml)
@@ -5859,541 +5808,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    fn compile_irrefutable_match_raw(
-        &mut self,
-        scrut: &Expression,
-        cases: &[Case],
-    ) -> Option<RawLambda> {
-        let rb = self.b;
-        if cases.len() != 1 || cases[0].c_guard.is_some() {
-            return None;
-        }
-
-        if !self.is_irrefutable_pattern(self.ta.pattern(cases[0].c_lhs)) {
-            return None;
-        }
-
-        let body = self.convert_expr_raw(self.ta.expr(cases[0].c_rhs));
-        let scrut_lam = self.convert_expr_raw(scrut);
-
-        // OCaml's compile_matching uses args=[(arg, Strict)], which means
-        // when arg_to_var creates a temp for a non-variable scrutinee, it
-        // gets a Strict binding. Match this for non-trivial patterns.
-        let scrut_is_var = rb.as_var(scrut_lam).is_some();
-        match &self.ta.pattern(cases[0].c_lhs).pat_desc {
-            pat_desc if matches!(pat_desc, PatternDesc::Tpat_var(_, _)) || scrut_is_var => {
-                // Simple var pattern or variable scrutinee — no wrapping needed
-                Some(self.bind_irrefutable_pattern_raw(
-                    self.ta.pattern(cases[0].c_lhs),
-                    scrut_lam,
-                    body,
-                ))
-            }
-            _ => {
-                // Non-variable scrutinee with complex pattern (record, tuple, etc.)
-                // OCaml's compile_matching binds with Strict via arg_to_var
-                let match_id = self.fresh_ident("match");
-                let bound = self.bind_irrefutable_pattern_raw(
-                    self.ta.pattern(cases[0].c_lhs),
-                    rb.var(match_id),
-                    body,
-                );
-                Some(rb.let_(LetKind::Strict, match_id, scrut_lam, bound))
-            }
-        }
-    }
-
-    fn bind_constructor_args_irrefutably_raw(
-        &mut self,
-        scrut_id: &Ident,
-        pat: &Pattern,
-        cstr: &crate::types::ConstructorDescription,
-        args: &[TPatIdx],
-        body: RawLambda,
-    ) -> RawLambda {
-        let rb = self.b;
-        let ta = self.ta;
-        let args: smallvec::SmallVec<[&Pattern; 4]> = args.iter().map(|&p| ta.pattern(p)).collect();
-        let args = args.as_slice();
-        if cstr.cstr_inlined.is_some() {
-            return match args {
-                [arg_pat] => self.bind_irrefutable_pattern_raw(arg_pat, rb.var(*scrut_id), body),
-                [] => body,
-                _ => rb.unit(),
-            };
-        }
-
-        let pat_loc = pat.pat_loc;
-        let mut result = body;
-
-        if constructor_has_optional_shape(cstr) {
-            if let [arg_pat] = args {
-                let from_option = self
-                    .type_ctx
-                    .get_typed_env(arg_pat.pat_env)
-                    .map(|env| {
-                        if type_cannot_contain_undefined(
-                            self.type_ctx,
-                            env.as_ref(),
-                            arg_pat.pat_type,
-                        ) {
-                            Primitive::PvalFromOptionNotNest
-                        } else {
-                            Primitive::PvalFromOption
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        if type_cannot_contain_undefined_no_env(self.type_ctx, arg_pat.pat_type) {
-                            Primitive::PvalFromOptionNotNest
-                        } else {
-                            Primitive::PvalFromOption
-                        }
-                    });
-                let payload = rb.prim(from_option, &[rb.var(*scrut_id)], self.lam_loc(pat_loc));
-                // For Tpat_any, OCaml's matching.ml still creates a binding
-                if matches!(arg_pat.pat_desc, PatternDesc::Tpat_any) {
-                    let match_id = self.fresh_ident("match");
-                    result = rb.let_(LetKind::Alias, match_id, payload, result);
-                } else {
-                    // matching.ml:2407-2410 (`lower_bind`): eliminates
-                    // `let v = val_from_option(x) in v`.
-                    if let PatternDesc::Tpat_var(id, _) = &arg_pat.pat_desc
-                        && let Some(body_id) = rb.as_var(result)
-                        && body_id.same(id)
-                    {
-                        return payload;
-                    }
-                    result = self.bind_irrefutable_pattern_raw(arg_pat, payload, result);
-                }
-                return result;
-            }
-        }
-
-        for (idx, arg_pat) in args.iter().enumerate() {
-            let field = match cstr.cstr_kind {
-                crate::types::ConstructorKind::Ordinary(reference) => {
-                    match reference.representation(self.type_ctx) {
-                        crate::types::VariantConstructorCase::Block(block)
-                            if block.is_untagged() =>
-                        {
-                            rb.var(*scrut_id)
-                        }
-                        crate::types::VariantConstructorCase::Block(_) => rb.prim(
-                            Primitive::Pfield(
-                                idx as i32,
-                                if cstr.cstr_name == "::" {
-                                    FieldDbgInfo::Cons
-                                } else {
-                                    FieldDbgInfo::Variant
-                                },
-                            ),
-                            &[rb.var(*scrut_id)],
-                            self.lam_loc(pat_loc),
-                        ),
-                        crate::types::VariantConstructorCase::Constant(_) => {
-                            unreachable!("constant constructor payload")
-                        }
-                    }
-                }
-                crate::types::ConstructorKind::Extension(_) => rb.prim(
-                    Primitive::Pfield(idx as i32 + 1, FieldDbgInfo::Extension),
-                    &[rb.var(*scrut_id)],
-                    self.lam_loc(pat_loc),
-                ),
-            };
-            // For Tpat_any, OCaml's matching.ml still creates a binding
-            // (let (match/N =a (field:var/K scrut)) body). Match this behavior.
-            if matches!(arg_pat.pat_desc, PatternDesc::Tpat_any) {
-                let match_id = self.fresh_ident("match");
-                result = rb.let_(LetKind::Alias, match_id, field, result);
-            } else {
-                result = self.bind_irrefutable_pattern_raw(arg_pat, field, result);
-            }
-        }
-
-        result
-    }
-
-    fn is_irrefutable_pattern(&self, pat: &Pattern) -> bool {
-        match &pat.pat_desc {
-            PatternDesc::Tpat_any | PatternDesc::Tpat_var(_, _) => true,
-            PatternDesc::Tpat_alias(inner, _, _) => {
-                self.is_irrefutable_pattern(self.ta.pattern(*inner))
-            }
-            PatternDesc::Tpat_tuple(items) => self
-                .ta
-                .patterns(*items)
-                .all(|pat| self.is_irrefutable_pattern(pat)),
-            // OCaml `Parmatch.irrefutable` = `le_pat pat omega`, which falls back to
-            // `satisfiable` for arrays: an array pattern never covers every length.
-            PatternDesc::Tpat_array(_) => false,
-            PatternDesc::Tpat_record(fields, _, _) => fields
-                .iter()
-                .all(|(_, _, pat, _)| self.is_irrefutable_pattern(self.ta.pattern(*pat))),
-            PatternDesc::Tpat_construct(_, cstr, args) => match cstr.cstr_kind {
-                crate::types::ConstructorKind::Extension(_) => false,
-                crate::types::ConstructorKind::Ordinary(reference) => {
-                    let has_one_constructor = self
-                        .type_ctx
-                        .with_variant_layout(reference.variant, |layout| {
-                            layout.constructors.len() == 1
-                        });
-                    match reference.representation(self.type_ctx) {
-                        crate::types::VariantConstructorCase::Constant(_) => {
-                            args.is_empty() && has_one_constructor
-                        }
-                        crate::types::VariantConstructorCase::Block(_) => {
-                            has_one_constructor
-                                && self
-                                    .ta
-                                    .patterns(*args)
-                                    .all(|pat| self.is_irrefutable_pattern(pat))
-                        }
-                    }
-                }
-            },
-            PatternDesc::Tpat_variant(_, Some(inner), _) => {
-                self.is_irrefutable_pattern(self.ta.pattern(*inner))
-            }
-            PatternDesc::Tpat_variant(_, None, _) => false,
-            // Matched through the full compiler, which lowers dict patterns.
-            PatternDesc::Tpat_constant(_)
-            | PatternDesc::Tpat_interval(..)
-            | PatternDesc::Tpat_or(_, _, _)
-            | PatternDesc::Tpat_dict(_) => false,
-        }
-    }
-
-    fn bind_irrefutable_pattern_raw(
-        &mut self,
-        pat: &Pattern,
-        scrut: RawLambda,
-        body: RawLambda,
-    ) -> RawLambda {
-        let rb = self.b;
-        match &pat.pat_desc {
-            PatternDesc::Tpat_any => body,
-            PatternDesc::Tpat_var(id, _) => {
-                // OCaml's bind_check: skip binding when scrut is already the same variable
-                if let Some(v) = rb.as_var(scrut) {
-                    if v.same(id) {
-                        return body;
-                    }
-                }
-                rb.let_(LetKind::Alias, *id, scrut, body)
-            }
-            PatternDesc::Tpat_alias(inner, id, _) => {
-                let inner = self.bind_irrefutable_pattern_raw(self.ta.pattern(*inner), scrut, body);
-                // OCaml's bind_check: skip binding when scrut is already the same variable
-                if let Some(v) = rb.as_var(scrut) {
-                    if v.same(id) {
-                        return inner;
-                    }
-                }
-                rb.let_(LetKind::Alias, *id, scrut, inner)
-            }
-            PatternDesc::Tpat_tuple(items) => {
-                let (tmp, wrap_tmp) = match rb.as_var(scrut) {
-                    Some(id) => (id, None),
-                    None => {
-                        let tmp = self.fresh_ident("match");
-                        (tmp, Some((tmp, scrut)))
-                    }
-                };
-                let pat_loc = pat.pat_loc;
-                let mut result = body;
-                for (idx, item) in self.ta.patterns(*items).enumerate() {
-                    let field = rb.prim(
-                        Primitive::Pfield(idx as i32, FieldDbgInfo::Tuple),
-                        &[rb.var(tmp)],
-                        self.lam_loc(pat_loc),
-                    );
-                    // OCaml's make_tuple_matching always generates field access
-                    // for ALL positions, even wildcards. The wildcard gets a
-                    // fresh "match" ident that's never used.
-                    if matches!(item.pat_desc, PatternDesc::Tpat_any) {
-                        let match_id = self.fresh_ident("match");
-                        result = rb.let_(LetKind::Alias, match_id, field, result);
-                    } else {
-                        result = self.bind_irrefutable_pattern_raw(item, field, result);
-                    }
-                }
-                match wrap_tmp {
-                    // OCaml's bind_check uses Alias for field accesses (pure expressions),
-                    // Strict for computations.
-                    Some((tmp, scrut)) => {
-                        let kind = if matches!(
-                            rb.get().view(scrut),
-                            View::Prim(Primitive::Pfield(_, _), _, _)
-                        ) {
-                            LetKind::Alias
-                        } else {
-                            LetKind::Strict
-                        };
-                        rb.let_(kind, tmp, scrut, result)
-                    }
-                    None => result,
-                }
-            }
-            PatternDesc::Tpat_record(fields, _, rest) => {
-                let (tmp, wrap_tmp) = match rb.as_var(scrut) {
-                    Some(id) => (id, None),
-                    None => {
-                        let tmp = self.fresh_ident("match");
-                        (tmp, Some((tmp, scrut)))
-                    }
-                };
-                let mut result = match rest {
-                    Some(rest) => rb.let_(
-                        LetKind::Strict,
-                        rest.rest_ident,
-                        rb.prim(
-                            Primitive::PrecordRest(rest.excluded_runtime_labels.clone()),
-                            &[rb.var(tmp)],
-                            self.lam_loc(pat.pat_loc),
-                        ),
-                        body,
-                    ),
-                    None => body,
-                };
-
-                // OCaml's make_record_matching binds ALL fields (from lbl_all),
-                // not just the ones mentioned in the pattern.
-                // Build a map of pattern-mentioned positions.
-                let mut mentioned: HashMap<
-                    i32,
-                    (
-                        &crate::types::typedtree::Loc<LidentIdx>,
-                        &LabelDescription,
-                        &Pattern,
-                    ),
-                > = HashMap::new();
-                for (lid, lbl, inner_pat, _) in fields.iter() {
-                    mentioned.insert(lbl.lbl_pos, (lid, lbl, self.ta.pattern(*inner_pat)));
-                }
-
-                // Try to resolve all labels for this record type
-                let first_lbl = fields.first().map(|(_, lbl, _, _)| lbl);
-                let all_labels = first_lbl.and_then(|lbl| self.resolve_all_record_labels(lbl));
-                let pat_loc_idx = pat.pat_loc;
-
-                if let Some(all_labels) = all_labels {
-                    // Handle unboxed records separately (field IS the scrutinee)
-                    if all_labels.iter().any(|(_, _, _, repr)| {
-                        matches!(repr, RecordRepresentation::RecordUnboxed(_))
-                    }) {
-                        for (_, pos, _, repr) in all_labels.iter() {
-                            if !matches!(repr, RecordRepresentation::RecordUnboxed(_)) {
-                                continue;
-                            }
-                            if let Some((_, _, inner_pat)) = mentioned.get(pos) {
-                                let field = rb.var(tmp);
-                                if let PatternDesc::Tpat_var(id, _) = &inner_pat.pat_desc {
-                                    result = rb.let_(LetKind::Alias, *id, field, result);
-                                } else {
-                                    result =
-                                        self.bind_irrefutable_pattern_raw(inner_pat, field, result);
-                                }
-                            }
-                        }
-                    } else {
-                        // Collect non-skipped field indices and their let-kinds.
-                        // OCaml's compile_match processes fields in position order (0..N),
-                        // then bind_check uses lower_bind for Alias fields which pushes
-                        // them past existing Alias Llets. StrictOpt (mutable) fields stay
-                        // at the outermost position. We simulate this reordering here.
-                        let mut field_indices: Vec<(usize, LetKind)> = Vec::new();
-                        for (idx, (_, _, mutflag, _)) in all_labels.iter().enumerate() {
-                            let kind = if matches!(mutflag, TypeMutableFlag::Mutable) {
-                                LetKind::StrictOpt
-                            } else {
-                                LetKind::Alias
-                            };
-                            field_indices.push((idx, kind));
-                        }
-
-                        // Compute OCaml's output order (outermost first).
-                        // OCaml's compile_match unwinds from last field to first:
-                        // - StrictOpt: wraps outside everything (insert at front)
-                        // - Alias: lower_bind pushes past leading Alias entries
-                        //   (insert at first non-Alias position)
-                        let mut ocaml_order: Vec<(usize, LetKind)> = Vec::new();
-                        for &(idx, kind) in field_indices.iter().rev() {
-                            if kind == LetKind::StrictOpt {
-                                ocaml_order.insert(0, (idx, kind));
-                            } else {
-                                // Alias: find position of first non-Alias entry
-                                let insert_pos = ocaml_order
-                                    .iter()
-                                    .position(|(_, k)| *k != LetKind::Alias)
-                                    .unwrap_or(ocaml_order.len());
-                                ocaml_order.insert(insert_pos, (idx, kind));
-                            }
-                        }
-
-                        // Iterate in REVERSE of ocaml_order for inside-out wrapping.
-                        // Last in ocaml_order (innermost) is wrapped first.
-                        for &(idx, _) in ocaml_order.iter().rev() {
-                            let (name, pos, mutflag, repr) = &all_labels[idx];
-
-                            let field_pos = match repr {
-                                RecordRepresentation::RecordExtension => pos + 1,
-                                _ => *pos,
-                            };
-                            let info = match repr {
-                                RecordRepresentation::RecordRegular
-                                | RecordRepresentation::RecordArray => {
-                                    FieldDbgInfo::Record { name: crate::name::Name::new(name) }
-                                }
-                                RecordRepresentation::RecordInlined { .. } => {
-                                    FieldDbgInfo::RecordInline { name: crate::name::Name::new(name) }
-                                }
-                                RecordRepresentation::RecordExtension => {
-                                    FieldDbgInfo::RecordExtension { name: crate::name::Name::new(name) }
-                                }
-                                RecordRepresentation::RecordUnboxed(_) => unreachable!(),
-                            };
-                            let field_let_kind = if matches!(mutflag, TypeMutableFlag::Mutable) {
-                                LetKind::StrictOpt
-                            } else {
-                                LetKind::Alias
-                            };
-
-                            let loc = if let Some((lid, _, _)) = mentioned.get(pos) {
-                                lid.loc
-                            } else {
-                                pat_loc_idx
-                            };
-
-                            let field = rb.prim(
-                                Primitive::Pfield(field_pos, info),
-                                &[rb.var(tmp)],
-                                self.lam_loc(loc),
-                            );
-
-                            if let Some((_, _, inner_pat)) = mentioned.get(pos) {
-                                // Mentioned in pattern: bind using the pattern's variable
-                                if let PatternDesc::Tpat_var(id, _) = &inner_pat.pat_desc {
-                                    result = rb.let_(field_let_kind, *id, field, result);
-                                } else {
-                                    result =
-                                        self.bind_irrefutable_pattern_raw(inner_pat, field, result);
-                                }
-                            } else {
-                                // Not mentioned: bind to a fresh match/N variable (OCaml's omega pattern)
-                                let fresh = self.fresh_ident("match");
-                                result = rb.let_(field_let_kind, fresh, field, result);
-                            }
-                        }
-                    }
-                } else {
-                    // Fallback: bind only mentioned fields (can't resolve all labels)
-                    for (lid, lbl, inner_pat, _) in fields.iter() {
-                        let field = match &lbl.lbl_repres {
-                            RecordRepresentation::RecordUnboxed(_) => rb.var(tmp),
-                            _ => {
-                                let (pos, info) = raw_record_field_access(lbl);
-                                rb.prim(
-                                    Primitive::Pfield(pos, info),
-                                    &[rb.var(tmp)],
-                                    self.lam_loc(lid.loc),
-                                )
-                            }
-                        };
-                        let field_let_kind = if matches!(lbl.lbl_mut, TypeMutableFlag::Mutable) {
-                            LetKind::StrictOpt
-                        } else {
-                            LetKind::Alias
-                        };
-                        if let PatternDesc::Tpat_var(id, _) = &self.ta.pattern(*inner_pat).pat_desc
-                        {
-                            result = rb.let_(field_let_kind, *id, field, result);
-                        } else {
-                            result = self.bind_irrefutable_pattern_raw(
-                                self.ta.pattern(*inner_pat),
-                                field,
-                                result,
-                            );
-                        }
-                    }
-                }
-
-                match wrap_tmp {
-                    Some((tmp, scrut)) => rb.let_(LetKind::Alias, tmp, scrut, result),
-                    None => result,
-                }
-            }
-            PatternDesc::Tpat_array(items) => {
-                let (tmp, wrap_tmp) = match rb.as_var(scrut) {
-                    Some(id) => (id, None),
-                    None => {
-                        let tmp = self.fresh_ident("array");
-                        (tmp, Some((tmp, scrut)))
-                    }
-                };
-                let pat_loc = pat.pat_loc;
-                let mut result = body;
-                for (idx, item) in self.ta.patterns(*items).enumerate() {
-                    let field = rb.prim(
-                        Primitive::Parrayrefs,
-                        &[rb.var(tmp), rb.const_(Constant::int(idx as i32))],
-                        self.lam_loc(pat_loc),
-                    );
-                    result = self.bind_irrefutable_pattern_raw(item, field, result);
-                }
-                match wrap_tmp {
-                    Some((tmp, scrut)) => rb.let_(LetKind::Alias, tmp, scrut, result),
-                    None => result,
-                }
-            }
-            PatternDesc::Tpat_construct(_, cstr, args)
-                if constructor_payload_is_unboxed(self.type_ctx, cstr) =>
-            {
-                self.ta.pattern_list(*args).first().map_or(body, |arg| {
-                    self.bind_irrefutable_pattern_raw(self.ta.pattern(*arg), scrut, body)
-                })
-            }
-            PatternDesc::Tpat_construct(_, cstr, args)
-                if matches!(
-                    constructor_case(self.type_ctx, cstr),
-                    Some(crate::types::VariantConstructorCase::Constant(_))
-                ) && args.is_empty() =>
-            {
-                body
-            }
-            PatternDesc::Tpat_construct(_, cstr, args) => {
-                // Single-constructor block type: bind fields directly from scrutinee
-                let (scrut_id, wrap_let) = match rb.as_var(scrut) {
-                    Some(id) => (id, None),
-                    None => {
-                        let id = self.fresh_ident("match");
-                        (id, Some((id, scrut)))
-                    }
-                };
-                let result = self.bind_constructor_args_irrefutably_raw(
-                    &scrut_id,
-                    pat,
-                    cstr,
-                    self.ta.pattern_list(*args),
-                    body,
-                );
-                match wrap_let {
-                    Some((id, value)) => rb.let_(LetKind::Alias, id, value, result),
-                    None => result,
-                }
-            }
-            PatternDesc::Tpat_variant(_, Some(inner), _) => {
-                let payload = rb.prim(
-                    Primitive::Pfield(1, FieldDbgInfo::PolyVarContent),
-                    &[scrut],
-                    self.lam_loc(pat.pat_loc),
-                );
-                self.bind_irrefutable_pattern_raw(self.ta.pattern(*inner), payload, body)
-            }
-            _ => unreachable!("expected irrefutable pattern"),
-        }
-    }
-
     /// O(1) accounting around ordinary conversion; no profiling locals in the
     /// disabled structure traversal. The conversion itself is unchanged.
     #[cold]
@@ -6430,94 +5844,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         let rb = self.b;
         match rec_flag {
             crate::parser::ast::RecFlag::Nonrecursive => {
-                if bindings.iter().any(|binding| {
-                    simple_let_binding_id(self.ta, binding).is_none()
-                        && !self.is_irrefutable_pattern(self.ta.pattern(binding.vb_pat))
-                }) {
-                    // Use OCaml's simple_for_let / for_let approach via full matching compiler
-                    let converted_bindings = bindings
-                        .iter()
-                        .map(|binding| {
-                            let mut value = self
-                                .with_warning_scope(&binding.vb_attributes, |this| {
-                                    this.convert_expr_raw(self.ta.expr(binding.vb_expr))
-                                });
-                            let inline_attr =
-                                self.get_inline_attribute_from(&binding.vb_attributes);
-                            value =
-                                self.apply_inline_attribute_raw(value, binding.vb_loc, inline_attr);
-                            (binding, value)
-                        })
-                        .collect::<Vec<_>>();
-                    let mut acc = body;
-                    for (binding, value) in converted_bindings.into_iter().rev() {
-                        if let Some(id) = simple_let_binding_id(self.ta, binding) {
-                            if nonrecursive_alias_any_binding(self.ta, binding) {
-                                self.next_raise_count();
-                            }
-                            let kind = match &self.ta.pattern(binding.vb_pat).pat_desc {
-                                PatternDesc::Tpat_alias(inner, _, _)
-                                    if matches!(
-                                        self.ta.pattern(*inner).pat_desc,
-                                        PatternDesc::Tpat_any
-                                    ) && rb.as_var(value).is_some() =>
-                                {
-                                    LetKind::Alias
-                                }
-                                _ => LetKind::Strict,
-                            };
-                            acc = rb.let_(kind, id, value, acc);
-                        } else {
-                            // Use matching compiler's for_let (OCaml: Matching.for_let)
-                            let pat_act_list = vec![(self.ta.pattern(binding.vb_pat), acc.into())];
-                            let loc = self.ta.pattern(binding.vb_pat).pat_loc;
-                            let loc_for_handler = self.loc(loc);
-                            let fname = self.basename_for_loc(loc_for_handler);
-                            let arena = self.arena;
-                            let handler_fun = move || {
-                                arena.require_locations();
-                                let line = loc_for_handler.loc_start.line;
-                                let char_pos = loc_for_handler.loc_start.column();
-                                let match_failure_ident = predef_exception_ident(
-                                    "Match_failure",
-                                    PREDEF_MATCH_FAILURE_STAMP,
-                                );
-                                let exn = rb.global_module(match_failure_ident);
-                                let payload = rb.const_(Constant::Block {
-                                    tag_info: Box::new(TagInfo::Tuple),
-                                    elements: vec![
-                                        Constant::const_string(&fname),
-                                        Constant::int(line),
-                                        Constant::int(char_pos),
-                                    ],
-                                });
-                                rb.prim(
-                                    Primitive::Praise,
-                                    &[rb.prim(
-                                        Primitive::Pmakeblock(
-                                            TagInfo::Extension,
-                                            Mutable::Immutable,
-                                        ),
-                                        &[exn, payload],
-                                        LamLoc::NONE,
-                                    )],
-                                    LamLoc::NONE,
-                                )
-                            };
-                            let store = full_matching::PatStore::default();
-                            let pa = full_matching::PatArena::new(self.ta, &store);
-                            acc = self.compile_matching_with_synced_stamps(
-                                &pa,
-                                handler_fun,
-                                value,
-                                pat_act_list,
-                                Partial::Partial,
-                            );
-                        }
-                    }
-                    return acc;
-                }
-
                 let converted_bindings = bindings
                     .iter()
                     .map(|binding| {
@@ -6548,7 +5874,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             _ => LetKind::Strict,
                         };
                         acc = rb.let_(kind, id, value, acc);
-                    } else if self.is_irrefutable_pattern(self.ta.pattern(binding.vb_pat)) {
+                    } else {
                         acc = self.for_let_with_synced_stamps(
                             self.ta.pattern(binding.vb_pat).pat_loc,
                             value,
@@ -7981,7 +7307,6 @@ mod tests {
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered = converter.translate_module_path_raw(
             &crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
-            SrcLoc::from(Location::none()),
         );
 
         assert!(matches!(
@@ -8004,7 +7329,6 @@ mod tests {
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered = converter.translate_module_path_raw(
             &crate::types::path::Path::pident(side_effect),
-            SrcLoc::from(Location::none()),
         );
         let possible_required_modules = converter.take_possible_required_modules();
 

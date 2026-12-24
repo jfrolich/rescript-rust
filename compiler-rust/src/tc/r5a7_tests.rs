@@ -30,7 +30,6 @@ fn generated_signs_agree_with_todays_checker() {
             accepted: 1294,
             refused: 1088,
             refused_later: 58,
-            not_built: 0,
             tied: 2,
             declined: 58,
             mutual: 64,
@@ -50,7 +49,6 @@ fn generated_rounds_agree_with_todays_checker() {
             accepted: 1917,
             refused: 583,
             refused_later: 0,
-            not_built: 0,
             tied: 0,
             declined: 0,
             mutual: 750,
@@ -105,7 +103,8 @@ fn the_signs_of_a_private_type_count() {
         types.variances.truncate(group.start);
         types.injective_bits.truncate(group.start);
         let result = with_group(&source(&signed), |arena, declarations| {
-            side.decls.properties(&mut side.c, arena, declarations)
+            let worker = &mut side.worker;
+            worker.decls.properties(&mut worker.c, arena, declarations)
         });
         let new = result.ok().map(|()| {
             let types = &side.c.types;
@@ -123,8 +122,7 @@ fn the_signs_of_a_private_type_count() {
         } else {
             &mut refused
         } += 1;
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
     }
     println!("private: accepted {accepted} refused {refused}");
     assert_eq!((accepted, refused), (916, 254));
@@ -248,8 +246,7 @@ fn predefined_variants_have_the_variance_of_their_constructors() {
             signature.contains(&format!("immediate={}", declared.immediate)),
             "{text}"
         );
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
     }
     assert_eq!(judged, 5);
 }
@@ -338,7 +335,8 @@ fn the_kernel_reads_which_parameters_of_another_unit_are_injective() {
                 .filter(|number| !number.is_empty())
                 .map(|number| number.parse::<u8>().unwrap() & INJECTIVE != 0)
                 .collect();
-            let manifest = side.c.g.repr(side.decls.rows[at as usize].manifest);
+            let manifest = side.decls.rows[at as usize].manifest;
+            let manifest = side.c.g.repr(manifest);
             let foreign = side.c.g.nodes[manifest.0 as usize].a;
             assert_ne!(foreign, at);
             for index in [at, foreign] {
@@ -525,21 +523,21 @@ fn fixed_programs_have_ocamls_answers() {
     answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
 }
 
-/// What declines: any other attribute beside `@immediate`, and a payload.
+/// `Builtin_attributes.immediate` reads the name only: a payload, a second one
+/// and other attributes change nothing.
 #[test]
-fn an_attribute_that_is_not_kept_declines() {
+fn immediate_is_read_by_its_name() {
     let mut side = NewSide::new();
-    for text in [
-        "@immediate(\"x\") type t = int",
-        "@immediate @immediate type t = int",
-        "@immediate @foo type t = int",
-        "type a = int\n@deprecated and b = int",
+    let once = side.judge("@immediate type t = int");
+    assert!(matches!(once, Verdict::Accepted(_)));
+    for attributes in [
+        "@immediate(\"x\")",
+        "@immediate @immediate",
+        "@foo @immediate @bar",
     ] {
-        assert_eq!(
-            side.judge(text),
-            Verdict::Declined(Declined::RecordAttribute),
-            "{text}"
-        );
+        assert!(side.judge(&format!("{attributes} type t = int")) == once);
+        let refused = side.judge(&format!("{attributes} type t = string"));
+        assert_eq!(refused, Verdict::Rejected);
     }
 }
 

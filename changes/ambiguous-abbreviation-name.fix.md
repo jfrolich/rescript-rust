@@ -1,0 +1,1 @@
+- An error about a type that would escape the scope of its equation names the abbreviation, as in `M.p<'v> (defined as int)`, also where the other type is a variable that occurs in it.
