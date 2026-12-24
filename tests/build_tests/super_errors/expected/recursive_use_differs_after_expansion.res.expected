@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/recursive_use_differs_after_expansion.res[0m:[2m3:1-69[0m
+
+  1 [2m│[0m // `second<'k, int>` is `int`, not the parameter.
+  2 [2m│[0m type second<'a, 'b> = 'b
+  [1;31m3[0m [2m│[0m [1;31mtype rec tree<'k> = [#leaf('k) | #node(array<tree<second<'k, int>>>)][0m
+  4 [2m│[0m 
+
+  In the definition of tree, type tree<second<'k, int>> should be tree<'k>

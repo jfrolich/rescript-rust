@@ -926,7 +926,8 @@ impl LambdaCompiler {
 
         if needs_spread {
             if let Some(last) = assembled.pop() {
-                assembled.push(JE::new(ExprKind::Spread(last), &mut self.j));
+                // js_exp_make.ml:1835 `{last with expression_desc = Spread last}`.
+                assembled.push(self.j.rekind_expr(last, ExprKind::Spread(last)));
             }
         }
 
@@ -1024,10 +1025,10 @@ impl LambdaCompiler {
                             }
                             props.push((PropertyName::lit(name.clone()), value));
                         }
-                        other => {
+                        _ => {
                             optional_assignments.push(PendingOptionalAssignment {
                                 name: name.clone(),
-                                arg: JE::new(other, &mut self.j),
+                                arg,
                                 arg_type: obj_param.obj_arg_type.clone(),
                                 for_sure_no_nested_option: *for_sure_no_nested_option,
                             });

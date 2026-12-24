@@ -145,11 +145,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let mut value = self.js.object(&mut self.arena, mark, record.info);
         self.object_scratch.values = values;
-        if self
-            .locations
-            .and_then(|locations| locations.get(record.loc))
-            .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0)
-        {
+        if self.is_located(record.loc) {
             self.js.locate(&mut self.arena, &mut value, record.loc);
         }
         self.primitive_result(

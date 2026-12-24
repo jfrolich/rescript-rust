@@ -862,7 +862,7 @@ impl LambdaCompiler {
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
         let candidate = if CHECK {
             Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
-                locations: self.source_map_enabled.then_some(&self.lam_locs),
+                locations: self.source_map_enabled.then_some(&mut self.lam_locs),
                 resolver: self.module_path_resolver.as_ref(),
                 cross_module_inline: self.cross_module_inline,
                 check_div_by_zero: self.check_div_by_zero,
@@ -2903,6 +2903,9 @@ impl LambdaCompiler {
         declared
     }
 
+    /// `compile_stringswitch` in `Declare (kind, id)`: the declaration goes to
+    /// the statement of the dispatch, after the statements of the scrutinee
+    /// (compiler/core/lam_compile.ml:1108-1111). Cost: compiling the switch.
     fn compile_string_switch_binding_block(
         &mut self,
         a: &mut LamArena,
@@ -2911,15 +2914,7 @@ impl LambdaCompiler {
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
-        // OCaml's `compile_stringswitch` (lam_compile.ml:872-876) threads the
-        // `Declare (kind, id)` continuation straight to `compile_string_cases`
-        // -> `compile_general_cases` -> `morph_declare_to_assign` -> `S.if_`,
-        // so the two-case Complete arm folds `[id = then; id = else]` into
-        // `let id = cond ? then : else` via the `declaration` parameter. Mirror
-        // that by folding the final `id = expr` in the emitted assignment
-        // block into the pending declaration.
-        let body = self.compile_string_switch_assignment_block(a, id, scrut, sw);
-        self.prepend_declaration_or_fold_final_assignment(kind, id, body)
+        self.compile_string_switch_to(a, Some(kind), id, scrut, sw)
     }
 
     fn compile_short_circuit_expr(
@@ -4052,12 +4047,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop);
-        }
-        self.with_switch_depth(|this| {
-            this.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop)
-        })
+        self.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop)
     }
 
     fn compile_tail_loop_switch_return_block_inner(
@@ -4087,53 +4077,57 @@ impl LambdaCompiler {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut block = scrut_compiled.prelude;
         let fail = sw.fail(a);
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = fail
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
+                .filter(|body| !body.is_empty());
+            let grouped_cases = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped_cases.len());
+            let mut group_start = 0;
+            while group_start < grouped_cases.len() {
+                let mut group_end = group_start;
+                while !grouped_cases[group_end].2 {
+                    group_end += 1;
+                }
 
-        let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped_cases.len());
-        let mut group_start = 0;
-        while group_start < grouped_cases.len() {
-            let mut group_end = group_start;
-            while !grouped_cases[group_end].2 {
-                group_end += 1;
-            }
+                let body = grouped_cases[group_end].1;
+                // Tail-loop lowering is Rust-specific, but it must preserve OCaml's
+                // `compile_general_cases` break semantics: the last grouped case
+                // uses `Js_output.to_break_block`, then return continuation keeps
+                // that break only when the source lambda has an exit
+                // (compiler/core/lam_compile.ml:613-624;
+                // compiler/core/js_output.ml:88-100).
+                let clause = this.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), body);
+                let group_falls_through = this.j.stmts(clause.body).is_empty();
 
-            let body = grouped_cases[group_end].1;
-            // Tail-loop lowering is Rust-specific, but it must preserve OCaml's
-            // `compile_general_cases` break semantics: the last grouped case
-            // uses `Js_output.to_break_block`, then return continuation keeps
-            // that break only when the source lambda has an exit
-            // (compiler/core/lam_compile.ml:613-624;
-            // compiler/core/js_output.ml:88-100).
-            let clause = self.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), body);
-            let group_falls_through = self.j.stmts(clause.body).is_empty();
-
-            for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                    cases.push((
+                        tag.clone(),
+                        this.empty_switch_case_clause_for(a, *case_lam),
+                        group_falls_through,
+                    ));
+                }
                 cases.push((
-                    tag.clone(),
-                    self.empty_switch_case_clause_for(a, *case_lam),
+                    grouped_cases[group_end].0.clone(),
+                    clause,
                     group_falls_through,
                 ));
-            }
-            cases.push((
-                grouped_cases[group_end].0.clone(),
-                clause,
-                group_falls_through,
-            ));
 
-            group_start = group_end + 1;
-        }
-        let cases =
-            self.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
-        let cases = cases
-            .into_iter()
-            .map(|(key, clause, _)| (direct_switch_int(key), clause))
-            .collect();
+                group_start = group_end + 1;
+            }
+            let cases =
+                this.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
+            let cases = cases
+                .into_iter()
+                .map(|(key, clause, _)| (direct_switch_int(key), clause))
+                .collect();
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -4145,18 +4139,6 @@ impl LambdaCompiler {
     }
 
     fn compile_tail_loop_string_switch_return_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-        tail_loop: &mut TailLoopState,
-    ) -> Block {
-        self.with_switch_depth(|this| {
-            this.compile_tail_loop_string_switch_return_block_inner(a, scrut, sw, tail_loop)
-        })
-    }
-
-    fn compile_tail_loop_string_switch_return_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -4184,26 +4166,30 @@ impl LambdaCompiler {
             return block;
         }
 
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = default
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
-
-        // Match OCaml's generic string-switch case construction
-        // (compiler/core/lam_compile.ml:792-794) and its shared
-        // `compile_general_cases` break logic
-        // (compiler/core/lam_compile.ml:613-624). Tail-loop lowering still
-        // compiles case bodies with `compile_tail_loop_return_block`, but
-        // fallthrough static-raise cases must keep the same `break;` bit.
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let clauses = self.grouped_tail_loop_return_string_clauses(
-            a,
-            grouped,
-            SwitchCaseTag::String,
-            tail_loop,
-        );
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = default
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
+                .filter(|body| !body.is_empty());
+            // Match OCaml's generic string-switch case construction
+            // (compiler/core/lam_compile.ml:792-794) and its shared
+            // `compile_general_cases` break logic
+            // (compiler/core/lam_compile.ml:613-624). Tail-loop lowering still
+            // compiles case bodies with `compile_tail_loop_return_block`, but
+            // fallthrough static-raise cases must keep the same `break;` bit.
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let clauses = this.grouped_tail_loop_return_string_clauses(
+                a,
+                grouped,
+                SwitchCaseTag::String,
+                tail_loop,
+            );
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -4591,7 +4577,7 @@ impl LambdaCompiler {
         }
     }
 
-    fn compile_declared_if_block(
+    pub(crate) fn compile_declared_if_block(
         &mut self,
         kind: LetKind,
         id: &Ident,
@@ -4601,11 +4587,14 @@ impl LambdaCompiler {
     ) -> Block {
         let (cond, then_block, else_block) =
             normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
+        // `S.if_` takes the branch of a constant test before it looks at the
+        // declaration (compiler/core/js_stmt_make.ml:255).
+        let constant = matches!(self.j.ek(cond), ExprKind::Bool(_));
         match (
             self.single_result_assignment(id, &then_block),
             self.single_result_assignment(id, &else_block),
         ) {
-            (Some(then_expr), Some(else_expr)) => {
+            (Some(then_expr), Some(else_expr)) if !constant => {
                 vec![JS::variable(
                     VarDecl {
                         ident: *id,
@@ -4671,7 +4660,7 @@ impl LambdaCompiler {
     /// into scope (scrut prelude, switch dispatch, etc.), so none of them can
     /// reference `id`; moving the declaration past them preserves semantics
     /// while matching OCaml's shape.
-    fn prepend_declaration_or_fold_final_assignment(
+    pub(crate) fn prepend_declaration_or_fold_final_assignment(
         &mut self,
         kind: LetKind,
         id: &Ident,
@@ -4936,12 +4925,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_assignment_block_inner(a, result, scrut, sw);
-        }
-        self.with_switch_depth(|this| {
-            this.compile_switch_assignment_block_inner(a, result, scrut, sw)
-        })
+        self.compile_switch_assignment_block_inner(a, result, scrut, sw)
     }
 
     fn compile_switch_assignment_block_inner(
@@ -4972,21 +4956,25 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = fail.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail.map(|fallback| {
+                this.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+            });
+            let grouped = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_value_clause(a, result, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                cases.push((direct_switch_int(tag), clause));
+            }
+            (cases, default_block)
         });
-
-        let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_value_clause(a, result, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            cases.push((direct_switch_int(tag), clause));
-        }
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5004,63 +4992,34 @@ impl LambdaCompiler {
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
-        self.with_switch_depth(|this| {
-            this.compile_string_switch_assignment_block_inner(a, result, scrut, sw)
-        })
+        self.compile_string_switch_to(a, None, result, scrut, sw)
     }
 
-    fn compile_string_switch_assignment_block_inner(
+    /// A string switch whose branches assign `result`, declared here when
+    /// there is a `declaration`. Cost: compiling the switch.
+    fn compile_string_switch_to(
         &mut self,
         a: &mut LamArena,
+        declaration: Option<LetKind>,
         result: &Ident,
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut block = scrut_compiled.prelude;
-        let cases = sw.cases(a);
         let default = sw.default(a);
-        let borrowed_cases: Vec<_> = cases
+        let cases: Vec<_> = sw
+            .cases(a)
             .iter()
             .map(|(tag, body)| (SwitchCaseTag::String(tag.clone()), *body))
             .collect();
-
-        if let Some(small) = self.compile_small_string_switch_assignment(
+        block.extend(self.compile_named_string_switch_assignment(
             a,
-            result,
+            crate::lambda::lam_compile_variant::Assigned { result, declaration },
             scrut_compiled.expr,
-            &borrowed_cases,
+            &cases,
             default,
             default.is_none(),
-        ) {
-            block.extend(small);
-            return block;
-        }
-
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = default.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
-        });
-
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let mut clauses = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_value_clause(a, result, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            clauses.push(crate::js_ir::arena::StringClauseInfo {
-                tag_type: SwitchCaseTag::String(tag),
-                clause,
-            });
-        }
-
-        block.push(JS::string_switch(
-            scrut_compiled.expr,
-            clauses,
-            default_block.map(|b| JS::list(&b, &mut self.j)),
-            &mut self.j,
         ));
         block
     }
@@ -5075,10 +5034,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_return_block_inner(a, scrut, sw);
-        }
-        self.with_switch_depth(|this| this.compile_switch_return_block_inner(a, scrut, sw))
+        self.compile_switch_return_block_inner(a, scrut, sw)
     }
 
     fn compile_switch_return_block_inner(&mut self, a: &mut LamArena, scrut: Lam, sw: Sw) -> Block {
@@ -5101,49 +5057,53 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
+                .filter(|body| !body.is_empty());
+            let grouped_cases = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped_cases.len());
+            let mut group_start = 0;
+            while group_start < grouped_cases.len() {
+                let mut group_end = group_start;
+                while !grouped_cases[group_end].2 {
+                    group_end += 1;
+                }
 
-        let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped_cases.len());
-        let mut group_start = 0;
-        while group_start < grouped_cases.len() {
-            let mut group_end = group_start;
-            while !grouped_cases[group_end].2 {
-                group_end += 1;
-            }
+                let body = grouped_cases[group_end].1;
+                // Mirror OCaml's `lam_compile.ml` pseudo-jmp emission: when a
+                // case body resolved away through a fallthrough static-raise
+                // handler, OCaml still prints an explicit `break;` to exit the
+                // switch so the subsequent appended handler reads cleanly.
+                let clause = this.compile_switch_clause(a, BranchCont::Return, body);
+                let group_falls_through = this.j.stmts(clause.body).is_empty();
 
-            let body = grouped_cases[group_end].1;
-            // Mirror OCaml's `lam_compile.ml` pseudo-jmp emission: when a
-            // case body resolved away through a fallthrough static-raise
-            // handler, OCaml still prints an explicit `break;` to exit the
-            // switch so the subsequent appended handler reads cleanly.
-            let clause = self.compile_switch_clause(a, BranchCont::Return, body);
-            let group_falls_through = self.j.stmts(clause.body).is_empty();
-
-            for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                    cases.push((
+                        tag.clone(),
+                        this.empty_switch_case_clause_for(a, *case_lam),
+                        group_falls_through,
+                    ));
+                }
                 cases.push((
-                    tag.clone(),
-                    self.empty_switch_case_clause_for(a, *case_lam),
+                    grouped_cases[group_end].0.clone(),
+                    clause,
                     group_falls_through,
                 ));
-            }
-            cases.push((
-                grouped_cases[group_end].0.clone(),
-                clause,
-                group_falls_through,
-            ));
 
-            group_start = group_end + 1;
-        }
-        let cases =
-            self.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
-        let cases = cases
-            .into_iter()
-            .map(|(key, clause, _)| (direct_switch_int(key), clause))
-            .collect();
+                group_start = group_end + 1;
+            }
+            let cases =
+                this.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
+            let cases = cases
+                .into_iter()
+                .map(|(key, clause, _)| (direct_switch_int(key), clause))
+                .collect();
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5155,15 +5115,6 @@ impl LambdaCompiler {
     }
 
     fn compile_string_switch_return_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-    ) -> Block {
-        self.with_switch_depth(|this| this.compile_string_switch_return_block_inner(a, scrut, sw))
-    }
-
-    fn compile_string_switch_return_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -5189,13 +5140,18 @@ impl LambdaCompiler {
             return block;
         }
 
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = default
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // compiler/core/lam_compile.ml:794-799 lowers the default first.
+            let default_block = default
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
+                .filter(|body| !body.is_empty());
 
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let clauses = self.grouped_return_string_clauses(a, grouped, SwitchCaseTag::String);
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let clauses = this.grouped_return_string_clauses(a, grouped, SwitchCaseTag::String);
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -5216,10 +5172,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_effect_block_inner(a, scrut, sw);
-        }
-        self.with_switch_depth(|this| this.compile_switch_effect_block_inner(a, scrut, sw))
+        self.compile_switch_effect_block_inner(a, scrut, sw)
     }
 
     fn compile_switch_effect_block_inner(&mut self, a: &mut LamArena, scrut: Lam, sw: Sw) -> Block {
@@ -5246,21 +5199,25 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
-            .filter(|body| !body.is_empty());
-
-        let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_clause(a, BranchCont::Effect, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            cases.push((direct_switch_int(tag), clause));
-        }
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
+                .filter(|body| !body.is_empty());
+            let grouped = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_clause(a, BranchCont::Effect, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                cases.push((direct_switch_int(tag), clause));
+            }
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5272,15 +5229,6 @@ impl LambdaCompiler {
     }
 
     fn compile_string_switch_effect_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-    ) -> Block {
-        self.with_switch_depth(|this| this.compile_string_switch_effect_block_inner(a, scrut, sw))
-    }
-
-    fn compile_string_switch_effect_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -5309,24 +5257,29 @@ impl LambdaCompiler {
             return block;
         }
 
-        // lam_compile.ml:793-796 compiles the default first.
-        let default_block = default
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // compiler/core/lam_compile.ml:794-799 lowers the default first.
+            let default_block = default
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
+                .filter(|body| !body.is_empty());
 
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let mut clauses = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_clause(a, BranchCont::Effect, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            clauses.push(crate::js_ir::arena::StringClauseInfo {
-                tag_type: SwitchCaseTag::String(tag),
-                clause,
-            });
-        }
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let mut clauses = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_clause(a, BranchCont::Effect, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                clauses.push(crate::js_ir::arena::StringClauseInfo {
+                    tag_type: SwitchCaseTag::String(tag),
+                    clause,
+                });
+            }
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -5628,7 +5581,11 @@ impl LambdaCompiler {
             })
             .collect();
         let grouped = stable_group_switch_cases(a, cases, |_, _| true);
+        // Several handlers are the cases of a `switch`, one is an `if`
+        // (compiler/core/lam_compile.ml:738-744 and 792).
+        let in_switch = i32::from(handlers.len() > 1);
         let mut out = Vec::with_capacity(grouped.len());
+        self.switch_depth += in_switch;
         for (code, handler, is_last) in grouped {
             let output = if is_last {
                 self.compile_switch_branch_output(a, cont.reborrow(), handler)
@@ -5637,6 +5594,7 @@ impl LambdaCompiler {
             };
             out.push((code, output, is_last, handler));
         }
+        self.switch_depth -= in_switch;
         out
     }
 

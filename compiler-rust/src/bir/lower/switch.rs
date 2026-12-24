@@ -49,7 +49,12 @@ pub(super) struct Plan<E> {
     pub(super) head: u32,
     pub(super) form: Form,
     kind: Kind,
-    pending_value: bool,
+    /// The declaration waits for the scrutinee, whose statements precede it
+    /// (compiler/core/lam_compile.ml:1100-1111).
+    pending_declaration: bool,
+    /// The result of an `if` on a constant, which `S.if_` leaves out of the
+    /// declaration (compiler/core/js_stmt_make.ml:255).
+    constant_test: bool,
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
@@ -155,7 +160,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Cont::Declare(kind, var) => Some((kind, var)),
             _ => None,
         };
-        let declaration = (string && binding.is_some()).then(|| self.statements.reserve());
         if let Some((kind, var)) = binding.filter(|_| !string) {
             let declaration = self.js.declare(&mut self.arena, kind, var, None);
             self.statements.push(declaration);
@@ -172,11 +176,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             value: None,
             target: binding.map(|(_, var)| var),
             runs: [Span::default(); 2],
-            declaration,
+            declaration: None,
             head: 0,
             form,
             kind,
-            pending_value: string && matches!(cx.cont, Cont::Value(_)),
+            pending_declaration: string && matches!(cx.cont, Cont::Value(_) | Cont::Declare(..)),
+            constant_test: false,
         }));
         Ok(frame)
     }
@@ -614,19 +619,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// The bodies in the order OCaml compiles them, which numbers loop labels
-    /// and decides which question for a module is the first: the default, then
-    /// the cases, in a small switch from the last (lam_compile.ml:747, 756,
-    /// 793-796). O(number of groups).
-    pub(super) fn switch_bodies(&self, plan: &Plan<B::E>) -> impl Iterator<Item = NodeId> + '_ {
-        let bodies = self.grouped_bodies(&plan.groups);
-        let small = plan.form != Form::General;
-        let last = bodies.len().wrapping_sub(1);
-        plan.default.into_iter().chain(
-            (0..bodies.len()).map(move |at| bodies[if small { last - at } else { at }]),
-        )
-    }
-
     /// The place of the body that is child `index` of the walk among the cases
     /// from 1 on, the default after them: `switch_bodies` turned round. O(1).
     fn switch_place(plan: &Plan<B::E>, index: usize) -> usize {
@@ -646,18 +638,31 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         into.push((
             Cx {
                 cont: Cont::Value(Tail::No),
-                switch_depth: cx.switch_depth + u32::from(plan.kind != Kind::Named),
                 ..cx
             },
             plan.scrutinee,
         ));
         let body_cx = Cx {
             cont: plan.target.map_or(cx.cont, Cont::Assign),
-            switch_depth: cx.switch_depth
-                + u32::from(plan.kind != Kind::Named || plan.form == Form::General),
+            switch_depth: cx.switch_depth + u32::from(plan.form == Form::General),
             ..cx
         };
-        into.extend(self.switch_bodies(plan).map(|n| (body_cx, n)));
+        self.switch_bodies(plan, body_cx, into);
+    }
+
+    /// The bodies in the order OCaml compiles them, which numbers loop labels
+    /// and decides which question for a module is the first: the default, then
+    /// the groups, in an `if` from the last (compiler/core/lam_compile.ml:747,
+    /// 756, 793-796). Only a printed `switch` is a switch context. O(number of
+    /// groups).
+    pub(super) fn switch_bodies(&self, plan: &Plan<B::E>, body_cx: Cx, into: &mut Vec<(Cx, NodeId)>) {
+        let bodies = self.grouped_bodies(&plan.groups);
+        into.extend(plan.default.map(|n| (body_cx, n)));
+        if plan.form == Form::General {
+            into.extend(bodies.iter().map(|&n| (body_cx, n)));
+        } else {
+            into.extend(bodies.iter().rev().map(|&n| (body_cx, n)));
+        }
     }
 
     /// C: compile_switch_value_block / return_case_needs_break. O(statements)
@@ -673,8 +678,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let plan = self.switches[frame.0 as usize].as_mut().unwrap();
         if index == 0 {
             plan.value = out.value.take();
-            if plan.pending_value {
-                let target = self.fresh_variable("tmp");
+            if plan.pending_declaration {
+                let target = match plan.target {
+                    Some(target) => target,
+                    None => self.fresh_variable("tmp"),
+                };
                 let declaration = self.statements.reserve();
                 let plan = self.switches[frame.0 as usize].as_mut().unwrap();
                 plan.target = Some(target);
@@ -847,7 +855,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.switch_result(cx, &plan)
     }
 
-    /// C: prepend_declaration_or_fold_final_assignment; V: compile_string_switch_inner.
+    /// The result of a string switch: its declaration takes the value when
+    /// the dispatch ends in one assignment.
     /// O(trailing holes), amortized linear: trim pops each hole once.
     fn switch_result(&mut self, cx: Cx, plan: &Plan<B::E>) -> Probed<B> {
         if let Some(slot) = plan.declaration {
@@ -862,23 +871,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 len: 0,
             };
             let run = self.statements.trim(floor);
-            let candidate = if matches!(cx.cont, Cont::Value(_)) {
-                if plan.form != Form::General && self.statements.mark().start > plan.head {
-                    Some(self.statements.since(Span {
-                        start: plan.head,
-                        len: 0,
-                    }))
-                } else {
-                    None
-                }
-            } else if run.len > 0 {
-                Some(Span {
-                    start: run.start + run.len - 1,
-                    len: 1,
-                })
-            } else {
-                None
-            };
+            let candidate = (run.len > 0 && !plan.constant_test).then(|| Span {
+                start: run.start + run.len - 1,
+                len: 1,
+            });
             if let Some(slot) =
                 candidate.and_then(|run| self.single_assignment(run, target))
             {
@@ -1095,6 +1091,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             };
             let statement = match plan.target.map_or(cx.cont, Cont::Assign) {
                 Cont::Assign(target) => {
+                    plan.constant_test = self.is_constant_test(&test);
                     let merged = self.merge_assignments(test, target, yes, no);
                     self.assignment_statement(target, merged)
                 }

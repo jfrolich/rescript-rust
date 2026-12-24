@@ -1,0 +1,17 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/ambiguous_existential_name.res[0m:[2m11:12[0m
+
+   9 [2m┆[0m   switch u {
+  10 [2m┆[0m   | 1 => z
+  [1;31m11[0m [2m┆[0m   | _ => [1;31mn[0m
+  12 [2m┆[0m   }
+  13 [2m┆[0m | _ => 0
+
+  This has type: [1;31m$b[0m [2m(defined as[0m [1;31mint[0m[2m)[0m
+  But this switch is expected to return: [1;33mint[0m
+  This instance of int is ambiguous:
+  it would escape the scope of its equation
+
+  All branches in a [1;33mswitch[0m must return the same type.
+  To fix this, change your branch to return the expected type.

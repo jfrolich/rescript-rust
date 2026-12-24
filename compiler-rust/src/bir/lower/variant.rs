@@ -333,7 +333,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 switch_depth: cx.switch_depth + u32::from(p.form == Form::General),
                 ..cx
             };
-            into.extend(self.switch_bodies(p).map(|n| (body_cx, n)));
+            self.switch_bodies(p, body_cx, into);
         }
     }
 
