@@ -1009,10 +1009,11 @@ guard remains unwrapped.
 | **E** | row R4 step 1 |
 | **R** | `return ` the **V** result, finished |
 
-`realize(Free::Seq { first, second }, k)`: in **V**, `js_seq(first,
-realize(second, V))`, or the second part alone when `first` has no effect;
+`realize(Free::Seq { first, second }, k)`: in **V** and **E**, `js_seq(first,
+realize(second, k))`, or the second part alone when `first` has no effect; in
+**E** `first` is a statement when the second part pushed statements;
 in the other continuations `first` as a statement
-(`push_effect_expression` (O:339)) followed by `realize(second, k)`.
+(one, a comma included) followed by `realize(second, k)`.
 `realize(Free::Leaf(v), k)`: conv.
 
 Incidental, all three stay in the lowering:
@@ -1244,12 +1245,20 @@ Source locations (only with source maps on; `source_map_enabled`):
   location of its own, only its first statement has;
 - the descent looks at the first arm of a nested switch and at no other, located
   or not (`compiler/core/lam_compile.ml:47-58`);
-- in effect position a branch that is a sequence of expressions is one comma
-  expression (`compiler/core/js_output.ml:127-137`) until it has met
-  `S.if_`: two such branches fold into a conditional expression, and equal ones
-  into one branch, before any location matters. `compile_effect_branch_output`
-  (V) and `join_effect_run` make it so with source maps on and off, so the
-  text cannot depend on the flag;
+- the leading expressions of a branch are one comma expression with the nesting
+  of the source, in every continuation (`compiler/core/js_output.ml:127-137`),
+  until the branch has met `S.if_` and got its location. `S.if_` merges two
+  branches only when they are equal, and `a, (b, c)` is not `(a, b), c`; the
+  flatten pass splits the comma and drops its location. An effect conditional
+  is a value only when both branches are values with an effect; with a pure
+  branch, or two, it is a statement (`compiler/core/lam_compile.ml:1645-1662`)
+  and ends the comma. A branch that is one block is opened before it is located
+  (`output_as_block`);
+- V keeps commas (`comma_sequences`) where they are read: in the branches of an
+  `if`, and with source maps on in every branch. A clause of a `switch`
+  statement is not compared, so without source maps it is split at once and no
+  comma node is built; the default is compiled as a branch. The lowering always keeps them. The nesting does not
+  depend on source maps where it is compared, so the text does not either;
 - a rule that puts an existing statement in a guard moves the statement
   (J-S3 rule 5, `compiler/core/js_stmt_make.ml:255-261`), and an assignment
   that loses its `undefined` to J-M1 takes the location of the pair;
@@ -1257,7 +1266,9 @@ Source locations (only with source maps on; `source_map_enabled`):
   a value. The branches of an effect `if` are values when both are free and
   effects otherwise (`compiler/core/lam_compile.ml:1637-1700`), which is known
   after both are probed. So a sequence with a free tail stays `Free::Seq` in
-  effect position too, and `Realizer::seq` reads the continuation;
+  effect position too. `Realizer::leaf` gives the store its location in effect
+  position, and `effect_seq` puts the head before the statements of a tail that
+  turned out to need some;
 - `throw` and `debugger` get the primitive's location.
 
 The descent of `source_loc_of_lam` follows first children and is bounded by
@@ -2548,9 +2559,9 @@ S3.4 switch costs (`switch.rs`, `variant.rs`, `untagged.rs`, `location.rs`):
 | nested untagged payload dispatches | 20,001 | 10,000 | 0 |
 
 A separate 10,000-switch source-location chain takes 10,001 location visits;
-repeating the search takes none. Whether an effect branch is one comma
-expression is read from `HAS_STATEMENT` of its source node; joining it takes
-one step per statement. Mapped oracle tests cover all four dispatch
+repeating the search takes none. The value of
+an effect branch is one comma expression; dropping its parts without effect
+takes one step per part. Mapped oracle tests cover all four dispatch
 families and all five continuations. Normalized J expressions also cache delay
 safety from immediate children: corpus checking exposed an unnecessary held
 arithmetic argument when a later argument was an untagged switch.

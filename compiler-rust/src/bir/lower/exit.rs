@@ -327,16 +327,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut out = self.realize(cx, child);
         if let Some(value) = out.value.take() {
             debug_assert!(matches!(cx.cont, Cont::Effect(Tail::No)));
-            self.drop_pure_effect(value);
+            self.push_effect_value(value);
         }
-        if index > 0 && matches!(cx.cont, Cont::Effect(Tail::No)) {
-            let plan = self.catch_plan(frame);
-            let handler = if plan.len == 1 {
-                self.catch_table[plan.table as usize].0
-            } else {
-                self.grouped_bodies(&plan.groups)[index - 1]
-            };
-            self.join_effect_run(handler, out.stmts.start);
+        if index > 0 {
+            // Js_output.output_as_block opens a handler that is one block.
+            self.unnest(out.stmts.start);
         }
         let run = self.statements.trim(Span { start: out.stmts.start, len: 0 });
         let finished = out.finished;

@@ -1035,7 +1035,6 @@ pub fn jm1_js_seq(b: &mut Bir, mut left: NodeId, mut right: NodeId) -> NodeId {
     loop {
         if let View::JSeq { first, second } = b.view(left) {
             let keep = if trivial(b, second) {
-                keep_assignment_location(b, left, first, second);
                 Some(first)
             } else if trivial(b, first) {
                 Some(second)
@@ -1573,6 +1572,58 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
         }
     }
     b.effect_work = work;
+}
+/// J-M14 as one comma expression with the nesting of `value`: the parts
+/// without effect are dropped. One step per part when all have one, which is
+/// read first and builds nothing; else a second step per part, and one node
+/// per pair that stays.
+pub fn jm14_effect_parts(b: &mut Bir, value: NodeId) -> Option<NodeId> {
+    let mut work = std::mem::take(&mut b.effect_work);
+    work.push(value);
+    let mut drops = false;
+    while let Some(part) = work.pop() {
+        if let View::JSeq { first, second } = b.view(part) {
+            work.extend([second, first]);
+        } else if super::facts::strictly_pure(b, part) {
+            drops = true;
+            work.clear();
+        }
+    }
+    b.effect_work = work;
+    if !drops {
+        return Some(value);
+    }
+    enum Work {
+        Read(NodeId),
+        Join,
+    }
+    let mut work = vec![Work::Read(value)];
+    let mut kept: Vec<Option<NodeId>> = vec![];
+    while let Some(next) = work.pop() {
+        match next {
+            Work::Read(value) => {
+                if let View::JSeq { first, second } = b.view(value) {
+                    keep_assignment_location(b, value, first, second);
+                    p::retain(b, &[value], &[first, second]);
+                    work.extend([Work::Join, Work::Read(second), Work::Read(first)]);
+                } else if super::facts::strictly_pure(b, value) {
+                    discard_pure_effect(b, value);
+                    kept.push(None);
+                } else {
+                    kept.push(Some(value));
+                }
+            }
+            Work::Join => {
+                let second = kept.pop().expect("the second part was read");
+                let first = kept.pop().expect("the first part was read");
+                kept.push(match (first, second) {
+                    (Some(first), Some(second)) => Some(p::seq(b, first, second)),
+                    (first, second) => first.or(second),
+                });
+            }
+        }
+    }
+    kept.pop().flatten()
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.
 pub fn jm14_push_s_exp(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {

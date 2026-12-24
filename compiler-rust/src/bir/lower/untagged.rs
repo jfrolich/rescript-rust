@@ -656,7 +656,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             assert_eq!(action as usize, index - 1);
             p.pc += 1;
             if let Some(value) = out.value.take() {
-                self.drop_pure_effect(value);
+                self.push_effect_value(value);
             }
             self.unnest(out.stmts.start);
             out.stmts = self.statements.since(Span {
@@ -664,10 +664,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 len: 0,
             });
             let source = self.untagged_storage.actions.get(&p.actions, action as usize).source;
-            if matches!(p.cont, Cont::Effect(Tail::No)) {
-                self.join_effect_run(source, out.stmts.start);
-                out.stmts = self.statements.since(Span { start: out.stmts.start, len: 0 });
-            }
             self.locate_switch_run(source, out.stmts);
             self.untagged_storage
                 .states

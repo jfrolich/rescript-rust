@@ -149,7 +149,12 @@ pub trait Realizer<B: js::Js> {
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
-    /// O:339 push_effect_expression; an effect as statements before its tail.
+    /// A slot before the statements of a tail in effect position.
+    fn hold(&mut self) -> u32;
+    /// `seq` in effect position, where the tail may have pushed statements
+    /// after `slot`.
+    fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B>;
+    /// An effect as a statement before its tail.
     fn effect(&mut self, first: B::E) -> Span;
     /// K6: C:5144 compile_if_return_output; combine lowered branches.
     fn cond(&mut self, cx: Cx, test: B::E, then_: Out<B>, else_: Out<B>) -> Out<B>;
@@ -1190,7 +1195,15 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
 impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     /// K4/K5/K6: C:6648 declare_compiled, C:6667 assign_compiled, C:6658 return_compiled.
     /// O(1): at most one statement built and pushed.
-    fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B> {
+    ///
+    /// A store used for its effect is the bare assignment, which keeps the
+    /// location (compiler/core/lam_compile_primitive.ml:30-36
+    /// ensure_value_unit); used as a value it is a pair, whose location is
+    /// dropped with the unit.
+    fn leaf(&mut self, cx: Cx, mut value: B::E) -> Out<B> {
+        if matches!(cx.cont, Cont::Effect(Tail::No)) {
+            self.js.effect_value(&mut self.arena, &mut value);
+        }
         let start = self.statements.mark();
         let mut finished = Finished::False;
         let value = match cx.cont {
@@ -1220,32 +1233,41 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
             finished,
         }
     }
-    /// K2: C:4715 append_effect_output, where the value is kept: a comma,
-    /// or the tail alone when the head has no effect. Cost: O(1), plus one
-    /// step per node released when the head has no effect.
-    ///
-    /// A store at the end keeps its location in effect position only: OCaml
-    /// compiles it as a value in the branches of a conditional it folds
-    /// (compiler/core/lam_compile.ml:1637-1662) and drops the location with
-    /// the unit value.
-    fn seq(&mut self, cx: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
-        if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+    /// K2: C:4715 append_effect_output, where the value is kept: a comma, or
+    /// the tail alone when the head has no effect. Cost: O(1), plus one step
+    /// per node released.
+    fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
+        let value = second.value.take().expect("the tail of a kept sequence has a value");
+        second.value = Some(if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
+            value
         } else {
-            let mut value = second.value.take().expect("the tail of a kept sequence has a value");
-            if matches!(cx.cont, Cont::Effect(_)) {
-                self.js.effect_value(&mut self.arena, &mut value);
-            }
-            second.value = Some(self.js.seq_rule(&mut self.arena, first, value));
-        }
+            self.js.seq_rule(&mut self.arena, first, value)
+        });
         second
     }
-    /// O:339 push_effect_expression: the head of a deferred sequence as
-    /// statements. One step per comma operand of the head.
+    /// The slot for the head of a sequence whose tail may push statements.
+    /// O(1).
+    fn hold(&mut self) -> u32 {
+        self.statements.reserve()
+    }
+    /// The head is a statement in `slot` when the tail pushed statements
+    /// (compiler/core/js_output.ml:131-137), else a comma with the tail's
+    /// value. O(1), plus the scan of a tail without statements.
+    fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
+        let run = self.statements.since(Span { start: slot, len: 0 });
+        if self.statements.has_statements(run) {
+            self.hold_effect(slot, first);
+            return Out { stmts: run, ..second };
+        }
+        self.statements.remove_empty(run);
+        let stmts = self.statements.mark();
+        self.seq(cx, first, Out { stmts, ..second })
+    }
+    /// The head of a deferred sequence as a statement. O(1).
     fn effect(&mut self, first: B::E) -> Span {
         let mark = self.statements.mark();
-        let statements = &mut self.statements;
-        self.js.effect(&mut self.arena, first, |s| statements.push(s));
+        self.push_effect_value(first);
         self.statements.since(mark)
     }
     /// R1–R5: realize a deferred conditional from its value operands.

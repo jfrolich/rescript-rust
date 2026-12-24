@@ -56,8 +56,8 @@ use super::js_stmt_make::{block_finishes_output, block_terminates};
 use super::lam_coercion::{
     ExtractedExports, can_reuse_existing_undefined_export_binding, collect_declared_idents,
     extract_toplevel_exports, insert_rebound_export_before_equivalent_later_binding,
-    keeps_declared_same_name_function_export_alias, push_effect_expression, push_s_exp,
-    push_s_if_empty,
+    effect_parts, effect_value_without_unit, keeps_declared_same_name_function_export_alias,
+    push_effect_expression, push_s_exp, push_s_if_empty,
     resolve_declared_same_name_self_alias_target, resolve_export_aliases,
     reusable_same_name_export_binding,
 };
@@ -149,13 +149,6 @@ pub(crate) struct Compiled {
     pub(crate) prelude: Block,
     pub(crate) expr: Expr,
     pub(crate) finished: OutputFinished,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct StaticHandler {
-    pub(crate) label: i32,
-    pub(crate) bindings: Vec<Ident>,
-    pub(crate) handler: Lam,
 }
 
 #[derive(Debug, Clone)]
@@ -385,10 +378,10 @@ fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArityInfo {
 struct SavedFunctionScope {
     switch_depth: i32,
     loop_stack: Vec<Option<String>>,
-    static_handlers: Vec<StaticHandler>,
     static_jump_handlers: Vec<StaticJumpHandler>,
     fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
     try_body_depth: usize,
+    comma_sequences: bool,
 }
 
 /// Lambda compiler to JS IR.
@@ -441,11 +434,16 @@ pub struct LambdaCompiler {
     /// `Pimport` registers them in `Lam_compile_env.cached_tbl`), which feed
     /// `populate_required_modules` like every other cached module.
     pub(crate) dynamic_import_modules: Vec<ModuleId>,
-    pub(crate) static_handlers: Vec<StaticHandler>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
     pub(crate) return_unit_stack: Vec<bool>,
     pub(crate) try_body_depth: usize,
+    /// Whether the expressions of a sequence stay one comma expression, as
+    /// `Js_output.append_output` leaves them (js_output.ml:127-137). `S.if_`
+    /// compares whole branches, and the flatten pass drops the location of a
+    /// comma expression it splits, so a branch that meets either needs it;
+    /// the pass splits every other sequence again, so it is not built there.
+    pub(crate) comma_sequences: bool,
     /// Number of enclosing JS `switch` statements between the current
     /// expression and the closest enclosing loop. Mirrors OCaml
     /// `lambda_cxt.switch_depth`. Used to decide whether a `Lbreak` /
@@ -552,11 +550,11 @@ impl LambdaCompiler {
             if_return_finished: AHashMap::new(),
             external_module_ids: AHashMap::new(),
             dynamic_import_modules: Vec::new(),
-            static_handlers: Vec::new(),
             static_jump_handlers: Vec::new(),
             fallthrough_return_handlers: Vec::new(),
             return_unit_stack: Vec::new(),
             try_body_depth: 0,
+            comma_sequences: false,
             switch_depth: 0,
             loop_stack: Vec::new(),
             loop_label_counter: 0,
@@ -1134,51 +1132,16 @@ impl LambdaCompiler {
     }
 
     /// `source_map_loc_of_lam` (lam_compile.ml:36-73): the location of the
-    /// first located node on the way down the first children of `lam`. Of a
-    /// switch only the first arm there is counts, located or not; only a
-    /// `let` has a second candidate. One step per node on the way, on an
-    /// explicit stack; one test with source maps off.
+    /// first located node on the way down the first children of `lam`.
+    ///
+    /// Cost: that of [`first_location`] with source maps on, one test with
+    /// them off. Every clause asks for itself, so `d` switches nested in each
+    /// other's first arms are read `d` times, as in OCaml.
     pub(crate) fn source_loc_of_lam(&self, a: &LamArena, lam: Lam) -> Option<LamLoc> {
         if !self.source_map_enabled {
             return None;
         }
-        let mut let_bodies = smallvec::SmallVec::<[Lam; 8]>::new();
-        let mut next = Some(lam);
-        let loc = loop {
-            let lam = next.or_else(|| let_bodies.pop())?;
-            next = match a.view(lam) {
-                View::Apply { info, .. } => break info.loc,
-                View::Prim(_, _, loc) => break loc,
-                View::Function { func, .. } => break func.loc,
-                View::Let(_, _, value, body) => {
-                    let_bodies.push(body);
-                    Some(value)
-                }
-                View::LetRec(_, _, body) | View::Sequence(_, body) => Some(body),
-                View::If(_, then_, _) => Some(then_),
-                View::StaticCatch(body, ..)
-                | View::TryWith(body, ..)
-                | View::TryFinally(body, _) => Some(body),
-                View::StringSwitch(_, sw) => sw.actions.first().copied().or(sw.default),
-                View::Switch(_, sw) => {
-                    let arms = sw.actions;
-                    let first = arms.consts.first().or(arms.blocks.first());
-                    first.copied().or(arms.fail)
-                }
-                View::StaticRaise(_, args) => args.first().copied(),
-                View::While(_, body)
-                | View::For(_, _, _, _, body)
-                | View::ForOf(_, _, body)
-                | View::ForAwaitOf(_, _, body)
-                | View::Assign(_, body) => Some(body),
-                View::Var(_)
-                | View::GlobalModule(_)
-                | View::Const(_)
-                | View::Break
-                | View::Continue => None,
-            };
-        };
-        Some(loc).filter(|loc| self.mappable_loc(*loc))
+        first_location(a, lam, |_| {}).filter(|loc| self.mappable_loc(*loc))
     }
 
     pub(crate) fn take_cmj_export_constants(&mut self) -> AHashMap<String, CmjExportConstant> {
@@ -1955,9 +1918,6 @@ impl LambdaCompiler {
                         finished: output.finished,
                     };
                 }
-                if let Some(handler) = self.resolve_static_raise(a, label, args) {
-                    return self.compile_expr(a, handler);
-                }
                 let expr = if let Some(&arg) = a.list(args).first() {
                     self.compile_expr(a, arg).expr
                 } else {
@@ -1982,8 +1942,6 @@ impl LambdaCompiler {
                 // which is what `compile_expr` models, takes the
                 // explicit-jump arm at lam_compile.ml:978-993 unconditionally
                 // (it allocates a tmp, assigns through it, then dispatches).
-                // Take that path here; the `with_static_handler` inline
-                // shortcut has no OCaml analog for NeedValue.
                 let (handlers, flat_body) =
                     flatten_nested_caches(a, label, &bindings, body, handler);
                 if handlers.len() > 1 {
@@ -2066,8 +2024,10 @@ impl LambdaCompiler {
                     }
                 } else {
                     let tmp = self.fresh_tmp_ident();
-                    let then_block = self.compile_assign_to_target_block(a, &tmp, then_);
-                    let else_block = self.compile_assign_to_target_block(a, &tmp, else_);
+                    let (then_block, else_block) = self.with_comma_sequences(true, |this| {
+                        let then_block = this.compile_assign_to_target_block(a, &tmp, then_);
+                        (then_block, this.compile_assign_to_target_block(a, &tmp, else_))
+                    });
                     prelude.push(JS::variable(
                         VarDecl {
                             ident: tmp,
@@ -2218,8 +2178,21 @@ impl LambdaCompiler {
         }
     }
 
+    /// The body of a loop, which nothing compares or locates.
     fn compile_block(&mut self, a: &mut LamArena, lam: Lam) -> Block {
-        self.compile_effect_block(a, lam)
+        self.with_comma_sequences(false, |this| this.compile_effect_block(a, lam))
+    }
+
+    /// Run `f` with `comma_sequences` as given. O(1).
+    pub(crate) fn with_comma_sequences<R>(
+        &mut self,
+        commas: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let saved = std::mem::replace(&mut self.comma_sequences, commas);
+        let result = f(self);
+        self.comma_sequences = saved;
+        result
     }
 
     /// Run `f` with `switch_depth` temporarily incremented. Mirrors
@@ -2249,20 +2222,20 @@ impl LambdaCompiler {
         SavedFunctionScope {
             switch_depth: std::mem::replace(&mut self.switch_depth, 0),
             loop_stack: std::mem::take(&mut self.loop_stack),
-            static_handlers: std::mem::take(&mut self.static_handlers),
             static_jump_handlers: std::mem::take(&mut self.static_jump_handlers),
             fallthrough_return_handlers: std::mem::take(&mut self.fallthrough_return_handlers),
             try_body_depth: std::mem::replace(&mut self.try_body_depth, 0),
+            comma_sequences: std::mem::replace(&mut self.comma_sequences, false),
         }
     }
 
     fn leave_function_scope(&mut self, saved: SavedFunctionScope) {
         self.switch_depth = saved.switch_depth;
         self.loop_stack = saved.loop_stack;
-        self.static_handlers = saved.static_handlers;
         self.static_jump_handlers = saved.static_jump_handlers;
         self.fallthrough_return_handlers = saved.fallthrough_return_handlers;
         self.try_body_depth = saved.try_body_depth;
+        self.comma_sequences = saved.comma_sequences;
     }
 
     /// Run `f` with a fresh `loop_label_counter`. Mirrors OCaml's
@@ -2788,13 +2761,26 @@ impl LambdaCompiler {
         self.compile_effect_block_output(a, lam).block
     }
 
-    /// `compile_lambda {cxt with continuation = EffectCall Not_tail} lam`,
-    /// with the output's `finished` flag.
+    /// `compile_lambda {cxt with continuation = EffectCall Not_tail} lam`
+    /// as a block (`Js_output.output_as_block`, js_output.ml:82-86), with the
+    /// output's `finished` flag. The expressions of a sequence are one comma
+    /// expression with `comma_sequences`, and one statement each without.
+    ///
+    /// Cost: compiling `lam`; with `comma_sequences` one comma node per
+    /// joined pair, which the flatten pass visits once.
     pub(crate) fn compile_effect_block_output(
         &mut self,
         a: &mut LamArena,
         lam: Lam,
     ) -> BlockOutput {
+        if self.comma_sequences {
+            let compiled = self.compile_effect_output(a, lam);
+            let finished = compiled.finished;
+            return BlockOutput {
+                block: self.compiled_to_effect_block(compiled),
+                finished,
+            };
+        }
         let output = self.compile_effect_block_inner(a, lam);
         BlockOutput {
             block: JS::unnest_block(output.block, &self.j),
@@ -2860,7 +2846,8 @@ impl LambdaCompiler {
                 bindings.append(body)
             }
             Node::If { cond, then_, else_ } => {
-                BlockOutput::make(self.compile_if_effect_block(a, cond, then_, else_))
+                let compiled = self.compile_if_effect_output(a, cond, then_, else_);
+                BlockOutput::make(self.compiled_to_effect_block(compiled))
             }
             Node::Sequence(first, second) => {
                 // lam_compile.ml:1905-1910: both parts are compiled first.
@@ -2972,8 +2959,10 @@ impl LambdaCompiler {
             return block;
         }
 
-        let then_block = self.compile_assign_to_target_block(a, id, then_);
-        let else_block = self.compile_assign_to_target_block(a, id, else_);
+        let (then_block, else_block) = self.with_comma_sequences(true, |this| {
+            let then_block = this.compile_assign_to_target_block(a, id, then_);
+            (then_block, this.compile_assign_to_target_block(a, id, else_))
+        });
 
         let mut block = cond_compiled.prelude;
         block.extend(self.compile_declared_if_block(
@@ -3236,9 +3225,6 @@ impl LambdaCompiler {
                 {
                     return output;
                 }
-                if let Some(handler) = self.resolve_static_raise(a, label, args) {
-                    return self.compile_return_output(a, handler);
-                }
                 {
                     let compiled = self.compile_expr(a, lam);
                     return_compiled(&mut self.j, compiled)
@@ -3343,17 +3329,12 @@ impl LambdaCompiler {
         if handlers.len() > 1 {
             return self.compile_multi_staticcatch_return_output(a, &handlers, flat_body);
         }
-        let body_exits = lambda_contains_static_raise_to_label(a, body, label, bindings.len());
         if !self.staticcatch_takes_pseudo_jump(a, handler) {
             // lam_compile.ml:1197-1255: the exit variable and a dispatch.
             self.compile_staticcatch_return_output(a, label, bindings, body, handler)
-        } else if body_exits {
+        } else {
             // lam_compile.ml:1173-1196: the handler follows the body.
             self.compile_fallthrough_staticcatch_return_output(a, label, bindings, body, handler)
-        } else {
-            self.with_static_handler(label, bindings, handler, |this| {
-                this.compile_return_output(a, body)
-            })
         }
     }
 
@@ -3365,7 +3346,6 @@ impl LambdaCompiler {
     /// `Lam_compile_context.no_static_raise_in_handler`.
     fn staticcatch_takes_pseudo_jump(&self, a: &LamArena, handler: Lam) -> bool {
         self.try_body_depth == 0
-            && self.static_handlers.is_empty()
             && self.static_jump_handlers.is_empty()
             && self.fallthrough_return_handlers.is_empty()
             && no_static_raise_in_handler_like_ocaml(a, handler)
@@ -3813,10 +3793,6 @@ impl LambdaCompiler {
         None
     }
 
-    pub(crate) fn active_fallthrough_return_handler(&self) -> Option<&FallthroughReturnHandler> {
-        self.fallthrough_return_handlers.last()
-    }
-
     pub(crate) fn reorder_fallthrough_return_clauses<T>(
         &self,
         clauses: Vec<T>,
@@ -3874,89 +3850,6 @@ impl LambdaCompiler {
             .into_iter()
             .map(|(tag_type, clause, _)| StringClauseInfo { tag_type, clause })
             .collect()
-    }
-
-    pub(crate) fn should_hoist_grouped_named_string_return_tail(
-        &self,
-        a: &mut LamArena,
-        body: Lam,
-    ) -> bool {
-        match a.node(body) {
-            Node::StaticRaise { label, args } => self
-                .resolve_static_raise(a, label, args)
-                .is_some_and(|handler| lambda_has_exit(a, handler)),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn compile_hoisted_named_string_return_tail(
-        &mut self,
-        a: &mut LamArena,
-        body: Lam,
-    ) -> BlockOutput {
-        self.compile_hoisted_static_raise_chain_return_tail(a, body)
-            .unwrap_or_else(|| self.compile_return_output(a, body))
-    }
-
-    /// Inlines the handler of a static raise in a string switch's shared
-    /// return tail. The parts are joined with `append` after all of them
-    /// are compiled; the arguments are compiled last first, as
-    /// `compile_staticraise`'s `Ext_list.fold_right2` does
-    /// (lam_compile.ml:969-986).
-    fn compile_hoisted_static_raise_chain_return_tail(
-        &mut self,
-        a: &mut LamArena,
-        lam: Lam,
-    ) -> Option<BlockOutput> {
-        match a.node(lam) {
-            Node::Let {
-                kind,
-                id,
-                value,
-                body,
-            } => {
-                let id = a.ident(id);
-                let binding = self.compile_let_binding_output(a, kind, &id, value);
-                match self.compile_hoisted_static_raise_chain_return_tail(a, body) {
-                    Some(body) => Some(binding.append(body)),
-                    None if binding.finished == OutputFinished::True => Some(binding),
-                    None => None,
-                }
-            }
-            Node::Sequence(first, second) => {
-                let first = self.compile_effect_block_output(a, first);
-                match self.compile_hoisted_static_raise_chain_return_tail(a, second) {
-                    Some(second) => Some(first.append(second)),
-                    None if first.finished == OutputFinished::True => Some(first),
-                    None => None,
-                }
-            }
-            Node::StaticRaise { label, args } => {
-                let args = a.list_small(args);
-                let handler_index = self.static_handlers.iter().rposition(|handler| {
-                    handler.label == label && handler.bindings.len() == args.len()
-                })?;
-                let handler = self.static_handlers[handler_index].clone();
-                let removed = self.static_handlers.remove(handler_index);
-
-                let arguments = args.iter().zip(&handler.bindings).rev().fold(
-                    BlockOutput::dummy(),
-                    |acc, (arg, binding)| {
-                        if a.as_var(*arg).is_some_and(|id| id.same(binding)) {
-                            return acc;
-                        }
-                        self.compile_let_binding_output(a, LetKind::Strict, binding, *arg)
-                            .append(acc)
-                    },
-                );
-                let handler_output = self
-                    .compile_hoisted_static_raise_chain_return_tail(a, handler.handler)
-                    .unwrap_or_else(|| self.compile_return_output(a, handler.handler));
-                self.static_handlers.insert(handler_index, removed);
-                Some(arguments.append(handler_output))
-            }
-            _ => None,
-        }
     }
 
     /// `func` is the binding's function node.
@@ -4218,7 +4111,9 @@ impl LambdaCompiler {
                 }
             }
             Node::If { cond, then_, else_ } => {
-                self.compile_tail_loop_if_return_output(a, cond, then_, else_, tail_loop)
+                self.with_comma_sequences(true, |this| {
+                    this.compile_tail_loop_if_return_output(a, cond, then_, else_, tail_loop)
+                })
             }
             Node::Prim { args, info }
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
@@ -4244,9 +4139,6 @@ impl LambdaCompiler {
                 {
                     return output;
                 }
-                if let Some(handler) = self.resolve_static_raise(a, label, args) {
-                    return self.compile_tail_loop_return_output(a, handler, tail_loop);
-                }
                 {
                     let compiled = self.compile_expr(a, lam);
                     return_compiled(&mut self.j, compiled)
@@ -4270,20 +4162,14 @@ impl LambdaCompiler {
                         a, &handlers, flat_body, tail_loop,
                     );
                 }
-                let body_exits =
-                    lambda_contains_static_raise_to_label(a, body, label, bindings.len());
                 if !self.staticcatch_takes_pseudo_jump(a, handler) {
                     self.compile_staticcatch_tail_loop_return_output(
                         a, label, &bindings, body, handler, tail_loop,
                     )
-                } else if body_exits {
+                } else {
                     self.compile_fallthrough_staticcatch_tail_loop_return_output(
                         a, label, &bindings, body, handler, tail_loop,
                     )
-                } else {
-                    self.with_static_handler(label, &bindings, handler, |this| {
-                        this.compile_tail_loop_return_output(a, body, tail_loop)
-                    })
                 }
             }
             Node::TryWith { body, id, handler } => {
@@ -4601,10 +4487,21 @@ impl LambdaCompiler {
                     finished: body_compiled.finished,
                 }
             }
+            Node::LetRec { ids, values, body } => {
+                let bindings = letrec_bindings(a, ids, values);
+                let bindings = self.compile_recursive_bindings_output(a, &bindings);
+                let mut body = self.compile_effect_output(a, body);
+                if bindings.finished == OutputFinished::True {
+                    let mut output = self.statements_output(bindings.block);
+                    output.finished = OutputFinished::True;
+                    return output;
+                }
+                body.prelude.splice(0..0, bindings.block);
+                body
+            }
             Node::Apply { func, args, info } => self.compile_apply_call(a, func, args, info),
             Node::If { cond, then_, else_ } => {
-                let block = self.compile_if_effect_block(a, cond, then_, else_);
-                compiled_from_effect_block(&mut self.j, block)
+                self.compile_if_effect_output(a, cond, then_, else_)
             }
             Node::Sequence(first, second) => {
                 let first = self.compile_effect_output(a, first);
@@ -4615,16 +4512,14 @@ impl LambdaCompiler {
                 let exn = a.ident(id);
                 let body_block = self.compile_effect_block(a, body);
                 let handler_block = self.compile_effect_block(a, handler);
-                {
-                    let block = vec![self.try_statement(body_block, &exn, handler_block)];
-                    compiled_from_effect_block(&mut self.j, block)
-                }
+                let block = vec![self.try_statement(body_block, &exn, handler_block)];
+                self.statements_output(block)
             }
             Node::TryFinally { body, finally } => {
                 let block = vec![self.compile_try_finally(a, body, finally, |this, a, lam| {
                     this.compile_effect_block(a, lam)
                 })];
-                compiled_from_effect_block(&mut self.j, block)
+                self.statements_output(block)
             }
             Node::StaticCatch {
                 body,
@@ -4677,7 +4572,14 @@ impl LambdaCompiler {
                 expr: JE::undefined(false, &mut self.j),
                 finished: OutputFinished::False,
             },
-            _ => self.compile_expr(a, lam),
+            _ => {
+                // lam_compile_primitive.ml:30-36 `ensure_value_unit`: a store
+                // used for its effect is the bare assignment, which keeps the
+                // location also as a part of a comma expression.
+                let mut compiled = self.compile_expr(a, lam);
+                compiled.expr = effect_value_without_unit(&mut self.j, compiled.expr);
+                compiled
+            }
         }
     }
 
@@ -4708,7 +4610,7 @@ impl LambdaCompiler {
 
         let mut prelude = first.prelude;
         if !first_is_pure {
-            push_effect_expression(&mut self.j, &mut prelude, first.expr);
+            self.push_effect(&mut prelude, first.expr);
         }
         prelude.extend(second.prelude);
         Compiled {
@@ -4718,127 +4620,109 @@ impl LambdaCompiler {
         }
     }
 
-    /// `Js_output.output_as_block` (js_output.ml:82-86) of a `NeedValue`
-    /// output: a finished output's value is dropped.
-    fn compiled_to_effect_block(&mut self, compiled: Compiled) -> Block {
-        let mut block = compiled.prelude;
-        if compiled.finished == OutputFinished::True {
-            return block;
+    /// `Js_output.make block`: an output without a value. O(1).
+    fn statements_output(&mut self, block: Block) -> Compiled {
+        Compiled {
+            prelude: block,
+            expr: JE::undefined(false, &mut self.j),
+            finished: OutputFinished::False,
         }
-        push_effect_expression(&mut self.j, &mut block, compiled.expr);
+    }
+
+    /// A value used for its effect, after the statements of `block`
+    /// (`block_with_opt_expr`, js_output.ml:63-67): one statement with
+    /// `comma_sequences`, else one per part of a comma expression. One step
+    /// per part.
+    fn push_effect(&mut self, block: &mut Block, value: Expr) {
+        if !self.comma_sequences {
+            push_effect_expression(&mut self.j, block, value);
+        } else if let Some(value) = effect_parts(&mut self.j, value) {
+            block.push(JS::exp(value, &mut self.j));
+        }
+    }
+
+    /// `Js_output.output_as_block` (js_output.ml:82-86): a finished output's
+    /// value is dropped. Cost: that of `push_effect`.
+    fn compiled_to_effect_block(&mut self, compiled: Compiled) -> Block {
+        let mut block = JS::unnest_block(compiled.prelude, &self.j);
+        if compiled.finished != OutputFinished::True {
+            self.push_effect(&mut block, compiled.expr);
+        }
         block
     }
 
-    fn compile_if_effect_block(
+    /// `compile_ifthenelse` (lam_compile.ml:1637-1700) in an `EffectCall
+    /// Not_tail` continuation. It is a value only when both branches are
+    /// values with an effect; every other form is what `S.if_` makes, a
+    /// statement, also when that is one expression.
+    ///
+    /// Cost: both branches are compiled as values, and again as effects when
+    /// one of them needs statements.
+    fn compile_if_effect_output(
         &mut self,
         a: &mut LamArena,
         cond: Lam,
         then_: Lam,
         else_: Lam,
-    ) -> Block {
+    ) -> Compiled {
         let cond_compiled = self.compile_expr(a, cond);
         let then_compiled = self.compile_expr(a, then_);
         let else_compiled = self.compile_expr(a, else_);
-
-        let then_prelude_empty = then_compiled.prelude.is_empty();
-        let else_prelude_empty = else_compiled.prelude.is_empty();
-        let then_expr_pure = js_expr_no_side_effects(&self.j, then_compiled.expr);
-        let else_expr_pure = js_expr_no_side_effects(&self.j, else_compiled.expr);
-
         let mut block = cond_compiled.prelude;
-        let cond_expr = cond_compiled.expr;
+        let cond = cond_compiled.expr;
+        let then_is_value = then_compiled.prelude.is_empty();
+        let else_is_value = else_compiled.prelude.is_empty();
 
-        if then_prelude_empty && else_prelude_empty {
-            match (
-                remove_pure_subexpression(then_compiled.expr, &mut self.j),
-                remove_pure_subexpression(else_compiled.expr, &mut self.j),
-            ) {
+        if then_is_value && else_is_value {
+            let then_ = remove_pure_subexpression(then_compiled.expr, &mut self.j);
+            let else_ = remove_pure_subexpression(else_compiled.expr, &mut self.j);
+            let (cond, value) = match (then_, else_) {
                 (None, None) => {
-                    // OCaml's `S.if_ cond []` (lam_compile.ml `compile_ifthenelse`).
-                    push_s_if_empty(&mut self.j, &mut block, cond_expr);
-                    return block;
+                    // OCaml's `S.if_ cond [] ` (lam_compile.ml:1654).
+                    push_s_if_empty(&mut self.j, &mut block, cond);
+                    return self.statements_output(block);
                 }
-                (Some(then_expr), Some(else_expr)) => {
-                    let value = JE::cond(cond_expr, then_expr, else_expr, &mut self.j);
-                    push_effect_expression(&mut self.j, &mut block, value);
-                    return block;
+                (Some(then_), Some(else_)) => {
+                    // Two equal branches are a comma of the test and one.
+                    let value = JE::cond(cond, then_, else_, &mut self.j);
+                    let mut output = self.statements_output(block);
+                    if let Some(value) = effect_parts(&mut self.j, value) {
+                        output.expr = value;
+                    }
+                    return output;
                 }
-                (Some(then_expr), None) => {
-                    block.push(JS::if_(
-                        cond_expr,
-                        &[JS::exp(then_expr, &mut self.j)],
-                        &[],
-                        &mut self.j,
-                    ));
-                    return block;
+                (Some(then_), None) => (cond, then_),
+                (None, Some(else_)) => (JE::not(cond, &mut self.j), else_),
+            };
+            let branch = JS::exp(value, &mut self.j);
+            block.push(JS::if_(cond, &[branch], &[], &mut self.j));
+            return self.statements_output(block);
+        }
+
+        let (then_, else_) = self.with_comma_sequences(true, |this| {
+            let mut branch = |is_value: bool, value: Expr, lam: Lam| {
+                if is_value && js_expr_no_side_effects(&this.j, value) {
+                    None
+                } else {
+                    Some(this.compile_effect_block(a, lam))
                 }
-                (None, Some(else_expr)) => {
-                    block.push(JS::if_(
-                        JE::not(cond_expr, &mut self.j),
-                        &[JS::exp(else_expr, &mut self.j)],
-                        &[],
-                        &mut self.j,
-                    ));
-                    return block;
-                }
+            };
+            let then_ = branch(then_is_value, then_compiled.expr, then_);
+            (then_, branch(else_is_value, else_compiled.expr, else_))
+        });
+        // `S.if_` puts what follows a guard (js_stmt_make.ml:265-280) in one
+        // block with it, which `unnest_block` opens in a block of its own.
+        let statement = match (then_, else_) {
+            (None, else_) => {
+                let cond = JE::not(cond, &mut self.j);
+                JS::if_(cond, &else_.unwrap_or_default(), &[], &mut self.j)
             }
-        }
-
-        // Mirror OCaml's Lifthenelse compile path (lam_compile.ml:1428-1436),
-        // which calls `Js_output.output_as_block` on each branch — that calls
-        // `unnest_block` (js_output.ml:77-80) before passing to `S.if_`.
-        // OCaml's `block_last_is_return_throw_or_continue` (js_stmt_make.ml:186-193)
-        // is non-recursive, so an unnested branch ending in a terminal allows
-        // rule 7 to fire while a Block-wrapped branch keeps the if-else.
-        if then_prelude_empty && then_expr_pure {
-            block.push(JS::if_(
-                JE::not(cond_expr, &mut self.j),
-                &self.compile_effect_branch_output(a, else_).block,
-                &[],
-                &mut self.j,
-            ));
-            return block;
-        }
-
-        if else_prelude_empty && else_expr_pure {
-            block.push(JS::if_(
-                cond_expr,
-                &self.compile_effect_branch_output(a, then_).block,
-                &[],
-                &mut self.j,
-            ));
-            return block;
-        }
-
-        // OCaml S.if_ rule 5 (js_stmt_make.ml:247-248): when the else branch
-        // is *exactly* `[Return _]`, flip to `if (!cond) { return; }` and
-        // emit the then branch as sibling statements.
-        let then_block = self.compile_effect_branch_output(a, then_).block;
-        let else_block = self.compile_effect_branch_output(a, else_).block;
-        if matches!(
-            else_block.as_slice(),
-            [stmt] if matches!(self.j.sk(*stmt), StmtKind::Return(_))
-        ) {
-            block.push(JS::if_(
-                JE::not(cond_expr, &mut self.j),
-                &else_block,
-                &[],
-                &mut self.j,
-            ));
-            block.extend(then_block);
-            return block;
-        }
-        // OCaml S.if_ rule 7 (js_stmt_make.ml:249-250): when the then branch
-        // ends with return/throw/continue/break, keep `if (cond) { then }`
-        // and append the else branch as sibling statements.
-        if !then_block.is_empty() && JS::block_last_is_terminal(&self.j, &then_block) {
-            block.push(JS::if_(cond_expr, &then_block, &[], &mut self.j));
-            block.extend(else_block);
-            return block;
-        }
-
-        block.push(JS::if_(cond_expr, &then_block, &else_block, &mut self.j));
-        block
+            (Some(then_), else_) => {
+                JS::if_(cond, &then_, &else_.unwrap_or_default(), &mut self.j)
+            }
+        };
+        block.push(statement);
+        self.statements_output(block)
     }
 
     fn compile_if_assignment_block(
@@ -4850,8 +4734,10 @@ impl LambdaCompiler {
         else_: Lam,
     ) -> Block {
         let cond_compiled = self.compile_expr(a, cond);
-        let then_block = self.compile_assign_to_target_block(a, result, then_);
-        let else_block = self.compile_assign_to_target_block(a, result, else_);
+        let (then_block, else_block) = self.with_comma_sequences(true, |this| {
+            let then_block = this.compile_assign_to_target_block(a, result, then_);
+            (then_block, this.compile_assign_to_target_block(a, result, else_))
+        });
 
         let mut block = cond_compiled.prelude;
         block.extend(self.compile_test_assignment_block(
@@ -5089,6 +4975,18 @@ impl LambdaCompiler {
     /// continuation: `return e ? a : b` is finished (lines 1533-1537); the
     /// `S.if_` fallback is a plain `Js_output.make`.
     fn compile_if_return_output(
+        &mut self,
+        a: &mut LamArena,
+        cond: Lam,
+        then_: Lam,
+        else_: Lam,
+    ) -> BlockOutput {
+        self.with_comma_sequences(true, |this| {
+            this.compile_if_return_branches(a, cond, then_, else_)
+        })
+    }
+
+    fn compile_if_return_branches(
         &mut self,
         a: &mut LamArena,
         cond: Lam,
@@ -5415,9 +5313,6 @@ impl LambdaCompiler {
                 // argument assignments + `exit = N`.
                 if let Some(output) = self.compile_static_raise_jump_output(a, label, args) {
                     return output;
-                }
-                if let Some(handler) = self.resolve_static_raise(a, label, args) {
-                    return self.compile_assign_to_target_output(a, result, handler);
                 }
                 let compiled = self.compile_expr(a, lam);
                 assign_compiled(&mut self.j, result, compiled)
@@ -5967,23 +5862,6 @@ impl LambdaCompiler {
         }
     }
 
-    fn with_static_handler<T>(
-        &mut self,
-        label: i32,
-        bindings: &[Ident],
-        handler: Lam,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        self.static_handlers.push(StaticHandler {
-            label,
-            bindings: bindings.to_vec(),
-            handler,
-        });
-        let result = f(self);
-        self.static_handlers.pop();
-        result
-    }
-
     fn with_static_jump_handler<T>(
         &mut self,
         label: i32,
@@ -6003,30 +5881,6 @@ impl LambdaCompiler {
         result
     }
 
-    /// The handler a static raise to `label` with `args` runs, its
-    /// parameters substituted by the arguments.
-    fn resolve_static_raise(&self, a: &mut LamArena, label: i32, args: LamList) -> Option<Lam> {
-        let handler = self
-            .static_handlers
-            .iter()
-            .rev()
-            .find(|handler| handler.label == label)?;
-        if handler.bindings.len() != a.list_len(args) {
-            return None;
-        }
-        if handler.bindings.is_empty() {
-            return Some(handler.handler);
-        }
-
-        let subst: crate::lambda::lam_subst::Subst = handler
-            .bindings
-            .iter()
-            .copied()
-            .zip(a.list(args).iter().copied())
-            .collect();
-        Some(crate::lambda::lam_subst::subst(a, &subst, handler.handler))
-    }
-
     fn next_static_jump_exit_code(&self) -> i32 {
         // OCaml's `add_jmps` (lam_compile_context.ml:89-98) seeds the order_id
         // with `HandlerMap.cardinal m + 1` — i.e. the size of the existing
@@ -6034,14 +5888,9 @@ impl LambdaCompiler {
         // BOTH the inline path's `add_pseudo_jmp` (lam_compile.ml:944-946)
         // and the explicit-jump path's `add_jmps` (lam_compile.ml:965-966),
         // so a nested explicit-jump staticcatch sees the outer pseudo-jmp
-        // entries in its seed count. Rust's three handler stacks are the
-        // moral equivalents: `static_handlers` (pure inline), `static_jump_handlers`
-        // (explicit-jump), and `fallthrough_return_handlers` (inline with
-        // fallthrough rewriting). Counting all three keeps the exit-code
-        // numbering byte-identical with OCaml when staticcatches are nested.
-        let depth = self.static_handlers.len()
-            + self.static_jump_handlers.len()
-            + self.fallthrough_return_handlers.len();
+        // entries in its seed count: `static_jump_handlers` (explicit jumps)
+        // and `fallthrough_return_handlers` (pseudo jumps).
+        let depth = self.static_jump_handlers.len() + self.fallthrough_return_handlers.len();
         i32::try_from(depth + 1).expect("static jump handler depth fits in i32")
     }
 
@@ -6302,6 +6151,53 @@ fn normalize_if_assignment_merge_order(
     match j.ek(cond) {
         ExprKind::JsNot(inner) if !else_block.is_empty() => (inner, else_block, then_block),
         _ => (cond, then_block, else_block),
+    }
+}
+
+/// The descent of `source_loc_of_lam`. Of a switch only the first arm there
+/// is counts, located or not; only a `let` has a second candidate. `visit` is
+/// called once per node read, each at most once, on an explicit stack.
+pub(crate) fn first_location(
+    a: &LamArena,
+    lam: Lam,
+    mut visit: impl FnMut(Lam),
+) -> Option<LamLoc> {
+    let mut let_bodies = smallvec::SmallVec::<[Lam; 8]>::new();
+    let mut next = Some(lam);
+    loop {
+        let lam = next.or_else(|| let_bodies.pop())?;
+        visit(lam);
+        next = match a.view(lam) {
+            View::Apply { info, .. } => return Some(info.loc),
+            View::Prim(_, _, loc) => return Some(loc),
+            View::Function { func, .. } => return Some(func.loc),
+            View::Let(_, _, value, body) => {
+                let_bodies.push(body);
+                Some(value)
+            }
+            View::LetRec(_, _, body) | View::Sequence(_, body) => Some(body),
+            View::If(_, then_, _) => Some(then_),
+            View::StaticCatch(body, ..)
+            | View::TryWith(body, ..)
+            | View::TryFinally(body, _) => Some(body),
+            View::StringSwitch(_, sw) => sw.actions.first().copied().or(sw.default),
+            View::Switch(_, sw) => {
+                let arms = sw.actions;
+                let first = arms.consts.first().or(arms.blocks.first());
+                first.copied().or(arms.fail)
+            }
+            View::StaticRaise(_, args) => args.first().copied(),
+            View::While(_, body)
+            | View::For(_, _, _, _, body)
+            | View::ForOf(_, _, body)
+            | View::ForAwaitOf(_, _, body)
+            | View::Assign(_, body) => Some(body),
+            View::Var(_)
+            | View::GlobalModule(_)
+            | View::Const(_)
+            | View::Break
+            | View::Continue => None,
+        };
     }
 }
 
@@ -7131,42 +7027,6 @@ fn required_module_side_effect_reason(
     })
 }
 
-pub(crate) fn compiled_from_effect_block(j: &mut JsArena, block: Block) -> Compiled {
-    if let [stmt] = block.as_slice() {
-        let stmt = *stmt;
-        let comment = j.stmt_comment(stmt).map(str::to_string);
-        return match j.sk(stmt) {
-            StmtKind::Exp(expr) => {
-                let expr = if j.expr_comment(expr).is_none() && comment.is_some() {
-                    j.with_expr_comment(expr, comment.as_deref())
-                } else {
-                    expr
-                };
-                Compiled {
-                    prelude: vec![],
-                    expr,
-                    finished: OutputFinished::False,
-                }
-            }
-            StmtKind::Block(inner) if comment.is_none() => {
-                let inner = j.block_vec(inner);
-                compiled_from_effect_block(j, inner)
-            }
-            _ => Compiled {
-                prelude: vec![j.with_stmt_loc(stmt, None)],
-                expr: JE::undefined(false, j),
-                finished: OutputFinished::False,
-            },
-        };
-    }
-
-    Compiled {
-        prelude: block,
-        expr: JE::undefined(false, j),
-        finished: OutputFinished::False,
-    }
-}
-
 fn handler_has_static_raise_like_ocaml(a: &LamArena, handler: Lam) -> bool {
     // OCaml's `Lam_compile_context.no_static_raise_in_handler`
     // (compiler/core/lam_compile_context.ml:105-106) is defined in terms of
@@ -7191,19 +7051,6 @@ pub(crate) fn lambda_has_exit(a: &LamArena, lam: Lam) -> bool {
 }
 
 impl LambdaCompiler {}
-
-fn lambda_contains_static_raise_to_label(a: &LamArena, lam: Lam, label: i32, arity: usize) -> bool {
-    match a.node(lam) {
-        Node::Function { .. } => false,
-        Node::StaticRaise {
-            label: raise_label,
-            args,
-        } => raise_label == label && a.list_len(args) == arity,
-        _ => any_child(a, lam, |x| {
-            lambda_contains_static_raise_to_label(a, x, label, arity)
-        }),
-    }
-}
 
 fn runtime_module_id(module_name: &str) -> ModuleId {
     ModuleId {

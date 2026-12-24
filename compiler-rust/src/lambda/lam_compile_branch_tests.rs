@@ -1,8 +1,10 @@
 //! The one rule for the branches of a switch
 //! (`LambdaCompiler::compile_switch_branch_output`).
 use super::*;
+use super::super::lam_compile::first_location;
 use crate::ident::IdentFlags;
 use crate::lambda::LamLoc;
+use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_primitive::Primitive;
 
 /// `Primitive_module.init()` at `loc`.
@@ -70,41 +72,117 @@ fn the_break_of_a_value_clause_follows_the_located_assignment() {
     assert!(!clause.should_break);
 }
 
-#[test]
-fn only_a_sequence_of_expressions_is_joined() {
-    let mut compiler = LambdaCompiler::new();
-    let mut a = LamArena::new();
-    let joined = sequence(&mut a, 3, true);
-    assert_eq!(compiler.compile_effect_branch_output(&mut a, joined).block.len(), 1);
-    let one = call(&mut a, LamLoc::NONE);
-    assert_eq!(expression_sequence_len(&a, one), None);
-    // A conditional is a value when its branches are (lam_compile.ml:1645-1657);
-    // a switch is a statement, and so is a conditional that holds one.
-    let test = a.var(Ident::new("c", 2, IdentFlags::NONE));
-    let (then_, else_) = (call(&mut a, LamLoc::NONE), call(&mut a, LamLoc::NONE));
-    let conditional = a.if_raw(test, then_, else_);
-    let value = a.seq_raw(one, conditional);
-    assert_eq!(expression_sequence_len(&a, value), Some(5));
-    assert_eq!(compiler.compile_effect_branch_output(&mut a, value).block.len(), 1);
+/// Whether an `if` keeps both of its effect branches.
+fn keeps_both(compiler: &mut LambdaCompiler, a: &mut LamArena, then_: Lam, else_: Lam) -> bool {
+    let test = a.var(Ident::new("x", 9, IdentFlags::NONE));
+    let plain = a.if_raw(test, then_, else_);
     let switch = a.string_switch(test, &[("a", then_)], Some(else_));
-    let nested = a.if_raw(test, then_, switch);
-    for statement in [switch, nested] {
-        let split = a.seq_raw(one, statement);
-        assert_eq!(expression_sequence_len(&a, split), None);
-        assert_eq!(compiler.compile_effect_branch_output(&mut a, split).block.len(), 2);
+    let kept = [plain, switch].map(|lam| {
+        let block = compiler.compile_effect_block(a, lam);
+        // An `if` of two expressions is a conditional until the flatten pass.
+        block.len() == 1
+            && match compiler.j.sk(block[0]) {
+                StmtKind::If(..) => true,
+                StmtKind::Exp(e) => matches!(compiler.j.ek(e), ExprKind::Cond(..)),
+                _ => false,
+            }
+    });
+    assert_eq!(kept[0], kept[1], "a plain `if` and the `if` of a switch differ");
+    kept[0]
+}
+
+/// js_output.ml:127-137: the comma expression of a branch has the nesting of
+/// the source, which `Js_analyzer.eq_expression` compares.
+#[test]
+fn two_branches_are_one_only_with_the_same_nesting() {
+    let mut a = LamArena::new();
+    let mut compiler = LambdaCompiler::new();
+    let mut left = || sequence(&mut a, 3, false);
+    let (left, left2) = (left(), left());
+    let (right, right2) = (sequence(&mut a, 3, true), sequence(&mut a, 3, true));
+    assert!(!keeps_both(&mut compiler, &mut a, left, left2));
+    assert!(!keeps_both(&mut compiler, &mut a, right, right2));
+    assert!(keeps_both(&mut compiler, &mut a, left, right));
+}
+
+/// lam_compile.ml:1654: a conditional with two pure branches is the statement
+/// `S.if_ e []`, so a branch that ends in one is two statements.
+#[test]
+fn a_conditional_with_pure_branches_is_a_statement() {
+    let mut a = LamArena::new();
+    let mut compiler = LambdaCompiler::new();
+    let mut branch = |value: bool| {
+        let head = call(&mut a, LamLoc::NONE);
+        let test = call(&mut a, LamLoc::NONE);
+        let mut arm = |i| {
+            if value {
+                call(&mut a, LamLoc::NONE)
+            } else {
+                a.const_(Constant::Int { i, comment: None })
+            }
+        };
+        let (then_, else_) = (arm(1), arm(2));
+        let conditional = a.if_raw(test, then_, else_);
+        let unit = a.const_(Constant::JsUndefined { is_unit: true });
+        let ignored = a.seq_raw(conditional, unit);
+        a.seq_raw(head, ignored)
+    };
+    let (pure, pure2, value) = (branch(false), branch(false), branch(true));
+    assert!(keeps_both(&mut compiler, &mut a, pure, pure2));
+    compiler.with_comma_sequences(true, |c| {
+        assert_eq!(c.compile_effect_block(&mut a, pure).len(), 2);
+        assert_eq!(c.compile_effect_block(&mut a, value).len(), 1);
+    });
+}
+
+/// The leading expressions of a branch are one statement in every
+/// continuation, so the flatten pass drops its location
+/// (js_pass_flatten.ml:36-41).
+#[test]
+fn leading_expressions_are_one_statement_in_every_continuation() {
+    let result = Ident::new("result", 1, IdentFlags::NONE);
+    let mut a = LamArena::new();
+    let parts: Vec<_> = (0..3).map(|_| call(&mut a, LamLoc::NONE)).collect();
+    let heads = a.seq_raw(parts[0], parts[1]);
+    let lam = a.seq_raw(heads, parts[2]);
+    let (mut compiler, _) = mapped();
+    for (cont, statements) in [
+        (BranchCont::Assign(&result), 2),
+        (BranchCont::Return, 2),
+        (BranchCont::Effect, 1),
+    ] {
+        let block = compiler.compile_switch_branch(&mut a, cont, lam);
+        assert_eq!(block.len(), statements);
+        let StmtKind::Exp(first) = compiler.j.sk(block[0]) else { panic!("an expression") };
+        assert!(matches!(compiler.j.ek(first), ExprKind::Seq(..)));
     }
 }
 
+/// A clause of a `switch` statement builds no comma node without source maps;
+/// a branch that is compared, or located, builds one per joined pair.
 #[test]
-fn a_sequence_is_read_once_per_node_on_a_small_stack() {
+fn commas_are_built_only_where_they_are_read() {
     std::thread::Builder::new()
-        .stack_size(128 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(|| {
             for n in [1_000, 10_000] {
                 for right in [false, true] {
-                    let mut a = LamArena::new();
-                    let root = sequence(&mut a, n, right);
-                    assert_eq!(expression_sequence_len(&a, root), Some(2 * n - 1));
+                    let nodes = |maps: bool, clause: bool| {
+                        let mut a = LamArena::new();
+                        let root = sequence(&mut a, n, right);
+                        let mut compiler = LambdaCompiler::new();
+                        compiler.set_source_map_enabled(maps);
+                        if clause {
+                            compiler.compile_switch_clause(&mut a, BranchCont::Effect, root);
+                        } else {
+                            compiler.compile_switch_branch(&mut a, BranchCont::Effect, root);
+                        }
+                        compiler.j.node_counts().0
+                    };
+                    let split = nodes(false, true);
+                    assert!(split <= 8 * n, "{split} expressions for {n} calls");
+                    assert_eq!(nodes(false, false), split + n - 1);
+                    assert_eq!(nodes(true, true), split + n - 1);
                 }
             }
         })
@@ -114,7 +192,12 @@ fn a_sequence_is_read_once_per_node_on_a_small_stack() {
 }
 
 #[test]
-fn the_location_search_does_not_recurse() {
+fn a_branch_continuation_is_two_words() {
+    assert_eq!(std::mem::size_of::<BranchCont<'_>>(), 16);
+}
+
+#[test]
+fn the_location_search_reads_each_node_once_on_a_small_stack() {
     let (compiler, loc) = mapped();
     std::thread::Builder::new()
         .stack_size(128 * 1024)
@@ -127,6 +210,9 @@ fn the_location_search_does_not_recurse() {
                     root = a.if_raw(x, root, x);
                     root = a.seq_raw(x, root);
                 }
+                let mut steps = 0;
+                assert_eq!(first_location(&a, root, |_| steps += 1), Some(loc));
+                assert_eq!(steps, 2 * n + 1);
                 assert_eq!(compiler.source_loc_of_lam(&a, root), Some(loc));
             }
         })

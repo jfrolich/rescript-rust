@@ -399,10 +399,6 @@ fn is_number_or_undefined(a: &JsArena, expr: Expr) -> bool {
 pub(crate) fn js_seq(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
     if let ExprKind::Seq(first, second) = j.ek(left) {
         if is_number_or_undefined(j, second) {
-            // An assignment keeps the location of the pair that is dropped.
-            // One node when there is such a location, nothing otherwise.
-            let kept = super::lam_coercion::effect_value_without_unit(j, left);
-            let first = if kept == left { first } else { kept };
             return js_seq(first, right, j);
         }
         if is_number_or_undefined(j, first) {

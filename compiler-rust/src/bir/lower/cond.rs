@@ -7,7 +7,7 @@
 //! conditional. A run becomes a child list exactly once.
 use super::*;
 use crate::bir::NodeFlags;
-use crate::emit::row::{self, flag};
+use crate::emit::row;
 use crate::js_ir::BinOp;
 
 /// The construct a `Conditional` frame lowers.
@@ -192,11 +192,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     if out.finished == Finished::True {
                         self.js.release(&mut self.arena, value);
                     } else {
-                        self.drop_pure_effect(value);
+                        self.push_effect_value(value);
                     }
                 }
-                let source = if index == 1 { conditional.then_ } else { conditional.else_ };
-                self.join_effect_run(source, out.stmts.start);
             }
             Cont::Effect(Tail::Return(_)) | Cont::Assign(_) | Cont::Declare(..) => {
                 if let Some(value) = out.value.take() {
@@ -281,8 +279,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     // C:7612 compiled_from_effect_block reads the whole block.
                     let then_ = self.free_value(cx, then_);
                     let else_ = self.free_value(cx, else_);
-                    self.free_effect(test, then_, else_);
-                    return self.effect_output(parts.start);
+                    let value = self.free_effect(test, then_, else_);
+                    return self.effect_output(parts.start, value);
                 }
                 let free = self.free.push(Free::Cond { test, then_, else_ });
                 let out = self.realize(cx, Probed::Free(free));
@@ -484,17 +482,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C:7612 compiled_from_effect_block over the output from `start`: a
-    /// lone expression statement becomes the value. O(1), plus `unnest`.
-    fn effect_output(&mut self, start: u32) -> Probed<B> {
-        let value = match self.unnest(start) {
-            Some(slot) if self.js.stmt_kind(&self.arena, self.statements.at(slot)) == row::Kind::Exp => {
-                let statement = self.statements.take(slot);
-                let value = self.js.take_value(&mut self.arena, statement);
-                self.statements.trim(Self::from(start));
-                value
-            }
-            _ => self.js.undefined(&mut self.arena, false),
+    /// The output of an effect conditional from `start`, with its value when
+    /// it has one. What `if_statement` makes stays a statement, also when it
+    /// is one expression (compiler/core/lam_compile.ml:1645-1700). O(1), plus
+    /// `unnest`.
+    fn effect_output(&mut self, start: u32, value: Option<B::E>) -> Probed<B> {
+        self.unnest(start);
+        let value = match value {
+            Some(value) => value,
+            None => self.js.undefined(&mut self.arena, false),
         };
         Probed::Out(self.output(start, Some(value), Finished::False))
     }
@@ -643,7 +639,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
         self.place(parts.head, statement);
-        self.effect_output(parts.start)
+        self.effect_output(parts.start, None)
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
@@ -657,76 +653,33 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Probed::Free(free) => {
                 // The other branch has statements, so OCaml compiles this one
                 // again as an effect (compiler/core/lam_compile.ml:1663-1700).
-                let value = if self.free.is_conditional(&free) {
-                    self.free_value(cx, free)
-                } else {
-                    self.realize(cx, Probed::Free(free)).value.expect("free value")
-                };
-                if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-                    self.js.release(&mut self.arena, value);
-                    return None;
-                }
+                // A value without effect pushes nothing.
                 let mark = self.statements.mark();
-                self.drop_pure_effect(value);
-                self.join_expressions(mark.start);
-                Some(self.statements.since(mark))
+                if let Some(value) = self.realize(cx, Probed::Free(free)).value {
+                    self.push_effect_value(value);
+                }
+                let run = self.statements.trim(mark);
+                (run.len > 0).then_some(run)
             }
         }
     }
 
-    /// C: compile_effect_branch_output, on the output from `start` of the
-    /// branch `source`: where OCaml has the values of a sequence in one comma
-    /// expression (compiler/core/js_output.ml:127-137), so has the branch
-    /// that meets `if_statement`. Whether a part is lowered to statements is
-    /// a flag of the source node. Cost: O(1), plus `join_expressions` for a
-    /// sequence.
-    pub(super) fn join_effect_run(&mut self, source: NodeId, start: u32) {
-        let node = self.source.node(source);
-        if !node.flags().contains(NodeFlags::HAS_STATEMENT)
-            && matches!(self.source.view(source), View::Seq { .. })
-        {
-            self.join_expressions(start);
-        }
-    }
-
-    /// The expression statements from `start`, when there are several and
-    /// nothing else, as one comma expression. Cost: one step per statement
-    /// read, and one comma per statement joined.
-    fn join_expressions(&mut self, start: u32) {
-        let run = self.statements.trim(Self::from(start));
-        let mut count = 0;
-        for statement in self.statements.statement_refs(run) {
-            if self.js.stmt_kind(&self.arena, statement) != row::Kind::Exp {
-                return;
-            }
-            count += 1;
-        }
-        if count < 2 {
-            return;
-        }
-        let mut joined = None;
-        for statement in self.statements.take_run(run) {
-            let value = self.js.take_value(&mut self.arena, statement);
-            joined = Some(match joined {
-                Some(first) => self.js.seq_rule(&mut self.arena, first, value),
-                None => value,
-            });
-        }
-        self.statements.kill(run);
-        let statement = self.js.exp(&mut self.arena, joined.expect("two statements"));
-        self.statements.push(statement);
-    }
-
-    /// R4 step 1 on the values of two free branches: pushes the statements.
+    /// R4 step 1 on the values of two free branches: a value when both have
+    /// an effect, else pushes the statement
+    /// (compiler/core/lam_compile.ml:1645-1662).
     /// O(1), plus J-M0 over the comma spine of each value.
-    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) {
+    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
         let (test, value) = match (yes, no) {
-            (None, None) => return self.push_s_if_empty(test),
+            (None, None) => {
+                self.push_s_if_empty(test);
+                return None;
+            }
             (Some(yes), Some(no)) => {
+                // Two equal branches are a comma of the test and one.
                 let value = self.js.cond(&mut self.arena, test, yes, no);
-                return self.drop_pure_effect(value);
+                return self.js.effect_parts(&mut self.arena, value);
             }
             (Some(value), None) => (test, value),
             (None, Some(value)) => (self.js.not(&mut self.arena, test), value),
@@ -743,6 +696,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(id) = empty {
             self.statements.note_empty_block(slot, id);
         }
+        None
     }
 
     /// R5 steps 1 and 3, C:5267 compile_if_return_output, then the
@@ -996,8 +950,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let start = self.statements.mark().start;
                 let yes = yes.value.expect("free value");
                 let no = no.value.expect("free value");
-                self.free_effect(test, yes, no);
-                let Probed::Out(out) = self.effect_output(start) else {
+                let value = self.free_effect(test, yes, no);
+                let Probed::Out(out) = self.effect_output(start, value) else {
                     unreachable!()
                 };
                 out
