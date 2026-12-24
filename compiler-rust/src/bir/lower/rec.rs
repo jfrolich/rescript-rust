@@ -54,7 +54,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     end: 0, finished: Finished::False, mode });
             }
         }
-        if let Some(last) = self.rec_members.last() {
+        // `deep_flatten` leaves an empty group when all members left it: the
+        // last member is then one of an enclosing group.
+        if let Some(last) = self.rec_members[base as usize..].last() {
             self.arena.js_scope.as_mut().expect("lowering scope").recursive_starts(last.var);
         }
         Ok(Group { node, base, start: self.statements.mark() })

@@ -103,3 +103,22 @@ module rec Alone: {
 } = {
   let value = n => n + 1
 }
+
+// An empty group inside a member: `methods.first` is read before the end of
+// the declaration of `methods`, so the read stays.
+type methods = {first: unit => int, second: unit => int, third: unit => int}
+
+@val external opaque: 'a => int = "opaque"
+
+let emptyGroupInAMember = () => {
+  let rec helper = k => {
+    let rec unused: node = {v: k, next: () => unused.v}
+    opaque(methods.second) + opaque(unused) + k
+  }
+  and methods = {
+    first: () => opaque(methods.first),
+    second: () => helper(1) + helper(2),
+    third: () => opaque(methods.first),
+  }
+  (methods.first, helper)
+}
