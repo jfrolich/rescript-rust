@@ -654,7 +654,7 @@ fn unify_newtypes(
             })
         }
         Ok(None) => None,
-        Err(clash) => Some(Err(clash.into_error(ctx))),
+        Err(clash) => Some(Err(clash.into_clash(ctx).into())),
     }
 }
 
@@ -2361,7 +2361,7 @@ enum OccurStop {
     /// `Unify` of an expansion: it leaves the check, because `occur_rec`
     /// expands with `try_expand_once` and catches `Occur` only
     /// (compiler/ml/ctype.ml:1397-1404).
-    Clash(Box<TypeError>),
+    Clash(HeadClash),
 }
 
 pub(crate) fn occur_check(
@@ -2513,7 +2513,7 @@ pub(crate) fn occur_check(
     let mut visited = Vec::new();
     occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty).map_err(|stop| match stop {
         OccurStop::Occur => TypeError::Unify(vec![]),
-        OccurStop::Clash(error) => *error,
+        OccurStop::Clash(clash) => clash.into(),
     })
 }
 
@@ -4850,7 +4850,63 @@ impl ExpandHeadMode {
 
 /// The expansion of a head: `Ok(None)` is OCaml's `Cannot_expand`, `Err` its
 /// `Unify`, an argument that is no instance of the declaration's parameter.
-type Expansion = Result<Option<TypeExprRef>, Box<TypeError>>;
+pub(crate) type Expansion = Result<Option<TypeExprRef>, HeadClash>;
+
+/// A clash in an expansion, with the head it was met at. One box, so that an
+/// expansion that meets none is returned in registers.
+pub(crate) struct HeadClash(Box<(TypeExprRef, TypeError)>);
+
+impl HeadClash {
+    /// The expansion of `head` is one its chain has met.
+    #[cold]
+    #[inline(never)]
+    fn cycle_at(head: TypeExprRef) -> Self {
+        Self(Box::new((head, TypeError::CyclicAbbreviation)))
+    }
+
+    /// Whether the expansion ended in a cycle, not in a clash.
+    pub(crate) fn is_cycle(&self) -> bool {
+        matches!(self.0.1, TypeError::CyclicAbbreviation)
+    }
+
+    /// `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `Cannot_expand`.
+    #[cold]
+    #[inline(never)]
+    fn cannot_expand(self) -> Option<TypeExprRef> {
+        None
+    }
+
+    /// `expand_head`: the expansion ends at the head that clashed.
+    #[cold]
+    #[inline(never)]
+    fn last_head(self) -> TypeExprRef {
+        self.0.0
+    }
+
+    /// `expand_head_opt`: the type itself, `ty`, as the clash left it.
+    #[cold]
+    #[inline(never)]
+    fn unexpanded(self, ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef {
+        ctx.repr(ty)
+    }
+}
+
+/// OCaml's `Unify`, for a unification that fails with it.
+impl From<HeadClash> for TypeError {
+    #[cold]
+    #[inline(never)]
+    fn from(clash: HeadClash) -> Self {
+        clash.0.1
+    }
+}
+
+/// Whether the representative `ty` is a type constructor: no other head has
+/// an expansion. One load and one test, inlined so that a type of another
+/// form costs no call.
+#[inline(always)]
+fn has_constructor_head(ctx: &TypeContext, ty: TypeExprRef) -> bool {
+    matches!(*ctx.borrow_desc(ty), TypeDesc::Tconstr { .. })
+}
 
 /// OCaml `expand_abbrev_gen` (compiler/ml/ctype.ml:1187-1229) without its
 /// instance test. `clash` says what an `Err` leaves ([`subst_with_memo`]).
@@ -5281,22 +5337,23 @@ enum NoExpansion {
     /// A type that is an instance of a local equation, above its level.
     Ambiguous(TypeExprRef),
     /// An argument that is no instance of its parameter.
-    Clash(Box<TypeError>),
+    Clash(HeadClash),
 }
 
-impl From<Box<TypeError>> for NoExpansion {
-    fn from(error: Box<TypeError>) -> Self {
-        Self::Clash(error)
+impl From<HeadClash> for NoExpansion {
+    fn from(clash: HeadClash) -> Self {
+        Self::Clash(clash)
     }
 }
 
 impl NoExpansion {
-    /// OCaml's exception, for a unification that fails with it.
+    /// OCaml's exception, for an expansion that passes it on.
     #[cold]
-    fn into_error(self, ctx: &TypeContext) -> TypeError {
+    #[inline(never)]
+    fn into_clash(self, ctx: &TypeContext) -> HeadClash {
         match self {
-            Self::Ambiguous(ty) => ambiguous_instance(ctx, ty),
-            Self::Clash(error) => *error,
+            Self::Ambiguous(at) => HeadClash(Box::new((at, ambiguous_instance(ctx, at)))),
+            Self::Clash(clash) => clash,
         }
     }
 }
@@ -5308,7 +5365,7 @@ fn try_expand_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef, clash: Clash) 
     if expands_gadt_instances(ctx, env) {
         match try_expand_head_traced(ctx, env, ty, ExpandHeadMode::General, clash) {
             Err(NoExpansion::Ambiguous(_)) => Ok(None),
-            Err(NoExpansion::Clash(error)) => Err(error),
+            Err(NoExpansion::Clash(clash)) => Err(clash),
             Ok(expanded) => Ok(expanded),
         }
     } else {
@@ -5319,7 +5376,10 @@ fn try_expand_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef, clash: Clash) 
 /// OCaml `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `None` for a
 /// clash too, which leaves nothing.
 fn try_expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
-    try_expand_once(ctx, env, ty, Clash::Undo).unwrap_or(None)
+    match try_expand_once(ctx, env, ty, Clash::Undo) {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.cannot_expand(),
+    }
 }
 
 /// Fully expand a type through all aliases until it can't be expanded further.
@@ -5338,7 +5398,7 @@ pub(crate) fn expand_abbrev_opt_once(
     env: &Env,
     ty: TypeExprRef,
     clash: Clash,
-) -> Result<Option<TypeExprRef>, Box<TypeError>> {
+) -> Expansion {
     let ty = ctx.repr(ty);
     // OCaml compiler/ml/ctype.ml:4165 calls `expand_abbrev_opt` from
     // `cyclic_abbrev`; ctype.ml:1464-1478 defines that as the Private
@@ -5467,40 +5527,70 @@ pub fn same_constr(ctx: &TypeContext, env: &Env, t1: TypeExprRef, t2: TypeExprRe
 
 /// Fully expand a type through all aliases until it can't be expanded further.
 /// Like OCaml's expand_head_opt: repeatedly calls try_expand_head until stable.
+#[inline]
 pub fn expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return ty;
+    }
     if expands_gadt_instances(ctx, env) {
-        match expand_head_traced::<false>(ctx, env, ty, ExpandHeadMode::General) {
-            Ok(expanded) => expanded,
-            Err(_) => unreachable!("a safe expansion raises nothing"),
-        }
-    } else {
-        expand_head_plain(ctx, env, ty, ExpandHeadMode::General).unwrap_or_else(|(at, _)| at)
+        return expand_head_safe_traced(ctx, env, ty);
+    }
+    match expand_head_plain(ctx, env, ty, ExpandHeadMode::General) {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.last_head(),
+    }
+}
+
+/// [`expand_head`] where instances are traced. Out of line: few units have a
+/// GADT, and `expand_head` is inlined into all its callers.
+#[cold]
+#[inline(never)]
+fn expand_head_safe_traced(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
+    match expand_head_traced::<false>(ctx, env, ty, ExpandHeadMode::General) {
+        Ok(expanded) => expanded,
+        Err(_) => unreachable!("a safe expansion raises nothing"),
     }
 }
 
 /// OCaml `expand_head_unif` (compiler/ml/ctype.ml:1279-1280): `Err` for a
-/// clash.
+/// clash. Cost: one test for a type that is no constructor, else its
+/// expansions.
+#[inline]
 pub(crate) fn expand_head_unif(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
-) -> Result<TypeExprRef, TypeError> {
+) -> Result<TypeExprRef, HeadClash> {
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return Ok(ty);
+    }
     if expands_gadt_instances(ctx, env) {
         expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Unify)
-            .map_err(|clash| clash.into_error(ctx))
+            .map_err(|clash| clash.into_clash(ctx))
     } else {
-        expand_head_plain(ctx, env, ty, ExpandHeadMode::Unify).map_err(|(_, error)| *error)
+        expand_head_plain(ctx, env, ty, ExpandHeadMode::Unify)
     }
 }
 
 /// OCaml `expand_head_opt` (compiler/ml/ctype.ml:1328-1335): the type itself
-/// when an expansion on the way clashes.
+/// when an expansion on the way clashes. Cost: that of [`expand_head_unif`].
+#[inline]
 pub(crate) fn expand_head_opt(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
-    if expands_gadt_instances(ctx, env) {
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return ty;
+    }
+    let expanded = if expands_gadt_instances(ctx, env) {
         expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Optimize)
-            .unwrap_or_else(|_| ctx.repr(ty))
+            .map_err(|clash| clash.into_clash(ctx))
     } else {
-        expand_head_plain(ctx, env, ty, ExpandHeadMode::Optimize).unwrap_or_else(|_| ctx.repr(ty))
+        expand_head_plain(ctx, env, ty, ExpandHeadMode::Optimize)
+    };
+    match expanded {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.unexpanded(ctx, ty),
     }
 }
 
@@ -7616,29 +7706,32 @@ fn label_declaration_runtime_name(label: &LabelDeclaration) -> &str {
         .unwrap_or_else(|| label.ld_id.name())
 }
 
-/// The expansion of a head outside an instance scope. `Err` is a clash or a
-/// cycle, with the head it was met at. OCaml `try_expand_head`
-/// (compiler/ml/ctype.ml:1267-1285): expand until the head cannot be
-/// expanded, however many expansions that takes. Cost: one memo scan, or one
-/// declaration lookup and a substitution, an expansion, and the test of
-/// [`HeadCycle`].
+/// The expansion of a head outside an instance scope, for a representative
+/// `ty` that is a constructor. `Err` is a clash or a cycle, with the head it
+/// was met at. OCaml `try_expand_head` (compiler/ml/ctype.ml:1267-1285):
+/// expand until the head cannot be expanded, however many expansions that
+/// takes. Cost: one memo scan, or one declaration lookup and a substitution,
+/// an expansion, and the test of [`HeadCycle`].
 fn expand_head_plain(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
-) -> Result<TypeExprRef, (TypeExprRef, Box<TypeError>)> {
-    let mut current = ctx.repr(ty);
-    let mut cycle = HeadCycle::starting_at(current);
-    while let Some(expanded) = try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())
-        .map_err(|error| (current, error))?
+) -> Result<TypeExprRef, HeadClash> {
+    let mut current = ty;
+    let mut cycle = HeadCycle::starting_at(ty);
+    while let Some(expanded) =
+        try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())?
     {
         let expanded = ctx.repr(expanded);
+        if !has_constructor_head(ctx, expanded) {
+            return Ok(expanded);
+        }
         if expanded == current {
             break;
         }
         if cycle.closes_at(expanded) {
-            return Err((current, Box::new(TypeError::CyclicAbbreviation)));
+            return Err(HeadClash::cycle_at(current));
         }
         current = expanded;
     }
@@ -7687,40 +7780,18 @@ impl HeadCycle {
 }
 
 /// OCaml `expand_head_unif` (compiler/ml/ctype.ml:2289-2292) of both sides
-/// of a unification: trunk's expansions while no instance can be expanded
-/// (one load and one branch for the pair), otherwise the traced ones, which
-/// refuse an ambiguous GADT instance.
+/// of a unification: two [`expand_head_unif`].
+#[inline]
 fn expand_heads_unif(
     ctx: &TypeContext,
     env: &Env,
     t1: TypeExprRef,
     t2: TypeExprRef,
-) -> Result<(TypeExprRef, TypeExprRef), TypeError> {
-    if expands_gadt_instances(ctx, env) {
-        expand_heads_traced(ctx, env, t1, t2)
-    } else {
-        let expand = |ty| {
-            expand_head_plain(ctx, env, ty, ExpandHeadMode::Unify).map_err(|(_, error)| *error)
-        };
-        Ok((expand(t1)?, expand(t2)?))
-    }
-}
-
-/// The traced expansions of [`expand_heads_unif`]. Cost: two
-/// [`expand_head_traced`], each expanding the head to its end, every expansion with the
-/// instance test of [`try_expand_head_traced`] (one memo scan, one
-/// local-constraint lookup and one [`gadt_instance_level`]).
-fn expand_heads_traced(
-    ctx: &TypeContext,
-    env: &Env,
-    t1: TypeExprRef,
-    t2: TypeExprRef,
-) -> Result<(TypeExprRef, TypeExprRef), TypeError> {
-    let traced = |ty| {
-        expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Unify)
-            .map_err(|clash| clash.into_error(ctx))
-    };
-    Ok((traced(t1)?, traced(t2)?))
+) -> Result<(TypeExprRef, TypeExprRef), HeadClash> {
+    Ok((
+        expand_head_unif(ctx, env, t1)?,
+        expand_head_unif(ctx, env, t2)?,
+    ))
 }
 
 /// OCaml's `Unify [(ty, newvar2 level)]` for an ambiguous GADT instance
@@ -7758,7 +7829,7 @@ fn expand_head_traced<const PROPAGATE: bool>(
                     current = expanded;
                     continue;
                 }
-                NoExpansion::Clash(Box::new(TypeError::CyclicAbbreviation))
+                NoExpansion::Clash(HeadClash::cycle_at(current))
             }
             Ok(None) => break,
             Err(stop) => stop,
@@ -8165,7 +8236,7 @@ fn subst_with_memo(
     private_flag: PrivateFlag,    // OCaml subst `priv` argument
     application: AbbrevApplication<'_>,
     clash: Clash,
-) -> Result<TypeExprRef, Box<TypeError>> {
+) -> Result<TypeExprRef, HeadClash> {
     let AbbrevApplication { params, body, args } = application;
     // Match OCaml subst: run the whole substitution/unification at the
     // Tconstr's level, then restore.
@@ -8244,7 +8315,7 @@ fn subst_with_memo(
                 // (btype.ml:779), the stub's among them.
                 ctx.clear_abbrev_memos();
             }
-            Err(Box::new(error))
+            Err(HeadClash(Box::new((ty, error))))
         }
     }
 }
@@ -16907,6 +16978,9 @@ mod tests {
     #[test]
     fn univar_pair_state_sizes() {
         // The floor is one word in each state that holds universal pairs.
+        // Returned in registers: nearly no expansion clashes.
+        assert_eq!(std::mem::size_of::<Expansion>(), 16);
+        assert_eq!(std::mem::size_of::<Result<TypeExprRef, HeadClash>>(), 16);
         assert_eq!(std::mem::size_of::<UnivarPairs>(), 56);
         assert_eq!(std::mem::size_of::<UnivarScopeMark>(), 24);
         // 128 and 72 bytes on trunk.

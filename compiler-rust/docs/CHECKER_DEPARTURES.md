@@ -29852,7 +29852,7 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 - F2-19: no depth. `super_errors_multi/fixtures/deprecated_submodule_34_components_deep`.
 
 - F2-9 and F2-10: a chain is expanded on to its end, as `try_expand_head`.
-  A cycle ends it with an error (`HeadCycle`, H below). A chain of 4,000 aliases is
+  A cycle ends it with an error (`HeadCycle`, I below). A chain of 4,000 aliases is
   accepted by both: OCaml 137 s, Rust 16 s. Fixtures
   `tests/tests/src/type_abbreviation_chain.res`,
   `super_errors/fixtures/gadt_branch_mismatch_through_25_aliases.res`.
@@ -29894,7 +29894,31 @@ errors of today's checker, which refuses what OCaml accepts.
   `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
   `recursive_use_differs_after_expansion.res`.
 
-## H — OCaml overflows its stack, we refuse
+## H — signs of parameters
+
+Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
+the programs are in `src/tc/r5a7_tests.rs`. In both, the new checker answers as
+OCaml does and today's does not.
+
+- **H-1, open.** Accepted by today's checker:
+
+  ```rescript
+  type a<+'p, -'q> = {x: ('p as 'q)}
+  ```
+
+  OCaml refuses it: "In this definition, expected parameter variances are not
+  satisfied. The 2nd type parameter was expected to be contravariant, but it is
+  injective covariant."
+- **H-2, open.** Refused by today's checker for its sign:
+
+  ```rescript
+  type \"#foo"<+'p> = 'p => int
+  ```
+
+  OCaml does not check the signs of a type whose name starts with `#`
+  (`is_hash`, typedecl.ml:1360, 1425).
+
+## I — OCaml overflows its stack, we refuse
 
 A constraint that names an abbreviation of its own group can make the
 expansion of a head come back to itself. OCaml's `try_expand_head`

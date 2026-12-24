@@ -1,0 +1,1 @@
+- A `switch` on a private open polymorphic variant (`private [> #A | #B]`) that names every tag of its type is no longer taken as exhaustive. It answered the last case for a tag the type does not name; it now warns and throws `Match_failure`.

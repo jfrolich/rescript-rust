@@ -87,12 +87,15 @@ tests/js_output_parity/fixtures/switch_empty_default.res
 tests/js_output_parity/fixtures/switch_assignment_targets.res	
 tests/js_output_parity/fixtures/return_conditional_statements.res	
 tests/js_output_parity/fixtures/effect_values.res	
+tests/js_output_parity/fixtures/last_expression_before_flat_make.res	
+tests/js_output_parity/fixtures/switch_on_a_member	
 tests/js_output_parity/fixtures/array_literal_index.res	
 tests/js_output_parity/fixtures/integer_constant_edges.res	
 tests/js_output_parity/fixtures/no_builtin_ppx_externals.res	-bs-no-builtin-ppx
 tests/js_output_parity/fixtures/no_builtin_ppx_externals_no_interface.res	-bs-no-builtin-ppx -bs-jsx 4
 tests/js_output_parity/fixtures/numeric_polyvar_names.res	
 tests/js_output_parity/fixtures/block_projections.res	
+tests/js_output_parity/fixtures/recursive_modules.res	
 tests/js_output_parity/fixtures/dead_declarations_in_tests.res	
 tests/js_output_parity/fixtures/relative_external_exports.res	
 tests/js_output_parity/fixtures/required_modules	

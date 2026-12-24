@@ -8,5 +8,5 @@
   4 [2m│[0m and t2 = t1<int>
   5 [2m│[0m 
 
-  [1;31mThe definition of t1 contains a cycle:
-  t2[0m
+  The definition of t1 contains a cycle:
+  t2
