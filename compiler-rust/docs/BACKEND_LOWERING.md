@@ -929,8 +929,8 @@ value, it has no statements".
 Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
 1. both free: let `t'`, `e'` be the values with their pure parts removed.
-   Neither left: the test alone, kept only if it has effects
-   (`push_s_if_empty` (O:359)). Both left: the expression `cond(c, t', e')` for
+   Neither left: `if_(c, [], [])`, which keeps the test alone if it has
+   effects. Both left: the expression `cond(c, t', e')` for
    its effect. Only `t'`: `if_(c, [t'], [])`. Only `e'`: `if_(!c, [e'], [])`;
 2. `t` free and without effects: `if_(!c, E(e), [])`;
 3. `e` free and without effects: `if_(c, E(t), [])`;
@@ -1003,10 +1003,11 @@ guard remains unwrapped.
 | **E** | row R4 step 1 |
 | **R** | `return ` the **V** result, finished |
 
-`realize(Free::Seq { first, second }, k)`: in **V**, `js_seq(first,
-realize(second, V))`, or the second part alone when `first` has no effect;
+`realize(Free::Seq { first, second }, k)`: in **V** and **E**, `js_seq(first,
+realize(second, k))`, or the second part alone when `first` has no effect; in
+**E** `first` is a statement when the second part pushed statements;
 in the other continuations `first` as a statement
-(`push_effect_expression` (O:339)) followed by `realize(second, k)`.
+(one, a comma included) followed by `realize(second, k)`.
 `realize(Free::Leaf(v), k)`: conv.
 
 Incidental, all three stay in the lowering:
@@ -1224,10 +1225,38 @@ Source locations (only with source maps on; `source_map_enabled`):
   `Prim` when the primitive is lowered by the default path
   (`primitive_uses_default_compilation` (C:7846)), if the location maps to source
   (`mappable_loc` (C:905)) and the expression has none yet;
-- the first statement of a switch clause gets the location found by
-  descending from the case body to the first located node
+- the first statement of every branch of a switch, its default included, gets
+  the location found by descending from the branch to the first located node
   (`source_loc_of_lam` (C:915), `with_block_source_loc` (C:2578)); an empty
-  fall-through clause carries it on the clause;
+  fall-through clause carries it on the clause. OCaml has one rule for this,
+  `output_block_with_source_loc` (`compiler/core/lam_compile.ml:719-722`), and
+  so has each backend: `compile_switch_branch_output` (V) and
+  `locate_switch_run`. The dispatch of a static catch is such a switch, so its
+  handlers follow the rule too; the fallback clause of an untagged plan has no
+  location of its own, only its first statement has;
+- the descent looks at the first arm of a nested switch and at no other, located
+  or not (`compiler/core/lam_compile.ml:47-58`);
+- the leading expressions of a branch are one comma expression with the nesting
+  of the source, in every continuation (`compiler/core/js_output.ml:127-137`),
+  until the branch has met `S.if_` and got its location. `S.if_` merges two
+  branches only when they are equal, and `a, (b, c)` is not `(a, b), c`; the
+  flatten pass splits the comma and drops its location. An effect conditional
+  is a value only when both branches are values with an effect; with a pure
+  branch, or two, it is a statement (`compiler/core/lam_compile.ml:1645-1662`)
+  and ends the comma. A branch that is one block is opened before it is located
+  (`output_as_block`);
+- V and the lowering both keep every comma, with and without source maps, so
+  the text does not depend on source maps;
+- a rule that puts an existing statement in a guard moves the statement
+  (J-S3 rule 5, `compiler/core/js_stmt_make.ml:255-261`), and an assignment
+  that loses its `undefined` to J-M1 takes the location of the pair;
+- a store that ends a sequence keeps its location as an effect and loses it as
+  a value. The branches of an effect `if` are values when both are free and
+  effects otherwise (`compiler/core/lam_compile.ml:1637-1700`), which is known
+  after both are probed. So a sequence with a free tail stays `Free::Seq` in
+  effect position too. `Realizer::leaf` gives the store its location in effect
+  position, and `effect_seq` puts the head before the statements of a tail that
+  turned out to need some;
 - `throw` and `debugger` get the primitive's location.
 
 The descent of `source_loc_of_lam` follows first children and is bounded by
@@ -2516,7 +2545,9 @@ S3.4 switch costs (`switch.rs`, `variant.rs`, `untagged.rs`, `location.rs`):
 | nested untagged payload dispatches | 20,001 | 10,000 | 0 |
 
 A separate 10,000-switch source-location chain takes 10,001 location visits;
-repeating the search takes none. Mapped oracle tests cover all four dispatch
+repeating the search takes none. The value of
+an effect branch is one comma expression; dropping its parts without effect
+takes one step per part. Mapped oracle tests cover all four dispatch
 families and all five continuations. Normalized J expressions also cache delay
 safety from immediate children: corpus checking exposed an unnecessary held
 arithmetic argument when a later argument was an untagged switch.

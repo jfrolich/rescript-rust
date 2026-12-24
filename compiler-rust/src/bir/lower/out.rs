@@ -720,6 +720,7 @@ pub struct FreePool<B: Js> {
 enum RealizeWork<B: Js> {
     Enter(FreeId, Cx),
     Seq(B::E, Cx),
+    EffectSeq(B::E, Cx, u32),
     After(Span),
     Cond(B::E, Cx),
 }
@@ -786,12 +787,11 @@ impl<B: Js> FreePool<B> {
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
-                            if matches!(
-                                cx.cont,
-                                super::Cont::Value(_) | super::Cont::Effect(super::Tail::No)
-                            ) {
-                                emit.before_tail(cx);
+                            // In effect position the tail decides.
+                            if matches!(cx.cont, super::Cont::Value(_)) {
                                 work.push(RealizeWork::Seq(first, cx));
+                            } else if matches!(cx.cont, super::Cont::Effect(super::Tail::No)) {
+                                work.push(RealizeWork::EffectSeq(first, cx, emit.hold()));
                             } else {
                                 work.push(RealizeWork::After(emit.effect(first)));
                             }
@@ -813,6 +813,10 @@ impl<B: Js> FreePool<B> {
                 RealizeWork::Seq(first, cx) => {
                     let second = outputs.pop().expect("sequence child");
                     outputs.push(emit.seq(cx, first, second));
+                }
+                RealizeWork::EffectSeq(first, cx, slot) => {
+                    let second = outputs.pop().expect("sequence child");
+                    outputs.push(emit.effect_seq(cx, slot, first, second));
                 }
                 RealizeWork::After(head) => {
                     let mut second = outputs.pop().expect("sequence child");
@@ -860,10 +864,15 @@ mod tests {
         fn bare(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
             self.leaf(cx, value)
         }
-        fn before_tail(&mut self, _: Cx) {}
         fn seq(&mut self, _: Cx, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.visits.push(Rows::node(first).0);
             second
+        }
+        fn hold(&mut self) -> u32 {
+            0
+        }
+        fn effect_seq(&mut self, cx: Cx, _: u32, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
+            self.seq(cx, first, second)
         }
         fn effect(&mut self, first: <Rows as Js>::E) -> Span {
             self.visits.push(Rows::node(first).0);
@@ -907,7 +916,7 @@ mod tests {
         assert_eq!(stack.mark(), Span::default());
     }
     /// A hold of one statement is a slot `only` and `first_single_slot`
-    /// give, so `at` reads it and `take` moves it out, as a statement slot.
+    /// give, and `take` moves it out, as a statement slot.
     #[test]
     fn a_hold_of_one_statement_is_read_and_taken_as_a_slot_of_one() {
         let mut stack = StatementStack::<Rows>::default();

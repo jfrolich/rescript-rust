@@ -7,7 +7,7 @@
 //! conditional. A run becomes a child list exactly once.
 use super::*;
 use crate::bir::NodeFlags;
-use crate::emit::row::{self, flag};
+use crate::emit::row;
 use crate::js_ir::BinOp;
 
 /// The construct a `Conditional` frame lowers.
@@ -176,7 +176,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     if out.finished == Finished::True {
                         self.js.release(&mut self.arena, value);
                     } else {
-                        self.drop_pure_effect(value);
+                        self.push_effect_value(value);
                     }
                 }
             }
@@ -258,7 +258,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     let then_ = self.free_value(cx, then_);
                     let else_ = self.free_value(cx, else_);
                     let value = self.free_effect(test, then_, else_);
-                    return Probed::Out(self.output(parts.start, value, Finished::False));
+                    return self.effect_output(parts.start, value);
                 }
                 let free = self.free.push(Free::Cond { test, then_, else_ });
                 let out = self.realize(cx, Probed::Free(free));
@@ -460,6 +460,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
+    /// The output of an effect conditional from `start`, with its value when
+    /// it has one. What `if_statement` makes stays a statement, also when it
+    /// is one expression (compiler/core/lam_compile.ml:1645-1700). O(1), plus
+    /// `unnest`.
+    fn effect_output(&mut self, start: u32, value: Option<B::E>) -> Probed<B> {
+        self.unnest(start);
+        Probed::Out(self.output(start, value, Finished::False))
+    }
+
     /// Rows R1 to R3 on the two runs that assign `target`. Cost:
     /// `if_statement`'s, or O(1) when both branches are one assignment.
     fn assigning_conditional(
@@ -552,8 +561,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// R4 steps 2 to 4, C:4884 compile_if_effect_block
-    /// as a statement. Cost: one `if_statement` over the branch
+    /// R4 steps 2 to 4, C:4884 compile_if_effect_output. Cost: one `if_statement` over the branch
     /// that becomes the guarded list; the other branch is not read.
     fn effect_conditional(
         &mut self,
@@ -596,7 +604,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
         self.place(parts.head, statement);
-        Probed::Out(self.output(parts.start, None, Finished::False))
+        self.effect_output(parts.start, None)
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
@@ -608,27 +616,29 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // effect output leaves one block as its only statement.
             Probed::Out(out) => Some(out.stmts),
             Probed::Free(free) => {
-                let value = self.free_value(cx, free);
-                if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-                    self.js.release(&mut self.arena, value);
-                    return None;
-                }
+                // The other branch has statements, so OCaml compiles this one
+                // again as an effect (compiler/core/lam_compile.ml:1663-1700).
+                // A value without effect pushes nothing.
                 let mark = self.statements.mark();
-                self.drop_pure_effect(value);
-                Some(self.statements.since(mark))
+                if let Some(value) = self.realize(cx, Probed::Free(free)).value {
+                    self.push_effect_value(value);
+                }
+                let run = self.statements.trim(mark);
+                (run.len > 0).then_some(run)
             }
         }
     }
 
-    /// R4 step 1 on the values of two free branches: the conditional when
-    /// both have an effect, else its statement is pushed and there is no
-    /// value (lam_compile.ml:1455-1465).
+    /// R4 step 1 on the values of two free branches: a value when both have
+    /// an effect, else pushes the statement
+    /// (compiler/core/lam_compile.ml:1645-1662).
     /// O(1), plus J-M0 over the comma spine of each value.
     fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
         let (test, value) = match (yes, no) {
             (None, None) => (test, None),
+            // Two equal branches are a comma of the test and one.
             (Some(yes), Some(no)) => return Some(self.js.cond(&mut self.arena, test, yes, no)),
             (Some(value), None) => (test, Some(value)),
             (None, Some(value)) => (self.js.not(&mut self.arena, test), Some(value)),
@@ -886,7 +896,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// `realize(Free::Cond, k)` of section 3.6: on the values of the two
     /// branches, or in **A** on their assignments. O(1), plus
-    /// `free_effect` in an effect continuation.
+    /// `free_effect` and `effect_output` in an effect continuation.
     pub(super) fn realize_conditional(&mut self, cx: Cx, test: B::E, yes: Out<B>, no: Out<B>) -> Out<B> {
         match cx.cont {
             Cont::Effect(Tail::No) => {
@@ -894,7 +904,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let yes = yes.value.expect("free value");
                 let no = no.value.expect("free value");
                 let value = self.free_effect(test, yes, no);
-                self.output(start, value, Finished::False)
+                let Probed::Out(out) = self.effect_output(start, value) else {
+                    unreachable!()
+                };
+                out
             }
             Cont::Assign(target) => {
                 // R3, C:4996: the branches were realized for `A(target)`.

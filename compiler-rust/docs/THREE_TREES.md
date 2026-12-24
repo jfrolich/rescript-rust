@@ -9636,7 +9636,7 @@ Do exactly this, one commit each, in this order, each pushed when made:
      `self.js.unblock(.., block, |s| statements.push(B::stmt_node(s)))`
      with `let statements = &mut self.statements;` taken before the
      call.
-   - `effect_output` and `push_s_if_empty`: removed since. An unused
+   - `push_s_if_empty`: removed since. An unused
      conditional has a value only when both branches have an effect
      (lam_compile.ml:1455-1465); any other is a statement.
    - A declaration without a value: `self.js.declare(.., kind, target,

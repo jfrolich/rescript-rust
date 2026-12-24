@@ -452,6 +452,10 @@ pub trait Js {
     /// J-M0 `remove_pure_subexpression`: what is left of `value`, or
     /// nothing.
     fn without_pure(&mut self, a: &mut Pools, value: Self::E) -> Option<Self::E>;
+    /// O:397 `effect_value_without_unit`: a store used for its effect, the
+    /// pair `(target = value, undefined)`, gives its location to the store.
+    /// One step.
+    fn effect_value(&mut self, a: &mut Pools, value: &mut Self::E);
     /// J-M1 `js_seq`.
     fn seq_rule(&mut self, a: &mut Pools, first: Self::E, second: Self::E) -> Self::E;
     /// J-M2 `compile_nullish_strict_comparison`; `neq` for `!==`.

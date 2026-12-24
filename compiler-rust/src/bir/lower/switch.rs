@@ -667,7 +667,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else {
             let start = out.stmts.start;
             if let Some(value) = out.value.take() {
-                self.drop_pure_effect(value);
+                self.push_effect_value(value);
             }
             let p = self.switch_plan(frame);
             // O(1): default-first traversal still writes stable pooled case slots.
@@ -680,14 +680,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             } else {
                 self.grouped_bodies(&p.groups)[index - 1]
             };
-            let located = if is_default {
-                !matches!(cx.cont, Cont::Effect(Tail::Return(_)))
-            } else {
-                p.form == Form::General
-            };
-            if located {
-                self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
-            }
+            // Js_output.output_as_block opens a branch that is one block.
+            self.unnest(start);
+            // One rule for every branch, the default included
+            // (compiler/core/lam_compile.ml:719-722 output_block_with_source_loc).
+            self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
             if self.switch_plan(frame).form != Form::General {
                 let run = self.statements.trim(Span { start, len: 0 });
                 self.switches[frame.0 as usize].as_mut().unwrap().runs[index - 1] = run;
