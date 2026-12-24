@@ -50,9 +50,7 @@ pub(super) fn run(
 }
 
 /// The seeds of `generate_abbreviations`: no difference, no decline, and
-/// both answers judged often. `refused_later` are the units today's checker
-/// refuses because an argument does not satisfy a constraint (step 18 of
-/// CHECKER_REWRITE 10.3), and nothing else. The seeds are fixed.
+/// both answers judged often. The seeds are fixed.
 #[test]
 fn generated_abbreviations_agree_with_todays_checker() {
     let tally = run(0..2000, &generate_abbreviations, Refusals::OfAnySlice);
@@ -61,8 +59,7 @@ fn generated_abbreviations_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 880,
-            refused: 1113,
-            refused_later: 7,
+            refused: 1120,
             ..Tally::default()
         }
     );
@@ -78,8 +75,6 @@ fn generated_abbreviations_agree_with_todays_checker() {
 fn generated_groups_agree_with_todays_checker() {
     let tally = run(0..2000, &generate, Refusals::OfAnySlice);
     println!("uniform: {tally:?} judged {}", tally.judged());
-    // The seeds are fixed: a fault accepted for a later slice's moves a
-    // unit from `refused` to `refused_later`.
     assert_eq!(
         tally,
         Tally {
@@ -87,6 +82,8 @@ fn generated_groups_agree_with_todays_checker() {
             refused: 358,
             refused_later: 0,
             tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 0,
             mutual: 129,
             mutual_accepted: 87,
@@ -131,25 +128,22 @@ fn head_cycles_are_refused() {
 
 /// A type of a group tied to its own expansion (`generate_expansion`),
 /// which binds the variable of its stub. Today's checker is no judge. OCaml
-/// was asked once, 1,500 programs: it refuses the 871 refused here (and
-/// overflows its stack on 4 of them), 769 for an unbound variable and 69 for
-/// a cycle; it accepts 602 of the others, and 306 of those compared in print
-/// are the same type; it refuses the other 27 because an argument does not
-/// satisfy a constraint (step 18). In 60 of the two a parameter holds a
-/// variable that is no parameter, which declines before R5a-8.
+/// was asked once, 1,500 programs: it refuses the 898 refused here (and
+/// overflows its stack on 4 of them), 769 for an unbound variable, 69 for a
+/// cycle and 27 because an argument does not satisfy a constraint; it accepts
+/// the other 602, and 306 of those compared in print are the same type.
 #[test]
 fn a_type_tied_to_its_own_expansion() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused, mut declined) = (0, 0, 0);
+    let (mut accepted, mut refused) = (0, 0);
     for seed in 0..1500 {
         match side.judge(&source(&generate_expansion(seed))) {
             Verdict::Accepted(_) => accepted += 1,
             Verdict::Rejected => refused += 1,
-            Verdict::Declined(Declined::Constraint) => declined += 1,
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
-    assert_eq!((accepted, refused, declined), (569, 871, 60));
+    assert_eq!((accepted, refused), (602, 898));
 }
 
 /// Every unit ends, also when abbreviations come back to themselves while
@@ -171,7 +165,7 @@ fn expansions_that_come_back_end() {
     for seed in 0..5000 {
         match side.judge(&source(&generate_wild(seed))) {
             Verdict::Accepted(_) => accepted += 1,
-            Verdict::Rejected | Verdict::Declined(Declined::TiedRecursion) => {}
+            Verdict::Rejected => {}
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
@@ -189,11 +183,8 @@ enum Ocaml {
     Accepts(&'static [&'static str]),
     /// Refused in a step this slice builds.
     Refuses,
-    /// Refused in a later step (the slice of CHECKER_REWRITE 10.4), so the
-    /// new checker accepts it here.
-    RefusesLater,
 }
-use Ocaml::{Accepts, Refuses, RefusesLater};
+use Ocaml::{Accepts, Refuses};
 
 const PROGRAMS: &[(&str, Ocaml)] = &[
     // Parameters (typetexp.ml:233-264). "A type parameter occurs several
@@ -313,10 +304,10 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         Refuses,
     ),
     // `b<string>` inside the group: "Constraints are not satisfied in this
-    // type" (R5a-8). "A type variable is unbound" (R5a-6).
+    // type". "A type variable is unbound".
     (
         "type rec b<'q> = array<'q> and a<'p> = (b<int> as 'x, array<int> as 'x) and c = b<string>",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type rec a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
@@ -657,7 +648,7 @@ fn fixed_programs_have_ocamls_answers() {
                     );
                 }
             }
-            (Refuses, Verdict::Rejected) | (RefusesLater, Verdict::Accepted(_)) => {
+            (Refuses, Verdict::Rejected) => {
                 assert_eq!(old, Verdict::Rejected, "{text}");
             }
             (_, new) => panic!("{text}: {new:?}"),
@@ -988,6 +979,8 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
         format!("{:?} {:?}", side.decls.params, side.decls.prefix),
         format!("{:?}", side.decls.types),
         side.decls.checks.contents(),
+        side.decls.constraints.contents(),
+        format!("{:?} {:?}", side.decls.written, side.decls.error),
         side.decls
             .members
             .iter()
@@ -1018,7 +1011,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
             "{} {} {}",
             side.scopes.group, side.scopes.declaring, side.st.vars.global_level
         ),
-        format!("{:?} {:?}", side.st.params_of, side.st.params),
+        format!("{:?} {:?}", side.st.declared.of, side.st.declared.nodes),
         format!(
             "{:?}",
             (
@@ -1043,7 +1036,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     use Declined::{Expression, ObjectType, PolyType, RecordAttribute, VariantRuntime};
-    let first: [(&str, Option<Stop>); 34] = [
+    let first: [(&str, Option<Stop>); 39] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
             None,
@@ -1190,6 +1183,31 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             "type c<'a> = int as 'a\ntype rec l<'p> = array<'p> and m = l<int>\ntype w = m\ntype rec z = z",
             Some(Stop::Error),
         ),
+        // A constraint that clashes, after one that does not and the uses of
+        // an earlier type; a use that is no instance, after uses that are;
+        // a variable that is not deduced, after one that is; a parameter
+        // whose parts need themselves; and a use with a universal variable
+        // outside its binder.
+        (
+            "type e<'a> = 'b constraint 'a = array<'b>\ntype rec a<'p> = {x: e<'p>} constraint 'p = array<int> and b<'q> = int constraint 'q = array<'r> constraint 'q = int",
+            Some(Stop::Error),
+        ),
+        (
+            "type e<'a> = 'b constraint 'a = array<'b>\ntype rec a = {x: c<array<e<array<int>>>>, y: c<int>} and c<'p> = {z: 'p} constraint 'p = array<'q>",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = {x: 'q} constraint 'p = array<'q> and b<'p> = {y: 'q} constraint 'p = d<'q> and d<'p> = int",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>\ntype rec z = z",
+            Some(Stop::Error),
+        ),
+        (
+            "type t0<'p> = A\ntype t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}",
+            Some(Stop::Error),
+        ),
         (
             "type c<'a> = int as 'a\nlet x = 1",
             Some(Stop::Declined(Expression)),
@@ -1262,14 +1280,14 @@ fn string_index() -> u32 {
 }
 
 /// A clash an expansion swallows takes its trace with it (CHECKER_REWRITE
-/// 8.6, decision 25): `b<string>` where `b`'s parameter became `int` does
+/// 8.6, decision 25): `b<string>` where `b`'s parameter is an array does
 /// not expand, leaves nothing on `Checker::trace` in the explaining mode,
 /// and clashes with its trace in `Unif`.
 #[test]
 fn a_swallowed_clash_leaves_no_trace() {
     let mut side = NewSide::new();
     side.c.g.mode = Mode::Explain;
-    side.check("type rec b<'q> = array<'q> and a = (b<int> as 'x, array<int> as 'x)")
+    side.check("type b<'q> = array<'y> constraint 'q = array<'y>")
         .unwrap();
     let string = string_index();
     let b = side.c.g.lists.len() as u32;
@@ -1305,18 +1323,15 @@ fn a_swallowed_clash_leaves_no_trace() {
     side.c.g.mode = Mode::Explain;
     let links: String = (0..40)
         .map(|at| {
-            format!(
-                "and c{at}<'p> = {}<'p> ",
-                if at == 39 {
-                    "b".to_string()
-                } else {
-                    format!("c{}", at + 1)
-                }
-            )
+            let next = match at {
+                39 => "'p".to_string(),
+                _ => format!("c{}<'p>", at + 1),
+            };
+            format!("and c{at}<'p> = {next} ")
         })
         .collect();
     side.check(&format!(
-        "type rec b<'q> = array<'q> and a = (b<int> as 'x, array<int> as 'x) {links}"
+        "type rec b<'q> = array<'y> constraint 'q = array<'y> and a = int {links}"
     ))
     .unwrap();
     let b = side.decls.group;
@@ -1332,7 +1347,8 @@ fn a_swallowed_clash_leaves_no_trace() {
         })
     };
     let string = node(string_index(), None);
-    let first = node(b + 2, Some(string));
+    let end = node(b, Some(string));
+    let first = node(b + 2, Some(end));
     side.c.trace.clear();
     assert_eq!(side.c.expand_head(first, ExpandMode::Opt), Ok(first));
     assert!(side.c.trace.is_empty());
@@ -1412,10 +1428,10 @@ fn an_installed_group_has_its_final_rows() {
     let (b, a) = (side.decls.group, side.decls.group + 1);
     for index in [b, a] {
         assert_eq!(side.c.types.info(index).reserved & PLAIN_PARAMS, 0);
-        let start = side.st.params_of[index as usize] as usize;
+        let start = side.st.declared.of[index as usize] as usize;
         let row = side.decls.row_of(index);
         assert_eq!(
-            side.st.params[start..start + 2],
+            side.st.declared.nodes[start..start + 2],
             side.decls.params[row.params as usize..][..2]
         );
     }

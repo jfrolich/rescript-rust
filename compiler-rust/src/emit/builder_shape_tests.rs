@@ -85,11 +85,7 @@ const UNDEFINED: T = T::Undefined(false);
 const UNIT: T = T::Undefined(true);
 
 fn mutable(aux: u8) -> MutableFlag {
-    if aux == 0 {
-        MutableFlag::Immutable
-    } else {
-        MutableFlag::Mutable
-    }
+    [MutableFlag::Immutable, MutableFlag::Mutable, MutableFlag::NA][aux as usize]
 }
 
 /// The mutability a described block has: every value, by its size.

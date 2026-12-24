@@ -27,7 +27,7 @@
 //! written.
 
 use super::Declined;
-use super::decl::capture_manifest;
+use super::decl::{capture_manifest, shape_of_params};
 use super::expand::{
     ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo,
 };
@@ -64,6 +64,144 @@ pub struct Spelling {
 const ROOT_UNIT: u32 = 1 << 31;
 /// The bit of a key's low half that says a type and not a module.
 const TYPE_KEY: u32 = 1 << 31;
+
+/// The parameters of the types without `expand::PLAIN_PARAMS`: as they are
+/// declared, generic nodes. Read by an annotation that names such a type
+/// (`Annot::unify_params`) and by step 18, one load. (R5a-8)
+#[derive(Default)]
+pub struct DeclaredParams {
+    /// By type index: where the type's start in `nodes`, or `NONE`; a type
+    /// beyond the end has none.
+    pub of: Vec<u32>,
+    pub nodes: Vec<Ty>,
+    /// By type index: the type's rows of `patterns`; [`UNREAD`] before an
+    /// annotation names it, `[0, 0]` for one that has none.
+    patterns_of: Vec<[u32; 2]>,
+    /// The types of the parameters, each after the one it is a child of.
+    pub(super) patterns: Vec<Pattern>,
+    /// By graph node: its row of `patterns`, when that row has the node. Any
+    /// other entry says nothing, so none is ever cleared.
+    seen: Vec<u32>,
+}
+
+/// A type below the declared parameters of a type, and where in the arguments
+/// what it stands for is. 16 bytes.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Pattern {
+    pub node: Ty,
+    /// The row it is a child of, from the type's first, or `NONE` for a
+    /// parameter; and the position there.
+    pub parent: u32,
+    pub at: u32,
+    /// The row that has this node already, or `NONE`.
+    pub same: u32,
+}
+
+/// [`DeclaredParams::patterns_of`] of a type that was not asked for.
+const UNREAD: [u32; 2] = [NONE, 0];
+
+impl DeclaredParams {
+    /// The parameters of a type. O(1) amortized and a copy of them.
+    pub(super) fn add(&mut self, type_index: u32, params: &[Ty]) {
+        let first = self.nodes.len() as u32;
+        self.nodes.extend_from_slice(params);
+        self.start(type_index, first);
+    }
+
+    /// O(1) amortized: the parameters of a type start at `first`.
+    fn start(&mut self, type_index: u32, first: u32) {
+        let at = type_index as usize;
+        if at >= self.of.len() {
+            self.of.resize(at + 1, NONE);
+        }
+        self.of[at] = first;
+    }
+
+    /// The rows of [`DeclaredParams::patterns`] of a type of `arity`
+    /// parameters; empty when a type below them is an abbreviation, which can
+    /// stand for an argument of another structure, or no plain node. O(1),
+    /// and the first time 2 steps a node.
+    pub(super) fn patterns(
+        &mut self,
+        c: &mut Checker,
+        type_index: u32,
+        arity: u32,
+    ) -> std::ops::Range<usize> {
+        let index = type_index as usize;
+        if index >= self.patterns_of.len() {
+            self.patterns_of.resize(index + 1, UNREAD);
+        }
+        let [first, end] = self.patterns_of[index];
+        if first != NONE {
+            return first as usize..end as usize;
+        }
+        let first = self.patterns.len();
+        let start = self.of[index] as usize;
+        self.seen.resize(self.seen.len().max(c.g.nodes.len()), 0);
+        for at in 0..arity {
+            let node = c.g.repr(self.nodes[start + at as usize]);
+            self.pattern(first, node, NONE, at);
+        }
+        let mut row = first;
+        while let Some(&Pattern { node: ty, same, .. }) = self.patterns.get(row) {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = c.g.nodes[ty.0 as usize];
+            let expands = node.tag() == CONSTR && c.types.info(node.a).flags & (ABBREV | ALIAS) != 0;
+            if node.head & EXTENDED != 0 || expands {
+                self.patterns.truncate(first);
+                break;
+            }
+            let mut at = 0;
+            while let Some(child) = c.child(node, at).filter(|_| same == NONE) {
+                let child = c.g.repr(child);
+                self.pattern(first, child, (row - first) as u32, at);
+                at += 1;
+            }
+            row += 1;
+        }
+        self.patterns_of[index] = match self.patterns.len() {
+            end if end == first => [0, 0],
+            end => [first as u32, end as u32],
+        };
+        first..self.patterns.len()
+    }
+
+    /// O(1): one row, for a type whose rows start at `first`.
+    fn pattern(&mut self, first: usize, node: Ty, parent: u32, at: u32) {
+        #[cfg(test)]
+        super::steps::tick();
+        let row = self.patterns.len();
+        let seen = std::mem::replace(&mut self.seen[node.0 as usize], row as u32) as usize;
+        let met = seen >= first && self.patterns.get(seen).is_some_and(|other| other.node == node);
+        if met {
+            self.seen[node.0 as usize] = seen as u32;
+        }
+        let same = if met { (seen - first) as u32 } else { NONE };
+        self.patterns.push(Pattern {
+            node,
+            parent,
+            at,
+            same,
+        });
+    }
+
+    /// O(1): forget the unit. No predefined type has an entry.
+    pub(super) fn clear(&mut self) {
+        let DeclaredParams {
+            of,
+            nodes,
+            patterns_of,
+            patterns,
+            seen: _,
+        } = self;
+        of.clear();
+        nodes.clear();
+        patterns_of.clear();
+        patterns.clear();
+    }
+}
 
 /// A type and the spelling of the module it is read from (`NONE`: no alias
 /// on the way): what has one row. 16 bytes.
@@ -103,13 +241,6 @@ pub struct ForeignTypes {
     slots: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
-    /// Parallel to `rows`, written by `translate`, which goes through them in
-    /// order: where the parameters of an abbreviation start in `param_nodes`,
-    /// and its manifest, as generic nodes; any other row has no parameters
-    /// here and `Ty(NONE)`. For the checks of a group
-    /// (`Decls::facts_of_other_units`).
-    bodies: Vec<(u32, Ty)>,
-    param_nodes: Vec<Ty>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -146,8 +277,6 @@ impl ForeignTypes {
             bases,
             slots,
             rows,
-            bodies,
-            param_nodes,
             predefined: _,
             forward: _,
             generation: _,
@@ -172,21 +301,9 @@ impl ForeignTypes {
             spelled.remove(&module_key(row.parent, row.unit, row.item));
         }
         debug_assert!(spelled.is_empty(), "the two lists have every key");
-        bodies.clear();
-        param_nodes.clear();
         work.clear();
         params.clear();
     }
-
-    /// O(1): the parameters and the manifest of row `at` when it is an
-    /// abbreviation, public or private.
-    pub fn manifest_of(&self, at: usize) -> Option<(&[Ty], Ty)> {
-        let (first, manifest) = self.bodies[at];
-        let next = self.bodies.get(at + 1);
-        let end = next.map_or(self.param_nodes.len(), |&(end, _)| end as usize);
-        (manifest.0 != NONE).then(|| (&self.param_nodes[first as usize..end], manifest))
-    }
-
     /// The entries that name something, counted over the whole tables: what a
     /// reset leaves 0.
     #[cfg(test)]
@@ -307,6 +424,7 @@ impl ForeignTypes {
     pub fn enter(
         &mut self,
         c: &mut Checker,
+        declared: &mut DeclaredParams,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
         named: Named,
@@ -321,7 +439,7 @@ impl ForeignTypes {
         let first_row = c.types.rows.len();
         let type_index = self.row(c, scopes, named)?;
         while let Some(&row) = self.rows.get(at) {
-            self.translate(c, scopes, source, row)?;
+            self.translate(c, declared, scopes, source, row)?;
             at += 1;
         }
         c.types.mark_rows(
@@ -336,8 +454,7 @@ impl ForeignTypes {
 
     /// The type index of a type, with a new row, still without its manifest,
     /// when it has none in this unit; the unit is logged as read. `Err` for a
-    /// predefined name this compiler does not have and for a declaration with
-    /// a constraint.
+    /// predefined name this compiler does not have.
     ///
     /// Cost: 1 step a new row, at most two of them (a spelling and its
     /// declaration), and 1 a parameter.
@@ -353,9 +470,6 @@ impl ForeignTypes {
         let decl = segment.type_declarations[declaration as usize];
         let type_index = if named.spelling == NONE || keeps_its_manifest(decl) {
             scopes.read_unit(unit, READ);
-            if !plain_parameters(&segment, decl) {
-                return Err(Declined::ForeignConstraint);
-            }
             declaration_row(c, &segment, decl)
         } else {
             let own = Named {
@@ -396,7 +510,8 @@ impl ForeignTypes {
         (self.bases[at] + declaration) as usize
     }
 
-    /// The manifest of a row, when its declaration has one: the nodes of the
+    /// The manifest of a row, when its declaration has one, and its
+    /// parameters, when they are no distinct variables: the nodes of the
     /// published template that the body reaches, as generic nodes of this
     /// unit's graph, each constructor with the type index of what its path
     /// names (a new row when it has none), then `decl::capture_manifest` of
@@ -415,6 +530,7 @@ impl ForeignTypes {
     fn translate(
         &mut self,
         c: &mut Checker,
+        declared: &mut DeclaredParams,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
         row: ForeignType,
@@ -422,12 +538,26 @@ impl ForeignTypes {
         let segment = &*scopes.units[row.unit as usize].segment;
         let decl = segment.type_declarations[row.declaration as usize];
         // The row of a spelling is an alias unless it is an abbreviation.
-        let first = self.param_nodes.len() as u32;
-        if decl.manifest == NONE || (row.spelling != NONE && !keeps_its_manifest(decl)) {
-            self.bodies.push((first, Ty(NONE)));
+        let info = c.types.info(row.type_index);
+        let plain = info.reserved & PLAIN_PARAMS != 0;
+        if row.spelling != NONE && !keeps_its_manifest(decl) {
+            if !plain {
+                declared.start(row.type_index, declared.of[info.manifest as usize]);
+                let bits = c.types.constrained_bits.get(info.manifest as usize);
+                if let Some(&bits @ 1..) = bits {
+                    c.types.set_constrained(row.type_index, bits);
+                }
+            }
             return Ok(());
         }
-        let root = segment.signature.roots[decl.manifest as usize];
+        if decl.manifest == NONE && plain {
+            return Ok(());
+        }
+        // One template has the parameters and the manifest.
+        let root = segment.signature.roots[match decl.manifest {
+            NONE => decl.params,
+            manifest => manifest,
+        } as usize];
         let template = segment.templates[root.template as usize];
         self.generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
@@ -444,7 +574,10 @@ impl ForeignTypes {
             let param = self.reference(c, param);
             self.params.push(param);
         }
-        let body = self.reference(c, root.ty);
+        let body = match decl.manifest {
+            NONE => Ty(NONE),
+            _ => self.reference(c, root.ty),
+        };
         let mut at = 0;
         while let Some(&relative) = self.work.get(at) {
             at += 1;
@@ -452,8 +585,15 @@ impl ForeignTypes {
             let node = self.fill(c, scopes, source, row, template, relative)?;
             c.g.nodes[target as usize] = node;
         }
-        self.bodies.push((first, body));
-        self.param_nodes.extend_from_slice(&self.params);
+        if !plain {
+            declared.add(row.type_index, &self.params);
+            if let (_, Some(bits)) = shape_of_params(c, &self.params) {
+                c.types.set_constrained(row.type_index, bits);
+            }
+        }
+        if body.0 == NONE {
+            return Ok(());
+        }
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
         Ok(())
@@ -661,7 +801,8 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
         newtype: NONE,
         arity: decl.arity,
         flags,
-        reserved: PLAIN_PARAMS | if immediate { IMMEDIATE_TYPE } else { 0 },
+        reserved: if immediate { IMMEDIATE_TYPE } else { 0 }
+            | if plain_parameters(segment, decl) { PLAIN_PARAMS } else { 0 },
     };
     let occurs = c.types.occurs.len() as u32;
     let first = decl.variance as usize;

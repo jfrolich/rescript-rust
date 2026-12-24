@@ -29,6 +29,8 @@ pub(super) struct Facts<'r> {
     keys: Vec<PropList>,
     fields: Vec<RestId>,
     json: Vec<StrId>,
+    comments: Vec<StrId>,
+    switches: Vec<Stmt>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +47,15 @@ pub(super) struct Header {
     pub source: FunId,
     /// The variable of a method's first parameter when its body reads it.
     pub this: Option<u32>,
+}
+
+/// The `aux` of an array or block literal. O(1).
+pub(super) fn mutability_of(flag: MutableFlag) -> u8 {
+    match flag {
+        MutableFlag::Immutable => 0,
+        MutableFlag::Mutable => 1,
+        MutableFlag::NA => 2,
+    }
 }
 
 /// Room in `ids` for `value`, and its index. O(1).
@@ -76,6 +87,12 @@ impl<'r> Facts<'r> {
     fn json(&mut self, text: StrId) -> u32 {
         next(&mut self.json, text)
     }
+    fn comment(&mut self, comment: StrId) -> u32 {
+        next(&mut self.comments, comment)
+    }
+    fn switch(&mut self, switch: Stmt) -> u32 {
+        next(&mut self.switches, switch)
+    }
     /// The same facts without any, over the same storage. O(1).
     pub(super) fn emptied<'s>(mut self) -> Facts<'s> {
         self.calls.clear();
@@ -84,6 +101,8 @@ impl<'r> Facts<'r> {
         self.keys.clear();
         self.fields.clear();
         self.json.clear();
+        self.comments.clear();
+        self.switches.clear();
         Facts { labels: recycle(self.labels), ..self }
     }
 }
@@ -134,6 +153,18 @@ impl Unit for Printed<'_, '_> {
                 labels(l).eq(labels(r))
             }
             Shared::Json => a.text(facts.json[l]) == a.text(facts.json[r]),
+            Shared::Comment => a.text(facts.comments[l]) == a.text(facts.comments[r]),
+            Shared::Clauses => {
+                let comment = |at: usize, clause: usize| {
+                    let clause = match a.sk(facts.switches[at]) {
+                        StmtKind::IntSwitch(_, info) => a.int_switch(info).clauses.get(clause).map(|clause| clause.1),
+                        StmtKind::StringSwitch(_, info) => a.string_switch(info).clauses.get(clause).map(|clause| clause.clause),
+                        _ => unreachable!("a switch"),
+                    };
+                    clause.map(|clause| clause.comment.map(|comment| a.text(comment)))
+                };
+                (0..).map(|clause| (comment(l, clause), comment(r, clause))).take_while(|pair| pair.0.is_some()).all(|(l, r)| l == r)
+            }
         }
     }
 }
@@ -230,7 +261,13 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 let variable = self.names.variable(&module.id);
                 self.b.qualified(variable, &module.kind, member, 0)
             }
-            ExprKind::Number(n) => self.b.number(a.number(n)),
+            ExprKind::Number(n) => {
+                let number = self.b.number(a.number(n));
+                match a.expr_cold(e).comment {
+                    Some(comment) => self.b.commented(number, self.facts.comment(comment)),
+                    None => number,
+                }
+            }
             ExprKind::Str(s) => self.b.string(a.text(s), 0),
             ExprKind::Bool(value) => self.b.boolean(value),
             ExprKind::Null => self.b.null(),
@@ -294,7 +331,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             }
             ExprKind::Array(items, mutability) => {
                 let mark = self.operands(a.exprs(items).iter().copied())?;
-                self.b.array(mark, u8::from(mutability == MutableFlag::Mutable))
+                self.b.array(mark, mutability_of(mutability))
             }
             ExprKind::Object(props) => {
                 let info = self.facts.keys(props);
@@ -314,7 +351,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             ExprKind::CamlBlock(items, mutability, tag) => {
                 let info = self.facts.block(a, items, mutability, tag);
                 let mark = self.operands(a.exprs(items).iter().copied())?;
-                self.b.block_literal(mark, a.tag(tag), info, u8::from(mutability == MutableFlag::Mutable))
+                self.b.block_literal(mark, a.tag(tag), info, mutability_of(mutability))
             }
             ExprKind::RawJsCode(id) => {
                 if self.spans.is_some() {
@@ -417,7 +454,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         Some(self.facts.label(self.a.text(label?)))
     }
 
-    /// A `switch` of `count` clauses, `clause` one by its index. One step per
+    /// The `switch` statement of `count` clauses, `clause` one by its index. One step per
     /// clause beside what is in it.
     fn switch<'t>(
         &mut self,
@@ -425,7 +462,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         count: usize,
         clause: impl Fn(usize) -> (Scalar<'t>, Clause),
         default: Option<StmtList>,
-        string: bool,
+        (switch, string): (Stmt, bool),
     ) -> Result<S<'a>> {
         if self.spans.is_some_and(|spans| (0..count).any(|at| spans.is_located(clause(at).1.source_loc))) {
             return Err(Unsupported("source map: switch clause markers"));
@@ -445,7 +482,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             }
             false => Case { test: None, breaks: false },
         });
-        Ok(self.b.switch(scrutinee, cases, actions, 0, string))
+        Ok(self.b.switch(scrutinee, cases, actions, self.facts.switch(switch), string))
     }
 
     fn bare_statement(&mut self, s: Stmt) -> Result<S<'a>> {
@@ -517,12 +554,12 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             StmtKind::IntSwitch(e, id) => {
                 let info = a.int_switch(id);
                 let clause = |at: usize| (Scalar::Int(i64::from(info.clauses[at].0)), info.clauses[at].1);
-                self.switch(e, info.clauses.len(), clause, info.default, false)?
+                self.switch(e, info.clauses.len(), clause, info.default, (s, false))?
             }
             StmtKind::StringSwitch(e, id) => {
                 let info = a.string_switch(id);
                 let clause = |at: usize| (Scalar::from(&info.clauses[at].tag_type), info.clauses[at].clause);
-                self.switch(e, info.clauses.len(), clause, info.default, true)?
+                self.switch(e, info.clauses.len(), clause, info.default, (s, true))?
             }
             StmtKind::Try(id) => {
                 let info = a.try_info(id);

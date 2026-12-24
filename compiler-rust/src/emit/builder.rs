@@ -318,6 +318,9 @@ pub(crate) struct Builder<'a> {
     pub(super) raws: Vec<Raw<'a>>,
     /// The spelling of each float literal, by its row's payload less two.
     floats: Vec<&'a str>,
+    /// The numbers with a comment, as (`node_id`, the lowering's id of the
+    /// comment), sorted by the first, since ids ascend.
+    pub(super) comments: Vec<(u32, u32)>,
     /// Whether the hole of each piece was printed. Written by the text pass and
     /// kept.
     pub(super) seen: Vec<bool>,
@@ -391,6 +394,7 @@ pub(crate) struct Storage {
     pool: Vec<Option<S<'static>>>,
     raws: Vec<Raw<'static>>,
     floats: Vec<&'static str>,
+    comments: Vec<(u32, u32)>,
     members: Vec<(Property<'static>, u8, u32)>,
     spliced: Vec<Statement<'static>>,
     parts: Vec<Expression<'static>>,
@@ -483,6 +487,7 @@ impl<'a> Builder<'a> {
             pool: recycle(storage.pool),
             raws: recycle(storage.raws),
             floats: recycle(storage.floats),
+            comments: storage.comments,
             members: recycle(storage.members),
             spliced: recycle(storage.spliced),
             parts: recycle(storage.parts),
@@ -512,6 +517,7 @@ impl<'a> Builder<'a> {
             pool: recycle(self.pool),
             raws: recycle(self.raws),
             floats: recycle(self.floats),
+            comments: self.comments,
             members: recycle(self.members),
             spliced: recycle(self.spliced),
             parts: recycle(self.parts),
@@ -540,6 +546,7 @@ impl<'a> Builder<'a> {
         self.omitted.clear();
         self.raws.clear();
         self.floats.clear();
+        self.comments.clear();
         self.bells = 0;
         self.qualified = false;
         self.spliced.clear();
@@ -760,6 +767,25 @@ impl<'a> Builder<'a> {
                 self.attach(expr, row(num::FLOAT, payload))
             }
         }
+    }
+
+    /// `number`, which was just made, with the comment `id`: `/* A */0` is not
+    /// `0` to OCaml's `=`, and prints as it. O(1).
+    pub fn commented(&mut self, mut number: J<'a>, id: u32) -> J<'a> {
+        let node = number.expr.node_id().index();
+        assert!(number.row.kind == Kind::Number && node + 1 == self.rows.len(), "a comment of no new number");
+        number.row.flags |= flag::COMMENT;
+        self.rows[node] = number.row;
+        self.comments.push((node as u32, id));
+        number
+    }
+
+    /// The id of the comment of a number that has one. O(log of the numbers
+    /// with one).
+    pub(super) fn comment_of(&self, number: &Expression<'a>) -> u32 {
+        let node = number.node_id().index() as u32;
+        let at = self.comments.binary_search_by_key(&node, |comment| comment.0).expect("the comment of a number");
+        self.comments[at].1
     }
 
     /// The spelling of the float literal `row`: `1.50` is not `1.5` to OCaml's
@@ -1033,7 +1059,8 @@ impl<'a> Builder<'a> {
         // With its semantic ids: a reference is printed through its
         // reference id, which a plain clone leaves out.
         let expr = leaf.clone_in_with_semantic_ids(self.ast.allocator());
-        self.attach(expr, row)
+        let copy = self.attach(expr, row);
+        if row.has(flag::COMMENT) { self.commented(copy, self.comment_of(leaf)) } else { copy }
     }
 
     /// A copy of a chain of member reads (the lowering's

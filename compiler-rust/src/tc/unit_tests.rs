@@ -98,10 +98,6 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = private int", Scan(Declined::PrivateType)),
     ("type tNN = private [> #a]", Scan(Declined::PrivateRow)),
     (
-        "type tNN<'a> constraint 'a = int",
-        Scan(Declined::Constraint),
-    ),
-    (
         "type tNN = {\"o\": int}",
         Walk(Stop::Declined(Declined::ObjectType)),
     ),
