@@ -1385,7 +1385,7 @@ impl<'r> JsPrinter<'r> {
         // A directive must be the first statement of the body, so it comes
         // before `let self = this`.
         if let Some(directive) = directive {
-            self.write(directive);
+            self.write_decoded_internal_string(directive);
             self.write_char(';');
             self.newline();
         }
