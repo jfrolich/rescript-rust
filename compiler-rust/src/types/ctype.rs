@@ -7771,30 +7771,6 @@ fn expand_heads_unif(
     ))
 }
 
-/// OCaml `expand_head` in `unify`'s fully expanded comparison: that of
-/// [`expand_head`] while no instance can be expanded (one load and one
-/// branch), otherwise the traced one, which refuses an ambiguous GADT
-/// instance.
-#[inline]
-fn expand_head_in_unify(
-    ctx: &TypeContext,
-    env: &Env,
-    ty: TypeExprRef,
-) -> Result<TypeExprRef, HeadClash> {
-    let ty = ctx.repr(ty);
-    if !has_constructor_head(ctx, ty) {
-        return Ok(ty);
-    }
-    if expands_gadt_instances(ctx, env) {
-        return expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::General)
-            .map_err(|clash| clash.into_clash(ctx));
-    }
-    match expand_head_plain(ctx, env, ty, ExpandHeadMode::General) {
-        Ok(expanded) => Ok(expanded),
-        Err(clash) => Ok(clash.last_head()),
-    }
-}
-
 /// OCaml's `Unify [(ty, newvar2 level)]` for an ambiguous GADT instance
 /// `ty` (compiler/ml/ctype.ml:589, 1225). Cost: one fresh variable and a
 /// one-pair trace vector; only on the error path.
@@ -9426,9 +9402,7 @@ fn unify_types(
                 let (exp1, exp2) = expand_heads_unif(ctx, env, t1, t2)?;
                 return unify_after_expansion(ctx, state, t1, exp1, t2, exp2);
             }
-            if occur_check(ctx, state.env(), state.mode, var, ty).is_err() {
-                return Err(TypeError::Unify(vec![]));
-            }
+            occur_check(ctx, state.env(), state.mode, var, ty)?;
         }
         if let Some(env) = state.env()
             && !facts.is_some_and(|facts| facts.univar_free)
@@ -9943,12 +9917,12 @@ fn unify_types(
                     // An ambiguous GADT instance fails as in OCaml's
                     // `expand_head_unif` (ctype.ml:2291-2292).
                     let exp1 = if is_constr1 {
-                        expand_head_in_unify(ctx, env, t1)?
+                        expand_head_unif(ctx, env, t1)?
                     } else {
                         t1
                     };
                     let exp2 = if is_constr2 {
-                        expand_head_in_unify(ctx, env, t2)?
+                        expand_head_unif(ctx, env, t2)?
                     } else {
                         t2
                     };
