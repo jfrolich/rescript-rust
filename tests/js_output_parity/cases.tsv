@@ -106,3 +106,4 @@ tests/js_output_parity/fixtures/required_modules
 tests/js_output_parity/fixtures/tail_conditionals.res	
 tests/js_output_parity/fixtures/loop_labels_in_functions.res	
 tests/js_output_parity/fixtures/recursive_group_heads.res	
+tests/js_output_parity/fixtures/exception_arm_labels.res	
