@@ -220,3 +220,19 @@ let rec discardedInLoop = (x, n) =>
   } else {
     b(2)
   }
+
+// A member of a local module is a property read, which stays.
+module type Value = {
+  let v: int
+}
+module LocalMember = (X: Value) => {
+  let returned = () =>
+    if c() {
+      ignore({
+        b(2)
+        X.v
+      })
+    } else {
+      a(1)
+    }
+}

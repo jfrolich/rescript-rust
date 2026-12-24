@@ -652,9 +652,10 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
-    /// A leaf whose output in effect position is `dummy`
-    /// (`State::probe_dummy`).
-    Dummy(B::E),
+    /// The leaf of a function, a variable, a constant or a member of another
+    /// module: no value at all where a value is used for its effect
+    /// (js_output.ml:42, `no_effects_const`).
+    Bare(B::E),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -731,9 +732,9 @@ impl<B: Js> FreePool<B> {
         self.nodes.push(Some(free));
         id
     }
-    /// Whether `id`, which is not realized yet, is a [`Free::Dummy`]. O(1).
-    pub(super) fn is_dummy(&self, id: &FreeId) -> bool {
-        matches!(self.nodes[id.0 as usize], Some(Free::Dummy(_)))
+    /// Whether `id`, which is not realized yet, is a [`Free::Bare`]. O(1).
+    pub(super) fn is_bare(&self, id: &FreeId) -> bool {
+        matches!(self.nodes[id.0 as usize], Some(Free::Bare(_)))
     }
     /// K2/K6: C:4715 append_effect_output / C:5144 compile_if_return_output.
     /// Explicit postorder stack: each Free is consumed once, even at depth 10k.
@@ -756,10 +757,8 @@ impl<B: Js> FreePool<B> {
                         .take()
                         .expect("Free realized twice")
                     {
-                        Free::Dummy(value) if matches!(cx.cont, super::Cont::Effect(super::Tail::No)) => {
-                            outputs.push(emit.dummy(value));
-                        }
-                        Free::Leaf(value) | Free::Dummy(value) => outputs.push(emit.leaf(cx, value)),
+                        Free::Bare(value) => outputs.push(emit.bare(cx, value)),
+                        Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
@@ -844,9 +843,8 @@ mod tests {
         fn hold(&mut self) -> u32 {
             0
         }
-        fn dummy(&mut self, value: <Rows as Js>::E) -> Out<Rows> {
-            self.visits.push(Rows::node(value).0);
-            output(Span::default(), None, Finished::Dummy)
+        fn bare(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
+            self.leaf(cx, value)
         }
         fn effect_seq(&mut self, cx: Cx, _: u32, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.seq(cx, first, second)

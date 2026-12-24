@@ -146,10 +146,11 @@ impl Cx {
 pub trait Realizer<B: js::Js> {
     /// K1/K6: C:6658 return_compiled; convert one lowered value.
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
+    /// `leaf` for a [`Free::Bare`]: no value where the value is used for its
+    /// effect.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B>;
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
-    /// `Js_output.dummy` for `value`, which is released.
-    fn dummy(&mut self, value: B::E) -> Out<B>;
     /// A slot before the statements of a tail in effect position.
     fn hold(&mut self) -> u32;
     /// `seq` in effect position, where the tail may have pushed statements
@@ -766,27 +767,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Free(self.free.push(Free::Leaf(value)))
         }
     }
-    /// A leaf whose output in effect position is `Js_output.dummy`
-    /// (compiler/core/js_output.ml:46): a constant, a variable or a function
-    /// (compiler/core/lam_compile.ml:2015-2067). Cost: that of `probe_leaf`,
-    /// or of `dummy` in direct mode.
-    fn probe_dummy(&mut self, cx: Cx, value: B::E) -> Probed<B> {
-        if !matches!(cx.cont, Cont::Effect(Tail::No)) {
-            self.probe_leaf(cx, value)
-        } else if self.direct && !cx.probing {
-            Probed::Out(self.dummy(value))
+    /// [`Self::probe_leaf`] of a function, a variable, a constant or a member
+    /// of another module (`Free::Bare`). Cost: O(1).
+    fn probe_bare(&mut self, cx: Cx, value: B::E) -> Probed<B> {
+        if self.direct && !cx.probing {
+            Probed::Out(self.bare(cx, value))
         } else {
-            Probed::Free(self.free.push(Free::Dummy(value)))
-        }
-    }
-    /// The member of a module (compiler/core/lam_compile.ml:424-430 and
-    /// 1829-1834): `dummy`, unless it is a property access. Cost: that of
-    /// `probe_dummy`, plus one kind read.
-    fn probe_member(&mut self, cx: Cx, value: B::E) -> Probed<B> {
-        if self.js.kind(&self.arena, B::of(&value)) == crate::emit::row::Kind::Dot {
-            self.probe_leaf(cx, value)
-        } else {
-            self.probe_dummy(cx, value)
+            Probed::Free(self.free.push(Free::Bare(value)))
         }
     }
     /// H13: A:28 delay_safe; K1: C:1529 compile_expr. The supported literal,
@@ -1032,19 +1019,13 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
     /// performed twice.
     fn enter(&mut self, cx: Cx, node: NodeId) -> Result<ProbePlan<Self::Resume, B>, Unsupported> {
         let value = match self.source.view(node) {
-            View::Var { var } => {
-                let value = self.js.var(&mut self.arena, var);
-                return Ok(ProbePlan::Ready(self.probe_dummy(cx, value)));
-            }
+            View::Var { var } => self.js.var(&mut self.arena, var),
             View::Global { module } => {
                 let mut value = self.js.qualified(&mut self.arena, module, None);
                 self.js.assume_strict(&mut self.arena, &mut value);
-                value
+                return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
             }
-            View::Const { value } => {
-                let value = self.constant(value);
-                return Ok(ProbePlan::Ready(self.probe_dummy(cx, value)));
-            }
+            View::Const { value } => self.constant(value),
             View::Apply { callee, info, .. } => {
                 let args = self.source.node(node).apply_args();
                 let tail = self.self_call(cx, callee);
@@ -1105,7 +1086,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(self.arena.primitive(primitive).primitive,
                     Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { name }) if name.as_str() == "make") {
                     if let Some(value) = self.flat_make_field(node) {
-                        return Ok(ProbePlan::Ready(self.probe_member(cx, value)));
+                        return Ok(ProbePlan::Ready(self.probe_bare(cx, value)));
                     }
                 }
                 return Ok(ProbePlan::Children(expr::Resume::Prim(prim::Prim {
@@ -1195,7 +1176,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             | View::SDebugger
             | View::SRest { .. } => unreachable!("expected level-L source"),
         };
-        Ok(ProbePlan::Ready(self.probe_leaf(cx, value)))
+        Ok(ProbePlan::Ready(self.probe_bare(cx, value)))
     }
     /// K4/K2/K10: C:2411 compile_let_binding_output / C:4603 compile_effect_output / C:1997 with_function_scope.
     fn children(&self, cx: Cx, resume: &Self::Resume, into: &mut Vec<(Cx, NodeId)>) {
@@ -1286,9 +1267,13 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
         });
         second
     }
-    /// The output of a value of [`State::probe_dummy`]. Cost: one step
-    /// per node released.
-    fn dummy(&mut self, value: B::E) -> Out<B> {
+    /// js_output.ml:42 `output_of_expression ~no_effects:no_effects_const`:
+    /// `dummy` where the value is used for its effect, else [`Self::leaf`].
+    /// Cost: that of `leaf`, or the release of the value.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B> {
+        if !matches!(cx.cont, Cont::Effect(Tail::No)) {
+            return self.leaf(cx, value);
+        }
         self.js.release(&mut self.arena, value);
         Out { stmts: self.statements.mark(), value: None, finished: Finished::Dummy }
     }

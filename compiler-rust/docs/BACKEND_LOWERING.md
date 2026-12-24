@@ -1237,8 +1237,10 @@ Source locations (only with source maps on; `source_map_enabled`):
   branch, or two, it is a statement (`compiler/core/lam_compile.ml:1645-1662`)
   and ends the comma, also when it is the empty block of a pure test, until
   `append_output` opens a part that is one block. A constant, a variable, a
-  function or the member of a module in effect position is `dummy` and leaves the part before it as it is
-  (`compiler/core/js_output.ml:46` and `:121`). A branch that is one block is opened before it is located
+  function or the member of another module in effect position is `dummy` and
+  leaves the part before it as it is (`compiler/core/js_output.ml:46` and
+  `:121`); the member of a local module is a property read and stays
+  (`compiler/core/lam_compile.ml:1840-1842`). A branch that is one block is opened before it is located
   (`output_as_block`);
 - V keeps commas (`comma_sequences`) where they are read: in the branches of an
   `if`, and with source maps on in every branch. A clause of a `switch`

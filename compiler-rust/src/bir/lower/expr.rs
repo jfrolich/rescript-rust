@@ -242,7 +242,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // as it is.
                 let dummy = match &tail {
                     Probed::Out(out) => out.stmts.len == 0 && out.finished == Finished::Dummy,
-                    Probed::Free(tail) => self.free.is_dummy(tail),
+                    Probed::Free(tail) => matches!(cx.cont, Cont::Effect(Tail::No)) && self.free.is_bare(tail),
                 };
                 if self.statements.has_statements(first.stmts) {
                     if dummy {
@@ -332,7 +332,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 if let Some(loc) = source_loc {
                     self.js.locate(&mut self.arena, &mut value, loc);
                 }
-                self.probe_dummy(cx, value)
+                self.probe_bare(cx, value)
             }
         }
     }

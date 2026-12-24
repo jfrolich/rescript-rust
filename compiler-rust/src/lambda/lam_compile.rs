@@ -4404,14 +4404,16 @@ impl LambdaCompiler {
                 }
 
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
-                let body_compiled = self.compile_effect_output(a, body);
-                self.append_effect_body(binding, body_compiled)
+                let body = self.compile_effect_output(a, body);
+                let binding = self.output_without_value(binding);
+                self.append_effect_output(binding, body)
             }
             Node::LetRec { ids, values, body } => {
                 let bindings = letrec_bindings(a, ids, values);
                 let bindings = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_effect_output(a, body);
-                self.append_effect_body(bindings, body)
+                let bindings = self.output_without_value(bindings);
+                self.append_effect_output(bindings, body)
             }
             Node::Apply { func, args, info } => self.compile_apply_call(a, func, args, info),
             Node::If { cond, then_, else_ } => {
@@ -4486,57 +4488,46 @@ impl LambdaCompiler {
                 expr: JE::undefined(false, &mut self.j),
                 finished: OutputFinished::False,
             },
+            // `output_of_expression ~no_effects:no_effects_const`
+            // (js_output.ml:42) of a function, a variable, a constant or a
+            // member of another module: `dummy`.
+            Node::Function { .. } | Node::Var(_) | Node::Const(_) => {
+                self.compile_expr(a, lam);
+                self.dummy_effect()
+            }
+            Node::Prim { info, args } if self.is_bare_member(a, info, args) => {
+                self.compile_expr(a, lam);
+                self.dummy_effect()
+            }
             _ => {
                 // lam_compile_primitive.ml:30-36 `ensure_value_unit`: a store
                 // used for its effect is the bare assignment, which keeps the
                 // location also as a part of a comma expression.
                 let mut compiled = self.compile_expr(a, lam);
                 compiled.expr = effect_value_without_unit(&mut self.j, compiled.expr);
-                if compiled.prelude.is_empty() && self.is_dummy_output(a, lam, compiled.expr) {
-                    compiled.expr = JE::undefined(false, &mut self.j);
-                    compiled.finished = OutputFinished::Dummy;
-                }
                 compiled
             }
         }
     }
 
-    /// Whether OCaml's output of `lam` in effect position is `dummy`
-    /// (js_output.ml:46): for a constant, a variable, a function
-    /// (lam_compile.ml:2015-2067) and the member of a module (424-430 and
-    /// 1829-1834), which `value` reads without a property access. Cost: two
-    /// node reads.
-    fn is_dummy_output(&self, a: &LamArena, lam: Lam, value: Expr) -> bool {
-        match a.node(lam) {
-            Node::Const(_) | Node::Var(_) | Node::Function { .. } => true,
-            Node::Prim { info, .. } => {
-                matches!(
-                    a.prim_payload(info).primitive,
-                    Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. })
-                ) && !matches!(self.j.ek(value), ExprKind::StaticIndex(..))
-            }
-            _ => false,
-        }
+    /// Whether a member of a module has the output `dummy` in effect position:
+    /// that of another module (`compile_external_field`, lam_compile.ml:424-430)
+    /// and a flat `make` (1829-1832), but not that of a local module. Cost:
+    /// three node reads, and for a `make` that of `compile_flat_make_field`.
+    fn is_bare_member(&mut self, a: &LamArena, info: PrimId, args: LamList) -> bool {
+        matches!(
+            a.prim_payload(info).primitive,
+            Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. })
+        ) && (matches!(a.list(args), &[arg] if matches!(a.node(arg), Node::GlobalModule(_)))
+            || self.compile_flat_make_field(a, info, args).is_some())
     }
 
-    /// `Js_output.append_output` (js_output.ml:118-138) of a binding and the
-    /// output of its body. Cost: that of `BlockOutput::append`, one move per
-    /// statement of the body.
-    fn append_effect_body(&mut self, binding: BlockOutput, body: Compiled) -> Compiled {
-        let body_expr = body.expr;
-        let output = binding.append(BlockOutput {
-            block: body.prelude,
-            finished: body.finished,
-        });
-        let expr = if output.finished == OutputFinished::True {
-            JE::undefined(false, &mut self.j)
-        } else {
-            body_expr
-        };
+    /// `Js_output.dummy` (js_output.ml:38): no statements and no value. O(1).
+    fn dummy_effect(&mut self) -> Compiled {
         Compiled {
-            prelude: output.block,
-            expr,
-            finished: output.finished,
+            prelude: vec![],
+            expr: JE::undefined(false, &mut self.j),
+            finished: OutputFinished::Dummy,
         }
     }
 
@@ -4587,10 +4578,16 @@ impl LambdaCompiler {
 
     /// `Js_output.make block`: an output without a value. O(1).
     fn statements_output(&mut self, block: Block) -> Compiled {
+        self.output_without_value(BlockOutput::make(block))
+    }
+
+    /// An output of a statement continuation as one with a value: a pure
+    /// `undefined`, which is dropped. O(1).
+    fn output_without_value(&mut self, output: BlockOutput) -> Compiled {
         Compiled {
-            prelude: block,
+            prelude: output.block,
             expr: JE::undefined(false, &mut self.j),
-            finished: OutputFinished::False,
+            finished: output.finished,
         }
     }
 
