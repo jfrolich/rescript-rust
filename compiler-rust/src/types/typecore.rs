@@ -1426,6 +1426,18 @@ struct DelayedUnusedCheck {
     seq: u64,
 }
 
+/// The `check_absent_variant` part of the closure `type_cases` and
+/// `type_function` delay (typecore.ml:4210, 4926), for the patterns of one
+/// match that name a polymorphic variant. It is registered just before the
+/// match's [`DelayedUnusedCheck`].
+struct DelayedAbsentCheck {
+    patterns: smallvec::SmallVec<[TPatIdx; 2]>,
+    /// The environment of the function's parameters; `None` for the cases
+    /// of a match, whose patterns each have their own.
+    env: Option<Env>,
+    seq: u64,
+}
+
 /// The `Delayed_checks.add_delayed_check` closure `Env.open_signature`
 /// registers for a warning-tracked open (env.ml:1843-1846).
 struct DelayedOpenCheck {
@@ -1473,6 +1485,7 @@ pub struct TypeCheckContext<'a> {
     let_value_checks: Vec<LetValueCheck>,
     /// Unused-case checks run when delayed checks are flushed.
     delayed_unused_checks: Vec<DelayedUnusedCheck>,
+    delayed_absent_checks: Vec<DelayedAbsentCheck>,
     /// Delayed checks whose outcome Rust computes after the fact, keyed by
     /// their `Delayed_checks.add_delayed_check` registration order.
     delayed_warnings: Vec<((u64, u32), TypeCoreWarning)>,
@@ -1678,6 +1691,7 @@ impl<'a> TypeCheckContext<'a> {
             env_usage_checks: Vec::new(),
             let_value_checks: Vec::new(),
             delayed_unused_checks: Vec::new(),
+            delayed_absent_checks: Vec::new(),
             delayed_warnings: Vec::new(),
             delayed_check_seq: 0,
             delayed_open_checks: Vec::new(),
@@ -2232,8 +2246,10 @@ impl<'a> TypeCheckContext<'a> {
     }
 
     /// `Delayed_checks.force_delayed_checks`: run value-usage and unused-case
-    /// checks in registration order.
-    pub fn flush_value_usage_checks(&mut self) {
+    /// checks in registration order. The first pattern whose tag its type
+    /// cannot have ends them ([`check_absent_variant`]): the warnings of the
+    /// checks before it are in `warnings`.
+    pub fn flush_value_usage_checks(&mut self) -> TypeCoreResult<()> {
         self.drain_open_slot_uses();
         self.resolve_env_usage_checks();
         for check in std::mem::take(&mut self.delayed_open_checks) {
@@ -2261,6 +2277,9 @@ impl<'a> TypeCheckContext<'a> {
         let mut unused = std::mem::take(&mut self.delayed_unused_checks)
             .into_iter()
             .peekable();
+        let mut absent = std::mem::take(&mut self.delayed_absent_checks)
+            .into_iter()
+            .peekable();
         let mut resolved = std::mem::take(&mut self.delayed_warnings);
         resolved.sort_by_key(|(key, _)| *key);
         let mut resolved = resolved.into_iter().peekable();
@@ -2268,13 +2287,21 @@ impl<'a> TypeCheckContext<'a> {
             let usage_key = usage.peek().map(|u| (u.seq, 0));
             let unused_key = unused.peek().map(|c| (c.seq, 0));
             let resolved_key = resolved.peek().map(|(key, _)| *key);
-            let Some(min_key) = [usage_key, unused_key, resolved_key]
+            let absent_key = absent.peek().map(|c| (c.seq, 0));
+            let Some(min_key) = [usage_key, unused_key, absent_key, resolved_key]
                 .into_iter()
                 .flatten()
                 .min()
             else {
-                break;
+                return Ok(());
             };
+            if absent_key == Some(min_key) {
+                let check = absent.next().expect("peeked");
+                for &pattern in &check.patterns {
+                    check_absent_variant(self, check.env.as_ref(), pattern)?;
+                }
+                continue;
+            }
             if resolved_key == Some(min_key) {
                 let (_, warning) = resolved.next().expect("peeked");
                 self.warnings.push(warning);
@@ -5506,6 +5533,71 @@ fn pattern_children(ta: &TypedArena, pat: &Pattern, out: &mut Vec<TPatIdx>) {
         | PatternDesc::Tpat_constant(_)
         | PatternDesc::Tpat_interval(_, _) => {}
     }
+}
+
+/// `check_absent_variant env` (typecore.ml:2390-2418): a pattern that names a
+/// tag its type cannot have. A pattern's row takes any tag until the match is
+/// typed and its own type is read; the tag is absent when unification with
+/// that type, or a later one, erased it. It runs with the delayed checks,
+/// since the row may be refined until then. `env` is `pat_env` when `None`.
+///
+/// The error is the one unification gives for an open row with the tag
+/// alone, which "should fail". When it does not, nothing it linked is kept.
+/// One visit a pattern node.
+fn check_absent_variant(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, root: TPatIdx) -> TypeCoreResult<()> {
+    use super::type_expr::{RowDesc, RowField};
+    let ctx = tctx.type_ctx;
+    let mut todo = vec![root];
+    while let Some(idx) = todo.pop() {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        // The children after the node, first child first (`iter_pattern`).
+        let above = todo.len();
+        let pat = tctx.typed.pattern(idx);
+        pattern_children(&tctx.typed, pat, &mut todo);
+        todo[above..].reverse();
+        let PatternDesc::Tpat_variant(label, arg, _) = &pat.pat_desc else {
+            continue;
+        };
+        let (loc, ty, pat_env) = (pat.pat_loc, pat.pat_type, pat.pat_env);
+        // `!row`: `finalize_variant` made it the row of the pattern's type
+        // (typecore.ml:506-510).
+        let pat_env = ctx.get_typed_env(pat_env).expect("the environment of a typed pattern");
+        let expanded = ctx.repr(super::ctype::expand_head(ctx, &pat_env, ty));
+        let TypeDesc::Tvariant(row) = &*ctx.get_desc(expanded) else {
+            unreachable!("the type of a variant pattern is a variant");
+        };
+        let row = super::btype::row_repr(ctx, &ctx.row_desc(row));
+        let named = |(tag, field): &(super::asttypes::Label, RowField)| {
+            **tag == **label && !super::btype::row_field_is_absent(ctx, field)
+        };
+        if row.row_fields.iter().any(named) || !row.row_fixed && !super::btype::static_row(ctx, &row) {
+            continue;
+        }
+        let types: Vec<_> = arg
+            .iter()
+            .map(|arg| super::ctype::subst_identity_copy(ctx, tctx.typed.pattern(*arg).pat_type))
+            .collect();
+        let field = RowField::Reither {
+            constant: types.is_empty(),
+            types: types.into_iter().collect(),
+            matched: true,
+            link: ctx.alloc_row_field(None),
+        };
+        let open = ctx.new_type(TypeDesc::Tvariant(ctx.new_row_desc(RowDesc {
+            row_fields: vec![(label.as_str().into(), field)].into(),
+            row_more: ctx.new_var(None),
+            row_closed: false,
+            row_fixed: false,
+            row_name: None,
+        })));
+        let expected = super::ctype::subst_identity_copy(ctx, ty);
+        tctx.unify_state.set_env(env.unwrap_or(&pat_env));
+        let snapshot = ctx.snapshot_type_state();
+        unify_pattern_types(tctx, loc, open, expected)?;
+        ctx.restore_type_state(snapshot);
+    }
+    Ok(())
 }
 
 /// GADT-mode pattern unification: enables generate_equations and assume_injective
@@ -10842,6 +10934,9 @@ fn finish_non_gadt_type_cases(
     let contains_polyvars = parsed_cases.iter().any(|case| {
         parsed_pattern_contains_polymorphic_variant(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
     });
+    if contains_polyvars {
+        delay_absent_check(tctx, None, typed_cases.iter().map(|case| case.c_lhs));
+    }
     report_unused_match_cases(
         tctx,
         env,
@@ -10941,6 +11036,14 @@ fn report_unused_match_cases(
         ty_arg_check,
         check_ambiguous,
     );
+}
+
+/// Delay [`check_absent_variant`] for the patterns of one match, one of which
+/// names a polymorphic variant (`contains_polyvars`): a match without one
+/// registers nothing. O(patterns).
+fn delay_absent_check(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, patterns: impl Iterator<Item = TPatIdx>) {
+    let seq = tctx.next_delayed_check_seq();
+    tctx.delayed_absent_checks.push(DelayedAbsentCheck { patterns: patterns.collect(), env: env.cloned(), seq });
 }
 
 /// [`report_unused_match_cases`] for a single unguarded pattern, such as a
@@ -12162,6 +12265,9 @@ fn type_match(
             &case_refs(&typed_val_cases),
         )
     };
+    if contains_polyvars {
+        delay_absent_check(tctx, None, typed_val_cases.iter().map(|case| case.c_lhs));
+    }
     report_unused_match_cases(
         tctx,
         val_case_env,
@@ -13988,6 +14094,9 @@ fn type_function_nary(
                     guarded: false,
                 }],
             );
+            if contains_polyvars {
+                delay_absent_check(tctx, Some(env), std::iter::once(typed));
+            }
             report_unused_match_pattern(
                 tctx,
                 env,
