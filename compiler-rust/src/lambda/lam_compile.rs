@@ -17,7 +17,7 @@ use crate::js_ir::arena::{
     Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
 use crate::js_ir::build::{exp as JE, stmt as JS};
-use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName, UsedStats};
+use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName};
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
@@ -6687,22 +6687,11 @@ fn collect_modules_from_js_statement(j: &JsArena, stmt: Stmt, modules: &mut Ocam
     let list = |b, m: &mut OcamlModuleSet| collect_modules_from_js_list(j, b, m);
     match j.sk(stmt) {
         StmtKind::Block(block) => list(block, modules),
+        // A declaration that is not printed counts too: OCaml imports what it
+        // names (js_fold_basic.ml:31-49 reads every declaration).
         StmtKind::Variable(v) => {
-            let decl = j.var(v);
-            match decl.ident_info.used_stats {
-                UsedStats::DeadPure => {}
-                UsedStats::DeadNonPure => {
-                    if let Some(value) = decl.value
-                        && !matches!(j.ek(value), ExprKind::Var(_) | ExprKind::Qualified(_))
-                    {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
-                _ => {
-                    if let Some(value) = decl.value {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
+            if let Some(value) = j.var(v).value {
+                collect_modules_from_js_expression(j, value, modules);
             }
         }
         StmtKind::Exp(expr) | StmtKind::Throw(expr) | StmtKind::Return(expr) => {

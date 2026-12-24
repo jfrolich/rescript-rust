@@ -34,6 +34,7 @@ pub(super) fn apply_js_flatten_and_mark_dead_pass(
         jsx_preserve,
     )
 }
+pub(super) use crate::js_ir::op::UsedStats;
 pub(super) use crate::lambda::js_shake::apply_js_shake_pass;
 pub(super) use crate::lambda::lam_coercion::extract_toplevel_exports;
 pub(super) use crate::lambda::lam_compile_external::external_module_import_attributes;

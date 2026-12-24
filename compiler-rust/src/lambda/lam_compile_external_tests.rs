@@ -863,7 +863,9 @@ fn dynamic_import_only_possible_required_modules_still_mark_effects_like_ocaml()
 }
 
 #[test]
-fn required_modules_skip_dead_pure_external_bindings_like_printer() {
+fn required_modules_read_dead_declarations_like_ocaml() {
+    // js_fold_basic.ml:31-49 reads every declaration, whatever its status. A
+    // dead one at the top level is gone by then: the shake drops it.
     let mut compiler = LambdaCompiler::new();
     let dead_info = IdentInfo {
         used_stats: UsedStats::DeadPure,
@@ -892,10 +894,8 @@ fn required_modules_skip_dead_pure_external_bindings_like_printer() {
 
     let modules = compiler.collect_required_modules(&block);
 
-    assert!(
-        modules.is_empty(),
-        "dead pure bindings are omitted by the printer, so they must not keep module deps"
-    );
+    let names: Vec<_> = modules.iter().map(|module| module.sort_name()).collect();
+    assert_eq!(names, ["./x"]);
 }
 
 #[test]
