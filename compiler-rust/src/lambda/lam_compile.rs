@@ -681,10 +681,8 @@ impl LambdaCompiler {
         self.coerce_lowered_output(j, compiled, None)
     }
 
-    /// The JS passes after the flatten step, for the same tests: what
-    /// both sides of the gate run, the backend in use on its program
-    /// after its flatten pass and the new side on the lowering's program,
-    /// whose statements the seal flattened (`bir/lower/seal.rs`).
+    /// The JS passes after the one that marks the dead declarations, for the
+    /// same tests: what both sides of the gate run.
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
         self.finish_spliced_output(deps, &AHashSet::new(), ExternalShadow::Pass)
@@ -908,9 +906,10 @@ impl LambdaCompiler {
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
             // C:828: the flatten pass of the backend in use, then its
             // tail-call pass, then its record-rest pass. The gate's `before`
-            // is its program after the three: the lowering seals and splices
-            // its lists and writes its record rests itself
-            // (`bir/lower/seal.rs`, `splice.rs`, `rest.rs`).
+            // is its program after these and the pass that replaces the
+            // reads of blocks and marks the dead declarations: the lowering
+            // does all of it itself (`bir/lower/seal.rs`, `splice.rs`,
+            // `rest.rs`, `project.rs`).
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
@@ -923,14 +922,11 @@ impl LambdaCompiler {
                 let _phase = info_span!("compiler.js_pass_record_rest").entered();
                 apply_js_record_rest_pass(deps)
             };
-            // The values of the declarations the pass marked dead go: their
-            // names would count in the numbers of the others until the next
-            // pass drops them.
-            let before = CHECK.then(|| {
-                let mut before = deps.clone();
-                crate::lambda::js_pass_tailcall_inline::empty_dead_declarations(&mut before.program);
-                before
-            });
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
+                apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
+            };
+            let before = CHECK.then(|| deps.clone());
             let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
@@ -1063,7 +1059,8 @@ impl LambdaCompiler {
         coerced_program(j, block, exports, name_reservations, side_effect)
     }
 
-    /// The passes after the flatten step, and the dependency tail. The new
+    /// The passes after the one that marks the dead declarations, and the
+    /// dependency tail. The new
     /// side of the gate enters here with `ExternalShadow::Decided`: its
     /// references to shadowed globals were decided by the lowering.
     fn finish_spliced_output(
@@ -1072,10 +1069,6 @@ impl LambdaCompiler {
         possible_required_modules: &AHashSet<ModuleId>,
         external_shadow: ExternalShadow,
     ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
-            apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
-        };
         // After the passes that add bindings, so that a JS global read in one
         // of them, as in `let t_0 = t_0`, is not captured by the binding
         // (lam_compile_main.ml, `compile`).

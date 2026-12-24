@@ -2637,3 +2637,213 @@ mod rest {
         assert_eq!(found, [Some(u.f)]);
     }
 }
+
+/// The functions of THREE_TREES 11.4, "T4e: block projections and dead
+/// declarations".
+mod project {
+    use super::*;
+    use crate::bir::VarFlags;
+    use crate::bir::lower::js::{Read, Replacement};
+    use crate::js_ir::BinOp;
+    use crate::js_ir::arena::FieldPos;
+    use crate::js_ir::op::UsedStats;
+    use crate::lambda::TagInfo;
+
+    /// `let x = [f, 1];` with a location on the literal, on `f` and on the
+    /// statement.
+    fn declared(r: &mut Rows, u: &mut Unit) -> S {
+        let loc = crate::lambda::LamLocTable::located(Default::default()).intern(crate::location::Location::new(Default::default(), 1, 8));
+        let mark = r.mark();
+        let mut element = r.var(&mut u.b, u.f);
+        r.locate(&mut u.b, &mut element, loc);
+        r.push(element);
+        let one = r.int_literal(&mut u.b, 1);
+        r.push(one);
+        let info = u.b.block_info(&TagInfo::Tuple);
+        let mut literal = r.block(&mut u.b, mark, info, 0);
+        r.locate(&mut u.b, &mut literal, loc);
+        let mut statement = r.declare(&mut u.b, LetKind::Strict, u.x, Some(literal));
+        r.locate_stmt(&mut u.b, &mut statement, loc);
+        statement
+    }
+    /// The id of a reference to `x`, and the read around it.
+    fn read_x(r: &mut Rows, u: &mut Unit, make: impl FnOnce(&mut Rows, &mut Bir, E) -> E) -> (u32, E) {
+        let object = r.var(&mut u.b, u.x);
+        let id = object.0.0;
+        (id, make(r, &mut u.b, object))
+    }
+
+    /// `x[0] = x[1]`: the first is the target, the second is read; so is the
+    /// object of `x[1][0] = 1`.
+    #[test]
+    fn a_target_is_known_by_its_object() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let item = |index: i32| move |r: &mut Rows, a: &mut Bir, x: E| {
+            let index = r.int_literal(a, index);
+            r.index(a, x, index)
+        };
+        let (target, left) = read_x(&mut r, &mut u, item(0));
+        let (value, right) = read_x(&mut r, &mut u, item(1));
+        let _write = r.bin_plain(&mut u.b, BinOp::Eq, left, right);
+        let (object, inner) = read_x(&mut r, &mut u, item(1));
+        let zero = r.int_literal(&mut u.b, 0);
+        let outer = r.index(&mut u.b, inner, zero);
+        let one = r.int_literal(&mut u.b, 1);
+        let _write = r.bin_plain(&mut u.b, BinOp::Eq, outer, one);
+        assert_eq!([target, value, object].map(|reference| r.read_is_target(&u.b, reference)), [true, false, false]);
+    }
+
+    /// `x[1]` and `x.a` are reads of `x`; `x[f]`, `y[x]`, the tag of a block
+    /// and `x` alone are none.
+    #[test]
+    fn a_read_is_known_by_its_object() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let name = u.b.intern_text("a");
+        let f = u.f;
+        let (item, _read) = read_x(&mut r, &mut u, |r, a, x| {
+            let one = r.int_literal(a, 1);
+            r.index(a, x, one)
+        });
+        assert_eq!(r.read_of(&u.b, item), Some(Read::Index(1)));
+        let (field, _read) = read_x(&mut r, &mut u, |r, a, x| r.dot(a, x, name, FieldPos::new(Some(3)), false));
+        assert_eq!(r.read_of(&u.b, field), Some(Read::Field(name, FieldPos::new(Some(3)))));
+        let (other, _read) = read_x(&mut r, &mut u, |r, a, x| {
+            let index = r.var(a, f);
+            r.index(a, x, index)
+        });
+        let (index, _read) = read_x(&mut r, &mut u, |r, a, x| {
+            let object = r.var(a, f);
+            r.index(a, object, x)
+        });
+        let (tag, _read) = read_x(&mut r, &mut u, |r, a, x| r.dot(a, x, name, FieldPos::NONE, true));
+        let (alone, _read) = read_x(&mut r, &mut u, |_, _, x| x);
+        for reference in [other, index, tag, alone] {
+            assert_eq!(r.read_of(&u.b, reference), None);
+        }
+    }
+
+    /// `x[0] + (x[1] + x.a + x[0])` with a captured `x`: a copy of an element
+    /// keeps its location, a reference has none, stands in the function of
+    /// the read and is captured.
+    #[test]
+    fn a_read_becomes_what_the_caller_says() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let own = u.b.new_var_id(Name::new("x_0"), 30);
+        let (f, x) = (u.f, u.x);
+        let _statement = declared(&mut r, &mut u);
+        u.b.vars.flags[x.index()].0 |= VarFlags::CAPTURED;
+        let item = |index: i32| move |r: &mut Rows, a: &mut Bir, x: E| {
+            let index = r.int_literal(a, index);
+            r.index(a, x, index)
+        };
+        let (target, first) = read_x(&mut r, &mut u, item(0));
+        let (constant, second) = read_x(&mut r, &mut u, item(1));
+        let name = u.b.intern_text("a");
+        let (absent, third) = read_x(&mut r, &mut u, |r, a, x| r.dot(a, x, name, FieldPos::NONE, false));
+        let (declared, fourth) = read_x(&mut r, &mut u, item(0));
+        for reference in [target, declared] {
+            u.b.set_site_row(NodeId(reference), 7);
+        }
+        let sum = r.bin_plain(&mut u.b, BinOp::Plus, second, third);
+        let sum = r.bin_plain(&mut u.b, BinOp::Plus, sum, fourth);
+        let write = r.bin_plain(&mut u.b, BinOp::Plus, first, sum);
+        let statement = r.exp(&mut u.b, write);
+        for (reference, with) in [(target, Replacement::Element(0)), (constant, Replacement::Element(1)), (absent, Replacement::Undefined), (declared, Replacement::Var(own))] {
+            let start = r.steps();
+            r.replace_read(&mut u.b, reference, with);
+            assert!(r.steps() - start <= 3);
+        }
+        let write = r.value_of(&u.b, &statement).unwrap();
+        let (target, sum) = (r.operand(&u.b, write, 0), r.operand(&u.b, write, 1));
+        let (left, last) = (r.operand(&u.b, sum, 0), r.operand(&u.b, sum, 1));
+        assert_eq!((r.var_of(&u.b, target), r.located(&u.b, target), u.b.site_row(target)), (Some(f), true, 7));
+        assert_eq!((r.var_of(&u.b, last), r.located(&u.b, last), u.b.site_row(last)), (Some(own), false, 7));
+        assert_eq!(r.int(&u.b, r.operand(&u.b, left, 0)), Some(1));
+        assert_eq!(r.kind(&u.b, r.operand(&u.b, left, 1)), Kind::Undefined);
+        let flags = |var| [VarFlags::CAPTURED, VarFlags::ASSIGNED].map(|flag| u.b.vars.flags(var).contains(flag));
+        assert_eq!((flags(f), flags(own)), ([true, false], [true, false]));
+        let uses = &u.b.js_scope.as_ref().unwrap().uses;
+        assert_eq!([x, f, own].map(|var| uses[var.index()].remaining), [0, 2, 1]);
+    }
+
+    /// The literal of `let x = [f, 1]` is found by `x`, and that of no other
+    /// variable; `f` is taken out for `x_0`. The literal, its position in the
+    /// statement and the locations stay.
+    #[test]
+    fn elements_are_taken_out_of_a_declared_block() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let own = u.b.new_var_id(Name::new("x_0"), 30);
+        let (f, x) = (u.f, u.x);
+        assert_eq!(r.declared_block(&u.b, x, |_, _, _| ()), None);
+        let mut statement = declared(&mut r, &mut u);
+        assert_eq!(r.declared_block(&u.b, x, |r, a, block| r.arity(a, block)), Some(2));
+        assert_eq!(r.declared_block(&u.b, f, |_, _, _| ()), None);
+        let (id, mut out, start) = (r.stmt_id(&u.b, &statement), Vec::new(), r.steps());
+        r.name_elements(&mut u.b, &mut statement, |index| (index == 0).then_some(own), &mut out);
+        assert_eq!((r.steps() - start, r.stmt_id(&u.b, &statement)), (2, id));
+        let [(named, element)] = out.as_slice() else { panic!("one element") };
+        assert_eq!((*named, r.var_of(&u.b, Rows::of(element)), r.located(&u.b, Rows::of(element))), (own, Some(f), true));
+        let block = r.value_of(&u.b, &statement).unwrap();
+        assert_eq!((r.kind(&u.b, block), r.aux(&u.b, block), r.arity(&u.b, block)), (Kind::BlockLit, 0, 2));
+        assert_eq!((r.var_of(&u.b, r.operand(&u.b, block, 0)), r.int(&u.b, r.operand(&u.b, block, 1))), (Some(own), Some(1)));
+        assert!(r.located(&u.b, block) && r.stmt_located(&u.b, &statement));
+        assert_eq!(u.b.vars.binder(x), Some(statement.0));
+    }
+
+    /// `let f = undefined;` keeps its value, where `declare` writes `let f;`.
+    #[test]
+    fn a_replaced_value_is_declared_as_it_is() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        for replaced in [false, true] {
+            let value = r.undefined(&mut u.b, false);
+            let statement = if replaced { r.declare_replaced(&mut u.b, LetKind::Strict, u.f, value) } else { r.declare(&mut u.b, LetKind::Strict, u.f, Some(value)) };
+            assert_eq!((r.value_of(&u.b, &statement).is_some(), r.binder(&u.b, &statement)), (replaced, Some(u.f)));
+            r.release_stmt(&mut u.b, statement);
+        }
+    }
+
+    /// A status replaces the last one and leaves the `LetKind`, also that of a
+    /// rest with its descriptor bit.
+    #[test]
+    fn a_status_is_written_over_the_last_one() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let info = u.b.rest_info([]);
+        let source = r.var(&mut u.b, u.x);
+        let value = r.record_rest(&mut u.b, source, info);
+        let mut statement = r.declare(&mut u.b, LetKind::Alias, u.f, Some(value));
+        for rest in [false, true] {
+            if rest {
+                r.rest_pattern(&mut u.b, &mut statement);
+            }
+            for status in [UsedStats::Exported, UsedStats::DeadNonPure, UsedStats::Used, UsedStats::DeadPure] {
+                r.set_status(&mut u.b, &mut statement, status);
+                assert_eq!(r.status(&u.b, &statement), status as u8);
+                assert_eq!(u.b.node(statement.0).aux(), LetKind::Alias as u16 | (status as u16) << 2 | u16::from(rest) << 15);
+            }
+        }
+    }
+
+    /// A reference that goes with a spliced call is counted no more when it
+    /// is marked, and not again when it is released.
+    #[test]
+    fn a_reference_that_is_gone_is_counted_once() {
+        use crate::bir::lower::names::ScopeRow;
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (one, two) = (r.var(&mut u.b, u.x), r.var(&mut u.b, u.x));
+        let uses = |u: &Unit| u.b.js_scope.as_ref().unwrap().uses[u.x.index()].remaining;
+        u.b.set_site_row(one.0, ScopeRow::GONE);
+        u.b.set_site_row(one.0, ScopeRow::GONE);
+        assert_eq!(uses(&u), 1);
+        r.release(&mut u.b, one);
+        assert_eq!(uses(&u), 1);
+        r.release(&mut u.b, two);
+        assert_eq!(uses(&u), 0);
+    }
+}
