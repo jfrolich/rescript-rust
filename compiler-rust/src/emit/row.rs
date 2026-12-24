@@ -27,6 +27,8 @@ pub mod flag {
     /// A reference to a JavaScript global is at or below this node: the
     /// replay's walk decides whether it prints as `globalThis.name` ((d)).
     pub const HAS_GLOBAL: u16 = 1 << 8;
+    /// An integer the source writes as a character (`Js_op.Int {c = Some _}`).
+    pub const CHAR: u16 = 1 << 9;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.

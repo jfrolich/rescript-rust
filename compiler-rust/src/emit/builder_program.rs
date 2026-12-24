@@ -809,6 +809,11 @@ impl<'a> Builder<'a> {
         self.raws[row.payload as usize].id
     }
 
+    /// The text of a piece as the source has it. O(1).
+    pub(super) fn raw_text(&self, row: Row) -> &'a str {
+        self.raws[row.payload as usize].text
+    }
+
     /// Whether an expression statement of the row `value` prints nothing
     /// because it is a raw literal without a comment (OCaml `js_dump.ml:1241`): the seal
     /// leaves it out. O(1).
