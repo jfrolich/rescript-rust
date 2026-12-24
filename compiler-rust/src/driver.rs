@@ -553,7 +553,11 @@ where
                 modules: &file_config.open_modules(unit.options),
             },
         },
-        |type_ctx| unit_persistent_env(type_ctx, registry, module_name, &options),
+        || {
+            let type_ctx = TypeContext::new(std::sync::Arc::new(unit_id_generator()));
+            let env = unit_persistent_env(&type_ctx, registry, module_name, &options);
+            (type_ctx, env)
+        },
     );
     match &answer {
         Ok(Ok(())) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
@@ -10201,13 +10205,17 @@ pub fn compile_preprocessed_structure_in_process_with_signature_hook(
     finish_preprocessed_structure_in_process_from_js_boundary(pre_js, options, js_registry)
 }
 
+/// The stamps of a unit, clear of those of the predefined types: a context
+/// that starts among them takes a declaration of its own for `int`.
+fn unit_id_generator() -> IdGenerator {
+    IdGenerator::with_start_stamp(crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START)
+}
+
 /// A fresh type context with the stamp counter where OCaml's starts.
 /// Cost: one context allocation/setup per unit attempt.
 fn fresh_type_context() -> TypeContext {
     crate::ident::Ident::set_current_time(OCAML_NON_PREDEF_STAMP_START);
-    let id_gen = IdGenerator::with_start_stamp(
-        crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START,
-    );
+    let id_gen = unit_id_generator();
     // Match OCaml's Parmatch.extra_pat which eagerly calls Ident.create "+"
     // at module initialization, consuming stamp 1000 before any compilation.
     let _ = id_gen.next_stamp();
