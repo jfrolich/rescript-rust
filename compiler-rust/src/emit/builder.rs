@@ -55,12 +55,11 @@ pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
 use super::builder_copy::Scratch;
 use super::builder_program::{Raw, ends_case};
-use super::builder_seal::is_operator_name;
 use super::builder_shape::{self as shape, Omitted, Shape};
 use super::walk::RawContext;
 use super::{Unsupported, literal, walk};
 use crate::js_ir::op::{BinOp, Number};
-use crate::js_ir::printer::normalize_float_literal_for_js_into;
+use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
 use oxc_allocator::{Allocator, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
@@ -605,7 +604,7 @@ impl<'a> Builder<'a> {
     /// stamp zero): B:164 reads it. O(length of the name): the name is
     /// copied into the arena.
     pub fn named(&mut self, name: &str, js: bool) -> J<'a> {
-        let operator = if is_operator_name(name) { flag::SEAL } else { 0 };
+        let operator = if is_prefix_operator(name) { flag::SEAL } else { 0 };
         let name = self.ast.allocator().alloc_str(name);
         let expr = Expression::new_identifier(SPAN, name, &self.ast);
         let flags = flag::PURE | flag::STRICT | flag::SUBEXPR | operator;
