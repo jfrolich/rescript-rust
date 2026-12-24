@@ -48,6 +48,198 @@ pub(crate) struct Arities {
     recorded: Vec<Recorded>,
 }
 
+/// What `get_arity` is told of variables and of calls inside `root`.
+#[derive(Clone, Copy)]
+pub(crate) struct Known<'a> {
+    /// The recorded arity of a variable.
+    pub(crate) var: &'a dyn Fn(VarId) -> Arity,
+    /// The arity of the callee of a call, if it was found before.
+    pub(crate) callee: &'a dyn Fn(NodeId) -> Option<Arity>,
+}
+
+/// `Lam_arity_analysis.get_arity` (compiler/core/lam_arity_analysis.ml:38-150),
+/// as a fold with an explicit stack. It stops at the first branch without
+/// information, as OCaml does: the exports of other modules behind it are not
+/// asked for. `tables` has the primitives and switches of `b`. Cost: one step
+/// per node of the tail of `root`, down to the callees that are known.
+pub(crate) fn get_arity(
+    b: &Bir,
+    tables: &Bir,
+    root: NodeId,
+    known: Known<'_>,
+    external: &mut External<'_>,
+) -> Arity {
+    enum Task {
+        Eval(NodeId),
+        Merge(i32),
+        Applied(i32),
+        /// The next branch, unless one before it gave no information.
+        Branch(NodeId),
+        Join,
+    }
+    let mut tasks = vec![Task::Eval(root)];
+    let mut values: Vec<Arity> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            // lam_arity_analysis.ml:106.
+            Task::Merge(n) => {
+                let body = values.pop().expect("body arity");
+                values.push(body.merge(n));
+            }
+            // lam_arity_analysis.ml:88-105.
+            Task::Applied(mut arg_length) => {
+                let result = match values.pop().expect("callee arity") {
+                    Arity::Na => Arity::na(),
+                    Arity::Info {
+                        mut arities,
+                        variadic,
+                    } => loop {
+                        match arities.first().copied() {
+                            Some(x) if arg_length == x => {
+                                arities.remove(0);
+                                break Arity::info(arities, variadic);
+                            }
+                            Some(x) if arg_length > x => {
+                                arities.remove(0);
+                                arg_length -= x;
+                            }
+                            Some(x) => {
+                                arities[0] = x - arg_length;
+                                break Arity::info(arities, variadic);
+                            }
+                            None => {
+                                break if variadic {
+                                    Arity::raise()
+                                } else {
+                                    Arity::na()
+                                };
+                            }
+                        }
+                    },
+                };
+                values.push(result);
+            }
+            // `all_lambdas` (lam_arity_analysis.ml:134-150).
+            Task::Branch(n) => {
+                if *values.last().expect("the branch before") != Arity::na() {
+                    tasks.push(Task::Join);
+                    tasks.push(Task::Eval(n));
+                }
+            }
+            Task::Join => {
+                let next = values.pop().expect("branch arity");
+                let acc = values.pop().expect("arity of the branches before");
+                values.push(match (acc, next) {
+                    (
+                        Arity::Info { arities, variadic },
+                        Arity::Info { arities: other, variadic: other_variadic },
+                    ) => Arity::merge_arities(&arities, &other, variadic, other_variadic),
+                    _ => Arity::na(),
+                });
+            }
+            Task::Eval(n) => match b.view(n) {
+                View::Var { var } => values.push((known.var)(var)),
+                View::Const { .. } => values.push(Arity::non_function()),
+                View::Let { body, .. } | View::LetRec { body, .. } => {
+                    tasks.push(Task::Eval(body))
+                }
+                View::Prim { args, primitive } => {
+                    values.push(primitive_arity(b, tables, &tables.primitive(primitive).primitive, args, external))
+                }
+                View::Global { .. } | View::Exit { .. } => values.push(Arity::na()),
+                View::Apply { callee, args, .. } => {
+                    tasks.push(Task::Applied(args.len() as i32));
+                    match (known.callee)(callee) {
+                        Some(arity) => values.push(arity),
+                        None => tasks.push(Task::Eval(callee)),
+                    }
+                }
+                View::Fun { body, .. } => {
+                    tasks.push(Task::Merge(i32::from(b.node(n).aux())));
+                    tasks.push(Task::Eval(body));
+                }
+                // lam_arity_analysis.ml:102-120: the default first.
+                View::Switch { actions, header, .. } | View::StrSwitch { actions, header, .. } => {
+                    let cases = actions.len() - usize::from(tables.switch(header).has_default);
+                    let (cases, default) = actions.split_at(cases);
+                    let mut branches = default.iter().chain(cases).copied();
+                    match branches.next() {
+                        None => values.push(Arity::na()),
+                        Some(first) => {
+                            let at = tasks.len();
+                            tasks.extend(branches.map(Task::Branch));
+                            tasks[at..].reverse();
+                            tasks.push(Task::Eval(first));
+                        }
+                    }
+                }
+                View::Catch { handler, .. } => tasks.push(Task::Eval(handler)),
+                View::Try { body, handler, .. } => {
+                    tasks.push(Task::Branch(handler));
+                    tasks.push(Task::Eval(body));
+                }
+                View::TryFinally { body, .. } => tasks.push(Task::Eval(body)),
+                View::If { then_, else_, .. } => {
+                    tasks.push(Task::Branch(else_));
+                    tasks.push(Task::Eval(then_));
+                }
+                View::Seq { second, .. } => tasks.push(Task::Eval(second)),
+                // lam_arity_analysis.ml:132, and the default of the port.
+                _ => values.push(Arity::non_function()),
+            },
+        }
+    }
+    values.pop().expect("arity")
+}
+
+/// The primitive arm (lam_arity_analysis.ml:43-74). Cost: O(1) and one question
+/// to `external`.
+fn primitive_arity(
+    b: &Bir,
+    tables: &Bir,
+    primitive: &Primitive,
+    args: &[NodeId],
+    external: &mut External<'_>,
+) -> Arity {
+    let module_field = |n: NodeId| match b.view(n) {
+        View::Prim {
+            args: [m],
+            primitive,
+        } => match (&tables.primitive(primitive).primitive, b.view(*m)) {
+            (Primitive::Pfield(_, FieldDbgInfo::Module { name }), View::Global { module }) => {
+                Some((module, *name))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match (primitive, args) {
+        (Primitive::Pfield(_, FieldDbgInfo::Module { name }), [m])
+            if b.node(*m).op() == Op::Global =>
+        {
+            let View::Global { module } = b.view(*m) else {
+                unreachable!()
+            };
+            match external(module, name.as_str()) {
+                Some(ExternalArityInfo::Single(arity)) => arity,
+                Some(ExternalArityInfo::Submodule(_)) | None => Arity::na(),
+            }
+        }
+        (Primitive::Pfield(index, _), [inner]) if module_field(*inner).is_some() => {
+            let (module, name) = module_field(*inner).expect("checked");
+            match external(module, name.as_str()) {
+                Some(ExternalArityInfo::Submodule(arities)) => arities
+                    .get(*index as usize)
+                    .cloned()
+                    .unwrap_or_else(Arity::na),
+                Some(ExternalArityInfo::Single(_)) | None => Arity::na(),
+            }
+        }
+        (Primitive::Praise, _) => Arity::raise(),
+        _ => Arity::na(),
+    }
+}
+
 impl Arities {
     /// What is recorded for `var`.
     pub(crate) fn get(&self, var: VarId) -> &Recorded {
@@ -60,187 +252,13 @@ impl Arities {
         self.recorded[var.index()] = recorded;
     }
 
-    /// `Lam_arity_analysis.get_arity` (lam_pass_collect.rs:81-230,
-    /// lam_arity_analysis.ml:38-132), as a fold with an explicit stack.
-    /// Every branch is evaluated; the legacy function stops at the first
-    /// branch without information, which gives the same arity.
+    /// The arity of `root` with what is recorded so far. Cost: `get_arity`'s.
     fn arity(&self, b: &Bir, root: NodeId, external: &mut External<'_>) -> Arity {
-        enum Task {
-            Eval(NodeId),
-            Merge(i32),
-            Applied(i32),
-            All(usize),
-        }
-        let mut tasks = vec![Task::Eval(root)];
-        let mut values: Vec<Arity> = Vec::new();
-        while let Some(task) = tasks.pop() {
-            match task {
-                // lam_arity_analysis.ml:106.
-                Task::Merge(n) => {
-                    let body = values.pop().expect("body arity");
-                    values.push(body.merge(n));
-                }
-                // lam_arity_analysis.ml:88-105.
-                Task::Applied(mut arg_length) => {
-                    let result = match values.pop().expect("callee arity") {
-                        Arity::Na => Arity::na(),
-                        Arity::Info {
-                            mut arities,
-                            variadic,
-                        } => loop {
-                            match arities.first().copied() {
-                                Some(x) if arg_length == x => {
-                                    arities.remove(0);
-                                    break Arity::info(arities, variadic);
-                                }
-                                Some(x) if arg_length > x => {
-                                    arities.remove(0);
-                                    arg_length -= x;
-                                }
-                                Some(x) => {
-                                    arities[0] = x - arg_length;
-                                    break Arity::info(arities, variadic);
-                                }
-                                None => {
-                                    break if variadic {
-                                        Arity::raise()
-                                    } else {
-                                        Arity::na()
-                                    };
-                                }
-                            }
-                        },
-                    };
-                    values.push(result);
-                }
-                // `all_lambdas` (lam_arity_analysis.ml:134-149).
-                Task::All(count) => {
-                    let branches: Vec<Arity> = values.drain(values.len() - count..).collect();
-                    let mut branches = branches.into_iter();
-                    let mut acc = branches.next().unwrap_or_else(Arity::na);
-                    for next in branches {
-                        acc = match (acc, next) {
-                            (
-                                Arity::Info { arities, variadic },
-                                Arity::Info {
-                                    arities: other,
-                                    variadic: other_variadic,
-                                },
-                            ) => Arity::merge_arities(&arities, &other, variadic, other_variadic),
-                            _ => Arity::na(),
-                        };
-                        if acc == Arity::na() {
-                            break;
-                        }
-                    }
-                    values.push(acc);
-                }
-                Task::Eval(n) => match b.view(n) {
-                    View::Var { var } => values.push(match self.get(var) {
-                        Recorded::Function(arity) => arity.clone(),
-                        Recorded::Nothing | Recorded::Other => Arity::na(),
-                    }),
-                    View::Const { .. } => values.push(Arity::non_function()),
-                    View::Let { body, .. } | View::LetRec { body, .. } => {
-                        tasks.push(Task::Eval(body))
-                    }
-                    View::Prim { args, primitive } => {
-                        values.push(self.primitive(b, &b.primitive(primitive).primitive, args, external))
-                    }
-                    View::Global { .. } | View::Exit { .. } => values.push(Arity::na()),
-                    View::Apply { callee, args, .. } => {
-                        tasks.push(Task::Applied(args.len() as i32));
-                        tasks.push(Task::Eval(callee));
-                    }
-                    View::Fun { body, .. } => {
-                        tasks.push(Task::Merge(i32::from(b.node(n).aux())));
-                        tasks.push(Task::Eval(body));
-                    }
-                    // lam_arity_analysis.ml:107-122: the default first.
-                    View::Switch {
-                        actions, header, ..
-                    } => {
-                        let cases = actions.len() - usize::from(b.switch(header).has_default);
-                        tasks.push(Task::All(actions.len()));
-                        tasks.extend(actions[..cases].iter().rev().copied().map(Task::Eval));
-                        tasks.extend(actions[cases..].iter().copied().map(Task::Eval));
-                    }
-                    // lam_arity_analysis.ml:123-126: the default first.
-                    View::StrSwitch {
-                        actions, header, ..
-                    } => {
-                        let cases = actions.len() - usize::from(b.switch(header).has_default);
-                        tasks.push(Task::All(actions.len()));
-                        tasks.extend(actions[..cases].iter().rev().copied().map(Task::Eval));
-                        tasks.extend(actions[cases..].iter().copied().map(Task::Eval));
-                    }
-                    View::Catch { handler, .. } => tasks.push(Task::Eval(handler)),
-                    View::Try { body, handler, .. } => {
-                        tasks.push(Task::All(2));
-                        tasks.push(Task::Eval(handler));
-                        tasks.push(Task::Eval(body));
-                    }
-                    View::TryFinally { body, .. } => tasks.push(Task::Eval(body)),
-                    View::If { then_, else_, .. } => {
-                        tasks.push(Task::All(2));
-                        tasks.push(Task::Eval(else_));
-                        tasks.push(Task::Eval(then_));
-                    }
-                    View::Seq { second, .. } => tasks.push(Task::Eval(second)),
-                    // lam_arity_analysis.ml:132, and the default of the port.
-                    _ => values.push(Arity::non_function()),
-                },
-            }
-        }
-        values.pop().expect("arity")
-    }
-
-    /// The primitive arm (lam_pass_collect.rs:96-141,
-    /// lam_arity_analysis.ml:43-74).
-    fn primitive(
-        &self,
-        b: &Bir,
-        primitive: &Primitive,
-        args: &[NodeId],
-        external: &mut External<'_>,
-    ) -> Arity {
-        let module_field = |n: NodeId| match b.view(n) {
-            View::Prim {
-                args: [m],
-                primitive,
-            } => match (&b.primitive(primitive).primitive, b.view(*m)) {
-                (Primitive::Pfield(_, FieldDbgInfo::Module { name }), View::Global { module }) => {
-                    Some((module, *name))
-                }
-                _ => None,
-            },
-            _ => None,
+        let var = |var| match self.get(var) {
+            Recorded::Function(arity) => arity.clone(),
+            Recorded::Nothing | Recorded::Other => Arity::na(),
         };
-        match (primitive, args) {
-            (Primitive::Pfield(_, FieldDbgInfo::Module { name }), [m])
-                if b.node(*m).op() == Op::Global =>
-            {
-                let View::Global { module } = b.view(*m) else {
-                    unreachable!()
-                };
-                match external(module, name.as_str()) {
-                    Some(ExternalArityInfo::Single(arity)) => arity,
-                    Some(ExternalArityInfo::Submodule(_)) | None => Arity::na(),
-                }
-            }
-            (Primitive::Pfield(index, _), [inner]) if module_field(*inner).is_some() => {
-                let (module, name) = module_field(*inner).expect("checked");
-                match external(module, name.as_str()) {
-                    Some(ExternalArityInfo::Submodule(arities)) => arities
-                        .get(*index as usize)
-                        .cloned()
-                        .unwrap_or_else(Arity::na),
-                    Some(ExternalArityInfo::Single(_)) | None => Arity::na(),
-                }
-            }
-            (Primitive::Praise, _) => Arity::raise(),
-            _ => Arity::na(),
-        }
+        get_arity(b, b, root, Known { var: &var, callee: &|_| None }, external)
     }
 
     /// One `Lam_pass_collect.collect_info` (lam_pass_collect.rs:296-431,
@@ -375,7 +393,10 @@ mod tests {
         let mut ours = Arities::default();
         let mut seen = Vec::new();
         for _ in 0..2 {
-            crate::lambda::lam_pass_collect::collect_info(&a, &mut meta, root);
+            crate::lambda::lam_pass_collect::collect_info(
+                &a, &mut meta, root,
+                crate::lambda::lam_pass_collect::Query::Read, &mut |_: &crate::ident::Ident, _: &str| None,
+            );
             ours.collect(&e, root_node, &mut |_, _| None);
             let Some(IdKind::FunctionId { arity, .. }) = meta.ident_tbl.get(&f) else {
                 panic!("function entry");

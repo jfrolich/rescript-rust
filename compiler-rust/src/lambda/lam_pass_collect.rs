@@ -6,14 +6,42 @@ use crate::lambda::arena::{Lam, LamArena, Node};
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::FieldDbgInfo;
 use crate::lambda::lam_compile_context::{
-    BoxedNullable, ExternalArityInfo, ExternalArityTable, RecFlag,
+    BoxedNullable, ExternalArityInfo, RecFlag,
 };
 use crate::lambda::lam_primitive::{Mutable, Primitive};
 use crate::lambda::lam_stats::{Element, IdKind, IdentTable, LamStats};
 
-/// Rust counterpart to `Lam_compile_env.query_external_id_info` for
-/// `Lam_arity_analysis.get_arity` (compiler/core/lam_arity_analysis.ml:43-71).
-pub type ExternalArityResolver<'a> = dyn FnMut(&Ident, &str) -> Option<ExternalArityInfo> + 'a;
+/// The arities other modules export (`Lam_compile_env.query_external_id_info`,
+/// compiler/core/lam_arity_analysis.ml:43-71). A closure answers both
+/// questions alike.
+pub trait ExternalArities {
+    /// The arity of an export of `module`, asked for where OCaml asks: the
+    /// module is imported if it has an effect (`AskedModules::ask`).
+    fn ask(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo>;
+    /// The same arity for a reader that OCaml does not have.
+    fn read(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo>;
+}
+
+impl<F: FnMut(&Ident, &str) -> Option<ExternalArityInfo>> ExternalArities for F {
+    fn ask(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo> {
+        self(module, field)
+    }
+    fn read(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo> {
+        self(module, field)
+    }
+}
+
+/// [`ExternalArities`] as an argument of a pass.
+pub type ExternalArityResolver<'a> = dyn ExternalArities + 'a;
+
+/// Which of the two questions of [`ExternalArities`] a pass puts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Query {
+    /// `ExternalArities::ask`.
+    Ask,
+    /// `ExternalArities::read`.
+    Read,
+}
 
 /// `Lam_util.element_of_lambda` (lam_util.ml:188-196).
 pub(crate) fn element_of_lambda(a: &LamArena, lam: Lam) -> Element {
@@ -55,33 +83,6 @@ fn alias_ident_or_global(meta: &mut LamStats, k: Ident, v: &Ident, v_kind: IdKin
             meta.ident_tbl.insert(k, info);
         }
     }
-}
-
-fn lookup_external_arity_entry<'a>(
-    external_arities: &'a ExternalArityTable,
-    module_id: &Ident,
-    field_name: &str,
-) -> Option<&'a Option<ExternalArityInfo>> {
-    external_arities
-        .get(module_id.name())
-        .and_then(|fields| fields.get(field_name))
-}
-
-fn resolve_external_arity(
-    external_arities: &mut ExternalArityTable,
-    module_id: &Ident,
-    field_name: &str,
-    resolver: &mut ExternalArityResolver<'_>,
-) -> Option<ExternalArityInfo> {
-    if let Some(cached) = lookup_external_arity_entry(external_arities, module_id, field_name) {
-        return cached.clone();
-    }
-    let resolved = resolver(module_id, field_name);
-    external_arities
-        .entry(module_id.name().to_string())
-        .or_default()
-        .insert(field_name.to_string(), resolved.clone());
-    resolved
 }
 
 /// `Lam_arity_analysis.get_arity` (lam_arity_analysis.ml:38-132).
@@ -251,44 +252,31 @@ where
     acc
 }
 
-/// Arity from the collected metadata and the external arities already
-/// fetched.
-pub fn get_arity(a: &LamArena, meta: &LamStats, lam: Lam) -> Arity {
-    let external_arities = &meta.external_arities;
-    let mut lookup = |module_id: &Ident, field_name: &str| {
-        lookup_external_arity_entry(external_arities, module_id, field_name)
-            .and_then(Option::as_ref)
-            .cloned()
-    };
-    get_arity_impl(a, &meta.ident_tbl, lam, &mut lookup)
-}
-
-/// Arity, querying `resolver` for external modules not fetched yet.
-pub(crate) fn get_arity_with_external_arity(
+/// `Lam_arity_analysis.get_arity` of `lam`. Cost: the tail of `lam`, one step
+/// per node, and one question per export of another module in it.
+pub(crate) fn get_arity(
     a: &LamArena,
-    meta: &mut LamStats,
+    ident_tbl: &IdentTable,
     lam: Lam,
-    resolver: &mut ExternalArityResolver<'_>,
+    query: Query,
+    external: &mut ExternalArityResolver<'_>,
 ) -> Arity {
-    let ident_tbl = &meta.ident_tbl;
-    let external_arities = &mut meta.external_arities;
-    let mut lookup = |module_id: &Ident, field_name: &str| {
-        resolve_external_arity(external_arities, module_id, field_name, resolver)
+    let mut lookup = |module: &Ident, field: &str| match query {
+        Query::Ask => external.ask(module, field),
+        Query::Read => external.read(module, field),
     };
     get_arity_impl(a, ident_tbl, lam, &mut lookup)
 }
 
 struct Collector<'m, 'r, 's> {
     meta: &'m mut LamStats,
-    resolver: Option<&'r mut ExternalArityResolver<'s>>,
+    query: Query,
+    external: &'r mut ExternalArityResolver<'s>,
 }
 
 impl Collector<'_, '_, '_> {
     fn arity(&mut self, a: &LamArena, lam: Lam) -> Arity {
-        match self.resolver.as_deref_mut() {
-            Some(resolver) => get_arity_with_external_arity(a, self.meta, lam, resolver),
-            None => get_arity(a, self.meta, lam),
-        }
+        get_arity(a, &self.meta.ident_tbl, lam, self.query, self.external)
     }
 
     /// `Lam_pass_collect.annotate` (lam_pass_collect.ml:34-37).
@@ -415,26 +403,20 @@ impl Collector<'_, '_, '_> {
     }
 }
 
-/// `Lam_pass_collect.collect_info` (lam_pass_collect.ml:57-152).
-pub fn collect_info(a: &LamArena, meta: &mut LamStats, lam: Lam) {
-    Collector {
-        meta,
-        resolver: None,
-    }
-    .collect(a, lam);
-}
-
-/// [`collect_info`], answering arity queries on external module fields
-/// through `resolver`.
-pub fn collect_info_with_external_arity(
+/// `Lam_pass_collect.collect_info` (lam_pass_collect.ml:57-152), putting
+/// `query` to `external` about exports of other modules. Cost: one step per
+/// node, and `get_arity`'s for each function and export bound.
+pub fn collect_info(
     a: &LamArena,
     meta: &mut LamStats,
     lam: Lam,
-    resolver: &mut ExternalArityResolver<'_>,
+    query: Query,
+    external: &mut ExternalArityResolver<'_>,
 ) {
     Collector {
         meta,
-        resolver: Some(resolver),
+        query,
+        external,
     }
     .collect(a, lam);
 }
