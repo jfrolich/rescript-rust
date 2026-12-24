@@ -6,6 +6,7 @@
 use super::Declined;
 use super::decl::{DeclWarning, LABEL_WARNING};
 use super::decl_oracle::*;
+use super::expand::DATATYPE;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
@@ -22,14 +23,25 @@ use crate::parse_arena::{LocIdx, ParseArena};
 /// an alias of a variable of a binder and nothing else (CHECKER_REWRITE
 /// 10.12, decision 16). `refused_later`: OCaml was put 2,500 other units of
 /// each of the two classes once and refused none that is accepted here in a
-/// step of this slice.
+/// step of this slice. The seeds are fixed, so the tallies are pinned: a
+/// fault of this slice that is accepted would only move a unit from
+/// `refused` to `refused_later`.
 #[test]
 fn generated_records_agree_with_todays_checker() {
     let tally = run(0..800, &generate_records, Refusals::OfAnySlice);
     println!("records: {tally:?} judged {}", tally.judged());
-    assert_eq!(tally.not_built, 0);
-    assert!(tally.declined <= 90, "{tally:?}");
-    assert!(tally.accepted >= 380 && tally.refused >= 200, "{tally:?}");
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 428,
+            refused: 239,
+            refused_later: 82,
+            not_built: 0,
+            declined: 51,
+            mutual: 18,
+            mutual_accepted: 6,
+        }
+    );
     let mut side = NewSide::new();
     for seed in 0..800 {
         let text = source(&generate_records(seed));
@@ -45,10 +57,19 @@ fn generated_records_agree_with_todays_checker() {
 fn an_abbreviation_and_a_record_that_name_each_other() {
     let tally = run(0..500, &generate_mutual, Refusals::OfAnySlice);
     println!("mutual: {tally:?} judged {}", tally.judged());
-    assert_eq!(tally.not_built, 0);
     assert_eq!(tally.mutual, tally.judged());
-    assert!(tally.mutual >= 400, "{tally:?}");
-    assert!(tally.mutual_accepted >= 160, "{tally:?}");
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 170,
+            refused: 225,
+            refused_later: 72,
+            not_built: 0,
+            declined: 33,
+            mutual: 467,
+            mutual_accepted: 170,
+        }
+    );
 }
 
 /// What the generator draws: of the first 800 units of `generate_records`,
@@ -412,6 +433,33 @@ fn what_is_not_built_declines_under_its_name() {
     }
 }
 
+/// Every name is read before any type (compiler/ml/typedecl.ml:173-176): a
+/// label met twice is refused where the first type of the record declines.
+#[test]
+fn a_label_met_twice_is_refused_before_any_type_is_read() {
+    let mut side = NewSide::new();
+    assert_eq!(
+        side.judge("type t = {x: {\"o\": int}, x: int}"),
+        Verdict::Rejected
+    );
+    assert_eq!(
+        side.judge("type t = {x: {\"o\": int}, y: int}"),
+        Verdict::Declined(Declined::ObjectType)
+    );
+}
+
+/// `install` marks a record as a type with a definition, one without fields
+/// too, and an abstract type and an abbreviation not.
+#[test]
+fn an_installed_record_is_a_datatype() {
+    let mut side = NewSide::new();
+    side.check("type rec r = {x: a} and e = {} and a and b = array<r>")
+        .unwrap();
+    let first = side.decls.group;
+    let marked = [0, 1, 2, 3].map(|at| side.c.types.info(first + at).flags & DATATYPE != 0);
+    assert_eq!(marked, [true, true, false, false]);
+}
+
 // ---------------------------------------------------------------------------
 // Warning 30.
 // ---------------------------------------------------------------------------
@@ -654,4 +702,46 @@ fn groups_of_records_are_linear() {
         .map(|second| (first, second | LABEL_WARNING))
         .collect();
     assert_eq!(pairs, expected);
+}
+
+/// Steps of using every member of the last declaration of `text` once
+/// (`Checker::instance_label`), at 1,000 and at 10,000 members: linear, at
+/// most `per_member` a member. A use that copies more of the declaration
+/// than its member is quadratic and fails.
+pub(super) fn uses_are_linear(shape: &str, make: impl Fn(usize) -> String, per_member: u64) {
+    let steps_at = |n: usize| {
+        let mut side = NewSide::new();
+        side.check_only(&make(n));
+        let row = side.decls.row_of(side.decls.group);
+        assert_eq!(row.member_len as usize, n);
+        let members = row.members as usize..row.members as usize + n;
+        let members = side.decls.members[members].to_vec();
+        let mut vars = Vec::new();
+        super::steps::scope(|| {
+            for member in &members {
+                let ty = side.decls.types[member.types().start];
+                side.c.instance_label(false, ty, member.result, &mut vars);
+            }
+        })
+    };
+    let (small, large) = (steps_at(1_000), steps_at(10_000));
+    println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+    assert!(small <= per_member * 1_000 + 100, "{shape}: {small}");
+    assert!(large <= small * 11, "{shape}: {small}, {large}");
+}
+
+/// A use of a label costs its field and the record's parameters, whatever
+/// the number of labels.
+#[test]
+fn a_use_of_each_label_is_linear() {
+    let record = |n: usize, field: &str| {
+        let fields = list(n, ", ", |at| format!("f{at}: {field}"));
+        format!("type t<'p> = {{{fields}}}\n")
+    };
+    uses_are_linear("a use of each label", |n| record(n, "'p"), 5);
+    uses_are_linear(
+        "a use of each polymorphic label",
+        |n| record(n, "'a. ('a, 'p) => 'a"),
+        25,
+    );
 }

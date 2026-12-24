@@ -63,16 +63,27 @@ fn generated_abbreviations_agree_with_todays_checker() {
 }
 
 /// The uniform seeds, most of which have a record or a variant: no
-/// difference among those the new side does not decline, the declines are
-/// `NotBuilt` and no other, and their number is bounded, so that a body
-/// which declines more fails here.
+/// difference among those the new side does not decline, and the tally is
+/// pinned, so that a body which declines more, or accepts what it should
+/// refuse, fails here.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let tally = run(0..2000, &generate, Refusals::OfAnySlice);
     println!("uniform: {tally:?} judged {}", tally.judged());
-    assert!(tally.not_built <= 1410, "{tally:?}");
-    assert_eq!(tally.declined, 0);
-    assert!(tally.accepted >= 200 && tally.refused >= 40, "{tally:?}");
+    // The seeds are fixed: a fault accepted for a later slice's moves a
+    // unit from `refused` to `refused_later`.
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 429,
+            refused: 74,
+            refused_later: 90,
+            not_built: 1407,
+            declined: 0,
+            mutual: 15,
+            mutual_accepted: 9,
+        }
+    );
 }
 
 /// The classes built to be refused in the steps of this slice: every seed
@@ -887,10 +898,27 @@ const USAGE: [(&str, &[&str]); 12] = [
     ("type rec a = (b, b) and b\ntype _u = a\ntype _v = a", &[]),
 ];
 
+/// The cycles of [`USAGE`] made of abbreviations only. OCaml refuses them in
+/// a step that is not built (`check_well_founded`, R5a-6), so its answer is
+/// that of the records of [`USAGE`]; the new checker reads these.
+const USAGE_OF_CYCLES: [(&str, &[&str]); 3] = [
+    ("type rec a = array<a>", &["a"]),
+    ("type rec a = array<b> and b = array<a>", &["a", "b"]),
+    (
+        "type rec a = array<c> and b = array<a> and c = array<b>\ntype _u = b",
+        &[],
+    ),
+];
+
 #[test]
 fn unused_types_are_reported_as_ocaml_does() {
     let mut side = NewSide::new();
-    for (text, expected) in USAGE {
+    let judged = USAGE
+        .into_iter()
+        .map(|(text, expected)| (text, expected, true));
+    let cycles = USAGE_OF_CYCLES.into_iter();
+    let cycles = cycles.map(|(text, expected)| (text, expected, false));
+    for (text, expected, both) in judged.chain(cycles) {
         side.check(text).expect(text);
         side.scopes.finish();
         let reported: Vec<&str> = side
@@ -907,6 +935,9 @@ fn unused_types_are_reported_as_ocaml_does() {
         assert_eq!(reported, expected, "{text}");
         side.decls
             .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        if !both {
+            continue;
+        }
         // Today's checker, in a module whose types nothing exports.
         let source = format!(
             "module M: {{\n  let x: int\n}} = {{\n{}\nlet x = 1\n}}\n",
@@ -987,13 +1018,13 @@ fn state(side: &NewSide) -> Vec<String> {
                 .collect::<Vec<_>>()
         ),
         format!("{:?} {:?}", side.decls.params, side.decls.prefix),
-        format!("{:?} {:?}", side.decls.types, side.decls.schemes),
+        format!("{:?}", side.decls.types),
         side.decls
             .members
             .iter()
             .map(|row| {
                 let name = side.scopes.names.text(row.name);
-                format!("{name} {} {} {}", row.scheme, row.types, row.flags)
+                format!("{name} {:?} {} {}", row.result, row.types, row.flags)
             })
             .collect(),
         side.decls

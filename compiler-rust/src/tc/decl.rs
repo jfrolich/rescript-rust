@@ -110,14 +110,20 @@ pub const NO_DECL: DeclRow = DeclRow {
 
 /// One constructor or label of a declaration of the unit. Its position in
 /// the declaration, which is all OCaml knows it by (`lbl_pos`, `position`,
-/// compiler/ml/datarepr.ml:155-180, 260-280), is its index less
+/// compiler/ml/datarepr.ml:160-161, 273), is its index less
 /// [`DeclRow::members`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct MemberRow {
     pub name: Name,
-    /// The row of [`Decls::schemes`] of its declaration.
-    pub scheme: u32,
+    /// The type a use of it belongs to (`lbl_res`, `cstr_res`,
+    /// compiler/ml/datarepr.ml:269, 178): the generic node of the
+    /// declaration's type over its own parameters, one node a declaration,
+    /// written by [`Decls::install`]. With the member's nodes in
+    /// [`Decls::types`], generic too, it is the member's scheme:
+    /// `Checker::instance_label` copies them in one session
+    /// (CHECKER_REWRITE 10.14, decision 32).
+    pub result: Ty,
     /// The first of its types in [`Decls::types`]; `flags` has their number.
     pub types: u32,
     pub flags: u32,
@@ -246,18 +252,6 @@ pub struct Decls {
     pub members: Vec<MemberRow>,
     /// The nodes of the types of every member, in order. (R5a-4)
     pub types: Vec<Ty>,
-    /// The scheme of the members of one declaration, all of them together,
-    /// written by [`Decls::install`] (CHECKER_REWRITE 10.14, decision 32):
-    /// the template of the tuple `(parameters.., the types of every member
-    /// in order.., result)`, the result being the declaration's type over
-    /// its own parameters (`lbl_res`, `cstr_res` of compiler/ml/
-    /// datarepr.ml). The root is the template's first node, so slot `i` of
-    /// the tuple is slot `i` of the template (`template::slots`), and the
-    /// type at `t` of [`Decls::types`] is slot `arity + t - the
-    /// declaration's first`. One row a record or a variant; that of one
-    /// without members (`{}`) is never filled, and no member names it.
-    /// (R5a-4)
-    pub schemes: Vec<Template>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
@@ -405,7 +399,6 @@ impl Decls {
             rows,
             members,
             types,
-            schemes,
             params,
             variance,
             stubs,
@@ -423,7 +416,6 @@ impl Decls {
         rows.clear();
         members.clear();
         types.clear();
-        schemes.clear();
         params.clear();
         variance.clear();
         stubs.clear();
@@ -690,13 +682,11 @@ impl Decls {
     }
 
     /// The members of declaration `type_index`, of kind `kind`, start here:
-    /// its row, the row of its scheme (filled by [`Decls::install`]), and a
-    /// new generation of [`Decls::member_marks`]. O(1). (R5a-4)
+    /// its row, and a new generation of [`Decls::member_marks`]. O(1). (R5a-4)
     fn start_members(&mut self, type_index: u32, kind: u8) {
         let row = &mut self.rows[type_index as usize];
         row.kind = kind;
         row.members = self.members.len() as u32;
-        self.schemes.push(held(Ty(NONE)));
         self.member_generation = match self.member_generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -734,7 +724,7 @@ impl Decls {
         self.member_marks[at] = self.member_generation;
         self.members.push(MemberRow {
             name,
-            scheme: self.schemes.len() as u32 - 1,
+            result: Ty(NONE),
             types,
             flags,
         });
@@ -929,12 +919,13 @@ impl Decls {
     /// with the rows they were made from.
     ///
     /// The members of a declaration are generalized after its parameters
-    /// and before its manifest, and captured ONCE, all of them with the
-    /// parameters ([`Decls::schemes`]), so that a node two fields share is
-    /// one node of the scheme and no field pays for the parameters again.
+    /// and before its manifest. Nothing is captured of them: their own nodes
+    /// are their schemes, and what two fields share, or a field and a
+    /// parameter, is one node. They get their [`MemberRow::result`] here.
     ///
-    /// Cost: 2 steps a declaration, 1 a node generalized, 1 a node and 1 a
-    /// slot captured, 1 a parameter, 1 a member's type. (R5a-3, R5a-4)
+    /// Cost: 2 steps a declaration, 1 a node generalized, 1 a parameter,
+    /// 1 a member and 1 a member's type; of a manifest, 1 a node and 1 a
+    /// slot captured. (R5a-3, R5a-4)
     pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
         c.cleanup_abbrev();
         let group = self.group..self.group + self.group_len;
@@ -977,7 +968,13 @@ impl Decls {
                 c.types.rows[type_index as usize].flags |= DATATYPE;
             }
             if row.member_len != 0 {
-                self.capture_members(c, type_index);
+                let result = own_type(&mut c.g, type_index, &self.params[params.clone()]);
+                let members = row.members as usize..(row.members + row.member_len) as usize;
+                for member in &mut self.members[members] {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    member.result = result;
+                }
             }
             if row.manifest.0 != NONE {
                 let slot = c.types.info(type_index).manifest;
@@ -1000,34 +997,6 @@ impl Decls {
         let first = self.members[row.members as usize];
         let last = self.members[(row.members + row.member_len) as usize - 1];
         first.types as usize..last.types().end
-    }
-
-    /// The scheme of a generalized declaration that has members: one
-    /// constructor node for its type and one capture of the tuple of its
-    /// parameters, its members' types and that node.
-    ///
-    /// Cost: `Graph::capture`'s, 1 step a node and 1 a slot: a record of n
-    /// fields of `int` and p parameters is n + p + 2 nodes and 2 n + 2 p + 2
-    /// slots. (R5a-4)
-    fn capture_members(&mut self, c: &mut Checker, type_index: u32) {
-        let row = self.rows[type_index as usize];
-        let params = &self.params[row.params as usize..][..usize::from(row.arity)];
-        let b = c.g.lists.len() as u32;
-        c.g.lists.push(Ty(NONE));
-        c.g.lists.extend_from_slice(params);
-        let result = c.g.push(Node {
-            head: CONSTR | u32::from(row.arity) << 8,
-            level: GENERIC,
-            a: type_index,
-            b,
-        });
-        let b = c.g.lists.len() as u32;
-        c.g.lists.extend_from_slice(params);
-        c.g.lists.extend_from_slice(&self.types[self.types_of(row)]);
-        c.g.lists.push(result);
-        let root = tuple_from(&mut c.g, b);
-        let scheme = self.members[row.members as usize].scheme;
-        self.schemes[scheme as usize] = c.g.capture(root);
     }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
@@ -1054,6 +1023,20 @@ fn variable(g: &mut Graph) -> Ty {
         level,
         a: NONE,
         b: serial,
+    })
+}
+
+/// The generic node of a declaration's type over its own parameters. O(1)
+/// plus the copy of the list. (R5a-4)
+fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
+    let b = g.lists.len() as u32;
+    g.lists.push(Ty(NONE));
+    g.lists.extend_from_slice(params);
+    g.push(Node {
+        head: CONSTR | (params.len() as u32) << 8,
+        level: GENERIC,
+        a: type_index,
+        b,
     })
 }
 
