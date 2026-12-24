@@ -49,10 +49,6 @@ pub(crate) enum Declined {
     RecordSpread,
     VariantSpread,
     Reexport,
-    Constraint,
-    /// A recursive group that gives one of its members to an earlier
-    /// abbreviation whose parameters are tied to each other or to a type.
-    TiedRecursion,
     PrivateType,
     ObjectType,
     PolyVariantType,
@@ -65,9 +61,6 @@ pub(crate) enum Declined {
     AbstractModule,
     /// A path of a type applies a functor. (R6d)
     FunctorApplication,
-    /// A type of another unit has a parameter that is no variable, or two
-    /// that are one. (R5a-8)
-    ForeignConstraint,
     /// A type of this unit is named through an alias of a module of this
     /// unit: its spelling needs the manifest of a declaration that is still a
     /// graph here. (R6d, which builds the modules of a unit)
@@ -168,7 +161,9 @@ pub mod scope;
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
+pub(crate) mod decl_constraints;
 pub(crate) mod decl_properties;
+pub(crate) mod decl_regular;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -220,3 +215,5 @@ mod corpus_tests;
 mod r5a6_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a7_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a8_tests;

@@ -29878,8 +29878,8 @@ errors of today's checker, which refuses what OCaml accepts.
   type rec t = un<s, t>
   ```
 
-  OCaml accepts it, and refuses `un<t, s>` as cyclic. The new checker
-  declines both (`TiedRecursion`).
+  OCaml accepts it, and refuses `un<t, s>` as cyclic. So does the new
+  checker.
 - **G-2, fixed.** "In the definition of t, type t<i<'a>> should be t<'a>":
 
   ```rescript
@@ -29893,6 +29893,63 @@ errors of today's checker, which refuses what OCaml accepts.
   calls `ctype::equal` now. Fixtures
   `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
   `recursive_use_differs_after_expansion.res`.
+- **G-4, open.** A member of the group as the argument of an earlier
+  constrained type:
+
+  ```rescript
+  type box<'a> = {v: 'a} constraint 'a = array<'b>
+  type rec a = box<b> and b = array<int>
+  ```
+
+  OCaml accepts it: the use is an instance once the group is closed. Today's
+  checker refuses it, also as the type of a field and when `box` is declared
+  in a module or in another unit. The new checker accepts it
+  (`constrained_types_of_another_unit`).
+- **G-6, open.** A constraint that is a use of its own type, after another:
+
+  ```rescript
+  type rec t0<'p0> = 'p0 constraint 'p0 = int constraint 'p0 = t0<'x0>
+  ```
+
+  OCaml accepts it, as does the new checker; today's checker refuses it. The
+  oracle counts such units with those of G-1 (`Tally::tied`).
+
+- **G-7, fixed.** A variable of the body that only a constraint on the
+  declaration's own type names, `type rec t0<'a> = array<'x> constraint 'a =
+  t0<'x>`, was accepted. OCaml: "In this definition, a type variable cannot be
+  deduced from the type parameters". Fixture
+  `super_errors/fixtures/variance_not_deduced_own_abbreviation.res`.
+
+### Accepted here and not by OCaml, and the other way round
+
+The new checker's own departures in recursive groups, from the units put to
+OCaml while R5a-8 was built (CHECKER_REWRITE 10.21, decision 74). With
+
+```rescript
+type g<'a> = int
+type i<'a> = 'a
+type m<'a, 'b> = g<('a as 'b)>
+type un<'a, 'b> = ('a as 'b)
+type c<'a> = 'a constraint 'a = int
+```
+
+| Program | OCaml | New checker |
+|---|---|---|
+| `type rec t = un<int, t>` | "The type abbreviation t is cyclic" | accepts, `t` is `int` |
+| `type rec t<'a> = un<array<'a>, t<'a>>` | the same | accepts, `t<int>` is `array<int>` |
+| `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
+| `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
+| `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+| `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
+
+Each of the first six has an expansion that ends, which
+`finite_expansions_ocaml_calls_a_cycle` reads. The seventh has none;
+OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
+is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
+the same use in the next declaration, and in the same group when the body is
+`array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).
 
 ## H — signs of parameters
 
@@ -29942,6 +29999,12 @@ check meets the cycle at the member it started from. `expand_head_plain` and
 after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
 a chain: a cycle of `c` heads after `t` expansions is found within
 `2 * max(t + 1, c) + c`.
+
+The new checker refuses the same group with "The type abbreviation t2 is
+cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
+(`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
+`type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
+overflows its stack too.
 
 Library tests in `src/driver.rs`, since OCaml has no answer to compare a fixture
 with: `a_cycle_met_while_a_constraint_is_expanded_is_refused`,
