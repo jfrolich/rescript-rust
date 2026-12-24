@@ -9344,10 +9344,19 @@ fn unify_types(
 
     // Match OCaml update-level behavior before structural matching.
     if let Some(env) = state.env() {
-        let lv1 = ctx.get_level(t1);
-        let lv2 = ctx.get_level(t2);
-        let lv = std::cmp::min(lv1, lv2);
-        // OCaml ctype.ml:2154-2155 `update_level !env lv t2; update_level !env lv t1`.
+        // `unify2` (ctype.ml:2276-2286) expands both heads before it lowers
+        // them. It shows only where instances are traced: the expansion puts
+        // an abbreviation in its instance set, so the lowering refuses the
+        // type itself, which the error then names, and not its expansion.
+        // A variable does not get to `unify2`.
+        let is_var = |ty| matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..));
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && !is_var(t1) && !is_var(t2) {
+            expand_heads_unif(ctx, env, t1, t2)?
+        } else {
+            (t1, t2)
+        };
+        let lv = std::cmp::min(ctx.get_level(head1), ctx.get_level(head2));
+        // OCaml ctype.ml:2285-2286 `update_level !env lv t2; update_level !env lv t1`.
         update_level_checked(ctx, env, lv, t2)?;
         update_level_checked(ctx, env, lv, t1)?;
     }
