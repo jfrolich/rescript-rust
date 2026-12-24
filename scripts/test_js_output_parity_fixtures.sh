@@ -499,6 +499,14 @@ run_fixture() {
 echo -e "${BOLD}JS output fixture parity${RESET}"
 
 if [[ -f "$CASES_FILE" ]]; then
+    # Nothing runs a fixture that is not listed: that is a failure, not a skip.
+    # A directory is one fixture; a `.resi` belongs to the `.res` beside it.
+    while IFS= read -r fixture; do
+        fixture="${fixture#$PROJECT_ROOT/}"
+        if ! cut -f1 "$CASES_FILE" | grep -qxF -- "$fixture"; then
+            record_failure "$fixture" "not listed in cases.tsv" || break
+        fi
+    done < <(find "$FIXTURE_DIR" -mindepth 1 -maxdepth 1 \( -type d -o -name '*.res' \) | sort)
     while IFS=$'\t' read -r source flags _comment; do
         [[ -z "${source// }" || "$source" =~ ^# ]] && continue
         run_fixture "$source" "${flags:-}" || true

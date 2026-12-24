@@ -83,16 +83,30 @@ impl<'a, 'r> Build<'a, 'r> {
             &self.b,
         )
     }
+    /// `target`'s tag `name` (`printer::tag_after_dot`). O(length of the
+    /// name).
+    fn tag_read(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        match crate::js_ir::printer::tag_after_dot(name) {
+            Some(name) => self.dot_member(target, &name),
+            None => self.member(target, name),
+        }
+    }
+
+    /// `target.name`. O(length of the name).
+    fn dot_member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        Expression::new_static_member_expression(
+            SPAN,
+            target,
+            IdentifierName::new(SPAN, self.text(name), &self.b),
+            false,
+            &self.b,
+        )
+    }
+
     pub fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
         let (name, dot) = walk::member_form(name);
         if dot {
-            Expression::new_static_member_expression(
-                SPAN,
-                target,
-                IdentifierName::new(SPAN, self.text(name), &self.b),
-                false,
-                &self.b,
-            )
+            self.dot_member(target, name)
         } else {
             Expression::new_computed_member_expression(
                 SPAN,
@@ -984,7 +998,7 @@ impl<'a, 'r> Build<'a, 'r> {
             ),
             ExprKind::StaticIndex(e, s, _) => self.member(self.dot_target(e)?, a.text(s)),
             ExprKind::CamlBlockTag(e, s) => {
-                self.member(self.with_indent(1, || self.expr_at(e, 15))?, a.text(s))
+                self.tag_read(self.with_indent(1, || self.expr_at(e, 15))?, a.text(s))
             }
             ExprKind::Length(e, _) => self.member(self.dot_target(e)?, "length"),
             ExprKind::ArrayIndex(e, i) => Expression::new_computed_member_expression(

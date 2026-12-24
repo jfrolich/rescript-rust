@@ -1117,6 +1117,7 @@ pub fn jm2_nullish_strict_comparison(
     }
 }
 /// J-M2, E:327 compile_int_equality. Float spellings, not float values, compare.
+/// O(1), and the release of what folds away.
 pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
     let floats = match (b.view(left), b.view(right)) {
         (View::JNumber { value: l }, View::JNumber { value: r }) => {
@@ -1140,6 +1141,21 @@ pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         p::retain(b, &[left, right], &[]);
         p::boolean(b, value)
     } else {
+        // `tag | 0` or `0 | tag` compared with a number is `tag`
+        // (js_exp_make.ml:1383-1403).
+        let tag = match (b.view(right), p::binary(b, left, BinOp::Bor)) {
+            (View::JNumber { .. }, Some((x, y))) => [(x, y), (y, x)].into_iter().find(|&(tag, zero)| {
+                matches!(b.view(tag), View::JDot { .. }) && b.node(tag).aux() == 1 && p::int_of(b, zero) == Some(0)
+            }),
+            _ => None,
+        };
+        let left = match tag {
+            Some((tag, _)) => {
+                p::retain(b, &[left], &[tag]);
+                tag
+            }
+            None => left,
+        };
         p::bin(b, BinOp::EqEqEq, left, right)
     }
 }

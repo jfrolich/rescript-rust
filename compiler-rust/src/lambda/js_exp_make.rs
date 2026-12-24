@@ -324,6 +324,21 @@ fn bigint_literal(a: &JsArena, e: Expr) -> Option<&crate::js_ir::op::BigIntLit> 
     }
 }
 
+/// js_exp_make.ml:1383-1403, an arm of `float_equal`: `tag | 0` or `0 | tag`
+/// compared with a number is `tag`, for a tag is an integer. `left` as it is
+/// otherwise. O(1).
+fn tag_of_truncation(j: &JsArena, left: Expr, right: Expr) -> Expr {
+    let ExprKind::Bin(BinOp::Bor, x, y) = j.ek(left) else {
+        return left;
+    };
+    let is_tag = |e| matches!(j.ek(e), ExprKind::CamlBlockTag(..));
+    match j.ek(right) {
+        ExprKind::Number(_) if is_tag(y) && int_of(j, x) == Some(0) => y,
+        ExprKind::Number(_) if is_tag(x) && int_of(j, y) == Some(0) => x,
+        _ => left,
+    }
+}
+
 pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
     if let (Some(l), Some(r)) = (float_literal(j, left), float_literal(j, right))
         && l == r
@@ -335,6 +350,7 @@ pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> 
     if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
         return E::bool(l == r, j);
     }
+    let left = tag_of_truncation(j, left, right);
     // OCaml's `Js_exp_make.int_equal` (= float_equal) constructs a raw
     // `Bin (EqEqEq, e0, e1)` without going through `bin`/`triple_equal`,
     // so `3 === null` from `Pintcomp Ceq` stays as the literal comparison.

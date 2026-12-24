@@ -142,7 +142,6 @@ fn str_of_field_info(field: &FieldDbgInfo) -> &str {
         FieldDbgInfo::PolyVarContent => "#",
         FieldDbgInfo::Extension => "ext",
         FieldDbgInfo::Variant => "var",
-        FieldDbgInfo::VariantTag => "tag",
         FieldDbgInfo::Cons => "cons",
     }
 }
