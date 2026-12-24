@@ -1407,52 +1407,10 @@ fn old_slot(ctx: &TypeContext, ty: TypeExprRef, n: u8) -> TypeExprRef {
 }
 
 /// `instance ~partial:false env ty` on the old side: today's
-/// `ctype::instance_partial`, corrected in the two places where it departs
-/// from ctype.ml (section 8.14, "Where today's checker departs"), and,
-/// with `env`, the joins it does not make because it takes no environment.
-///
-/// - A node that is not generic and holds a universal variable is shared;
-///   OCaml copies it as a generic one (`else generic_level`, compiler/ml/
-///   ctype.ml:764). Such nodes, which today's own
-///   `compute_univars_per_node` names, are made generic for the call. Not a
-///   universal variable that ends a row and that no type inside binds: the
-///   row reads its level (`keep`, 814). A row that ends in one that WAS
-///   raised gets the references of its source back, for the same reason.
-/// - A row that is not opened keeps a row variable that is not generic;
-///   OCaml gives every row of the copy a new one, at the variable's level
-///   (841-849).
-///
-/// What the call did not make has its level again afterwards. O(nodes).
+/// `ctype::instance_partial` and, with `env`, the joins it does not make
+/// because it takes no environment. O(nodes).
 fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExprRef {
     use crate::types::type_expr::RowField;
-    let holders = ctype::compute_univars_per_node(ctx, ty);
-    let (mut bound, mut ends) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    let (mut seen, mut work) = (std::collections::HashSet::new(), vec![ty]);
-    while let Some(ty) = work.pop() {
-        let ty = ctx.repr(ty);
-        if !seen.insert(ty) {
-            continue;
-        }
-        let desc: TypeDesc = *ctx.get_desc(ty);
-        match desc {
-            TypeDesc::Tpoly { vars, .. } => bound.extend(ctx.type_list(vars).iter().map(|var| ctx.repr(var))),
-            TypeDesc::Tvariant(row) => {
-                ends.insert(ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row))));
-            }
-            _ => {}
-        }
-        crate::types::btype::iter_type_expr(ctx, ty, |child| work.push(child));
-    }
-    let mut raised = Vec::new();
-    for (&node, free) in &holders {
-        let level = ctx.get_level(node);
-        if !free.is_empty() && level != GENERIC_LEVEL && (bound.contains(&node) || !ends.contains(&node)) {
-            raised.push((node, level));
-        }
-    }
-    for &(node, _) in &raised {
-        ctx.set_level(node, GENERIC_LEVEL);
-    }
     let first = ctx.new_var(None);
     let copy = ctype::instance_partial(ctx, ty, false);
     let made = |ty: TypeExprRef| !ty.is_store() && ty.index() > first.index();
@@ -1467,8 +1425,6 @@ fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExp
     while let Some((source, copy)) = work.pop() {
         let (source, copy) = (ctx.repr(source), ctx.repr(copy));
         let (from, to): (TypeDesc, TypeDesc) = (*ctx.get_desc(source), *ctx.get_desc(copy));
-        // Of the nodes that are not generic now, only the end of a row above
-        // is a holder, and no step leads to it.
         let generic = ctx.get_level(source) == GENERIC_LEVEL;
         if !generic && matches!(to, TypeDesc::Tvar(_)) || !seen.insert(source) {
             continue;
@@ -1497,7 +1453,7 @@ fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExp
             }
             (TypeDesc::Tvariant(a), TypeDesc::Tvariant(b)) => {
                 let a = crate::types::btype::row_repr(ctx, &ctx.row_desc(a));
-                let mut b = ctx.row_desc(b);
+                let b = ctx.row_desc(b);
                 for (label, field) in &a.row_fields {
                     let Some((_, other)) = b.row_fields.iter().find(|(other, _)| other == label) else {
                         continue;
@@ -1512,33 +1468,10 @@ fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExp
                 if let (Some((_, a)), Some((_, b))) = (&a.row_name, &b.row_name) {
                     work.extend(a.iter().copied().zip(b.iter().copied()));
                 }
-                let end = ctx.repr(crate::types::btype::row_more(ctx, &a));
-                if raised.iter().any(|&(node, _)| node == end) {
-                    for (label, field) in &mut b.row_fields {
-                        let source = a.row_fields.iter().find(|(other, _)| other == label);
-                        let source = source.map(|(_, field)| crate::types::btype::row_field_repr(ctx, field));
-                        if let (RowField::Reither { link, .. }, Some(RowField::Reither { link: shared, .. })) =
-                            (field, source)
-                        {
-                            *link = shared;
-                        }
-                    }
-                    ctx.set_desc(copy, TypeDesc::Tvariant(ctx.new_row_desc(b.clone())));
-                }
-                let more = ctx.repr(b.row_more);
-                if !made(more) {
-                    let new = ctx.new_var(None);
-                    ctx.set_level(new, ctx.get_level(more));
-                    b.row_more = new;
-                    ctx.set_desc(copy, TypeDesc::Tvariant(ctx.new_row_desc(b)));
-                }
             }
             _ => {}
         }
         work[above..].reverse();
-    }
-    for (node, level) in raised {
-        ctx.set_level(node, level);
     }
     if let Some(env) = env {
         let scope = env.gadt_instance_scope();

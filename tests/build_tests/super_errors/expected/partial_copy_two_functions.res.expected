@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/partial_copy_two_functions.res[0m:[2m16:11-13[0m
+
+  14 [2m┆[0m let h = () =>
+  15 [2m┆[0m   switch (x, y) {
+  [1;31m16[0m [2m┆[0m   | (#C([1;31m"s"[0m), #D) => 1
+  17 [2m┆[0m   | _ => 2
+  18 [2m┆[0m   }
+
+  This pattern matches values of type [1;31mstring[0m
+  but a pattern was expected which matches values of type [1;33mint[0m

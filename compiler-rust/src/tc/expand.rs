@@ -17,7 +17,7 @@
 
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, TUPLE, Ty, VAR};
 use super::segment::{
-    DeclarationKind, EXTENDED, ExtraDescriptor, PathRow, Segment, SignatureKind, UNIT_SCOPE,
+    DECL_PRIVATE, DeclarationKind, EXTENDED, ExtraDescriptor, PathRow, Segment, SignatureKind, UNIT_SCOPE,
 };
 use super::template::{Template, TemplatePools, slots};
 use super::unify::{Checker, Clash, Frame, FrameKind};
@@ -577,7 +577,6 @@ const ABSTRACT: TypeInfo = TypeInfo {
 };
 
 /// `TypeDecl::flags` bits (bridge/from_old.rs, "Metadata").
-const DECL_PRIVATE: u8 = 1;
 const DECL_NEWTYPE: u8 = 8;
 
 /// O(1): the `type_declarations` row a `paths` row names, when it is an

@@ -20,23 +20,16 @@ const PLANS: [u16; 4] = [
     PARTIAL | OBJECTS | VARIANTS | REFS | PATTERN | INSTANCES,
 ];
 
-/// The seeds of the last plan on which today's checker departs from OCaml
-/// in a unification of the case; the copy is not involved (each differs with
-/// `Op::Copy` in its place).
-///
-/// - 35,000,150: `n1 := .. n1 ..` below a row, and a generic `n1` lowered
-///   below its scope. The inner `n1` of the expansion is linked to the
-///   expansion its memo has (compiler/ml/ctype.ml:595-604, 1190-1205) and
-///   the lowering ends; today's checker refuses.
-/// - 42,000,142 and 79,000,238: two nullary constructors of one path, the
-///   right one a member of a set above the left one's level. The shortcut
-///   of `unify` lowers it (`update_level !env t1.level t2`, 2256), which
-///   refuses a member (586-589); today's checker accepts.
-const OLD_DIFFERS: [u64; 3] = [35_000_150, 42_000_142, 79_000_238];
+/// The seed of the last plan on which today's checker departs from OCaml in
+/// a unification of the case; the copy is not involved (it differs with
+/// `Op::Copy` in its place). `n1 := .. n1 ..` below a row, and a generic `n1`
+/// lowered below its scope: the inner `n1` of the expansion is linked to the
+/// expansion its memo has (compiler/ml/ctype.ml:595-604, 1190-1205) and the
+/// lowering ends; today's checker refuses.
+const OLD_DIFFERS: [u64; 1] = [35_000_150];
 
 /// The copy, `correct_levels` and the question against today's checker,
-/// with its departures corrected (`differential::old_partial`): equal up to
-/// renaming, with the sharing of nodes, cells and references, and levels.
+/// (`differential::old_partial`): equal up to renaming, with the sharing of nodes, cells and references, and levels.
 /// The seeds are fixed, so the counts are exact; each arm at least 200
 /// times. [`OLD_DIFFERS`] differ, before or after the copy.
 #[test]
@@ -538,19 +531,15 @@ fn the_plain_copies_take_the_steps_they_took() {
 /// the type of `f`; the second text is the start of the error of the
 /// compiler built from `compiler/`, white space folded. What each says
 /// without its arm was read off that compiler with the one line of
-/// ctype.ml:744-873 changed. The third text is what today's checker says
-/// where that is something else: it keeps a row variable that is not
-/// generic when the row is not opened (section 8.14, "Where today's checker
-/// departs"), so two types share it in the sixth program, and the case's
-/// `1` does not reach the parameter's type in the ninth.
+/// ctype.ml:744-873 changed.
 ///
 /// Two parts have no program. An object is copied by the ordinary arm in
 /// all but name (868), so no answer turns on it: its row says that the type
 /// of a field is copied by the same rule. And no program reaches the join
 /// (770-774) with `partial`: both callers copy the type with
-/// `correct_levels` first (typecore.ml:4056, 4803), and a node it made is in
-/// no set.
-pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
+/// `correct_levels` first (typecore.ml:4056, 4803), and no node or variable of
+/// its result is in a set (8.14, "The join").
+pub(super) const PROGRAMS: [(&str, &str); 11] = [
     // A row opened, in a `switch`. Without it: refused at `#C`.
     (
         r##"let f = (x, k: ([< #A | #B] => unit)) => {
@@ -559,14 +548,12 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
 }
 "##,
         r##"This has type: (([< #A | #B] as 'a), 'a => unit) => int"##,
-        None,
     ),
     // A row opened, in a parameter of a function. Without it: refused at `#C`.
     (
         r##"let f: ([< #A | #B]) => int = (#A | #B | #C) => 1
 "##,
         r##"This has type: [< #A | #B] => int"##,
-        None,
     ),
     // Each use of a node that is not generic is a variable. Without it:
     // refused at `"a"` against `int`, when the two uses are one variable or
@@ -578,7 +565,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
 }
 "##,
         r##"This pattern matches values of type (int, string, [> #A]) but a pattern was expected which matches values of type (int, int, [< #A | #B])"##,
-        None,
     ),
     // A row without a `Reither` field is not opened. Without it: refused at
     // the whole pattern, after `#C` was taken.
@@ -586,7 +572,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
         r##"let f = (x: [#A | #B], y: [< #A | #B]) => switch (x, y) { | (#C, #A) => 1 | (#B, _) => 2 | _ => 3 }
 "##,
         r##"This pattern matches values of type [? #C] but a pattern was expected which matches values of type [#A | #B]"##,
-        None,
     ),
     // A fixed row is not opened. Without it: the pattern's `'a` is bound to
     // `[> ]`.
@@ -594,7 +579,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
         r##"let f = (z, o: {"m": 'a. ([< #A | #B] as 'a) => 'a}, x: [< #A | #B]) => switch (z, z, o, x) { | (1, "a", _, #A) => 1 | _ => 2 }
 "##,
         r##"This pattern matches values of type (int, string, {"m": 'a. ([< #A | #B] as 'a) => 'a}, [> #A]) but a pattern was expected which matches values of type (int, int, {"m": 'b. ([< #A | #B] as 'b) => 'b}, [< #A | #B])"##,
-        None,
     ),
     // A row over a free universal variable is not opened. Without it: the
     // pattern's `#C('a) | #D` is `[> ]`.
@@ -602,9 +586,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
         r##"let f = (z, o: {"m": 'a. ('a, [< #C('a) | #D]) => 'a}, x: [< #A | #B]) => switch (z, z, o, x) { | (1, "a", _, #A) => 1 | _ => 2 }
 "##,
         r##"This pattern matches values of type (int, string, {"m": 'a. ('a, [< #C('a) | #D]) => 'a}, [> #A]) but a pattern was expected which matches values of type (int, int, {"m": 'a. ('a, [< #C('a) | #D]) => 'a}, [< #A | #B])"##,
-        Some(
-            r##"This pattern matches values of type (int, string, {"m": 'a. ('a, ([< #C('a) | #D] as 'b)) => 'a}, [> #A]) but a pattern was expected which matches values of type (int, int, {"m": 'a. ('a, 'b) => 'a}, [< #A | #B])"##,
-        ),
     ),
     // A node over a free universal variable is kept (here the variable
     // itself). Without it: the compiler stops at an assertion (btype.ml:401).
@@ -615,7 +596,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
 }
 "##,
         r##"This has type: ( {"m": 'a. ('a, ([< #C('a) | #D] as 'b)) => 'a}, [< #A | #B], ) => {"m": 'a. ('a, 'b) => 'a}"##,
-        None,
     ),
     // An opened row has no name. Without it: the pattern's row is `[> t]`.
     (
@@ -623,7 +603,6 @@ pub(super) const PROGRAMS: [(&str, &str, Option<&str>); 11] = [
 let f = (z, x: [< t], y: [< #A | #B]) => switch (z, z, x, y) { | (1, "a", _, #A) => 1 | _ => 2 }
 "##,
         r##"This pattern matches values of type (int, string, [> ], [> #A]) but a pattern was expected which matches values of type (int, int, [< t], [< #A | #B])"##,
-        None,
     ),
     // A row that is not opened has a new row variable. Without it: `#A('b)`:
     // the case's `1` does not reach the parameter's type.
@@ -635,7 +614,6 @@ let f = (z, x: [< t], y: [< #A | #B]) => switch (z, z, x, y) { | (1, "a", _, #A)
 }
 "##,
         r##"This has type: (([> #A(int) | #B] as 'a), [< #A | #B]) => (unit => int, 'a)"##,
-        Some(r##"This has type: (([> #A('b) | #B] as 'a), [< #A | #B]) => (unit => int, 'a)"##),
     ),
     // The type of an object's field is copied like any other. Without it:
     // refused at `"a"`, as in the third program.
@@ -643,23 +621,20 @@ let f = (z, x: [< t], y: [< #A | #B]) => switch (z, z, x, y) { | (1, "a", _, #A)
         r##"let f = (z, o: {..@set "a": int}, x: [< #A | #B]) => switch (z, z, o, x) { | (1, "a", _, #A) => 1 | _ => 2 }
 "##,
         r##"This pattern matches values of type (int, string, {..@set "a": int}, [> #A]) but a pattern was expected which matches values of type (int, int, {..@set "a": int}, [< #A | #B])"##,
-        None,
     ),
     // No copy: no field reads `Reither`. The control.
     (
         r##"let f = (z, x: [#A | #B]) => switch (z, z, x) { | (1, "a", #A) => 1 | _ => 2 }
 "##,
         r##"This pattern matches values of type string but a pattern was expected which matches values of type int"##,
-        None,
     ),
 ];
 
-/// [`PROGRAMS`] against today's checker: OCaml's answer, or the one the
-/// table has for it.
+/// [`PROGRAMS`] against today's checker: OCaml's answer.
 #[test]
 fn the_programs_answers_are_todays_checkers() {
     use crate::driver::{CompilerOptions, compile_source_in_process};
-    for (program, ocaml, todays) in PROGRAMS {
+    for (program, ocaml) in PROGRAMS {
         let source = format!("{program}let _: unit = f\n");
         let options = CompilerOptions::default();
         let registry = crate::cmi::persistent_env::ModuleRegistry::new();
@@ -675,7 +650,6 @@ fn the_programs_answers_are_todays_checkers() {
             .iter()
             .fold(error, |error, colour| error.replace(colour, ""));
         let text = error.split_whitespace().collect::<Vec<_>>().join(" ");
-        let expected = todays.unwrap_or(ocaml);
-        assert!(text.contains(expected), "{program}\n{text}\n{expected}");
+        assert!(text.contains(ocaml), "{program}\n{text}\n{ocaml}");
     }
 }
