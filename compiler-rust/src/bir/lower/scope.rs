@@ -38,7 +38,7 @@ pub(crate) struct VarFacts {
     /// The row of its declaration in the splice's plan, `u32::MAX` without
     /// one.
     pub(crate) declaration: u32,
-    /// `EXPORTED`, `TAIL_CALLED`; from `RECURSIVE_SHIFT` on the row of
+    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`; from `RECURSIVE_SHIFT` on the row of
     /// `Scope::recursive` plus one, zero for none.
     pub(crate) state: u32,
 }
@@ -48,6 +48,8 @@ impl VarFacts {
     pub(crate) const EXPORTED: u32 = 1;
     /// A `return` that ends a list calls it.
     pub(crate) const TAIL_CALLED: u32 = 2;
+    /// A parameter of a spliced function that is given a constant.
+    pub(crate) const CONSTANT: u32 = 4;
     const RECURSIVE_SHIFT: u32 = 8;
     /// The row of `Scope::recursive` of a block literal of a recursive
     /// group. O(1).

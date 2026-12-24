@@ -2673,6 +2673,27 @@ mod project {
         (id, make(r, &mut u.b, object))
     }
 
+    /// `x[0] = x[1]`: the first is the target, the second is read; so is the
+    /// object of `x[1][0] = 1`.
+    #[test]
+    fn a_target_is_known_by_its_object() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let item = |index: i32| move |r: &mut Rows, a: &mut Bir, x: E| {
+            let index = r.int_literal(a, index);
+            r.index(a, x, index)
+        };
+        let (target, left) = read_x(&mut r, &mut u, item(0));
+        let (value, right) = read_x(&mut r, &mut u, item(1));
+        let _write = r.bin_plain(&mut u.b, BinOp::Eq, left, right);
+        let (object, inner) = read_x(&mut r, &mut u, item(1));
+        let zero = r.int_literal(&mut u.b, 0);
+        let outer = r.index(&mut u.b, inner, zero);
+        let one = r.int_literal(&mut u.b, 1);
+        let _write = r.bin_plain(&mut u.b, BinOp::Eq, outer, one);
+        assert_eq!([target, value, object].map(|reference| r.read_is_target(&u.b, reference)), [true, false, false]);
+    }
+
     /// `x[1]` and `x.a` are reads of `x`; `x[f]`, `y[x]`, the tag of a block
     /// and `x` alone are none.
     #[test]
@@ -2703,9 +2724,9 @@ mod project {
         }
     }
 
-    /// `x[0] = x[1] + x.a + x[0]` with a captured `x`: a copy of an element
+    /// `x[0] + (x[1] + x.a + x[0])` with a captured `x`: a copy of an element
     /// keeps its location, a reference has none, stands in the function of
-    /// the read, is captured, and assigned as the target.
+    /// the read and is captured.
     #[test]
     fn a_read_becomes_what_the_caller_says() {
         let mut u = unit();
@@ -2728,7 +2749,7 @@ mod project {
         }
         let sum = r.bin_plain(&mut u.b, BinOp::Plus, second, third);
         let sum = r.bin_plain(&mut u.b, BinOp::Plus, sum, fourth);
-        let write = r.bin_plain(&mut u.b, BinOp::Eq, first, sum);
+        let write = r.bin_plain(&mut u.b, BinOp::Plus, first, sum);
         let statement = r.exp(&mut u.b, write);
         for (reference, with) in [(target, Replacement::Element(0)), (constant, Replacement::Element(1)), (absent, Replacement::Undefined), (declared, Replacement::Var(own))] {
             let start = r.steps();
@@ -2743,7 +2764,7 @@ mod project {
         assert_eq!(r.int(&u.b, r.operand(&u.b, left, 0)), Some(1));
         assert_eq!(r.kind(&u.b, r.operand(&u.b, left, 1)), Kind::Undefined);
         let flags = |var| [VarFlags::CAPTURED, VarFlags::ASSIGNED].map(|flag| u.b.vars.flags(var).contains(flag));
-        assert_eq!((flags(f), flags(own)), ([true, true], [true, false]));
+        assert_eq!((flags(f), flags(own)), ([true, false], [true, false]));
         let uses = &u.b.js_scope.as_ref().unwrap().uses;
         assert_eq!([x, f, own].map(|var| uses[var.index()].remaining), [0, 2, 1]);
     }
@@ -2771,6 +2792,19 @@ mod project {
         assert_eq!((r.var_of(&u.b, r.operand(&u.b, block, 0)), r.int(&u.b, r.operand(&u.b, block, 1))), (Some(own), Some(1)));
         assert!(r.located(&u.b, block) && r.stmt_located(&u.b, &statement));
         assert_eq!(u.b.vars.binder(x), Some(statement.0));
+    }
+
+    /// `let f = undefined;` keeps its value, where `declare` writes `let f;`.
+    #[test]
+    fn a_replaced_value_is_declared_as_it_is() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        for replaced in [false, true] {
+            let value = r.undefined(&mut u.b, false);
+            let statement = if replaced { r.declare_replaced(&mut u.b, LetKind::Strict, u.f, value) } else { r.declare(&mut u.b, LetKind::Strict, u.f, Some(value)) };
+            assert_eq!((r.value_of(&u.b, &statement).is_some(), r.binder(&u.b, &statement)), (replaced, Some(u.f)));
+            r.release_stmt(&mut u.b, statement);
+        }
     }
 
     /// A status replaces the last one and leaves the `LetKind`, also that of a

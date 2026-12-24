@@ -377,6 +377,9 @@ impl Js for Rows {
             _ => None,
         }
     }
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool {
+        a.parents[reference as usize].is_some_and(|read| is_assignment_target(a, read))
+    }
     fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement) {
         let reference = NodeId(reference);
         let read = a.parents[reference.index()].expect("a read around its object");
@@ -392,11 +395,7 @@ impl Js for Rows {
         };
         match a.view(value.0) {
             View::Var { var } => {
-                let mut flags = a.vars.flags(object).0 & crate::bir::VarFlags::CAPTURED;
-                if is_assignment_target(a, read) {
-                    flags |= crate::bir::VarFlags::ASSIGNED;
-                }
-                a.vars.flags[var.index()].0 |= flags;
+                a.vars.flags[var.index()].0 |= a.vars.flags(object).0 & crate::bir::VarFlags::CAPTURED;
                 a.set_site_row(value.0, row);
             }
             View::JQualified { .. } => a.set_site_row(value.0, row),

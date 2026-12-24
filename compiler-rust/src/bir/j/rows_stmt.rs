@@ -196,6 +196,10 @@ impl JsStmt for Rows {
             }
         })
     }
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: E) -> S {
+        self.steps += 1;
+        S(super::declare(a, kind, var, value.0))
+    }
     #[inline]
     fn return_(&mut self, a: &mut Pools, value: E) -> S {
         self.steps += 1;

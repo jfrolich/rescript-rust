@@ -231,11 +231,17 @@ pub trait Js {
     /// (THREE_TREES 11.4, "T4e: block projections and dead declarations":
     /// `project.rs`, the reads of a block literal.)
     fn read_of(&self, a: &Pools, reference: u32) -> Option<Read>;
+    /// Whether the read [`Js::read_of`] gives for the reference with the id
+    /// `reference` is what an assignment writes: a place, not a value. O(1);
+    /// counts no step. An implementation that owns its nodes writes the fact
+    /// where the assignment is built. (js_pass_flatten_and_mark_dead.rs,
+    /// `Substitute::assignment_target`; `project.rs`.)
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool;
     /// The read [`Js::read_of`] gives for the reference with the id
-    /// `reference` becomes `with`; the read is released. A reference that
-    /// takes its place stands in the function the read stood in, and its
-    /// variable is captured where the object is, and assigned when the read
-    /// was the target of an assignment. A copied element keeps its location
+    /// `reference` becomes `with`; the read is released. The read is no target
+    /// of an assignment. A reference that takes its place stands in the
+    /// function the read stood in, and its variable is captured where the
+    /// object is. A copied element keeps its location
     /// and its comment; a reference to a variable has none.
     ///
     /// One step per node built and released. On rows also the repair of the

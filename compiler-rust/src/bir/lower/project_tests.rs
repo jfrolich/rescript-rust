@@ -275,6 +275,56 @@ fn a_read_in_a_function_of_a_function_that_the_splice_moves_is_replaced() {
 }
 
 #[test]
+fn an_element_that_an_assignment_writes_is_read_from_its_block() {
+    // `let t = [a, ext(), 1]; ext(t[0], t[1], t[2]); t[at] = 5; ext(t[0], ..)`
+    // for a copied, a declared and an unwritten element: every read of the
+    // written one stays, before the write too, the others are replaced (#465).
+    let t = id("t", 10);
+    for shape in [Shape::Tuple, Shape::Record, Shape::Sparse] {
+        for at in 0..4 {
+            let (text, done) = projected(|a| {
+                let elements = [a.var(first()), ext_call(a, &[]), int(a, 1)];
+                let reads = |a: &mut LamArena| {
+                    let reads = [0, 1, 2, 3].map(|index| field(a, t, shape, index));
+                    ext_call(a, &reads)
+                };
+                let (before, after) = (reads(a), reads(a));
+                let (block, value) = (a.var(t), int(a, 5));
+                let write = shape.write(a, block, at, value);
+                let body = a.seq_raw(write, after);
+                let body = a.seq_raw(before, body);
+                let body = let_block(a, LetKind::Strict, t, shape, &elements, body);
+                lambda(a, &[first()], body)
+            });
+            // Nothing is read of a position the type does not have.
+            let known = if shape == Shape::Sparse { 4 } else { 3 };
+            assert_eq!(done.projected_reads, 2 * (known - usize::from(at < known)), "{at} {text}");
+        }
+    }
+}
+
+#[test]
+fn an_argument_that_becomes_undefined_is_written() {
+    // `let t = [undefined, ext()]; ext(t); let f = (p, q) => ext(p, p, q);
+    // return f(t[0], undefined)`: the pass declares `p` before it replaces the
+    // read; `q` is a constant and replaced itself (seed 1475).
+    let (t, f, p, q) = (id("t", 10), id("f", 20), id("p", 21), id("q", 22));
+    let (text, _) = projected(|a| {
+        let elements = [a.unit(), ext_call(a, &[])];
+        let body = ext_of(a, &[p, p, q]);
+        let function = lambda(a, &[p, q], body);
+        let args = [item(a, t, 0), a.unit()];
+        let applied = call_of(a, f, &args);
+        let body = a.let_(LetKind::Strict, f, function, applied);
+        let used = ext_of(a, &[t]);
+        let body = a.seq_raw(used, body);
+        let body = let_block(a, LetKind::Strict, t, Shape::Tuple, &elements, body);
+        lambda(a, &[first()], body)
+    });
+    assert!(text.contains("let p = undefined;") && text.contains("return ext(p, p, undefined);"), "{text}");
+}
+
+#[test]
 fn a_copy_of_a_function_reads_its_own_blocks() {
     // Two of the function: each declares its elements, and a read that
     // stands before its block stays in both. The backend in use maps one
@@ -444,11 +494,21 @@ fn a_block_that_went_with_a_branch_is_passed_over() {
 /// The two texts and the names of a program, by the gate check mode runs, and
 /// whether the lowering replaced a read or declared an element.
 fn gate(a: LamArena, root: Lam, what: &str) -> bool {
+    let unit = a.clone();
     let mut compiler = LambdaCompiler::new();
+    // The module the units read has a path, as in a build.
+    let mut resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    resolver.set_module_path_override("M", "./M.js".to_string());
+    compiler.module_path_resolver = Some(resolver);
     let (_, check) = compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());
     let check = check.expect("check mode");
     let crate::bir::shadow::LowerCheck::Supported(pair) = &check else { panic!("{what}: not supported") };
     let (names, projected) = (pair.stats.names, pair.stats.projected);
+    if names.name_differences != 0 {
+        // Prints the names of both sides.
+        names_agree_printing(unit, root, None, false, false);
+        println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&pair.before[1], None, &[], false, false, false));
+    }
     assert_eq!((pair.stats.names_compared, names.name_differences, names.finish_differences, names.free_differences), (1, 0, 0, 0), "{what}");
     crate::bir::shadow::check_lower(check, "Program.res", false).unwrap_or_else(|error| panic!("{what}: {error:#}"));
     projected.projected_reads + projected.projected_bound != 0

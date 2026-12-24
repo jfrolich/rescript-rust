@@ -16,7 +16,7 @@ use super::js::{Js, JsxHead, Pools, Read, Replacement};
 use super::js_stmt::JsStmt;
 use super::names::{Log, ScopeId, ScopeRow};
 use super::rest::Fresh;
-use super::scope::VarFacts;
+use super::scope::{Site, VarFacts};
 use super::splice::Plan;
 use crate::bir::{JsPayload, NodeId, VarFlags, VarId};
 use crate::emit::row::{Kind, flag};
@@ -93,6 +93,9 @@ pub(crate) struct Projections {
     /// Per node id whether it stands in a JSX tag that is printed as it is:
     /// `UNKNOWN`, `IN_TAG`, `OUTSIDE`. Empty unless the unit preserves JSX.
     tags: Vec<u8>,
+    /// Per position of the block in hand whether an assignment writes it. Empty
+    /// for a block nothing writes to, almost every one.
+    written: Vec<bool>,
     /// The elements of one sparse record by the name of the field: a name has
     /// no index in it, and its position is that of the type.
     fields: hashbrown::HashTable<u32>,
@@ -214,63 +217,91 @@ impl Projections {
     }
 
     /// The reads of the block `at`, among the references recorded before
-    /// `last`. Cost: one step per reference, and what [`project`] states for
-    /// a recursive block, for a sparse record and for JSX.
+    /// `last`. One that an assignment writes, `x[0] = v`, is a place and
+    /// stays, and so does every read of that position, wherever it stands: the
+    /// variable of the element, or its copy, is not what the block holds then
+    /// (`Substitute::written`; OCaml writes `a = v`, THREE_TREES 11.4, "forms
+    /// where OCaml's program does not run"). So the targets are found first.
+    ///
+    /// Cost: one step per reference, which is read twice, and what [`project`]
+    /// states for a recursive block, for a sparse record and for JSX.
     fn replace<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, at: usize, last: u32) {
-        let Block { var, first, len, .. } = self.blocks[at];
+        let Block { var, first, .. } = self.blocks[at];
         let scope = a.js_scope.as_ref().expect("lowering scope");
         let recursive = scope.facts[a.vars.j_origin[var.index()].index()].recursive();
-        let mut next = scope.site_heads[var.index()];
+        let head = scope.site_heads[var.index()];
         let mut sparse = Sparse::Unread;
+        self.written.clear();
+        let mut next = head;
         while next != 0 {
-            let scope = a.js_scope.as_ref().expect("lowering scope");
-            let (site, row) = (next - 1, scope.sites[next as usize - 1]);
-            next = row.next;
+            let (site, row) = site(a, &mut next, last);
+            let Some(row) = row else { continue };
+            let reference = row.node.0;
+            if js.read_is_target(a, reference)
+                && let Some((position, _)) = self.read(js, a, at, &mut sparse, reference)
+                && !self.stays(js, a, at, recursive, site, row.row, reference)
+            {
+                let position = position as usize;
+                if self.written.len() <= position {
+                    self.written.resize(position + 1, false);
+                }
+                self.written[position] = true;
+            }
+        }
+        next = head;
+        while next != 0 {
+            let (site, row) = site(a, &mut next, last);
             self.done.projected_sites += 1;
-            if site >= last || row.node == NodeId(u32::MAX) {
+            let Some(row) = row else { continue };
+            let reference = row.node.0;
+            let Some((position, element)) = self.read(js, a, at, &mut sparse, reference) else { continue };
+            if self.written.get(position as usize) == Some(&true) || js.read_is_target(a, reference) {
                 continue;
             }
-            let reference = row.node.0;
-            let Some(read) = js.read_of(a, reference) else { continue };
-            // The position, whatever the name: a `switch` can read a
-            // constructor of another shape (ml:297-317).
-            let position = match read {
-                Read::Index(index) => Some(index),
-                Read::Field(_, position) => position.get(),
-            };
-            let Some(position) = position.and_then(|position| u32::try_from(position).ok()) else { continue };
-            let element = match read {
-                Read::Field(label, _) if sparse != Sparse::Full => {
-                    if sparse == Sparse::Unread {
-                        sparse = self.sparse(js, a, var);
-                    }
-                    match sparse {
-                        Sparse::Of(count) => match self.field(js, a, var, label) {
-                            None if position < count => {
-                                if !self.stays(js, a, at, recursive, site, row.row, reference) {
-                                    self.done.projected_reads += 1;
-                                    js.replace_read(a, reference, Replacement::Undefined);
-                                }
-                                continue;
-                            }
-                            found => found,
-                        },
-                        _ => Some(position),
-                    }
-                }
-                _ => Some(position),
-            };
-            let Some(element) = element.filter(|element| *element < len) else { continue };
-            let with = match self.elements[(first + element) as usize] {
-                Element::Read => continue,
-                Element::Copy => Replacement::Element(element),
-                Element::Own(variable) => Replacement::Var(variable),
+            let with = match element.map(|element| (element, self.elements[(first + element) as usize])) {
+                None => Replacement::Undefined,
+                Some((_, Element::Read)) => continue,
+                Some((element, Element::Copy)) => Replacement::Element(element),
+                Some((_, Element::Own(variable))) => Replacement::Var(variable),
             };
             if !self.stays(js, a, at, recursive, site, row.row, reference) {
                 self.done.projected_reads += 1;
                 js.replace_read(a, reference, with);
             }
         }
+    }
+
+    /// The position that the read around `reference` names in the block `at`,
+    /// and the element there: none for a field a sparse record does not write.
+    /// `None` when it reads nothing the block has. Cost: O(1), [`sparse`] at
+    /// the first read of a field, and [`field`] per read of one of a sparse
+    /// record.
+    ///
+    /// [`sparse`]: Projections::sparse
+    /// [`field`]: Projections::field
+    fn read<B: JsStmt>(&mut self, js: &B, a: &Pools, at: usize, sparse: &mut Sparse, reference: u32) -> Option<(u32, Option<u32>)> {
+        let Block { var, len, .. } = self.blocks[at];
+        let read = js.read_of(a, reference)?;
+        // The position, whatever the name: a `switch` can read a constructor
+        // of another shape (ml:297-317).
+        let position = match read {
+            Read::Index(index) => index,
+            Read::Field(_, position) => position.get()?,
+        };
+        let position = u32::try_from(position).ok()?;
+        let mut element = position;
+        if let Read::Field(label, _) = read {
+            if *sparse == Sparse::Unread {
+                *sparse = self.sparse(js, a, var);
+            }
+            if let Sparse::Of(count) = *sparse {
+                match self.field(js, a, var, label) {
+                    None if position < count => return Some((position, None)),
+                    found => element = found?,
+                }
+            }
+        }
+        (element < len).then_some((position, Some(element)))
     }
 
     /// Whether the read around `reference` is one the pass does not replace:
@@ -402,6 +433,15 @@ impl Projections {
             self.fields.find(self.hasher.hash_one(text), |&at| record.fields[at as usize].0 == text).copied()
         })?
     }
+}
+
+/// The site at `next` in the chain of its variable, and its row when it is a
+/// live reference recorded before `last`; `next` moves on. O(1).
+fn site(a: &Pools, next: &mut u32, last: u32) -> (u32, Option<Site>) {
+    let site = *next - 1;
+    let row = a.js_scope.as_ref().expect("lowering scope").sites[site as usize];
+    *next = row.next;
+    (site, (site < last && row.node != NodeId(u32::MAX)).then_some(row))
 }
 
 /// What the block in hand is as a record.

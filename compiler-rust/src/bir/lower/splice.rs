@@ -1145,7 +1145,14 @@ impl<B: JsStmt> Plan<B> {
             }
             // The parameter stays at home where it was.
             let home = a.js_scope.as_ref().expect("lowering scope").names.home(parameter);
-            out.push(js.declare(a, LetKind::Variable, parameter, Some(argument)));
+            // The pass declares the parameter before it replaces the reads of
+            // blocks: an argument that is `undefined` by now is written.
+            let constant = a.js_scope.as_ref().expect("lowering scope").facts[parameter.index()].state & VarFacts::CONSTANT != 0;
+            out.push(if constant {
+                js.declare(a, LetKind::Variable, parameter, Some(argument))
+            } else {
+                js.declare_replaced(a, LetKind::Variable, parameter, argument)
+            });
             a.js_scope.as_mut().expect("lowering scope").names.set_home(parameter, home);
         }
         body
@@ -1184,6 +1191,9 @@ impl<B: JsStmt> Plan<B> {
             for at in 0..arguments {
                 let parameter = a.function_parameter(callee.header, at as usize);
                 let argument = arguments_end - arguments + at;
+                if matches!(self.substitution.arguments[argument as usize], Argument::Constant(_)) {
+                    scope.facts[parameter.index()].state |= VarFacts::CONSTANT;
+                }
                 if !a.vars.flags(parameter).contains(VarFlags::LOOP_PARAM) && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
                     self.substitution.of_var[parameter.index()] = argument + 1;
                     if reached && let Argument::Var(var, reference) = self.substitution.arguments[argument as usize] {

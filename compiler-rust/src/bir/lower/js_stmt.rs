@@ -184,6 +184,10 @@ pub trait JsStmt: Js {
     /// the variable. A value that is `undefined` is released: the statement
     /// is `let var;` (js_stmt_make.ml:65 `define_variable`).
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<Self::E>) -> Self::S;
+    /// `let var = value;` as [`JsStmt::declare`], but `let var = undefined;`
+    /// for `undefined`: the declaration of a value that became `undefined`
+    /// after the pass in use has made it. O(1). (`splice.rs`, `Plan::place`.)
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Self::E) -> Self::S;
     /// `return value;`.
     fn return_(&mut self, a: &mut Pools, value: Self::E) -> Self::S;
     /// `throw value;`.
