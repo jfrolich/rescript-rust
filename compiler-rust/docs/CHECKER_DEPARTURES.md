@@ -30142,3 +30142,26 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   ```
 
   No fixture: the harnesses record OCaml's answer, which is the refusal.
+
+## K — warnings where OCaml's is wrong
+
+- **K-1, kept.** After a case whose record pattern has a rest, OCaml can report
+  the next case as unreachable (warning 56) although values reach it:
+
+  ```rescript
+  type p = {b: int}
+  type r = {a: int, b: int}
+  let m = (r: r) =>
+    switch (r, 1) {
+    | ({a: 2, ...p as x}, 1) => x.b
+    | ({b}, _) => b
+    }
+  ```
+
+  OCaml: warning 9 at `{b}`, and warning 56 at `({b}, _)`, "this match case is
+  unreachable". Here: warning 9 only. `m({a: 3, b: 1})` takes the second case.
+  Without the rest in the first case OCaml does not report warning 56 either.
+  The JavaScript is the same. It came with record rest patterns, and the
+  compiler here never had it.
+
+  No fixture: the harnesses record OCaml's answer, which has the wrong warning.

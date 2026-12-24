@@ -15049,3 +15049,152 @@ in a column, 100 a case for its chains.
 **Waits for.** The untagged variants (2223-2405, 2519) need the runtime
 literal of a constructor: the rules are built and tested here with today's
 answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
+
+#### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
+
+Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
+`members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs`.
+
+94. **Two drivers, one set of rules.** `pattern` reads syntax: it chooses members, makes
+    variables, warns, and never goes back. `possible` reads pool rows: the members are
+    chosen, there are no variables, and it goes back. What they share is what a kind of
+    pattern asks of its type, one function each, used by both: `constant_type`,
+    `tuple_types`, `construct_types`, `label_types`, `element_type`. Each unifies with
+    the expected type and pushes the children's types on `WalkState::values`. One driver
+    for both would give the ordinary pattern a chain of goals to walk and a test for a
+    choice at every node, for a case it never has.
+    - `pattern`: a stack of `PatFrame { node, state, expected, base }` (16 bytes) in `Pats`. A
+      leaf pushes none.
+    - `possible`: `Goal { pat, ty, next }` and `Choice { second part, goal, speculation,
+      lengths }`, as "The counterexample" above asks. An or-pattern in `Normal` is first typed whole
+      (`Inside_or`, 1787-1808). There a `_` that would be exploded is `Need_backtrack`: that
+      part is dropped, and WHAT IT UNIFIED STAYS (1788-1798); with both dropped
+      the or-pattern is split. An error in a part is an error of the whole, no reason to split.
+      `Extras::passive_variants` is set for the call (1932).
+95. **Variables.** `Pats::variables` is a list of (binder, type) in the order met, and
+    `WalkState::named` tells by name: bound here, or bound in the left part of an
+    or-pattern whose right part is being typed. In the second state an occurrence takes the
+    left part's binder at once, so nothing is renamed afterwards (`alpha_pat`, 1806, copies the
+    right part). The two types are unified when the right part is left, in the
+    order of the names' text, sorted only when there are two or more. A missing name is
+    found by that merge, not before: whichever comes first by name is the
+    error. *Cost*: the variables of an or-pattern once a part.
+    `as` types its variable from the pattern's rows (`build_as_type`, 611-657), at a level
+    of its own. A row below which there is no constructor, tuple, record or
+    or-pattern is its own type. An `as` below an `as` gives an instance of what it made.
+96. **The choice of a member**, in `members.rs`, for expressions and patterns alike.
+    - *The expected type's declaration* (`extract_concrete_typedecl`, ctype.ml:1290): expanded
+      a step at a time to the first one with members. Not through a private abbreviation.
+    - *Same type* (`compare_type_path`): the ends of the two chains of manifests are one
+      type index (`expand_path`, 810, private ones too). Cost: the chain.
+    - *Known type*: the candidates in scope, innermost first, to the first of that type, which
+      is marked with its open. `Scopes::candidates` collects all of them: a cursor that stops takes its place.
+      No candidate: the member by name in the declaration (`lookup_from_type`, 979),
+      unless the name is qualified. A name the type does not have is an error there.
+    - *No known type*: the first candidate. The others are looked at only
+      when warning 41 is on, which by default it is not; the types already seen are marked by index.
+    - *A record* (1090-1183): each written label once in `named`, each candidate type
+      judged once, by a mark at its index: does it have every written label, and, in an
+      expression without a spread, all the mandatory ones. The labels of one record are chosen in the order
+      written and typed in the order declared, by an unstable sort of (position, order written).
+    - *By name in a declaration*: a scan up to 8 members; a local declaration beyond that gets one sorted
+      run of (name, member), when first asked; one of another unit is searched in its signature's
+      item table, which is sorted already. No hashing.
+97. **Members of another unit.** A run of `Decls::members` is reserved, zeroed, when the first
+    member of the type is used, so a position is still the index less the first,
+    for this module, R5b-4 and later readers. A row is written when its member is first used: name,
+    flags, and its types translated by `ForeignTypes::translate`'s walk from the member's own roots
+    and the parameters, under the type index the path has. The start of the run is in a table by type
+    index beside `Decls::rows`, whose slot stays `NO_DECL`, since the checks of a group
+    read that (10.18, F10). The reservation is a fill of 16 bytes a member and no
+    step; it is measured with 10,000 members, and if it shows, the run is by blocks.
+    `ForeignType` gets its signature, one word, for the search by name.
+    A spelling (F2) has its own type index and the member rows of its declaration row, with the
+    result type under the spelling's index.
+98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
+    (`store_type`, env.ml:1801), 1 step each. Constructors are armed for warning
+    37 after their type. A choice marks the type and the open; a constructor also
+    `POSITIVE` or `PATTERN`. Warning 45 for an open: when what it hides is of
+    another type (`compare_type_path`), so never for a re-export.
+    The attribute of an `option`-like variant (datarepr.ml:194) is no fact of checking. It is read
+    by translcore.ml and matching.ml only: a function of the two rows, for R9.
+99. **An optional field is a state.** `MEMBER_OPTIONAL` on the row; its type is `option<t>`, as
+    typedecl.ml:648 makes it. Written without `?`, the frame of the field takes `t` from that node and
+    asks for the child with it: OCaml's `Some(e)` unifies a new `option<'a>` with it, which gives the
+    same `t`. In a pattern the frame pushes the pool row of the `Some` after its child, with
+    `IMPLICIT_OPTION`. With `?` the type is the field's own. No node of the tree is made and no name looked up.
+100. **A field of polymorphic type.** `instance_label(fixed)`, `check_univars` (2249), and the second attempt
+    of decision 85, which a program needs: the variable must survive expansion but not
+    `generalize_expansive`, which reads the variance of the ABBREVIATION, so an abbreviation
+    with an invariant parameter and a covariant body:
+
+    ```rescript
+    type t<'a> = list<'b> constraint 'a = array<'b>
+    type r = {f: 'b. t<array<'b>>}
+    @val external mk: unit => list<'c> = "mk"
+    let x = {f: mk()} // accepted; `let mk: unit => list<int>` is refused with the FIRST error
+    ```
+
+    It takes back types only. Put to OCaml, in such a field and in `{f: 'b. list<'b>}`: warnings 8, 9,
+    11, 28 and 41, and 26 of a `let`, come twice against once; 26 and 27 of a pattern's variable
+    come once in both, because `check_usage` (env.ml:1774) knows a variable by its place. So a pattern typed again
+    takes the binder its row has from the first time and does not arm it; a `let` makes and arms a new one.
+    In a pattern, such a field's variables are generalized after its pattern, and one that is no longer a
+    variable is `Polymorphic_label` (1735).
+101. **`switch`.** As decision 82; the slots of the frame are its cases and `WalkState::cases`. Every
+    pattern, then every pattern against one new variable, then the annotations' waiting rows,
+    then every pattern against an instance of the scrutinee, then `generalize` of every row, then a case
+    at a time: scope, guard against `bool`, body. `unify_var t (newvar ())` (4872) changes no level and
+    no answer here and is left out; the test with today's checker covers it. A match with an
+    `exception` case declines as `Try` (R5b-6), a GADT constructor as `GadtConstructor` (R6c).
+
+**The order of unification**, where it decides a message. Left side first.
+
+| Construct | Order | Lines |
+|---|---|---|
+| constructor pattern | arity; result with expected; arguments | 1595, 1610, 1625 |
+| tuple, array pattern | the whole with expected; children | 1531, 1773 |
+| record pattern | a field: its record with the record's type, then its pattern; after all, duplicates; then the record with expected | 1729-1748 |
+| constructor | arity; result with expected; arguments; private last | 4688-4767 |
+| record | labels chosen; a field: record, private, value; then record with expected; duplicates; missing | 3035-3080 |
+| record with spread | source; labels; fields; with expected; duplicates; a label at a time the source, and what is kept | 3104-3173 |
+| field read; assignment | source, label, record; for `=` value, then record, then `mutable` | 3196, 3207-3216 |
+| tuple, array | new tuple with expected; children in order | 2940, 3230 |
+
+**Hard rules**, each put to OCaml.
+
+| Rule | Lines | Accepted | Refused |
+|---|---|---|---|
+| `as` refines, a variable does not | 611 | `(x: t<int>): t<string> => switch x { \| A as y => y \| B(_) => B("") }` | the same with `y => y` last; with `A` of a private type; `[] as y` |
+| `as` on a record refines immutable, mentioned fields | 634 | `{k: None} as y` for `{k: option<'a>, n: int}` | with `k` mutable; `{n: 1} as y` |
+| a constructor by its type | 1035 | `(x: M.t) => switch x { \| A => 1 \| B => 2 }` | `C` of another type at `t` |
+| an open, then the last type | 1026 | `type a = A \| B`, `type b = A \| C`: `A`, then `C` | the types exchanged |
+| a record's candidates by all labels | 1090 | `{x, y}` with a later type `{x, z}` | `{x: 1, y: 2, z: 3}`, no type has all: place of `y` |
+| no exact type: the last | 1125 | `{x: 1}` with `{x: int}` declared first | with `{x, z}` and `{x, y}`: `y` is missing |
+| fields in declared order | 1227 | `type r<'k> = {p: 'k, q: 'k}`: `{q: {l: 2}, p: ({l: 1}: a)}` | `{q: ({l: 1}: a), p: {l: 2}}` |
+| arguments and elements in order | 4756 | `[({l: 1}: a), {l: 2}]` | exchanged |
+| a spread keeps types of kept fields only | 3150 | `{...r, x: ""}` from `a<int>` to `a<string>`, `y: int` kept | with `y: 'p` kept |
+| a polymorphic scrutinee moves the clash to the whole pattern | 4869 | | `switch None { \| Some(1) => 1 \| Some("a") => 2 }`: at `Some("a")`; for a parameter at `"a"` |
+| `B((a, b))` is `B(a, b)` | 1318 | both, both ways | `B(_, _, _)` |
+| duplicate label after the types | 1201 | | `{a: 1, a: "", b: 1}` is a type clash |
+| R6c OWNS: the head of a GADT pattern first (`unify_head_only`) | 1285, 1565 | `(type a, x: g<a>) => switch x { \| I(_) => 1 .. }` | the same with `x: a`, or an abstract `M.t`. Today's checker never had it |
+
+**Errors and warnings.** Kind and place of every error above are compared with OCaml; the text of a clash is R8c's.
+Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
+
+**Expected instructions**, estimated from 2.2 and 3.3 (instance 62 + 27 a node, unification 250, lookup 120, frame 60),
+without the children; to be contradicted by measuring.
+
+| Construct | Each |
+|---|---:|
+| pattern: variable, constant | 150, 120 |
+| pattern: constructor with one argument, tuple of two, a record's field | 550, 350, 550 |
+| constructor, constant or with one argument | 400, 600 |
+| field read, field written in a record | 550, 650 |
+| tuple or array, and an element | 300, 40 |
+| `switch`, and a case, without R5b-4 | 900, 200 |
+
+**Steps** at 1,000 and 10,000: cases; fields of a record, written, matched, spread; nested constructors, tuples, `as`
+and or-patterns, left and right, in both drivers; one use, and n uses, of a type of n members of another unit and of
+this one, in scope and not; n types with one label, the label used n times with a known type: linear for the type declared last, n
+steps a use for the one declared first, as in OCaml, since the candidates are a list by age.

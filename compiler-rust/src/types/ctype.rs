@@ -4161,6 +4161,42 @@ fn lookup_raw_module_sig_type(
     })
 }
 
+/// `prefixed`, a component's declaration whose manifest names the component
+/// itself, with the manifest of `raw`, the same declaration in the signature
+/// of its module.
+///
+/// `module N = F(Arg)` declares `c<'a> = F(Arg).c<'a>` (compiler/ml/mtype.ml:54-71),
+/// and placing the items of `N` at their paths turns that manifest into
+/// `N.c<'a>`. OCaml prefixes the names the signature binds in the whole
+/// declaration with one substitution and leaves the path `F(Arg).c` alone
+/// (compiler/ml/env.ml:1530-1552). So only the constructor of the manifest
+/// comes from `raw`: the names in the rest of `raw` are those its signature
+/// binds, which mean nothing outside it.
+///
+/// Cost: one copy of the declaration and one type node, for each path once per
+/// module scope (`resolve_type_item_through_env`).
+fn with_source_manifest(
+    ctx: &TypeContext,
+    prefixed: &super::decl::TypeDeclaration,
+    raw: &super::decl::TypeDeclaration,
+) -> super::decl::TypeDeclaration {
+    let mut decl = prefixed.clone();
+    decl.type_private = raw.type_private;
+    decl.type_manifest = raw.type_manifest.map(|source| {
+        let source = ctx.get_desc(ctx.repr(source));
+        let own = prefixed
+            .type_manifest
+            .map(|own| ctx.get_desc(ctx.repr(own)));
+        match (&*source, own.as_deref()) {
+            (TypeDesc::Tconstr { path, .. }, Some(TypeDesc::Tconstr { args, .. })) => {
+                ctx.new_generic_constr(*path, ctx.type_list(args).to_vec())
+            }
+            _ => unreachable!("placing a declaration keeps the shape of its manifest"),
+        }
+    });
+    decl
+}
+
 /// Resolve a dotted type path to its declaration, memoized per module scope.
 ///
 /// OCaml `Env.find_type` (compiler/ml/env.ml:800-813) reads the declaration
@@ -4274,7 +4310,14 @@ fn resolve_type_item_through_env_uncached<'a>(
             if let Some((raw_id, raw_decl)) =
                 lookup_raw_module_sig_type(ctx, env, raw_module_path, type_name)
             {
-                return Some((raw_id, super::decl::TypeDeclarationRef::Shared(raw_decl)));
+                return Some((
+                    raw_id,
+                    super::decl::TypeDeclarationRef::owned(with_source_manifest(
+                        ctx,
+                        &resolved_decl,
+                        &raw_decl,
+                    )),
+                ));
             }
         }
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
