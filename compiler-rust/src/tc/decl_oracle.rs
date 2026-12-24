@@ -885,9 +885,33 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
 
 /// Whether today's checker refuses the text because an argument does not
 /// satisfy a constraint (`Constraint_failed`, compiler/ml/typedecl.ml:819),
-/// which is R5a-8's to find.
+/// which is R5a-8's to find. `Parameters_differ` can say it first, of a type
+/// whose parameters are no plain variables, all different: "type t<string>
+/// should be t<int>". Of any other type that text is a refusal of R5a-6.
 pub(crate) fn waits_for_constraints(text: &str) -> bool {
-    todays_answer(text).is_err_and(|error| error.contains("Constraints are not satisfied"))
+    todays_answer(text).is_err_and(|error| {
+        error.contains("Constraints are not satisfied")
+            || error
+                .split_once(" should be ")
+                .is_some_and(|(_, declared)| !plain_parameters(declared))
+    })
+}
+
+/// Whether a printed type, with anything after it, has arguments that are
+/// variables, all different.
+fn plain_parameters(declared: &str) -> bool {
+    let arguments = declared.split_once('<').map_or("", |(_, rest)| rest);
+    let arguments = arguments.split('>').next().unwrap();
+    let mut seen: Vec<&str> = Vec::new();
+    arguments.split(',').map(str::trim).all(|argument| {
+        let fresh = argument.starts_with('\'')
+            && argument[1..]
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+            && !seen.contains(&argument);
+        seen.push(argument);
+        fresh
+    })
 }
 
 /// The canonical signature today's checker gives a text, or its error.
@@ -1231,7 +1255,8 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
 /// each a group of its own: `t0` drops its argument, `t1` is its second, `t2`
 /// swaps, `t3` repeats, `t4` drops through two others, `t5` is a record that
 /// does not use its parameter, `t6` is its argument, and `t7` drops both by
-/// giving one to `t1` and one to `t0`.
+/// giving one to `t1` and one to `t0`. `t8` drops both and has one variable
+/// for its two parameters.
 fn finished() -> Vec<Decl> {
     let var = T::Var;
     let bodies = [
@@ -1248,6 +1273,10 @@ fn finished() -> Vec<Decl> {
         (
             2,
             Body::Abbreviation(T::Ref(1, vec![var(1), T::Ref(0, vec![var(0)])])),
+        ),
+        (
+            2,
+            Body::Abbreviation(T::Ref(0, vec![T::AsParam(Box::new(var(0)), 1)])),
         ),
     ];
     let decls = bodies.into_iter().map(|(arity, body)| Decl {
@@ -1270,7 +1299,9 @@ fn finished() -> Vec<Decl> {
 /// and one unit in six has declarations of any arity. One in four has a
 /// second use of any declaration of the group beside its link, one in
 /// a unit of more than 4: OCaml and today's checker visit every way through the group, and
-/// with 10 of them OCaml can need more than 10 seconds.
+/// with 10 of them OCaml can need more than 10 seconds. One unit in ten has
+/// uses of `t8`: with a link in it, which declines, or with nothing of the
+/// group, which changes nothing.
 ///
 /// With `wrapped`, one parameter in five is passed on through `t6`: the same
 /// unit otherwise, and the same answer. Today's checker is not asked about
@@ -1318,6 +1349,9 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
         });
         T::Ref(first + to, args.collect())
     };
+    // A stream of its own: the other units are what they were without it.
+    let mut ties = Rng(seed ^ 0x1F83D9ABFB41BD6B);
+    let tied = ties.below(10) == 0;
     let mut second = 0;
     for (index, &(arity, _)) in shapes.iter().enumerate() {
         let mut ty = link(&mut rng, index, (index + 1) % count);
@@ -1338,6 +1372,12 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
         } else {
             layers + 1
         };
+        if tied {
+            ty = match ties.below(4) {
+                0 => T::Ref(8, vec![ty, T::Int]),
+                _ => T::Tuple(vec![ty, T::Ref(8, vec![T::Str, T::Str])]),
+            };
+        }
         for layer in 0..=layers {
             if layer == drops {
                 ty = match rng.below(4) {
@@ -1495,7 +1535,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first five
+/// What the seeds of a run without a difference said; the first six
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -1507,6 +1547,8 @@ pub(crate) struct Tally {
     pub refused_later: u32,
     /// Declined with `Declined::NotBuilt`.
     pub not_built: u32,
+    /// Declined with `Declined::TiedRecursion`.
+    pub tied: u32,
     /// Declined for any other reason.
     pub declined: u32,
     /// Of the seeds not declined, those with an abbreviation and a record or
@@ -1561,6 +1603,7 @@ pub(crate) fn first_difference(
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
             (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
+            (Agreement::Declined(Declined::TiedRecursion), _) => tally.tied += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| judged(group).0 == Agreement::Differ);

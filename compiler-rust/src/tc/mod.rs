@@ -26,6 +26,9 @@ pub(crate) enum Declined {
     VariantSpread,
     Reexport,
     Constraint,
+    /// A recursive group that gives one of its members to an earlier
+    /// abbreviation whose parameters are tied to each other or to a type.
+    TiedRecursion,
     PrivateType,
     ObjectType,
     PolyVariantType,
