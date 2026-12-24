@@ -505,7 +505,7 @@ mod tests {
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let mut state: State<'_> = State::new(input.into_imported());
             let modules: Vec<_> = (0..n).map(|i| crate::js_ir::ModuleId {
-                id: Ident::create_persistent(&format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
+                id: Ident::create_persistent(format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
             }).collect();
             state.register(&modules);
             state.register(&modules);
