@@ -11965,7 +11965,7 @@ another session changes one count of one line, as today
 | `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `ForeignConstraint` | a type of another unit with a parameter that is no variable, or two that are one | R5a-8 |
-| `MissingType` | a type of another unit whose manifest names a type that is not there | stays (10.18, F9) |
+| `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
@@ -13874,9 +13874,21 @@ was written with.
 Each is `Stop::Error`, with the kind, the component and `lid.loc` in
 `AnnotState::unbound` for the slice that writes the text.
 
-A MANIFEST that names something missing is accepted by OCaml, which then
-does not expand it. A row here cannot hold a path without a declaration, so
-it declines (`MissingType`). No file of the corpora has one.
+A MANIFEST that names something missing is accepted by OCaml. With `type t =
+int` in `Gone`, `type viaGone = Gone.t` in `Dep`, both compiled and the
+interface of `Gone` then removed:
+
+| Program | OCaml |
+|---|---|
+| `type a = (Dep.viaGone, int)` | accepted |
+| `external v: Dep.viaGone = "v"`, `let g: Dep.viaGone = v` | accepted |
+| the same `v`, `let g: int = v` | refused: "This has type: Dep.viaGone (defined as Gone.t)", "But it's expected to have type: int" |
+
+So the type expands to `Gone.t`, and that one is a type nothing is known of. A
+row here cannot hold a path without a declaration, so the unit declines
+(`MissingType`). No file of the corpora has one. That is allowed only while
+today's checker can take the unit: R6d builds the row of a type without a
+declaration.
 
 **F10. The checks of a recursive group (10.16) know its expansion.** They
 read of an earlier abbreviation which parameters its full expansion keeps and
@@ -13986,4 +13998,4 @@ are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
 (F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
 variant, an object or a package, the only ones the corpora have being
 polymorphic variants, 15 declarations; types through a module type or a
-functor. R6d: `AliasedLocalType`.
+functor. R6d: `AliasedLocalType`, and `MissingType` with the answers of F9.
