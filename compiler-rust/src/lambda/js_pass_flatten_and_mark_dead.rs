@@ -69,6 +69,10 @@ fn flatten_and_mark_dead_program(
     let mut substituted = subst.block_items(&mut program.arena, &block);
     // A read of a written item can stand before the assignment and run after
     // it, so the reads are left alone in a second run, which knows them all.
+    // It reads the same `block`: `Substitute` changes no node in place, since
+    // `rekind_expr` and `stmt_with` push another one, so the first run left
+    // every statement and expression below `block` as it was. What it pushed
+    // is not reachable from the second result.
     if !subst.written.is_empty() {
         subst.substitution.clear();
         substituted = subst.block_items(&mut program.arena, &block);
@@ -185,17 +189,17 @@ impl Mapper for Substitute<'_> {
     }
 
     fn expression(&mut self, j: &mut JsArena, expr: Expr) -> Expr {
-        if let Some(rewritten) = self.try_substitute_caml_block_projection(j, expr) {
-            return rewritten;
-        }
-
-        match j.ek(expr) {
+        let kind = j.ek(expr);
+        match kind {
             ExprKind::Bin(BinOp::Eq, target, value) => {
                 let target = self.assignment_target(j, target);
                 let value = self.expression(j, value);
                 j.rekind_expr(expr, ExprKind::Bin(BinOp::Eq, target, value))
             }
             ExprKind::ArrayIndex(left, right) => {
+                if let Some(item) = self.try_substitute_caml_block_projection(j, kind) {
+                    return item;
+                }
                 let left = self.expression(j, left);
                 let right = self.expression(j, right);
                 if let Some(rewritten) =
@@ -206,6 +210,9 @@ impl Mapper for Substitute<'_> {
                 j.rekind_expr(expr, ExprKind::ArrayIndex(left, right))
             }
             ExprKind::StaticIndex(target, field, pos) => {
+                if let Some(item) = self.try_substitute_caml_block_projection(j, kind) {
+                    return item;
+                }
                 let target = self.expression(j, target);
                 if let Some(rewritten) =
                     direct_projection_from_pure_literal(j, target, Some(j.text(field)), pos.get())
@@ -262,15 +269,17 @@ impl Substitute<'_> {
     /// (compiler/core/js_exp_make.ml:530 and
     /// js_pass_flatten_and_mark_dead.ml:270-289) and writes `x = 2` for
     /// `[x][0] = 2`. The object and the index are reads as any other. Cost:
-    /// that of `expression` on these two, and one insertion for an item of a
-    /// variable in `substitution`.
+    /// that of `expression` on these two; for an item or a field also that of
+    /// `item_of_literal`, and one insertion when it finds one.
     fn assignment_target(&mut self, j: &mut JsArena, target: Expr) -> Expr {
-        if self.try_substitute_caml_block_projection(j, target).is_some()
-            && let Some((id, _, index)) = item_of_variable(j, target)
-        {
+        let kind = j.ek(target);
+        if !matches!(kind, ExprKind::ArrayIndex(..) | ExprKind::StaticIndex(..)) {
+            return self.expression(j, target);
+        }
+        if let Some((_, id, index)) = self.item_of_literal(j, kind) {
             self.written.insert((id, index));
         }
-        match j.ek(target) {
+        match kind {
             ExprKind::ArrayIndex(object, index) => {
                 let object = self.expression(j, object);
                 let index = self.expression(j, index);
@@ -280,65 +289,68 @@ impl Substitute<'_> {
                 let object = self.expression(j, object);
                 j.rekind_expr(target, ExprKind::StaticIndex(object, field, pos))
             }
-            _ => self.expression(j, target),
+            _ => unreachable!("an item or a field"),
         }
     }
 
-    fn try_substitute_caml_block_projection(&self, j: &JsArena, expr: Expr) -> Option<Expr> {
-        let (id, field, index) = item_of_variable(j, expr)?;
-        if !self.written.is_empty() && self.written.contains(&(id, index)) {
-            return None;
-        }
-        self.substituted_caml_block_item(j, &id, field, index)
+    /// The value that `x[i]` or `x.f` reads, unless some assignment writes it.
+    /// Cost: that of `item_of_literal`, and one lookup for an item it finds in
+    /// a program that writes to one.
+    fn try_substitute_caml_block_projection(&self, j: &JsArena, kind: ExprKind) -> Option<Expr> {
+        let (item, id, index) = self.item_of_literal(j, kind)?;
+        (self.written.is_empty() || !self.written.contains(&(id, index))).then_some(item)
     }
 
-    fn substituted_caml_block_item(
-        &self,
-        j: &JsArena,
-        id: &Ident,
-        field: Option<&str>,
-        index: i32,
-    ) -> Option<Expr> {
-        let expression = *self.substitution.get(id)?;
-        let substitutable = |item: Expr| is_simple_substituted_index_value(j, item);
-        let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag_info) = j.ek(expression) else {
+    /// The item of a literal in `substitution` that `x[i]` or `x.f` names, with
+    /// `x` and the position. Cost: for any other object one node read, and one
+    /// lookup when it is a variable; the position and the field's name are read
+    /// only for a variable that is bound to a literal, and compared with its
+    /// fields.
+    fn item_of_literal(&self, j: &JsArena, kind: ExprKind) -> Option<(Expr, Ident, i32)> {
+        let (ExprKind::ArrayIndex(object, _) | ExprKind::StaticIndex(object, ..)) = kind else {
             return None;
         };
-        let items = j.exprs(items);
-        let tag_info = j.tag(tag_info);
-        if let Some(field) = field {
-            match tag_info {
-                TagInfo::Record(_) | TagInfo::RecordInlined(_) => {
-                    let fields = tag_info.record_fields().expect("record block");
-                    let item =
-                        items
-                            .iter()
-                            .zip(fields.iter())
-                            .find_map(|(item, (field_name, _))| {
-                                (field_name == field).then_some(*item)
-                            })?;
-                    return substitutable(item).then_some(item);
-                }
-                _ => {}
-            }
-        }
-        let item = *items.get(usize::try_from(index).ok()?)?;
-        substitutable(item).then_some(item)
+        let ExprKind::Var(id) = j.ek(object) else {
+            return None;
+        };
+        let id = j.ident(id);
+        let literal = *self.substitution.get(&id)?;
+        let (field, index) = match kind {
+            ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
+            ExprKind::StaticIndex(_, field, pos) => (Some(j.text(field)), pos.get()?),
+            _ => unreachable!("an item or a field"),
+        };
+        let item = substituted_caml_block_item(j, literal, field, index)?;
+        Some((item, id, index))
     }
 }
 
-/// The variable, the field's name and the position of `x[i]` and `x.f`.
-/// Cost: three node reads.
-fn item_of_variable(j: &JsArena, expr: Expr) -> Option<(Ident, Option<&str>, i32)> {
-    let (object, field, index) = match j.ek(expr) {
-        ExprKind::ArrayIndex(object, index) => (object, None, int_literal(j, index)?),
-        ExprKind::StaticIndex(object, field, pos) => (object, Some(j.text(field)), pos.get()?),
-        _ => return None,
-    };
-    let ExprKind::Var(id) = j.ek(object) else {
+/// The item of `literal` at `index`, or with the name `field` in a record, when
+/// a read of it may be replaced by its value. Cost: one step per field.
+fn substituted_caml_block_item(
+    j: &JsArena,
+    literal: Expr,
+    field: Option<&str>,
+    index: i32,
+) -> Option<Expr> {
+    let substitutable = |item: Expr| is_simple_substituted_index_value(j, item);
+    let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag_info) = j.ek(literal) else {
         return None;
     };
-    Some((j.ident(id), field, index))
+    let items = j.exprs(items);
+    let tag_info = j.tag(tag_info);
+    if let Some(field) = field
+        && let TagInfo::Record(_) | TagInfo::RecordInlined(_) = tag_info
+    {
+        let fields = tag_info.record_fields().expect("record block");
+        let item = items
+            .iter()
+            .zip(fields.iter())
+            .find_map(|(item, (field_name, _))| (field_name == field).then_some(*item))?;
+        return substitutable(item).then_some(item);
+    }
+    let item = *items.get(usize::try_from(index).ok()?)?;
+    substitutable(item).then_some(item)
 }
 
 fn should_materialize_block_binding_items(
