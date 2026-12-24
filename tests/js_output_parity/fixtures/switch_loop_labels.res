@@ -125,3 +125,33 @@ let defaultFirst = () => {
   }
   value + value
 }
+
+// One handler that is taken from two places is an `if`, no `switch`: its
+// `break` and `continue` need no label.
+let oneHandler = (x, y, test, log) =>
+  for i in 0 to 3 {
+    switch (x, y) {
+    | (1, 2) | (2, 1) =>
+      if test(i) {
+        break
+      } else {
+        log("a")
+      }
+    | (3, _) if test(1) => log("b")
+    | _ => log("c")
+    }
+  }
+
+let oneHandlerWithParameter = (x: option<int>, y, test, log) =>
+  while test(0) {
+    switch (x, y) {
+    | (Some(k), 1) | (None, k) =>
+      if test(k) {
+        continue
+      } else {
+        log("k")
+      }
+    | _ => log("c")
+    }
+    log("end")
+  }
