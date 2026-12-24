@@ -1483,7 +1483,8 @@ impl NewSide {
             (CONSTR | (params.len() as u32) << 8, type_index)
         );
         let base = self.c.g.nodes.len() as u32;
-        for ty in self.decls.types[member.types()].to_vec() {
+        for at in member.types() {
+            let ty = self.decls.types[at];
             let mut vars = Vec::new();
             let (argument, result) = self.c.instance_label(false, ty, member.result, &mut vars);
             let node = self.c.g.nodes[result.0 as usize];
