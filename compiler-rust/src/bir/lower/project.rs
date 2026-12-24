@@ -24,12 +24,10 @@ use crate::js_ir::op::UsedStats;
 use crate::lambda::TagInfo;
 use crate::name::Name;
 
-/// The declaration of an immutable block literal. 20 bytes.
+/// The declaration of an immutable block literal. 16 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Block {
     pub(super) var: VarId,
-    /// Its declaration has the kind `Alias`.
-    pub(super) alias: bool,
     /// Its elements in `Projections::elements`; none for a block whose reads
     /// stay.
     pub(super) first: u32,
@@ -56,8 +54,7 @@ pub(crate) enum Element {
 pub(crate) struct Projected {
     /// Declarations of a block literal, one step each.
     pub projected_blocks: usize,
-    /// Their elements, one step each, and one per node read below an element
-    /// of an alias.
+    /// Their elements, one step each.
     pub projected_elements: usize,
     /// References to their variables, one step each.
     pub projected_sites: usize,
@@ -150,13 +147,12 @@ pub(crate) fn project<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, 
 impl Projections {
     /// What a read of each element of the block `at` becomes, and a variable
     /// for each element that needs one: `<variable>_<field>`
-    /// (`block_substitution_name`). Nothing for a block with one element, for
-    /// an alias of constants all the way down, and for one that went with the
-    /// function or the branch it stood in. Cost: one step per element, that
-    /// of [`deep_constant`] for an alias, and the bytes of the names.
+    /// (`block_substitution_name`). Nothing for a block with one element and
+    /// for one that went with the function or the branch it stood in. Cost: one
+    /// step per element, and the bytes of the names.
     fn classify<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, plan: &mut Plan<B>, at: usize, fresh: &mut Fresh<'_>) {
         self.done.projected_blocks += 1;
-        let Block { var, alias, .. } = self.blocks[at];
+        let Block { var, .. } = self.blocks[at];
         let first = self.elements.len();
         let made = plan.variables;
         let (elements, done) = (&mut self.elements, &mut self.done);
@@ -167,8 +163,7 @@ impl Projections {
                 TagInfo::Record(_) | TagInfo::RecordInlined(_) => tag.logical_field_count(),
                 _ => count as usize,
             };
-            let constant = |at| deep_constant(js, a, js.operand(a, block, at), &mut done.projected_elements);
-            if logical < 2 || (alias && (0..count).all(constant)) {
+            if logical < 2 {
                 return None;
             }
             elements.extend((0..count).map(|at| element(js, a, js.operand(a, block, at), made)));
@@ -478,36 +473,6 @@ fn element<B: Js>(js: &B, a: &Pools, item: B::Ref<'_>, made: u32) -> Element {
     }
 }
 
-/// `is_deep_constant_block_binding_item` of the pass: a constant, or an
-/// optional or an immutable block of them. One step per node of the element
-/// it reads, up to the first that is none. A loop over the options and blocks
-/// that are open, innermost last, each with the operand to read next: no
-/// recursion. The stack is the call's own, and an element that nests more
-/// than eight deep allocates once.
-fn deep_constant<'r, B: Js>(js: &B, a: &'r Pools, item: B::Ref<'r>, steps: &mut usize) -> bool {
-    let mut open: smallvec::SmallVec<[(B::Ref<'r>, u32); 8]> = smallvec::SmallVec::new();
-    let mut next = Some(item);
-    loop {
-        if let Some(item) = next.take() {
-            *steps += 1;
-            match js.kind(a, item) {
-                Kind::Template if js.aux(a, item) == 1 => {}
-                Kind::Number | Kind::Str | Kind::Bool | Kind::Undefined => {}
-                Kind::Optional => open.push((item, 0)),
-                Kind::BlockLit if js.aux(a, item) == 0 => open.push((item, 0)),
-                _ => return false,
-            }
-        }
-        let Some((parent, at)) = open.last_mut() else { return true };
-        if *at < js.arity(a, *parent) {
-            next = Some(js.operand(a, *parent, *at));
-            *at += 1;
-        } else {
-            open.pop();
-        }
-    }
-}
-
 /// The status of the `Declare` or the `Rest` `statement` in the final lists
 /// (`mark_dead_code`, js_pass_flatten_and_mark_dead.ml:34-165): exported, used,
 /// or dead, with an effect or without. The pass counts a use wherever it
@@ -551,7 +516,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Block>(), 20);
+        assert_eq!(std::mem::size_of::<Block>(), 16);
         assert_eq!(std::mem::size_of::<Element>(), 8);
     }
 }

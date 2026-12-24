@@ -8441,9 +8441,11 @@ everywhere, blocks of recursive groups, exported blocks, copies.
   `let f = () => x[0]` then reads the `x_0` of the other copy, which is not in
   scope. The new side copies the literal and keeps the read
   (`a_copy_of_a_function_reads_its_own_blocks`). No source is known that gives it.
-
-**Taken over as it is.** The pass leaves an `Alias` whose elements are constants
-all the way down alone, which OCaml does not (`deep_constant`).
+- An `Alias` whose elements are constants all the way down was left alone, by a
+  rule of our own; OCaml binds the elements of every immutable block of two or
+  more (js_pass_flatten_and_mark_dead.ml:203). A recursive module whose exported
+  fields are constants reaches it. The rule is gone from both backends
+  (`recursive_modules.res`).
 
 #### T4f: the shake
 

@@ -2775,10 +2775,10 @@ fn a_record_element_the_substitution_pass_binds_takes_the_field_name() {
 }
 
 #[test]
-fn a_dead_block_or_an_alias_of_constants_binds_no_element() {
-    // A block that is never read becomes its effect, and an alias of deep
-    // constants keeps its nested block inline: no `t_0` shadows the
-    // global. Bound strictly, the nested block gets `t_0`.
+fn a_dead_block_binds_no_element_and_an_alias_of_constants_does() {
+    // A block that is never read becomes its effect: no `t_0` shadows the
+    // global. One that is read has its nested block in `t_0`, bound as an
+    // alias or strictly (js_pass_flatten_and_mark_dead.ml:203).
     use crate::lambda::TagInfo;
     use crate::lambda::lam_primitive::{Mutable, Primitive};
     use crate::lambda::LamLoc;
@@ -2786,7 +2786,7 @@ fn a_dead_block_or_an_alias_of_constants_binds_no_element() {
         let (one, two) = (a.const_(C::Int { i: 1, comment: None }), a.const_(C::Int { i: 2, comment: None }));
         a.prim_raw(Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &[one, two], LamLoc::NONE)
     };
-    for (kind, read, qualified) in [(LetKind::Strict, false, false), (LetKind::Alias, true, false), (LetKind::Strict, true, true)] {
+    for (kind, read, qualified) in [(LetKind::Strict, false, false), (LetKind::Alias, true, true), (LetKind::Strict, true, true)] {
         let build = |a: &mut LamArena| {
             let element = if read { nested(a) } else { ext_call(a, &[]) };
             let second = a.const_(C::Int { i: 3, comment: None });

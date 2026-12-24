@@ -121,7 +121,7 @@ impl Mapper for Substitute<'_> {
             && let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(value)
         {
             let items = j.expr_vec(items);
-            if should_materialize_block_binding_items(j, decl.property, &items, j.tag(tag)) {
+            if should_materialize_block_binding_items(&items, j.tag(tag)) {
                 let mut rewritten_items = Vec::with_capacity(items.len());
                 let mut bindings = Vec::new();
 
@@ -328,47 +328,17 @@ impl Substitute<'_> {
     }
 }
 
-fn should_materialize_block_binding_items(
-    j: &JsArena,
-    property: LetKind,
-    items: &[Expr],
-    tag_info: &TagInfo,
-) -> bool {
+fn should_materialize_block_binding_items(items: &[Expr], tag_info: &TagInfo) -> bool {
     // OCaml's substitution pass matches every immutable `Caml_block`
     // with at least two elements, including `Blk_poly_var`, before
     // splitting complex payload fields
-    // (`compiler/core/js_pass_flatten_and_mark_dead.ml:174-221`).
+    // (`compiler/core/js_pass_flatten_and_mark_dead.ml:174-221`), an alias
+    // like any other binding.
     let item_count = match tag_info {
         TagInfo::Record(_) | TagInfo::RecordInlined(_) => tag_info.logical_field_count(),
         _ => items.len(),
     };
-    if item_count < 2 {
-        return false;
-    }
-
-    // Checked-in OCaml snapshots keep alias-bound deep constants inline, while
-    // still materializing Strict/StrictOpt bindings and alias blocks with
-    // computed payloads.
-    !(property == LetKind::Alias
-        && items
-            .iter()
-            .all(|item| is_deep_constant_block_binding_item(j, *item)))
-}
-
-fn is_deep_constant_block_binding_item(j: &JsArena, expr: Expr) -> bool {
-    match j.ek(expr) {
-        ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Undefined { .. } => true,
-        ExprKind::OptionalBlock(inner, _) => is_deep_constant_block_binding_item(j, inner),
-        ExprKind::CamlBlock(items, MutableFlag::Immutable, _) => j
-            .exprs(items)
-            .iter()
-            .all(|item| is_deep_constant_block_binding_item(j, *item)),
-        _ => false,
-    }
+    item_count >= 2
 }
 
 fn is_simple_block_binding_item(j: &JsArena, assignable: &HashSet<Ident>, expr: Expr) -> bool {

@@ -439,7 +439,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 && kind != LetKind::Variable as u8
                 && js.value_of(a, statement).is_some_and(|value| js.kind(a, value) == Kind::BlockLit && js.aux(a, value) == 0)
             {
-                self.plan.projections.blocks.push(Block { var, alias: kind == LetKind::Alias as u8, first: 0, len: 0, own: 0 });
+                self.plan.projections.blocks.push(Block { var, first: 0, len: 0, own: 0 });
             }
             if fate == Fate::Hole && valued {
                 js.own(a, statement);
