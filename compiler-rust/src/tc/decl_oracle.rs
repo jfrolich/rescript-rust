@@ -15,7 +15,7 @@ use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
     RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::{IMMEDIATE_TYPE, PLAIN_PARAMS};
+use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
@@ -2422,11 +2422,7 @@ impl NewSide {
                 .map(|&root| node(root))
                 .collect();
             instance.push(node(manifest.body));
-            // `Decls::settle_parameters` binds the declaration's own nodes
-            // after its manifest was captured: the parameters can have a
-            // type where the manifest's have a variable no use can reach.
-            let (instance, roots) = (self.print(&instance, false), self.print(&roots, false));
-            assert!(instance == roots || info.reserved & PLAIN_PARAMS == 0, "{instance:?} {roots:?}");
+            assert_eq!(self.print(&instance, false), self.print(&roots, false));
         }
         for member in &members {
             self.used_member(type_index, row.kind, &roots[..arity], member);
@@ -2556,8 +2552,26 @@ impl NewSide {
         );
         // A universal variable the field does not bind stays one: it left
         // its binder through an argument an abbreviation drops.
-        let mut own = self.print(&own, false);
+        let types = own;
+        let mut own = self.print(&types, false);
         let bound = own.split_off(own.len() - bound);
+        let left = |text: &String| bound.iter().any(|variable| with_variable(text, variable) != *text);
+        if own[..params.len()].iter().any(left) {
+            // So can one the field binds: it stays one in the parameter and
+            // is new in the body, so the two share nothing it is below.
+            for at in 0..params.len() {
+                let [copy, param] = [instance[at], types[at]].map(|ty| self.print(&[ty], false));
+                assert_eq!(copy, param);
+            }
+            let mut body = self.print(&types[params.len()..], false);
+            let bound = body.split_off(1);
+            for variable in &bound {
+                body[0] = with_variable(&body[0], variable);
+            }
+            body.extend(bound.iter().map(|variable| variable.replace('!', "'")));
+            assert_eq!(self.print(&instance[params.len()..], false), body);
+            return;
+        }
         for text in &mut own {
             for variable in &bound {
                 *text = with_variable(text, variable);

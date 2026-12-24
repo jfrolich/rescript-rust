@@ -29920,6 +29920,18 @@ errors of today's checker, which refuses what OCaml accepts.
   deduced from the type parameters". Fixture
   `super_errors/fixtures/variance_not_deduced_own_abbreviation.res`.
 
+- **G-8, open.** A variable of the body that a use in a parameter binds:
+
+  ```rescript
+  type rec t0<'p0> = {q: 'x} constraint 'p0 = t1<'x>
+  and t1<'p0> = int constraint 'p0 = int
+  ```
+
+  OCaml expands `t1<'x>` to compare it with the types of the body, which makes
+  `'x` an `int`, and accepts the group; with `t1<'p0> = string` it refuses it.
+  Today's checker refuses both: "a type variable cannot be deduced". The new
+  checker answers as OCaml (`uses_in_constraints_have_ocamls_answers`).
+
 ### Accepted here and not by OCaml, and the other way round
 
 The new checker's own departures in recursive groups, from the units put to
@@ -29931,6 +29943,7 @@ type i<'a> = 'a
 type m<'a, 'b> = g<('a as 'b)>
 type un<'a, 'b> = ('a as 'b)
 type c<'a> = 'a constraint 'a = int
+type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
 ```
 
 | Program | OCaml | New checker |
@@ -29940,12 +29953,17 @@ type c<'a> = 'a constraint 'a = int
 | `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)` | "contains a cycle" | accepts, `t<int>` is `int` |
 | `type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>` | "contains a cycle" | accepts, `t<int>` is `int` |
 | `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
+| `type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int` | "Constraints are not satisfied" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
+| `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
 | `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+| `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
 | `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
 
-Each of the first six has an expansion that ends, which
-`finite_expansions_ocaml_calls_a_cycle` reads. The seventh has none;
+Each program accepted here has an expansion that ends, which
+`finite_expansions_ocaml_calls_a_cycle` reads for each form that gives a cycle.
+`c<u>` and `c<t>` have none;
 OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
 is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
 the same use in the next declaration, and in the same group when the body is

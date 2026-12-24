@@ -676,12 +676,19 @@ impl Annot<'_> {
 
     /// The arguments of `node` unified with an instance of the parameters of
     /// its type, for `Decls::settle_parameters`; undone, and `false`, when
-    /// they clash. The cost of [`Annot::unify_instances`]. (R5a-8)
+    /// they clash. The cost of [`Annot::fits`]; for arguments that are no
+    /// instance as they stand, of [`Annot::unify_instances`]. (R5a-8)
     pub fn settle(&mut self, node: Node) -> bool {
         let mark = self.st.values.len();
         let first = node.b as usize + 1;
         let arguments = first..first + node.arity() as usize;
         self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
+        let fits = self.fits(node.a, node.arity(), mark as u32);
+        self.st.values.truncate(mark + node.arity() as usize);
+        if fits {
+            self.st.values.truncate(mark);
+            return true;
+        }
         let start = self.st.declared.of[node.a as usize];
         let trace = self.c.trace.len();
         let token = self.c.g.speculate();

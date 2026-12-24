@@ -3285,6 +3285,8 @@ type unused<'a> = Unused
         // by such an expansion (CHECKER_REWRITE 8.6, decisions 100, 109).
         assert_eq!(std::mem::size_of::<OwnMemo>(), 16);
         assert_eq!(std::mem::size_of::<Manifest>(), 24);
+        assert_eq!(std::mem::size_of::<Projected>(), 16);
+        assert_eq!(std::mem::size_of::<Projection>(), 16);
         assert_eq!(std::mem::size_of::<Newtype>(), 8);
         assert_eq!(std::mem::size_of::<SimpleMemo>(), 16);
         assert_eq!(std::mem::size_of::<ChainRow>(), 16);
