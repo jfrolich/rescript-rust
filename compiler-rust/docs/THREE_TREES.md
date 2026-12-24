@@ -110,8 +110,8 @@ allocator.
 
   emits `function f(a, b) { return big(big(b, a), big(a, big(b, big(a, b)))); }`.
   Level L has two uses of `g`. The length of the literal and the comparison
-  are folded by the J constructors (rows J-E2 and J-E4 of BACKEND_LOWERING 6,
-  `build::exp::length` and `fold_int_comparison`; level L has no rule for
+  are folded when the JavaScript is built (row J-E2 of BACKEND_LOWERING 6,
+  `build::exp::length`, and `compile_int_comparison`; level L has no rule for
   `Array.length`), rule 1 of J-S3 keeps one branch, the JavaScript count of
   `g` is one, and the pass inlines it. With `if c { g(b) } else { g(a) }` the
   output keeps `let g = ...` and two `return g(...)`. A decision on level L
@@ -2865,7 +2865,7 @@ interface, revisited".)
 | T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
-| T6g | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
+| T6g (the rules done, see "T6g: the rules on operands"; the nullish test of two targets is open) | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
@@ -3480,14 +3480,15 @@ files and end state fixed here; each gets its skeleton and tests from a
 design turn, T6l first. T6u, T6v and the T4 slices need a design turn
 each.
 
-**T6y: what is known.** Not designed. Measured with today's emitter on the 920
-sources of `tests/tests` and the runtime, one output each with a source map,
-with every refusal counted instead of taken; an output can have several.
+**T6y: what is known.** Not designed. Measured before T6f, with the emitter that
+slice replaced ("the emitter" below), on the 920 sources of `tests/tests` and the
+runtime, one output each with a source map, with every refusal counted instead of
+taken; an output can have several.
 
 | Cause | Nodes | Outputs |
 | --- | ---: | ---: |
 | Located expression without a token of its own | 24,089 | see below |
-| Function written as an expression: today's emitter refuses every one, as its body can be written in another form | 1,967 | 336 |
+| Function written as an expression: the emitter refused every one, as its body can be written in another form | 1,967 | 336 |
 | Located statement without a start token: `throw` 598, expression 34, `switch` 3 | 635 | 111, 12, 3 |
 | Raw JavaScript: the text is put in after the map is made, so what follows on its line and below moves | 239 | 85 |
 | Clauses of a `switch`, which have positions of their own (counted by `switch`) | 219 | 73 |
@@ -3500,9 +3501,9 @@ member 3,128 in 296, computed 281 in 61; object 2,421 in 391; arrow function
 element 92 in 6 and fragment 9 in 4; unary 89 in 24; template 74 in 26, tagged
 14 in 3; conditional 11 in 4; function 7 in 2; sequence 2 in 2. Most begin where
 their first operand does (call, member, binary), which is located itself or not.
-The driver `Walk` refuses the last three causes of the table as today's emitter
-does; the builder has no check of its own for them. T6v's owed item (the brace
-of an object literal, "T4g") is a mapping too.
+Of the last three causes of the table the first two are refused by the walk of
+`emit/build.rs`, as the emitter did; the builder has no check of its own for them.
+T6v's owed item (the brace of an object literal, "T4g") is a mapping too.
 
 #### T6k: the skeleton
 
@@ -8309,7 +8310,7 @@ it marks the declarations nothing uses. The new side of check mode runs no
 | What | Known | Where |
 | --- | --- | --- |
 | A declaration of an immutable block literal that is not dead | when its list closes: the value and the status do not change after that | the seal's walk, `Record::close`: one row (`project::Block`) |
-| Whether a read stands before the declaration | when the group is lowered: only a recursive group has such a read | `rec.rs`: one row per block of a group (`scope::Recursive`) |
+| Whether a read stands before the declaration | when the group is lowered: only a recursive group has such a read | `rec.rs`: one row per member of a group that is no function (`scope::Recursive`); the member of a recursive module is its declarations and then its block |
 | What each element is | after the splice and the rests: a parameter becomes a variable or a constant, `s.a` the variable of a field | `project::project`, over the rows |
 | The reads | when they are built: a read is a site of the variable | the chain of sites, no node looked for |
 | Where the declarations of the elements go | when the list of the block is final | the replay, where it opens the list (`splice::open_list`) |
@@ -8446,8 +8447,8 @@ all the way down alone, which OCaml does not (`deep_constant`).
 
 #### T6c: the shaped literals
 
-Status: built, for tests only: `emit/builder_shape.rs` and
-`emit/builder_shape_tests.rs`. `emit/build.rs` calls it (T6f).
+Status: built: `emit/builder_shape.rs` and `emit/builder_shape_tests.rs`.
+`emit/build.rs` calls it (T6f); what only the lowering will call says so (T6v).
 
 **The functions.** All are of `Builder`; each writes one node and one row
 and counts one step, and a list constructor one more per operand since the
@@ -8549,14 +8550,7 @@ printer. The one program tried has its comma moved out before (`g(),
 `record_rest`, `template`, `json`. What the naming pass reads is still in
 `walk.rs` ("The opt-in printer on the builder").
 
-**Taking a literal apart (T6g).** `Js::unpack_rev` moves the operands out
-of the arena vector of the node, last first: the elements as they are
-(`element.argument` of a spread is the `Spread` node), the values of the
-properties between `leading` and `trailing`, a new `undefined` for each
-entry of the run of `omitted`. The keys stay in the pool the payload names
-(for a block, `Shape::info`). `Js::take_operands` is the same with the
-node kept, and `Js::refill` is the constructor again with that id.
-`operand` reads each of these places, for every form, in the tests.
+**Taking a literal apart:** "T6g: the rules on operands".
 
 **Found for later slices.**
 
@@ -8573,14 +8567,49 @@ node kept, and `Js::refill` is the constructor again with that id.
   `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
 - *T6f (done).* A `Spread` that is no element or argument has no form, and
   the lowering makes none: every constructor asserts it.
-- *T6g.* The row of a string literal has no id of its text
-  (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
-  J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
+- *T6g (done).* The row of a string literal holds the id of its text.
 - *T6v.* `Js::operand` is specified as O(1) (`bir/lower/js.rs`); for a
   block with fields left out the builder's is O(log of those): the doc
   comment of the interface says so, or the callers that read every operand
   walk the block once. `Js` returns `E` and not `Result`: the implementation keeps the
   first `Unsupported` and gives the unit up at its end.
+
+#### T6g: the rules on operands
+
+`emit/rules_e.rs`: J-E1 to J-E4 and J-E8 over handles, `equal`, and a node taken
+apart. The rules in use were compared with OCaml's arm by arm first; what
+differed was in `===` and in what `bin` folds, and is mended in the rules in use.
+
+1. *A rule reads the rows of the operands where those are*, not a flag above
+   them: `x.length >= 0` asks the row of `x`. What it drops it releases, and the
+   lowering is told each reference (`Ground::released`).
+2. *`Ground` is what a rule asks of the pools*: the text of an id, an id for a
+   text, whether two variables are one (`j_origin`), whether two tags are equal.
+   Five questions, so that `emit/` does not name `Bir`.
+3. *J-E8 turns a comparison and a junction where they are.* They keep their id
+   and their location, as OCaml's `{e with ...}` does; a literal gets a new node
+   without one. The flags of a junction are computed again from its operands: a
+   `||` over two `===` may print as one nullish test, the `&&` it was may not.
+4. *Whether a junction can be negated is a walk of its own*, before anything is
+   turned: a part that cannot leaves the whole as it was. A flag for it in the
+   row would be wrong after a substitution.
+5. *J-E1 keeps an operand that waits on the operand stack*, so a chain needs no
+   stack of its own.
+6. *`equal` is partial, as OCaml's `eq_expression`*: a float, a string append and
+   a function are unequal to themselves. The tag information of a block is
+   compared, and what the block leaves out.
+7. *`unpack_rev` gives back what the constructor was given*: the `undefined` of
+   an optional field and the unit value of a call are made again, the tag of a
+   variant is left behind. `take_operands` leaves an empty node with the id and
+   the row; the way back (`Js::refill`) is the constructor of that kind. A
+   function literal and a JSX element are not taken apart: no caller does.
+
+*Open.* The seal's test of `x === null || y === undefined` needs another
+equality than `equal`. OCaml's is structural (`js_dump.ml:819`, `e1 = e2`): a
+function without parameters is equal to its like, one with parameters is not,
+because its identifiers differ, and with a source map two located nodes are not
+equal, so `r.b === null || r.b === undefined` stays two tests. The printer in use
+compares texts.
 
 #### T6: forms where OCaml's program does not run
 
@@ -8714,10 +8743,21 @@ compiler from the source shown; `ext` and `later` are externals.
 9. *A point or an exponent behind the prefix `0b` or `0o`* (T6f). The parser
    lets it through, in a constant and in `@as`. OCaml drops the `0` in front and
    writes a name with a point, `b1.5`; behind a minus it keeps the spelling,
-   `-0b1.5`. Neither parses. Every printer and both lowerings write OCaml's text:
+   `-0b1.5`. Neither parses. Every printer and both lowerings write that text:
    the source has no meaning another text could keep, and refusing it is for the
    parser, whose errors are OCaml's
-   (`a_float_behind_a_radix_prefix_is_ocaml_s_text`).
+   (`a_float_behind_a_radix_prefix_is_ocaml_s_text`). Two things differ:
+
+   - *Parentheses.* OCaml and the legacy printer write `(-0b1.5) ** x` and
+     `(b1.5).toString()`. The text is an identifier to `oxc_codegen`, which
+     writes `-0b1.5 ** x` and `b1.5.toString()`. None of the four parses.
+   - *A comparison of constants and a pattern.* For `0b1.5 < 2.0` and for
+     `| 0b1.5 => 1 | 2.5 => 2` OCaml writes nothing: it stops with
+     `Failure("float_of_string")`. The Rust compiler compiles both, and may drop
+     a case: `| -0b1.5 => 1 | 0o1.5 => 2 | _ => 3` is
+     `if (x !== o1.5) return 3; else return 1;`. The type checker and the
+     lowering did so before T6f. It ends when the parser refuses the constant,
+     which no slice has.
 
    ```rescript
    type t = | @as(0b1.5) A(int) | B(int)
@@ -8927,6 +8967,8 @@ not proved.
 | nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
+| statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
+| non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 
@@ -8947,14 +8989,13 @@ too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
   prints as `delete(x)`, which `reformat` writes `delete x`: the seal writes the
   operator. The flat sequence is the seal's too (finding 5). A function under an identity
   `Some` that is an arrow's body gets its parentheses from `write_arrow`.
-- *T6g.* A string literal's payload is the id of its text.
 - *T6v.* `for_range` takes a variable for the bound, always; the replay names
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
   `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.
   `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
   `locate_statement` take one and refuse what has no token. `Js::raw` makes a
   variable for the piece (`new_var_id`), which the replay does not name; a
-  variable that is printed without a name fails a debug assertion of `print`.
+  variable that is printed without a name fails an assertion of `print`.
 
 #### T6e: the print forms
 
@@ -9132,7 +9173,7 @@ block at the top (1262) and `while (1)` (1299).
 - *T6y.* The span of a node that is omitted, of a declaration that prints as its
   value and of a function that prints as its callee is what `seal` refuses.
 - *T6s.* `walk::{prints_declaration, eta_target, function_form,
-  function_body, omitted_expression, else_omitted, else_if}` have no reader
+  omitted_expression, else_omitted, else_if}` have no reader
   after T6f but the naming pass.
 
 #### The opt-in printer on the builder

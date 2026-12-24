@@ -113,7 +113,7 @@ fn is_first_target(indent: u32, level: u8) -> bool {
 }
 
 /// The two operands of a binary or logical expression. O(1).
-fn sides<'s, 'a>(expr: &'s mut Expression<'a>) -> (&'s mut Expression<'a>, &'s mut Expression<'a>) {
+pub(super) fn sides<'s, 'a>(expr: &'s mut Expression<'a>) -> (&'s mut Expression<'a>, &'s mut Expression<'a>) {
     match expr {
         Expression::LogicalExpression(node) => {
             let node = &mut **node;

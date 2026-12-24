@@ -494,7 +494,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, plan.target.unwrap())),
-            Cont::Effect(Tail::No) => Some(self.js.undefined(&mut self.arena, false)),
             _ => None,
         };
         Probed::Out(Out {

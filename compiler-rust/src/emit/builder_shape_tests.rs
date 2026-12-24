@@ -613,6 +613,7 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
         let operand = js.operand(a, node, index as u32);
         match b.operand(expr, index) {
             Operand::Node(expr) => same_rows(b, expr, a, operand, t),
+            Operand::Written(_) => unreachable!("no assignment is described"),
             Operand::Undefined { unit } => {
                 assert_eq!(
                     js.kind(a, operand),

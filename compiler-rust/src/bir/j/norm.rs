@@ -130,30 +130,19 @@ pub fn je3_is_null_or_undefined(b: &mut Bir, target: NodeId) -> NodeId {
     }
 }
 
-fn strict_equality(b: &Bir, mut l: NodeId, mut r: NodeId) -> Option<bool> {
-    while let (View::JOptional { value: x }, View::JOptional { value: y }) = (b.view(l), b.view(r))
-    {
-        l = x;
-        r = y;
-    }
-    if let (Some(x), Some(y)) = (p::int_of(b, l), p::int_of(b, r)) {
-        return Some(x == y);
-    }
-    if let (Some(x), Some(y)) = (p::string_of(b, l), p::string_of(b, r)) {
-        return Some(x == y);
+/// J-E4, `===` (js_exp_make.ml:764-783 `triple_equal`). Two options are
+/// compared by what is in them. One step per pair of options.
+fn triple_equal(b: &mut Bir, mut l: NodeId, mut r: NodeId) -> NodeId {
+    while let (View::JOptional { value: x }, View::JOptional { value: y }) = (b.view(l), b.view(r)) {
+        p::retain(b, &[l, r], &[x, y]);
+        (l, r) = (x, y);
     }
     let nullish = |n| matches!(b.view(n), View::JNull | View::JUndefined);
-    if nullish(l) && nullish(r) {
-        return Some(matches!(b.view(l), View::JNull) == matches!(b.view(r), View::JNull));
-    }
-    for (x, y) in [(l, r), (r, l)] {
-        if p::undefined(b, x) && matches!(b.view(y), View::JOptional { .. }) && p::pure(b, y) {
-            return Some(false);
-        }
-        if nullish(x)
-            && p::pure(b, y)
+    // What is neither `null` nor `undefined`, and has no effect.
+    let present = |n| {
+        p::pure(b, n)
             && matches!(
-                b.view(y),
+                b.view(n),
                 View::JBool
                     | View::JNumber { .. }
                     | View::JTypeof { .. }
@@ -161,14 +150,30 @@ fn strict_equality(b: &Bir, mut l: NodeId, mut r: NodeId) -> Option<bool> {
                     | View::JArray { .. }
                     | View::JBlockLit { .. }
             )
-        {
-            return Some(false);
+    };
+    let some = |n| p::pure(b, n) && matches!(b.view(n), View::JOptional { .. });
+    let folded = if nullish(l) && nullish(r) {
+        Some(p::undefined(b, l) == p::undefined(b, r))
+    } else if nullish(l) && present(r)
+        || nullish(r) && present(l)
+        || p::undefined(b, l) && some(r)
+        || p::undefined(b, r) && some(l)
+    {
+        Some(false)
+    } else {
+        p::int_of(b, l).zip(p::int_of(b, r)).map(|(l, r)| l == r)
+    };
+    match folded {
+        Some(value) => {
+            p::retain(b, &[l, r], &[]);
+            p::boolean(b, value)
         }
+        None => p::bin(b, BinOp::EqEqEq, l, r),
     }
-    None
 }
 
-/// J-E4, B:491 bin; helpers B:765, B:685, B:659, B:704, in that order.
+/// J-E4, B:491 bin (js_exp_make.ml:785-793), and the literal behind `+` of
+/// `float_add` (:1601).
 pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
     if op == BinOp::Plus {
         if let Some(n) = p::int_of(b, right).filter(|n| *n < 0) {
@@ -192,26 +197,8 @@ pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
             }
         }
     }
-    if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-        let folded = match op {
-            BinOp::Lt => Some(l < r),
-            BinOp::Le => Some(l <= r),
-            BinOp::Gt => Some(l > r),
-            BinOp::Ge => Some(l >= r),
-            _ => None,
-        };
-        if let Some(value) = folded {
-            p::retain(b, &[left, right], &[]);
-            return p::boolean(b, value);
-        }
-    }
-    if op == BinOp::EqEqEq {
-        if let Some(value) = strict_equality(b, left, right) {
-            p::retain(b, &[left, right], &[]);
-            return p::boolean(b, value);
-        }
-    }
     match op {
+        BinOp::EqEqEq => triple_equal(b, left, right),
         BinOp::And => je5_js_and(b, left, right),
         BinOp::Or => je6_js_or(b, left, right),
         _ => p::bin(b, op, left, right),
@@ -574,7 +561,11 @@ pub fn js4_normalize(b: &mut Bir, statement: NodeId) -> NodeId {
     let View::SBlock { statements } = b.view(action) else {
         panic!("switch body must be a statement list");
     };
-    let statements = statements.to_vec();
+    let mut statements = statements.to_vec();
+    // The `break` that leaves the switch goes with it.
+    if statements.last().is_some_and(|last| matches!(b.view(*last), View::SBreak { label: None })) {
+        statements.pop();
+    }
     let comment = b.cold(statement).and_then(|c| c.comment);
     p::retain(b, &[statement], &statements);
     let statements = js5_unnest_block(b, statements);
@@ -610,62 +601,11 @@ fn single_value(b: &Bir, statements: &[NodeId], return_: bool) -> Option<NodeId>
         _ => None,
     }
 }
-fn same_assignment_target(b: &mut Bir, left: NodeId, right: NodeId) -> bool {
-    if matches!(b.view(left), View::Var { .. }) { return p::same_var(b, left, right); }
-    let mut work = std::mem::take(&mut b.j_equal_work);
-    let result = same_assignment_target_with_work(b, left, right, &mut work);
-    work.clear();
-    b.j_equal_work = work;
-    result
-}
-
-fn same_assignment_target_with_work(b: &Bir, left: NodeId, right: NodeId, work: &mut Vec<(NodeId, NodeId)>) -> bool {
-    work.clear();
-    work.push((left, right));
-    while let Some((l, r)) = work.pop() {
-        match (b.view(l), b.view(r)) {
-            (View::Var { .. }, View::Var { .. }) if p::same_var(b, l, r) => {}
-            (
-                View::JQualified {
-                    module: l,
-                    member: lm,
-                },
-                View::JQualified {
-                    module: r,
-                    member: rm,
-                },
-            ) if b.pools.j_modules[l.index()] == b.pools.j_modules[r.index()] && lm == rm => {}
-            (
-                View::JDot {
-                    object: l1,
-                    property: lp,
-                    position: li,
-                },
-                View::JDot {
-                    object: r1,
-                    property: rp,
-                    position: ri,
-                },
-            ) if b.node(l).aux() == 0 && b.node(r).aux() == 0 && lp == rp && li == ri => {
-                work.push((l1, r1))
-            }
-            (
-                View::JIndex {
-                    object: l,
-                    index: li,
-                },
-                View::JIndex {
-                    object: r,
-                    index: ri,
-                },
-            ) => {
-                work.push((li, ri));
-                work.push((l, r));
-            }
-            _ => return false,
-        }
-    }
-    true
+/// Whether both assignments write one local variable. An assignment to a
+/// field or to an array item stays in its branch, as in OCaml
+/// (compiler/core/js_stmt_make.ml:277-306). Cost: two node reads.
+fn same_assigned_variable(b: &Bir, left: NodeId, right: NodeId) -> bool {
+    matches!(b.view(left), View::Var { .. }) && p::same_var(b, left, right)
 }
 /// O(compared statements and their paired nodes), borrowing retained equality scratch.
 fn equal_statements(b: &mut Bir, left: crate::bir::ListId, right: crate::bir::ListId) -> bool {
@@ -896,7 +836,7 @@ pub fn js3_simplify_if(
             if let (Some((yl, yr)), Some((nl, nr))) =
                 (p::binary(b, y, BinOp::Eq), p::binary(b, n, BinOp::Eq))
             {
-                if same_assignment_target(b, yl, nl) {
+                if same_assigned_variable(b, yl, nl) {
                     retain_list(b, yes, &[yl, yr]);
                     retain_list(b, no, &[nr]);
                     let value = je7_cond(b, test, yr, nr);

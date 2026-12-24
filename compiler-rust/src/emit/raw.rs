@@ -165,7 +165,7 @@ impl RawClass {
             // Legacy drops the literal and may keep only one leading comment.
             // Keeping the entire payload would violate that rule.
             (RawClass::Literal, RawContext::Statement) => {
-                return Err(Unsupported("raw literal expression statement elision"));
+                unreachable!("`Builder::piece` writes the comment of a literal used as a statement")
             }
             (RawClass::Grouped, _) => true,
             (RawClass::Literal | RawClass::Plain, _) => false,

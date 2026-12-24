@@ -3,7 +3,7 @@
 //! Port of `js_of_lam_variant.ml` + variant/switch compilation logic.
 //! Extracted from `lam_compile.rs` for organization.
 
-use super::js_exp_make::{ocaml_typeof_expr, raw_typeof_comparison};
+use super::js_exp_make::ocaml_typeof_expr;
 use super::lam_coercion::push_s_if_empty;
 use super::lam_compile::{
     BlockOutput, Compiled, LambdaCompiler, OutputFinished, StrSw, Sw, TailLoopState,
@@ -277,7 +277,10 @@ impl LambdaCompiler {
             let undef = JE::undefined(false, j);
             JE::bin(BinOp::EqEqEq, expr, undef, j)
         };
-        let not_object = |j: &mut JsArena| raw_typeof_comparison(expr, BinOp::NotEqEq, "object", j);
+        let not_object = |j: &mut JsArena| {
+            let (typeof_, object) = (ocaml_typeof_expr(expr, j), JE::string("object", j));
+            JE::bin(BinOp::NotEqEq, typeof_, object, j)
+        };
         match (has_null, has_undefined, has_other) {
             (true, false, false) => is_null(&mut self.j),
             (true, true, false) => {
@@ -300,19 +303,16 @@ impl LambdaCompiler {
         scrut: Expr,
         block_type: &crate::types::VariantBlockType,
     ) -> Expr {
-        raw_typeof_comparison(
-            scrut,
-            BinOp::EqEqEq,
-            block_type.typeof_name().expect("typeof test kind"),
-            &mut self.j,
-        )
+        let name = JE::string(block_type.typeof_name().expect("typeof test kind"), &mut self.j);
+        let typeof_ = ocaml_typeof_expr(scrut, &mut self.j);
+        JE::string_equal(typeof_, name, &mut self.j)
     }
 
     fn untagged_test_expr(&mut self, plan: &Plan<Lam>, scrut: Expr, test: TestId) -> Expr {
         match plan.test(test) {
             UntaggedTest::Equals(literal) => {
                 let value = self.switch_case_expr(&Self::literal_tag_value(literal));
-                JE::bin(BinOp::EqEqEq, scrut, value, &mut self.j)
+                JE::string_equal(scrut, value, &mut self.j)
             }
             UntaggedTest::Typeof(kind) => self.untagged_typeof_expr(scrut, kind),
             UntaggedTest::Instance(instance) => self.is_instance_of(instance, scrut),
@@ -1047,7 +1047,7 @@ impl LambdaCompiler {
     }
 
     fn switch_case_test(&mut self, test: Expr, tag: &SwitchCaseTag) -> Expr {
-        JE::bin(BinOp::EqEqEq, test, self.switch_case_expr(tag), &mut self.j)
+        JE::string_equal(test, self.switch_case_expr(tag), &mut self.j)
     }
 
     pub(crate) fn compile_small_string_switch_assignment(
