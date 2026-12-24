@@ -260,9 +260,6 @@ impl Importer {
             }
             L::LetRec { ids, values, .. } => {
                 let span = self.span(a.ident_run(ids, a.list_len(values)))?;
-                if span.is_empty() {
-                    return Err(Unsupported("empty recursive binding group"));
-                }
                 View::LetRec {
                     first: VarId(span.start),
                     values: &c[..c.len() - 1],
