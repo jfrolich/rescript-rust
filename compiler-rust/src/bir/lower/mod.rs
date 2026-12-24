@@ -773,7 +773,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             value
         }
     }
-    /// [`Self::probe_leaf`] of [`Self::plain_value`]; their cost.
+    /// [`Self::probe_leaf`] of [`Self::plain_value`]. Cost: O(1), plus one
+    /// step per node released where only the effect counts.
     fn probe_plain(&mut self, cx: Cx, value: B::E) -> Probed<B> {
         let value = self.plain_value(cx, value);
         self.probe_leaf(cx, value)
