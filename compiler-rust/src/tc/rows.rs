@@ -4945,9 +4945,9 @@ impl Checker {
     }
 
     /// `instance_constructor cstr` without `in_pattern`
-    /// (compiler/ml/ctype.ml:951-985): the instance of a constructor's
+    /// (compiler/ml/ctype.ml:951-980): the instance of a constructor's
     /// result, returned, and those of its arguments, pushed on `copies` in
-    /// order, all made in ONE copy session, the result first (980-981).
+    /// order, all made in ONE copy session, the result first (978-979).
     /// An argument is no polymorphic type: the grammar has no binder there.
     ///
     /// Cost: one copy of the constructor's own types, whatever the number

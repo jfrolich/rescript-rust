@@ -13249,7 +13249,7 @@ mark), `Decls::duplicates` (warning 30, a table of its own for
 constructors) and the type of the declaration each member's row names
 (`MemberRow::result`, decision 32). A use of a constructor is
 `Checker::instance_constructor(arguments, result, copies)`: the result and
-every argument in one copy session, as OCaml does (ctype.ml:980-981).
+every argument in one copy session, as OCaml does (ctype.ml:978-979).
 
 38. **The order inside a variant is OCaml's.** Every name first
     (typedecl.ml:484-490): `Duplicate_constructor` is raised before any
