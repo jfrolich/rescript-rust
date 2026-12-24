@@ -149,3 +149,14 @@ let deadRead = (a: array<string>) => {
   }
   r + 1
 }
+
+// Neither does a function that its only call takes.
+type command = Start(int) | Stop
+let takenFunction = v =>
+  switch v {
+  | Start(n) => n
+  | Stop => {
+      let rec go = i => i > 4 ? i : go(i + roll())
+      go(roll())
+    }
+  }

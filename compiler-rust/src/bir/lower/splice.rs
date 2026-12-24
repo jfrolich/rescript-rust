@@ -54,8 +54,9 @@ struct Declaration {
 enum Fate {
     /// It stays.
     Live,
-    /// Dead with an effect: its value as a statement
-    /// (`DeadNonPure`, js_pass_tailcall_inline.ml:190-192).
+    /// Dead with an effect: its value as a new statement, without the
+    /// location of the declaration and without a trivial side of a sequence
+    /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192).
     Effect,
     /// Dead: an empty block. The printer writes nothing for it, but a
     /// function body that holds one keeps its braces
@@ -905,7 +906,10 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
             }
             js.own(a, &mut statement);
             if fate == Fate::Effect {
-                out.push(js.declaration_value(a, statement));
+                let value = js.take_initialiser(a, &mut statement).expect("a value with an effect");
+                js.release_stmt(a, statement);
+                let value = seal::strip(js, a, value);
+                out.push(js.exp(a, value));
                 continue;
             }
             if callee != NONE {

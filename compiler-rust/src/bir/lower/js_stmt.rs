@@ -654,12 +654,6 @@ pub trait JsStmt: Js {
     /// step. Panics on any other statement. (THREE_TREES 11.4, "T4g: the
     /// splice": `splice.rs`, a dead declaration.)
     fn take_initialiser(&mut self, a: &mut Pools, s: &mut Self::S) -> Option<Self::E>;
-    /// The `Declare` `s`, the caller's own, as the expression statement of
-    /// its value, with its location and comment; its variable is bound
-    /// nowhere. The value is not rewritten (not J-S1). One step. Panics on a
-    /// declaration without a value and on any other statement. (`splice.rs`,
-    /// a dead declaration with an effect.)
-    fn declaration_value(&mut self, a: &mut Pools, s: Self::S) -> Self::S;
     /// The statements of the function literal of `header` as a list in
     /// flight whose statements are the caller's own. The literal stays where
     /// it is, an empty function without parameters and with another header,

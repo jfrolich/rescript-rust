@@ -63,8 +63,9 @@ pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, 
 }
 
 /// Put an empty block in the place of every declaration the pass marked dead
-/// and left in the tree: it prints as the declaration does, an empty line,
-/// and what stood in it reserves no name. The pass that follows removes both.
+/// and left in the tree, which it does in the arguments of a call it inlines:
+/// it does not map those. The block prints as the declaration does, an empty
+/// line, and what stood in it reserves no name. The pass that follows removes both.
 /// For check mode, which compares the texts between the two passes; the
 /// default build never calls it. One walk of the program.
 pub(crate) fn empty_dead_declarations(program: &mut Program) {
@@ -221,6 +222,8 @@ struct TailcallInlineState<'a> {
     tail_callees: HashSet<Ident>,
     statuses: HashMap<Ident, UsedStats>,
     active_decls: Vec<Ident>,
+    /// How many declared functions were inlined.
+    inlined: usize,
 }
 
 /// An inlineable function: handles to its parameters and body, shared with
@@ -286,6 +289,7 @@ impl<'a> TailcallInlineState<'a> {
             tail_callees,
             statuses,
             active_decls: Vec::new(),
+            inlined: 0,
         }
     }
 
@@ -380,6 +384,7 @@ impl<'a> TailcallInlineState<'a> {
         self.inline_decls.remove(ident);
 
         self.statuses.insert(*ident, UsedStats::DeadPure);
+        self.inlined += 1;
         Some(self.inline_function_call(j, decl, args))
     }
 
@@ -409,6 +414,8 @@ impl Mapper for TailcallInlineState<'_> {
 
     fn block_items(&mut self, j: &mut JsArena, block: &[Stmt]) -> Vec<Stmt> {
         let len = block.len();
+        let inlined = self.inlined;
+        let mut own = len;
         let mut transformed = Vec::with_capacity(len);
         for (index, stmt) in block.iter().enumerate() {
             // OCaml recurses as `x :: xs -> self.statement x :: self.block xs`
@@ -419,10 +426,24 @@ impl Mapper for TailcallInlineState<'_> {
             if index + 1 == len
                 && let Some(inlined) = self.try_inline_single_return_statement(j, *stmt)
             {
+                own = index;
                 transformed.extend(inlined);
                 continue;
             }
             transformed.push(self.transform_statement(j, *stmt));
+        }
+        // OCaml rewrites a list from its end, so the call that takes a function
+        // has marked it when its declaration is reached: an empty block, as in
+        // `transform_statement`. One step per statement of a list that holds
+        // such a call; the statements of the function had theirs.
+        if self.inlined != inlined {
+            for statement in &mut transformed[..own] {
+                if let StmtKind::Variable(v) = j.sk(*statement)
+                    && self.statuses.get(&j.var(v).ident) == Some(&UsedStats::DeadPure)
+                {
+                    *statement = S::block(&[], j);
+                }
+            }
         }
         transformed
     }

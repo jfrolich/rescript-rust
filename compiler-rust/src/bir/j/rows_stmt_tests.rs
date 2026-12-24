@@ -2392,24 +2392,6 @@ mod splice {
         assert_eq!(left.b.node(ours.0).flags(), right.b.node(theirs.0).flags());
     }
 
-    /// `x;` with the declaration's location, as `JsStmt::exp` and
-    /// `JsStmt::locate_stmt` make it; the variable can be declared again.
-    #[test]
-    fn a_declaration_becomes_its_value() {
-        let mut u = unit();
-        let mut r = Rows::default();
-        let mut ours = declaration(&mut r, &mut u, true);
-        let loc = crate::lambda::LamLocTable::located(Default::default()).intern(crate::location::Location::new(Default::default(), 1, 8));
-        r.locate_stmt(&mut u.b, &mut ours, loc);
-        let value = r.value_of(&u.b, &ours).map(|value| r.id(&u.b, value));
-        let steps = r.steps();
-        let statement = r.declaration_value(&mut u.b, ours);
-        assert_eq!(r.steps(), steps + 1);
-        assert_eq!(read(&r, &u.b, &statement), (statement.0.0, Kind::Exp, None, value));
-        assert!(r.stmt_located(&u.b, &statement));
-        declaration(&mut r, &mut u, false);
-    }
-
     /// `(p, q) => { x; ...; x; }` as the value of a declaration.
     fn literal(r: &mut Rows, u: &mut Unit, width: u32) -> (S, FuncId, [VarId; 2]) {
         let p = u.b.new_var_id(Name::new("p"), 20);

@@ -61,7 +61,6 @@
 //! | `substitute` | T6x-e | a walk of the statement's subtree on `Rows::work`: a `Var` of exactly `var` is `Bir::replace`d by what `make` gives and not entered, any other node has its children pushed; it stops at `uses` replacements; one step per node popped |
 //! | `alias_at` | T6x-e | the `var` of the `Var` that is the `value` of the `SDecl` `id`; `None` otherwise |
 //! | `take_initialiser` | T4g | the `value` of the `SDecl`, `Bir::detach`ed, and the row written again without one |
-//! | `declaration_value` | T4g | the value detached, the `SDecl` released, `SExp` of it with `plain::copy_cold` |
 //! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
 //! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
 //! | `replace_members` | T4d | a walk on `Rows::work` of the children of the statement that are no statements, the last pushed first: a `JDot` of a `Var` that `read` answers is `Bir::replace_local`d by a new `Var` with the site row of the old one, a `JFun` is not entered |
@@ -586,15 +585,6 @@ impl JsStmt for Rows {
         a.detach(value);
         a.without_initialiser(s.0, var);
         Some(E(value))
-    }
-    fn declaration_value(&mut self, a: &mut Pools, s: S) -> S {
-        let View::SDecl { value: Some(value), .. } = a.view(s.0) else { panic!("not a declaration with a value") };
-        self.steps += 1;
-        a.detach(value);
-        let statement = a.new_node(View::SExp { value }, 0);
-        plain::copy_cold(a, s.0, statement);
-        a.release(s.0);
-        S(statement)
     }
     fn take_function(&mut self, a: &mut Pools, header: FuncId) -> ListId {
         let block = Self::literal_block(a, header);
