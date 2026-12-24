@@ -218,7 +218,7 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// an effect. A simplified program has unreached bindings only in recursive
 /// groups, and where only they, an alias or a pure statement name them.
 ///
-/// Cost: two steps per toplevel binding, one step per export, and the empty
+/// Cost: three steps per toplevel binding, one step per export, and the empty
 /// table: one entry per stamp between the lowest and the highest of the
 /// functions, aliases and `StrictOpt` bindings. A module that exports all of
 /// these is done then, no value read. Another one reads the values reached, one
@@ -227,25 +227,17 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// use of the last one, one with an unreached binding reads all.
 fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Unnamed {
     let mut unnamed = Unnamed::between(a, groups);
-    if unnamed.values.is_empty() {
+    if unnamed.entries.is_empty() {
         return unnamed;
     }
-    let mut work = Vec::with_capacity(groups.len());
     for group in groups {
-        if let Group::Nop(first) = *group {
-            if !no_side_effects(a, first) {
-                work.push(first);
-            }
-            continue;
-        }
         group.bindings(a, |id, value, droppable| {
             if droppable {
                 unnamed.add(id, value);
-            } else {
-                work.push(value);
             }
         });
     }
+    let mut work = Vec::with_capacity(groups.len());
     // The exports before any value: most bindings are exported. A term that is
     // no program can end in a variable in place of the block.
     let mut export = |export| match a.node(export) {
@@ -255,6 +247,21 @@ fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Un
     match a.node(last) {
         Node::Var(_) => export(last),
         _ => a.iter_children(last, export),
+    }
+    if unnamed.left == 0 {
+        return unnamed;
+    }
+    for group in groups {
+        if let Group::Nop(first) = *group
+            && !no_side_effects(a, first)
+        {
+            work.push(first);
+        }
+        group.bindings(a, |_, value, droppable| {
+            if !droppable {
+                work.push(value);
+            }
+        });
     }
     while unnamed.left != 0 {
         let Some(lam) = work.pop() else { break };
@@ -272,30 +279,33 @@ fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Un
 struct Unnamed {
     /// The stamp of the first entry.
     low: i32,
-    values: Vec<Option<Lam>>,
-    /// The entries that hold a value.
+    /// By stamp the position in `values` and one more, or 0: all zeros at
+    /// first, which an allocation gives without a write per entry.
+    entries: Vec<u32>,
+    values: Vec<Lam>,
+    /// The entries that are not 0.
     left: usize,
 }
 
 impl Unnamed {
     /// The empty table for the droppable bindings of `groups`. One step per
-    /// binding, one per entry.
+    /// binding, and one table of zeros.
     fn between(a: &LamArena, groups: &[Group]) -> Self {
-        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        let (mut low, mut high, mut count) = (i32::MAX, i32::MIN, 0);
         for group in groups {
             group.bindings(a, |id, _, droppable| {
                 if droppable {
                     low = low.min(id.stamp());
                     high = high.max(id.stamp());
+                    count += 1;
                 }
             });
         }
-        let entries = if low > high { 0 } else { high.abs_diff(low) as usize + 1 };
-        Self { low, values: vec![None; entries], left: 0 }
+        let entries = if count == 0 { 0 } else { high.abs_diff(low) as usize + 1 };
+        Self { low, entries: vec![0; entries], values: Vec::with_capacity(count), left: 0 }
     }
 
-    /// The entry of `id`, which another variable of the program can be outside
-    /// of. O(1).
+    /// The entry of `id`; past the end for a variable outside the range. O(1).
     #[inline]
     fn at(&self, id: Ident) -> usize {
         id.stamp().wrapping_sub(self.low) as u32 as usize
@@ -305,21 +315,23 @@ impl Unnamed {
     #[inline]
     fn add(&mut self, id: Ident, value: Lam) {
         let at = self.at(id);
-        self.left += usize::from(self.values[at].replace(value).is_none());
+        self.values.push(value);
+        self.left += usize::from(self.entries[at] == 0);
+        self.entries[at] = self.values.len() as u32;
     }
 
     /// The value of `id` when this is the first time it is named. O(1).
     #[inline]
     fn take(&mut self, id: Ident) -> Option<Lam> {
         let at = self.at(id);
-        let value = self.values.get_mut(at)?.take();
-        self.left -= usize::from(value.is_some());
-        value
+        let position = std::mem::take(self.entries.get_mut(at)?).checked_sub(1)?;
+        self.left -= 1;
+        Some(self.values[position as usize])
     }
 
     /// O(1).
     fn holds(&self, id: Ident) -> bool {
-        self.values.get(self.at(id)).is_some_and(Option::is_some)
+        self.entries.get(self.at(id)).is_some_and(|entry| *entry != 0)
     }
 }
 

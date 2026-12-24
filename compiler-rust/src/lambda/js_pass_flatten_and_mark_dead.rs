@@ -188,10 +188,12 @@ impl Mapper for Substitute<'_> {
 
     fn expression(&mut self, j: &mut JsArena, expr: Expr) -> Expr {
         let kind = j.ek(expr);
+        if let ExprKind::ArrayIndex(..) | ExprKind::StaticIndex(..) = kind
+            && let Some(item) = self.try_substitute_caml_block_projection(j, kind)
+        {
+            return item;
+        }
         match kind {
-            ExprKind::ArrayIndex(..) | ExprKind::StaticIndex(..) => self
-                .try_substitute_caml_block_projection(j, kind)
-                .unwrap_or_else(|| map_expression_children(self, j, expr)),
             ExprKind::Bin(BinOp::Eq, target, value) => {
                 let target = self.assignment_target(j, target);
                 let value = self.expression(j, value);
