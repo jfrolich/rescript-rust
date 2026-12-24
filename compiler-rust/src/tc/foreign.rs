@@ -29,7 +29,7 @@
 use super::Declined;
 use super::decl::capture_manifest;
 use super::expand::{
-    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, MAY_OCCUR, PLAIN_PARAMS, PRIVATE, TypeInfo,
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo,
 };
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -668,8 +668,8 @@ fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
     let variance = &segment.signature.variance[first..first + usize::from(decl.arity)];
     let mut injective = 0;
     for (parameter, &variance) in variance.iter().enumerate() {
-        c.types.occurs.push(variance & MAY_OCCUR);
-        if variance & super::decl::INJECTIVE != 0 {
+        c.types.occurs.push(variance);
+        if variance & super::decl_properties::INJECTIVE != 0 {
             injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
         }
     }
@@ -750,9 +750,10 @@ fn unbuilt_row(extra: ExtraDescriptor) -> Declined {
 }
 
 /// The reason a path that does not end at a declaration declines for. In a
-/// published manifest every kind does: OCaml enters the type and leaves it
-/// unexpanded (`Not_found` of `find_type`, compiler/ml/ctype.ml), and nothing
-/// here can hold a type without a declaration. O(1).
+/// published manifest every kind does: OCaml expands to the path and leaves
+/// that unexpanded (`Not_found` of `find_type`, compiler/ml/ctype.ml), and
+/// nothing here can hold a type without a declaration until R6d
+/// (CHECKER_REWRITE 10.18, F9). O(1).
 pub fn declined(kind: PathErrorKind) -> Declined {
     match kind {
         PathErrorKind::Abstract | PathErrorKind::RecursiveModule => Declined::AbstractModule,

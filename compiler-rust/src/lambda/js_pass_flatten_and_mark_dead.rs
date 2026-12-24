@@ -19,9 +19,7 @@ use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children
 use crate::lambda::TagInfo;
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::{
-    direct_projection_from_pure_literal, int_literal, js_expr_no_side_effects,
-};
+use super::js_exp_make::{int_literal, js_expr_no_side_effects};
 use super::js_pass_external_shadow::var_may_change;
 
 pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -191,35 +189,13 @@ impl Mapper for Substitute<'_> {
     fn expression(&mut self, j: &mut JsArena, expr: Expr) -> Expr {
         let kind = j.ek(expr);
         match kind {
+            ExprKind::ArrayIndex(..) | ExprKind::StaticIndex(..) => self
+                .try_substitute_caml_block_projection(j, kind)
+                .unwrap_or_else(|| map_expression_children(self, j, expr)),
             ExprKind::Bin(BinOp::Eq, target, value) => {
                 let target = self.assignment_target(j, target);
                 let value = self.expression(j, value);
                 j.rekind_expr(expr, ExprKind::Bin(BinOp::Eq, target, value))
-            }
-            ExprKind::ArrayIndex(left, right) => {
-                if let Some(item) = self.try_substitute_caml_block_projection(j, kind) {
-                    return item;
-                }
-                let left = self.expression(j, left);
-                let right = self.expression(j, right);
-                if let Some(rewritten) =
-                    direct_projection_from_pure_literal(j, left, None, int_literal(j, right))
-                {
-                    return rewritten;
-                }
-                j.rekind_expr(expr, ExprKind::ArrayIndex(left, right))
-            }
-            ExprKind::StaticIndex(target, field, pos) => {
-                if let Some(item) = self.try_substitute_caml_block_projection(j, kind) {
-                    return item;
-                }
-                let target = self.expression(j, target);
-                if let Some(rewritten) =
-                    direct_projection_from_pure_literal(j, target, Some(j.text(field)), pos.get())
-                {
-                    return rewritten;
-                }
-                j.rekind_expr(expr, ExprKind::StaticIndex(target, field, pos))
             }
             // In JSX preserve mode, keep a JSX tag like `M.make` as it is: the
             // field's value may be a variable with a lowercase name, which JSX
@@ -296,17 +272,21 @@ impl Substitute<'_> {
     /// The value that `x[i]` or `x.f` reads, unless some assignment writes it.
     /// Cost: that of `item_of_literal`, and one lookup for an item it finds in
     /// a program that writes to one.
-    fn try_substitute_caml_block_projection(&self, j: &JsArena, kind: ExprKind) -> Option<Expr> {
+    fn try_substitute_caml_block_projection(&self, j: &mut JsArena, kind: ExprKind) -> Option<Expr> {
         let (item, id, index) = self.item_of_literal(j, kind)?;
-        (self.written.is_empty() || !self.written.contains(&(id, index))).then_some(item)
+        if !self.written.is_empty() && self.written.contains(&(id, index)) {
+            return None;
+        }
+        Some(item.unwrap_or_else(|| E::undefined(false, j)))
     }
 
     /// The item of a literal in `substitution` that `x[i]` or `x.f` names, with
-    /// `x` and the position. Cost: for any other object one node read, and one
+    /// `x` and the position; no item for a field the literal does not write,
+    /// which is `undefined`. Cost: for any other object one node read, and one
     /// lookup when it is a variable; the position and the field's name are read
-    /// only for a variable that is bound to a literal, and compared with its
-    /// fields.
-    fn item_of_literal(&self, j: &JsArena, kind: ExprKind) -> Option<(Expr, Ident, i32)> {
+    /// only for a variable that is bound to a literal, and the name is compared
+    /// with the fields of one that holds only the written fields.
+    fn item_of_literal(&self, j: &JsArena, kind: ExprKind) -> Option<(Option<Expr>, Ident, i32)> {
         let (ExprKind::ArrayIndex(object, _) | ExprKind::StaticIndex(object, ..)) = kind else {
             return None;
         };
@@ -317,40 +297,33 @@ impl Substitute<'_> {
         let literal = *self.substitution.get(&id)?;
         let (field, index) = match kind {
             ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
-            ExprKind::StaticIndex(_, field, pos) => (Some(j.text(field)), pos.get()?),
+            ExprKind::StaticIndex(_, field, pos) => (Some(field), pos.get()?),
             _ => unreachable!("an item or a field"),
         };
-        let item = substituted_caml_block_item(j, literal, field, index)?;
-        Some((item, id, index))
+        let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(literal) else {
+            return None;
+        };
+        // OCaml takes the element at the position, whatever the field is
+        // named: a switch arm may read a constructor of another shape
+        // (js_pass_flatten_and_mark_dead.ml:297-317).
+        let at = usize::try_from(index).ok()?;
+        let position = match (j.tag(tag), field) {
+            // A block that holds only the written fields of a record: the
+            // position is that of the record type, and a field that is not
+            // written is the `undefined` OCaml's block holds there.
+            (TagInfo::Record(record), Some(field)) if record.logical_field_count.is_some() => {
+                let name = j.text(field);
+                match record.fields.iter().position(|(written, _)| written == name) {
+                    Some(position) => position,
+                    None if Some(at) < record.logical_field_count => return Some((None, id, index)),
+                    None => return None,
+                }
+            }
+            _ => at,
+        };
+        let item = *j.exprs(items).get(position)?;
+        is_simple_substituted_index_value(j, item).then_some((Some(item), id, index))
     }
-}
-
-/// The item of `literal` at `index`, or with the name `field` in a record, when
-/// a read of it may be replaced by its value. Cost: one step per field.
-fn substituted_caml_block_item(
-    j: &JsArena,
-    literal: Expr,
-    field: Option<&str>,
-    index: i32,
-) -> Option<Expr> {
-    let substitutable = |item: Expr| is_simple_substituted_index_value(j, item);
-    let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag_info) = j.ek(literal) else {
-        return None;
-    };
-    let items = j.exprs(items);
-    let tag_info = j.tag(tag_info);
-    if let Some(field) = field
-        && let TagInfo::Record(_) | TagInfo::RecordInlined(_) = tag_info
-    {
-        let fields = tag_info.record_fields().expect("record block");
-        let item = items
-            .iter()
-            .zip(fields.iter())
-            .find_map(|(item, (field_name, _))| (field_name == field).then_some(*item))?;
-        return substitutable(item).then_some(item);
-    }
-    let item = *items.get(usize::try_from(index).ok()?)?;
-    substitutable(item).then_some(item)
 }
 
 fn should_materialize_block_binding_items(
@@ -417,23 +390,18 @@ fn is_simple_block_binding_item(j: &JsArena, assignable: &HashSet<Ident>, expr: 
     )
 }
 
+/// The elements a read is replaced by; a boolean is not one of them
+/// (js_pass_flatten_and_mark_dead.ml:309).
 fn is_simple_substituted_index_value(j: &JsArena, expr: Expr) -> bool {
-    match j.ek(expr) {
+    matches!(
+        j.ek(expr),
         ExprKind::Var(_)
-        | ExprKind::Qualified(_)
-        | ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::Undefined { .. } => true,
-        ExprKind::CamlBlock(items, MutableFlag::Immutable, tag)
-            if matches!(j.tag(tag), TagInfo::Constructor(_)) =>
-        {
-            j.exprs(items)
-                .iter()
-                .all(|item| is_simple_substituted_index_value(j, *item))
-        }
-        _ => false,
-    }
+            | ExprKind::Qualified(_)
+            | ExprKind::Number(_)
+            | ExprKind::Str(_)
+            | ExprKind::TemplateLiteral(_)
+            | ExprKind::Undefined { .. }
+    )
 }
 
 fn block_substitution_name(ident: &Ident, tag_info: &TagInfo, index: usize) -> String {
@@ -777,6 +745,11 @@ fn apply_mark_dead_states_list(
     }
 }
 
+/// Write the status of every declaration in `stmt`, those of the functions in
+/// its expressions included: a test, a bound, an iterable
+/// (`mark_dead_code` writes the shared `ident_info` of each declaration,
+/// js_pass_flatten_and_mark_dead.ml:151-160). Cost: one step per statement and
+/// per expression node, one lookup per declaration.
 fn apply_mark_dead_states_statement(
     j: &mut JsArena,
     stmt: Stmt,
@@ -793,20 +766,36 @@ fn apply_mark_dead_states_statement(
         StmtKind::Exp(expr) | StmtKind::Return(expr) | StmtKind::Throw(expr) => {
             apply_mark_dead_states_expression(j, expr, states);
         }
-        StmtKind::If(_, then_block, else_block) => {
+        StmtKind::If(test, then_block, else_block) => {
+            apply_mark_dead_states_expression(j, test, states);
             apply_mark_dead_states_list(j, then_block, states);
             apply_mark_dead_states_list(j, else_block, states);
         }
-        StmtKind::While(_, _, body) => apply_mark_dead_states_list(j, body, states),
+        StmtKind::While(_, test, body) => {
+            apply_mark_dead_states_expression(j, test, states);
+            apply_mark_dead_states_list(j, body, states)
+        }
         StmtKind::ForRange(info) => {
-            let body = j.for_range(info).body;
+            let (init, end, body) = {
+                let info = j.for_range(info);
+                (info.init, info.end, info.body)
+            };
+            if let Some(init) = init {
+                apply_mark_dead_states_expression(j, init, states);
+            }
+            apply_mark_dead_states_expression(j, end, states);
             apply_mark_dead_states_list(j, body, states)
         }
         StmtKind::ForOf(info) | StmtKind::ForAwaitOf(info) => {
-            let body = j.for_of(info).body;
+            let (iterable, body) = {
+                let info = j.for_of(info);
+                (info.iterable, info.body)
+            };
+            apply_mark_dead_states_expression(j, iterable, states);
             apply_mark_dead_states_list(j, body, states)
         }
-        StmtKind::IntSwitch(_, info) => {
+        StmtKind::IntSwitch(test, info) => {
+            apply_mark_dead_states_expression(j, test, states);
             let info = j.int_switch(info).clone();
             for (_, clause) in &info.clauses {
                 apply_mark_dead_states_list(j, clause.body, states);
@@ -815,7 +804,8 @@ fn apply_mark_dead_states_statement(
                 apply_mark_dead_states_list(j, default, states);
             }
         }
-        StmtKind::StringSwitch(_, info) => {
+        StmtKind::StringSwitch(test, info) => {
+            apply_mark_dead_states_expression(j, test, states);
             let bodies: Vec<StmtList> = j
                 .string_switch(info)
                 .clauses
@@ -1138,7 +1128,9 @@ mod tests {
             let inner = E::list(&[array], j);
             let nested = j.expr(ExprKind::Array(inner, MutableFlag::Mutable));
             let direct = item(j, array, 0);
-            let object = item(j, nested, 0);
+            // A read of a literal is its item where it is built.
+            let zero = E::int(0, j);
+            let object = crate::lambda::js_exp_make::array_index(nested, zero, j);
             let below = item(j, object, 0);
             vec![write(j, direct, 2), write(j, below, 3)]
         });

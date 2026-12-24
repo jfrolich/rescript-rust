@@ -1426,6 +1426,18 @@ struct DelayedUnusedCheck {
     seq: u64,
 }
 
+/// The `check_absent_variant` part of the closure `type_cases` and
+/// `type_function` delay (typecore.ml:4210, 4926), for the patterns of one
+/// match that name a polymorphic variant. It is registered just before the
+/// match's [`DelayedUnusedCheck`].
+struct DelayedAbsentCheck {
+    patterns: smallvec::SmallVec<[TPatIdx; 2]>,
+    /// The environment of the function's parameters; `None` for the cases
+    /// of a match, whose patterns each have their own.
+    env: Option<Env>,
+    seq: u64,
+}
+
 /// The `Delayed_checks.add_delayed_check` closure `Env.open_signature`
 /// registers for a warning-tracked open (env.ml:1843-1846).
 struct DelayedOpenCheck {
@@ -1473,6 +1485,7 @@ pub struct TypeCheckContext<'a> {
     let_value_checks: Vec<LetValueCheck>,
     /// Unused-case checks run when delayed checks are flushed.
     delayed_unused_checks: Vec<DelayedUnusedCheck>,
+    delayed_absent_checks: Vec<DelayedAbsentCheck>,
     /// Delayed checks whose outcome Rust computes after the fact, keyed by
     /// their `Delayed_checks.add_delayed_check` registration order.
     delayed_warnings: Vec<((u64, u32), TypeCoreWarning)>,
@@ -1678,6 +1691,7 @@ impl<'a> TypeCheckContext<'a> {
             env_usage_checks: Vec::new(),
             let_value_checks: Vec::new(),
             delayed_unused_checks: Vec::new(),
+            delayed_absent_checks: Vec::new(),
             delayed_warnings: Vec::new(),
             delayed_check_seq: 0,
             delayed_open_checks: Vec::new(),
@@ -2232,8 +2246,10 @@ impl<'a> TypeCheckContext<'a> {
     }
 
     /// `Delayed_checks.force_delayed_checks`: run value-usage and unused-case
-    /// checks in registration order.
-    pub fn flush_value_usage_checks(&mut self) {
+    /// checks in registration order. The first pattern whose tag its type
+    /// cannot have ends them (`check_absent_variant`): the warnings of the
+    /// checks before it are in `warnings`.
+    pub fn flush_value_usage_checks(&mut self) -> TypeCoreResult<()> {
         self.drain_open_slot_uses();
         self.resolve_env_usage_checks();
         for check in std::mem::take(&mut self.delayed_open_checks) {
@@ -2261,6 +2277,9 @@ impl<'a> TypeCheckContext<'a> {
         let mut unused = std::mem::take(&mut self.delayed_unused_checks)
             .into_iter()
             .peekable();
+        let mut absent = std::mem::take(&mut self.delayed_absent_checks)
+            .into_iter()
+            .peekable();
         let mut resolved = std::mem::take(&mut self.delayed_warnings);
         resolved.sort_by_key(|(key, _)| *key);
         let mut resolved = resolved.into_iter().peekable();
@@ -2268,13 +2287,21 @@ impl<'a> TypeCheckContext<'a> {
             let usage_key = usage.peek().map(|u| (u.seq, 0));
             let unused_key = unused.peek().map(|c| (c.seq, 0));
             let resolved_key = resolved.peek().map(|(key, _)| *key);
-            let Some(min_key) = [usage_key, unused_key, resolved_key]
+            let absent_key = absent.peek().map(|c| (c.seq, 0));
+            let Some(min_key) = [usage_key, unused_key, absent_key, resolved_key]
                 .into_iter()
                 .flatten()
                 .min()
             else {
-                break;
+                return Ok(());
             };
+            if absent_key == Some(min_key) {
+                let check = absent.next().expect("peeked");
+                for &pattern in &check.patterns {
+                    check_absent_variant(self, check.env.as_ref(), pattern)?;
+                }
+                continue;
+            }
             if resolved_key == Some(min_key) {
                 let (_, warning) = resolved.next().expect("peeked");
                 self.warnings.push(warning);
@@ -5506,6 +5533,71 @@ fn pattern_children(ta: &TypedArena, pat: &Pattern, out: &mut Vec<TPatIdx>) {
         | PatternDesc::Tpat_constant(_)
         | PatternDesc::Tpat_interval(_, _) => {}
     }
+}
+
+/// `check_absent_variant env` (typecore.ml:2390-2418): a pattern that names a
+/// tag its type cannot have. A pattern's row takes any tag until the match is
+/// typed and its own type is read; the tag is absent when unification with
+/// that type, or a later one, erased it. It runs with the delayed checks,
+/// since the row may be refined until then. `env` is `pat_env` when `None`.
+///
+/// The error is the one unification gives for an open row with the tag
+/// alone, which "should fail". When it does not, nothing it linked is kept.
+/// One visit a pattern node.
+fn check_absent_variant(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, root: TPatIdx) -> TypeCoreResult<()> {
+    use super::type_expr::{RowDesc, RowField};
+    let ctx = tctx.type_ctx;
+    let mut todo = vec![root];
+    while let Some(idx) = todo.pop() {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        // The children after the node, first child first (`iter_pattern`).
+        let above = todo.len();
+        let pat = tctx.typed.pattern(idx);
+        pattern_children(&tctx.typed, pat, &mut todo);
+        todo[above..].reverse();
+        let PatternDesc::Tpat_variant(label, arg, _) = &pat.pat_desc else {
+            continue;
+        };
+        let (loc, ty, pat_env) = (pat.pat_loc, pat.pat_type, pat.pat_env);
+        // `!row`: `finalize_variant` made it the row of the pattern's type
+        // (typecore.ml:506-510).
+        let pat_env = ctx.get_typed_env(pat_env).expect("the environment of a typed pattern");
+        let expanded = ctx.repr(super::ctype::expand_head(ctx, &pat_env, ty));
+        let TypeDesc::Tvariant(row) = &*ctx.get_desc(expanded) else {
+            unreachable!("the type of a variant pattern is a variant");
+        };
+        let row = super::btype::row_repr(ctx, &ctx.row_desc(row));
+        let named = |(tag, field): &(super::asttypes::Label, RowField)| {
+            **tag == **label && !super::btype::row_field_is_absent(ctx, field)
+        };
+        if row.row_fields.iter().any(named) || !row.row_fixed && !super::btype::static_row(ctx, &row) {
+            continue;
+        }
+        let types: Vec<_> = arg
+            .iter()
+            .map(|arg| super::ctype::subst_identity_copy(ctx, tctx.typed.pattern(*arg).pat_type))
+            .collect();
+        let field = RowField::Reither {
+            constant: types.is_empty(),
+            types: types.into_iter().collect(),
+            matched: true,
+            link: ctx.alloc_row_field(None),
+        };
+        let open = ctx.new_type(TypeDesc::Tvariant(ctx.new_row_desc(RowDesc {
+            row_fields: vec![(label.as_str().into(), field)].into(),
+            row_more: ctx.new_var(None),
+            row_closed: false,
+            row_fixed: false,
+            row_name: None,
+        })));
+        let expected = super::ctype::subst_identity_copy(ctx, ty);
+        tctx.unify_state.set_env(env.unwrap_or(&pat_env));
+        let snapshot = ctx.snapshot_type_state();
+        unify_pattern_types(tctx, loc, open, expected)?;
+        ctx.restore_type_state(snapshot);
+    }
+    Ok(())
 }
 
 /// GADT-mode pattern unification: enables generate_equations and assume_injective
@@ -10796,64 +10888,6 @@ fn extendable_fragile_match_path(path: &Path) -> bool {
         || path.same(&crate::types::predef::path_option()))
 }
 
-/// The end of `type_cases` for exception cases and `try` handlers, which
-/// OCaml types with `partial_flag = false` (typecore.ml:2681-2685): no
-/// exhaustiveness check, but the `init_env` stamps, the result unification
-/// and the unused-case check still run.
-fn finish_non_gadt_type_cases(
-    tctx: &mut TypeCheckContext<'_>,
-    env: &Env,
-    loc: LocIdx,
-    ty_res: TypeExprRef,
-    ty_arg: TypeExprRef,
-    parsed_cases: &[&crate::parser::ast::Case],
-    typed_cases: &[crate::types::typedtree::Case],
-) -> TypeCoreResult<()> {
-    let ctx = tctx.type_ctx;
-    let needs_exhaust_check = !matches!(
-        parsed_cases,
-        [case] if is_simple_variable_pattern(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
-    );
-    let mut unused_check_level = ctx.current_level();
-    let mut unused_expected_ty = ty_arg;
-    if needs_exhaust_check {
-        // OCaml compiler/ml/typecore.ml:4511-4535 runs init_env after
-        // type_cases body typing, even when partial_flag is false (for try
-        // handlers from typecore.ml:2681-2685). Ident.set_current_time reserves
-        // stamps before later binders are named.
-        ctx.begin_def();
-        ctx.set_current_time(ctx.current_level());
-        let lev = ctx.current_stamp();
-        ctx.init_def(lev + 1000);
-        unused_check_level = lev;
-        unused_expected_ty = crate::types::ctype::subst_for_saving_copy(ctx, ty_arg);
-        ctx.end_def();
-        unify_expression_types(
-            tctx,
-            loc,
-            crate::types::ctype::instance_in(ctx, env, ty_res),
-            ctx.new_var(None),
-            None,
-        )?;
-    }
-
-    // type_cases always schedules check_unused, including try handlers where
-    // partial_flag is false (typecore.ml:4483-4496).
-    let contains_polyvars = parsed_cases.iter().any(|case| {
-        parsed_pattern_contains_polymorphic_variant(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
-    });
-    report_unused_match_cases(
-        tctx,
-        env,
-        typed_cases,
-        needs_exhaust_check || contains_polyvars,
-        unused_check_level,
-        unused_expected_ty,
-        true,
-    );
-    Ok(())
-}
-
 fn pattern_from_variant_spread_attr(arena: &ParseArena, attrs: &Attributes) -> bool {
     attrs
         .iter()
@@ -10941,6 +10975,14 @@ fn report_unused_match_cases(
         ty_arg_check,
         check_ambiguous,
     );
+}
+
+/// Delay [`check_absent_variant`] for the patterns of one match, one of which
+/// names a polymorphic variant (`contains_polyvars`): a match without one
+/// registers nothing. O(patterns).
+fn delay_absent_check(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, patterns: impl Iterator<Item = TPatIdx>) {
+    let seq = tctx.next_delayed_check_seq();
+    tctx.delayed_absent_checks.push(DelayedAbsentCheck { patterns: patterns.collect(), env: env.cloned(), seq });
 }
 
 /// [`report_unused_match_cases`] for a single unguarded pattern, such as a
@@ -11351,74 +11393,11 @@ fn collect_module_type_ident_heads(
     }
 }
 
-fn type_match_cases_sequential(
-    tctx: &mut TypeCheckContext<'_>,
-    env: &Env,
-    cases: &[&crate::parser::ast::Case],
-    scrutinee: CaseScrutinee,
-    body_ty: TypeExprRef,
-    body_context: Option<ClashSite>,
-    lev: i32,
-) -> TypeCoreResult<Vec<crate::types::typedtree::Case>> {
-    // OCaml compiler/ml/typecore.ml:4420-4438 builds `pat_env_list` for all
-    // cases before typecore.ml:4473-4505 types any case body. Keep the same
-    // two-phase order for the GADT fallback path; otherwise constructors in
-    // later patterns are forced after binders in earlier bodies, shifting
-    // strict typedtree stamps.
-    let mut pending_cases = Vec::with_capacity(cases.len());
-    for case in cases {
-        pending_cases.push(type_case_pattern(tctx, env, case, scrutinee, lev)?);
-    }
-
-    // OCaml typecore.ml:4441-4444: `unify_pats ty_arg'` once every pattern is
-    // typed, each under its own extended environment, before any body.
-    let ty_arg_prime = tctx.type_ctx.new_var(None);
-    let unified = pending_cases.iter().try_for_each(|pending| {
-        tctx.unify_state.set_env(&pending.case_env);
-        unify_pattern_types(
-            tctx,
-            pending.typed_pat.pat_loc,
-            pending.typed_pat.pat_type,
-            ty_arg_prime,
-        )
-    });
-    tctx.unify_state.set_env(env);
-    unified?;
-    // OCaml typecore.ml:4407, 4423: the cases' pattern forces run together
-    // after `unify_pats`.
-    let pattern_forces: Vec<GlobalizeForce> = pending_cases
-        .iter_mut()
-        .flat_map(|pending| std::mem::take(&mut pending.pattern_forces))
-        .collect();
-    run_globalize_forces(tctx, pattern_forces)?;
-
-    let mut typed_cases = Vec::with_capacity(pending_cases.len());
-    for pending in pending_cases {
-        typed_cases.push(type_pending_case_body(
-            tctx,
-            env,
-            pending,
-            body_ty,
-            body_context,
-        )?);
-    }
-    Ok(typed_cases)
-}
-
 struct PendingMatchCase<'a> {
     parsed_case: &'a crate::parser::ast::Case,
     typed_pat: Pattern,
     case_env: Env,
     unpacks: Vec<PatternVariable>,
-}
-
-struct PendingSequentialMatchCase<'a> {
-    parsed_case: &'a crate::parser::ast::Case,
-    typed_pat: Pattern,
-    case_env: Env,
-    unpacks: Vec<PatternVariable>,
-    case_has_gadt: bool,
-    pattern_forces: Vec<GlobalizeForce>,
 }
 
 fn pressure_matrix_close_variant_type(tctx: &mut TypeCheckContext<'_>, env: &Env, ty: TypeExprRef) {
@@ -11552,17 +11531,132 @@ fn add_pattern_variable_value(
     }
 }
 
-fn type_match_cases_batch_non_gadt<'a>(
+/// OCaml `type_cases` (typecore.ml:4794-4937), for the value cases and the
+/// exception cases of a `switch` and for the handlers of a `try`. `ty_arg` is
+/// fully generalized. `partial_flag` asks for the exhaustiveness check; without
+/// it the match counts as partial.
+///
+/// Cost: two scans of the parsed patterns, what [`type_match_cases`] costs, and
+/// the exhaustiveness check. A match on no generalized constructor and no
+/// undecided tag copies neither type.
+#[allow(clippy::too_many_arguments)]
+fn type_cases(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    ty_arg: TypeExprRef,
+    ty_res: TypeExprRef,
+    body_context: Option<ClashSite>,
+    partial_flag: bool,
+    loc: LocIdx,
+    cases: &[&crate::parser::ast::Case],
+) -> TypeCoreResult<(Vec<crate::types::typedtree::Case>, crate::types::typedtree::Partial)> {
+    use crate::types::ctype::{instance_in, subst_for_saving_copy, subst_identity_copy};
+    let ctx = tctx.type_ctx;
+    let contains_polyvars = cases.iter().any(|case| {
+        parsed_pattern_contains_polymorphic_variant(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
+    });
+    let erase_either = contains_polyvars && type_contains_variant_either(ctx, ty_arg);
+    let has_gadts = cases.iter().any(|case| {
+        pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(case.pc_lhs))
+    });
+    let ty_arg = if has_gadts || erase_either { subst_identity_copy(ctx, ty_arg) } else { ty_arg };
+    let ty_res = if has_gadts { subst_identity_copy(ctx, ty_res) } else { ty_res };
+    let needs_exhaust_check = !matches!(
+        cases,
+        [case] if is_simple_variable_pattern(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
+    );
+    let do_init = has_gadts || needs_exhaust_check;
+
+    // `init_env` (typecore.ml:4824-4832): raises the level for existentials,
+    // up to 1000 of them, and moves the identifier clock, which later binder
+    // stamps show.
+    let init_env = || {
+        ctx.begin_def();
+        ctx.set_current_time(ctx.current_level());
+        let lev = ctx.current_stamp();
+        ctx.init_def(lev + 1000);
+        lev
+    };
+    // The types of the identifiers are copied at the level outside `init_env`.
+    let mut gadt_env = has_gadts.then(|| duplicate_ident_types_for_gadt_cases(tctx, env, cases));
+    let gadt_level = gadt_env.as_mut().map(|scoped| {
+        let lev = init_env();
+        scoped.add_gadt_instance_level(ctx, lev);
+        lev
+    });
+    let env = gadt_env.as_ref().unwrap_or(env);
+
+    let usage_checkpoint = tctx.value_usage_check_checkpoint();
+    let scrutinee = CaseScrutinee { ty: ty_arg, erase_either };
+    let typed = type_match_cases(tctx, env, cases, scrutinee, ty_res, body_context, gadt_level)
+        .inspect_err(|_| tctx.truncate_value_usage_checks(usage_checkpoint))
+        .and_then(|typed| {
+            if has_gadts {
+                // One shared instance links the cases' results.
+                let shared = instance_in(ctx, env, ty_res);
+                for case in &typed {
+                    let rhs = tctx.expr(case.c_rhs);
+                    let (rhs_loc, rhs_type) = (rhs.exp_loc, rhs.exp_type);
+                    unify_expression_types(tctx, rhs_loc, rhs_type, shared, None)?;
+                }
+            }
+            Ok(typed)
+        });
+    let typed = match typed {
+        Ok(typed) => typed,
+        Err(err) => {
+            if has_gadts {
+                ctx.end_def();
+            }
+            return Err(err);
+        }
+    };
+
+    let lev = match gadt_level {
+        Some(lev) => lev,
+        None if do_init => init_env(),
+        None => ctx.current_level(),
+    };
+    let ty_arg_check = if do_init { subst_for_saving_copy(ctx, ty_arg) } else { ty_arg };
+    let partial = if partial_flag {
+        parmatch_check_partial(tctx, env, lev, None, ty_arg_check, loc, &case_refs(&typed))
+    } else {
+        crate::types::typedtree::Partial::Partial
+    };
+    if do_init {
+        ctx.end_def();
+        // Existential types must not escape.
+        unify_expression_types(tctx, loc, instance_in(ctx, env, ty_res), ctx.new_var(None), None)?;
+    }
+    if contains_polyvars {
+        delay_absent_check(tctx, None, typed.iter().map(|case| case.c_lhs));
+    }
+    let delayed = do_init || contains_polyvars;
+    report_unused_match_cases(tctx, env, &typed, delayed, lev, ty_arg_check, true);
+    Ok((typed, partial))
+}
+
+/// The part of `type_cases` that types the cases (typecore.ml:4824-4911):
+/// every pattern against an instance of the scrutinee's type, then the
+/// unifications and the generalization of all of them, then the bodies.
+///
+/// `gadt_level` is `lev` of `init_env` when a pattern names a constructor of
+/// a generalized type (`has_gadts`), `env` then being the environment
+/// `init_env` made. Three things depend on it, as in OCaml: `propagate` is
+/// true, patterns are typed at that level, and each case has the
+/// environment its pattern extended with equations and existentials.
+/// The level opened for the patterns is closed on every way out.
+fn type_match_cases<'a>(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
     cases: &[&'a crate::parser::ast::Case],
     scrutinee: CaseScrutinee,
     body_ty: TypeExprRef,
     body_context: Option<ClashSite>,
+    gadt_level: Option<i32>,
 ) -> TypeCoreResult<Vec<crate::types::typedtree::Case>> {
     let CaseScrutinee {
         ty: ty_arg,
-        generic_ty: generic_scrutinee_ty,
         erase_either,
     } = scrutinee;
     if cases.is_empty() {
@@ -11573,14 +11667,13 @@ fn type_match_cases_batch_non_gadt<'a>(
     // OCaml compiler/ml/typecore.ml:4396-4397: without GADTs, `lev` is the
     // level before the propagation `begin_def`, and typecore.ml:4434 passes it
     // to `type_pattern ~lev`.
-    let lev = ctx.current_level();
+    let lev = gadt_level.unwrap_or(ctx.current_level());
     let single_var_case = matches!(
         cases,
         [case] if is_simple_variable_pattern(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
     );
-    // Match OCaml: ty_arg is always generic for Pexp_match (generalized by caller),
-    // so propagate is always true. Use generic_scrutinee_ty for the level check.
-    let propagate = ctx.get_level(ctx.repr(generic_scrutinee_ty)) == crate::types::GENERIC_LEVEL
+    let propagate = gadt_level.is_some()
+        || ctx.get_level(ctx.repr(ty_arg)) == crate::types::GENERIC_LEVEL
         || !single_var_case;
 
     let mut scope_open = false;
@@ -11599,13 +11692,16 @@ fn type_match_cases_batch_non_gadt<'a>(
             // body unification from contaminating pattern types.
             let case_scrutinee_ty = if erase_either {
                 instance_for_erase_either_patterns(ctx, ty_arg)
-            } else if propagate {
-                crate::types::ctype::instance_in(ctx, env, generic_scrutinee_ty)
             } else {
                 crate::types::ctype::instance_in(ctx, env, ty_arg)
             };
             let mut state = PatternState::new();
             state.reset(true);
+            // `type_pattern ~lev env` makes an `env ref` of its own for each
+            // case; the pattern extends the unify state's copy.
+            if gadt_level.is_some() {
+                tctx.unify_state.set_env(env);
+            }
             let typed_pat = type_pattern_with_existentials_at_level(
                 tctx,
                 env,
@@ -11618,8 +11714,15 @@ fn type_match_cases_batch_non_gadt<'a>(
                 },
                 &mut state,
                 0,
-            )?;
+            );
             let mut case_env = env.clone();
+            if gadt_level.is_some() {
+                if let Some(extended) = tctx.unify_state.env() {
+                    case_env = extended.clone();
+                }
+                tctx.unify_state.set_env(env);
+            }
+            let typed_pat = typed_pat?;
             let mut unpacks: Vec<PatternVariable> = Vec::new();
             // typecore.ml:1964-1972: the unused-variable checks are set up in
             // the pattern's warning scope.
@@ -11689,11 +11792,7 @@ fn type_match_cases_batch_non_gadt<'a>(
         run_globalize_forces(tctx, std::mem::take(&mut pattern_forces))?;
 
         if propagate || erase_either {
-            let propagated_ty = if erase_either {
-                crate::types::ctype::instance_in(ctx, env, ty_arg)
-            } else {
-                crate::types::ctype::instance_in(ctx, env, generic_scrutinee_ty)
-            };
+            let propagated_ty = crate::types::ctype::instance_in(ctx, env, ty_arg);
             let propagate_result = (|| -> TypeCoreResult<()> {
                 for pending in &pending_cases {
                     tctx.unify_state.set_env(&pending.case_env);
@@ -11716,22 +11815,15 @@ fn type_match_cases_batch_non_gadt<'a>(
             // Match OCaml type_cases:
             //   List.iter (iter_pattern (fun {pat_type=t} -> unify_var env t (newvar ()))) patl;
             // before end_def/generalize.
-            let lower_result = (|| -> TypeCoreResult<()> {
-                for pending in &pending_cases {
-                    tctx.unify_state.set_env(&pending.case_env);
-                    let mut nodes: Vec<(LocIdx, TypeExprRef)> = Vec::new();
-                    iter_typed_pattern(&tctx.typed, &pending.typed_pat, &mut |pat| {
-                        nodes.push((pat.pat_loc, pat.pat_type));
-                    });
-                    for (pat_loc, pat_type) in nodes {
-                        let fresh = ctx.new_var(None);
-                        unify_pattern_types(tctx, pat_loc, pat_type, fresh)?;
-                    }
-                }
-                Ok(())
-            })();
-            tctx.unify_state.set_env(env);
-            lower_result?;
+            let mut nodes: Vec<(LocIdx, TypeExprRef)> = Vec::new();
+            for pending in &pending_cases {
+                iter_typed_pattern(&tctx.typed, &pending.typed_pat, &mut |pat| {
+                    nodes.push((pat.pat_loc, pat.pat_type));
+                });
+            }
+            for (pat_loc, pat_type) in nodes {
+                unify_pattern_types(tctx, pat_loc, pat_type, ctx.new_var(None))?;
+            }
 
             ctx.end_def();
             scope_open = false;
@@ -11744,53 +11836,7 @@ fn type_match_cases_batch_non_gadt<'a>(
 
         let mut typed_cases = Vec::with_capacity(pending_cases.len());
         for pending in pending_cases {
-            let typed_guard = if let Some(guard) = &pending.parsed_case.pc_guard {
-                let bool_ty = env.type_bool(ctx);
-                let guard_expr = tctx.arena.get_expanded_expr(*guard);
-                Some(type_expect_with_module_unpacks(
-                    tctx,
-                    &pending.case_env,
-                    guard_expr,
-                    bool_ty,
-                    &pending.unpacks,
-                    Some(ClashSite::IfCondition),
-                )?)
-            } else {
-                None
-            };
-
-            let case_has_gadt = pattern_contains_generalized_constructor(
-                tctx,
-                env,
-                tctx.arena.get_pat(pending.parsed_case.pc_lhs),
-            );
-            let case_body_ty = if case_has_gadt {
-                crate::types::ctype::subst_identity_copy(ctx, body_ty)
-            } else {
-                body_ty
-            };
-
-            let body_expr = tctx.arena.get_expanded_expr(pending.parsed_case.pc_rhs);
-            let typed_body = type_expect_with_module_unpacks(
-                tctx,
-                &pending.case_env,
-                body_expr,
-                case_body_ty,
-                &pending.unpacks,
-                body_context,
-            )?;
-            // Match OCaml type_cases: `exp_type = instance env ty_res'` where
-            // `ty_res'` is corrected per-case when the pattern contains GADTs.
-            let case_exp_ty = crate::types::ctype::instance_in(ctx, env, case_body_ty);
-            let typed_body = Expression {
-                exp_type: case_exp_ty,
-                ..typed_body
-            };
-            typed_cases.push(crate::types::typedtree::Case {
-                c_lhs: tctx.typed.push_pattern(pending.typed_pat),
-                c_guard: typed_guard.map(|e| tctx.push_expr(e)),
-                c_rhs: tctx.push_expr(typed_body),
-            });
+            typed_cases.push(type_pending_case_body(tctx, env, pending, gadt_level.is_some(), body_ty, body_context)?);
         }
         Ok(typed_cases)
     })();
@@ -11970,245 +12016,23 @@ fn type_match(
         return Err(TypeCoreError::NoValueClauses { loc });
     }
 
-    let has_generalized_value_patterns = val_caselist.iter().any(|case| {
-        pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(case.pc_lhs))
-    });
-    // Match OCaml type_cases: pass the generalized scrutinee type directly.
-    // OCaml applies correct_levels/instance inside type_cases.
-    let ty_arg = typed_scrutinee.exp_type;
-    // Pass the GENERIC scrutinee type so instance() inside begin_def creates
-    // fresh copies at the elevated level, matching OCaml's type_cases flow.
-    let generic_scrutinee_ty = typed_scrutinee.exp_type;
-    let contains_polyvars = val_caselist.iter().any(|case| {
-        parsed_pattern_contains_polymorphic_variant(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
-    });
-    let erase_either = contains_polyvars && type_contains_variant_either(ctx, ty_arg);
-    let ty_arg = if has_generalized_value_patterns || erase_either {
-        crate::types::ctype::subst_identity_copy(ctx, ty_arg)
-    } else {
-        ty_arg
-    };
-    let ty_res = if has_generalized_value_patterns {
-        crate::types::ctype::subst_identity_copy(ctx, expected_ty)
-    } else {
-        expected_ty
-    };
-    let duplicated_case_env;
-    let val_case_env = if has_generalized_value_patterns {
-        duplicated_case_env = duplicate_ident_types_for_gadt_cases(tctx, env, &val_caselist);
-        &duplicated_case_env
-    } else {
-        env
-    };
-
-    let gadt_match_env;
-    let mut gadt_scope_open = false;
-    let mut gadt_lev = ctx.current_level();
-    let val_case_env = if has_generalized_value_patterns {
-        // OCaml compiler/ml/typecore.ml:4387-4403 calls `init_env` before
-        // pattern typing when `has_gadts`, and keeps that begin_def scope open
-        // until typecore.ml:4511-4535 finishes body typing, exhaustiveness, and
-        // the escaping-result check. Keep the raised level live while Rust
-        // types case bodies so nested matches allocate binders after the same
-        // `Ident.set_current_time (get_current_level ())` reservation.
-        ctx.begin_def();
-        gadt_scope_open = true;
-        ctx.set_current_time(ctx.current_level());
-        gadt_lev = ctx.current_stamp();
-        ctx.init_def(gadt_lev + 1000);
-        let mut scoped_env = val_case_env.clone();
-        scoped_env.add_gadt_instance_level(ctx, gadt_lev);
-        gadt_match_env = scoped_env;
-        &gadt_match_env
-    } else {
-        val_case_env
-    };
-
-    let value_usage_checkpoint = tctx.value_usage_check_checkpoint();
-    let typed_val_cases_result = if has_generalized_value_patterns {
-        // OCaml compiler/ml/typecore.ml:4376-4378 replaces `ty_arg` with
-        // `correct_levels ty_arg` when the cases contain GADTs, and
-        // typecore.ml:4432 instances that corrected type for every pattern.
-        type_match_cases_sequential(
-            tctx,
-            val_case_env,
-            &val_caselist,
-            CaseScrutinee {
-                ty: ty_arg,
-                generic_ty: ty_arg,
-                erase_either,
-            },
-            ty_res,
-            body_context,
-            gadt_lev,
-        )
-    } else {
-        match type_match_cases_batch_non_gadt(
-            tctx,
-            env,
-            &val_caselist,
-            CaseScrutinee {
-                ty: ty_arg,
-                generic_ty: generic_scrutinee_ty,
-                erase_either,
-            },
-            ty_res,
-            body_context,
-        ) {
-            Ok(cases) => Ok(cases),
-            Err(err) => {
-                tctx.truncate_value_usage_checks(value_usage_checkpoint);
-                Err(err)
-            }
-        }
-    };
-    let typed_val_cases = match typed_val_cases_result {
-        Ok(cases) => cases,
-        Err(err) => {
-            if gadt_scope_open {
-                ctx.end_def();
-            }
-            return Err(err);
-        }
-    };
-
-    // Match OCaml type_cases:
-    //   if has_gadts then
-    //     let ty_res' = instance env ty_res in
-    //     List.iter (fun c -> unify_exp ~context:None env c.c_rhs ty_res') cases
-    // This links per-case body result copies back through one shared node.
-    if has_generalized_value_patterns {
-        let shared_case_body_ty = crate::types::ctype::instance_in(ctx, env, expected_ty);
-        for case in &typed_val_cases {
-            let rhs = tctx.expr(case.c_rhs);
-            let (rhs_loc, rhs_type) = (rhs.exp_loc, rhs.exp_type);
-            unify_expression_types(tctx, rhs_loc, rhs_type, shared_case_body_ty, None)?;
-        }
-    }
-
-    // OCaml type_cases: `unify_pats (instance env ty_arg)` propagation happens
-    // INSIDE begin_def scope (line 3993), already handled by the per-case
-    // `instance` in type_match_cases_batch_non_gadt. Do NOT directly unify pattern types with
-    // typed_scrutinee.exp_type — that creates false node sharing between scrutinee
-    // and pattern types (OCaml keeps them separate via fresh instances).
-
-    let needs_exhaust_check = !matches!(
-        val_caselist.as_slice(),
-        [case] if is_simple_variable_pattern(tctx.arena, tctx.arena.get_pat(case.pc_lhs))
-    );
-    let mut unused_check_level = ctx.current_level();
-    let mut unused_expected_ty = ty_arg;
-    let partial = if has_generalized_value_patterns {
-        unused_check_level = gadt_lev;
-        unused_expected_ty = crate::types::ctype::subst_for_saving_copy(ctx, ty_arg);
-        let partial = parmatch_check_partial(
-            tctx,
-            val_case_env,
-            gadt_lev,
-            None,
-            unused_expected_ty,
-            loc,
-            &case_refs(&typed_val_cases),
-        );
-        ctx.end_def();
-        unify_expression_types(
-            tctx,
-            loc,
-            crate::types::ctype::instance_in(ctx, env, ty_res),
-            ctx.new_var(None),
-            None,
-        )?;
-        partial
-    } else if needs_exhaust_check {
-        // OCaml compiler/ml/typecore.ml:4387-4399 computes
-        // `needs_exhaust_check` and defines `init_env`, then
-        // typecore.ml:4511-4535 runs that init before `check_partial`
-        // and closes it with `end_def` plus the escaping-result check.
-        // `Ident.set_current_time (get_current_level ())` is observable:
-        // it advances later binder stamps when a previous begin_def raised
-        // the type level beyond the current ident stamp.
-        ctx.begin_def();
-        ctx.set_current_time(ctx.current_level());
-        let lev = ctx.current_stamp();
-        ctx.init_def(lev + 1000);
-        unused_check_level = lev;
-        unused_expected_ty = crate::types::ctype::subst_for_saving_copy(ctx, ty_arg);
-        let partial = parmatch_check_partial(
-            tctx,
-            val_case_env,
-            lev,
-            None,
-            unused_expected_ty,
-            loc,
-            &case_refs(&typed_val_cases),
-        );
-        ctx.end_def();
-        unify_expression_types(
-            tctx,
-            loc,
-            crate::types::ctype::instance_in(ctx, env, ty_res),
-            ctx.new_var(None),
-            None,
-        )?;
-        partial
-    } else {
-        parmatch_check_partial(
-            tctx,
-            val_case_env,
-            unused_check_level,
-            None,
-            ty_arg,
-            loc,
-            &case_refs(&typed_val_cases),
-        )
-    };
-    report_unused_match_cases(
+    // The scrutinee's type goes in as generalized; `type_cases` copies it.
+    let (typed_val_cases, partial) = type_cases(
         tctx,
-        val_case_env,
-        &typed_val_cases,
-        has_generalized_value_patterns || needs_exhaust_check || contains_polyvars,
-        unused_check_level,
-        unused_expected_ty,
+        env,
+        typed_scrutinee.exp_type,
+        expected_ty,
+        body_context,
         true,
-    );
-
-    // Type check exception cases against exn type.
-    // OCaml routes exception cases through type_cases with Predef.type_exn,
-    // which includes the propagation cycle (begin_def/end_def/generalize on
-    // all pattern types). This ensures as-bound variables get generalized types
-    // so instance() creates fresh copies at use sites.
-    let typed_exn_cases = if !exn_caselist.is_empty() {
-        let ctx = tctx.type_ctx;
-        let exn_ty = crate::types::ctype::instance(ctx, ctx.predef_exn());
-        let generic_exn_ty = ctx.predef_exn();
-        let exn_case_refs: Vec<&crate::parser::ast::Case> = exn_caselist.iter().collect();
-        let typed = type_match_cases_batch_non_gadt(
-            tctx,
-            env,
-            &exn_case_refs,
-            CaseScrutinee {
-                ty: exn_ty,
-                generic_ty: generic_exn_ty,
-                erase_either: false,
-            },
-            expected_ty,
-            body_context,
-        )?;
-        // `type_cases ... Predef.type_exn ty_expected false loc exn_caselist`
-        // runs after the value cases were checked, and also checks unused
-        // cases (typecore.ml:2638-2641, 4483-4496).
-        finish_non_gadt_type_cases(
-            tctx,
-            env,
-            loc,
-            expected_ty,
-            exn_ty,
-            &exn_case_refs,
-            &typed,
-        )?;
-        typed
-    } else {
+        loc,
+        &val_caselist,
+    )?;
+    let typed_exn_cases = if exn_caselist.is_empty() {
         Vec::new()
+    } else {
+        let exn_cases: Vec<&crate::parser::ast::Case> = exn_caselist.iter().collect();
+        let exn_ty = ctx.predef_exn();
+        type_cases(tctx, env, exn_ty, expected_ty, body_context, false, loc, &exn_cases)?.0
     };
 
     // Keep sharing: match OCaml's `exp_type = instance env ty_expected`
@@ -12872,7 +12696,7 @@ fn parsed_pattern_contains_polymorphic_variant(arena: &ParseArena, pat: &ParsedP
     }
 }
 
-fn type_contains_variant_either(ctx: &TypeContext, ty: TypeExprRef) -> bool {
+pub(crate) fn type_contains_variant_either(ctx: &TypeContext, ty: TypeExprRef) -> bool {
     let mut worklist = vec![ctx.repr(ty)];
     let mut visited = TypeExprRefSet::new();
     while let Some(current) = worklist.pop() {
@@ -12915,158 +12739,16 @@ fn instance_for_erase_either_patterns(ctx: &TypeContext, ty: TypeExprRef) -> Typ
 struct CaseScrutinee {
     /// The scrutinee type the patterns unify with.
     ty: TypeExprRef,
-    /// The scrutinee type before instantiation, for the exhaustiveness check.
-    generic_ty: TypeExprRef,
     /// `type_cases`'s `erase_either`: reopen closed polymorphic-variant
     /// rows of pattern instances.
     erase_either: bool,
 }
 
-fn type_case_pattern<'a>(
-    tctx: &mut TypeCheckContext<'_>,
-    env: &Env,
-    case: &'a crate::parser::ast::Case,
-    scrutinee: CaseScrutinee,
-    lev: i32,
-) -> TypeCoreResult<PendingSequentialMatchCase<'a>> {
-    let case_has_gadt =
-        pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(case.pc_lhs));
-    match type_case_pattern_impl(tctx, env, case, scrutinee, false, lev) {
-        Ok(case) => Ok(case),
-        Err(TypeCoreError::PatternTypeClash { .. }) if !case_has_gadt => {
-            type_case_pattern_impl(tctx, env, case, scrutinee, true, lev)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn type_case_pattern_impl<'a>(
-    tctx: &mut TypeCheckContext<'_>,
-    env: &Env,
-    case: &'a crate::parser::ast::Case,
-    scrutinee: CaseScrutinee,
-    force_case_local_constraints: bool,
-    lev: i32,
-) -> TypeCoreResult<PendingSequentialMatchCase<'a>> {
-    let CaseScrutinee {
-        ty: scrutinee_ty,
-        generic_ty: generic_scrutinee_ty,
-        erase_either,
-    } = scrutinee;
-    let mut case_env = env.clone();
-    let case_has_gadt =
-        pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(case.pc_lhs));
-    let needs_case_local_constraints = force_case_local_constraints || case_has_gadt;
-
-    let mut state = PatternState::new();
-    state.reset(true);
-
-    // For GADT cases, set the unify state env to a fresh clone of case_env.
-    // OCaml passes a per-case `env ref` to unify_gadt; in Rust, we must
-    // reset the shared unify_state env so equations from prior cases don't leak.
-    // Save old env to restore after propagation.
-    let saved_unify_env = if needs_case_local_constraints {
-        let saved = tctx
-            .unify_state
-            .env()
-            .cloned();
-        tctx.unify_state.set_env(&case_env);
-        saved
-    } else {
-        None
-    };
-    tctx.type_ctx.begin_def();
-    // OCaml compiler/ml/typecore.ml:4430-4433 instances the generic
-    // scrutinee type while the propagation begin_def is active. This creates
-    // fresh copies at the elevated level (L+1). After typecore.ml:4465-4470
-    // closes propagation and generalizes, pattern types become GENERIC,
-    // preventing body unification from contaminating pattern types.
-    let case_scrutinee_ty = if erase_either {
-        instance_for_erase_either_patterns(tctx.type_ctx, scrutinee_ty)
-    } else {
-        crate::types::ctype::instance_in(tctx.type_ctx, env, generic_scrutinee_ty)
-    };
-    // OCaml compiler/ml/typecore.ml:4420-4434: `type_pattern ~lev`, where
-    // `lev` is the `init_env` level (typecore.ml:4387-4395), not the raised
-    // pattern level.
-    let typed_pat_result = type_pattern_with_existentials_at_level(
-        tctx,
-        &case_env,
-        tctx.arena.get_pat(case.pc_lhs),
-        case_scrutinee_ty,
-        PatternOptions {
-            mode: PatternMode::Normal,
-            allow_existentials: true,
-            level: lev,
-        },
-        &mut state,
-        0,
-    );
-    tctx.type_ctx.end_def();
-    let typed_pat = match typed_pat_result {
-        Ok(typed_pat) => typed_pat,
-        Err(err) => {
-            if let Some(old_env) = saved_unify_env {
-                tctx.unify_state.set_env(&old_env);
-            }
-            return Err(err);
-        }
-    };
-    // `type_pattern` returns the pattern's `env ref` (typecore.ml:1960-1969):
-    // the case environment with the existentials, reified abstract types and
-    // GADT equations the pattern introduced. Rust's pattern unification
-    // extended the unify state's copy of the case environment; it becomes
-    // the case environment, then the original unify state env is restored.
-    if needs_case_local_constraints {
-        if let Some(unify_env) = tctx.unify_state.env() {
-            case_env = unify_env.clone();
-        }
-        // Restore the original unify state env
-        if let Some(old_env) = saved_unify_env {
-            tctx.unify_state.set_env(&old_env);
-        }
-    }
-
-    // `type_pattern` extends that environment with the pattern bindings, in
-    // the pattern's warning scope, before the caller unifies or generalizes
-    // the pattern (typecore.ml:1960-1975, 4831-4863).
-    let mut unpacks: Vec<PatternVariable> = Vec::new();
-    crate::types::typemod::with_warning_scope(
-        tctx,
-        tctx.arena,
-        &tctx.arena.get_pat(case.pc_lhs).ppat_attributes,
-        false,
-        |tctx| {
-            for pv in &state.pattern_variables {
-                add_pattern_variable_value(tctx, &mut case_env, pv);
-                if pv.is_module {
-                    // OCaml records unpack vars in reverse insertion order
-                    // (`module_variables := x :: module_variables`).
-                    unpacks.insert(0, pv.clone());
-                }
-            }
-            Ok::<(), TypeCoreError>(())
-        },
-    )?;
-    iter_typed_pattern(&tctx.typed, &typed_pat, &mut |pat| {
-        crate::types::generalize(tctx.type_ctx, pat.pat_type);
-    });
-
-    let pattern_forces = state.take_globalize_forces();
-    Ok(PendingSequentialMatchCase {
-        parsed_case: case,
-        typed_pat,
-        case_env,
-        unpacks,
-        case_has_gadt,
-        pattern_forces,
-    })
-}
-
 fn type_pending_case_body(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
-    pending: PendingSequentialMatchCase<'_>,
+    pending: PendingMatchCase<'_>,
+    has_gadts: bool,
     body_ty: TypeExprRef,
     body_context: Option<ClashSite>,
 ) -> TypeCoreResult<crate::types::typedtree::Case> {
@@ -13089,7 +12771,9 @@ fn type_pending_case_body(
     };
 
     // Type check the body
-    let case_body_ty = if pending.case_has_gadt {
+    let case_has_gadt = has_gadts
+        && pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(pending.parsed_case.pc_lhs));
+    let case_body_ty = if case_has_gadt {
         crate::types::ctype::subst_identity_copy(tctx.type_ctx, body_ty)
     } else {
         body_ty
@@ -13138,38 +12822,15 @@ fn type_try(
     // all pattern types). This ensures as-bound variables (e.g. `| exn as e`)
     // get generalized types so instance() creates fresh copies at use sites.
     let handler_refs: Vec<&crate::parser::ast::Case> = handlers.iter().collect();
-    // OCaml compiler/ml/typecore.ml:2657-2661 routes try handlers through
-    // type_cases, and typecore.ml:4370-4373 scans all patterns for GADTs before
-    // typecore.ml:4420-4434 types any pattern. That scan performs constructor
-    // lookup, so qualified exception patterns such as Js.Exn.Error force their
-    // module before binders in earlier cases are allocated.
-    for case in &handler_refs {
-        if pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(case.pc_lhs)) {
-            break;
-        }
-    }
-    let exn_ty = crate::types::ctype::instance(ctx, ctx.predef_exn());
-    let generic_exn_ty = ctx.predef_exn();
-    let typed_handlers = type_match_cases_batch_non_gadt(
+    let (typed_handlers, _) = type_cases(
         tctx,
         env,
-        &handler_refs,
-        CaseScrutinee {
-            ty: exn_ty,
-            generic_ty: generic_exn_ty,
-            erase_either: false,
-        },
+        ctx.predef_exn(),
         expected_ty,
         Some(ClashSite::TryReturn),
-    )?;
-    finish_non_gadt_type_cases(
-        tctx,
-        env,
+        false,
         loc,
-        expected_ty,
-        exn_ty,
         &handler_refs,
-        &typed_handlers,
     )?;
 
     // JavaScript runs the finally block after the body or catch has already
@@ -13988,6 +13649,9 @@ fn type_function_nary(
                     guarded: false,
                 }],
             );
+            if contains_polyvars {
+                delay_absent_check(tctx, Some(env), std::iter::once(typed));
+            }
             report_unused_match_pattern(
                 tctx,
                 env,

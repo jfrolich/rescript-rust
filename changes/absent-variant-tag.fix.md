@@ -1,0 +1,1 @@
+- A `switch` whose cases name a polymorphic variant tag that the matched value can no longer have is now an error. It compiled to a function that always threw `Match_failure`.

@@ -712,8 +712,9 @@ fn a_dead_declaration_is_its_value_when_that_has_an_effect() {
             [run(b, 1), b.declare(6, IMPURE_DEAD, Some(raw)), run(b, 2)]
         });
     }
-    // One that is read stays, without a value when that is `undefined`.
-    prints("let v5; let v6 = 7;", |b, when| {
+    // One that is read stays, with its value: `undefined` is dropped where the
+    // lowering builds the declaration (js_stmt_make.ml:67), not here.
+    prints("let v5 = undefined; let v6 = 7;", |b, when| {
         [when.over(b, |b| b.undefined(false), |b, value| let_(b, 5, value)), when.over(b, |b| b.int(7), |b, value| let_(b, 6, value))]
     });
 }

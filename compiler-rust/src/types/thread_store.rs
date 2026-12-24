@@ -37,18 +37,27 @@ const STORE_TYPE_ID_BASE: i32 = 1 << 30;
 /// that store and starts empty, so no store outlives the build that published
 /// the signatures it holds and long-running processes do not accumulate every
 /// republished graph.
-static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+///
+/// A unit test's thread counts builds of its own, as it has a world of its own
+/// (`types/world.rs`): a build one test begins ends no other test's.
+#[cfg(not(test))]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+    f(&BUILD_GENERATION)
+}
+
+#[cfg(test)]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    thread_local! {
+        static BUILD_GENERATION: AtomicU64 = const { AtomicU64::new(0) };
+    }
+    BUILD_GENERATION.with(f)
+}
 
 /// Start a new build: stores filled by earlier builds are discarded on their
 /// next lease.
 pub fn begin_build() {
-    // It replaces the shared world under every other test of the process.
-    #[cfg(test)]
-    assert!(
-        std::env::var_os(tests::OWN_PROCESS).is_some(),
-        "a unit test begins a build in a process of its own"
-    );
-    BUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    with_generation(|generation| generation.fetch_add(1, Ordering::SeqCst));
 }
 
 /// Drop what this thread keeps for later compilations: its type store, its
@@ -81,7 +90,7 @@ pub fn release_shared_world() {
 /// Number of builds started with `begin_build` in this process (0 when none
 /// has, e.g. a standalone `bsc` run).
 pub fn build_generation() -> u64 {
-    BUILD_GENERATION.load(Ordering::SeqCst)
+    with_generation(|generation| generation.load(Ordering::SeqCst))
 }
 
 /// First binder stamp handed out to identifiers created while building shared
@@ -142,7 +151,7 @@ impl ThreadTypeStore {
         type_lists: super::type_expr::TypePayloadPool,
         scratch: bool,
     ) -> Self {
-        let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+        let generation = build_generation();
         ThreadTypeStore {
             scratch,
             types,
@@ -530,7 +539,7 @@ pub(crate) fn scratch() -> StoreLease {
 }
 
 pub(crate) fn current() -> StoreLease {
-    let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+    let generation = build_generation();
     let fresh = fresh_store_per_compilation();
     StoreLease(Some(THREAD_TYPE_STORE.with(
         |slot| match slot.borrow_mut().take() {
@@ -544,26 +553,6 @@ pub(crate) fn current() -> StoreLease {
 mod tests {
     use super::*;
     use crate::types::type_expr::GENERIC_LEVEL;
-
-    /// Set in the process [`in_own_process`] starts.
-    pub(super) const OWN_PROCESS: &str = "RESCRIPT_TEST_OWN_PROCESS";
-
-    /// Run `body`, the body of the test `name`, in a process that runs no
-    /// other test: the test starts this executable again with only itself.
-    fn in_own_process(name: &str, body: impl FnOnce()) {
-        if std::env::var_os(OWN_PROCESS).is_some() {
-            return body();
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(OWN_PROCESS, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{text}{errors}");
-        assert!(text.contains("1 passed"), "no test is named {name}: {text}");
-    }
 
     #[test]
     fn store_lease_is_exclusive_and_reused() {
@@ -587,18 +576,16 @@ mod tests {
 
     #[test]
     fn new_build_generation_discards_the_worker_store() {
-        let name = concat!(
-            "types::thread_store::tests::",
-            "new_build_generation_discards_the_worker_store"
-        );
-        in_own_process(name, || {
+        std::thread::spawn(|| {
             let lease = current();
             lease.alloc_type(TypeDesc::Tnil, GENERIC_LEVEL);
             drop(lease);
             assert_eq!(current().type_count(), 1);
             begin_build();
             assert_eq!(current().type_count(), 0);
-        });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

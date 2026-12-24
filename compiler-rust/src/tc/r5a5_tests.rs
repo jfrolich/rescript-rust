@@ -26,7 +26,7 @@ use crate::types::decl::{ConstructorArguments, TypeKind};
 
 /// Units of abbreviations, records and variants (labelled arrows, a
 /// constructor twice in a variant and across a group). What declines is an
-/// alias of a variable of a field's binder and nothing else. `refused_later`
+/// alias of a variable of a field's binder, and one tied recursion. `refused_later`
 /// is as in `r5a4_tests::generated_records_agree_with_todays_checker`.
 #[test]
 fn generated_variants_agree_with_todays_checker() {
@@ -37,9 +37,10 @@ fn generated_variants_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 422,
-            refused: 331,
+            refused: 330,
             refused_later: 27,
             not_built: 0,
+            tied: 1,
             declined: 20,
             mutual: 23,
             mutual_accepted: 6,
@@ -49,7 +50,10 @@ fn generated_variants_agree_with_todays_checker() {
     for seed in 0..800 {
         let text = source(&generate_variants(seed));
         if let Verdict::Declined(reason) = side.judge(&text) {
-            assert_eq!(reason, Declined::PolyType, "{text}");
+            assert!(
+                matches!(reason, Declined::PolyType | Declined::TiedRecursion),
+                "{text}"
+            );
         }
     }
 }
@@ -65,11 +69,12 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
         tally,
         Tally {
             accepted: 160,
-            refused: 295,
+            refused: 294,
             refused_later: 34,
             not_built: 0,
+            tied: 1,
             declined: 11,
-            mutual: 489,
+            mutual: 488,
             mutual_accepted: 160,
         }
     );
@@ -356,7 +361,7 @@ fn an_installed_variant_is_a_datatype() {
     assert_eq!(marked, [true, true, false, false]);
 }
 
-/// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
+/// `Declined::Arity` is an arity of more than 16 bits: of a
 /// declaration and of a constructor. One argument less is built, and its row
 /// has all of them: 65,535 is 255 in 8 bits.
 #[test]
@@ -371,7 +376,7 @@ fn an_arity_of_more_than_sixteen_bits_is_not_built() {
         .reset(&mut side.c, &mut side.scopes, &mut side.st);
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
     for text in [constructor(65_536), declaration] {
-        assert!(side.judge(&text) == Verdict::Declined(Declined::NotBuilt));
+        assert!(side.judge(&text) == Verdict::Declined(Declined::Arity));
     }
 }
 

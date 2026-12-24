@@ -456,7 +456,6 @@ Other printer decisions (each a function in `printer.rs`):
 | Decision | Function |
 | --- | --- |
 | A dead pure declaration is not printed; a dead impure one prints its value as a statement | `statement_desc_prints_anything`, `print_variable_declaration`, `print_expression_statement_with_mark` |
-| `let x = undefined` prints `let x` | `print_variable_declaration` |
 | `function (a, b) { return g(a, b) }` prints `g` | `eta_reduce_function_body` |
 | Arrow or `function`; expression body or block; `{}` for a body that returns undefined; function declaration or `let` | `print_function_expression`, `print_function_declaration`, `single_arrow_function_expr` |
 | A unit function drops its final `return`, and an `else` that only returns undefined | `print_function_body`, `print_function_tail_statement`, `else_block_is_omitted_like_ocaml` |
