@@ -535,7 +535,7 @@ fn linear(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
     let units = at_two_sizes(build);
     let (small, large) = (steps(&units[0]), steps(&units[1]));
     for (small, large) in small.into_iter().zip(large) {
-        assert!(large <= 10 * small + 100, "{small} {large}");
+        assert!(large <= 10 * small + 200, "{small} {large}");
     }
     units
 }

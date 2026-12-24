@@ -2045,7 +2045,13 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         lowered.coerced.reservations.clone(),
     );
     program.modules = lowered.name_imports.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
-    let stats = crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve).ok()?;
+    let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
+        Ok(stats) => stats,
+        Err(reason) => {
+            println!("{reason:?}\n{}", crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false));
+            return None;
+        }
+    };
     // Shown when an assertion of the caller fails: the text the pass names
     // and the replay's names by variable and by import.
     println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false));

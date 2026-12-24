@@ -703,9 +703,8 @@ struct Held<S> {
     bodies: u32,
 }
 
-/// `Frame::leave` of the body of a function literal walked for the
-/// external-shadow decision alone (`Replay::unnamed_literal`): nothing
-/// below it is named.
+/// `Frame::leave` of the body of a function literal the names do not enter
+/// (`Replay::unnamed_literal`): nothing below it is named.
 const QUIET: u32 = u32::MAX - 1;
 
 /// In `Scratch::literals`: the header of a function literal the names do
@@ -722,8 +721,7 @@ pub(crate) struct Scratch<B: JsStmt> {
     pub(super) staged: Vec<B::S>,
     /// The function literals of the held statements, in the order the
     /// descent found them (`JsStmt::below`: operand order): the row of a
-    /// literal the names enter, the header with `UNNAMED` of one walked
-    /// for the external-shadow decision alone.
+    /// literal the names enter, the header with `UNNAMED` of any other.
     literals: Vec<u32>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
@@ -905,8 +903,7 @@ impl Replayed {
 /// cases and not for its scrutinee. The descent is then asked for the
 /// references to globals too, and each is decided where it is found
 /// (`Globals::qualifies`). There every function literal is walked, also
-/// one the names do not enter (without a closed row, or eta-reduced):
-/// its references print (`Replay::unnamed_literal`). Cost, in such a
+/// one the names do not enter (`Replay::unnamed_literal`). Cost, in such a
 /// unit only: one step per statement read where a list is entered, one
 /// per binding entered and left, and the descent in a unit without a
 /// function too.
@@ -1167,8 +1164,11 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             if held.next < held.literals {
                 let entry = self.scratch.literals[(held.first + held.next) as usize];
                 held.next += 1;
-                let opened = if entry & UNNAMED != 0 { self.unnamed_literal(FuncId(entry & !UNNAMED)) } else { self.literal(entry) };
-                if opened {
+                if entry & UNNAMED != 0 {
+                    self.unnamed_literal(FuncId(entry & !UNNAMED));
+                    return;
+                }
+                if self.literal(entry) {
                     return;
                 }
                 continue;
@@ -1228,14 +1228,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let status = super::project::status(&*self.js, self.bir, self.plan, &statement);
             self.js.set_status(self.bir, &mut statement, status);
         }
+        // Not printed: nothing in it is named. Its functions are walked all the
+        // same: their lists get what the splice and the projections put in
+        // them, so that the tree declares what it reads, their declarations a
+        // status, and the references to globals are decided. The legacy pass
+        // rewrites these, and one that is left keeps its name from every
+        // variable of the unit.
         let omitted = kind == Kind::Declare && self.declaration(&statement) == Declaration::Omit;
-        // Not printed: nothing in it is named. The references to globals are
-        // decided there too: the legacy pass rewrites them, and one that is
-        // left keeps its name from every variable of the unit.
-        if omitted && !self.globals.active {
-            self.scratch.staged.push(statement);
-            return;
-        }
         // Below a literal the names do not enter nothing is named either.
         let quiet = omitted || self.quiet != 0;
         match kind {
@@ -1293,24 +1292,24 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
         let first = self.scratch.literals.len();
         let (log, found, globals) = (self.log, &mut self.scratch.literals, &mut *self.globals);
-        let mut named = 0;
+        let (mut named, mut closed) = (0, 0);
         let read = self.js.below(self.bir, &mut statement, self.want, |below| match below {
             Below::Function(header) => {
-                match log.scope(header) {
-                    Some(scope) if !quiet && log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0 => {
+                let row = log.scope(header).filter(|scope| log.rows[scope.0 as usize].flags & ScopeRow::CLOSED != 0);
+                closed += u32::from(row.is_some());
+                match row {
+                    Some(scope) if !quiet => {
                         found.push(scope.0);
                         named += 1;
                     }
-                    // Not named, and walked all the same where the
-                    // references to globals are decided. Outside a quiet
+                    // Not named, and walked all the same. Outside a quiet
                     // walk every literal has a closed row (THREE_TREES
                     // 11.4, "T6r", corrections after the review of the
                     // thirteenth turn, item 3).
-                    _ if active => {
+                    _ => {
                         debug_assert!(quiet, "a function literal without a closed row outside a quiet walk");
                         found.push(UNNAMED | header.0);
                     }
-                    _ => debug_assert!(quiet, "a function literal without a closed row outside a quiet walk"),
                 }
                 false
             }
@@ -1324,10 +1323,10 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             // references to globals in every statement.
             self.globals.steps += read as usize;
         }
-        if named != 0 && !active {
+        if closed != 0 && !active {
             // A header has one literal, so a row is found once and the
             // count cannot pass zero.
-            self.unfound = self.unfound.checked_sub(named).expect("a function literal found twice");
+            self.unfound = self.unfound.checked_sub(closed).expect("a function literal found twice");
             if self.unfound == 0 {
                 self.want = 0;
             }
@@ -1458,7 +1457,12 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             } else {
                 self.js.set_literal_body(self.bir, header, list);
             }
-            return self.unnamed_literal(header);
+            // The body is one call of its parameters: only a reference to a
+            // global is left to read.
+            if self.globals.active {
+                self.unnamed_literal(header);
+            }
+            return self.globals.active;
         }
         let function = self.bir.function(info.function);
         let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
@@ -1475,22 +1479,19 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         true
     }
 
-    /// The body of a function literal the names do not enter (one
-    /// without a closed row, one the printer eta-reduces, one below
-    /// either), walked in an active unit for the external-shadow decision
-    /// alone: its references print. A `QUIET` frame, under which nothing
-    /// is named. Returns whether a frame was opened: never in a unit that
-    /// is not active. Cost: O(1) and `enter_function`.
-    fn unnamed_literal(&mut self, header: FuncId) -> bool {
-        if !self.globals.active {
-            return false;
-        }
+    /// The body of a function literal the names do not enter: one in a
+    /// declaration that is not printed, one the printer eta-reduces, one
+    /// without a closed row, one below any of these. A `QUIET` frame, under
+    /// which nothing is named. Cost: O(1), and `enter_function` in an active
+    /// unit.
+    fn unnamed_literal(&mut self, header: FuncId) {
         let list = self.js.literal_body(self.bir, header);
         let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
         self.open(list, changed, QUIET);
         self.quiet += 1;
-        self.enter_function(header, list);
-        true
+        if self.globals.active {
+            self.enter_function(header, list);
+        }
     }
 
     /// The bindings of the function literal `header` whose body `list`
