@@ -7,6 +7,7 @@ use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_hit::hit_variable;
+use crate::lambda::lam_pass_collect::element_of_lambda;
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::lam_stats::{Element, IdKind, IdentTable};
 use crate::lambda::lam_tag_info::TagInfo;
@@ -141,6 +142,23 @@ pub fn field_flatten_get(
             Some(Element::SimpleForm(l)) => *l,
             Some(Element::Na) | None => fallback(a),
         },
+        // The block OCaml builds holds `None` for each field that is not
+        // written.
+        Some(IdKind::SparseRecord(block)) => {
+            let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(*block) else {
+                unreachable!("a sparse record is a block")
+            };
+            let (Some(fields), FieldDbgInfo::Record { name }) = (tag.record_fields(), info) else {
+                return fallback(a);
+            };
+            match fields.iter().position(|(field, _)| field == name) {
+                Some(at) => match element_of_lambda(a, args[at]) {
+                    Element::SimpleForm(l) => l,
+                    Element::Na => fallback(a),
+                },
+                None => a.const_(Constant::none()),
+            }
+        }
         Some(IdKind::Constant(c)) => {
             let picked = match a.constant(*c) {
                 // lam_util.ml:214-224.
@@ -152,12 +170,16 @@ pub fn field_flatten_get(
                     };
                     let fields = &record.fields;
                     match info {
-                        FieldDbgInfo::Record { name } => fields
-                            .iter()
-                            .position(|(field_name, _)| field_name == name)
-                            .and_then(|idx| elements.get(idx))
-                            .filter(|c| !c.is_allocating())
-                            .cloned(),
+                        FieldDbgInfo::Record { name } => {
+                            match fields.iter().position(|(field_name, _)| field_name == name) {
+                                Some(idx) => elements
+                                    .get(idx)
+                                    .filter(|c| !c.is_allocating())
+                                    .cloned(),
+                                // Not written, see `SparseRecord`.
+                                None => tag_info.is_sparse().then(Constant::none),
+                            }
+                        }
                         _ => None,
                     }
                 }

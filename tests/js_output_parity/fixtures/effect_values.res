@@ -113,6 +113,36 @@ module Projections = {
   }
 }
 
+// A record of 20 or more fields, some optional: a field that is not written is
+// not the element at its position among the written ones.
+module Wide = {
+  type wide = {
+    k: int,
+    a1?: int, a2?: int, a3?: int, a4?: int, a5?: int, a6?: int, a7?: int,
+    a8?: int, a9?: int, a10?: int, a11?: int, a12?: int, a13?: int, a14?: int,
+    a15?: int, a16?: int, a17?: int, a18?: int, a19?: int,
+    l: int,
+  }
+  let constant = () => {
+    let p = {k: 1, a3: 33, l: 2}
+    g(p)
+    (p.a1, p.a2, p.a3, p.l)
+  }
+  let variables = (n, m) => {
+    let p = {k: n, a3: m, l: 2}
+    g(p)
+    (p.a1, p.a2, p.a3, p.l)
+  }
+  let tested = (n, m, o) => {
+    let p = {k: n, a5: ?o, a6: n, l: m}
+    g(p)
+    switch p.a1 {
+    | Some(x) => x
+    | None => p.l
+    }
+  }
+}
+
 let _ = {...base, x: f(1)}
 let _ = {
   ...base,

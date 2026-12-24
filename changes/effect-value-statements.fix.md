@@ -1,2 +1,3 @@
 - Rust compiler: print a record evaluated only for its effect in parentheses, instead of as invalid JavaScript.
 - Rust compiler: keep the import of an external module whose only use is removed, keep and drop the pure parts of a value evaluated for its effect as OCaml does, read a variant's fields by position, and emit no unreachable branch after a constant test.
+- Rust compiler: read an optional field that a literal of a record type with 20 or more fields leaves out as `undefined`. It could get the value of another field.
