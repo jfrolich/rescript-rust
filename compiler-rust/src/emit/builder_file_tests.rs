@@ -437,7 +437,8 @@ impl<'a, 'r> Walk<'a, 'r> {
                 let init = info.init.map(|e| self.expr(e)).transpose()?;
                 let end = self.expr(info.end)?;
                 let computed = walk::finish_binding(a, info.end);
-                let finish = if computed { self.names.finish(s) } else { "" };
+                // A loop that is not printed has no name for it.
+                let finish = if computed { self.names.finish_named(s).unwrap_or("") } else { "" };
                 let finish = self.tables.add(finish);
                 let body = self.list(info.body)?;
                 let bound = Bound { end, direction: info.direction, finish };
@@ -638,6 +639,29 @@ thread_local! {
     static OUTCOMES: std::cell::RefCell<Outcomes> = std::cell::RefCell::default();
 }
 
+/// The legacy printer's text of the file of `program`.
+pub(in crate::emit) fn legacy_text(
+    program: &JsDepsProgram,
+    resolver: &ModulePathResolver,
+    directives: &[String],
+    options: FileOptions,
+) -> String {
+    let FileOptions { debug, jsx_preserve, header } = options;
+    crate::js_ir::program_printer::print_deps_program_with_directives_and_options(
+        program,
+        Some(resolver),
+        directives,
+        debug,
+        jsx_preserve,
+        header,
+    )
+}
+
+/// `text` as `reformat` writes it; `Err` when it is no JavaScript.
+pub(in crate::emit) fn reformatted(text: &str) -> std::result::Result<String, String> {
+    reformat(text, ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() })
+}
+
 /// Give a file of `emit::program` to the builder: the same text and the same
 /// source map. A file today's emitter refuses is compared with the legacy
 /// printer after `reformat`, without its source map, when the builder writes
@@ -660,17 +684,7 @@ pub(in crate::emit) fn compare(
     };
     match built(program, resolver, directives, options, None) {
         Ok((text, _)) => {
-            let FileOptions { debug, jsx_preserve, header } = options;
-            let legacy = crate::js_ir::program_printer::print_deps_program_with_directives_and_options(
-                program,
-                Some(resolver),
-                directives,
-                debug,
-                jsx_preserve,
-                header,
-            );
-            let mode = ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() };
-            let (written, legacy) = (reformat(&text, mode), reformat(&legacy, mode));
+            let (written, legacy) = (reformatted(&text), reformatted(&legacy_text(program, resolver, directives, options)));
             if written.is_ok() && legacy.is_err() {
                 return OUTCOMES.with_borrow_mut(|outcomes| outcomes.mended.entry(reason).or_default().push(text));
             }

@@ -1028,3 +1028,7 @@ enum Else<'a> {
 fn function_place(row: Row) -> u8 {
     place::TAIL | if row.aux & fun::RETURN_UNIT != 0 { place::UNIT } else { 0 }
 }
+
+#[cfg(test)]
+#[path = "builder_seal_tests.rs"]
+mod tests;

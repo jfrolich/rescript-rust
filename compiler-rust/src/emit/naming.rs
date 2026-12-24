@@ -115,6 +115,12 @@ impl Names {
         self.printed.contains_key(id)
     }
 
+    /// The name of the bound of a loop that is printed.
+    #[cfg(test)]
+    pub(super) fn finish_named(&self, s: Stmt) -> Option<&str> {
+        self.finishes.get(&s).map(|name| name.as_str())
+    }
+
     pub(super) fn finish(&self, s: Stmt) -> &str {
         &self.finishes[&s]
     }
