@@ -1,11 +1,11 @@
 //! The type declarations of the unit being checked (`transl_type_decl`,
 //! compiler/ml/typedecl.ml:1488-1682). Built so far (CHECKER_REWRITE.md
-//! 10.7, 10.13): the predefined types (R5a-1) and the life of a group of
-//! abstract types and abbreviations (R5a-3): entered, translated,
-//! generalized, installed, and forgotten with its unit. The rows of
-//! members and warning 30 are laid out for R5a-4 and R5a-5, which fill
-//! them; the checks of a generalized group (steps 12 to 23 of 10.3) are
-//! R5a-6's to R5a-8's and are called from [`Decls::check_group`].
+//! 10.7, 10.13, 10.14): the predefined types (R5a-1), the life of a group
+//! of abstract types and abbreviations (R5a-3): entered, translated,
+//! generalized, installed, and forgotten with its unit; and records with
+//! their labels and warning 30 (R5a-4). The checks of a generalized group
+//! (steps 12 to 23 of 10.3) are R5a-6's to R5a-8's and are called from
+//! [`Decls::check_group`].
 //!
 //! A type of the unit is a *type index*: a row of `expand::TypeTable`,
 //! the payload of its binder and the `a` of its constructor nodes. The
@@ -20,12 +20,15 @@ use super::expand::{
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
+use super::segment::{EXTENDED, ExtraDescriptor};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
 use super::walk::typetexp::{Annot, AnnotState};
+use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
-    ClosedFlag, CoreTypeDesc, PrivateFlag, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
+    ClosedFlag, CoreTypeDesc, LabelDeclaration, MutableFlag, PrivateFlag, TypeDeclaration,
+    TypeDeclarationOrigin, TypeKind,
 };
 
 /// [`DeclRow::kind`].
@@ -53,6 +56,10 @@ pub const ROW_OF: u8 = 8;
 /// The group is recursive and the declaration has no final row yet: its
 /// `TypeInfo` is the stub of `enter_type` (compiler/ml/typedecl.ml:67-103).
 pub const STUB: u8 = 16;
+/// A record represented as a JavaScript array (`Record_array`,
+/// compiler/ml/record_runtime.ml:29-34); any other is `Record_regular`.
+/// (R5a-4)
+pub const RECORD_ARRAY: u8 = 32;
 
 /// [`MemberRow::flags`]: a mutable label. (An optional label declines in
 /// R5a, `Declined::RecordAttribute`: there is no bit for it yet.)
@@ -60,7 +67,7 @@ pub const MEMBER_MUTABLE: u32 = 1;
 /// The scheme holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
 /// slice of R5a sets it: rows decline.
 pub const MEMBER_OPEN_ROW: u32 = 2;
-/// The number of arguments of a constructor starts at this bit.
+/// The number of types of the member starts at this bit: 1 for a label.
 pub const MEMBER_ARGS_SHIFT: u32 = 8;
 
 /// One type declaration of the unit being checked, at its TYPE INDEX in
@@ -101,17 +108,44 @@ pub const NO_DECL: DeclRow = DeclRow {
     variance: super::graph::NONE,
 };
 
-/// One constructor or label of a declaration of the unit.
+/// One constructor or label of a declaration of the unit. Its position in
+/// the declaration, which is all OCaml knows it by (`lbl_pos`, `position`,
+/// compiler/ml/datarepr.ml:155-180, 260-280), is its index less
+/// [`DeclRow::members`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct MemberRow {
     pub name: Name,
-    /// A row of [`Decls::schemes`]: the template of the tuple
-    /// `(parameters.., arguments.., result)`.
+    /// The row of [`Decls::schemes`] of its declaration.
     pub scheme: u32,
-    /// A constructor's tag or a label's position.
-    pub tag_or_pos: u32,
+    /// The first of its types in [`Decls::types`]; `flags` has their number.
+    pub types: u32,
     pub flags: u32,
+}
+
+impl MemberRow {
+    /// O(1): the range of its types in [`Decls::types`].
+    pub fn types(self) -> std::ops::Range<usize> {
+        let first = self.types as usize;
+        first..first + (self.flags >> MEMBER_ARGS_SHIFT) as usize
+    }
+}
+
+/// The scheme of the members of one declaration, written by
+/// [`Decls::install`] (CHECKER_REWRITE 10.14, decision 32). (R5a-4)
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct MemberScheme {
+    /// The template of the tuple `(parameters.., the types of every member
+    /// in order.., result)`: the root is its first node, so slot `i` of the
+    /// tuple is slot `i` of the template (`template::slots`), and a type
+    /// at `t` of [`Decls::types`] is slot `arity + t - the declaration's
+    /// first`.
+    pub template: Template,
+    /// The generic node of the declaration's type over its own parameters:
+    /// what every member's instance is a member of (`lbl_res`, `ty_res` of
+    /// compiler/ml/datarepr.ml:149, 290). Its `a` is the type index.
+    pub result: Ty,
 }
 
 /// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
@@ -133,6 +167,9 @@ pub struct DeclWarning {
     /// label and clear for a constructor.
     pub second: u32,
 }
+
+/// [`DeclWarning::second`] bit of a label.
+pub const LABEL_WARNING: u32 = 1 << 31;
 
 /// What `Predef` declares of one type (compiler/ml/predef.ml:215-445).
 /// Its layout, its members and its shape (`type_shape`,
@@ -224,7 +261,11 @@ pub struct Decls {
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
-    pub schemes: Vec<Template>,
+    /// The nodes of the types of every member, in order. (R5a-4)
+    pub types: Vec<Ty>,
+    /// One row a record or a variant; that of one without members (`{}`)
+    /// is never filled, and no member names it. (R5a-4)
+    pub schemes: Vec<MemberScheme>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
@@ -245,10 +286,15 @@ pub struct Decls {
     pub warnings: Vec<DeclWarning>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
-    /// has none. Empty of entries between groups.
+    /// has none. Empty of entries but inside [`Decls::duplicates`].
     pub first_constructor: Vec<u32>,
     /// The same for labels.
     pub first_label: Vec<u32>,
+    /// By [`Name`]: the generation of the declaration that last had a
+    /// member of that name; one generation a declaration with members, so
+    /// that a name met twice in one is found with one load. (R5a-4)
+    pub member_marks: Vec<u32>,
+    pub member_generation: u32,
     /// By node: the generation of [`Decls::cyclic_abbrev`] that met it.
     pub cycle_marks: Vec<u32>,
     pub cycle_generation: u32,
@@ -366,6 +412,7 @@ impl Decls {
             prefix: _,
             rows,
             members,
+            types,
             schemes,
             params,
             variance,
@@ -376,11 +423,14 @@ impl Decls {
             warnings,
             first_constructor: _,
             first_label: _,
+            member_marks: _,
+            member_generation: _,
             cycle_marks: _,
             cycle_generation: _,
         } = self;
         rows.clear();
         members.clear();
+        types.clear();
         schemes.clear();
         params.clear();
         variance.clear();
@@ -433,6 +483,7 @@ impl Decls {
         }
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
+        self.duplicates(annot.scopes, group);
         if recursive {
             self.close_stubs(annot.c)?;
         } else {
@@ -542,11 +593,12 @@ impl Decls {
 
     /// Step 5: `transl_declaration` of declaration `at` of the group
     /// (compiler/ml/typedecl.ml:414-792, called at 1549-1557) for an
-    /// abstract type and an abbreviation, in its order:
+    /// abstract type, an abbreviation and a record, in its order:
     /// `reset_type_variables` and `begin_def` (420-421), the parameters
     /// (422, `make_params` 165-170, [`Annot::transl_type_param`]), the
-    /// manifest under the fixed policy (732-738: `no_row` is true for all
-    /// but a fixed type), `end_def` (764), and for a manifest of a
+    /// labels ([`Decls::labels`]), the manifest under the fixed policy
+    /// (732-738: `no_row` is true for all but a fixed type), `end_def`
+    /// (764), and for a manifest of a
     /// recursive group [`Decls::cyclic_abbrev`] (773-778). Uses of the
     /// group's own types are recorded for the declaration
     /// (`Scopes::declare`). An error of any of them is `Stop::Error`.
@@ -557,8 +609,8 @@ impl Decls {
     /// chain to give it, which over a unit of n aliases one on the other is
     /// n * n / 2 expansions.
     ///
-    /// Cost: 1 step, 1 a parameter, the annotation's, and the chain of
-    /// `cyclic_abbrev`. (R5a-3)
+    /// Cost: 1 step, 1 a parameter, the labels', the annotation's, and the
+    /// chain of `cyclic_abbrev`. (R5a-3, R5a-4)
     pub fn translate(
         &mut self,
         annot: &mut Annot<'_>,
@@ -581,6 +633,9 @@ impl Decls {
             let param = annot.transl_type_param(param)?;
             self.params.push(param);
         }
+        if let TypeKind::Ptype_record(labels) = &declaration.ptype_kind {
+            self.labels(annot, type_index, labels)?;
+        }
         if let Some(root) = declaration.ptype_manifest {
             self.rows[type_index as usize].manifest = annot.transl_simple_type(root, true)?;
         }
@@ -590,6 +645,161 @@ impl Decls {
             return Err(Stop::Error);
         }
         Ok(())
+    }
+
+    /// `transl_labels` of a record (compiler/ml/typedecl.ml:172-229): first
+    /// `Record_runtime.check_duplicated_labels` over all the names
+    /// (record_runtime.ml:38-59; `Stop::Error`, `Duplicate_label`, before
+    /// any type is translated), a [`MemberRow`] a label on the way; then
+    /// the type of each field under the fixed policy. OCaml wraps a type
+    /// that is not polymorphic in `Ptyp_poly []` (`force_poly`, 194) and
+    /// takes a `Tpoly` without variables off again (217-219): here nothing
+    /// is wrapped, and what is left to take off is a binder none of whose
+    /// variables occurs (`{m: 'a. int}`).
+    ///
+    /// The record is [`RECORD_ARRAY`] when its names are `0`, `1`, .. in
+    /// order (`Record_runtime.is_array`); a name `@as` gives, an optional
+    /// field and a spread have declined (`unbuilt`).
+    ///
+    /// Cost: 2 steps a label and its annotation's; the text of a name is
+    /// compared with its position while every one before it was equal.
+    /// (R5a-4)
+    fn labels(
+        &mut self,
+        annot: &mut Annot<'_>,
+        type_index: u32,
+        labels: &[LabelDeclaration],
+    ) -> Result<(), Stop> {
+        self.start_members(type_index, RECORD);
+        let mut array = !labels.is_empty();
+        for (at, label) in labels.iter().enumerate() {
+            let mutable = match label.pld_mutable {
+                MutableFlag::Mutable => MEMBER_MUTABLE,
+                MutableFlag::Immutable => 0,
+            };
+            let types = (self.types.len() + at) as u32;
+            let flags = mutable | 1 << MEMBER_ARGS_SHIFT;
+            self.member(annot, label.pld_name.txt, types, flags)?;
+            array = array && is_position(annot.arena.get_string(label.pld_name.txt), at);
+        }
+        let row = &mut self.rows[type_index as usize];
+        row.member_len = labels.len() as u32;
+        if array {
+            row.flags |= RECORD_ARRAY;
+        }
+        for label in labels {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = annot.transl_simple_type(label.pld_type, true)?;
+            let ty = without_empty_binder(annot.c, ty);
+            self.types.push(ty);
+        }
+        Ok(())
+    }
+
+    /// The members of declaration `type_index`, of kind `kind`, start here:
+    /// its row, the row of its scheme (filled by [`Decls::install`]), and a
+    /// new generation of [`Decls::member_marks`]. O(1). (R5a-4)
+    fn start_members(&mut self, type_index: u32, kind: u8) {
+        let row = &mut self.rows[type_index as usize];
+        row.kind = kind;
+        row.members = self.members.len() as u32;
+        self.schemes.push(MemberScheme {
+            template: held(Ty(NONE)),
+            result: Ty(NONE),
+        });
+        self.member_generation = match self.member_generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.member_marks.clear();
+                1
+            }
+        };
+    }
+
+    /// One member more of the declaration of the last
+    /// [`Decls::start_members`]; `Stop::Error` when it has one of that name
+    /// (`Duplicate_label`, `Duplicate_constructor`). 1 step: one
+    /// `StrNames::name`, one mark. (R5a-4)
+    fn member(
+        &mut self,
+        annot: &mut Annot<'_>,
+        name: StrIdx,
+        types: u32,
+        flags: u32,
+    ) -> Result<(), Stop> {
+        #[cfg(test)]
+        super::steps::tick();
+        let name = annot
+            .st
+            .strs
+            .name(annot.arena, &mut annot.scopes.names, name);
+        let at = name.0 as usize;
+        if at >= self.member_marks.len() {
+            self.member_marks
+                .resize(annot.scopes.names.len() as usize, 0);
+        }
+        if self.member_marks[at] == self.member_generation {
+            return Err(Stop::Error);
+        }
+        self.member_marks[at] = self.member_generation;
+        self.members.push(MemberRow {
+            name,
+            scheme: self.schemes.len() as u32 - 1,
+            types,
+            flags,
+        });
+        Ok(())
+    }
+
+    /// Step 7: `check_duplicates` of the group (compiler/ml/typedecl.ml:
+    /// 1441-1470, called at 1577). A member whose name a member of the same
+    /// kind of an earlier declaration has is warning 30, at the SECOND
+    /// member and against the FIRST declaration that has the name, however
+    /// many had it since: a [`DeclWarning`] row, after every warning the
+    /// translation of the group raised. No declaration has a name twice
+    /// ([`Decls::member`]). `group` is read for the location only.
+    ///
+    /// Cost: 2 steps a member: one to look and write, one to empty the
+    /// table, by the group's own members. (R5a-4)
+    pub fn duplicates(&mut self, scopes: &Scopes, group: &[TypeDeclaration]) {
+        for (index, declaration) in group.iter().enumerate() {
+            let type_index = self.group + index as u32;
+            let row = self.rows[type_index as usize];
+            let members = row.members as usize..(row.members + row.member_len) as usize;
+            for (at, member) in self.members[members].iter().enumerate() {
+                #[cfg(test)]
+                super::steps::tick();
+                let name = member.name.0 as usize;
+                if name >= self.first_label.len() {
+                    self.first_label.resize(scopes.names.len() as usize, NONE);
+                }
+                let first = self.first_label[name];
+                if first == NONE {
+                    self.first_label[name] = type_index;
+                    continue;
+                }
+                let TypeKind::Ptype_record(labels) = &declaration.ptype_kind else {
+                    continue;
+                };
+                self.warnings.push(DeclWarning {
+                    at: scopes.warnings.len() as u32,
+                    loc: labels[at].pld_loc.0,
+                    name: member.name,
+                    first,
+                    second: type_index | LABEL_WARNING,
+                });
+            }
+        }
+        for type_index in self.group..self.group + self.group_len {
+            let row = self.rows[type_index as usize];
+            let members = row.members as usize..(row.members + row.member_len) as usize;
+            for member in &self.members[members] {
+                #[cfg(test)]
+                super::steps::tick();
+                self.first_label[member.name.0 as usize] = NONE;
+            }
+        }
     }
 
     /// `Ctype.cyclic_abbrev env id ty` (compiler/ml/ctype.ml:4259-4274),
@@ -729,8 +939,13 @@ impl Decls {
     /// t<'a> = int as 'a`), and so can step 10. The memos are forgotten
     /// with the rows they were made from.
     ///
+    /// The members of a declaration are generalized after its parameters
+    /// and before its manifest, and captured ONCE, all of them with the
+    /// parameters ([`MemberScheme`]), so that a node two fields share is
+    /// one node of the scheme and no field pays for the parameters again.
+    ///
     /// Cost: 2 steps a declaration, 1 a node generalized, 1 a node and 1 a
-    /// slot captured, 1 a parameter. (R5a-3)
+    /// slot captured, 1 a parameter, 1 a member's type. (R5a-3, R5a-4)
     pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
         c.cleanup_abbrev();
         let group = self.group..self.group + self.group_len;
@@ -740,6 +955,11 @@ impl Decls {
             let row = self.rows[type_index as usize];
             for at in row.params..row.params + u32::from(row.arity) {
                 c.generalize(self.params[at as usize]);
+            }
+            for &ty in &self.types[self.types_of(row)] {
+                #[cfg(test)]
+                super::steps::tick();
+                c.generalize(ty);
             }
             if row.manifest.0 != NONE {
                 c.generalize(row.manifest);
@@ -764,6 +984,12 @@ impl Decls {
                 c.types.constrained_bits.resize(type_index as usize + 1, 0);
                 c.types.constrained_bits[type_index as usize] = bits;
             }
+            if row.kind != ABSTRACT {
+                c.types.rows[type_index as usize].flags |= DATATYPE;
+            }
+            if row.member_len != 0 {
+                self.capture_members(c, type_index);
+            }
             if row.manifest.0 != NONE {
                 let slot = c.types.info(type_index).manifest;
                 let slot = capture_manifest(c, &self.params[params], row.manifest, slot);
@@ -774,6 +1000,46 @@ impl Decls {
         }
         self.mark_group(c);
         c.types.open_group = false;
+    }
+
+    /// O(1): the range of the types of every member of a declaration in
+    /// [`Decls::types`]: they are translated one after the other.
+    fn types_of(&self, row: DeclRow) -> std::ops::Range<usize> {
+        if row.member_len == 0 {
+            return 0..0;
+        }
+        let first = self.members[row.members as usize];
+        let last = self.members[(row.members + row.member_len) as usize - 1];
+        first.types as usize..last.types().end
+    }
+
+    /// The scheme of a generalized declaration that has members: one
+    /// constructor node for its type and one capture of the tuple of its
+    /// parameters, its members' types and that node.
+    ///
+    /// Cost: `Graph::capture`'s, 1 step a node and 1 a slot: a record of n
+    /// fields of `int` and p parameters is n + p + 2 nodes and 2 n + 2 p + 2
+    /// slots. (R5a-4)
+    fn capture_members(&mut self, c: &mut Checker, type_index: u32) {
+        let row = self.rows[type_index as usize];
+        let params = &self.params[row.params as usize..][..usize::from(row.arity)];
+        let b = c.g.lists.len() as u32;
+        c.g.lists.push(Ty(NONE));
+        c.g.lists.extend_from_slice(params);
+        let result = c.g.push(Node {
+            head: CONSTR | u32::from(row.arity) << 8,
+            level: GENERIC,
+            a: type_index,
+            b,
+        });
+        let b = c.g.lists.len() as u32;
+        c.g.lists.extend_from_slice(params);
+        c.g.lists.extend_from_slice(&self.types[self.types_of(row)]);
+        c.g.lists.push(result);
+        let root = tuple_from(&mut c.g, b);
+        let template = c.g.capture(root);
+        let scheme = self.members[row.members as usize].scheme;
+        self.schemes[scheme as usize] = MemberScheme { template, result };
     }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
@@ -814,6 +1080,29 @@ fn tuple_from(g: &mut Graph, b: u32) -> Ty {
         a: 0,
         b,
     })
+}
+
+/// `Tpoly (t, []) -> t` (compiler/ml/typedecl.ml:217-219): the type of a
+/// field below a binder none of whose variables it holds. O(1): two loads,
+/// and for a polymorphic type its descriptor. (R5a-4)
+fn without_empty_binder(c: &mut Checker, ty: Ty) -> Ty {
+    let found = c.g.repr(ty);
+    let node = c.g.nodes[found.0 as usize];
+    let empty = node.head & EXTENDED != 0
+        && node.arity() == 1
+        && c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
+    if empty {
+        c.g.lists[node.b as usize]
+    } else {
+        ty
+    }
+}
+
+/// `name = string_of_int position` (compiler/ml/record_runtime.ml:29-34).
+/// O(digits), no allocation.
+fn is_position(name: &str, position: usize) -> bool {
+    let canonical = name == "0" || !name.starts_with('0');
+    canonical && name.bytes().all(|byte| byte.is_ascii_digit()) && name.parse() == Ok(position)
 }
 
 /// O(1): the template that holds `ty`, a node that is not generic, and no
@@ -941,13 +1230,12 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     }
 }
 
-/// The first feature of `declaration` that no slice up to R5a-3 builds, as
+/// The first feature of `declaration` that no slice up to R5a-4 builds, as
 /// the variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
-/// asks the same of a whole unit). `NotBuilt` is a record (R5a-4), a
-/// variant (R5a-5), and a declaration of more than 65,535 parameters, which
-/// no row holds. What an annotation of the declaration has is the walk's to
-/// decline. O(1) plus the constructors of a variant and the aliases around
-/// a private manifest; no step.
+/// asks the same of a whole unit). `NotBuilt` is a variant (R5a-5) and a
+/// declaration of more than 65,535 parameters, which no row holds. What an
+/// annotation of the declaration has is the walk's to decline. O(1) plus
+/// the members and the aliases around a private manifest; 1 step a label.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
     if let Some(attribute) = declaration.ptype_attributes.first() {
         return Err(match arena.get_string(attribute.0.txt) {
@@ -978,12 +1266,26 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         {
             return Err(Declined::GadtConstructor);
         }
-        TypeKind::Ptype_variant(_) | TypeKind::Ptype_record(_) => {
-            return Err(if declaration.ptype_manifest.is_some() {
-                Declined::Reexport
-            } else {
-                Declined::NotBuilt
-            });
+        TypeKind::Ptype_variant(_) | TypeKind::Ptype_record(_)
+            if declaration.ptype_manifest.is_some() =>
+        {
+            return Err(Declined::Reexport);
+        }
+        TypeKind::Ptype_variant(_) => return Err(Declined::NotBuilt),
+        TypeKind::Ptype_record(labels) => {
+            for label in labels {
+                #[cfg(test)]
+                super::steps::tick();
+                if arena.get_string(label.pld_name.txt) == "..." {
+                    return Err(Declined::RecordSpread);
+                }
+                if label.pld_optional
+                    || label.pld_runtime_name.is_some()
+                    || !label.pld_attributes.is_empty()
+                {
+                    return Err(Declined::RecordAttribute);
+                }
+            }
         }
     }
     if !declaration.ptype_cstrs.is_empty() {
@@ -1020,6 +1322,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 32);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
+        assert_eq!(std::mem::size_of::<MemberScheme>(), 20);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
     }
 
