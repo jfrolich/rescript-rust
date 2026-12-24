@@ -1097,11 +1097,19 @@ mod tests {
 
     /// The program `let t = [x, 1]; <body>` after the pass.
     fn after_a_tuple(body: impl FnOnce(&mut JsArena, Ident, Ident) -> Vec<Stmt>) -> String {
+        around_a_tuple(|_, _| vec![], body)
+    }
+    /// The program `<before>; let t = [x, 1]; <body>` after the pass.
+    fn around_a_tuple(
+        before: impl FnOnce(&mut JsArena, Ident) -> Vec<Stmt>,
+        body: impl FnOnce(&mut JsArena, Ident, Ident) -> Vec<Stmt>,
+    ) -> String {
         let mut j = JsArena::new();
         let (x, t) = (Ident::create_local("x"), Ident::create_local("t"));
         let items = [E::var(x, &mut j), E::int(1, &mut j)];
         let tuple = E::caml_block(&items, MutableFlag::Immutable, TagInfo::Tuple, &mut j);
-        let mut block = vec![S::define(t, Some(tuple), LetKind::Strict, &mut j)];
+        let mut block = before(&mut j, t);
+        block.push(S::define(t, Some(tuple), LetKind::Strict, &mut j));
         block.extend(body(&mut j, x, t));
         let mut program = Program::new_in(block, vec![], j);
         let id_gen = IdGenerator::with_start_stamp(Ident::current_local_stamp());
@@ -1160,6 +1168,40 @@ mod tests {
         });
         assert_eq!(text.matches("f(t[0]);").count(), 2, "{text}");
         assert_eq!(text.matches("f(1);").count(), 2, "{text}");
+        assert!(text.contains("t[0] = 5;"), "{text}");
+    }
+
+    /// The object of a target is a read, for which OCaml's text is right.
+    #[test]
+    fn the_object_of_an_assigned_field_is_read() {
+        let text = after_a_tuple(|j, _, t| {
+            let t = E::var(t, j);
+            let object = item(j, t, 0);
+            let field = E::static_index(object, "p", None, j);
+            vec![write(j, field, 3)]
+        });
+        assert!(text.contains("x.p = 3;"), "{text}");
+    }
+
+    /// What the first run found is not known before its definition in the
+    /// second either.
+    #[test]
+    fn the_second_run_starts_without_the_literals_of_the_first() {
+        let text = around_a_tuple(
+            |j, t| {
+                let t = E::var(t, j);
+                let read = item(j, t, 1);
+                let f = E::var(Ident::create_persistent("f"), j);
+                let call = E::call(f, &[read], Default::default(), j);
+                vec![S::exp(call, j)]
+            },
+            |j, _, t| {
+                let t = E::var(t, j);
+                let target = item(j, t, 0);
+                vec![write(j, target, 5)]
+            },
+        );
+        assert!(text.contains("f(t[1]);"), "{text}");
         assert!(text.contains("t[0] = 5;"), "{text}");
     }
 
