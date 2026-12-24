@@ -465,6 +465,87 @@ fn judge_seeds(seeds: std::ops::Range<u64>, make: &dyn Fn(u64) -> Group) -> Tall
 /// an alias of `Base.Sub` (`strengthen_decl`, compiler/ml/mtype.ml:93-97), so
 /// `Reex.Sub.t` is a path of `Base.Sub.t` in [`NAMED`] and `Reex.t` is a type
 /// of its own.
+/// Abbreviations of another unit by what their expansion does with its
+/// arguments: drops one, is one, turns them around, does it through another
+/// that comes later in the closure, hides it, and names itself.
+const EXPANSIONS: [(&str, &str); 2] = [
+    (
+        "Abb",
+        "type drop<'a, 'b> = array<'a>\ntype first<'a, 'b> = 'a\ntype swap<'a, 'b> = ('b, 'a)\n\
+         type second<'a, 'b> = first<'b, 'a>\ntype third<'a, 'b> = (second<drop<'b, 'a>, 'a>, int)\n\
+         type none<'a, 'b> = private int\ntype rec own<'a, 'b> = drop<'b, own<'a, 'b>>\n\
+         type box<'a, 'b>\n",
+    ),
+    ("Way", "module A = Abb\n"),
+];
+
+/// The groups of [`a_group_uses_expansions_of_other_units`]: `F` is one of
+/// [`EXPANSIONS`], `G` another.
+const RECURSIVE: [&str; 16] = [
+    "type rec t = F<t, int>",
+    "type rec t = F<int, t>",
+    "type rec t = array<F<t, F<int, t>>>",
+    "type rec t = G<F<int, t>, F<t, int>>",
+    "type rec t<'p> = F<u<'p>, int> and u<'p> = F<int, t<'p>>",
+    "type rec t<'p> = F<int, u<'p>> and u<'p> = F<t<'p>, int>",
+    "type rec t<'p> = G<int, u<'p>> and u<'p> = F<t<'p>, int>",
+    "type rec t<'p> = F<int, t<int>>",
+    "type rec t<'p> = F<t<int>, int>",
+    "type rec t<'p, 'q> = F<int, t<'q, 'p>>",
+    "type rec t<'p, 'q> = G<F<t<'q, 'p>, int>, int>",
+    "type rec u<'p> = array<'p> and t<'p> = F<u<t<'p>>, int>",
+    "type rec u<'p> = F<int, 'p> and t<'p> = u<t<'p>>",
+    "type rec t<'p> = u<t<'p>> and u<'p> = F<'p, int>",
+    "type rec r<'p> = {f: F<t<'p>, 'p>} and t<'p> = F<r<'p>, int>",
+    "type rec t = (u, F<int, int>) and u = G<t, F<int, u>>",
+];
+
+/// The checks of a recursive group (R5a-6) read which arguments an
+/// abbreviation of another unit keeps and whether it is one of them. The
+/// types are named in the middle of the group first, or by a group before
+/// it, by their own path or through an alias.
+#[test]
+fn a_group_uses_expansions_of_other_units() {
+    let library = Library::new(&EXPANSIONS);
+    let mut worker = library.worker();
+    let names = [
+        "drop", "first", "swap", "second", "third", "none", "own", "box",
+    ];
+    let (mut accepted, mut refused) = (0, 0);
+    for program in RECURSIVE {
+        for f in names {
+            for g in names {
+                if !program.contains('G') && g != "drop" {
+                    continue;
+                }
+                for way in ["Abb", "Way.A"] {
+                    let group = program
+                        .replace('F', &format!("{way}.{f}"))
+                        .replace('G', &format!("Abb.{g}"));
+                    let before = format!("type b = ({way}.{f}<int, int>, Abb.{g}<int, int>)\n");
+                    for before in ["", before.as_str()] {
+                        let text = format!("{before}{group}");
+                        let old = match old_side(&library, &text) {
+                            Verdict::Accepted(old) => Verdict::Accepted(without_positions(
+                                &stage_text(&old, Stage::Shapes),
+                            )),
+                            other => other,
+                        };
+                        let new = worker.judge(&text);
+                        assert_eq!(old, new, "{text}");
+                        match new {
+                            Verdict::Accepted(_) => accepted += 1,
+                            _ => refused += 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // OCaml, asked once, gives each of them the same verdict.
+    assert_eq!((accepted, refused), (476, 932));
+}
+
 #[test]
 fn an_include_aliases_the_modules() {
     let library = Library::new(&LIBRARY);

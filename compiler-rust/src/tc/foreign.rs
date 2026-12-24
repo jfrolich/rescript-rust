@@ -103,6 +103,13 @@ pub struct ForeignTypes {
     slots: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
+    /// Parallel to `rows`, written by `translate`, which goes through them in
+    /// order: where the parameters of an abbreviation start in `param_nodes`,
+    /// and its manifest, as generic nodes; any other row has no parameters
+    /// here and `Ty(NONE)`. For the checks of a group
+    /// (`Decls::facts_of_other_units`).
+    bodies: Vec<(u32, Ty)>,
+    param_nodes: Vec<Ty>,
     /// By [`Name`]: the type index of a predefined type, or `NONE`; a name
     /// beyond the end is none. Written once, by
     /// [`ForeignTypes::set_predefined`].
@@ -139,6 +146,8 @@ impl ForeignTypes {
             bases,
             slots,
             rows,
+            bodies,
+            param_nodes,
             predefined: _,
             forward: _,
             generation: _,
@@ -163,8 +172,19 @@ impl ForeignTypes {
             spelled.remove(&module_key(row.parent, row.unit, row.item));
         }
         debug_assert!(spelled.is_empty(), "the two lists have every key");
+        bodies.clear();
+        param_nodes.clear();
         work.clear();
         params.clear();
+    }
+
+    /// O(1): the parameters and the manifest of row `at` when it is an
+    /// abbreviation, public or private.
+    pub fn manifest_of(&self, at: usize) -> Option<(&[Ty], Ty)> {
+        let (first, manifest) = self.bodies[at];
+        let next = self.bodies.get(at + 1);
+        let end = next.map_or(self.param_nodes.len(), |&(end, _)| end as usize);
+        (manifest.0 != NONE).then(|| (&self.param_nodes[first as usize..end], manifest))
     }
 
     /// The entries that name something, counted over the whole tables: what a
@@ -402,7 +422,9 @@ impl ForeignTypes {
         let segment = &*scopes.units[row.unit as usize].segment;
         let decl = segment.type_declarations[row.declaration as usize];
         // The row of a spelling is an alias unless it is an abbreviation.
+        let first = self.param_nodes.len() as u32;
         if decl.manifest == NONE || (row.spelling != NONE && !keeps_its_manifest(decl)) {
+            self.bodies.push((first, Ty(NONE)));
             return Ok(());
         }
         let root = segment.signature.roots[decl.manifest as usize];
@@ -430,6 +452,8 @@ impl ForeignTypes {
             let node = self.fill(c, scopes, source, row, template, relative)?;
             c.g.nodes[target as usize] = node;
         }
+        self.bodies.push((first, body));
+        self.param_nodes.extend_from_slice(&self.params);
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
         Ok(())

@@ -119,6 +119,7 @@ pub mod scope;
 // `check_unit` takes a unit (R5a-10), so they are dead code to a build.
 #[allow(dead_code)]
 pub(crate) mod decl;
+pub(crate) mod decl_checks;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -159,3 +160,5 @@ mod r5a5_tests;
 mod r5a2b_tests;
 #[cfg(test)]
 mod corpus_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a6_tests;

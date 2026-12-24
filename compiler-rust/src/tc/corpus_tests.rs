@@ -132,7 +132,7 @@ pub(crate) struct Counts {
     pub declined: BTreeMap<String, u32>,
     pub passed: BTreeMap<Passed, u32>,
     /// Of `same` and `verdict_only`, those with a path of more than one
-    /// component or a type of another unit: `Declined::TypePath` before.
+    /// component or a type of another unit, which declined before R5a-2b.
     pub newly: u32,
 }
 
