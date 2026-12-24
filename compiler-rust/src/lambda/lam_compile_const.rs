@@ -172,7 +172,8 @@ impl LambdaCompiler {
         let resolver = &self.module_path_resolver;
         let constants = super::lam_compile::cached_cmj_table(
             &mut self.cmj_constant_cache,
-            module.id.name(),
+            &module.id,
+            &mut self.registered_modules,
             || {
                 resolver
                     .as_ref()

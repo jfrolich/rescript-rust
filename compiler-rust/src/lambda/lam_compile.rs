@@ -458,11 +458,15 @@ pub struct LambdaCompiler {
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
     pub(crate) external_module_ids: AHashMap<ExternalModuleCacheKey, Ident>,
-    /// The modules of `Lam_compile_env.cached_tbl` that the compilation
-    /// registers: each external module where its first reference is compiled
-    /// (`add_js_module`, lam_compile_env.ml:65-95), and the modules of dynamic
-    /// imports. `populate_required_modules` imports them also when the program
-    /// no longer reads them.
+    /// The modules of `Lam_compile_env.cached_tbl`, in the order in which they
+    /// were first asked for: another module where a table of its exports is
+    /// first read, by a pass of the optimizer too (`cached_cmj_table`), an
+    /// external module where its first reference is compiled (`add_js_module`,
+    /// lam_compile_env.ml:65-95), and the modules of dynamic imports.
+    /// `populate_required_modules` imports them also when the program no longer
+    /// reads them. The first entry of a module decides whether that import is
+    /// static, as it does in OCaml: `Lam_module_ident.Cmp` does not compare
+    /// `dynamic_import`, and a key of the table is not replaced.
     pub(crate) registered_modules: Vec<ModuleId>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
@@ -776,6 +780,9 @@ impl LambdaCompiler {
         .entered();
         self.external_module_ids.clear();
         self.registered_modules.clear();
+        self.cmj_constant_cache.clear();
+        self.cmj_arity_cache.clear();
+        self.cmj_lambda_cache.clear();
         self.if_return_finished.clear();
         self.j = JsArena::new();
         let simplified =
@@ -784,37 +791,30 @@ impl LambdaCompiler {
                 let jsx_preserve = self.jsx_preserve;
                 let module_path_resolver = self.module_path_resolver.as_ref();
                 let cross_module_inline = self.cross_module_inline;
-                let mut cmj_lambda_cache: AHashMap<
-                    String,
-                    Option<Arc<crate::lambda::CmjExportLambdas>>,
-                > = AHashMap::new();
                 let lam_locs = &mut self.lam_locs;
-                let mut cmj_arity_cache: AHashMap<
-                    String,
-                    Option<Arc<AHashMap<String, CmjExportArity>>>,
-                > = AHashMap::new();
-                let mut external_arity = |module_id: &Ident, field_name: &str| {
-                    cached_cmj_table(&mut cmj_arity_cache, module_id.name(), || {
-                        module_path_resolver.as_ref().and_then(|resolver| {
-                            resolver.module_cmj_export_arities(module_id.name())
-                        })
-                    })?
-                    .get(field_name)
-                    .cloned()
-                    .map(cmj_export_arity_to_external)
-                };
+                let registered = std::cell::RefCell::new(&mut self.registered_modules);
                 if let Some(unit) = &self.shadow_unit {
                     // The same resolvers the passes below get. Inlined
                     // bodies bring locations: the shadow run keeps its own.
+                    // So it does its tables: a module it asks for is not
+                    // registered.
                     let mut shadow_locs = lam_locs.clone();
+                    let mut cmj_lambda_cache = AHashMap::new();
+                    let mut cmj_arity_cache = AHashMap::new();
+                    let mut shadow_arity = |module_id: &Ident, field_name: &str| {
+                        cached_cmj_table(&mut cmj_arity_cache, module_id, &mut vec![], || {
+                            module_path_resolver?.module_cmj_export_arities(module_id.name())
+                        })?
+                        .get(field_name)
+                        .cloned()
+                        .map(cmj_export_arity_to_external)
+                    };
                     let mut shadow_inline = |module_id: &Ident, field_name: &str| {
                         if !cross_module_inline {
                             return None;
                         }
-                        cached_cmj_table(&mut cmj_lambda_cache, module_id.name(), || {
-                            module_path_resolver.as_ref().and_then(|resolver| {
-                                resolver.module_cmj_export_lambdas(module_id.name())
-                            })
+                        cached_cmj_table(&mut cmj_lambda_cache, module_id, &mut vec![], || {
+                            module_path_resolver?.module_cmj_export_lambdas(module_id.name())
                         })?
                         .import(field_name, &mut shadow_locs)
                     };
@@ -824,18 +824,27 @@ impl LambdaCompiler {
                         unit,
                         jsx_preserve,
                         &mut shadow_inline,
-                        &mut external_arity,
+                        &mut shadow_arity,
                     )
                     .err();
                 }
+                let mut external_arity = |module_id: &Ident, field_name: &str| {
+                    let registered = &mut registered.borrow_mut();
+                    cached_cmj_table(&mut self.cmj_arity_cache, module_id, registered, || {
+                        module_path_resolver?.module_cmj_export_arities(module_id.name())
+                    })?
+                    .get(field_name)
+                    .cloned()
+                    .map(cmj_export_arity_to_external)
+                };
+                // OCaml asks for the module also when it inlines nothing of it
+                // (lam_pass_remove_alias.ml:151).
                 let mut external_inline = |module_id: &Ident, field_name: &str| {
-                    if !cross_module_inline {
-                        return None;
-                    }
-                    cached_cmj_table(&mut cmj_lambda_cache, module_id.name(), || {
-                        module_path_resolver.as_ref().and_then(|resolver| {
-                            resolver.module_cmj_export_lambdas(module_id.name())
-                        })
+                    let registered = &mut registered.borrow_mut();
+                    cached_cmj_table(&mut self.cmj_lambda_cache, module_id, registered, || {
+                        module_path_resolver
+                            .filter(|_| cross_module_inline)?
+                            .module_cmj_export_lambdas(module_id.name())
                     })?
                     .import(field_name, lam_locs)
                 };
@@ -888,6 +897,7 @@ impl LambdaCompiler {
                 cross_module_inline: self.cross_module_inline,
                 check_div_by_zero: self.check_div_by_zero,
                 jsx_preserve: self.jsx_preserve,
+                registered: &self.registered_modules,
                 ..Default::default()
             }))
         } else { None };
@@ -1086,14 +1096,7 @@ impl LambdaCompiler {
                 &mut required_modules,
             );
             for module in std::mem::take(&mut self.registered_modules) {
-                if required_module_side_effect_reason(
-                    self.module_path_resolver.as_ref(),
-                    std::slice::from_ref(&module),
-                )
-                .is_some()
-                {
-                    required_modules.insert(module);
-                }
+                add_if_impure(self.module_path_resolver.as_ref(), &module, &mut required_modules);
             }
             populate_required_modules(
                 self.module_path_resolver.as_ref(),
@@ -1412,7 +1415,7 @@ impl LambdaCompiler {
         }
 
         let resolver = &self.module_path_resolver;
-        cached_cmj_table(&mut self.cmj_lambda_cache, module.id.name(), || {
+        cached_cmj_table(&mut self.cmj_lambda_cache, &module.id, &mut self.registered_modules, || {
             resolver
                 .as_ref()
                 .and_then(|resolver| resolver.module_cmj_export_lambdas(module.id.name()))
@@ -1441,7 +1444,7 @@ impl LambdaCompiler {
         }
 
         let resolver = &self.module_path_resolver;
-        let arities = cached_cmj_table(&mut self.cmj_arity_cache, module.id.name(), || {
+        let arities = cached_cmj_table(&mut self.cmj_arity_cache, &module.id, &mut self.registered_modules, || {
             resolver
                 .as_ref()
                 .and_then(|resolver| resolver.module_cmj_export_arities(module.id.name()))
@@ -5839,12 +5842,22 @@ fn assign_compiled(j: &mut JsArena, result: &Ident, compiled: Compiled) -> Block
 
 /// Per-module `.cmj` export table lookup through a memo table that also
 /// caches misses, so each module is read from the resolver at most once.
+/// The first time, `module` joins the modules `registered` as asked for
+/// (`cmj_table_of_module_id`, lam_compile_env.ml:91-100). Cost: one search of
+/// the table, and the first time one insertion, a push and `load`.
 pub(crate) fn cached_cmj_table<'a, T>(
     cache: &'a mut AHashMap<String, Option<Arc<T>>>,
-    module_name: &str,
+    module: &Ident,
+    registered: &mut Vec<ModuleId>,
     load: impl FnOnce() -> Option<Arc<T>>,
 ) -> Option<&'a T> {
+    let module_name = module.name();
     if !cache.contains_key(module_name) {
+        registered.push(ModuleId {
+            id: *module,
+            kind: Kind::Ml,
+            dynamic_import: false,
+        });
         let table = load();
         cache.insert(module_name.to_string(), table);
     }
@@ -6102,8 +6115,22 @@ impl OcamlModuleSet {
         }
     }
 
+    /// The bucket of `module`. Cost: hashing its name.
+    fn bucket(&self, module: &ModuleId) -> usize {
+        (ocaml_module_hash(module) as usize) & (self.buckets.len() - 1)
+    }
+
+    /// Whether the set has `module`, imported statically or not. Cost:
+    /// `bucket`'s, plus one comparison per module of the bucket, at most two
+    /// on average.
+    fn contains(&self, module: &ModuleId) -> bool {
+        self.buckets[self.bucket(module)]
+            .iter()
+            .any(|existing| ocaml_module_equal(existing, module))
+    }
+
     fn insert(&mut self, module: ModuleId) {
-        let bucket_idx = (ocaml_module_hash(&module) as usize) & (self.buckets.len() - 1);
+        let bucket_idx = self.bucket(&module);
         if self.buckets[bucket_idx]
             .iter()
             .any(|existing| ocaml_module_equal(existing, &module))
@@ -6479,11 +6506,23 @@ fn populate_required_modules(
     modules: &mut OcamlModuleSet,
 ) {
     for module in extras {
-        if required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(module))
+        add_if_impure(module_path_resolver, module, modules);
+    }
+}
+
+/// `if not (is_pure_module id) then add hard_dependencies id`
+/// (lam_compile_env.ml:149). Cost: one search of the set, and for a module
+/// that is not in it one question to the resolver.
+fn add_if_impure(
+    module_path_resolver: Option<&ModulePathResolver>,
+    module: &ModuleId,
+    modules: &mut OcamlModuleSet,
+) {
+    if !modules.contains(module)
+        && required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(module))
             .is_some()
-        {
-            modules.insert(module.clone());
-        }
+    {
+        modules.insert(module.clone());
     }
 }
 
