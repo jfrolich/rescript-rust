@@ -1377,12 +1377,19 @@ string, not a handle of the unit, so no dense index exists for it. It is the
 only hash table of the slice.
 
 **Step 3** (`resolve_exports`). The declaration of exports a finished top
-level left undeclared, then `resolve_export_aliases` (its four arms in
-order: a kept function alias, the self-alias target, a reusable same-name
-binding, the alias chain), on the rows of the final block: the declarations
+level left undeclared, then `resolve_export_aliases` (its three arms in
+order: a kept function alias, the self-alias target, the alias chain), on the rows of the final block: the declarations
 the fold added are statements of it. The lowering returns the final
 statement list, the exported identifiers and the reserved names
 (`Lowered::coerced`).
+
+No arm compares initialisers, as `handle_exports` does not
+(`lam_coercion.ml:99-156`): a value that is a variable of the export's name is
+that variable, any other gets a binding of its own. Until 2026-12-24 an export
+took any binding with its name and an equal initialiser (`MovedReused`,
+`KeptReused`, `Reused`, `ReusableDeclared` below). Two reads of a mutable field
+are equal initialisers with different values, and the unit then exported the
+wrong one (`tests/tests/src/same_name_export_*.res`).
 
 **Cost**, asserted at 10,000 in `export.rs`: 2 steps per row and 8 per
 export for 10,000 exports of their own declarations (100,000 steps, no site

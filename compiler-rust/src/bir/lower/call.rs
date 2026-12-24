@@ -1,6 +1,6 @@
 //! H1: C:1144 compile_apply_call_inner, local application lowering.
 use super::*;
-use crate::bir::ApplyId;
+use crate::bir::{ApplyId, Op};
 use crate::emit::row::flag;
 use crate::lambda::ApplyStatus;
 
@@ -277,6 +277,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             && matches!(self.source.view(self.source.lists.get(call.operands)[0]), View::Prim { primitive, .. }
                 if matches!(self.arena.primitive(primitive).primitive, crate::lambda::lam_primitive::Primitive::PjsObjectGet(_)));
         let statements = self.sequence_arguments(method_callee, &mut outputs, &mut values);
+        if !call.inline && call.external.is_none() && call.tail.is_none() {
+            self.ask_for_callee(self.source.lists.get(call.operands)[0]);
+        }
         outputs.clear();
         self.argument_outputs = outputs;
         let result = (|| {
@@ -341,6 +344,42 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.argument_values = values;
         result
     }
+    /// `call_info_of_apply` (compiler/core/lam_compile.ml:97-109) asks for the
+    /// arity of the callee after the arguments are compiled. Here only its
+    /// questions count: the pass before has read the arity. A variable asks for
+    /// nothing, and the callee of a call was asked for when that call was
+    /// lowered. Cost: one test for these two, else `arity::get_arity`'s; a call
+    /// inside the callee takes the arity found for it, so no node is read for
+    /// two callees.
+    fn ask_for_callee(&mut self, callee: NodeId) {
+        if matches!(self.source.node(callee).op(), Op::Var | Op::Apply) {
+            return;
+        }
+        let mut asked = std::mem::take(&mut self.callee_modules);
+        let var = |var: VarId| {
+            use crate::lambda::lam_stats::IdKind;
+            match self.ident_tbl.and_then(|table| table.get(&self.idents[var.index()])) {
+                Some(IdKind::FunctionId { arity, .. }) => arity.clone(),
+                _ => crate::lambda::lam_arity::Arity::na(),
+            }
+        };
+        let known = crate::bir::l::arity::Known {
+            var: &var,
+            callee: &|callee| self.callee_arities.get(&callee).cloned(),
+        };
+        let arity = crate::bir::l::arity::get_arity(&self.source, &self.arena, callee, known, &mut |module, field| {
+            asked.push(module);
+            let name = self.arena.pools.j_modules[module.index()].id.name();
+            let table = self.resolver?.module_cmj_export_arities(name)?;
+            table.get(field).cloned().map(crate::lambda::lam_compile::cmj_export_arity_to_external)
+        });
+        self.callee_arities.insert(callee, arity);
+        for module in asked.drain(..) {
+            self.note_asked(module);
+        }
+        self.callee_modules = asked;
+    }
+
     /// C:1243 module_field_apply_target: only named module exports of globals.
     fn module_field_apply_target(
         &mut self,

@@ -14344,10 +14344,38 @@ item or member of a unit that declines at its last 1.
 | lines | 0 of 29,509 | 16 of 45,683 |
 | the most frequent first reasons | `RuntimeAnnotation` 49, `IntrinsicExternal` 23, `FfiExternal` 19 | `Expression` 317, `Open` 188, `Module` 115 |
 
-No unit of a real build says anything about speed before R5b. The instructions
-of `check_unit` a line are not measured: there is no optimized build of it yet
-with a counter around the call. The application corpus has no row until it is
-measured again.
+The application corpus has no row until it is measured again.
+
+**What it costs a line.** Real units are not checked to the end before R5b, so
+this is measured on generated ones: type declarations only, in the application's
+proportions (57% records, 14% variants, 21% abbreviations, 9% abstract types).
+The optimized binary of e3e5817db4, clean builds, one worker, six rounds with the
+modes in turn, on a busy machine. All 165 units of the two projects of 165 files
+were checked to the end by the new checker. `new` and `both` run today's checker
+as well, so `new` less `old` is the new checker with its bridge: the import of
+every unit that is named, once a build.
+
+| Lines, files | `old`, whole build, million | `new` less `old`, instructions a line: median (the six rounds) | `both` less `new`, a line |
+|---|---:|---:|---:|
+| 50,001 in 165 | 2,983 (2,916 to 3,018) | 4,800 (4,200 to 5,200) | 46,500 |
+| 50,005 in 17 | 2,856 (2,830 to 2,906) | 4,400 (4,000 to 5,400) | 49,100 |
+| 50,016 in 165, no file names another | 2,727 (2,704 to 2,750) | 2,000 (1,400 to 2,800) | 48,300 |
+
+- A line costs about 4,600, whatever the number of files; a cost a file or a
+  build is below the noise. Of 1,001 and 10,007 lines the medians are 6,300 and
+  4,400, and the smaller is noise for the most part (1,700 to 19,500).
+- Files that name each other cost about 2,400 a line more. That difference holds
+  the conversion of the units named, which goes with today's checker, and the
+  look-ups in them, which stay. The two were not separated.
+- `both` costs ten times the new checker. That is the comparison: it converts
+  every published unit, with a dependent or without, and prints both forms.
+- **Today's checker, an estimate.** The phase times of the same binary
+  (`RESCRIPT_PHASE_TIMINGS`) give type checking 69% of the wall time of the first
+  project (63 to 74 in six runs), 77% of the second (66 to 83) and 54% of the
+  third (50 to 58). As a share of the instructions that would be about 41,000,
+  44,000 and 29,000 a line. It is wall time, and the process waited for most
+  of it, so this gives the order of size and is not to be compared with R5c's
+  60%. For that R5b has to count the instructions around each of the two calls.
 
 **Evidence.** Every file of the runtime library (Belt is in it) and of
 `tests/tests` gets the same verdict from both checkers. The generated groups of
@@ -14900,3 +14928,148 @@ that needs `check_partial`: worse, so kept as above.
 (2) R5c converts rows to the typed tree in wave 2 and not 1, because the meter needs
 neither. (3) Derived items are 888 units of the application: R6g goes before the
 module language, against the letters of 6.9.
+
+#### R5b-4 as designed: exhaustiveness (`src/tc/exhaust.rs`)
+
+Line numbers here are compiler/ml/parmatch.ml's. Nothing is built.
+
+**The matrix.** OCaml's row is a list; to specialise it is to put the arguments
+of the head in front of a tail that is shared. So here:
+
+```rust
+#[repr(C)] struct Row { at: u32, len: u32, next: u32 }              // 12
+#[repr(C)] struct Node { kind: Kind, flags: u8, len: u16, key: u32, first: u32, source: u32 } // 16
+```
+
+- A `Row` is a run of `len` patterns at `at` in one list, then the row
+  `cells[next]`. `at == WILD` is `len` wildcards, stored nowhere. Taking the head
+  moves `at`. Specialising writes at most one cell (what is left of the run) and
+  points at the run of the arguments, which is where the pattern has it: O(1) a
+  row, whatever the arity. Only a record writes a run, because a pattern names some of
+  the labels: one slot a label of the column.
+- A matrix is a range of `rows`. The rows, cells, runs and groups of a
+  specialisation lie above those of its parent and are cut off when it is
+  answered. The peak is the depth times one matrix, not the sum of all.
+- One pass over the patterns of a match makes the `Node`s, and all that follows
+  reads them. It takes aliases away, turns the keys of a dict into
+  positions in the order they appear in the match (dict_pattern.ml:26-40), gives each
+  constant the number of its value, and, for `check_partial` only, adds
+  the `bool` payloads an untagged literal covers (2519). `source` is
+  the pool row, for the type, the location and the text.
+- Every recursive function of OCaml's is a frame on one stack.
+
+**A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
+array's or tuple's length, a constant's number. The numbers of constants come
+from one sort of the constants of the match by `const_compare` (int and char are
+equal, `0.0` and `-0.0` too), an interval's from its two bounds. No text is
+compared or hashed in a column.
+
+*Groups* (`filter_all`, 799). The group of a constructor is found by its
+position in the declaration, of any other head by `key`, in a table of (generation,
+group). Rows are not copied into the groups: each is chained to the one before it in its
+group, and those with a wildcard to each other. The matrix of a group is written when it
+is visited, wildcards first, both newest first: that is OCaml's order, and
+the next columns see it.
+
+*A constructor set* is that same table: after the groups are made, the missing ones
+are the positions without the generation.
+
+**What a type is asked.** Three questions, a trait `Types` that `Walker` answers:
+
+| Question | OCaml | How often |
+|---|---|---|
+| the constructors of the declaration of a constructor (first, count, arity, literal) | `get_variant_constructors` (551), `full_match` (915) | a lookup by index, no type |
+| the row of a polymorphic variant: its fields in the order the kernel keeps, closed, fixed | `row_of_pat` (905) | once a column that has tags |
+| `close_variant` (879) | `pressure_variants` | once a column it closes |
+
+The type of a column's constructors (`all_coherent`, 187) is the declaration the
+member belongs to, followed through re-exports that are not private. It is
+expanded for no pattern. Equality of constructors is by name, as `same_constructor`
+(types.ml:297); in a coherent column names and positions say the same, because a
+re-export has the constructors in the same order.
+
+**The counterexample.** `exhaust` and `satisfiables` answer with rows of the same
+form, written to one list in the order found; `set_args` (752) takes the first
+patterns of a row into a run and puts one `Node` in front. The whole is one or-pattern
+(`orify_many`, 991), pushed to the pool and given to `Walker::possible`, which answers with
+the pattern as typed again. That one is printed, and the pool is cut back.
+
+- *The printer asks no type.* The types of these rows are undone with the
+  speculation. It reads names, constants, the bit of an optional label, the
+  key of a dict, the name of a rest, and whether a `Some` or `None` was put there by
+  the compiler. So does `check_partial_all` (1930), which looks for a guarded case
+  that matches: `do_match` compares heads. A member translated for the first time
+  inside `possible` keeps its row of `Decls::members`; its types are translated
+  again when asked.
+- An extension constructor's counterexample is a wildcard with a flag, which
+  adds the two lines on extensible types (`contains_extension`).
+- A record is printed open, unless an optional field in it was rewritten
+  (compiler/common/pattern_printer.ml:100-126).
+
+**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818). The second part
+is tried when the first fails or anything typed AFTER it does, because
+the continuation is inside the `try`. Frames that have been left cannot be
+resumed. So `possible` keeps what is still to be typed as a chain of goals in a
+pool (`Goal { pat, ty, next }`; a goal of its own puts a finished row together). A choice is
+(second part, goal, speculation, lengths of the pools). On a failure the
+newest choice is taken: pools cut back, speculation undone, its second part put
+in front of ITS goal. When the last goal is done, the answer is the first that
+types. `Normal` needs it too: a `_` that is exploded inside an or-pattern
+raises `Need_backtrack`, and the or-pattern is split (`Splitting_or`).
+*Its bound*: none in OCaml. `explode` bounds the depth, by 5 for an or-pattern
+it opens and 1 for another; the number of attempts is at most the product of
+the parts of the or-patterns side by side. The same attempts are made here, in the same order.
+`possible` is R5b-2's; this is what it has to keep.
+
+**Where the answer depends on an order**
+
+| What | Line | Program | OCaml says |
+|---|---|---|---|
+| missing constructors: in the order declared, those without arguments first | 1038 | `type t = A(int) \| B \| C(string) \| D \| E`, `B` matched | `D \| E \| A(_) \| C(_)` |
+| the constructors seen come first, in the order the column has them, the missing ones last; and entering a tuple, record or constructor turns the rows round | 1389-1410, 799 | `(t, t)` with `(B, A)` and `(A, B)` matched; `R(0)`, `Q(0)`, `P(0)` matched | `(A, A \| C) \| (B, B \| C) \| (C, _)`; `R(1) \| Q(1) \| P(1)` |
+| missing tags: in the order of the row's fields | 1070-1115 | `[#a \| #b \| #c \| #d]`, `#b` matched | `#a \| #d \| #c`: the order an annotation makes them in (typetexp.ml, a hash table) and `merge_row_fields` (ctype.ml:380) leaves. R6b owes the first |
+| labels: a column has those of the first row that names one, and new ones IN FRONT | 678 | `{b: true}`, `{a: true, c: 1}` | printed by position again, but which column is looked at first decides the examples |
+| an int: from 0 up, then from -1 down; a string by length, a float by 1.0, a bigint by the length of its text | 1115-1185 | `0 \| 1 \| 3`; `1n \| 22n` | `2`; `0n` |
+| which case is unused: the later one, against all before it without a guard | 2410-2500 | `(A, _)`, `(_, A)`, `(A, B)` | the third |
+| which part of an or-pattern: the right one when both are covered by each other | 1724 | `C \| C` | the second |
+| the names of warning 57 | 2840 | `(Some(b), Some(a)) \| (Some(a), Some(b)) if k(b, a)` | `a, b`: by the stamp of the variable, here by its binder. Both are made in the order the pattern is typed |
+| fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
+| **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
+
+*Today's checker departs in the last row*: it spends them from the first
+constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reports `C0(false)` and is silent for
+`C399(false)`. With 200 constructors both are reported by both.
+
+**Cost of comparing cases with each other.** `get_mins` (1775) asks `le_pats` for
+every pair and `check_unused` asks `compats` for every pair: OCaml is quadratic in the cases.
+Here a case is entered in a chain for the head of each of its parts, and
+one for those that match anything. A pair is asked only when it shares a head or
+one side matches anything; for every other pair the answer is no by the head.
+Linear for n constructors or literals, quadratic in cases that share the first
+head, as `(A, 1)`, `(A, 2)`. A tuple or record is entered under its first
+part that is no wildcard.
+
+**What has no counterpart, and why**
+
+| Function | Why |
+|---|---|
+| `pretty_val` .. `pretty_matrix` | print for debugging OCaml, and for `matching.ml` |
+| `lub`, `lubs`, `set_args_erase_mutable`, `all_record_args` outside `do_stable`, `Compat` over another equality, `int_range` and `make_int_range` as exports, `irrefutable` | called by `matching.ml` and `translmod.ml` only: match compilation, R9 |
+| `Conv`, `Hashtbl` of names, `fresh` | the counterexample stays in the pool: no syntax is made and no name looked up |
+| `ppat_of_type`, `pats_of_type` | called by `type_pat` only: `possible` (R5b-2) |
+| `clean_copy`, `get_type_path`, `expand_head` of a pattern | the member says its declaration |
+| `is_absent_pat` for a closed row | built with the row's question; no polymorphic variant reaches it before R6b |
+
+**Estimated instructions**, `check_partial` and `check_unused` together, constructors
+with at most one argument that is a variable. Assumed: 15 a node made, 60 a frame, 40 a row
+in a column, 100 a case for its chains.
+
+| Cases | 2 | 5 | 20 |
+|---|---:|---:|---:|
+| estimate | 1,300 | 3,200 | 12,500 |
+
+10.22 assumes 10,000 a `switch`. To be contradicted by measuring.
+
+**Waits for.** The untagged variants (2223-2405, 2519) need the runtime
+literal of a constructor: the rules are built and tested here with today's
+answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
