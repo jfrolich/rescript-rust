@@ -4886,47 +4886,74 @@ fn build_obj_ffi_type(typ: &CoreType, arena: &mut ParseArena) -> ExternalFfi {
     ExternalFfi::FfiObjCreate(obj_params)
 }
 
-/// `Ast_external_mk.inline_string`.
-pub fn inline_string_primitive(semantic: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstString(semantic.to_string())))
-}
-
-/// `Ast_external_mk.inline_bool`.
-pub fn inline_bool_primitive(b: bool) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBool(b)))
-}
-
-/// `Ast_external_mk.inline_int`.
-pub fn inline_int_primitive(i: i32) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstInt(i)))
-}
-
-/// `Ast_external_mk.inline_float`.
-pub fn inline_float_primitive(f: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstFloat(f.to_string())))
-}
-
-/// `Ast_external_mk.inline_bigint` (compiler/frontend/ast_external_mk.ml):
-/// `Bigint_utils.parse_bigint`'s sign flag is true for a positive literal.
-pub fn inline_bigint_primitive(s: &str) -> PrimitiveRepr {
-    let (positive, digits) = crate::types::typecore::parse_bigint_literal(s);
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBigint { positive, digits }))
-}
-
 // ========== @inline Handling ==========
 
-/// `Ast_external_mk.inline_int_of_literal`: an inlined int constant is
-/// emitted as a 32-bit JS integer, so a literal outside that range cannot be
-/// inlined; the built-in PPX reports it.
-fn inline_int_of_literal(arena: &mut ParseArena, digits: StrIdx, loc: LocIdx) -> Option<i32> {
-    let value = crate::types::typecore::int32_of_string_ocaml(arena.get_string(digits));
-    if value.is_none() {
-        arena.defer_ppx_error(PpxError::at_loc(
-            loc,
-            "This @inline integer constant is outside the int range (-2147483648 to 2147483647).",
-        ));
+/// `Ast_external_mk.inline_const_of_expression`: the constant `@inline` puts
+/// in place of the declaration, `None` when `expr` is none. An inlined int is
+/// emitted as a 32-bit JavaScript integer, so one outside that range is an
+/// error. O(length of the literal).
+fn inline_const_of_expression(
+    expr: &Expression,
+    arena: &ParseArena,
+) -> PpxResult<Option<InlineConst>> {
+    let expr = crate::ast_payload::unwrap_braces(arena, expr);
+    if let Some(semantic) = inline_string_semantic(expr, arena)? {
+        return Ok(Some(InlineConst::ConstString(semantic)));
     }
-    value
+    Ok(match &expr.pexp_desc {
+        ExpressionDesc::Pexp_constant(constant) => match constant {
+            Constant::Integer(digits, None | Some('l')) => {
+                let value =
+                    crate::types::typecore::int32_of_string_ocaml(arena.get_string(*digits));
+                let Some(value) = value else {
+                    return Err(PpxError::at_loc(
+                        expr.pexp_loc,
+                        "This @inline integer constant is outside the int range (-2147483648 to 2147483647).",
+                    ));
+                };
+                Some(InlineConst::ConstInt(value))
+            }
+            // `Bigint_utils.parse_bigint`'s sign flag is true for a positive
+            // literal.
+            Constant::Integer(digits, Some('n')) => {
+                let (positive, digits) =
+                    crate::types::typecore::parse_bigint_literal(arena.get_string(*digits));
+                Some(InlineConst::ConstBigint { positive, digits })
+            }
+            Constant::Float(digits, None) => {
+                Some(InlineConst::ConstFloat(arena.get_string(*digits).to_string()))
+            }
+            _ => None,
+        },
+        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
+            match arena.get_longident(lid.txt) {
+                Longident::Lident(name) => match arena.get_string(*name) {
+                    "true" => Some(InlineConst::ConstBool(true)),
+                    "false" => Some(InlineConst::ConstBool(false)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// `Ast_external_mk.inline_const_declaration`.
+fn inline_const_declaration(
+    pval_name: Located<StrIdx>,
+    pval_type: CoreTypeIdx,
+    pval_loc: LocIdx,
+    constant: InlineConst,
+) -> ValueDescription {
+    ValueDescription {
+        pval_jsx_component: None,
+        pval_name,
+        pval_type,
+        pval_prim: Some(PrimitiveRepr::PrimInlineConst(Box::new(constant))),
+        pval_attributes: Attributes::new(),
+        pval_loc,
+    }
 }
 
 /// Check if attributes contain @inline
@@ -4937,117 +4964,29 @@ fn has_inline_attr(attrs: &[Attribute], arena: &ParseArena) -> bool {
     })
 }
 
-/// Find @inline attribute with a payload containing an expression.
-/// Returns the expression from @inline(expr) if found.
-/// This is used for signature items like: @inline("value") let x: t
+/// The expression in the payload of the first `@inline`
+/// (`Ast_attributes.has_inline_payload`), as in `@inline("value") let x: t`.
 fn find_inline_payload_expr<'a>(
-    attrs: &[Attribute],
+    attrs: &'a [Attribute],
     arena: &'a ParseArena,
 ) -> Option<&'a Expression> {
-    for (attr_name, payload) in attrs {
-        let name = arena.get_string(attr_name.txt);
-        if name == "inline" {
-            // @inline(expr) has PStr with a single Pstr_eval
-            if let Some(items) = payload_str_items(payload) {
-                if items.len() == 1 {
-                    if let StructureItemDesc::Pstr_eval(eval_inner) = &items[0].pstr_desc {
-                        let (ref expr, _) = **eval_inner;
-                        return Some(crate::ast_payload::unwrap_braces(
-                            arena,
-                            arena.get_expr(*expr),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let (_, payload) = attrs.iter().find(|(name, _)| arena.get_string(name.txt) == "inline")?;
+    let [StructureItem { pstr_desc: StructureItemDesc::Pstr_eval(eval), .. }] =
+        payload_str_items(payload)?
+    else {
+        return None;
+    };
+    Some(arena.get_expr(eval.0))
 }
 
-/// Transform @inline("value") let x: t in a signature to a primitive
+/// `@inline(value) let x: t` in a signature, as a primitive.
 fn transform_inline_sig_value(
     vd: &ValueDescription,
-    arena: &mut ParseArena,
+    arena: &ParseArena,
 ) -> Option<ValueDescription> {
-    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?.clone();
-
-    // bs_builtin_ppx.ml `signature_item_mapper`: an ordinary string or a
-    // non-interpolated template becomes an inline string of its semantic value.
-    if let Some(semantic) = checked(inline_string_semantic(&expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(ValueDescription {
-            pval_jsx_component: None,
-            pval_name: vd.pval_name,
-            pval_type: vd.pval_type,
-            pval_prim: Some(prim),
-            pval_attributes: Attributes::new(), // Clear attributes
-            pval_loc: vd.pval_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline(42) let x: t
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = inline_int_of_literal(arena, digits, expr.pexp_loc)?;
-                let prim = inline_int_primitive(i);
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(42n) let x: t (bigint)
-            Constant::Integer(s, Some('n')) => {
-                let prim = inline_bigint_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(3.14) let x: t
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline(true) or @inline(false) let x: t
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: vd.pval_name,
-                        pval_type: vd.pval_type,
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(), // Clear attributes
-                        pval_loc: vd.pval_loc,
-                    });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?;
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    Some(inline_const_declaration(vd.pval_name, vd.pval_type, vd.pval_loc, constant))
 }
 
 /// The `Pexp_constant (Pconst_string _) | Pexp_template {source_segments =
@@ -5072,7 +5011,8 @@ fn inline_string_semantic(expr: &Expression, arena: &ParseArena) -> PpxResult<Op
 fn checked<T>(read: PpxResult<T>) -> T {
     read.expect("the check pass raised on this payload")
 }
-/// Transform an @inline let binding into a primitive
+
+/// `@inline let x = value`, as a primitive.
 fn transform_inline_binding(
     pval_name: &Located<StrIdx>,
     expr: &Expression,
@@ -5080,128 +5020,30 @@ fn transform_inline_binding(
     pstr_loc: LocIdx,
     arena: &mut ParseArena,
 ) -> Option<StructureItem> {
-    // bs_builtin_ppx.ml `structure_item_mapper` matches
-    // `(Ast_payload.unwrap_braces pvb_expr).pexp_desc`.
-    let expr = &crate::ast_payload::unwrap_braces(arena, expr).clone();
-    // @inline let x = "string" (or a non-interpolated template)
-    if let Some(semantic) = checked(inline_string_semantic(expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                pval_jsx_component: None,
-                pval_name: Located {
-                    txt: pval_name.txt,
-                    loc: pval_name.loc,
-                },
-                pval_type: arena.ast_literal_type_string(),
-                pval_prim: Some(prim),
-                pval_attributes: Attributes::new(),
-                pval_loc: pvb_loc,
-            })),
-            pstr_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline let x = 42
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = inline_int_of_literal(arena, digits, expr.pexp_loc)?;
-                let prim = inline_int_primitive(i);
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_int(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            // @inline let x = 10n (ast_external_mk.ml
-            // `inline_const_of_expression`, shared with signatures)
-            Constant::Integer(s, Some('n')) => {
-                let prim = inline_bigint_primitive(arena.get_string(*s));
-                let bigint = arena.push_lident_static("bigint");
-                let pval_type = arena.push_core_type(CoreType {
-                    ptyp_desc: CoreTypeDesc::Ptyp_constr((
-                        Located {
-                            txt: bigint,
-                            loc: LocIdx::none(),
-                        },
-                        crate::parse_arena::ArenaList::EMPTY,
-                    )),
-                    ptyp_loc: LocIdx::none(),
-                    ptyp_attributes: Attributes::new(),
-                });
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type,
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            // @inline let x = 3.14
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_float(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline let x = true or @inline let x = false
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(StructureItem {
-                        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                            pval_jsx_component: None,
-                            pval_name: Located {
-                                txt: pval_name.txt,
-                                loc: pval_name.loc,
-                            },
-                            pval_type: arena.ast_literal_type_bool(),
-                            pval_prim: Some(prim),
-                            pval_attributes: Attributes::new(),
-                            pval_loc: pvb_loc,
-                        })),
-                        pstr_loc,
-                    });
-                }
-            }
-            None
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    let pval_type = match &constant {
+        InlineConst::ConstString(_) => arena.ast_literal_type_string(),
+        InlineConst::ConstInt(_) => arena.ast_literal_type_int(),
+        InlineConst::ConstFloat(_) => arena.ast_literal_type_float(),
+        InlineConst::ConstBool(_) => arena.ast_literal_type_bool(),
+        InlineConst::ConstBigint { .. } => {
+            let bigint = arena.push_lident_static("bigint");
+            arena.push_core_type(CoreType {
+                ptyp_desc: CoreTypeDesc::Ptyp_constr((
+                    Located { txt: bigint, loc: LocIdx::none() },
+                    crate::parse_arena::ArenaList::EMPTY,
+                )),
+                ptyp_loc: LocIdx::none(),
+                ptyp_attributes: Attributes::new(),
+            })
         }
-        _ => None,
-    }
+    };
+    Some(StructureItem {
+        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(inline_const_declaration(
+            *pval_name, pval_type, pvb_loc, constant,
+        ))),
+        pstr_loc,
+    })
 }
 
 // ========== Extension Point Handling ==========
