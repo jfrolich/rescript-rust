@@ -10667,6 +10667,8 @@ fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDes
 
 /// `step` runs once per module node and per item of one.
 fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
+    // What resolving adds is resolved already.
+    let written_types = arena.mod_type_indices();
     for idx in arena.mod_expr_indices() {
         step();
         let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
@@ -10678,7 +10680,7 @@ fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
         resolve_structure_items(&mut items, arena);
         arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
     }
-    for idx in arena.mod_type_indices() {
+    for idx in written_types {
         step();
         let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
         else {
