@@ -1975,6 +1975,25 @@ pub enum SignaturePublicationMode {
     OnDemand,
 }
 
+/// Fail if the signature a compile publishes names an item nothing around
+/// the name binds (`published_names`). One serialization and one walk, in
+/// debug builds.
+#[cfg(debug_assertions)]
+pub(super) fn assert_published_names_bound(
+    ps: &PersStruct,
+    ctx: &TypeContext,
+    arena: Option<&crate::parse_arena::ParseArena>,
+) {
+    let (sig, graph, _) =
+        serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
+    let unbound = super::published_names::unbound_paths(&sig, &graph);
+    assert!(
+        unbound.is_empty(),
+        "{} publishes names no item of it binds: {unbound:?}",
+        ps.ps_name
+    );
+}
+
 /// Publish directly from the checker. The portable oracle is check-only;
 /// ordinary storage reconstructs it from the frozen graph after release.
 /// The publication's counters count in `ctx`, the unit's checking attempt.
@@ -1996,13 +2015,6 @@ fn publish_signature_attributed(
     ps: &PersStruct, ctx: &TypeContext, arena: Option<&ParseArena>,
     mode: SignaturePublicationMode, checked: bool,
 ) -> (Arc<PortablePersStruct>, Option<super::signature_check::Comparison>) {
-    #[cfg(debug_assertions)]
-    {
-        let (sig, graph, _) =
-            serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
-        let unbound = super::published_names::unbound_paths(&sig, &graph);
-        assert!(unbound.is_empty(), "{} publishes names no item of it binds: {unbound:?}", ps.ps_name);
-    }
     let stamps = PublicationStamps::new(ctx);
     let Some((graph, raw)) = signature_builder::build(ps, ctx, arena, &stamps) else {
         let portable = serialize_for_publication(ps, ctx, arena);

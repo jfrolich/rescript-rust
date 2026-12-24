@@ -1716,6 +1716,8 @@ impl PersistentEnv {
         self.cache_lookup(module_name)
             .and_then(|opt| opt)
             .map(|ps| {
+                #[cfg(debug_assertions)]
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
                 portable_types::publish_signature(ps.as_ref(), ctx, arena, publication, false).0
             })
     }
@@ -1733,6 +1735,8 @@ impl PersistentEnv {
         self.cache_lookup(module_name)
             .and_then(|opt| opt)
             .map(|ps| {
+                #[cfg(debug_assertions)]
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
                 let (pps, comparison) = portable_types::publish_signature(
                     ps.as_ref(), ctx, arena, publication, true,
                 );
