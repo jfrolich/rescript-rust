@@ -736,10 +736,11 @@ fn destruct_pattern(e: &Engine<'_>, params: VarSpan, body: NodeId, args: &[NodeI
             else_,
         } => match constant_arg(condition) {
             Some(c) => {
-                let branch = if super::norm::eval_as_bool(b, c) {
-                    then_
-                } else {
-                    else_
+                // An `if` that stays is as big as the body, which is too big.
+                let branch = match super::norm::eval_as_bool(b, c) {
+                    Some(true) => then_,
+                    Some(false) => else_,
+                    None => return false,
                 };
                 size_upto(b, branch, SMALL_INLINE_SIZE) < SMALL_INLINE_SIZE
             }

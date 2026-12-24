@@ -169,17 +169,11 @@ impl LambdaCompiler {
             return None;
         }
 
-        let resolver = &self.module_path_resolver;
-        let constants = super::lam_compile::cached_cmj_table(
-            &mut self.cmj_constant_cache,
-            &module.id,
-            &mut self.registered_modules,
-            || {
-                resolver
-                    .as_ref()
-                    .and_then(|resolver| resolver.module_cmj_export_constants(module.id.name()))
-            },
-        )?;
+        let resolver = self.module_path_resolver.as_ref();
+        let constants = &mut self.asked.ask(&module.id).constants;
+        let constants = constants
+            .get_or_insert_with(|| resolver?.module_cmj_export_constants(module.id.name()))
+            .as_ref()?;
         let constant = constants.get(field_name).copied()?;
         Some(Self::cmj_export_constant_expr(constant, &mut self.j))
     }

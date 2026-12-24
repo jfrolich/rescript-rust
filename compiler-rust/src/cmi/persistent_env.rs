@@ -1914,6 +1914,14 @@ impl PersistentEnv {
         self.view.alias_prefix_rewrites.get(flat_head)
     }
 
+    /// The published form of a unit an in-process build registered and this
+    /// compilation can see (`find_pers_struct`'s first source after its own
+    /// cache), without loading it: one probe of the registry.
+    pub(crate) fn published_unit(&self, name: &str) -> Option<Arc<PortablePersStruct>> {
+        let (name, published) = self.portable_cache_entry(name)?;
+        (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
+    }
+
     /// Whether unit `name` can be found, without loading its signature.
     pub fn has_known_module_without_loading(&self, name: &str) -> bool {
         // OCaml compiler/ml/env.ml:1058-1062 checks a persistent unit without

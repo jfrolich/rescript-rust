@@ -415,14 +415,9 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
 /// OCaml and today's checker refuse it.
 const TIED: Ocaml = Declines(Declined::TiedRecursion, false);
 
-/// Today's checker compares the arguments without expanding them; it calls
-/// `un<s, t>` a cycle (CHECKER_DEPARTURES, G); and it unifies no stub
-/// (`r5a3_tests`), which the last two need.
+/// Today's checker calls `un<s, t>` a cycle (CHECKER_DEPARTURES, G), and it
+/// unifies no stub (`r5a3_tests`), which the last two need.
 const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type g<'a> = int\ntype i<'a> = 'a\ntype rec t<'a> = g<t<i<'a>>>",
-    "type g<'a> = int\ntype l<'a, 'b> = 'b\ntype rec t<'a> = g<t<l<int, 'a>>>",
-    "type g<'a> = int\ntype i<'a> = 'a\ntype rec t<'a> = g<u<i<'a>>> and u<'b> = g<t<'b>>",
-    "type g<'a> = int\ntype rec i<'a> = 'a and t<'a> = g<t<i<'a>>>",
     "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<s, t>",
     "type r<'a, 'b> = {x: ('a as 'b)}\ntype s = int\ntype rec t = {y: r<u, s>} and u = s",
     "type r<'a, 'b> = {x: ('a as 'b)}\ntype g<'a> = int\ntype rec t = g<r<t, int>>",

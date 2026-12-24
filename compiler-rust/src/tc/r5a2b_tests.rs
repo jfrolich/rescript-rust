@@ -1105,6 +1105,7 @@ fn steps_after(library: &[(String, Arc<Segment>)], before: &str, text: &str) -> 
     worker.units.list = library.to_vec();
     worker.scopes.enter();
     worker.check_only(before);
+    worker.groups.clear();
     worker.reset();
     worker.scopes.enter();
     steps::scope(|| worker.check_only(text))
@@ -1433,7 +1434,7 @@ fn a_path_of_n_components_is_linear() {
         for name in std::iter::repeat_n("M", n).chain(["t"]) {
             path = Longident::Ldot(Box::new(path), arena.intern_string(name));
         }
-        let mut annot = worker.annot(&arena);
+        let mut annot = worker.parts(&arena).1;
         let mut found = Ok((0, 0));
         let steps = steps::scope(|| found = annot.find_type(&path, 0));
         let expected = match root {
