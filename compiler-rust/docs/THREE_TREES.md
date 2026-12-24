@@ -3513,6 +3513,7 @@ Of the last three causes of the table the first two are refused by the walk of
 | A clause of a `switch`, after `case ` and its comment, at the value | `js_dump.ml:521` |
 | A declaration whose value is a function, before `let` or `function`; also when it prints as the function it calls | `js_dump.ml:1183` |
 | Not a function that is returned: it is printed without `expression` | `js_dump.ml:1481` |
+| Not a function that is the only argument of a call, `Primitive_option.some` too | `js_dump.ml:641`, `:862` |
 | Not a variable that is the value of a property: it is written by name. The element of an array literal can be a variable with a position | `js_dump.ml:1146` |
 
 Of several marks at one generated column the first stays, so the outermost node
