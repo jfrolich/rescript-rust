@@ -13710,6 +13710,41 @@ A MANIFEST that names something missing is accepted by OCaml, which then
 does not expand it. A row here cannot hold a path without a declaration, so
 it declines (`MissingType`). No file of the corpora has one.
 
+**F10. The checks of a recursive group (10.16) know its expansion.** They
+read of an earlier abbreviation which parameters its full expansion keeps and
+whether it is one of them (`Checks::kept`, `Checks::heads`). An abbreviation
+of another unit gets both, once a unit, when the next group is checked
+(`Decls::facts_of_other_units`): from its translated manifest, and after
+those of the abbreviations that manifest goes through, which can have later
+rows. A private one counts, as in OCaml (`expand_abbrev_opt`), and so does a
+spelling of a private one, which is an ALIAS row: the facts read are the
+declaration's.
+
+The row is made when the type is first named, so in the middle of a group,
+and comes AFTER the group's own rows. A type index at or above the group's
+first is therefore not a member of the group. Keeping such rows out of the
+range would need a second kind of type index, tested at every read of the
+kernel. The places that read a range:
+
+| Place | |
+|---|---|
+| `Decls::enter` | extends `Decls::rows` to the next group's first row; foreign rows are filled with `NO_DECL` |
+| `duplicates`, `close_stubs`, `install`, `mark_group`, `translate` (R5a-3 to R5a-5) | go from the first to the first and the length |
+| `cyclic_abbrev` | compares with one type index |
+| `install`: `params_of`, `constrained_bits` | extended to the row written; a foreign row writes neither, so nothing is cut off |
+| `Decls::visit` (R5a-6) | compared with the first only; now with the end too |
+| `order_group`, `same_parameters`, `same_labels` | read the uses that `visit` wrote down |
+| `same_parameters`: `Decls::params` from the group's first to the end | has the parameters of foreign rows behind the group's: longer, not wrong |
+| `Scopes::group` | a binder, and a foreign row has none |
+
+`r5a2b_tests::a_group_uses_expansions_of_other_units`: 1,408 groups with
+abbreviations that drop, return and turn around their arguments, through one
+another, private, or naming themselves, first named in the group or before
+it, by their own path or through an alias. 476 accepted and 932 refused, by
+today's checker and by OCaml. Nine more have such an abbreviation as the
+argument of a recursive use, which OCaml compares expanded and today's
+checker does not (10.16); they have OCaml's verdict.
+
 **What declines** is in 10.5: `AbstractModule`, `FunctorApplication`,
 `ForeignConstraint`, `MissingType`, `ModulePath`, `AliasedLocalType`, and a
 manifest with an object, a polymorphic variant or a package under the name an
@@ -13759,3 +13794,28 @@ component or a type of another unit.
 
 The last three grow by 10.7 to 11.2: each name is found in its unit by a
 binary search.
+
+**Wrong bodies tried**, each of which fails a test: a declaration entered
+twice through two paths; a spelling with the declaration's own index; one
+spelling entered twice; a manifest's types untranslated, its nodes read from
+the start of the pool, or in another segment; a private abbreviation
+expanded, and through an alias; the rows, or the spellings, kept from the
+previous unit; an error about the whole path; a deprecation at the
+declaration; a body reached through an alias spelled as published; an outer
+signature's type given the route; the path of an open forgotten; an alias
+that is no data type, or without the variance of its declaration; `INHERITS`
+not marked; two parameters that are one accepted. Of F10: a type of another
+unit taken for a member of the group; every argument of an abbreviation kept;
+an abbreviation never one of its parameters; one with a later row not done
+first; a private one through an alias taken for a data type; the facts kept
+from the previous unit.
+
+**Owed.** To R5a-7: the variances of a group's rows are WRITTEN AT their
+index, after `variances` and `injective_bits` were extended to all rows; cut
+to the group's first row and pushed, they would take the entries of the types
+of other units the group named first. R5a-8: a declaration whose parameters
+are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
+(F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
+variant, an object or a package, the only ones the corpora have being
+polymorphic variants, 15 declarations; types through a module type or a
+functor. R6d: `AliasedLocalType`.
