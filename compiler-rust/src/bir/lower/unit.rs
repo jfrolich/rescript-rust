@@ -13,22 +13,18 @@ use super::*;
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
 pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
-    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, required } = options;
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, mentioned } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
     state.direct = direct;
     state.keep_unsealed = keep_unsealed;
     state.resolver = resolver;
-    state.required = required;
     state.register(registered);
     state.cross_module_inline = cross_module_inline;
     state.check_div_by_zero = check_div_by_zero;
     state.arena.js_scope.as_mut().expect("lowering scope").names.jsx_preserve = jsx_preserve;
     state.locations = locations;
-    if locations.is_some() {
-        state.source_functions = u32::try_from(state.arena.vars.funcs.len()).expect("function header count");
-    }
     let mut accumulated: Option<Out<_>> = None;
     loop {
         let view = state.source.view(node);
@@ -80,6 +76,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
                     let value = out.value.take();
                     out = state.append_outputs(first, out, value);
                 }
+                state.register(mentioned.into_iter().flatten());
                 return Ok(state.complete_unit(Probed::Out(out)));
             }
         }
@@ -94,6 +91,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             accumulated = Some(out);
             node = next;
         } else {
+            state.register(mentioned.into_iter().flatten());
             return Ok(state.complete_unit(Probed::Out(out)));
         }
     }
@@ -258,13 +256,35 @@ mod tests {
             let root = a.prim_raw(P::Pmakearray, &values, LamLoc::NONE);
             let export = Ident::new("answer", 2, crate::ident::IdentFlags::NONE);
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
-            for (lent, (l, r)) in [(None, None), (Some(&locations), Some(&resolver))].into_iter().enumerate() {
+            for (lent, (mut l, r)) in [(None, None), (Some(&mut locations), Some(&resolver))].into_iter().enumerate() {
                 let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
                 let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-                drop(super::super::lower_with(warm, Options { locations: l, resolver: r, direct: true, ..Options::default() }).unwrap());
+                drop(
+                    super::super::lower_with(
+                        warm,
+                        Options {
+                            locations: l.as_deref_mut(),
+                            resolver: r,
+                            direct: true,
+                            ..Options::default()
+                        },
+                    )
+                    .unwrap(),
+                );
                 let mut result = None;
                 let allocations = allocation_counter::measure(|| {
-                    result = Some(super::super::lower_with(input, Options { locations: l, resolver: r, direct: true, ..Options::default() }).unwrap());
+                    result = Some(
+                        super::super::lower_with(
+                            input,
+                            Options {
+                                locations: l,
+                                resolver: r,
+                                direct: true,
+                                ..Options::default()
+                            },
+                        )
+                        .unwrap(),
+                    );
                 });
                 let result = result.unwrap();
                 assert_eq!(result.program.arena.vars.funcs.len(), width);

@@ -416,18 +416,17 @@ pub(crate) struct Lowered {
 #[cfg(test)]
 pub(crate) fn lower(
     input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
+    locations: Option<&mut crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
     unit::lower(input, Options { locations, direct, ..Options::default() })
 }
 
-/// What a unit is lowered with beside its Lambda. The references are read
-/// only.
-#[derive(Clone, Copy)]
+/// What a unit is lowered with beside its Lambda.
 pub(crate) struct Options<'a> {
-    /// The source locations, for a source map.
-    pub locations: Option<&'a crate::lambda::LamLocTable>,
+    /// The source locations, for a source map. A body inlined from another
+    /// module adds its own.
+    pub locations: Option<&'a mut crate::lambda::LamLocTable>,
     /// The summaries of other modules (H2: C:1266
     /// compile_external_field_apply).
     pub resolver: Option<&'a crate::js_ir::ModulePathResolver>,
@@ -444,15 +443,23 @@ pub(crate) struct Options<'a> {
     /// The modules the passes before the lowering asked for, in order
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
-    /// The modules the Lambda term refers to before its passes: one that has
-    /// an effect is imported (lam_compile_env.ml:149,
-    /// `populate_required_modules`).
-    pub required: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
+    /// The modules the source names (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-268).
+    pub mentioned: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
+}
+impl Options<'_> {
+    /// The same options for one more lowering. O(1).
+    pub(crate) fn reborrow(&mut self) -> Options<'_> {
+        Options {
+            locations: self.locations.as_deref_mut(),
+            ..*self
+        }
+    }
 }
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], required: None }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], mentioned: None }
     }
 }
 
@@ -546,10 +553,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// where its first reference was lowered, and the modules of dynamic
     /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
     /// imported also when no reference is left, and statically or not as
-    /// their entry says.
+    /// their entry says. Last, when the unit is lowered, come those that
+    /// only the source names (`Options::mentioned`).
     registered_modules: Vec<crate::bir::ImportId>,
-    /// `Options::required`.
-    required: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -567,11 +573,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
-    /// Function headers below this index are the unit's source headers,
-    /// whose location `location::is_located` reads from `locations` when
-    /// the body is closed; later headers (copies, inlined bodies) are never
-    /// located. Set by `unit::lower` when it has a table; 0 otherwise.
-    source_functions: u32,
     next_order: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
@@ -579,7 +580,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
-    locations: Option<&'a crate::lambda::LamLocTable>,
+    locations: Option<&'a mut crate::lambda::LamLocTable>,
     switch_locations: Vec<location::Fact>,
     location_work: Vec<(NodeId,bool)>,
     location_steps: usize,
@@ -720,7 +721,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            registered_modules: Vec::new(), required: None, import_storage: Default::default(),
+            registered_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -748,7 +749,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             ffi_suffix: Vec::new(), ffi_params: Vec::new(),
             source_steps: 0,
             direct: false,
-            source_functions: 0,
             has_rest: false,
             next_order,
             resolver: None,
@@ -1003,8 +1003,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// imported in (lam_compile_main.ml:425-450): those a reference is left to
     /// that is no dynamic import (js_fold_basic.ml:31-49; a reference in a
     /// declaration that is not printed counts), and those with an effect that
-    /// were asked for ([`State::registered_modules`]) or that the Lambda term
-    /// refers to. The first of two entries of one module stays, which says
+    /// were asked for or that the source names ([`State::registered_modules`]). The first of two entries of one module stays, which says
     /// whether it is imported statically
     /// (`Lam_module_ident.Cmp` does not compare that).
     ///
@@ -1014,8 +1013,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// entry each prints as.
     ///
     /// Cost: one read per imported module, one question to the resolver per
-    /// module asked for or referred to that is not listed yet, two for such a
-    /// pair; a sort of the list.
+    /// module asked for that has no reference left, two for such a pair; a sort
+    /// of the list.
     fn modules(&mut self) -> Vec<crate::bir::ImportId> {
         use crate::bir::ImportId;
         use std::cmp::Ordering;
@@ -1036,28 +1035,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }));
         // Stable: the first entry of a module stays the first.
         list.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
-        let listed = list.len();
-        let mut added = Vec::new();
         // `Some(value)` names this module without a reference
         // (js_fold_basic.ml:44).
         if self.arena.js_scope.as_ref().expect("lowering scope").wrapped_options > 0 {
             let option = crate::lambda::lam_compile::runtime_module_id("Primitive_option");
-            if list.binary_search_by(|import| modules[import.index()].sort_cmp(&option)).is_err() {
-                added.push(option);
+            if let Err(at) = list.binary_search_by(|import| modules[import.index()].sort_cmp(&option)) {
+                list.insert(at, self.add_import_module(option));
             }
-        }
-        for module in self.required.into_iter().flatten() {
-            if list.binary_search_by(|import| modules[import.index()].sort_cmp(module)).is_err() && effect(module) {
-                added.push(module.clone());
-            }
-        }
-        for module in added {
-            list.push(self.add_import_module(module));
         }
         let modules = &self.arena.pools.j_modules;
-        if list.len() != listed {
-            list.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
-        }
         let is_same = |a: ImportId, b: ImportId| {
             let (a, b) = (&modules[a.index()], &modules[b.index()]);
             a.sort_cmp(b) == Ordering::Equal

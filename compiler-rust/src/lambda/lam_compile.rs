@@ -7,7 +7,6 @@
 //! append nodes.
 
 use ahash::{AHashMap, AHashSet};
-use std::sync::Arc;
 
 use crate::cmi::persistent_env::{CmjExportArity, CmjExportConstant};
 use crate::context::IdGenerator;
@@ -21,6 +20,7 @@ use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName};
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
+use super::asked_modules::AskedModules;
 use crate::lambda::arena::{
     ApplyId, CatchId, IdentId, Lam, LamArena, LamList, Node, PrimId, StrSwitchId, SwitchId, View,
 };
@@ -419,24 +419,12 @@ pub struct LambdaCompiler {
     pub(crate) check_div_by_zero: bool,
     pub(crate) cross_module_inline: bool,
     pub(crate) source_map_enabled: bool,
-    /// Intentional Rust performance cache for repeated `.cmj` resolver reads.
-    ///
-    /// OCaml keeps this metadata in Lam_compile_env and queries it through
-    /// `query_external_id_info` during lowering
-    /// (compiler/core/lam_compile.ml:234-244, 274-279). Rust's resolver can hit
-    /// the filesystem, so cache the whole module export table, including
-    /// misses, while keeping the same cross-module-inline gate from
+    /// The modules this unit asked for, in order, each with the tables of its
+    /// exports that were read. OCaml keeps them in `Lam_compile_env.cached_tbl`.
+    /// Inlining between modules is gated as in
     /// compiler/core/lam_stats_export.ml:53-63 and
     /// compiler/core/js_cmj_format.ml:120-128.
-    pub(crate) cmj_constant_cache:
-        AHashMap<String, Option<Arc<AHashMap<String, CmjExportConstant>>>>,
-    pub(crate) cmj_arity_cache: AHashMap<String, Option<Arc<AHashMap<String, CmjExportArity>>>>,
-    /// Same intentional cache family as above, but for exported lambda bodies.
-    /// Keep this paired with the constant/arity caches so repeated cross-module
-    /// inline probes do not re-read the same `.cmj` metadata
-    /// (`query_external_id_info` in compiler/core/lam_compile.ml:234-244,
-    /// 274-279).
-    pub(crate) cmj_lambda_cache: AHashMap<String, Option<Arc<crate::lambda::CmjExportLambdas>>>,
+    pub(crate) asked: AskedModules,
     pub(crate) cmj_export_constants: AHashMap<String, CmjExportConstant>,
     /// Non-constant `persistent_closed_lambda` exports recorded for
     /// cross-module inlining (compiler/core/lam_stats_export.ml:53-89).
@@ -449,16 +437,6 @@ pub struct LambdaCompiler {
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
     pub(crate) external_module_ids: AHashMap<ExternalModuleCacheKey, Ident>,
-    /// The modules of `Lam_compile_env.cached_tbl`, in the order in which they
-    /// were first asked for: another module where a table of its exports is
-    /// first read, by a pass of the optimizer too (`cached_cmj_table`), an
-    /// external module where its first reference is compiled (`add_js_module`,
-    /// lam_compile_env.ml:65-95), and the modules of dynamic imports.
-    /// `populate_required_modules` imports them also when the program no longer
-    /// reads them. The first entry of a module decides whether that import is
-    /// static, as it does in OCaml: `Lam_module_ident.Cmp` does not compare
-    /// `dynamic_import`, and a key of the table is not replaced.
-    pub(crate) registered_modules: Vec<ModuleId>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
     pub(crate) try_body_depth: usize,
@@ -555,9 +533,7 @@ impl LambdaCompiler {
             check_div_by_zero,
             cross_module_inline,
             source_map_enabled: false,
-            cmj_constant_cache: AHashMap::new(),
-            cmj_arity_cache: AHashMap::new(),
-            cmj_lambda_cache: AHashMap::new(),
+            asked: AskedModules::default(),
             cmj_export_constants: AHashMap::new(),
             cmj_export_lambdas: Default::default(),
             cmj_export_arities: AHashMap::new(),
@@ -567,7 +543,6 @@ impl LambdaCompiler {
             lam_locs: LamLocTable::opaque(),
             if_return_finished: AHashMap::new(),
             external_module_ids: AHashMap::new(),
-            registered_modules: Vec::new(),
             static_jump_handlers: Vec::new(),
             fallthrough_return_handlers: Vec::new(),
             try_body_depth: 0,
@@ -770,10 +745,7 @@ impl LambdaCompiler {
         )
         .entered();
         self.external_module_ids.clear();
-        self.registered_modules.clear();
-        self.cmj_constant_cache.clear();
-        self.cmj_arity_cache.clear();
-        self.cmj_lambda_cache.clear();
+        self.asked = AskedModules::default();
         self.if_return_finished.clear();
         self.j = JsArena::new();
         let simplified =
@@ -783,31 +755,24 @@ impl LambdaCompiler {
                 let module_path_resolver = self.module_path_resolver.as_ref();
                 let cross_module_inline = self.cross_module_inline;
                 let lam_locs = &mut self.lam_locs;
-                let registered = std::cell::RefCell::new(&mut self.registered_modules);
+                let asked = std::cell::RefCell::new(&mut self.asked);
                 if let Some(unit) = &self.shadow_unit {
                     // The same resolvers the passes below get. Inlined
                     // bodies bring locations: the shadow run keeps its own.
                     // So it does its tables: a module it asks for is not
                     // registered.
                     let mut shadow_locs = lam_locs.clone();
-                    let mut cmj_lambda_cache = AHashMap::new();
-                    let mut cmj_arity_cache = AHashMap::new();
+                    let (mut of_arity, mut of_inline) = (AskedModules::default(), AskedModules::default());
                     let mut shadow_arity = |module_id: &Ident, field_name: &str| {
-                        cached_cmj_table(&mut cmj_arity_cache, module_id, &mut vec![], || {
-                            module_path_resolver?.module_cmj_export_arities(module_id.name())
-                        })?
-                        .get(field_name)
-                        .cloned()
-                        .map(cmj_export_arity_to_external)
+                        module_arity(module_path_resolver, &mut of_arity, module_id, field_name)
+                            .map(cmj_export_arity_to_external)
                     };
                     let mut shadow_inline = |module_id: &Ident, field_name: &str| {
                         if !cross_module_inline {
                             return None;
                         }
-                        cached_cmj_table(&mut cmj_lambda_cache, module_id, &mut vec![], || {
-                            module_path_resolver?.module_cmj_export_lambdas(module_id.name())
-                        })?
-                        .import(field_name, &mut shadow_locs)
+                        module_lambdas(module_path_resolver, &mut of_inline, module_id)?
+                            .import(field_name, &mut shadow_locs)
                     };
                     self.shadow_error = crate::bir::shadow::check_alias(
                         &arena,
@@ -820,24 +785,19 @@ impl LambdaCompiler {
                     .err();
                 }
                 let mut external_arity = |module_id: &Ident, field_name: &str| {
-                    let registered = &mut registered.borrow_mut();
-                    cached_cmj_table(&mut self.cmj_arity_cache, module_id, registered, || {
-                        module_path_resolver?.module_cmj_export_arities(module_id.name())
-                    })?
-                    .get(field_name)
-                    .cloned()
-                    .map(cmj_export_arity_to_external)
+                    module_arity(module_path_resolver, &mut asked.borrow_mut(), module_id, field_name)
+                        .map(cmj_export_arity_to_external)
                 };
                 // OCaml asks for the module also when it inlines nothing of it
                 // (lam_pass_remove_alias.ml:151).
                 let mut external_inline = |module_id: &Ident, field_name: &str| {
-                    let registered = &mut registered.borrow_mut();
-                    cached_cmj_table(&mut self.cmj_lambda_cache, module_id, registered, || {
-                        module_path_resolver
-                            .filter(|_| cross_module_inline)?
-                            .module_cmj_export_lambdas(module_id.name())
-                    })?
-                    .import(field_name, lam_locs)
+                    let mut asked = asked.borrow_mut();
+                    if !cross_module_inline {
+                        asked.ask(module_id);
+                        return None;
+                    }
+                    module_lambdas(module_path_resolver, &mut asked, module_id)?
+                        .import(field_name, lam_locs)
                 };
                 crate::lambda::lam_compile_main::simplify_in_arena(
                     arena,
@@ -895,13 +855,13 @@ impl LambdaCompiler {
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
         let candidate = if CHECK {
             Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
-                locations: self.source_map_enabled.then_some(&self.lam_locs),
+                locations: self.source_map_enabled.then_some(&mut self.lam_locs),
                 resolver: self.module_path_resolver.as_ref(),
                 cross_module_inline: self.cross_module_inline,
                 check_div_by_zero: self.check_div_by_zero,
                 jsx_preserve: self.jsx_preserve,
-                registered: &self.registered_modules,
-                required: Some(&possible_required_modules),
+                registered: &self.asked.log,
+                mentioned: Some(&possible_required_modules),
                 ..Default::default()
             }))
         } else { None };
@@ -1083,11 +1043,9 @@ impl LambdaCompiler {
                 &deps.program.block,
                 &mut required_modules,
             );
-            for module in std::mem::take(&mut self.registered_modules) {
-                add_if_impure(self.module_path_resolver.as_ref(), &module, &mut required_modules);
-            }
             populate_required_modules(
                 self.module_path_resolver.as_ref(),
+                &mut self.asked,
                 possible_required_modules,
                 &mut required_modules,
             );
@@ -1402,13 +1360,8 @@ impl LambdaCompiler {
             return None;
         }
 
-        let resolver = &self.module_path_resolver;
-        cached_cmj_table(&mut self.cmj_lambda_cache, &module.id, &mut self.registered_modules, || {
-            resolver
-                .as_ref()
-                .and_then(|resolver| resolver.module_cmj_export_lambdas(module.id.name()))
-        })?
-        .import(field_name, &mut self.lam_locs)
+        module_lambdas(self.module_path_resolver.as_ref(), &mut self.asked, &module.id)?
+            .import(field_name, &mut self.lam_locs)
     }
 
     fn resolve_cmj_module_field_lambda(
@@ -1431,15 +1384,9 @@ impl LambdaCompiler {
             return None;
         }
 
-        let resolver = &self.module_path_resolver;
-        let arities = cached_cmj_table(&mut self.cmj_arity_cache, &module.id, &mut self.registered_modules, || {
-            resolver
-                .as_ref()
-                .and_then(|resolver| resolver.module_cmj_export_arities(module.id.name()))
-        })?;
-        match arities.get(field_name) {
-            Some(CmjExportArity::Single(arity)) => Some(arity.clone()),
-            Some(CmjExportArity::Submodule(_)) | None => None,
+        match module_arity(self.module_path_resolver.as_ref(), &mut self.asked, &module.id, field_name)? {
+            CmjExportArity::Single(arity) => Some(arity),
+            CmjExportArity::Submodule(_) => None,
         }
     }
 
@@ -2903,6 +2850,9 @@ impl LambdaCompiler {
         declared
     }
 
+    /// `compile_stringswitch` in `Declare (kind, id)`: the declaration goes to
+    /// the statement of the dispatch, after the statements of the scrutinee
+    /// (compiler/core/lam_compile.ml:1108-1111). Cost: compiling the switch.
     fn compile_string_switch_binding_block(
         &mut self,
         a: &mut LamArena,
@@ -2911,15 +2861,7 @@ impl LambdaCompiler {
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
-        // OCaml's `compile_stringswitch` (lam_compile.ml:872-876) threads the
-        // `Declare (kind, id)` continuation straight to `compile_string_cases`
-        // -> `compile_general_cases` -> `morph_declare_to_assign` -> `S.if_`,
-        // so the two-case Complete arm folds `[id = then; id = else]` into
-        // `let id = cond ? then : else` via the `declaration` parameter. Mirror
-        // that by folding the final `id = expr` in the emitted assignment
-        // block into the pending declaration.
-        let body = self.compile_string_switch_assignment_block(a, id, scrut, sw);
-        self.prepend_declaration_or_fold_final_assignment(kind, id, body)
+        self.compile_string_switch_to(a, Some(kind), id, scrut, sw)
     }
 
     fn compile_short_circuit_expr(
@@ -4043,12 +3985,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop);
-        }
-        self.with_switch_depth(|this| {
-            this.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop)
-        })
+        self.compile_tail_loop_switch_return_block_inner(a, scrut, sw, tail_loop)
     }
 
     fn compile_tail_loop_switch_return_block_inner(
@@ -4078,52 +4015,57 @@ impl LambdaCompiler {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut block = scrut_compiled.prelude;
         let fail = sw.fail(a);
-        let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped_cases.len());
-        let mut group_start = 0;
-        while group_start < grouped_cases.len() {
-            let mut group_end = group_start;
-            while !grouped_cases[group_end].2 {
-                group_end += 1;
-            }
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
+                .filter(|body| !body.is_empty());
+            let grouped_cases = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped_cases.len());
+            let mut group_start = 0;
+            while group_start < grouped_cases.len() {
+                let mut group_end = group_start;
+                while !grouped_cases[group_end].2 {
+                    group_end += 1;
+                }
 
-            let body = grouped_cases[group_end].1;
-            // Tail-loop lowering is Rust-specific, but it must preserve OCaml's
-            // `compile_general_cases` break semantics: the last grouped case
-            // uses `Js_output.to_break_block`, then return continuation keeps
-            // that break only when the source lambda has an exit
-            // (compiler/core/lam_compile.ml:613-624;
-            // compiler/core/js_output.ml:88-100).
-            let clause = self.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), body);
-            let group_falls_through = self.j.stmts(clause.body).is_empty();
+                let body = grouped_cases[group_end].1;
+                // Tail-loop lowering is Rust-specific, but it must preserve OCaml's
+                // `compile_general_cases` break semantics: the last grouped case
+                // uses `Js_output.to_break_block`, then return continuation keeps
+                // that break only when the source lambda has an exit
+                // (compiler/core/lam_compile.ml:613-624;
+                // compiler/core/js_output.ml:88-100).
+                let clause = this.compile_switch_clause(a, BranchCont::TailLoopReturn(tail_loop), body);
+                let group_falls_through = this.j.stmts(clause.body).is_empty();
 
-            for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                    cases.push((
+                        tag.clone(),
+                        this.empty_switch_case_clause_for(a, *case_lam),
+                        group_falls_through,
+                    ));
+                }
                 cases.push((
-                    tag.clone(),
-                    self.empty_switch_case_clause_for(a, *case_lam),
+                    grouped_cases[group_end].0.clone(),
+                    clause,
                     group_falls_through,
                 ));
+
+                group_start = group_end + 1;
             }
-            cases.push((
-                grouped_cases[group_end].0.clone(),
-                clause,
-                group_falls_through,
-            ));
-
-            group_start = group_end + 1;
-        }
-        let cases =
-            self.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
-        let cases = cases
-            .into_iter()
-            .map(|(key, clause, _)| (direct_switch_int(key), clause))
-            .collect();
-
-        let default_block = fail
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
+            let cases =
+                this.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
+            let cases = cases
+                .into_iter()
+                .map(|(key, clause, _)| (direct_switch_int(key), clause))
+                .collect();
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -4135,18 +4077,6 @@ impl LambdaCompiler {
     }
 
     fn compile_tail_loop_string_switch_return_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-        tail_loop: &mut TailLoopState,
-    ) -> Block {
-        self.with_switch_depth(|this| {
-            this.compile_tail_loop_string_switch_return_block_inner(a, scrut, sw, tail_loop)
-        })
-    }
-
-    fn compile_tail_loop_string_switch_return_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -4174,25 +4104,30 @@ impl LambdaCompiler {
             return block;
         }
 
-        // Match OCaml's generic string-switch case construction
-        // (compiler/core/lam_compile.ml:792-794) and its shared
-        // `compile_general_cases` break logic
-        // (compiler/core/lam_compile.ml:613-624). Tail-loop lowering still
-        // compiles case bodies with `compile_tail_loop_return_block`, but
-        // fallthrough static-raise cases must keep the same `break;` bit.
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let clauses = self.grouped_tail_loop_return_string_clauses(
-            a,
-            grouped,
-            SwitchCaseTag::String,
-            tail_loop,
-        );
-
-        let default_block = default
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = default
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
+                .filter(|body| !body.is_empty());
+            // Match OCaml's generic string-switch case construction
+            // (compiler/core/lam_compile.ml:792-794) and its shared
+            // `compile_general_cases` break logic
+            // (compiler/core/lam_compile.ml:613-624). Tail-loop lowering still
+            // compiles case bodies with `compile_tail_loop_return_block`, but
+            // fallthrough static-raise cases must keep the same `break;` bit.
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let clauses = this.grouped_tail_loop_return_string_clauses(
+                a,
+                grouped,
+                SwitchCaseTag::String,
+                tail_loop,
+            );
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -4580,7 +4515,7 @@ impl LambdaCompiler {
         }
     }
 
-    fn compile_declared_if_block(
+    pub(crate) fn compile_declared_if_block(
         &mut self,
         kind: LetKind,
         id: &Ident,
@@ -4590,11 +4525,14 @@ impl LambdaCompiler {
     ) -> Block {
         let (cond, then_block, else_block) =
             normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
+        // `S.if_` takes the branch of a constant test before it looks at the
+        // declaration (compiler/core/js_stmt_make.ml:255).
+        let constant = matches!(self.j.ek(cond), ExprKind::Bool(_));
         match (
             self.single_result_assignment(id, &then_block),
             self.single_result_assignment(id, &else_block),
         ) {
-            (Some(then_expr), Some(else_expr)) => {
+            (Some(then_expr), Some(else_expr)) if !constant => {
                 vec![JS::variable(
                     VarDecl {
                         ident: *id,
@@ -4660,7 +4598,7 @@ impl LambdaCompiler {
     /// into scope (scrut prelude, switch dispatch, etc.), so none of them can
     /// reference `id`; moving the declaration past them preserves semantics
     /// while matching OCaml's shape.
-    fn prepend_declaration_or_fold_final_assignment(
+    pub(crate) fn prepend_declaration_or_fold_final_assignment(
         &mut self,
         kind: LetKind,
         id: &Ident,
@@ -4925,12 +4863,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_assignment_block_inner(a, result, scrut, sw);
-        }
-        self.with_switch_depth(|this| {
-            this.compile_switch_assignment_block_inner(a, result, scrut, sw)
-        })
+        self.compile_switch_assignment_block_inner(a, result, scrut, sw)
     }
 
     fn compile_switch_assignment_block_inner(
@@ -4961,19 +4894,24 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_value_clause(a, result, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            cases.push((direct_switch_int(tag), clause));
-        }
-
-        let default_block = fail.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail.map(|fallback| {
+                this.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+            });
+            let grouped = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_value_clause(a, result, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                cases.push((direct_switch_int(tag), clause));
+            }
+            (cases, default_block)
         });
 
         block.push(JS::int_switch(
@@ -4992,63 +4930,34 @@ impl LambdaCompiler {
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
-        self.with_switch_depth(|this| {
-            this.compile_string_switch_assignment_block_inner(a, result, scrut, sw)
-        })
+        self.compile_string_switch_to(a, None, result, scrut, sw)
     }
 
-    fn compile_string_switch_assignment_block_inner(
+    /// A string switch whose branches assign `result`, declared here when
+    /// there is a `declaration`. Cost: compiling the switch.
+    fn compile_string_switch_to(
         &mut self,
         a: &mut LamArena,
+        declaration: Option<LetKind>,
         result: &Ident,
         scrut: Lam,
         sw: StrSw,
     ) -> Block {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut block = scrut_compiled.prelude;
-        let cases = sw.cases(a);
         let default = sw.default(a);
-        let borrowed_cases: Vec<_> = cases
+        let cases: Vec<_> = sw
+            .cases(a)
             .iter()
             .map(|(tag, body)| (SwitchCaseTag::String(tag.clone()), *body))
             .collect();
-
-        if let Some(small) = self.compile_small_string_switch_assignment(
+        block.extend(self.compile_named_string_switch_assignment(
             a,
-            result,
+            crate::lambda::lam_compile_variant::Assigned { result, declaration },
             scrut_compiled.expr,
-            &borrowed_cases,
+            &cases,
             default,
             default.is_none(),
-        ) {
-            block.extend(small);
-            return block;
-        }
-
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
-        let default_block = default.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
-        });
-
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let mut clauses = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_value_clause(a, result, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            clauses.push(crate::js_ir::arena::StringClauseInfo {
-                tag_type: SwitchCaseTag::String(tag),
-                clause,
-            });
-        }
-
-        block.push(JS::string_switch(
-            scrut_compiled.expr,
-            clauses,
-            default_block.map(|b| JS::list(&b, &mut self.j)),
-            &mut self.j,
         ));
         block
     }
@@ -5063,10 +4972,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_return_block_inner(a, scrut, sw);
-        }
-        self.with_switch_depth(|this| this.compile_switch_return_block_inner(a, scrut, sw))
+        self.compile_switch_return_block_inner(a, scrut, sw)
     }
 
     fn compile_switch_return_block_inner(&mut self, a: &mut LamArena, scrut: Lam, sw: Sw) -> Block {
@@ -5089,48 +4995,53 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped_cases.len());
-        let mut group_start = 0;
-        while group_start < grouped_cases.len() {
-            let mut group_end = group_start;
-            while !grouped_cases[group_end].2 {
-                group_end += 1;
-            }
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
+                .filter(|body| !body.is_empty());
+            let grouped_cases = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped_cases.len());
+            let mut group_start = 0;
+            while group_start < grouped_cases.len() {
+                let mut group_end = group_start;
+                while !grouped_cases[group_end].2 {
+                    group_end += 1;
+                }
 
-            let body = grouped_cases[group_end].1;
-            // Mirror OCaml's `lam_compile.ml` pseudo-jmp emission: when a
-            // case body resolved away through a fallthrough static-raise
-            // handler, OCaml still prints an explicit `break;` to exit the
-            // switch so the subsequent appended handler reads cleanly.
-            let clause = self.compile_switch_clause(a, BranchCont::Return, body);
-            let group_falls_through = self.j.stmts(clause.body).is_empty();
+                let body = grouped_cases[group_end].1;
+                // Mirror OCaml's `lam_compile.ml` pseudo-jmp emission: when a
+                // case body resolved away through a fallthrough static-raise
+                // handler, OCaml still prints an explicit `break;` to exit the
+                // switch so the subsequent appended handler reads cleanly.
+                let clause = this.compile_switch_clause(a, BranchCont::Return, body);
+                let group_falls_through = this.j.stmts(clause.body).is_empty();
 
-            for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                for (tag, case_lam, _) in &grouped_cases[group_start..group_end] {
+                    cases.push((
+                        tag.clone(),
+                        this.empty_switch_case_clause_for(a, *case_lam),
+                        group_falls_through,
+                    ));
+                }
                 cases.push((
-                    tag.clone(),
-                    self.empty_switch_case_clause_for(a, *case_lam),
+                    grouped_cases[group_end].0.clone(),
+                    clause,
                     group_falls_through,
                 ));
+
+                group_start = group_end + 1;
             }
-            cases.push((
-                grouped_cases[group_end].0.clone(),
-                clause,
-                group_falls_through,
-            ));
-
-            group_start = group_end + 1;
-        }
-        let cases =
-            self.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
-        let cases = cases
-            .into_iter()
-            .map(|(key, clause, _)| (direct_switch_int(key), clause))
-            .collect();
-
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
-            .filter(|body| !body.is_empty());
+            let cases =
+                this.reorder_fallthrough_return_clauses(cases, |(_, _, falls_through)| *falls_through);
+            let cases = cases
+                .into_iter()
+                .map(|(key, clause, _)| (direct_switch_int(key), clause))
+                .collect();
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5142,15 +5053,6 @@ impl LambdaCompiler {
     }
 
     fn compile_string_switch_return_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-    ) -> Block {
-        self.with_switch_depth(|this| this.compile_string_switch_return_block_inner(a, scrut, sw))
-    }
-
-    fn compile_string_switch_return_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -5176,13 +5078,18 @@ impl LambdaCompiler {
             return block;
         }
 
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
-        let default_block = default
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // compiler/core/lam_compile.ml:794-799 lowers the default first.
+            let default_block = default
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
+                .filter(|body| !body.is_empty());
 
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let clauses = self.grouped_return_string_clauses(a, grouped, SwitchCaseTag::String);
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let clauses = this.grouped_return_string_clauses(a, grouped, SwitchCaseTag::String);
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -5203,10 +5110,7 @@ impl LambdaCompiler {
                 &plan,
             );
         }
-        if self.uses_named_variant_switch(a, sw) {
-            return self.compile_switch_effect_block_inner(a, scrut, sw);
-        }
-        self.with_switch_depth(|this| this.compile_switch_effect_block_inner(a, scrut, sw))
+        self.compile_switch_effect_block_inner(a, scrut, sw)
     }
 
     fn compile_switch_effect_block_inner(&mut self, a: &mut LamArena, scrut: Lam, sw: Sw) -> Block {
@@ -5233,20 +5137,25 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
-        let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
-        let mut cases = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_clause(a, BranchCont::Effect, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            cases.push((direct_switch_int(tag), clause));
-        }
-
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = fail
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
+                .filter(|body| !body.is_empty());
+            let grouped = this.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
+            let mut cases = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_clause(a, BranchCont::Effect, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                cases.push((direct_switch_int(tag), clause));
+            }
+            (cases, default_block)
+        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5258,15 +5167,6 @@ impl LambdaCompiler {
     }
 
     fn compile_string_switch_effect_block(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        sw: StrSw,
-    ) -> Block {
-        self.with_switch_depth(|this| this.compile_string_switch_effect_block_inner(a, scrut, sw))
-    }
-
-    fn compile_string_switch_effect_block_inner(
         &mut self,
         a: &mut LamArena,
         scrut: Lam,
@@ -5295,24 +5195,29 @@ impl LambdaCompiler {
             return block;
         }
 
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
-        let default_block = default
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
-            .filter(|body| !body.is_empty());
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (clauses, default_block) = self.with_switch_depth(|this| {
+            // compiler/core/lam_compile.ml:794-799 lowers the default first.
+            let default_block = default
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
+                .filter(|body| !body.is_empty());
 
-        let grouped = self.grouped_switch_cases(a, &cases, default, |_, _| true);
-        let mut clauses = Vec::with_capacity(grouped.len());
-        for (tag, body, is_last) in grouped {
-            let clause = if is_last {
-                self.compile_switch_clause(a, BranchCont::Effect, body)
-            } else {
-                self.empty_switch_case_clause_for(a, body)
-            };
-            clauses.push(crate::js_ir::arena::StringClauseInfo {
-                tag_type: SwitchCaseTag::String(tag),
-                clause,
-            });
-        }
+            let grouped = this.grouped_switch_cases(a, &cases, default, |_, _| true);
+            let mut clauses = Vec::with_capacity(grouped.len());
+            for (tag, body, is_last) in grouped {
+                let clause = if is_last {
+                    this.compile_switch_clause(a, BranchCont::Effect, body)
+                } else {
+                    this.empty_switch_case_clause_for(a, body)
+                };
+                clauses.push(crate::js_ir::arena::StringClauseInfo {
+                    tag_type: SwitchCaseTag::String(tag),
+                    clause,
+                });
+            }
+            (clauses, default_block)
+        });
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -5614,7 +5519,11 @@ impl LambdaCompiler {
             })
             .collect();
         let grouped = stable_group_switch_cases(a, cases, |_, _| true);
+        // Several handlers are the cases of a `switch`, one is an `if`
+        // (compiler/core/lam_compile.ml:738-744 and 792).
+        let in_switch = i32::from(handlers.len() > 1);
         let mut out = Vec::with_capacity(grouped.len());
+        self.switch_depth += in_switch;
         for (code, handler, is_last) in grouped {
             let output = if is_last {
                 self.compile_switch_branch_output(a, cont.reborrow(), handler)
@@ -5623,6 +5532,7 @@ impl LambdaCompiler {
             };
             out.push((code, output, is_last, handler));
         }
+        self.switch_depth -= in_switch;
         out
     }
 
@@ -5828,28 +5738,34 @@ fn assign_compiled(j: &mut JsArena, result: &Ident, compiled: Compiled) -> Block
     BlockOutput::make(block)
 }
 
-/// Per-module `.cmj` export table lookup through a memo table that also
-/// caches misses, so each module is read from the resolver at most once.
-/// The first time, `module` joins the modules `registered` as asked for
-/// (`cmj_table_of_module_id`, lam_compile_env.ml:91-100). Cost: one search of
-/// the table, and the first time one insertion, a push and `load`.
-pub(crate) fn cached_cmj_table<'a, T>(
-    cache: &'a mut AHashMap<String, Option<Arc<T>>>,
+/// The arity of the export `field_name` of `module`
+/// (`query_external_id_info`). Cost: `AskedModules::ask`'s and one search by
+/// name, and the first time per module one read of its table.
+fn module_arity(
+    resolver: Option<&ModulePathResolver>,
+    asked: &mut AskedModules,
     module: &Ident,
-    registered: &mut Vec<ModuleId>,
-    load: impl FnOnce() -> Option<Arc<T>>,
-) -> Option<&'a T> {
-    let module_name = module.name();
-    if !cache.contains_key(module_name) {
-        registered.push(ModuleId {
-            id: *module,
-            kind: Kind::Ml,
-            dynamic_import: false,
-        });
-        let table = load();
-        cache.insert(module_name.to_string(), table);
-    }
-    cache.get(module_name)?.as_deref()
+    field_name: &str,
+) -> Option<CmjExportArity> {
+    let arities = &mut asked.ask(module).arities;
+    arities
+        .get_or_insert_with(|| resolver?.module_cmj_export_arities(module.name()))
+        .as_ref()?
+        .get(field_name)
+        .cloned()
+}
+
+/// The exports of `module` that may be inlined. Cost: `AskedModules::ask`'s,
+/// and the first time per module one read of its table.
+fn module_lambdas<'a>(
+    resolver: Option<&ModulePathResolver>,
+    asked: &'a mut AskedModules,
+    module: &Ident,
+) -> Option<&'a crate::lambda::CmjExportLambdas> {
+    let lambdas = &mut asked.ask(module).lambdas;
+    lambdas
+        .get_or_insert_with(|| resolver?.module_cmj_export_lambdas(module.name()))
+        .as_deref()
 }
 
 fn recursive_function_binding_value(a: &LamArena, expr: Lam) -> Option<Lam> {
@@ -6106,15 +6022,6 @@ impl OcamlModuleSet {
     /// The bucket of `module`. Cost: hashing its name.
     fn bucket(&self, module: &ModuleId) -> usize {
         (ocaml_module_hash(module) as usize) & (self.buckets.len() - 1)
-    }
-
-    /// Whether the set has `module`, imported statically or not. Cost:
-    /// `bucket`'s, plus one comparison per module of the bucket, at most two
-    /// on average.
-    fn contains(&self, module: &ModuleId) -> bool {
-        self.buckets[self.bucket(module)]
-            .iter()
-            .any(|existing| ocaml_module_equal(existing, module))
     }
 
     fn insert(&mut self, module: ModuleId) {
@@ -6488,29 +6395,29 @@ fn collect_modules_from_lambda(lam: &Lambda, seen: &mut AHashSet<ModuleId>) {
     }
 }
 
+/// Add the modules with an effect to those the program reads: the modules asked
+/// for, in order, then those the source names (`populate_required_modules`,
+/// lam_compile_env.ml:146-153). A module that is there already keeps its entry.
+/// Cost: one question of purity per entry of `asked.log`, and one search or
+/// question per module the source names.
 fn populate_required_modules(
     module_path_resolver: Option<&ModulePathResolver>,
+    asked: &mut AskedModules,
     extras: &AHashSet<ModuleId>,
     modules: &mut OcamlModuleSet,
 ) {
-    for module in extras {
-        add_if_impure(module_path_resolver, module, modules);
-    }
-}
-
-/// `if not (is_pure_module id) then add hard_dependencies id`
-/// (lam_compile_env.ml:149). Cost: one search of the set, and for a module
-/// that is not in it one question to the resolver.
-fn add_if_impure(
-    module_path_resolver: Option<&ModulePathResolver>,
-    module: &ModuleId,
-    modules: &mut OcamlModuleSet,
-) {
-    if !modules.contains(module)
-        && required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(module))
+    let mut add_if_impure = |module: ModuleId| {
+        if required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(&module))
             .is_some()
-    {
-        modules.insert(module.clone());
+        {
+            modules.insert(module);
+        }
+    };
+    for module in std::mem::take(&mut asked.log) {
+        add_if_impure(module);
+    }
+    for module in extras.iter().filter(|module| !asked.has(&module.id)) {
+        add_if_impure(module.clone());
     }
 }
 

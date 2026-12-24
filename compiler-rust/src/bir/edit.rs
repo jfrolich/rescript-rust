@@ -909,8 +909,12 @@ impl Bir {
         };
         #[cfg(test)]
         if loop_body.is_some() { self.loop_fact_folds.set(self.loop_fact_folds.get() + 1); }
-        let scrutinee = match view {
+        // The child outside the `switch` of a construct that may print one: the
+        // scrutinee, or the body of a catch. Several handlers of nested
+        // catches are the cases of a `switch` (lam_compile.ml:1224-1226).
+        let outside_switch = match view {
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => Some(scrutinee),
+            View::Catch { body, .. } => Some(body),
             _ => None,
         };
         let mut facts = NodeFlags::default();
@@ -932,7 +936,7 @@ impl Bir {
                 }
             } else {
                 loops.0 |= jumps.0 & (L::JUMP | L::SWITCH_JUMP);
-                if scrutinee.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
+                if outside_switch.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
                     loops.0 |= L::SWITCH_JUMP;
                 }
             }
@@ -1812,6 +1816,22 @@ mod tests {
             let condition = lit(&mut b);
             let root = b.new_node(View::While { condition, body }, 0);
             assert!(!b.loop_needs_label(root));
+            valid(&b, root);
+        }
+    }
+
+    #[test]
+    fn a_jump_in_a_handler_may_need_a_label_and_one_in_the_body_does_not() {
+        for in_handler in [false, true] {
+            let mut b = Bir::default();
+            let jump = b.new_node(View::Break, 0);
+            let other = lit(&mut b);
+            let header = b.catch_header(1, VarSpan::default());
+            let (body, handler) = if in_handler { (other, jump) } else { (jump, other) };
+            let body = b.new_node(View::Catch { body, handler, header }, 0);
+            let condition = lit(&mut b);
+            let root = b.new_node(View::While { condition, body }, 0);
+            assert_eq!(b.loop_needs_label(root), in_handler);
             valid(&b, root);
         }
     }

@@ -297,11 +297,27 @@ fn translate_fixed_row_type_declaration<'a>(
     arena: &'a ParseArena,
     row_id: Ident,
     row_name: String,
+    env: &Env,
     decl: &crate::parser::ast::TypeDeclaration,
     type_path: Option<Path>,
 ) -> TypeModResult<TypedTypeDeclaration> {
     let saved_type_variables = std::mem::take(&mut tctx.type_variables);
-    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params);
+    // typedecl.ml:385: a constraint's variables sit at the group's level.
+    tctx.reset_type_variables();
+    // typedecl.ml:1493-1503 keeps the constraints of the declaration: they
+    // decide what the row's parameters are.
+    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params).and_then(
+        |(typ_params, internal_type_params)| {
+            let mut constraints = Vec::with_capacity(decl.ptype_cstrs.len());
+            for (left, right, loc) in &decl.ptype_cstrs {
+                let (left, _) = transl_type(tctx, env, arena.get_core_type(*left))?;
+                let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
+                constraints.push((left, right, *loc));
+            }
+            unify_type_declaration_constraints(tctx, &constraints)?;
+            Ok((typ_params, internal_type_params))
+        },
+    );
     tctx.type_variables = saved_type_variables;
     let (typ_params, internal_type_params) = result?;
 
@@ -6170,129 +6186,6 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
-fn type_exprs_equal_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    left: TypeExprRef,
-    right: TypeExprRef,
-    seen: &mut HashSet<(TypeExprRef, TypeExprRef)>,
-) -> bool {
-    let left = ctx.repr(left);
-    let right = ctx.repr(right);
-    if left == right {
-        return true;
-    }
-    if !seen.insert((left, right)) {
-        return true;
-    }
-
-    let left_desc = *ctx.get_desc(left);
-    let right_desc = *ctx.get_desc(right);
-    match (left_desc, right_desc) {
-        (
-            TypeDesc::Tarrow {
-                args: left_args,
-                ret: left_ret,
-            },
-            TypeDesc::Tarrow {
-                args: right_args,
-                ret: right_ret,
-            },
-        ) => {
-            left_args.len() == right_args.len()
-                && ctx
-                    .type_args(left_args)
-                    .iter()
-                    .zip(ctx.type_args(right_args).iter())
-                    .all(|(left, right)| {
-                        arg_labels_equal_for_abbrev_recursion(left.label(), right.label())
-                            && type_exprs_equal_for_abbrev_recursion(ctx, left.typ, right.typ, seen)
-                    })
-                && type_exprs_equal_for_abbrev_recursion(ctx, left_ret, right_ret, seen)
-        }
-        (TypeDesc::Ttuple(left_items), TypeDesc::Ttuple(right_items)) => {
-            type_expr_lists_equal_for_abbrev_recursion(
-                ctx,
-                ctx.type_list(left_items),
-                ctx.type_list(right_items),
-            )
-        }
-        (
-            TypeDesc::Tconstr {
-                path: left_path,
-                args: left_args,
-                ..
-            },
-            TypeDesc::Tconstr {
-                path: right_path,
-                args: right_args,
-                ..
-            },
-        ) => {
-            left_path.same(&right_path)
-                && type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    ctx.type_list(left_args),
-                    ctx.type_list(right_args),
-                )
-        }
-        (TypeDesc::Tlink(left_next), _) | (TypeDesc::Tsubst(left_next), _) => {
-            type_exprs_equal_for_abbrev_recursion(ctx, left_next, right, seen)
-        }
-        (_, TypeDesc::Tlink(right_next)) | (_, TypeDesc::Tsubst(right_next)) => {
-            type_exprs_equal_for_abbrev_recursion(ctx, left, right_next, seen)
-        }
-        (
-            TypeDesc::Tpoly {
-                body: left_body,
-                vars: left_vars,
-            },
-            TypeDesc::Tpoly {
-                body: right_body,
-                vars: right_vars,
-            },
-        ) => {
-            left_vars.len() == right_vars.len()
-                && ctx
-                    .type_list(left_vars)
-                    .iter()
-                    .zip(ctx.type_list(right_vars).iter())
-                    .all(|(left_var, right_var)| {
-                        type_exprs_equal_for_abbrev_recursion(ctx, left_var, right_var, seen)
-                    })
-                && type_exprs_equal_for_abbrev_recursion(ctx, left_body, right_body, seen)
-        }
-        (
-            TypeDesc::Tpackage {
-                path: left_path,
-                lids: left_lids,
-                args: left_args,
-            },
-            TypeDesc::Tpackage {
-                path: right_path,
-                lids: right_lids,
-                args: right_args,
-            },
-        ) => {
-            left_path.same(&right_path)
-                && ctx.package_lids(left_lids) == ctx.package_lids(right_lids)
-                && type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    ctx.type_list(left_args),
-                    ctx.type_list(right_args),
-                )
-        }
-        (TypeDesc::Tnil, TypeDesc::Tnil) => true,
-        _ => false,
-    }
-}
-
-fn arg_labels_equal_for_abbrev_recursion(
-    left: crate::types::type_expr::TypeArgLabel,
-    right: crate::types::type_expr::TypeArgLabel,
-) -> bool {
-    left.same_label(right)
-}
-
 fn type_var_name_for_abbrev_recursion(
     ctx: &crate::types::context::TypeContext,
     ty: TypeExprRef,
@@ -6329,17 +6222,6 @@ fn instance_parameterized_type_keep_names_for_abbrev_recursion(
     (fresh_params, fresh_body)
 }
 
-fn type_expr_lists_equal_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    left: crate::types::type_expr::TypeSlice<'_>,
-    right: crate::types::type_expr::TypeSlice<'_>,
-) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right.iter()).all(|(left, right)| {
-            type_exprs_equal_for_abbrev_recursion(ctx, left, right, &mut HashSet::new())
-        })
-}
-
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
     ctx: &'a crate::types::context::TypeContext,
@@ -6353,6 +6235,10 @@ struct AbbrevRecursionCheck<'a> {
     find_decl: &'a dyn Fn(&Path) -> Option<crate::types::TypeDeclaration>,
 }
 
+/// `check_regular` (compiler/ml/typedecl.ml:1012-1050): every occurrence of
+/// the declared type below `ty` repeats its parameters. One visit a node, one
+/// [`crate::types::ctype::equal`] an occurrence and one instance of its
+/// declaration an expanded use.
 fn check_type_abbrev_recursion_regular(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
@@ -6377,11 +6263,9 @@ fn check_type_abbrev_recursion_regular(
     match *ctx.get_desc(ty) {
         TypeDesc::Tconstr { path, args, .. } => {
             if path.same(target_path) {
-                if !type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    expected_args.into(),
-                    ctx.type_list(args),
-                ) {
+                // `Ctype.equal` expands abbreviations (typedecl.ml:1019).
+                let args = ctx.type_list(args).to_smallvec::<4>();
+                if !crate::types::ctype::equal(ctx, env, false, expected_args, &args) {
                     return Err(TypeModError::ParametersDiffer {
                         loc,
                         path: *current_path,
@@ -6519,6 +6403,27 @@ fn check_well_founded(
     }
 
     impl WellFounded<'_> {
+        /// The error for a cycle met while checking `ty0`
+        /// (typedecl.ml:938-944).
+        fn cycle(&self, ty0: TypeExprRef) -> TypeModError {
+            let is_path = matches!(
+                &*self.ctx.get_desc(self.ctx.repr(ty0)),
+                TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
+            );
+            if is_path {
+                TypeModError::RecursiveAbbrev {
+                    loc: self.loc,
+                    name: self.path.name(),
+                }
+            } else {
+                TypeModError::CycleInDef {
+                    loc: self.loc,
+                    name: self.path.name(),
+                    ty: ty0,
+                }
+            }
+        }
+
         fn check(
             &mut self,
             ty0: TypeExprRef,
@@ -6528,22 +6433,7 @@ fn check_well_founded(
             let ctx = self.ctx;
             let ty = ctx.repr(ty);
             if parents.contains(&ty) {
-                let is_path = matches!(
-                    &*ctx.get_desc(ctx.repr(ty0)),
-                    TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
-                );
-                return Err(Stop::Error(if is_path {
-                    TypeModError::RecursiveAbbrev {
-                        loc: self.loc,
-                        name: self.path.name(),
-                    }
-                } else {
-                    TypeModError::CycleInDef {
-                        loc: self.loc,
-                        name: self.path.name(),
-                        ty: ty0,
-                    }
-                }));
+                return Err(Stop::Error(self.cycle(ty0)));
             }
             let (fini, parents) = match self.visited.get(&ty) {
                 Some(prev) if parents.is_subset(prev) => (true, parents.clone()),
@@ -6597,6 +6487,11 @@ fn check_well_founded(
                             self.check(ty0, &parents.update(ty), expanded)
                         }
                         Ok(None) => arg_exn,
+                        // The constraint of a parameter is a type whose own
+                        // expansion needs this one: `t1<int>` for
+                        // `t1<'p> = 'p constraint 'p = t2 and t2 = t1<int>`.
+                        // OCaml expands it until its stack overflows.
+                        Err(clash) if clash.is_cycle() => Err(Stop::Error(self.cycle(ty0))),
                         Err(_) => Err(Stop::Clash),
                     }
                 }
@@ -6660,6 +6555,10 @@ fn check_well_founded(
         // `check_constraints`: nothing of the walk is left.
         Err(Stop::Clash) => {
             ctx.restore_type_state(snapshot);
+            // `backtrack` forgets the memorized expansions (btype.ml:779).
+            // Those of a clash must not stay: the next walk would read the
+            // expansion that clashed as if it had succeeded.
+            ctx.clear_abbrev_memos();
             Ok(())
         }
         Err(Stop::Error(error)) => Err(error),
@@ -18068,6 +17967,7 @@ fn type_structure_item<'a>(
                     arena,
                     row_id.id,
                     row_id.name.clone(),
+                    &temp_env,
                     &decls[row_id.decl_idx],
                     None,
                 )?;
@@ -20522,6 +20422,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 arena,
                 row_id.id,
                 row_id.name.clone(),
+                &temp_env,
                 &decls[row_id.decl_idx],
                 Some(Path::pident(row_id.id)),
             )?;

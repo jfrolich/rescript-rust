@@ -801,10 +801,12 @@ impl LambdaCompiler {
             }
             Ptypeof => ocaml_typeof_expr(take_arg(&mut compiled_args, 0), &mut self.j),
             Pintoffloat => to_int32(take_arg(&mut compiled_args, 0), &mut self.j),
-            Pawait => JE::new(
-                ExprKind::Await(take_arg(&mut compiled_args, 0)),
-                &mut self.j,
-            ),
+            // lam_compile_primitive.ml:615 `{e with expression_desc = Await e}`:
+            // the operand's location and comment stay on both.
+            Pawait => {
+                let value = take_arg(&mut compiled_args, 0);
+                self.j.rekind_expr(value, ExprKind::Await(value))
+            }
             PcreateExtension(name) => {
                 let name = JE::string(name, &mut self.j);
                 self.pure_runtime_call_expr("Primitive_exceptions", "create", vec![name])

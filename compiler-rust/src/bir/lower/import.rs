@@ -191,18 +191,24 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// Register the modules the passes asked for. One step per module asked
-    /// for and one per module the unit reads.
-    pub(super) fn register(&mut self, modules: &[crate::js_ir::ModuleId]) {
-        if modules.is_empty() {
+    /// Register `modules` that something else than the lowering asked for: the
+    /// passes, before it, and the source, after it. An earlier entry of a
+    /// module stays the one that counts. One step per module and one per
+    /// module the unit has so far; nothing without `modules`.
+    pub(super) fn register<'m>(&mut self, modules: impl IntoIterator<Item = &'m crate::js_ir::ModuleId>) {
+        let mut modules = modules.into_iter().peekable();
+        if modules.peek().is_none() {
             return;
         }
-        let mut known: std::collections::HashMap<Ident, ImportId> = self.arena.pools.j_modules.iter()
+        // By name and by whether the compiler asks for it: a module of the
+        // unit's own can have the name of a runtime module.
+        let key = |module: &crate::js_ir::ModuleId| (module.id, matches!(module.kind, crate::js_ir::Kind::Runtime));
+        let mut known: std::collections::HashMap<(Ident, bool), ImportId> = self.arena.pools.j_modules.iter()
             .enumerate()
-            .map(|(at, module)| (module.id, ImportId(at as u32)))
+            .map(|(at, module)| (key(module), ImportId(at as u32)))
             .collect();
         for module in modules {
-            let import = *known.entry(module.id).or_insert_with(|| self.add_import_module(module.clone()));
+            let import = *known.entry(key(module)).or_insert_with(|| self.add_import_module(module.clone()));
             self.note_asked(import);
         }
     }
@@ -466,6 +472,45 @@ mod tests {
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
             let found: Vec<_> = lowered.modules.iter().map(|import| &lowered.program.arena.pools.j_modules[import.index()]).map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
             assert_eq!(found, [("M".to_owned(), dynamic)], "member_first={member_first} registered={}", registered.len());
+        }
+    }
+
+    /// `let _ = module(M: T)`: the source names `M` and nothing asks for it, so
+    /// it is imported and its name is taken: a toplevel `M` is `M$1`. The
+    /// lowering is asked with nothing of `M` left, with an `import` of `M`,
+    /// whose entry comes first and is dynamic, and with a member of `M` that
+    /// is read, which must not import it twice. A module without an effect is not
+    /// imported.
+    #[test]
+    fn a_module_that_only_the_source_names_is_imported_once_and_takes_its_name() {
+        use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
+        let id = Ident::create_persistent("M");
+        let mentioned = ahash::AHashSet::from([crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false }]);
+        for (form, name) in [("nothing", "M$1"), ("import", "M"), ("member", "M$1"), ("pure", "M")] {
+            let mut env = crate::cmi::PersistentEnv::new();
+            env.register_in_memory_module("M", crate::cmi::persistent_env::InMemoryModuleInfo::new("M.res".into(), form == "pure", Default::default(), false));
+            let mut resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, Some(env), false);
+            resolver.set_module_path_override("M", "./M.res.js".into());
+            let mut a = LamArena::new();
+            let value = match form {
+                "nothing" | "pure" => a.unit(),
+                "import" => a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec![] })), &[], LamLoc::NONE),
+                _ => {
+                    let module = a.global_module(id);
+                    a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE)
+                }
+            };
+            let local = Ident::new("M", 1, crate::ident::IdentFlags::NONE);
+            let read = a.var(local);
+            let exports = a.prim_raw(Primitive::Pmakeblock(crate::lambda::lam_tag_info::TagInfo::ModuleExport(vec![local]), crate::lambda::lam_primitive::Mutable::Immutable), &[read], LamLoc::NONE);
+            let root = a.let_(LetKind::Strict, local, value, exports);
+            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), mentioned: Some(&mentioned), ..Default::default() }).unwrap();
+            let modules = &lowered.program.arena.pools.j_modules;
+            let named = |dynamic| lowered.modules.iter().filter(|import| modules[import.index()].id == id && modules[import.index()].dynamic_import == dynamic).count();
+            assert_eq!((named(true), named(false)), match form { "pure" => (0, 0), "import" => (1, 0), _ => (0, 1) }, "{form}");
+            let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
+            assert!(names.contains(&name.to_owned()), "{form}: {names:?}");
         }
     }
 

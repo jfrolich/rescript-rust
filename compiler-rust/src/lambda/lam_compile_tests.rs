@@ -3573,7 +3573,8 @@ fn js_tailcall_inline_inlines_once_pure_named_calls() {
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "let[Strict,DeadPure] helper = Fun(arg){Return(arg)}; let[Strict,Exported] run = Fun(value){Return(value)}"
+        // js_pass_tailcall_inline.ml:189: `S.block []` for the function taken.
+        "Block{}; let[Strict,Exported] run = Fun(value){Return(value)}"
     );
 }
 
@@ -3648,7 +3649,8 @@ fn js_tailcall_inline_inlines_suffix_named_calls_after_prefix_statements() {
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "let[Strict,DeadPure] helper = Fun(arg){Return(arg)}; let[Strict,Exported] run = Fun(guard, value){If(guard) {Return(0)} else {}; Return(value)}"
+        // js_pass_tailcall_inline.ml:189: `S.block []` for the function taken.
+        "Block{}; let[Strict,Exported] run = Fun(guard, value){If(guard) {Return(0)} else {}; Return(value)}"
     );
 }
 

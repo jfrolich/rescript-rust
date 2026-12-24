@@ -73,7 +73,8 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             let mut state = State::new(input);
             state.direct = direct;
             state.cross_module_inline = inline;
-            state.locations = locations;
+            let mut table = locations.cloned();
+            state.locations = table.as_mut();
             state.check_div_by_zero = checks;
             state.resolver = resolver;
             let probed = state.probe(cx, source_root).unwrap();

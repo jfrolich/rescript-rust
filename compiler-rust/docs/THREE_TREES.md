@@ -3503,7 +3503,42 @@ element 92 in 6 and fragment 9 in 4; unary 89 in 24; template 74 in 26, tagged
 their first operand does (call, member, binary), which is located itself or not.
 Of the last three causes of the table the first two are refused by the walk of
 `emit/build.rs`, as the emitter did; the builder has no check of its own for them.
-T6v's owed item (the brace of an object literal, "T4g") is a mapping too.
+
+*The rule*, read from `js_dump.ml` and `js_source_map.ml`. A mark is made at:
+
+| Where | OCaml |
+| --- | --- |
+| The start of a statement, after its comment | `js_dump.ml:1227` |
+| The start of an expression, after its comment. A parenthesis its own precedence asks for comes after the mark, one its context adds comes before | `js_dump.ml:566` |
+| A clause of a `switch`, after `case ` and its comment, at the value | `js_dump.ml:521` |
+| A declaration whose value is a function, before `let` or `function`; also when it prints as the function it calls | `js_dump.ml:1183` |
+| Not a function that is returned: it is printed without `expression` | `js_dump.ml:1481` |
+| Not a function that is the only argument of a call, `Primitive_option.some` too | `js_dump.ml:641`, `:862` |
+| Not a variable that is the value of a property: it is written by name. The element of an array literal can be a variable with a position | `js_dump.ml:1146` |
+
+Of several marks at one generated column the first stays, so the outermost node
+wins; a ghost position and one below zero are no mark
+(`js_source_map.ml`, `add_mapping`). `await`, `...` and a spread in an object
+have the position of their operand, which is marked again after the keyword. A
+module path has no position.
+
+*Which nodes have a position* is decided in the lowering. The result of a
+primitive has the primitive's, unless a node it returns has one
+(`compile_primitive_default`, `lam_compile.ml:1819`). Creating, reading and
+writing an object and `debugger` have cases of their own without one, so `{"a":
+1}`, `o["a"]` and an object made by an external have none; a method has that of
+its function.
+
+The printer in use follows the rule: 25,053 mappings of the 807 modules of
+`tests/tests`, compiled with their dependencies, equal OCaml's, and so do the
+fixtures of the JavaScript parity test. The new lowering gives the same
+mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
+(check mode with source maps on). The fixture `source_map_positions` has one
+form per kind of place that differed before; check mode compares it in CI.
+
+*Accepted difference.* With an output directory of `.` OCaml counts the dot as a
+directory and writes `../A.res` for a source beside its output, a file that does
+not exist. Ours writes `A.res`.
 
 #### T6k: the skeleton
 
@@ -8143,9 +8178,8 @@ the splice had OCaml's output in each: a function spliced inside a function
 literal in the head of a statement, a loop whose self call was folded away,
 and the locations of the clauses of a string `switch`.
 
-Two differences come from the lowering, without any splice, and are owed.
-T6v: the lowering maps the brace of an object literal in the source map, OCaml
-does not. The other has no slice, as no source reaches it: a `switch` on a
+One difference comes from the lowering, without any splice, and is owed. It
+has no slice, as no source reaches it: a `switch` on a
 literal in raw Lambda is folded by the lowering in use and printed whole by
 this one, but the Lambda passes build a `switch` through
 `LamArena::switch_with`, which picks the action of a constant itself.

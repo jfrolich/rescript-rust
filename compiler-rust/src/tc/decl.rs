@@ -15,7 +15,7 @@
 use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
-use super::decl_properties::{self, CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties};
+use super::decl_properties::{CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties, is_immediate};
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -29,8 +29,8 @@ use super::walk::typetexp::{Annot, AnnotState};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
-    ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, LabelDeclaration,
-    MutableFlag, PrivateFlag, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
+    ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, TypeDeclaration,
+    TypeKind,
 };
 
 /// [`DeclRow::kind`].
@@ -67,7 +67,7 @@ pub const MARKED_IMMEDIATE: u8 = 64;
 pub const RECORD_ARRAY: u8 = 32;
 
 /// [`MemberRow::flags`]: a mutable label. (An optional label declines in
-/// R5a, `Declined::RecordAttribute`: there is no bit for it yet.)
+/// R5a, `Declined::OptionalField`: there is no bit for it yet.)
 pub const MEMBER_MUTABLE: u32 = 1;
 /// A type of the member holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
 /// slice of R5a sets it: rows decline.
@@ -617,8 +617,8 @@ impl Decls {
     /// (CHECKER_REWRITE 10.13, decision 22). A group that is not recursive
     /// enters nothing a name can find (78-81).
     ///
-    /// A feature a later slice builds declines here, before any row is
-    /// made (`unbuilt`).
+    /// A feature a later slice builds has declined before: `unit::scan_unit`
+    /// (or `unit::scan_group`) has answered for the group.
     ///
     /// Cost: 2 steps a declaration, 3 in a recursive group (the binder
     /// pushed, bound), and for a stub with parameters the capture of
@@ -629,9 +629,6 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
-        for declaration in group {
-            unbuilt(annot.arena, declaration).map_err(Stop::Declined)?;
-        }
         annot.c.g.begin_def();
         annot.c.types.open_group = recursive;
         self.group = annot.c.types.rows.len() as u32;
@@ -642,7 +639,7 @@ impl Decls {
         for declaration in group {
             #[cfg(test)]
             super::steps::tick();
-            // `unbuilt` has declined a longer list.
+            // The scan has declined a longer list.
             let arity = declaration.ptype_params.len() as u16;
             let type_index = annot.c.types.rows.len() as u32;
             let name = annot.st.strs.name(
@@ -670,10 +667,9 @@ impl Decls {
                 flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
                 reserved: PLAIN_PARAMS,
             });
-            let marked = match declaration.ptype_attributes.is_empty() {
-                true => 0,
-                // `unbuilt` lets no other attribute through.
-                false => MARKED_IMMEDIATE,
+            let marked = match is_immediate(annot.arena, &declaration.ptype_attributes) {
+                true => MARKED_IMMEDIATE,
+                false => 0,
             };
             self.rows.push(DeclRow {
                 kind: ABSTRACT,
@@ -1400,128 +1396,6 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     let warns = !matches!(name.as_bytes().first(), None | Some(b'_' | b'#'));
     if warns && !arena.loc_ghost(crate::parse_arena::LocIdx(scopes.binders.loc[at])) {
         scopes.arm(binder);
-    }
-}
-
-/// The first feature of `declaration` that no slice builds yet, as the
-/// variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
-/// asks the same of a whole unit). `Arity` is a declaration of more than
-/// 65,535 parameters or a constructor of more arguments than that: an arity
-/// is 16 bits. What an annotation of the declaration has is the walk's to
-/// decline. O(1) plus the attributes, the members and the aliases around a
-/// private manifest; 1 step a member.
-fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    let attributes = &declaration.ptype_attributes;
-    if !attributes.is_empty() && !decl_properties::is_immediate(arena, attributes) {
-        let has = |name: &str| {
-            attributes
-                .iter()
-                .any(|attribute| arena.get_string(attribute.0.txt) == name)
-        };
-        return Err(if has("unboxed") {
-            Declined::Unboxed
-        } else if has("tag") {
-            Declined::VariantRuntime
-        } else {
-            Declined::RecordAttribute
-        });
-    }
-    if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
-        return Err(Declined::InlineRecord);
-    }
-    if declaration.ptype_private == PrivateFlag::Private {
-        let row = declaration.ptype_kind == TypeKind::Ptype_abstract
-            && declaration
-                .ptype_manifest
-                .is_some_and(|root| has_row_variable(arena, root));
-        return Err(if row {
-            Declined::PrivateRow
-        } else {
-            Declined::PrivateType
-        });
-    }
-    match &declaration.ptype_kind {
-        TypeKind::Ptype_abstract => {}
-        TypeKind::Ptype_open => return Err(Declined::ExtensibleType),
-        TypeKind::Ptype_variant(constructors) => {
-            for constructor in constructors {
-                #[cfg(test)]
-                super::steps::tick();
-                unbuilt_constructor(arena, constructor)?;
-            }
-        }
-        TypeKind::Ptype_record(labels) => {
-            for label in labels {
-                #[cfg(test)]
-                super::steps::tick();
-                if arena.get_string(label.pld_name.txt) == "..." {
-                    return Err(Declined::RecordSpread);
-                }
-                if label.pld_optional
-                    || label.pld_runtime_name.is_some()
-                    || !label.pld_attributes.is_empty()
-                {
-                    return Err(Declined::RecordAttribute);
-                }
-            }
-        }
-    }
-    let abstract_kind = declaration.ptype_kind == TypeKind::Ptype_abstract;
-    if !abstract_kind && declaration.ptype_manifest.is_some() {
-        return Err(Declined::Reexport);
-    }
-    if !declaration.ptype_cstrs.is_empty() {
-        return Err(Declined::Constraint);
-    }
-    if u16::try_from(declaration.ptype_params.len()).is_err() {
-        return Err(Declined::Arity);
-    }
-    Ok(())
-}
-
-/// [`unbuilt`] of a constructor. O(1).
-fn unbuilt_constructor(
-    arena: &ParseArena,
-    constructor: &ConstructorDeclaration,
-) -> Result<(), Declined> {
-    if arena
-        .get_string(constructor.pcd_name.txt)
-        .starts_with("...")
-    {
-        return Err(Declined::VariantSpread);
-    }
-    if constructor.pcd_res.is_some() {
-        return Err(Declined::GadtConstructor);
-    }
-    let mut attributes = constructor.pcd_attributes.iter();
-    if attributes.any(|attribute| arena.get_string(attribute.0.txt) == "unboxed") {
-        return Err(Declined::Unboxed);
-    }
-    if constructor.pcd_runtime_tag.is_some() || !constructor.pcd_attributes.is_empty() {
-        return Err(Declined::VariantRuntime);
-    }
-    match &constructor.pcd_args {
-        ConstructorArguments::Pcstr_record(_) => Err(Declined::InlineRecord),
-        ConstructorArguments::Pcstr_tuple(arguments) if u16::try_from(arguments.len()).is_err() => {
-            Err(Declined::Arity)
-        }
-        ConstructorArguments::Pcstr_tuple(_) => Ok(()),
-    }
-}
-
-/// `has_row_var` of `is_fixed_type` (compiler/ml/typedecl.ml:123-131):
-/// below its aliases the type is an open object, an open variant, or a
-/// variant with a lower bound. O(aliases), a loop.
-fn has_row_variable(arena: &ParseArena, mut root: CoreTypeIdx) -> bool {
-    loop {
-        match &arena.get_core_type(root).ptyp_desc {
-            CoreTypeDesc::Ptyp_alias(alias) => root = alias.0,
-            CoreTypeDesc::Ptyp_object(object) => return object.1 == ClosedFlag::Open,
-            CoreTypeDesc::Ptyp_variant(variant) => {
-                return variant.1 == ClosedFlag::Open || variant.2.is_some();
-            }
-            _ => return false,
-        }
     }
 }
 
