@@ -11577,7 +11577,7 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    | `Decls`: rows, members and their types, parameters, variance, stubs, `DeclWarning`s | truncated in `Decls::reset` | O(1) a pool |
    | the graph's level, `Checker::unexplained_failure`, the memos, the pair sets, the use rows of a recursive group | as built: `Checker::reset` and `Scopes::reset`, both in `Decls::reset` (10.13, decision 25) | O(1) a pool |
 2. **One declaration feature, one `Declined` variant**, found by a
-   pre-scan of the parse tree (`decl::scan_unit`, R5a-10) before the
+   pre-scan of the parse tree (`unit::scan_unit`, R5a-10, 10.19) before the
    first node is made: 10.5. A slice that meets a feature inside its
    walk (the pre-scan is the last slice) returns the same variant.
 3. **Annotations come first in the cut.** A manifest, a field's type and
@@ -11934,32 +11934,33 @@ typetexp.ml prints no warning of its own. A deprecated type used in an annotatio
 constructor's `lid.loc`; unused type, constructor and label are R4's
 `arm` and `finish`. Both are rows of `Scopes::warnings`. The warning
 scope of an attribute (`Builtin_attributes.warning_scope`, typetexp.ml:
-281, typedecl.ml:1553) changes which warnings are active for a node: an
-annotation node that carries any attribute declines
-(`Declined::TypeAttribute`), and so does a declaration with one
-(`Declined::RecordAttribute`), until R5b builds the scope.
+281, typedecl.ml:1553) changes which warnings are active for a node: a
+declaration, a member or an annotation with one of the three attributes that do
+so declines (`Declined::WarningAttribute`; 10.19, decision 70) until R5b builds the scope.
 
 ### 10.5 What is declined
 
 `Declined` is a closed enum (`src/tc/mod.rs`); `Declined::name` gives the
 word the driver logs. The driver logs `tc-declined <name> <unit>`;
-`scripts/tc_coverage.py` accepts the reasons of its `REASONS` set, which
-R5a-10 fills with every name below (the script is not a file of the
-design turn), and `tc_coverage.txt` gets a line `<corpus> <reason>
-<count>` per reason that occurs. `check_unit` still answers `NotBuilt`
-for every unit, so the file keeps its three lines; a new fixture of
-another session changes one count of one line, as today
-(`tests/tests NotBuilt 860` becomes 861).
+`scripts/tc_coverage.py` knows the same names, and `tc_coverage.txt` has a line
+`<corpus> <reason> <count>` for each that occurs (10.19, decision 69). Which of
+the two judges finds a reason, and in what order, is in 10.19.
 
 | Variant | Syntax that reaches it | Taken by |
 |---|---|---|
-| `NotBuilt` | everything, until R5a-10 wires the pre-scan | R5a-10 |
-| `Expression` | a `let`, an expression item, a module, an open, an include, an exception: any item that is not a type declaration, an external or an attribute | R5b |
+| `Expression` | a `let`, an expression item | R5b |
+| `Module`, `Open` | `module M = ..`, `open M` | R5b |
+| `RecursiveModule`, `ModuleType`, `Include` | `module rec`, `module type`, `include` | R6d |
+| `Exception` | `exception E` | R6e |
+| `ExtensionItem` | `%%ext` that no ppx took: today's checker refuses it | R8c |
+| `WarningAttribute` | `warning`, `warnerror`, `ppwarning`, wherever it stands (10.19, decision 70) | R5b |
+| `IntrinsicExternal`, `ValueDeclaration` | an external the resolver leaves as written; `let x: t` in an interface | R5a-9 |
+| `Interface` | an implementation with an interface, of which every item is built | R6f |
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
 | `ExtensibleType` | `type t = ..`, `type t += A` | R6e |
 | `Unboxed` | `@unboxed` on a declaration or a constructor | R6e |
-| `VariantRuntime` | `@tag`, `@as` on a constructor, `@unboxed` variants, any constructor attribute the layout reads | R6e |
+| `VariantRuntime` | `@tag` on a variant, `@as` or `@tag` on a constructor | R6e |
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
@@ -11979,12 +11980,12 @@ another session changes one count of one line, as today
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
-| `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration but one `@immediate` without a payload (10.17, decision 54) | R6e |
-| `TypeAttribute` | any attribute on an annotation node, a declaration's type parameter included (`transl_type_param` opens a warning scope for it, typetexp.ml:266-270), or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
+| `RecordAttribute` | `@as("name")` on a field | R6e |
+| `OptionalField` | `x?: int` | R6e |
+| `DeprecatedType` | `@deprecated` on a type | R5b |
+| `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
-| `DictType` | `dict<_>` record forms and the `dict{}` pattern type | R6e |
 
 ### 10.6 The oracles
 
@@ -12108,8 +12109,8 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-6 (built, 10.16) | Well-foundedness, recursion, closed declarations | `decl_checks.rs`, `decl.rs` | R5a-5 | generated groups at `WellFounded`: every class before it, and two of rings of 1 to 40 members, kept and dropped | chains in both orders, rings, n rings of 2, members used twice, 10,000 uses, nesting, one long argument, parameters | 550 planned |
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints` (which has to refuse also what OCaml refuses at step 14 because an argument is no instance of a parameter, with the text of `Parameters_differ`: 10.16, decision 46), and a declaration without `PLAIN_PARAMS` from source (decision 5). It takes the decline `TiedRecursion` away: which verdict does a group get that gives a member to an earlier abbreviation with tied parameters, when OCaml's depends on the order of the arguments (10.16, decision 49)? | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
-| R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the `both` check | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-8 | the corpora under `both` | 10,000 externals | 500 |
-| R5a-10 | The pre-scan, `check_unit` on a parse tree, `Declined::Expression`, the ratchet's real reasons (then `REPORTED_ONLY` in `scripts/tc_coverage.py` is empty) | `decl.rs`, `mod.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-9 | the ratchet | a unit of 10,000 items | 400 |
+| R5a-10 (built, 10.19; before R5a-9) | The pre-scan, `check_unit` on a parse tree, called by the driver, the verdicts compared under `both`, the ratchet's real reasons | `unit.rs`, `bridge/units.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-7 | the corpora under `both`; generated files that mix items of every kind | items, groups, members, a decline at the end, 1,000 units on one worker | not planned |
+| R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the canonical texts compared under `both`. Its steps are in 10.20 | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-10; R5a-8 for what a refused unit must not publish | generated units, and the corpora under `both` | 10,000 externals | 500 |
 
 R5a-3 needs R5a-2a only: a declaration's annotations name types of
 its own unit until R5a-2b. R5a-4 and R5a-5 can be built side by side after R5a-3 (different
@@ -13402,10 +13403,15 @@ compiler, each program a file of its own.
     (`a_use_of_each_label_is_linear`). The first version captured one
     template of the whole declaration; a use then copied all of it, 1,007
     steps a label at 1,000 labels.
-    *The frozen form.* Another unit cannot read this graph. The slice that
-    publishes a unit (R5a-9) makes the members' templates for the segment,
-    and with them decides what a use from another unit copies: it must
-    not be the whole declaration.
+    *The frozen form.* Another unit cannot read this graph. (Corrected by
+    R5a-10: the slice that publishes was to make a template for each member.)
+    Members get none. A published declaration is one template and each member
+    has its own roots in it (`signature.roots`); R5a-9 publishes in the form of
+    `bridge/from_old.rs`. R5b translates a member on its first use, once a unit,
+    from its own roots and the parameters, and uses it through
+    `instance_label` and `instance_constructor` like a local one. R5b's step
+    test holds it to that: the first use of one member of a record of 10,000
+    fields touches its field and the parameters, not the declaration.
 33. **A member's position is not stored.** It is its index less
     `DeclRow::members`, and is all OCaml keeps of it (`lbl_pos`,
     datarepr.ml:273). The four bytes hold the first of the member's
@@ -14202,3 +14208,200 @@ are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
 variant, an object or a package, the only ones the corpora have being
 polymorphic variants, 15 declarations; types through a module type or a
 functor. R6d: `AliasedLocalType`, and `MissingType` with the answers of F9.
+
+### 10.19 R5a-10 as built: whole units
+
+`src/tc/unit.rs` has the scan and `Worker::check_unit`; `tc/bridge/units.rs`
+the worker of a thread and the units today's checker knows; `driver.rs` one
+call. The numbers follow 10.17's.
+
+59. **The cut has changed.** R5a-10 comes before R5a-9 and needs neither
+    constraints nor publication. R5a-9 follows with the intrinsic externals,
+    publication and the comparison of canonical texts under `both`. For it:
+    members get no templates of their own (decision 32, corrected);
+    publication reads locations and names from the parse tree by the member's
+    index, no row gets a column; the injective bits are not published, a reader
+    derives them; the digest is R5c's, the first slice in which another unit or
+    a later build reads what the new checker published. Until then a published
+    segment carries a value nobody may read, and a debug assertion says so.
+60. **Two judges.** `scan_unit` goes over the items
+    once, before the first node is made, and enters no annotation. The walk
+    finds the rest, with the same enum.
+
+    | Found by | Reasons | Why there |
+    |---|---|---|
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
+    | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor`, `Constraint` | the declaration's own fields say it |
+    | scan, last | `Interface` | a fact of the unit |
+    | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
+    | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType`, `ForeignConstraint` | what a path names is known when it is looked up |
+    | walk, by the types | `TiedRecursion`, and `Constraint` for a parameter that holds a variable that is none (decision 53) | nodes |
+
+    Two reasons are found by both. `WarningAttribute` is one feature that can
+    stand anywhere. `Constraint` has no declaration that both find, because a
+    written constraint is met first. `NotBuilt`, `AliasType` and
+    `DictType` are gone: nothing made them. What declined as `NotBuilt` in the
+    walk could not be reached and is an assertion.
+61. **First in source order.** The reason of a unit is the first the scan
+    finds, in the order of the items and, in a declaration, of the text; when it
+    finds none, the first the walk stops at. So a unit that has a `let` at its
+    end declines for the `let`, also when a type before it is wrong or has an
+    object in it: its verdict is not asked. A definition the parser takes out of
+    a record stands before the declaration it was written in, because the tree
+    has it there.
+62. **One reason, one meaning, one owner.** 10.5 had every other item under
+    `Expression`. They are split by who builds them. An attribute that stands
+    alone is no reason, but `@@warning`, `@@warnerror` and `@@ppwarning` are:
+    those are the three today's checker reads (`warning_attribute`,
+    compiler/ml/builtin_attributes.ml:141-160), and which warnings are on is
+    R5b's.
+63. **What a name of a unit means is asked again by every unit.** R4 kept the
+    answer for the worker. That is wrong in a build: a package sees its
+    dependencies only, a unit can be compiled again under `watch`, and a name
+    that no unit had can have one later. `Scopes::unit_by_name` now asks the
+    source once a name and unit, and knows a segment it has read by its
+    identity, so nothing is imported twice. A new build has a new worker.
+64. **A unit declares a type name once** (`Repeated_name`,
+    compiler/ml/typemod.ml:1523 and, in a signature, 801): "Multiple definition
+    of the type name t". No slice of a group could see it. One load a
+    declaration, in a table by name.
+65. **The answer borrows the worker.** `check_unit` gives the declarations of
+    the unit where they are, and the worker forgets the unit when the answer is
+    dropped; on a decline or an error it has forgotten it already. After the
+    first units a worker allocates nothing: 1,000 units on one worker, two of
+    three of them stopped in the middle, are 0 allocations and leave every table as
+    long as it was.
+66. **Interfaces.** A `.resi` is a unit like any other: OCaml checks its groups
+    with the same function (compiler/ml/typemod.ml:801). `let x: t` in one is
+    `ValueDeclaration`. An implementation that has an interface declines as
+    `Interface` when nothing else declines it, whatever its declarations say,
+    because its inclusion is a part of its check (R6f). So `Ok` says that every
+    item was checked.
+67. **Under `both` two verdicts are compared.** Accepted here and refused by
+    today's checker, or the reverse, fails the unit with its name. What today's
+    checker refuses is reported by it alone. Until R5a-8 a unit refused only
+    for an unsatisfied constraint fails so; and the programs of 10.13 and 10.16
+    that today's checker refuses and OCaml accepts do too. No file of the
+    corpora is one.
+68. **Without the switch nothing is made**: one load and one branch a unit. The
+    worker is made for the first unit offered, and the environment that finds
+    other units for the first one named, so a unit the scan declines has none.
+69. **The ratchet knows a new file.** `tc_coverage.txt` has the counts,
+    `tc_coverage_units.txt` the answer of each unit when they were written. More
+    units that were there declining for a reason fail it, and so does a reason
+    a corpus did not have, whatever the unit; a new file alone does not, and it
+    cannot hide a unit that was lost. A corpus outside the repository has counts
+    only. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    list with the enum.
+70. **An attribute declines where the checker reads it, and nowhere else.**
+    Before, any attribute did, a doc comment (`res.doc`) too. The readers of
+    `ptype_`, `pld_`, `pcd_` and `ptyp_attributes` in typedecl.ml, typetexp.ml,
+    builtin_attributes.ml, record_runtime.ml, ast_untagged_variants.ml and
+    variant_layout.ml:
+
+    | Attribute | Where it is read | Answer | Taken by |
+    |---|---|---|---|
+    | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
+    | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | `DeprecatedType` | R5b |
+    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
+    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
+    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
+    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | `RuntimeAnnotation` | R6e |
+    | `immediate` | a type, by its name only (builtin_attributes.ml:178) | built | - |
+    | every other, and these elsewhere | nowhere | carried along: publication takes them from the parse tree | R5a-9 |
+
+    `deprecated` on a field or a constructor is read where an expression or a
+    pattern uses it (typecore.ml:1559, 4691), so it is no reason here. An
+    arrow's parameter keeps its attributes unread (typetexp.ml:326-332). What
+    the frontend does with an attribute (`@deriving`, `@this`, warning 101 for
+    one without effect, the refused `ocaml.` names) comes before the checker.
+    `RecordAttribute` was four features: it is a field's `@as` alone now, an
+    optional field is `OptionalField`. `TypeAttribute` is gone.
+
+    OCaml was asked: 41 names, with a payload and without, in 12 places. A name
+    counts as read when the verdict, a warning or the JavaScript is not that of
+    the program without it. `unit_tests::
+    an_attribute_that_ocamls_checker_does_not_read_is_no_reason` has the answer.
+
+    Groups of the real sources, by the test of 10.18:
+
+    | | runtime library | `tests/tests` |
+    |---|---:|---:|
+    | declined for an attribute or an optional field, before | 127 | 99 |
+    | after | 83 | 72 |
+    | judged, before | 369 | 565 |
+    | judged, after | 393 | 575 |
+
+    What is left is `RuntimeAnnotation` (58 and 28), an optional field (19 and
+    23) and a field's `@as` (6 and 21). No group has `@deprecated` or a warning
+    attribute.
+
+**Cost.** Steps an element, the same at 1,000 and 10,000: an attribute 1; a
+group `type t = int` 31, 3 more in one recursive group, a field of type `int` 15; an
+item or member of a unit that declines at its last 1.
+
+**How far it gets.** `scripts/tc_coverage.py`, one build of each corpus:
+
+| | runtime library | `tests/tests` |
+|---|---:|---:|
+| units checked to the end | 0 of 158 | 7 of 870 |
+| lines | 0 of 29,509 | 16 of 45,683 |
+| the most frequent first reasons | `RuntimeAnnotation` 49, `IntrinsicExternal` 23, `FfiExternal` 19 | `Expression` 317, `Open` 188, `Module` 115 |
+
+No unit of a real build says anything about speed before R5b. The instructions
+of `check_unit` a line are not measured: there is no optimized build of it yet
+with a counter around the call. The application corpus has no row until it is
+measured again.
+
+**Evidence.** Every file of the runtime library (Belt is in it) and of
+`tests/tests` gets the same verdict from both checkers. The generated groups of
+R5a-3 to R5a-7 go through `check_unit`, with the numbers they had. 12,000
+generated files with items of every kind in every order stop at the first
+reason by a second definition written on the snippets: 2,954 at one the tree
+shows, 1,132 at one the walk meets, 1,035 at an error, and 6,879 are checked to
+the end.
+
+**Owed.** R5b: opens, structures, the warning scope. R5a-8: what decision 67
+says of constraints. R5c: the digest, and reading the answer.
+
+### 10.20 R5a-9 as designed after R5a-10
+
+It starts from `Checked`: `Worker::groups` has the item and the first type
+index of each group, and the worker's tables have its declarations until
+`Checked` is dropped. Publication reads them there, under `both` and `new` only.
+
+1. **Intrinsic externals** (decision 11). `IntrinsicExternal` leaves the scan
+   for a primitive the resolver leaves as written: the type through
+   `transl_type_scheme`, the arity, `Null_arity_external`, the binder and its
+   unused warning. The attributes of an external are read as decision 70 reads
+   those of a type: the warning attributes and `@deprecated` decline.
+   `ValueDeclaration` leaves it too, for a `let x: t` of an interface.
+2. **A graph of its own.** `publish()` takes a graph by value and empties its
+   template pools; a worker keeps one graph. So the declarations are first
+   translated into a new graph, as `from_old` does, 1 step a node: type indices
+   become `paths` rows, `Name`s segment strings, and the `descriptor_extras`
+   index of a polymorphic field moves. The graph is kept between units and
+   emptied.
+3. **The path of a type from its index**, in production code: of the unit's own
+   types, of another unit's, and of a spelling through an alias (10.18, F2, F3).
+   Only the oracle prints one today.
+4. **What the rows do not hold** is read from the parse tree by the member's
+   index: locations, names, attributes (all of them, decision 70). The plain
+   layout of a variant follows from names and arities.
+5. **One template a declaration**, each parameter, label type and constructor
+   argument with its root (decision 32, corrected). The bytes of
+   `TypeTable::occurs` are copied; the injective bits are not published.
+6. **The digest** has a value nobody may read, and a debug assertion in the
+   reader says so, until R5c.
+7. **A type that names itself** (10.12): first a test that capture and the
+   canonical text hold it. If they do not, that is the slice's first obstacle.
+8. **The comparison.** Under `both`, the canonical text of a unit that is
+   checked to its end is compared with that of today's checker, attributes
+   included; a difference fails the unit. The two corpora have few such units
+   (10.19), so generated files are the main judge: published, compared, and read
+   back by a second unit through R5a-2b.
+9. **Steps** at 1,000 and 10,000: externals, members, types of other units, a
+   path of n components, 1,000 units on one worker.
+
+Open: `both` refuses to publish a unit that R5a-8 would refuse only once R5a-8
+is built; until then the verdict comparison (decision 67) fails such a unit.

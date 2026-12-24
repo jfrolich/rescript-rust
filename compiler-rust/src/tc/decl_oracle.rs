@@ -3,7 +3,7 @@
 //! checkers get it, and a case agrees when both reject it or both accept
 //! it with the same canonical signature. Here are the generators, today's
 //! checker as one judge ([`old_judge`]), the new checker as the other
-//! ([`NewSide::judge`]: a parse of the same text and `decl::Decls`), the
+//! ([`NewSide::judge`]: a parse of the same text and `Worker::check_unit`), the
 //! shrinker and the self-test of the frame. What the two answers of a seed
 //! say is counted, never dropped ([`Tally`]): a seed the new side declines
 //! is no agreement.
@@ -15,22 +15,21 @@ use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
     RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::{IMMEDIATE_TYPE, TypeTable};
-use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
+use super::expand::IMMEDIATE_TYPE;
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::names::ModuleShape;
-use super::scope::{Key, Namespace, Scopes, UnitSource};
+use super::r4_tests::segment_of;
+use super::scope::{Key, UnitSource};
 use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
-use super::unify::Checker;
-use super::walk::typetexp::{Annot, AnnotState};
+use super::unit::{Checked, Items, Opens, Unit, Worker};
+use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
-use super::r4_tests::segment_of;
 use crate::cmi::portable_types::internalize_pers_struct;
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{RecFlag, StructureItem, StructureItemDesc};
+use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
 use crate::types::context::TypeContext;
 use std::fmt::Write;
@@ -1624,18 +1623,34 @@ pub(crate) enum Stage {
 /// [`Stage::Properties`] without what R5a-7 computes: the `variance`
 /// line of a declaration is dropped and its `params` line ends after
 /// the privacy word (`immediate=..` and the representation word are
-/// cut).
+/// cut). The new checker keeps no attribute but that a declaration has an
+/// `@immediate`, so of the attributes one line says that and no more.
 pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     let items = match canonical.find("== items\n") {
         Some(at) => &canonical[at + "== items\n".len()..],
         None => canonical,
     };
-    if stage >= Stage::Properties {
-        return items.to_string();
-    }
     let mut out = String::with_capacity(items.len());
     for line in items.lines() {
         let trimmed = line.trim_start();
+        if trimmed.starts_with('@') {
+            // Of a declaration, whose lines before its attributes are these;
+            // not of a member.
+            let last = out.lines().next_back().unwrap_or("").trim_start();
+            let declaration = ["params [", "variance [", "shape ", "manifest "]
+                .iter()
+                .any(|word| last.starts_with(word));
+            if declaration && trimmed.split(' ').next() == Some("@immediate") {
+                let indent = &line[..line.len() - trimmed.len()];
+                let _ = writeln!(out, "{indent}@immediate");
+            }
+            continue;
+        }
+        if stage >= Stage::Properties {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
         if trimmed.starts_with("variance [") {
             continue;
         }
@@ -1718,7 +1733,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first six
+/// What the seeds of a run without a difference said; the first five
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -1728,8 +1743,6 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Declined with `Declined::NotBuilt`.
-    pub not_built: u32,
     /// Declined with `Declined::TiedRecursion`.
     pub tied: u32,
     /// Declined for any other reason.
@@ -1797,7 +1810,6 @@ pub(crate) fn first_difference_from(
             (Agreement::Same, false) => tally.accepted += 1,
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
-            (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
             (Agreement::Declined(Declined::TiedRecursion), _) => tally.tied += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
             (Agreement::Differ, _) => {
@@ -1816,19 +1828,28 @@ pub(crate) fn first_difference_from(
     Ok(tally)
 }
 
-/// The new checker as a judge: one worker, whose predefined types were made
-/// once, judges unit after unit and is reset after each
-/// (`decl::Decls::reset`), as `check_unit` will use it.
+/// The new checker as a judge: one worker checks unit after unit through
+/// `Worker::check_unit`, as a build has it.
 pub(crate) struct NewSide {
-    pub c: Checker,
-    pub scopes: Scopes,
-    pub decls: Decls,
-    pub st: AnnotState,
+    pub worker: Worker,
     /// The units its units can name.
     pub units: Published,
     /// By type index, of a declaration in a module of the unit: its path. A
     /// type without one is printed by its name.
     pub own_paths: Vec<String>,
+}
+
+impl std::ops::Deref for NewSide {
+    type Target = Worker;
+    fn deref(&self) -> &Worker {
+        &self.worker
+    }
+}
+
+impl std::ops::DerefMut for NewSide {
+    fn deref_mut(&mut self) -> &mut Worker {
+        &mut self.worker
+    }
 }
 
 /// Units today's checker compiled, for both sides: its registry of them, and
@@ -1893,26 +1914,38 @@ impl UnitSource for Published {
     }
 }
 
+/// A unit of a test, parsed.
+pub(crate) fn parsed(text: &str) -> (ParseArena, Vec<StructureItem>) {
+    let mut parser = Parser::new("Case.res", text);
+    let structure = module::parse_structure(&mut parser);
+    assert!(!parser.has_errors(), "a program of a test parses: {text}");
+    (parser.into_arena(), structure)
+}
+
+/// An implementation without an interface that opens nothing.
+pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> Unit<'a> {
+    Unit {
+        name: "Case",
+        arena,
+        items: Items::Implementation(structure),
+        has_interface: false,
+        opens: Opens {
+            nopervasives: true,
+            modules: &[],
+        },
+    }
+}
+
 impl NewSide {
-    /// A worker between two units: the predefined types in scope 0.
     pub fn new() -> NewSide {
-        let mut side = NewSide {
-            c: Checker::new(Graph::default(), TypeTable::default()),
-            scopes: Scopes::new(),
-            decls: Decls::default(),
-            st: AnnotState::default(),
+        NewSide {
+            worker: Worker::new(),
             units: Published::default(),
             own_paths: Vec::new(),
-        };
-        side.scopes.enter();
-        side.decls
-            .predefine(&mut side.c, &mut side.scopes, &mut side.st);
-        side.scopes.freeze();
-        side
+        }
     }
 
-    /// The groups of a unit of type declarations, in order, in a scope of
-    /// the unit: what it stopped for, or every declaration's lines of the
+    /// What the unit `text` stopped for, or every declaration's lines of the
     /// canonical signature. The worker is left as the unit left it.
     pub fn check(&mut self, text: &str) -> Result<String, Stop> {
         self.check_with_arena(text).0
@@ -1921,81 +1954,51 @@ impl NewSide {
     /// [`NewSide::check`], and the arena the unit was parsed into, which
     /// has the locations of its warnings.
     pub fn check_with_arena(&mut self, text: &str) -> (Result<String, Stop>, ParseArena) {
-        let mut parser = Parser::new("Case.res", text);
-        let structure = module::parse_structure(&mut parser);
-        assert!(!parser.has_errors(), "a program of a test parses: {text}");
-        let arena = parser.into_arena();
-        (self.check_items(&arena, &structure), arena)
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        let result = self.worker.walk(&unit, &mut self.units);
+        let result = result.map(|()| self.signature(unit.items));
+        (result, arena)
     }
 
     /// Check a unit that is accepted and print nothing: the step tests' way
     /// to an installed declaration.
     pub fn check_only(&mut self, text: &str) {
-        let mut parser = Parser::new("Case.res", text);
-        let structure = module::parse_structure(&mut parser);
-        let arena = parser.into_arena();
-        self.scopes.enter();
-        for item in &structure {
-            self.check_item(&arena, item).expect("accepted");
-        }
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        let result = self.worker.walk(&unit, &mut self.units);
+        result.expect("accepted");
     }
 
-    /// The group of one item of a unit; whether it is recursive.
-    fn check_item(&mut self, arena: &ParseArena, item: &StructureItem) -> Result<bool, Stop> {
-        let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
-            return Err(Stop::Declined(Declined::Expression));
-        };
-        let (rec, group) = &**types;
-        let recursive = *rec == RecFlag::Recursive;
-        let NewSide {
-            c,
-            scopes,
-            decls,
-            st,
-            units,
-            own_paths: _,
-        } = self;
-        let mut annot = Annot {
-            c,
-            scopes,
-            arena,
-            st,
-            units,
-        };
-        decls.check_group(&mut annot, recursive, group)?;
-        Ok(recursive)
-    }
-
-    fn check_items(
-        &mut self,
-        arena: &ParseArena,
-        structure: &[StructureItem],
-    ) -> Result<String, Stop> {
-        self.scopes.enter();
+    /// The declarations of the unit just checked, in order.
+    fn signature(&mut self, items: Items<'_>) -> String {
         let mut out = String::new();
-        for item in structure {
-            let recursive = self.check_item(arena, item)?;
-            for at in 0..self.decls.group_len {
+        for at in 0..self.worker.groups.len() {
+            let group = self.worker.groups[at];
+            let (recursive, declarations) = items.group(group.item).unwrap();
+            for at in 0..declarations.len() as u32 {
                 let word = match (at, recursive) {
                     (0, true) => "TrecFirst",
                     (0, false) => "TrecNot",
                     _ => "TrecNext",
                 };
-                self.declaration(&mut out, self.decls.group + at, word);
+                self.declaration(&mut out, group.first + at, word);
             }
         }
-        Ok(out)
+        out
     }
 
-    /// [`NewSide::check`] as a verdict, and the worker reset.
+    /// The verdict of `Worker::check_unit`, which leaves the worker reset.
     pub fn judge(&mut self, text: &str) -> Verdict {
-        let verdict = match self.check(text) {
-            Ok(signature) => Verdict::Accepted(signature),
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        let result = self.worker.check_unit(&unit, &mut self.units);
+        let verdict = match result.map(Checked::keep) {
+            Ok(()) => Verdict::Accepted(self.signature(unit.items)),
             Err(Stop::Error) => Verdict::Rejected,
             Err(Stop::Declined(reason)) => Verdict::Declined(reason),
         };
-        self.decls
-            .reset(&mut self.c, &mut self.scopes, &mut self.st);
+        self.reset();
         verdict
     }
 
@@ -2074,7 +2077,7 @@ impl NewSide {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
         }
         if row.flags & MARKED_IMMEDIATE != 0 {
-            out.push_str("  @immediate Structure([])\n");
+            out.push_str("  @immediate\n");
         }
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
@@ -2134,7 +2137,8 @@ impl NewSide {
             (CONSTR | (params.len() as u32) << 8, type_index)
         );
         let base = self.c.g.nodes.len() as u32;
-        let types = &self.decls.types[member.types()];
+        let types = self.decls.types[member.types()].to_vec();
+        let types = &types[..];
         let mut own = params.to_vec();
         let mut bound = 0;
         let mut copies = Vec::new();
@@ -2197,36 +2201,31 @@ impl NewSide {
         out
     }
 
-    /// The translation of the annotations of `arena`.
-    pub fn annot<'a>(&'a mut self, arena: &'a ParseArena) -> Annot<'a> {
-        Annot {
-            c: &mut self.c,
-            scopes: &mut self.scopes,
+    /// The declarations and the translation of the annotations of `arena`.
+    pub fn parts<'a>(&'a mut self, arena: &'a ParseArena) -> (&'a mut Decls, Annot<'a>) {
+        let Worker {
+            c,
+            scopes,
+            decls,
+            st,
+            ..
+        } = &mut self.worker;
+        let annot = Annot {
+            c,
+            scopes,
             arena,
-            st: &mut self.st,
+            st,
             units: &mut self.units,
-        }
-    }
-
-    /// Forget the unit (`Decls::reset`).
-    pub fn reset(&mut self) {
-        self.decls
-            .reset(&mut self.c, &mut self.scopes, &mut self.st);
+        };
+        (decls, annot)
     }
 
     /// Open the module a path names in the current scope, as an `open` item
     /// will (R5b).
     pub fn open(&mut self, path: &str) {
-        let names: Vec<Name> = path.split('.').map(|name| self.scopes.names.intern(name)).collect();
-        let mut modules = Vec::new();
-        let found = self.scopes.lookup_path(Namespace::Module, &names, &mut modules, &mut self.units);
-        modules.push(found.expect("a module"));
-        let root = self.st.foreign.module_spelling(&mut self.scopes, &mut self.units, &modules, NONE);
-        let shape = self.scopes.module_shape(modules.last().unwrap().item, &mut self.units);
-        let Ok(ModuleShape::Structure(table)) = shape else {
-            panic!("no structure: {path}")
-        };
-        self.scopes.open(table, 0, root, 0);
+        self.worker
+            .open_path(path, &mut self.units)
+            .expect("a module");
     }
 
     /// The path of a spelled module, from the unit it starts at.

@@ -441,10 +441,10 @@ impl ForeignTypes {
         for at in 0..u32::from(decl.arity) {
             let segment = &*scopes.units[row.unit as usize].segment;
             let param = segment.signature.roots[(decl.params + at) as usize].ty;
-            let param = self.reference(c, param)?;
+            let param = self.reference(c, param);
             self.params.push(param);
         }
-        let body = self.reference(c, root.ty)?;
+        let body = self.reference(c, root.ty);
         let mut at = 0;
         while let Some(&relative) = self.work.get(at) {
             at += 1;
@@ -462,12 +462,12 @@ impl ForeignTypes {
     /// The node of this unit's graph for a reference of the template being
     /// translated: the one it has, or a new one that `fill` writes. 1 step a
     /// new node. A type declaration is generalized before it is published
-    /// (compiler/ml/typedecl.ml:1595-1596), so every reference is relative:
-    /// one that is not declines.
-    fn reference(&mut self, c: &mut Checker, ty: Ty) -> Result<Ty, Declined> {
-        if ty.0 & RELATIVE == 0 {
-            return Err(Declined::NotBuilt);
-        }
+    /// (compiler/ml/typedecl.ml:1595-1596), so every reference is relative.
+    fn reference(&mut self, c: &mut Checker, ty: Ty) -> Ty {
+        assert!(
+            ty.0 & RELATIVE != 0,
+            "a published declaration is generalized"
+        );
         let relative = ty.0 & !RELATIVE;
         let at = relative as usize;
         if at >= self.forward.len() {
@@ -475,7 +475,7 @@ impl ForeignTypes {
         }
         let known = self.forward[at];
         if known.generation == self.generation {
-            return Ok(Ty(known.target));
+            return Ty(known.target);
         }
         #[cfg(test)]
         super::steps::tick();
@@ -491,7 +491,7 @@ impl ForeignTypes {
             target: made.0,
         };
         self.work.push(relative);
-        Ok(made)
+        made
     }
 
     /// The type index of what `paths` row `path` names in the manifest of
@@ -568,7 +568,7 @@ impl ForeignTypes {
                     c.g.lists.push(Ty(NONE));
                 }
                 for at in 0..node.arity() {
-                    let child = self.reference(c, slots[(children + at) as usize])?;
+                    let child = self.reference(c, slots[(children + at) as usize]);
                     c.g.lists.push(child);
                 }
                 if node.tag() == CONSTR {
@@ -576,7 +576,7 @@ impl ForeignTypes {
                 }
             }
             ARROW => {
-                node.a = self.reference(c, Ty(node.a))?.0;
+                node.a = self.reference(c, Ty(node.a)).0;
                 let first = node.b;
                 node.b = c.g.params.len() as u32;
                 for at in 0..node.arity() {
@@ -592,7 +592,7 @@ impl ForeignTypes {
                             name.0 << 1 | label & 1
                         }
                     };
-                    let ty = self.reference(c, param.ty)?;
+                    let ty = self.reference(c, param.ty);
                     c.g.params.push(Param {
                         ty,
                         label,
@@ -600,7 +600,7 @@ impl ForeignTypes {
                     });
                 }
             }
-            _ => return Err(Declined::NotBuilt),
+            _ => unreachable!("a template holds representative nodes"),
         }
         Ok(node)
     }

@@ -29939,9 +29939,10 @@ after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
 a chain: a cycle of `c` heads after `t` expansions is found within
 `2 * max(t + 1, c) + c`.
 
-Fixtures `super_errors/fixtures/cyclic_constraint_expanded_by_unification.res`,
-`cyclic_constraint_through_25_aliases.res`; their expected text is ours. Where
-OCaml answers, the answer is the same:
+Library tests in `src/driver.rs`, since OCaml has no answer to compare a fixture
+with: `a_cycle_met_while_a_constraint_is_expanded_is_refused`,
+`a_cycle_through_a_constraint_and_25_aliases_is_refused`. Where
+OCaml answers, the answer is the same, in `super_errors/fixtures`:
 `cyclic_constraint_names_its_user.res`,
 `cyclic_constraint_dropped_structured.res`,
 `constraint_clash_is_not_a_cycle.res`, and the accepted

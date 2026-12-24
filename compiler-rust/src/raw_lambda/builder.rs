@@ -230,6 +230,14 @@ pub trait RawLambdaBuilder {
         subst: &crate::fast_hash::AHashMap<Ident, Ident>,
         lam: RawLambda,
     ) -> RawLambda;
+    /// `lam` with each variable of `subst` replaced by its term
+    /// (`subst_lambda`, lambda_traverse.ml:259). O(1) when `subst` is empty,
+    /// else O(size of `lam`).
+    fn subst_terms(
+        &self,
+        subst: &crate::fast_hash::AHashMap<Ident, RawLambda>,
+        lam: RawLambda,
+    ) -> RawLambda;
     /// Add a default to a complete integer range switch on the same variable.
     /// Return `None` unless the existing switch covers exactly `lo..=hi`.
     fn switch_with_range_default(
@@ -436,6 +444,16 @@ impl RawLambdaBuilder for RawArena {
     fn assign(&self, id: Ident, value: RawLambda) -> RawLambda {
         RawArena::assign(self, id, value)
     }
+    fn subst_terms(
+        &self,
+        subst: &crate::fast_hash::AHashMap<Ident, RawLambda>,
+        lam: RawLambda,
+    ) -> RawLambda {
+        if subst.is_empty() {
+            return lam;
+        }
+        self.with_mut(|a| substitute(a, lam, &mut |_, id| subst.get(&id).copied()))
+    }
     fn subst_idents(
         &self,
         subst: &crate::fast_hash::AHashMap<Ident, Ident>,
@@ -444,20 +462,7 @@ impl RawLambdaBuilder for RawArena {
         if subst.is_empty() {
             return lam;
         }
-        fn go(
-            a: &mut LamArena,
-            subst: &crate::fast_hash::AHashMap<Ident, Ident>,
-            lam: RawLambda,
-        ) -> RawLambda {
-            if let Some(id) = a.as_var(lam) {
-                return match subst.get(&id) {
-                    Some(id) => a.var(*id),
-                    None => lam,
-                };
-            }
-            a.shallow_map_plain(lam, &mut |a, child| go(a, subst, child))
-        }
-        self.with_mut(|a| go(a, subst, lam))
+        self.with_mut(|a| substitute(a, lam, &mut |a, id| subst.get(&id).map(|id| a.var(*id))))
     }
     fn switch_with_range_default(
         &self,
@@ -496,6 +501,20 @@ impl RawLambdaBuilder for RawArena {
             Some(a.switch_raw(scrut, actions, info))
         })
     }
+}
+
+/// `lam` with each variable replaced by what `of` gives for it. Cost: one
+/// step per node of `lam`; what `of` gives is not walked. Recurses in the
+/// depth of `lam`.
+fn substitute(
+    a: &mut LamArena,
+    lam: RawLambda,
+    of: &mut impl FnMut(&mut LamArena, Ident) -> Option<RawLambda>,
+) -> RawLambda {
+    if let Some(id) = a.as_var(lam) {
+        return of(a, id).unwrap_or(lam);
+    }
+    a.shallow_map_plain(lam, &mut |a, child| substitute(a, child, of))
 }
 
 #[cfg(test)]
@@ -555,6 +574,28 @@ mod tests {
             assert_eq!(read.as_var(value), Some(old));
         }
         substitute(&RawArena::new());
+    }
+
+    /// One step per node of the term, none for the nodes put into it.
+    #[test]
+    fn substitution_takes_one_step_per_node() {
+        let steps = [1_000usize, 10_000].map(|n| {
+            let b = RawArena::new();
+            let (x, y) = (Ident::create_local("x"), Ident::create_local("y"));
+            let wide = |id| b.static_raise(1, &vec![b.var(id); n]);
+            let (term, value) = (wide(x), wide(y));
+            let mut variables = 0;
+            let result = b.with_mut(|a| substitute(a, term, &mut |_, id| {
+                variables += 1;
+                (id == x).then_some(value)
+            }));
+            assert!(matches!(b.get().view(result), View::StaticRaise(1, args) if args.iter().all(|arg| *arg == value)));
+            let subst = [(x, value)].into_iter().collect();
+            let before = b.get().node_count();
+            b.subst_terms(&subst, term);
+            (variables, b.get().node_count() - before)
+        });
+        assert_eq!(steps, [(1_000, 1), (10_000, 1)]);
     }
 
     #[test]

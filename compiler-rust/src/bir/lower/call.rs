@@ -91,7 +91,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         {
                             let mut args = std::mem::take(&mut self.call_reversed);
                             args.extend_from_slice(&self.source.lists.get(operands)[1..]);
-                            let reduced = self.inline_external_function(cx, (module, member), function, &args);
+                            let reduced = self.inline_external_function(
+                                cx,
+                                (module, member),
+                                function,
+                                exports.locs(),
+                                &args,
+                            );
                             args.clear();
                             self.call_reversed = args;
                             let reduced = reduced?;
@@ -134,7 +140,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// arguments detached, V newly synchronized/renamed variables, G newly seen globals, R
     /// beta-copy and normalization node visits. Rewrites may revisit nodes; R is not claimed
     /// linear in the original body.
-    fn inline_external_function(&mut self, _cx: Cx, key: (crate::bir::ImportId, crate::bir::StrId), function: &crate::lambda::LFunction, args: &[NodeId]) -> Result<NodeId, Unsupported> {
+    fn inline_external_function(
+        &mut self,
+        _cx: Cx,
+        key: (crate::bir::ImportId, crate::bir::StrId),
+        function: &crate::lambda::LFunction,
+        locs: &crate::lambda::LamLocTable,
+        args: &[NodeId],
+    ) -> Result<NodeId, Unsupported> {
         use crate::bir::{bridge, engine::Engine, l::beta};
         // Align source identities with temporaries already allocated by J.
         while self.source.vars.len() < self.arena.vars.len() {
@@ -156,6 +169,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // Import only once per immutable export. Beta reduction copies
                 // the body; it does not consume this detached source template.
                 let mut lambda = crate::lambda::arena::LamArena::new();
+                // Its locations are handles of the exporting module's table
+                // (`CmjExportLambdas::import`): with a source map they become
+                // handles of this unit's, on a copy of the function.
+                let own = self.locations.as_deref_mut().map(|table| {
+                    let mut function = crate::lambda::Lambda::Lfunction(Box::new(function.clone()));
+                    table.import_lambda(locs, &mut function);
+                    function
+                });
+                let function = match &own {
+                    Some(crate::lambda::Lambda::Lfunction(function)) => function,
+                    _ => function,
+                };
                 let body = lambda.import(&function.body);
                 let root = lambda.function_(function.arity, &function.params, body, function.attr.clone(), function.loc);
                 let function = bridge::import_fragment(&mut self.source, &mut globals, &mut foreign, &lambda, root)?;
@@ -294,8 +319,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             )
         };
         // C:1129 compile_apply_call: attach only a real, non-ghost location.
-        if self.locations.and_then(|locations| locations.get(call.loc))
-            .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
+        if self.is_located(call.loc) {
             self.js.locate(&mut self.arena, &mut value, call.loc);
         }
         if !self.statements.has_statements(statements) {
