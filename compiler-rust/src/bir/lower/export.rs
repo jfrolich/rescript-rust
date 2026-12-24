@@ -2438,14 +2438,16 @@ mod tests {
                 let value = member(&mut a, "Other", "f");
                 let mut rest = exports(&mut a, &[if own { local } else { export }], &[value]);
                 if read_later {
+                    // The first binding stays: an effect reads it.
                     let read = a.var(local);
-                    rest = a.let_(LetKind::Strict, id("y", 30), read, rest);
+                    let used = call_with(&mut a, "use", 2, read);
+                    rest = a.seq_raw(used, rest);
                 }
                 let bound = member(&mut a, "Other", "f");
                 let root = a.let_(LetKind::Strict, local, bound, rest);
                 let (arms, text) = rule(a, root);
                 assert_eq!(arms, [(Arm::Rebound, Resolved::Chain(false))]);
-                assert_eq!(text.matches("= Other.f;").count(), 2, "{text}");
+                assert_eq!(text.matches("= Other.f;").count(), 1 + usize::from(read_later), "{text}");
             }
         }
     }
