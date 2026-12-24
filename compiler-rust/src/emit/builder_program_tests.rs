@@ -267,6 +267,9 @@ impl Unit for Names {
     fn is_cons(&self, _: u32) -> bool {
         false
     }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
+    }
 }
 
 /// The text of `statement` in print form.
@@ -907,8 +910,8 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
         assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
         let statement = b.declare(5, (crate::js_ir::op::UsedStats::Used as u8) << 2, Some(test));
         let read = if member == "make" { "v3.make" } else { "v3[\"a-b\"]" };
-        let expected = if same { Ok(format!("let v5 = {read} == null;")) } else { Err(Unsupported("nullish comparison target equality")) };
-        assert_eq!(sealed_text(&mut b, statement), expected, "{member} {other}");
+        let text = sealed_text(&mut b, statement).unwrap();
+        assert_eq!(text == format!("let v5 = {read} == null;"), same, "{member} {other}: {text}");
     }
 }
 

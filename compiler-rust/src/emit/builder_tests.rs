@@ -224,6 +224,9 @@ pub(crate) fn mode() -> ReformatOptions {
 fn sealed<'a>(b: &mut Builder<'a>, value: J<'a>) -> Result<Expression<'a>, Unsupported> {
     struct Nameless;
     impl super::super::builder_seal::Unit for Nameless {
+        fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+            left == right
+        }
         fn name(&self, _: u32) -> &str {
             "v"
         }
@@ -414,20 +417,12 @@ fn the_two_strict_nullish_tests_of_one_name_print_as_one_loose_test() {
 }
 
 #[test]
-fn two_nullish_tests_of_different_targets_have_no_rule() {
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let t = bin(
+fn two_nullish_tests_of_different_targets_stay_two() {
+    oracle(&bin(
         BinOp::Or,
         bin(BinOp::EqEqEq, n("x"), T::Null),
         bin(BinOp::EqEqEq, n("y"), T::Undefined(false)),
-    );
-    let T::Bin(op, l, r) = &t else { unreachable!() };
-    let (l, r) = (built(l, &mut b), built(r, &mut b));
-    let value = b.bin(*op, l, r);
-    // The naming pass's rule (`walk::nullish_target`): the whole unit falls
-    // back. The reason must stay the same string.
-    assert_eq!(sealed(&mut b, value).err(), Some(Unsupported("nullish comparison target equality")));
+    ));
 }
 
 #[test]
@@ -674,22 +669,23 @@ fn a_warm_builder_allocates_nothing_outside_the_arena() {
 
 #[test]
 fn a_warm_builder_builds_float_literals_without_allocating() {
-    // Warm: the arena chunk, the table at the capacity of the unit, and the
-    // builder's float text grown by one literal of the longest text.
+    // Warm: the arena chunk, and the tables as a unit like this one left them.
     let texts = ["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."];
     let literals: Vec<Number> =
         (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect();
     let allocator = Allocator::with_capacity(64 << 20);
     let mut b = Builder::new(&allocator);
-    b.reserve(10_001, 0);
-    b.number(&Number::Float(FloatLit { f: "1_000.125".into() }));
+    for literal in &literals {
+        b.number(literal);
+    }
+    b.clear();
     let allocations = allocation_counter::measure(|| {
         for literal in &literals {
             b.number(literal);
         }
     });
     assert_eq!(allocations.count_total, 0, "{allocations:?}");
-    assert_eq!(b.nodes(), 10_001);
+    assert_eq!(b.nodes(), 10_000);
 }
 
 #[test]

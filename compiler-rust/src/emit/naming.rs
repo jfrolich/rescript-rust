@@ -1357,7 +1357,7 @@ fn children(
         | ExprKind::Spread(e) => visit(e)?,
         ExprKind::StaticIndex(e, _, _) => visit(e)?,
         ExprKind::Bin(op, l, r) => {
-            if let Some(target) = walk::nullish_target(a, op, l, r)? {
+            if let Some(target) = walk::nullish_target(a, op, l, r) {
                 visit(target)?;
             } else {
                 visit(l)?;
