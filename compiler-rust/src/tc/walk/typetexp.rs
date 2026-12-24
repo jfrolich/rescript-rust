@@ -9,8 +9,9 @@
 //! no recursion: a node is entered once and left once, children in source
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
-use super::super::expand::{ABBREV, PLAIN_PARAMS, PRIVATE};
-use super::super::foreign::{self, ForeignTypes, Named};
+use super::super::expand::PLAIN_PARAMS;
+use super::super::decl_constraints::same_head;
+use super::super::foreign::{self, DeclaredParams, ForeignTypes, Named, Pattern};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::names::{PathError, PathErrorKind};
@@ -280,21 +281,10 @@ pub struct AnnotState {
     /// (compiler/ml/typetexp.ml:237), written with `option`: names are the
     /// worker's. (R5a-3)
     pub underscore: u32,
-    /// By type index: where the declared parameters of the type start in
-    /// `params`, or [`NONE`]; a type beyond the end has none. Written
-    /// only for a type whose row has no `expand::PLAIN_PARAMS`: by
-    /// `decl::Decls::install` for a declaration of the unit (first
-    /// reachable in R5a-8: before it a constraint declines) and by R5a-2
-    /// for a type of another unit. Read by [`Annot::unify_params`]: one
-    /// load. Here and not in `decl::Decls`, whose functions hold it
-    /// mutably while they call the annotation walk.
-    pub params_of: Vec<u32>,
-    /// The generic parameter nodes `params_of` names.
-    pub params: Vec<Ty>,
-    /// The uses, in the recursive group being translated, of an earlier
-    /// abbreviation whose row has no `expand::PLAIN_PARAMS`. Emptied by
-    /// `decl::Decls::check_group`, which reads it. (R5a-6)
-    pub tied: Vec<Ty>,
+    /// The declared parameters that are no distinct variables. Here and not
+    /// in `decl::Decls`, whose functions hold it mutably while they call the
+    /// annotation walk.
+    pub declared: DeclaredParams,
     /// The types of other units the unit names. (R5a-2b)
     pub foreign: ForeignTypes,
     /// The components of the path being looked up, and the modules it goes
@@ -322,9 +312,7 @@ impl AnnotState {
             values,
             option: _,
             underscore: _,
-            params_of,
-            params,
-            tied,
+            declared,
             foreign,
             path,
             modules,
@@ -335,9 +323,7 @@ impl AnnotState {
         rows.clear();
         frames.clear();
         values.clear();
-        params_of.clear();
-        params.clear();
-        tied.clear();
+        declared.clear();
         foreign.reset();
         path.clear();
         modules.clear();
@@ -539,7 +525,10 @@ impl Annot<'_> {
             }
             ResolvedKind::Import(row) => {
                 let AnnotState {
-                    foreign, modules, ..
+                    declared,
+                    foreign,
+                    modules,
+                    ..
                 } = &mut *self.st;
                 let spelling =
                     foreign.module_spelling(self.scopes, self.units, modules, found.layer);
@@ -548,7 +537,7 @@ impl Annot<'_> {
                     spelling,
                 };
                 let type_index = foreign
-                    .enter(self.c, self.scopes, self.units, named)
+                    .enter(self.c, declared, self.scopes, self.units, named)
                     .map_err(Stop::Declined)?;
                 Ok((found.item.0, type_index))
             }
@@ -632,8 +621,8 @@ impl Annot<'_> {
     /// which is `unify_var`, 2767).
     ///
     /// The declared parameters are the `arity` nodes of
-    /// [`AnnotState::params`] from `AnnotState::params_of[type_index]`
-    /// on, generic: every row without `PLAIN_PARAMS` has them. `args` is where the translated arguments
+    /// [`AnnotState::declared`] for `type_index` on, generic: every row
+    /// without `PLAIN_PARAMS` has them. `args` is where the translated arguments
     /// start in [`AnnotState::values`], `node` the constructor node,
     /// which the caller has made (nothing can tell that it is made
     /// before the unifications: CHECKER_REWRITE 10.2, decision 12). The
@@ -642,18 +631,34 @@ impl Annot<'_> {
     /// `Stop::Error` (`Type_mismatch`, at the ARGUMENT's location for
     /// `unify_param`).
     ///
-    /// Cost: two copies of the declared parameters (1 step a generic
+    /// Arguments that are an instance as they stand ([`Annot::fits`]) are
+    /// only lowered: the unifications would bind new variables to parts of
+    /// them, each after an occurrence test of all that is below, which for
+    /// uses nested n deep is n * n.
+    ///
+    /// Cost: [`Annot::fits`]. For other arguments two copies of the
+    /// declared parameters (1 step a generic
     /// node copied), 1 step a parameter in each of the two loops, and
     /// the unifications. No allocation beyond the growth of the pools.
-    /// (R5a-2)
+    /// (R5a-2, R5a-8)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
-        let start = self.st.params_of[type_index as usize];
+        let start = self.st.declared.of[type_index as usize];
         debug_assert!(
             start != NONE,
             "a type without PLAIN_PARAMS has its parameters"
         );
         let arity = u32::from(self.c.types.info(type_index).arity);
         let mark = self.st.values.len();
+        let fits = self.fits(type_index, arity, args);
+        self.st.values.truncate(mark);
+        if fits {
+            for at in args..args + arity {
+                let arg = self.st.values[at as usize];
+                let level = self.c.g.level;
+                self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+            }
+            return Ok(());
+        }
         // typetexp.ml:373-385: `instance_list decl.type_params`, then
         // `unify_var` of each instance with its argument.
         let result = self.unify_instances(start, arity, args);
@@ -667,6 +672,76 @@ impl Annot<'_> {
         self.c.g.level = level;
         self.st.values.truncate(mark);
         result
+    }
+
+    /// The arguments of `node` unified with an instance of the parameters of
+    /// its type, for `Decls::settle_parameters`; undone, and `false`, when
+    /// they clash. The cost of [`Annot::unify_instances`]. (R5a-8)
+    pub fn settle(&mut self, node: Node) -> bool {
+        let mark = self.st.values.len();
+        let first = node.b as usize + 1;
+        let arguments = first..first + node.arity() as usize;
+        self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
+        let start = self.st.declared.of[node.a as usize];
+        let trace = self.c.trace.len();
+        let token = self.c.g.speculate();
+        let settled = self.unify_instances(start, node.arity(), mark as u32).is_ok();
+        if settled {
+            self.c.g.keep(token);
+        } else {
+            self.c.restore(token);
+            self.c.trace.truncate(trace);
+        }
+        self.st.values.truncate(mark);
+        settled
+    }
+
+    /// Whether the `arity` arguments at `args` have, without an expansion,
+    /// the structure of the declared parameters, and one node, or one
+    /// constructor without arguments, wherever those have one; two nodes of
+    /// that become one. Not asked below a binder: a universal variable there clashes
+    /// (`occur_univar`, compiler/ml/ctype.ml:1570-1615). The parts are left on
+    /// [`AnnotState::values`]. 1 step a node of the parameters. (R5a-8)
+    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> bool {
+        if !self.st.vars.univars.is_empty() {
+            return false;
+        }
+        let rows = self.st.declared.patterns(self.c, type_index, arity);
+        let first = self.st.values.len();
+        for row in rows.clone() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let Pattern { node, parent, at, same } = self.st.declared.patterns[row];
+            let value = if parent == NONE {
+                self.st.values[(args + at) as usize]
+            } else {
+                let above = self.st.values[first + parent as usize];
+                let above = self.c.g.nodes[above.0 as usize];
+                self.c.child(above, at).expect("a structure of the shape has the child")
+            };
+            let value = self.c.g.repr(value);
+            self.st.values.push(value);
+            let declared = self.c.g.nodes[node.0 as usize];
+            let fits = if same != NONE {
+                let other = self.st.values[first + same as usize];
+                let [left, right] = [other, value].map(|ty| self.c.g.nodes[ty.0 as usize]);
+                let one = left.tag() == CONSTR && left.arity() == 0 && same_head(self.c, left, right);
+                if one && other != value {
+                    // What the unification of the two leaves.
+                    self.c.g.link(value, other);
+                    if self.c.lower(other, right.level).is_err() {
+                        return false;
+                    }
+                }
+                other == value || one
+            } else {
+                declared.tag() == VAR || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
+            };
+            if !fits {
+                return false;
+            }
+        }
+        !rows.is_empty()
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
@@ -1195,10 +1270,6 @@ impl Annot<'_> {
                     b,
                 });
                 if !plain {
-                    let info = self.c.types.info(type_index);
-                    if self.c.types.open_group && info.flags & (ABBREV | PRIVATE) != 0 {
-                        self.st.tied.push(constr);
-                    }
                     self.unify_params(type_index, base as u32, constr)?;
                 }
                 constr
@@ -1423,22 +1494,8 @@ impl Annot<'_> {
     /// step a generic node copied, 1 step a parameter, and the
     /// unifications; no allocation beyond the growth of the pools.
     fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Stop> {
-        let first = self.c.g.nodes.len();
         let mark = self.st.values.len();
-        self.c.g.copy_begin();
-        for at in start..start + arity {
-            let param = self.st.params[at as usize];
-            let copy = self.c.g.copy_ref(param);
-            self.st.values.push(copy);
-        }
-        self.c.g.copy_drain();
-        // `Checker::copy` after `Graph::copy` (expand.rs).
-        let cells = !self.c.extras.descriptors.is_empty();
-        if self.c.memo.live != 0 || cells {
-            self.c.extras.copying = true;
-            self.c.link_memorized(first, NONE, cells);
-            self.c.extras.copying = false;
-        }
+        self.copy_params(start, arity);
         for at in 0..arity as usize {
             #[cfg(test)]
             super::super::steps::tick();
@@ -1447,6 +1504,41 @@ impl Annot<'_> {
             self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
         }
         Ok(())
+    }
+
+    /// The `arity` declared parameters from `start` of
+    /// [`AnnotState::declared`], copied in one session and pushed on
+    /// [`AnnotState::values`]. 1 step a generic node copied.
+    fn copy_params(&mut self, start: u32, arity: u32) {
+        let first = self.c.g.nodes.len();
+        self.c.g.copy_begin();
+        for at in start..start + arity {
+            let param = self.st.declared.nodes[at as usize];
+            let copy = self.c.g.copy_ref(param);
+            self.st.values.push(copy);
+        }
+        self.c.g.copy_drain();
+        self.copied(first);
+    }
+
+    /// The pass `Checker::copy` runs after `Graph::copy` (expand.rs), over the
+    /// nodes a copy session made from `first` on. O(1) when no name is
+    /// memorized and no type has a descriptor, else 1 step a node made.
+    pub(crate) fn copied(&mut self, first: usize) {
+        let cells = !self.c.extras.descriptors.is_empty();
+        if self.c.memo.live != 0 || cells {
+            self.c.extras.copying = true;
+            self.c.link_memorized(first, NONE, cells);
+            self.c.extras.copying = false;
+        }
+    }
+
+    /// An instance of the declared parameters of a type without
+    /// `expand::PLAIN_PARAMS`, on [`AnnotState::values`].
+    /// The cost of [`Annot::copy_params`]. (R5a-8)
+    pub fn instance_params(&mut self, type_index: u32) {
+        let arity = u32::from(self.c.types.info(type_index).arity);
+        self.copy_params(self.st.declared.of[type_index as usize], arity);
     }
 
     /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:

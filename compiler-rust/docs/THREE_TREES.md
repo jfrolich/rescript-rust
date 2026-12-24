@@ -8821,14 +8821,18 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    function literal and a JSX element are not taken apart: no caller does.
 
 8. *`x === null || y === undefined` has an equality of its own*, OCaml's
-   structural `=` (`js_dump.ml:819`), not `equal`: `js_ir/equal.rs` for the naming
-   pass and the printer in use, `Builder::is_one_tree` for the seal. Two located
+   structural `=` (`js_dump.ml:819`), not `equal`: `js_ir/equal.rs` for the
+   printer in use, `Builder::is_one_tree` for the seal. Two located
    nodes are two, so with a source map `r.b === null || r.b === undefined` stays two
    tests; so do two functions that bind a variable, `1.50` and `1.5`, `'a'` and
-   `97`. The seal asks its caller about the ids it was given (`Unit::is_one`).
-   Whatever is one tree to the naming pass must be one to the seal, or the right
-   target prints without its names; the bound variable of a range and the hole of
-   raw JavaScript, which only the builder has, are therefore not compared.
+   `97`, `/* A */0` and `0`. The seal asks its caller about the ids it was given
+   (`Unit::is_one`). The two must answer alike, both ways: what is one tree to the
+   printer in use only, the seal prints twice; what is one to the seal only, it
+   prints once, and a call is lost. What the first reads and no row holds is listed
+   in `emit/builder_equal.rs`; `one_tree` asks both about each such pair.
+   The naming pass and the replay do not ask: they read both targets. Two that are
+   one tree have the same free variables and binders, so the second reserves the
+   names the first has reserved and changes no name, printed or not.
 
 #### T6: forms where OCaml's program does not run
 
@@ -9450,7 +9454,7 @@ walk, seal, print (`emit/program.rs`, `Worker::emit`).
 **What is left of `walk.rs`** is read by the naming pass, which has to meet the
 names in the order they are printed: `prints_declaration`, `function_form` (with
 `eta_target`), `undefined`, `return_undefined`, `omitted_expression`,
-`else_omitted`, `else_if`, `nullish_target`, `block_elements`,
+`else_omitted`, `else_if`, `block_elements`,
 `expression_comment` (with `pure_call`), `tail_effect`, `statement_children` (with
 `finish_binding`), `optional_argument`, `string_children`, `string_leaves`,
 `jsx_form`, `rest_declaration`. The walk itself reads `expression_comment`, `pure_call`, `string_children` and

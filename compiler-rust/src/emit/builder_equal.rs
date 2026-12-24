@@ -1,7 +1,20 @@
 //! OCaml's `=` on two expressions of the builder, for the one print form that
 //! asks it: `x === null || y === undefined` is one test when `x = y`
 //! (compiler/core/js_dump.ml:819). `js_ir/equal.rs` is the same equality for
-//! the naming pass: what is one tree there is one here.
+//! the printer in use, and the two answer alike: a pair that is one tree here
+//! only loses a call, one that is one there only prints twice.
+//!
+//! What that one reads and no node or row here holds:
+//!
+//! - the comment of a number: `Builder::comments`;
+//! - the comments of the clauses of a `switch`, the information of a call, the
+//!   tag and mutability of a block, the keys of an object, the labels of a rest,
+//!   the text of a JSON literal, the first parameter of a method: asked of the
+//!   unit ([`Shared`]);
+//! - any other comment of an expression, one of a statement, the location of a
+//!   clause: the unit is refused before (`emit/walk.rs`, `emit/build.rs`);
+//! - the kind of an imported module and whether its import is dynamic: an
+//!   identifier has one kind, and a dynamic import is a call.
 use super::builder::{Builder, Kind, flag, num, recycle};
 use super::builder_copy::{Node, bound, each_list, rest_pattern, statements, unlabelled};
 use super::builder_program::{ends_case, fun, is_same_import};
@@ -27,6 +40,10 @@ pub(crate) enum Shared {
     Fields,
     /// The text of a JSON literal.
     Json,
+    /// The comments of two numbers.
+    Comment,
+    /// The comments of the clauses of two switches of as many.
+    Clauses,
 }
 
 impl<'a> Builder<'a> {
@@ -88,6 +105,8 @@ impl<'a> Builder<'a> {
                 Kind::Number => {
                     l.aux == r.aux
                         && l.has(flag::CHAR) == r.has(flag::CHAR)
+                        && l.has(flag::COMMENT) == r.has(flag::COMMENT)
+                        && (!l.has(flag::COMMENT) || unit.is_one(Shared::Comment, self.comment_of(left), self.comment_of(right)))
                         && match l.aux & num::CLASS {
                             num::INT => l.payload == r.payload,
                             num::FLOAT => self.float_text(l) == self.float_text(r),
@@ -99,7 +118,7 @@ impl<'a> Builder<'a> {
                 Kind::Named | Kind::Str => is_one_leaf(left, right),
                 Kind::Dot => (l.aux, l.payload) == (r.aux, r.payload) && is_one_leaf(left, right),
                 Kind::Qualified => is_same_import(left, right),
-                Kind::Call => l.aux == r.aux && ids(Shared::Call),
+                Kind::Call => l.aux == r.aux && is_pure(left) == is_pure(right) && ids(Shared::Call),
                 Kind::BlockLit => {
                     let (l, r) = (self.shape(l), self.shape(r));
                     self.omitted[l.run()] == self.omitted[r.run()] && unit.is_one(Shared::Tag, l.info, r.info)
@@ -181,6 +200,7 @@ impl<'a> Builder<'a> {
                             test && ends(left) == ends(right)
                                 && statements(&left.consequent).count() == statements(&right.consequent).count()
                         })
+                        && unit.is_one(Shared::Clauses, l.payload, r.payload)
                 }
                 (one, other) => {
                     let (mut some, mut others) = ([0; 3], [0; 3]);
@@ -226,6 +246,11 @@ fn is_one_leaf(left: &Expression<'_>, right: &Expression<'_>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a call has the comment `@__PURE__`. O(1).
+fn is_pure(call: &Expression<'_>) -> bool {
+    matches!(call, Expression::CallExpression(node) if node.pure)
 }
 
 /// The texts of a template. O(1).
