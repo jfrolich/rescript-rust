@@ -3,6 +3,7 @@
 //! Port of `js_stmt_make.ml` — block termination analysis
 //! and output-finishing predicates.
 
+#[cfg(test)]
 use crate::js_ir::arena::{JsArena, Stmt, StmtKind};
 
 #[cfg(test)]
