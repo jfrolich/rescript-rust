@@ -895,6 +895,49 @@ fn the_seal_decides_as_the_ocaml_compiler_does() {
     }
 }
 
+/// An imported component below a `@scope` that is no name cannot be a tag. OCaml
+/// takes a component directly below it for one and writes `<X["a-b"].c />`, which
+/// is no JavaScript; one name further down it writes the call, as the builder
+/// does for both ("Forms where OCaml's program does not run", 9).
+#[test]
+fn a_component_below_a_scope_that_is_no_name_is_a_call() {
+    use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    const REACT: &str = "module React = { type element\ntype component<'p>\ntype componentLike<'p, 'r> = 'p => 'r\n\
+        external component: componentLike<'p, element> => component<'p> = \"%identity\"\n\
+        @module(\"react/jsx-runtime\") external jsx: (component<'p>, 'p) => element = \"jsx\" }\n\
+        module JsxC = { type props = {} }\n";
+    for (scope, call, ocaml_has_it) in [
+        ("\"a-b\"", "JsxRuntime.jsx(X[\"a-b\"].c, {})", false),
+        ("(\"a-b\", \"d\")", "JsxRuntime.jsx(X[\"a-b\"].d.c, {})", false),
+        ("(\"d\", \"a-b\")", "JsxRuntime.jsx(X.d[\"a-b\"].c, {})", true),
+    ] {
+        let source = format!(
+            "{REACT}module C = {{ type props = {{}}\n\
+             @module(\"x\") @scope({scope}) external make: React.component<props> = \"c\" }}\nlet e = <C />"
+        );
+        let options = CompilerOptions {
+            js_printer: PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())),
+            nopervasives: true,
+            jsx_version: Some(4),
+            jsx_module: Some("React".into()),
+            jsx_preserve: true,
+            ..CompilerOptions::default()
+        };
+        OUTCOMES.take();
+        let written = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        assert_eq!((legacy, neither), (BTreeMap::new(), BTreeMap::new()));
+        if ocaml_has_it {
+            assert_eq!(emitter, 1, "today's emitter writes OCaml's text, and the builder the same");
+            assert!(written.contains(call), "{written}");
+        } else {
+            let [text] = mended["JSX computed tag"].as_slice() else { panic!("one output: {mended:?}") };
+            assert!(text.contains(call), "{text}");
+        }
+    }
+}
+
 /// The tag of an element decides between JSX and a call by how its name is
 /// spelled, and by whether it is read as a member or as the tag of a variant.
 #[test]

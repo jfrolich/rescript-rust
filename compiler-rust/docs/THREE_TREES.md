@@ -8553,6 +8553,21 @@ compiler from the source shown; `ext` and `later` are externals.
    let g = (x: bigint, y: bigint) => ~~~(x ** y)
    ```
 
+9. *An imported component below a `@scope` that is no JavaScript name, with JSX
+   kept* (T6e). OCaml takes every import for a name (`js_dump.ml:144`) and writes
+   `<X["a-b"].c />`, which does not parse. For `@scope(("d", "a-b"))` it asks for
+   each name and writes `JsxRuntime.jsx(X.d["a-b"].c, {})`. The builder writes
+   the call for both (`a_component_below_a_scope_that_is_no_name_is_a_call`); the
+   legacy printer has OCaml's text.
+
+   ```rescript
+   module C = {
+     type props = {}
+     @module("x") @scope("a-b") external make: React.component<props> = "c"
+   }
+   let e = <C />
+   ```
+
 `where_the_builder_departs_from_ocaml_s_text` holds 6, 7 and 8 from source, but
 for the `@this` function and `await`, which `builder_seal_tests.rs` has.
 
@@ -8729,15 +8744,14 @@ not proved.
 | block literal: size of a polymorphic variant | `block_literal` | none: `#a(1, 2)` holds one tuple | T6f asserts it |
 | template segment count; invalid JSON expression | `template`, `tagged`, `json` | none: the parser and the external's check | T6f asserts it |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
-| method without this parameter | `function` | none: `@this` on `()` is an error | T6v |
+| method without this parameter | `function` | `let f = @this (_: unit) => { use(1); num() }`: `@this` on `()` is an error, on a parameter of type `unit` it is not. OCaml writes a function without parameters; the legacy printer panics | T6v, or the lowering before it, which should keep the parameter |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 | raw placeholder collision | `raw::fill` | none since decision 6 | T6f, with the prefix of `Build` |
 
 The refusals of `emit/build.rs` and the naming pass go with those files (T6f,
 T6s). T6e removed three: a sequence in a container of JSX and a directive that is
-no string are written, and a JSX tag JSX cannot name is asserted (an external's
-name must be an identifier, and an exported name is converted to one).
+no string are written, and an element whose tag JSX cannot name is its call.
 
 **Found for later slices.**
 

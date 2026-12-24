@@ -178,8 +178,8 @@ impl<'a> Builder<'a> {
 
     /// Whether JSX can name `tag` (`printer::is_jsx_tag`): an intrinsic
     /// element, a variable or module `named` says is spelled as a component
-    /// is, or dotted members of one. Panics for members of a value that itself
-    /// is read by a string. One step per member, and the bytes of a string.
+    /// is, or dotted members of one. One step per member, and the bytes of a
+    /// string.
     fn is_tag(&mut self, tag: &Expression<'a>, named: impl Fn(u32) -> bool) -> bool {
         let row = self.row(tag);
         let variable = |name: &IdentifierReference<'a>| match name.reference_id.get() {
@@ -199,13 +199,11 @@ impl<'a> Builder<'a> {
                         self.steps += 1;
                         tag = &node.object;
                     }
-                    // OCaml prints `<M["a-b"].c>` (`js_dump.ml:144`), which is
-                    // no JavaScript. The name of an external must be an
-                    // identifier, and one of a ReScript module is converted to
-                    // one (`js_export_name`).
-                    (Row { kind: Kind::Qualified, .. }, Expression::ComputedMemberExpression(_)) => {
-                        unreachable!("an imported component whose name is no identifier")
-                    }
+                    // `@module("x") @scope("a-b") external make: ... = "c"`,
+                    // whose scope may be any string. OCaml takes every import
+                    // for a name here (`js_dump.ml:144`) and prints
+                    // `<X["a-b"].c />`, which is no JavaScript.
+                    (Row { kind: Kind::Qualified, .. }, Expression::ComputedMemberExpression(_)) => break false,
                     (row, _) => break matches!(row.kind, Kind::Var | Kind::Named | Kind::Qualified),
                 }
             },
