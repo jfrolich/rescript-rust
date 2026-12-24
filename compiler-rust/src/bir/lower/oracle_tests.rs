@@ -2545,6 +2545,11 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
     let function = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
     let end = export_of(&mut a, f);
     let root = a.let_(LetKind::Strict, f, function, end);
+    let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    let lowered = lower_for_names(&a, root, &resolver, false, false);
+    assert_eq!(lowered.name_imports.len(), 1);
+    let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
+    assert_eq!(names, ["Ext$1"]);
     names_agree(a, root, None, false);
 }
 
