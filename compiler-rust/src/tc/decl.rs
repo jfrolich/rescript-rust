@@ -15,6 +15,7 @@
 use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
+use super::decl_properties::{self, CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties};
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -57,6 +58,9 @@ pub const ROW_OF: u8 = 8;
 /// The group is recursive and the declaration has no final row yet: its
 /// `TypeInfo` is the stub of `enter_type` (compiler/ml/typedecl.ml:67-103).
 pub const STUB: u8 = 16;
+/// `@immediate` is written on it: with [`IMMEDIATE`] after the fixpoint, or
+/// the declaration is refused. (R5a-7)
+pub const MARKED_IMMEDIATE: u8 = 64;
 /// A record represented as a JavaScript array (`Record_array`,
 /// compiler/ml/record_runtime.ml:29-34); any other is `Record_regular`.
 /// (R5a-4)
@@ -100,8 +104,6 @@ pub struct DeclRow {
     pub name: Name,
     /// `ptype_loc`.
     pub loc: u32,
-    /// The first of `arity` bytes in [`Decls::variance`].
-    pub variance: u32,
 }
 
 /// The row of a type index that is not a declaration of the unit.
@@ -115,7 +117,6 @@ pub const NO_DECL: DeclRow = DeclRow {
     member_len: 0,
     name: Name(super::graph::NONE),
     loc: super::graph::NONE,
-    variance: super::graph::NONE,
 };
 
 /// One constructor or label of a declaration of the unit. Its position in
@@ -201,15 +202,6 @@ pub enum PredefinedArg {
     Existential,
 }
 use PredefinedArg::{Existential, Itself, Param};
-
-/// `Variance.full`, `Variance.covariant` and `Variance.conjugate
-/// Variance.covariant` (compiler/ml/types.ml): `tests::variances` compares
-/// them with `types/variance.rs`.
-const FULL: u8 = 127;
-const COVARIANT: u8 = 1 | 8 | 16;
-const CONTRAVARIANT: u8 = 2 | 8 | 32;
-/// `Variance.Inj` in a stored variance.
-pub(super) const INJECTIVE: u8 = 8;
 
 const fn predefined(
     name: &'static str,
@@ -310,7 +302,7 @@ pub struct Decls {
     /// an annotation first names it, R5a-2b, in the middle of the unit's
     /// own). A type index beyond the end is no declaration of the unit.
     /// A group's declarations are consecutive: all are entered before
-    /// any annotation of the group is translated. The 32 bytes a slot
+    /// any annotation of the group is translated. The 28 bytes a slot
     /// of another unit's type costs buy one load for
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
@@ -353,6 +345,8 @@ pub struct Decls {
     /// What the checks of a generalized group know and use
     /// (`decl_checks`). (R5a-6)
     pub checks: Checks,
+    /// The scratch of the variances and immediacies of a group. (R5a-7)
+    pub properties: Properties,
 }
 
 impl Decls {
@@ -416,7 +410,7 @@ impl Decls {
             c.types.variances.push(c.types.occurs.len() as u32);
             let mut injective = 0;
             for (parameter, &variance) in declared.variance.iter().enumerate() {
-                c.types.occurs.push(variance & super::expand::MAY_OCCUR);
+                c.types.occurs.push(variance);
                 injective |= u32::from(variance & INJECTIVE != 0) << parameter;
             }
             c.types.injective_bits.push(injective);
@@ -488,7 +482,7 @@ impl Decls {
 
     /// O(1): the row of a type index ([`Decls::rows`]); [`NO_DECL`] for a
     /// type of another unit and an index beyond the end. One bounds
-    /// test and one load of 32 bytes. (R5a-3)
+    /// test and one load of 28 bytes. (R5a-3)
     #[inline]
     pub fn row_of(&self, type_index: u32) -> DeclRow {
         self.rows
@@ -539,6 +533,7 @@ impl Decls {
             node_marks: _,
             next_mark: _,
             checks,
+            properties,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -551,10 +546,11 @@ impl Decls {
         *group_binder = 0;
         warnings.clear();
         checks.reset();
+        properties.clear();
     }
 
     /// `transl_type_decl env rec_flag sdecl_list` (compiler/ml/typedecl.ml:
-    /// 1488-1682) as far as it is built: steps 2 to 15 of CHECKER_REWRITE
+    /// 1488-1682) as far as it is built: steps 2 to 23 but 18 of CHECKER_REWRITE
     /// 10.3 for one group, in their order. Afterwards every declaration of
     /// the group has its final `TypeInfo` row and its binder is bound in
     /// the current scope.
@@ -611,7 +607,8 @@ impl Decls {
         }
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
-        self.check_recursion(annot.c, &annot.st.foreign)
+        self.check_recursion(annot.c, &annot.st.foreign)?;
+        self.properties(annot.c, group)
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -678,9 +675,14 @@ impl Decls {
                 flags: LOCAL | if manifest != NONE { ABBREV } else { 0 },
                 reserved: PLAIN_PARAMS,
             });
+            let marked = match declaration.ptype_attributes.is_empty() {
+                true => 0,
+                // `unbuilt` lets no other attribute through.
+                false => MARKED_IMMEDIATE,
+            };
             self.rows.push(DeclRow {
                 kind: ABSTRACT,
-                flags: if recursive { STUB } else { 0 },
+                flags: if recursive { STUB } else { 0 } | marked,
                 arity,
                 params: NONE,
                 manifest: Ty(NONE),
@@ -688,7 +690,6 @@ impl Decls {
                 member_len: 0,
                 name,
                 loc: declaration.ptype_loc.0,
-                variance: NONE,
             });
             let key = Key::new(name, Namespace::Type);
             let binder = annot.scopes.binders.push(
@@ -1409,15 +1410,15 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
 
 /// The first feature of `declaration` that no slice up to R5a-5 builds, as
 /// the variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
-/// asks the same of a whole unit). `NotBuilt` is a declaration of more than
+/// asks the same of a whole unit). `Arity` is a declaration of more than
 /// 65,535 parameters or a constructor of more arguments than that: an arity
 /// is 16 bits. What an annotation of the declaration has is the walk's to
 /// decline. O(1) plus the attributes, the members and the aliases around a
 /// private manifest; 1 step a member.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    if !declaration.ptype_attributes.is_empty() {
+    let attributes = &declaration.ptype_attributes;
+    if !attributes.is_empty() && !decl_properties::is_immediate(arena, attributes) {
         let has = |name: &str| {
-            let attributes = &declaration.ptype_attributes;
             attributes
                 .iter()
                 .any(|attribute| arena.get_string(attribute.0.txt) == name)
@@ -1478,7 +1479,7 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         return Err(Declined::Constraint);
     }
     if u16::try_from(declaration.ptype_params.len()).is_err() {
-        return Err(Declined::NotBuilt);
+        return Err(Declined::Arity);
     }
     Ok(())
 }
@@ -1507,7 +1508,7 @@ fn unbuilt_constructor(
     match &constructor.pcd_args {
         ConstructorArguments::Pcstr_record(_) => Err(Declined::InlineRecord),
         ConstructorArguments::Pcstr_tuple(arguments) if u16::try_from(arguments.len()).is_err() => {
-            Err(Declined::NotBuilt)
+            Err(Declined::Arity)
         }
         ConstructorArguments::Pcstr_tuple(_) => Ok(()),
     }
@@ -1536,7 +1537,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<DeclRow>(), 32);
+        assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
     }

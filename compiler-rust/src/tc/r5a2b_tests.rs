@@ -402,6 +402,7 @@ fn generate_named(seed: u64) -> Group {
                 arity: own,
                 body,
                 starts: if at == 0 { first } else { Starts::And },
+                signs: PLAIN,
             });
             arities.push(own);
         }
@@ -435,6 +436,7 @@ fn generate_named_fault(seed: u64) -> Group {
             _ => T::Tuple(vec![T::Named("Base.t", vec![]), fault]),
         }),
         starts: Starts::Type,
+        signs: PLAIN,
     });
     group
 }
@@ -446,7 +448,7 @@ fn judge_seeds(seeds: std::ops::Range<u64>, make: &dyn Fn(u64) -> Group) -> Tall
         seeds,
         make,
         Refusals::OfTheSlice,
-        Stage::Shapes,
+        Stage::Properties,
         &|text| old_side(&library, text),
         &|text| worker.borrow_mut().judge(text),
     )
@@ -527,7 +529,7 @@ fn a_group_uses_expansions_of_other_units() {
                         let text = format!("{before}{group}");
                         let old = match old_side(&library, &text) {
                             Verdict::Accepted(old) => Verdict::Accepted(without_positions(
-                                &stage_text(&old, Stage::Shapes),
+                                &stage_text(&old, Stage::Properties),
                             )),
                             other => other,
                         };

@@ -361,7 +361,7 @@ fn an_installed_variant_is_a_datatype() {
     assert_eq!(marked, [true, true, false, false]);
 }
 
-/// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
+/// `Declined::Arity` is an arity of more than 16 bits: of a
 /// declaration and of a constructor. One argument less is built, and its row
 /// has all of them: 65,535 is 255 in 8 bits.
 #[test]
@@ -376,7 +376,7 @@ fn an_arity_of_more_than_sixteen_bits_is_not_built() {
         .reset(&mut side.c, &mut side.scopes, &mut side.st);
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
     for text in [constructor(65_536), declaration] {
-        assert!(side.judge(&text) == Verdict::Declined(Declined::NotBuilt));
+        assert!(side.judge(&text) == Verdict::Declined(Declined::Arity));
     }
 }
 
