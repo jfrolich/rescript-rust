@@ -12,12 +12,14 @@ use super::graph::NONE;
 use super::name_table::Name;
 use super::names::ModuleShape;
 use super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind};
+use super::unit::scan_group;
 use super::{Declined, Stop};
+use crate::binary_ast::ppx;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{
-    CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
+    CheckerChoice, CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
 };
 use crate::parse_arena::{CoreTypeIdx, ModExprIdx, ModTypeIdx, ParseArena};
 use crate::parser::ast::*;
@@ -245,7 +247,8 @@ impl Walk<'_> {
             return None;
         }
         let names: Vec<Name> = path.iter().map(|name| self.name(name)).collect();
-        let NewSide { scopes, units, .. } = &mut *self.side;
+        let NewSide { worker, units, .. } = &mut *self.side;
+        let scopes = &mut worker.scopes;
         let found = scopes.lookup_path(Namespace::Module, &names, &mut Vec::new(), units);
         Some((path.join("."), found.ok()?.item))
     }
@@ -267,7 +270,8 @@ impl Walk<'_> {
 
     fn open(&mut self, lid: crate::parse_arena::LidentIdx) {
         let structure = self.module(lid).filter(|(_, module)| {
-            let NewSide { scopes, units, .. } = &mut *self.side;
+            let NewSide { worker, units, .. } = &mut *self.side;
+        let scopes = &mut worker.scopes;
             matches!(
                 scopes.module_shape(*module, units),
                 Ok(ModuleShape::Structure(_))
@@ -284,7 +288,8 @@ impl Walk<'_> {
         let table = lid
             .and_then(|lid| self.module(lid))
             .and_then(|(_, module)| {
-                let NewSide { scopes, units, .. } = &mut *self.side;
+                let NewSide { worker, units, .. } = &mut *self.side;
+        let scopes = &mut worker.scopes;
                 match scopes.module_shape(module, units) {
                     Ok(ModuleShape::Structure(table)) => Some(table),
                     _ => None,
@@ -565,10 +570,10 @@ impl Walk<'_> {
             newly |= path.len() > 1
                 || found.is_some_and(|found| matches!(found.item.kind(), ResolvedKind::Import(_)));
         }
-        let NewSide { decls, .. } = &mut *self.side;
-        let mut decls = std::mem::take(decls);
-        let result = decls.check_group(&mut self.side.annot(self.arena), recursive, group);
-        self.side.decls = decls;
+        let (decls, mut annot) = self.side.parts(self.arena);
+        let result = scan_group(self.arena, group)
+            .map_err(Stop::Declined)
+            .and_then(|()| decls.check_group(&mut annot, recursive, group));
         match result {
             Ok(()) => {}
             Err(Stop::Declined(reason)) => return stop(Ok(reason)),
@@ -726,7 +731,12 @@ impl Corpus {
         } else {
             (Vec::new(), module::parse_signature(&mut parser))
         };
-        let arena = parser.into_arena();
+        // What the driver gives the checker: the tree after the built-in
+        // mapper, which rewrites `@this` and takes `@deriving` out.
+        let mut arena = parser.into_arena();
+        let structure = ppx::rewrite_structure(&structure, &mut arena, true).ok();
+        let signature = ppx::rewrite_signature(&signature, &mut arena, true).ok();
+        let (structure, signature) = structure.zip(signature).expect("today's checker took it");
         let mut stopped = BTreeMap::new();
         let (judged, groups) = loop {
             self.side.scopes.enter();
@@ -819,7 +829,10 @@ fn repository() -> &'static Path {
 }
 
 fn runtime(corpus: &mut Corpus) -> Counts {
+    // `Both`: every file goes through `Worker::check_unit` in the driver too,
+    // and one whose verdict differs from today's does not compile.
     let options = CompilerOptions {
+        checker: CheckerChoice::Both,
         check_only: true,
         nopervasives: true,
         open_modules: vec!["Pervasives".to_string()],
@@ -834,7 +847,10 @@ fn runtime(corpus: &mut Corpus) -> Counts {
 }
 
 fn tests(corpus: &mut Corpus) -> Counts {
+    // `Both`: every file goes through `Worker::check_unit` in the driver too,
+    // and one whose verdict differs from today's does not compile.
     let options = CompilerOptions {
+        checker: CheckerChoice::Both,
         check_only: true,
         warning_specs: vec!["-a".to_string()],
         ..Default::default()

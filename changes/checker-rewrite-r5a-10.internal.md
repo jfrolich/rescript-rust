@@ -1,0 +1,1 @@
+- Checker rewrite R5a-10: under `RESCRIPT_CHECKER=both` or `new` the new checker reads whole files. It checks one of type declarations only to the end and compares the verdict with today's checker; of any other it names the first feature it does not have. Attributes it does not read, doc comments among them, no longer stop it. An ordinary build does not run it.

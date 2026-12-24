@@ -368,13 +368,16 @@ pub struct UnitSlot {
     pub tables: u32,
 }
 
-/// `Scopes::unit_heads` value of a name no unit has (asked once).
+/// `Scopes::unit_heads` value of a name no unit has (asked once a unit).
 pub const MISSING: u32 = NONE - 1;
 
-/// Where a worker gets a unit it has not read yet. The checker asks once per
-/// name and worker; the answer is kept in `Scopes::unit_heads`. R5c
-/// implements it over the world with `bridge::from_old::published_segment`;
-/// tests implement it over a list.
+/// Where a worker gets the units a unit names. The checker asks once per
+/// name and unit checked, because what a unit can see, and what a name means,
+/// may differ from the last one's: a package sees its dependencies only, and
+/// a build that watches compiles a unit again. A segment the worker has read
+/// before is known by its identity and not imported again
+/// (CHECKER_REWRITE 10.19, decision 63). `bridge::units` implements it over
+/// the world; tests implement it over a list.
 pub trait UnitSource {
     /// The published segment of the unit `name`, or `None` when there is no
     /// such unit. Not on a per-lookup path.
@@ -445,7 +448,7 @@ pub const ARMED_OPEN: u32 = 1 << 31;
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].
 ///
-/// Kept for the worker: `names`, `units`, `unit_heads`, `imported_tables`,
+/// Kept for the worker: `names`, `units`, `known_units`, `imported_tables`,
 /// `imported_members`, `table_index`, and the frozen prefix of the rest.
 /// Per unit: everything else.
 #[derive(Default)]
@@ -476,8 +479,15 @@ pub struct Scopes {
 
     /// The dependencies this worker has read.
     pub units: Vec<UnitSlot>,
-    /// By [`Name`]: the unit's index, [`NONE`] when never asked, [`MISSING`].
+    /// By [`Name`]: the unit's index, [`NONE`] when the unit being checked
+    /// has not asked, [`MISSING`]. [`Scopes::reset`] empties it by
+    /// `read_units` and `missing_units`.
     pub unit_heads: Vec<u32>,
+    /// By [`Name`]: the unit last read under the name by this worker, or
+    /// [`NONE`].
+    pub known_units: Vec<u32>,
+    /// The names that are [`MISSING`] in `unit_heads`.
+    pub missing_units: Vec<Name>,
     pub imported_tables: Vec<Table>,
     /// Parallel to `imported_tables`: the signature of the unit whose export
     /// table it is (`Segment::children`). (R5a-2b)
@@ -639,8 +649,9 @@ impl Scopes {
     /// O(bindings above the prefix + reads of the last unit): leave every
     /// scope above scope 0, truncate the per-unit arrays to the frozen
     /// lengths, clear `armed`, `warnings` and the read marks by walking
-    /// `read_units` and `read_items` (not the whole bit sets). Names, units
-    /// and imported tables stay.
+    /// `read_units` and `read_items` (not the whole bit sets), and with the
+    /// former what the names of units mean. Names, units and imported tables
+    /// stay.
     pub fn reset(&mut self) {
         let frozen = self.frozen;
         while self.entered.len() > 1 {
@@ -680,6 +691,10 @@ impl Scopes {
         self.marking.clear();
         for &unit in &self.read_units {
             self.unit_read[unit as usize] = 0;
+            self.unit_heads[self.units[unit as usize].name.0 as usize] = NONE;
+        }
+        for name in self.missing_units.drain(..) {
+            self.unit_heads[name.0 as usize] = NONE;
         }
         self.read_units.clear();
         for &row in &self.read_items {
@@ -961,7 +976,7 @@ impl Scopes {
 
     /// Amortized O(1): register a unit this worker has not seen, with
     /// `Segment::children.len()` empty slots in `table_index`, and point
-    /// `unit_heads[name]` at it. Returns its index. One `Arc` clone per
+    /// `known_units[name]` at it. Returns its index. One `Arc` clone per
     /// worker and unit, never per lookup. Panics at 2^24 units.
     pub fn add_unit(&mut self, name: Name, segment: Arc<Segment>) -> u32 {
         let unit = self.units.len() as u32;
@@ -975,34 +990,41 @@ impl Scopes {
             tables,
         });
         self.grow_unit_heads(name);
-        self.unit_heads[name.0 as usize] = unit;
+        self.known_units[name.0 as usize] = unit;
         unit
     }
 
-    /// Amortized O(1), no step: make `unit_heads` cover `name`, growing it
+    /// Amortized O(1), no step: make the tables by name cover `name`, growing them
     /// to the name table's size with [`NONE`] (every name is below it).
     fn grow_unit_heads(&mut self, name: Name) {
         if name.0 as usize >= self.unit_heads.len() {
             self.unit_heads.resize(self.names.len() as usize, NONE);
+            self.known_units.resize(self.names.len() as usize, NONE);
         }
     }
 
-    /// 1 step, one load when the name was asked before (from R4g on, one
-    /// more step for the read it logs); otherwise one call
-    /// of `source` and [`Scopes::add_unit`], or `MISSING` recorded. `None`
-    /// when no unit has the name (`find_pers_struct`, compiler/ml/env.ml:
-    /// 646-691).
+    /// 2 steps, one load when this unit asked before (the second is the read
+    /// it logs); otherwise one call of `source`, and
+    /// [`Scopes::add_unit`] when the worker has not read that segment, or
+    /// `MISSING` recorded. `None` when no unit has the name
+    /// (`find_pers_struct`, compiler/ml/env.ml:646-691).
     pub fn unit_by_name(&mut self, name: Name, source: &mut dyn UnitSource) -> Option<u32> {
         self.grow_unit_heads(name);
         match self.unit_heads[name.0 as usize] {
             NONE => match source.segment(self.names.text(name)) {
                 Some(segment) => {
-                    let unit = self.add_unit(name, segment);
+                    let known = self.known_units[name.0 as usize];
+                    let unit = match self.units.get(known as usize) {
+                        Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
+                        _ => self.add_unit(name, segment),
+                    };
+                    self.unit_heads[name.0 as usize] = unit;
                     self.read_unit(unit, super::names::READ);
                     Some(unit)
                 }
                 None => {
                     self.unit_heads[name.0 as usize] = MISSING;
+                    self.missing_units.push(name);
                     None
                 }
             },

@@ -1,39 +1,70 @@
 #!/usr/bin/env python3
 import unittest
 from pathlib import Path
-from tc_coverage import counts, increases
+from tc_coverage import CHECKED, answers, counts, regressions
+
+
+def declined(reason, *units):
+    return "\n".join(f"debug: tc-declined {reason} {unit}" for unit in units)
 
 
 class CoverageTests(unittest.TestCase):
     def test_counts_ten_thousand_entries(self):
-        output = "\n".join(f"debug: tc-declined NotBuilt unit{i}.res" for i in range(10000))
-        self.assertEqual(counts(output), {"NotBuilt": 10000})
+        output = declined("Expression", *(f"unit{i}.res" for i in range(10000)))
+        self.assertEqual(counts(answers(output)), {"Expression": 10000})
 
-    def test_ratchet(self):
-        base = {("test", "Reason"): 3}
-        self.assertEqual(increases(base, {("test", "Reason"): 2}), [])
-        self.assertEqual(increases(base, base), [])
-        self.assertEqual(increases(base, {("test", "Reason"): 4}), [("test", "Reason", 3, 4)])
-        self.assertEqual(increases({}, base), [("test", "Reason", 0, 3)])
-
-    def test_a_new_file_is_no_regression_while_every_unit_declines(self):
-        measured = {("test", "NotBuilt"): 4, ("test", "Reason"): 1}
-        self.assertEqual(increases({("test", "NotBuilt"): 3}, measured), [("test", "Reason", 0, 1)])
+    def test_a_checked_unit_has_no_reason(self):
+        units = answers("debug: tc-checked a.res\n" + declined("Open", "b.res"))
+        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Open"})
+        self.assertEqual(counts(units), {"Open": 1})
 
     def test_reruns_count_once(self):
-        self.assertEqual(counts("debug: tc-declined NotBuilt a.res\ndebug: tc-declined NotBuilt a.res"), {"NotBuilt": 1})
+        self.assertEqual(counts(answers(declined("Open", "a.res", "a.res"))), {"Open": 1})
 
     def test_runtime_snapshot_does_not_change_project_count(self):
-        project = "debug: tc-declined NotBuilt /project/A.res"
-        runtime = "debug: tc-declined NotBuilt /runtime/Int.res"
-        self.assertEqual(counts(project, Path("/runtime")),
-                         counts(project + "\n" + runtime, Path("/runtime")))
-        self.assertEqual(counts(runtime), {"NotBuilt": 1})
+        project = declined("Open", "/project/A.res")
+        runtime = declined("Open", "/runtime/Int.res")
+        self.assertEqual(answers(project, Path("/runtime")),
+                         answers(project + "\n" + runtime, Path("/runtime")))
+        self.assertEqual(counts(answers(runtime)), {"Open": 1})
 
     def test_fail_closed(self):
-        for output in ("", "debug: tc-declined Unknown a.res"):
-            with self.assertRaises(ValueError):
-                counts(output)
+        for output in ("", declined("Unknown", "a.res"), "debug: tc-refused a.res",
+                       "debug: tc-failed a.res why",
+                       declined("Open", "a.res") + "\n" + declined("Include", "a.res"),
+                       declined("Open", "a.res") + "\ndebug: tc-checked a.res"):
+            with self.assertRaises(ValueError, msg=output):
+                answers(output)
+
+    BEFORE = {("test", "Open"): 2, ("test", "Include"): 1, ("other", "Module"): 9}
+    UNITS = {"a": "Open", "b": "Open", "c": "Include", "d": CHECKED}
+
+    def lost(self, units, known=True):
+        return regressions(self.BEFORE, self.UNITS if known else None, "test", units)
+
+    def test_what_is_as_it_was_or_better_passes(self):
+        self.assertEqual(self.lost(self.UNITS), [])
+        self.assertEqual(self.lost({**self.UNITS, "a": CHECKED, "c": CHECKED}), [])
+
+    def test_a_new_file_does_not_fail(self):
+        self.assertEqual(self.lost({**self.UNITS, "new": "Open", "newer": CHECKED}), [])
+
+    def test_a_unit_that_was_there_fails(self):
+        self.assertEqual(self.lost({**self.UNITS, "d": "Open"}), [("Open", 2, 3)])
+        self.assertEqual(self.lost({**self.UNITS, "b": "Include"}), [("Include", 1, 2)])
+
+    def test_a_removed_unit_hides_no_loss(self):
+        units = {"b": "Open", "c": "Include", "d": "Open"}
+        self.assertEqual(self.lost(units), [("Open", 1, 2)])
+
+    def test_a_new_reason_fails_whatever_the_unit(self):
+        self.assertEqual(self.lost({**self.UNITS, "new": "Module"}), [("Module", 0, 1)])
+        self.assertEqual(self.lost({**self.UNITS, "a": "Module"}), [("Module", 0, 1)])
+
+    def test_a_corpus_without_paths_is_compared_by_its_counts(self):
+        self.assertEqual(self.lost(self.UNITS, known=False), [])
+        self.assertEqual(self.lost({**self.UNITS, "new": "Open"}, known=False), [("Open", 2, 3)])
+        self.assertEqual(self.lost({**self.UNITS, "new": "Module"}, known=False), [("Module", 0, 1)])
 
 
 if __name__ == "__main__":
