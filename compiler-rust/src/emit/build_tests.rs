@@ -643,3 +643,119 @@ mod remaining_expression_tests {
         Names::collect(&program, &resolver, false).unwrap();
     }
 }
+
+/// Shapes of a unit that nest or repeat `n` times.
+fn shape(name: &str, n: usize) -> (JsArena, Vec<Stmt>) {
+    use crate::ident::{Ident, IdentFlags};
+    use crate::js_ir::arena::{ExprList, FunInfo};
+    let mut a = JsArena::new();
+    let id = a.ident_id(Ident::new("f", 0, IdentFlags::JS));
+    let callee = a.expr(ExprKind::Var(id));
+    let mut value = a.expr(ExprKind::New(callee, None));
+    match name {
+        "statements" => {
+            let block = (0..n)
+                .map(|_| {
+                    let value = a.expr(ExprKind::New(callee, None));
+                    a.stmt(StmtKind::Exp(value))
+                })
+                .collect();
+            return (a, block);
+        }
+        "elements" => {
+            let items = a.expr_list(&vec![value; n]);
+            value = a.expr(ExprKind::Array(items, MutableFlag::Immutable));
+        }
+        "expressions" => {
+            for _ in 0..n {
+                let argument = a.expr_list(&[value]);
+                value = a.expr(ExprKind::New(callee, Some(argument)));
+            }
+        }
+        "functions" => {
+            for _ in 0..n {
+                let body = [a.stmt(StmtKind::Debugger), a.stmt(StmtKind::Return(value))];
+                let (params, body) = (a.ident_list(&[]), a.stmt_list(&body));
+                let info =
+                    FunInfo { is_method: false, params, loop_params: None, body, return_unit: false, async_: false, directive: None };
+                let info = a.fun_id(info);
+                value = a.expr(ExprKind::Fun(info));
+            }
+            // A function nobody calls is a statement in parentheses.
+            value = a.expr(ExprKind::New(value, Some(ExprList::EMPTY)));
+        }
+        "concatenations" => {
+            for _ in 0..n {
+                value = a.expr(ExprKind::StringAppend(callee, value));
+            }
+        }
+        _ => unreachable!("{name}"),
+    }
+    let statement = a.stmt(StmtKind::Exp(value));
+    (a, vec![statement])
+}
+
+/// The walk counts one step per node, and per operand and statement put into a
+/// list, however the unit nests.
+#[test]
+fn the_walk_costs_its_nodes_however_they_nest() {
+    let run = || {
+        for name in ["statements", "elements", "expressions", "functions", "concatenations"] {
+            let [small, large] = [1_000, 10_000].map(|n| {
+                let (a, block) = shape(name, n);
+                walked(&a, &block).unwrap()
+            });
+            assert!(small >= 1_000, "{name}");
+            // The part that does not repeat is counted once in each.
+            let part = (large - small) / 9_000;
+            assert_eq!((large - small) % 9_000, 0, "{name}: {small} {large}");
+            assert!(part <= 8 && small - 1_000 * part <= 8, "{name}: {small} {large}");
+        }
+    };
+    // The walk recurses on the nesting of the JS IR, as the naming pass does.
+    std::thread::Builder::new().stack_size(512 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// A worker keeps its storage: a unit costs the same after one a thousand
+/// times as large as after itself, in steps and in allocations, and prints the
+/// same text.
+#[test]
+fn a_unit_after_a_large_one_costs_what_it_costs() {
+    use super::super::program::{FileOptions, Worker};
+    use crate::js_ir::arena::{JsDepsProgram, JsProgram};
+    let program = |n| {
+        let (a, block) = shape("statements", n);
+        JsDepsProgram { program: JsProgram::new_in(block, vec![], a), modules: vec![], side_effect: None }
+    };
+    let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    let options = FileOptions { debug: false, jsx_preserve: false, header: true };
+    let (small, large) = (program(10), program(10_000));
+    let mut worker = Worker::default();
+    let mut emit = |program: &JsDepsProgram| {
+        let (mut text, mut steps) = (None, 0);
+        let counted = allocation_counter::measure(|| {
+            text = Some(worker.emit(program, &resolver, &[], options, None, None, |b, _, _, list| {
+                steps = b.steps;
+                list
+            }));
+        });
+        (text.unwrap().unwrap().0, steps, counted.count_total, counted.bytes_total)
+    };
+    emit(&small);
+    let warm = emit(&small);
+    let first = emit(&large);
+    assert_eq!(emit(&small), warm);
+    // The storage of the first large unit is there for the second.
+    let second = emit(&large);
+    assert!(second.2 < first.2 && second.3 < first.3, "{} {}", second.2, first.2);
+    assert_eq!(second.0, first.0);
+}
+
+/// What is handed down the walk or kept in its stacks for a node.
+#[test]
+fn sizes() {
+    use std::mem::size_of;
+    assert_eq!(size_of::<(Expr, bool)>(), 8);
+    assert_eq!(size_of::<Option<u32>>(), 8);
+    assert_eq!(size_of::<super::super::builder::J<'_>>(), 24);
+}
