@@ -43,7 +43,6 @@ pub(crate) fn resolve_export_aliases(
                 return export;
             }
             resolve_declared_same_name_self_alias_target(j, block, &export)
-                .or_else(|| reusable_declared_same_name_export_alias(j, block, &export))
                 .unwrap_or_else(|| resolve_export_alias(&export, &aliases, &declared))
         })
         .collect()
@@ -93,21 +92,6 @@ pub(crate) fn resolve_declared_same_name_self_alias_target(
         }
         _ => None,
     }
-}
-
-pub(crate) fn reusable_declared_same_name_export_alias(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-) -> Option<Ident> {
-    let flattened = flatten_toplevel_block(a, block);
-    let initializer = flattened
-        .iter()
-        .find_map(|stmt| match declaration(a, *stmt) {
-            Some((ident, Some(initializer), _)) if ident.same(export) => Some(initializer),
-            _ => None,
-        })?;
-    reusable_same_name_export_binding_in(a, &flattened, export, initializer)
 }
 
 pub(crate) fn collect_declared_idents(a: &JsArena, block: &[Stmt], declared: &mut HashSet<Ident>) {
@@ -293,51 +277,6 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
     let stmt = S::define(*export, Some(value), LetKind::Strict, j);
     block.insert(insert_index, stmt);
     Some(*export)
-}
-
-pub(crate) fn reusable_same_name_export_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<Ident> {
-    let flattened = flatten_toplevel_block(a, block);
-    reusable_same_name_export_binding_in(a, &flattened, export, value)
-}
-
-fn reusable_same_name_export_binding_in(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<Ident> {
-    block.iter().find_map(|stmt| match declaration(a, *stmt) {
-        Some((ident, Some(initializer), property))
-            if ident.name() == export.name()
-                && !ident.same(export)
-                && !matches!(property, LetKind::Variable)
-                && same_reusable_export_value(a, initializer, value) =>
-        {
-            Some(ident)
-        }
-        _ => None,
-    })
-}
-
-pub(crate) fn same_reusable_export_value(a: &JsArena, left: Expr, right: Expr) -> bool {
-    match (a.ek(left), a.ek(right)) {
-        (ExprKind::Var(l), ExprKind::Var(r)) => a.ident(l) == a.ident(r),
-        (ExprKind::Qualified(l), ExprKind::Qualified(r)) => a.qual(l) == a.qual(r),
-        (
-            ExprKind::StaticIndex(left_target, left_field, left_pos),
-            ExprKind::StaticIndex(right_target, right_field, right_pos),
-        ) => {
-            a.text(left_field) == a.text(right_field)
-                && left_pos == right_pos
-                && same_reusable_export_value(a, left_target, right_target)
-        }
-        _ => false,
-    }
 }
 
 /// js_output.ml:64 `block_with_opt_expr`: the statement of a value used for

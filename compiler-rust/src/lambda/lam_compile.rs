@@ -31,9 +31,8 @@ use crate::lambda::js_pass_flatten_and_mark_dead::{
 use crate::lambda::js_pass_record_rest::apply_js_record_rest_pass;
 use crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass;
 use crate::lambda::js_shake::{
-    apply_js_shake_pass, keeps_declared_same_name_reusable_export_binding,
-    move_reused_same_name_export_binding_to_export_tail,
-    move_same_name_export_alias_to_export_tail, resolve_tail_move_replacement_expression,
+    apply_js_shake_pass, move_same_name_export_alias_to_export_tail,
+    resolve_tail_move_replacement_expression,
 };
 use crate::lambda::lam_analysis;
 use crate::lambda::lam_analysis::{free_variables, has_exit_code};
@@ -58,9 +57,7 @@ use super::lam_coercion::{
     ExtractedExports, can_reuse_existing_undefined_export_binding, collect_declared_idents,
     extract_toplevel_exports, insert_rebound_export_before_equivalent_later_binding,
     effect_value_without_unit, keeps_declared_same_name_function_export_alias,
-    push_effect_expression,
-    resolve_declared_same_name_self_alias_target, resolve_export_aliases,
-    reusable_same_name_export_binding,
+    push_effect_expression, resolve_declared_same_name_self_alias_target, resolve_export_aliases,
 };
 
 use super::lam_compile_variant::{BranchCont, empty_switch_case_clause, stable_group_switch_cases};
@@ -221,14 +218,6 @@ fn coerced_program(
         },
         modules: vec![],
         side_effect,
-    }
-}
-
-fn reusable_export_value_candidate(j: &JsArena, value: Expr) -> bool {
-    match j.ek(value) {
-        ExprKind::Var(_) | ExprKind::Qualified(_) => true,
-        ExprKind::StaticIndex(target, _, _) => reusable_export_value_candidate(j, target),
-        _ => false,
     }
 }
 
@@ -1267,26 +1256,6 @@ impl LambdaCompiler {
             {
                 exports.push(*export);
                 continue;
-            }
-            if reusable_export_value_candidate(j, value) {
-                // Same OCaml export fold as above: reusable same-name bindings
-                // only arise from variable/module-field export values. See
-                // compiler/core/lam_coercion.ml:99-121.
-                if let Some((late_value, property)) =
-                    move_reused_same_name_export_binding_to_export_tail(j, block, export, value)
-                {
-                    exports.push(*export);
-                    rebound_exports.push(JS::define(*export, Some(late_value), property, j));
-                    continue;
-                }
-                if keeps_declared_same_name_reusable_export_binding(j, block, export, value) {
-                    exports.push(*export);
-                    continue;
-                }
-                if let Some(reused) = reusable_same_name_export_binding(j, block, export, value) {
-                    exports.push(reused);
-                    continue;
-                }
             }
             if let Some(inserted_export) = insert_rebound_export_before_equivalent_later_binding(
                 j,

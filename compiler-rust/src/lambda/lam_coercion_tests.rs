@@ -201,7 +201,7 @@ fn coerce_and_resolve_keep_declared_same_name_function_export_aliases_with_multi
 }
 
 #[test]
-fn coerce_toplevel_exports_reuses_existing_same_name_alias_binding_for_matching_var_value() {
+fn coerce_toplevel_exports_compares_no_initialiser() {
     let mut compiler = LambdaCompiler::new();
     let target = Ident::create_persistent("tToJs");
     let declared_alias = Ident::create_local("v");
@@ -230,13 +230,19 @@ fn coerce_toplevel_exports_reuses_existing_same_name_alias_binding_for_matching_
     };
     let exports = resolve_export_aliases(&mut compiler.j, &block, exports);
 
-    assert_eq!(exports, vec![declared_alias]);
-    expect_dump!(dump::block(&compiler.j, &block), "let[Alias] v = tToJs");
+    // lam_coercion.ml:113-120: `Ident.rename` of the export.
+    let [rebound] = exports[..] else {
+        panic!("one export")
+    };
+    assert!(!rebound.same(&declared_alias) && !rebound.same(&exported));
+    expect_dump!(
+        dump::block(&compiler.j, &block),
+        "let[Alias] v = tToJs; let[Alias] v#1 = tToJs"
+    );
 }
 
 #[test]
-fn coerce_toplevel_exports_moves_same_name_recursive_function_alias_to_tail_without_remaining_use()
-{
+fn coerce_toplevel_exports_binds_an_alias_of_a_function_anew() {
     let mut compiler = LambdaCompiler::new();
     let fib = Ident::create_local("fib");
     let exported = Ident::create_local("b");
@@ -306,7 +312,7 @@ fn coerce_toplevel_exports_moves_same_name_recursive_function_alias_to_tail_with
     assert_eq!(exports[0].name(), exported.name());
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "let[Strict] fib = Fun(n){Return(Call[Na](fib; n))}; Exp(Call[Na](sink; )); let[Alias] b = fib"
+        "let[Strict] fib = Fun(n){Return(Call[Na](fib; n))}; let[Alias] b = fib; Exp(Call[Na](sink; )); let[Alias] b#1 = fib"
     );
 }
 
@@ -884,7 +890,7 @@ fn coerce_toplevel_exports_keeps_same_name_local_value_alias_binding_for_non_fun
 }
 
 #[test]
-fn coerce_toplevel_exports_keeps_same_name_qualified_value_alias_binding_before_value_effect() {
+fn coerce_toplevel_exports_binds_a_module_member_anew() {
     let mut compiler = LambdaCompiler::new();
     let module = ModuleId {
         id: Ident::create_persistent("MyJsonJson"),
@@ -945,9 +951,10 @@ fn coerce_toplevel_exports_keeps_same_name_qualified_value_alias_binding_before_
     };
     let exports = resolve_export_aliases(&mut compiler.j, &block, exports);
 
-    assert_eq!(exports, vec![exported]);
+    // lam_coercion.ml:140-156: a value that is no variable is bound anew.
+    assert!(exports.len() == 1 && !exports[0].same(&exported));
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "let[Alias] myJson = MyJsonJson.default<External { name: \"./myJson.json\", default: true, import_attributes: Some(ImportAttributes { entries: [(\"type\", \"json\"), (\"some-identifier\", \"yep\")] }) }>; Exp(Call[Na](sink; myJson))"
+        "let[Alias] myJson = MyJsonJson.default<External { name: \"./myJson.json\", default: true, import_attributes: Some(ImportAttributes { entries: [(\"type\", \"json\"), (\"some-identifier\", \"yep\")] }) }>; Exp(Call[Na](sink; myJson)); let[Strict] myJson#1 = MyJsonJson.default<External { name: \"./myJson.json\", default: true, import_attributes: Some(ImportAttributes { entries: [(\"type\", \"json\"), (\"some-identifier\", \"yep\")] }) }>"
     );
 }
