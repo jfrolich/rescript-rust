@@ -6789,9 +6789,10 @@ seconds). They are section 8.13 in short; the tables are there.
      printer's, as it is for a unification: the item of the ninth
      turn's list, still open).
 
-121. **`TypeTable::occurs` holds `Variance.get_upper`.** Two bits a
-     parameter (`MAY_POS`, `MAY_NEG`) where it held one; still one byte
-     a parameter; `TypeTable::upper` reads them and answers `None` for
+121. **`TypeTable::occurs` holds `Variance.t`.** The whole variance of a
+     parameter, one byte (10.17); when this was built it held
+     `Variance.get_upper`, the two bits `MAY_POS` and `MAY_NEG`, which are
+     what is read here; `TypeTable::upper` reads them and answers `None` for
      a type whose declaration the table does not have, which
      `subtype_constr` turns into the constraint of the two
      constructors (`with Not_found`, 3703-3704) and `enlarge_visit`
@@ -7454,8 +7455,8 @@ today.
 read that decides whether a walk for universal variables can find
 anything: 0 means no node of the worker is a universal variable.
 `TypeTable::variances` and `TypeTable::occurs` hold, per type and
-parameter, whether the parameter may occur in the type's definition
-(`May_pos` or `May_neg`); `TypeTable::may_occur` reads them and answers
+parameter, its variance (10.17); the parameter may occur in the type's
+definition when `May_pos` or `May_neg` is in it; `TypeTable::may_occur` reads them and answers
 true for a type without a declaration row.
 
 **What is wired** (built in the skeleton, not to be changed by the
@@ -13886,9 +13887,16 @@ translation, the same at both:
 The shapes of 10.16 with a parameter cost 6 to 24 steps more than in its
 table, which is without these steps.
 
-**Evidence.** Against today's checker, on the whole text, no difference; the
-tests assert these numbers, and those of 10.16 did not change. `not_built` is
-0.
+**Evidence.** Against today's checker, on the whole text, no difference in
+the units of these generators; the tests assert these numbers, and those of
+10.16 did not change. `not_built` is 0. Today's checker is wrong for two kinds
+of programs that the generators do not write. It accepts
+`type a<+'p, -'q> = {x: ('p as 'q)}`, where two parameters are one variable:
+OCaml refuses it ("The 2nd type parameter was expected to be contravariant,
+but it is injective covariant"). And it refuses `type \"#foo"<+'p> = 'p => int`:
+OCaml does not check the signs of a type whose name starts with `#`
+(typedecl.ml:1360, 1425). The new checker answers as OCaml does; both are in
+`r5a7_tests::PROGRAMS` and CHECKER_DEPARTURES, H.
 
 | Class | Seeds | Accepted by both | Refused by both | Refused later | Declined |
 |---|---:|---:|---:|---:|---:|

@@ -1,0 +1,1 @@
+- The parts of a matched block that no case reads are dropped with the block, as OCaml drops them. They kept some `switch` bodies apart from the `try` or the test before them.

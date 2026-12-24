@@ -77,7 +77,7 @@ const LITERAL: u16 =
 /// [`Row::payload`] of a float literal whose text is `0.`: the one float
 /// `0 - x` prints as `-x` for (OCaml
 /// `compiler/core/js_dump.ml`, `Bin (Minus, Number (Float {f = "0."}), e)`).
-/// The text is not in the row otherwise; every other float has payload 0.
+/// Any other float has the place of its text in `Builder::floats` plus two.
 const FLOAT_ZERO_TEXT: u32 = 1;
 
 /// `PURE` and `STRICT`, which a node of the table takes from its operands
@@ -316,6 +316,8 @@ pub(crate) struct Builder<'a> {
     pub preserve: bool,
     /// The raw JavaScript of the unit, by the payload of its row.
     pub(super) raws: Vec<Raw<'a>>,
+    /// The spelling of each float literal, by its row's payload less two.
+    floats: Vec<&'a str>,
     /// Whether the hole of each piece was printed. Written by the text pass and
     /// kept.
     pub(super) seen: Vec<bool>,
@@ -388,6 +390,7 @@ pub(crate) struct Storage {
     staged: Vec<S<'static>>,
     pool: Vec<Option<S<'static>>>,
     raws: Vec<Raw<'static>>,
+    floats: Vec<&'static str>,
     members: Vec<(Property<'static>, u8, u32)>,
     spliced: Vec<Statement<'static>>,
     parts: Vec<Expression<'static>>,
@@ -479,6 +482,7 @@ impl<'a> Builder<'a> {
             staged: recycle(storage.staged),
             pool: recycle(storage.pool),
             raws: recycle(storage.raws),
+            floats: recycle(storage.floats),
             members: recycle(storage.members),
             spliced: recycle(storage.spliced),
             parts: recycle(storage.parts),
@@ -507,6 +511,7 @@ impl<'a> Builder<'a> {
             staged: recycle(self.staged),
             pool: recycle(self.pool),
             raws: recycle(self.raws),
+            floats: recycle(self.floats),
             members: recycle(self.members),
             spliced: recycle(self.spliced),
             parts: recycle(self.parts),
@@ -534,6 +539,7 @@ impl<'a> Builder<'a> {
         self.shapes.clear();
         self.omitted.clear();
         self.raws.clear();
+        self.floats.clear();
         self.bells = 0;
         self.qualified = false;
         self.spliced.clear();
@@ -722,7 +728,14 @@ impl<'a> Builder<'a> {
     pub fn number(&mut self, n: &Number) -> J<'a> {
         let row = |aux, payload| Row { flags: LITERAL, kind: Kind::Number, aux, payload };
         match n {
-            Number::Int { i, .. } => self.int(*i),
+            Number::Int { i, c } => {
+                let mut value = self.int(*i);
+                if c.is_some() {
+                    value.row.flags |= flag::CHAR;
+                    self.rows[value.expr.node_id().index()].flags = value.row.flags;
+                }
+                value
+            }
             Number::BigInt(n) => {
                 // The parser gives the digits of any other spelling.
                 assert!(n.value.chars().all(|c| c.is_ascii_digit()), "a bigint that is not decimal");
@@ -738,9 +751,23 @@ impl<'a> Builder<'a> {
             }
             Number::Float(f) => {
                 let expr = self.float_literal(&f.f);
-                let payload = if f.f == "0." { FLOAT_ZERO_TEXT } else { 0 };
+                let payload = if f.f == "0." {
+                    FLOAT_ZERO_TEXT
+                } else {
+                    self.floats.push(self.ast.allocator().alloc_str(&f.f));
+                    self.floats.len() as u32 + FLOAT_ZERO_TEXT
+                };
                 self.attach(expr, row(num::FLOAT, payload))
             }
+        }
+    }
+
+    /// The spelling of the float literal `row`: `1.50` is not `1.5` to OCaml's
+    /// `=`, though both print as `1.5`. O(1).
+    pub(super) fn float_text(&self, row: Row) -> &'a str {
+        match row.payload {
+            FLOAT_ZERO_TEXT => "0.",
+            payload => self.floats[(payload - FLOAT_ZERO_TEXT - 1) as usize],
         }
     }
 

@@ -40,6 +40,17 @@ fn lambda_of_groups(a: &mut LamArena, groups: Vec<Group>, result: Lam) -> Lam {
         })
 }
 
+/// `Lam_group.nop_cons` (lam_group.ml:36-39): a term whose value nobody reads,
+/// kept only for its effects. One read of its node.
+fn nop_cons(a: &LamArena, acc: &mut Vec<Group>, lam: Lam) {
+    if !matches!(
+        a.node(lam),
+        Node::Var(_) | Node::Const(_) | Node::Function { .. }
+    ) {
+        acc.push(Group::Nop(lam));
+    }
+}
+
 /// `let projected = Pfield(i, tuple)` chains at the head of `lam`, if `id`
 /// occurs nowhere after them (lam_pass_deep_flatten.ml:31-34).
 fn eliminate_tuple(a: &LamArena, id: &Ident, mut lam: Lam) -> Option<(HashMap<i32, Ident>, Lam)> {
@@ -167,10 +178,12 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
                 {
                     let (_, args, _) = a.as_prim(res).expect("checked block");
                     for (index, arg) in args.iter().enumerate() {
-                        acc.push(match mapping.get(&(index as i32)) {
-                            Some(projected) => Group::Single(kind, *projected, *arg),
-                            None => Group::Nop(*arg),
-                        });
+                        match mapping.get(&(index as i32)) {
+                            Some(projected) => {
+                                acc.push(Group::Single(kind, *projected, *arg));
+                            }
+                            None => nop_cons(a, acc, *arg),
+                        }
                     }
                     lam = stripped;
                     continue;
@@ -185,13 +198,7 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
             }
             Node::Sequence(first, second) => {
                 let res = flatten(a, acc, first, id_gen);
-                // `Lam_group.nop_cons` drops pure heads (lam_group.ml:36-39).
-                if !matches!(
-                    a.node(res),
-                    Node::Var(_) | Node::Const(_) | Node::Function { .. }
-                ) {
-                    acc.push(Group::Nop(res));
-                }
+                nop_cons(a, acc, res);
                 lam = second;
             }
             _ => return aux(a, lam, id_gen),

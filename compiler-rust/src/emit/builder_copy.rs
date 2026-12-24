@@ -100,7 +100,7 @@ pub(super) struct Scratch<'a> {
     /// The bodies of the literals a release has still to read.
     dead: Vec<List>,
     /// The allocation of the list of a copy's nodes, as `Builder::tasks`.
-    order: Vec<[usize; 2]>,
+    pub(super) order: Vec<[usize; 2]>,
     /// The statements of the lists a copy makes, while the pool of its source
     /// is read.
     pool: Vec<Option<S<'a>>>,
@@ -110,7 +110,7 @@ pub(super) struct Scratch<'a> {
 }
 
 /// The statement lists of a statement, in the order of print. O(their number).
-fn each_list<'s, 'a>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s [Statement<'a>])) {
+pub(super) fn each_list<'s, 'a>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s [Statement<'a>])) {
     let mut block = |stmt: &'s Statement<'a>| {
         let Statement::BlockStatement(node) = stmt else { unreachable!("the body of a statement is a block") };
         each(&node.body);
@@ -136,17 +136,17 @@ fn each_list<'s, 'a>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s [Statemen
 
 /// The statements of a list: not the hole a statement taken out of a block
 /// leaves ([`Builder::take_from_block`]), nor the `break` that ends a case.
-fn statements<'s, 'a>(list: &'s [Statement<'a>]) -> impl Iterator<Item = &'s Statement<'a>> {
+pub(super) fn statements<'s, 'a>(list: &'s [Statement<'a>]) -> impl Iterator<Item = &'s Statement<'a>> {
     list.iter().filter(|stmt| !matches!(stmt, Statement::EmptyStatement(_)) && !ends_case(stmt))
 }
 
-fn unlabelled<'s, 'a>(stmt: &'s Statement<'a>) -> &'s Statement<'a> {
+pub(super) fn unlabelled<'s, 'a>(stmt: &'s Statement<'a>) -> &'s Statement<'a> {
     if let Statement::LabeledStatement(node) = stmt { &node.body } else { stmt }
 }
 
 /// The variable a binder binds; `None` for a field of a rest that keeps its
 /// label.
-fn bound(pattern: &BindingPattern<'_>) -> Option<u32> {
+pub(super) fn bound(pattern: &BindingPattern<'_>) -> Option<u32> {
     let BindingPattern::BindingIdentifier(binder) = pattern else { unreachable!("a binder of one variable") };
     binder.symbol_id.get().map(|symbol| symbol.index() as u32)
 }
@@ -236,7 +236,7 @@ impl<'a> Builder<'a> {
     /// body of a function literal is a list by header and is not among them; a
     /// JSON literal and an imported value have parts that are no nodes of the
     /// unit, and are not to be given. O(their number).
-    fn each_part<'s>(node: Node<'s, 'a>, mut each: impl FnMut(Node<'s, 'a>)) {
+    pub(super) fn each_part<'s>(node: Node<'s, 'a>, mut each: impl FnMut(Node<'s, 'a>)) {
         match node {
             Node::Statement(stmt) => {
                 Self::each_own(stmt, |value| each(Node::Expression(value)));
@@ -267,7 +267,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn rest_pattern<'s, 'a>(stmt: &'s Statement<'a>) -> &'s ObjectPattern<'a> {
+pub(super) fn rest_pattern<'s, 'a>(stmt: &'s Statement<'a>) -> &'s ObjectPattern<'a> {
     let Statement::VariableDeclaration(node) = stmt else { unreachable!("a rest declaration") };
     let BindingPattern::ObjectPattern(pattern) = &node.declarations[0].id else { unreachable!("a rest declaration") };
     pattern
@@ -347,10 +347,15 @@ impl<'a> Builder<'a> {
     }
 
     /// The list of the function literal of `header`, which stays its body.
-    fn body_of(&self, header: u32) -> List {
+    pub(super) fn body_of(&self, header: u32) -> List {
         let body = self.literals[header as usize];
         assert!(body != List::TAKEN, "a copy of a function literal whose body is out");
         body
+    }
+
+    /// The statements of `list`, which stay in flight.
+    pub(super) fn in_flight<'s>(&'s self, list: List) -> impl Iterator<Item = Node<'s, 'a>> {
+        in_flight(&self.pool, list)
     }
 
     /// Ask for what the copy of `node` binds.

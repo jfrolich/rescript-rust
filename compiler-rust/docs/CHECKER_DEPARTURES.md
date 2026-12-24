@@ -29895,9 +29895,33 @@ fixed: the new checker replaces it (R5c).
   OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
   expands them, and accepts it; today's checker compares them as written.
 
-## H — refusals that depend on unused bindings
+## H — signs of parameters
 
-- **H-1, kept.** OCaml numbers the identifiers of every unit from the same
+Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
+the programs are in `src/tc/r5a7_tests.rs`. In both, the new checker answers as
+OCaml does and today's does not.
+
+- **H-1, open.** Accepted by today's checker:
+
+  ```rescript
+  type a<+'p, -'q> = {x: ('p as 'q)}
+  ```
+
+  OCaml refuses it: "In this definition, expected parameter variances are not
+  satisfied. The 2nd type parameter was expected to be contravariant, but it is
+  injective covariant."
+- **H-2, open.** Refused by today's checker for its sign:
+
+  ```rescript
+  type \"#foo"<+'p> = 'p => int
+  ```
+
+  OCaml does not check the signs of a type whose name starts with `#`
+  (`is_hash`, typedecl.ml:1360, 1425).
+
+## I — refusals that depend on unused bindings
+
+- **I-1, kept.** OCaml numbers the identifiers of every unit from the same
   start and tells two of them apart by the number. A name in the interface of
   another unit may have the number of an unrelated identifier of this one, and
   OCaml then substitutes the wrong module: it reports a value, type or module

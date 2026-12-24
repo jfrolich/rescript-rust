@@ -5806,7 +5806,12 @@ fn build_as_type(
                 }
             }
         }
-        _ => Ok(pat.pat_type),
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_var(..)
+        | PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_array(_) => Ok(pat.pat_type),
     }
 }
 
@@ -5973,7 +5978,19 @@ fn alpha_pattern(ta: &mut TypedArena, alpha_env: &[(Ident, Ident)], pat: &Patter
             let new_right = ta.push_pattern(new_right);
             PatternDesc::Tpat_or(new_left, new_right, row.clone())
         }
-        _ => return pat.clone(),
+        PatternDesc::Tpat_dict(entries) => PatternDesc::Tpat_dict(
+            entries
+                .iter()
+                .map(|entry| {
+                    let new_pattern = alpha_child(ta, alpha_env, entry.tdp_pattern);
+                    let tdp_pattern = ta.push_pattern(new_pattern);
+                    crate::types::typedtree::DictPatternEntry { tdp_pattern, ..entry.clone() }
+                })
+                .collect(),
+        ),
+        PatternDesc::Tpat_any | PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) => {
+            return pat.clone();
+        }
     };
     Pattern {
         pat_desc,
@@ -6334,7 +6351,21 @@ fn type_pattern_construct(
                 crate::parser::ast::PatternDesc::Ppat_constraint(..) => {
                     Err(TypeCoreError::InlinedRecordEscape { loc: pat.ppat_loc })
                 }
-                _ => Ok(()),
+                crate::parser::ast::PatternDesc::Ppat_any
+                | crate::parser::ast::PatternDesc::Ppat_var(_)
+                | crate::parser::ast::PatternDesc::Ppat_constant(_)
+                | crate::parser::ast::PatternDesc::Ppat_interval(_)
+                | crate::parser::ast::PatternDesc::Ppat_tuple(_)
+                | crate::parser::ast::PatternDesc::Ppat_construct(..)
+                | crate::parser::ast::PatternDesc::Ppat_variant(_)
+                | crate::parser::ast::PatternDesc::Ppat_record(_)
+                | crate::parser::ast::PatternDesc::Ppat_array(_)
+                | crate::parser::ast::PatternDesc::Ppat_type(_)
+                | crate::parser::ast::PatternDesc::Ppat_variant_spread(_)
+                | crate::parser::ast::PatternDesc::Ppat_unpack(_)
+                | crate::parser::ast::PatternDesc::Ppat_exception(_)
+                | crate::parser::ast::PatternDesc::Ppat_extension(_)
+                | crate::parser::ast::PatternDesc::Ppat_dict(_) => Ok(()),
             }
         }
         for sp in &sargs {
@@ -6367,34 +6398,6 @@ fn type_pattern_construct(
     })
 }
 
-fn variant_payload_type_from_expected(
-    ctx: &TypeContext,
-    env: &Env,
-    label: &str,
-    expected_ty: TypeExprRef,
-) -> Option<TypeExprRef> {
-    let expanded_expected = crate::types::ctype::expand_head(ctx, env, expected_ty);
-    let expected_desc = ctx.get_desc(ctx.repr(expanded_expected));
-    match &*expected_desc {
-        TypeDesc::Tvariant(row) => {
-            let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
-            row.row_fields
-                .iter()
-                .find(|(field_label, _)| field_label == label)
-                .and_then(
-                    |(_, field)| match crate::types::btype::row_field_repr(ctx, field) {
-                        crate::types::type_expr::RowField::Rpresent(Some(ty)) => Some(ty),
-                        crate::types::type_expr::RowField::Reither { types, .. } => {
-                            types.first().copied().filter(|_| types.len() == 1)
-                        }
-                        _ => None,
-                    },
-                )
-        }
-        _ => None,
-    }
-}
-
 /// Type check polymorphic variant pattern.
 #[allow(clippy::too_many_arguments)]
 fn type_pattern_variant(
@@ -6415,10 +6418,11 @@ fn type_pattern_variant(
     // Match OCaml typecore.ml Ppat_variant:
     // - always build a single-tag row with Reither
     // - use `constant = (arg is None)`
-    // - thread payload type into the row when present
-    let expected_payload_ty =
-        arg.and_then(|_| variant_payload_type_from_expected(ctx, env, label, expected_ty));
-    let arg_ty = arg.map(|_| expected_payload_ty.unwrap_or_else(|| ctx.new_var(None)));
+    // - the argument's type is a new variable, which the unification ties to
+    //   the expected one. Not in a counter-example, where `passive_variants`
+    //   keeps the two apart (ctype.ml:2659-2663): `#K(Str)` is one for
+    //   `[< #K(t<int>)]`.
+    let arg_ty = arg.map(|_| ctx.new_var(None));
     let mut row_arg_types = Vec::new();
     if let Some(ty) = arg_ty {
         row_arg_types.push(ty);
@@ -6439,7 +6443,12 @@ fn type_pattern_variant(
         row_fixed: false,
         row_name: None,
     });
-    unify_pattern_types(tctx, loc, variant_ty, expected_ty)?;
+    // PR#7404 (typecore.ml:1647-1650): the tag a counter-example of a match on
+    // an open row has does not unify with the abstract row variable of a
+    // private type, so it is taken as it is. Only `Parmatch` makes it.
+    if !(state.counter_example && label == crate::types::parmatch::SOME_OTHER_TAG) {
+        unify_pattern_types(tctx, loc, variant_ty, expected_ty)?;
+    }
 
     let typed_arg = match (arg, arg_ty) {
         (Some(arg_pat), Some(arg_ty)) => Some(Box::new(type_pattern_inner(
@@ -12664,7 +12673,21 @@ fn is_simple_variable_pattern(arena: &ParseArena, pat: &ParsedPattern) -> bool {
         crate::parser::ast::PatternDesc::Ppat_alias(inner, _) => {
             is_simple_variable_pattern(arena, arena.get_pat(*inner))
         }
-        _ => false,
+        crate::parser::ast::PatternDesc::Ppat_constant(_)
+        | crate::parser::ast::PatternDesc::Ppat_interval(_)
+        | crate::parser::ast::PatternDesc::Ppat_tuple(_)
+        | crate::parser::ast::PatternDesc::Ppat_construct(..)
+        | crate::parser::ast::PatternDesc::Ppat_variant(_)
+        | crate::parser::ast::PatternDesc::Ppat_record(_)
+        | crate::parser::ast::PatternDesc::Ppat_array(_)
+        | crate::parser::ast::PatternDesc::Ppat_type(_)
+        | crate::parser::ast::PatternDesc::Ppat_variant_spread(_)
+        | crate::parser::ast::PatternDesc::Ppat_unpack(_)
+        | crate::parser::ast::PatternDesc::Ppat_exception(_)
+        | crate::parser::ast::PatternDesc::Ppat_extension(_)
+        | crate::parser::ast::PatternDesc::Ppat_dict(_)
+        | crate::parser::ast::PatternDesc::Ppat_or(..)
+        | crate::parser::ast::PatternDesc::Ppat_constraint(_) => false,
     }
 }
 
@@ -13622,7 +13645,16 @@ fn type_function_nary(
                 parameter_ident(ta, ctx, ta.pattern(ta.pattern_list(*args)[0]))
                     .map(|id| ctx.rename_ident(&id))
             }
-            _ => None,
+            PatternDesc::Tpat_any
+            | PatternDesc::Tpat_constant(_)
+            | PatternDesc::Tpat_interval(..)
+            | PatternDesc::Tpat_tuple(_)
+            | PatternDesc::Tpat_construct(..)
+            | PatternDesc::Tpat_variant(..)
+            | PatternDesc::Tpat_record(..)
+            | PatternDesc::Tpat_dict(_)
+            | PatternDesc::Tpat_array(_)
+            | PatternDesc::Tpat_or(..) => None,
         }
     }
 
@@ -29110,26 +29142,29 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         self.ctx
     }
 
-    fn expand_head(&mut self, _env: EnvRef, ty: TypeExprRef) -> TypeExprRef {
+    fn expand_head(&mut self, env: EnvRef, ty: TypeExprRef) -> TypeExprRef {
+        let env = pm_pattern_env(self.ctx, env);
         self.ctx
-            .repr(crate::types::ctype::expand_head(self.ctx, self.env, ty))
+            .repr(crate::types::ctype::expand_head(self.ctx, &env, ty))
     }
 
     fn variant_constructors(
         &mut self,
-        _env: EnvRef,
+        env: EnvRef,
         ty: TypeExprRef,
     ) -> Vec<crate::types::ConstructorDescription> {
-        pm_variant_constructors(self.ctx, self.env, self.persistent_env, ty)
+        let env = pm_pattern_env(self.ctx, env);
+        pm_variant_constructors(self.ctx, &env, self.persistent_env, ty)
     }
 
     fn type_shape(
         &mut self,
-        _env: EnvRef,
+        env: EnvRef,
         ty: TypeExprRef,
         always: bool,
     ) -> crate::types::parmatch::TypeShape {
-        pm_type_shape(self.ctx, self.env, self.persistent_env, ty, always)
+        let env = pm_pattern_env(self.ctx, env);
+        pm_type_shape(self.ctx, &env, self.persistent_env, ty, always)
     }
 
     fn create_ident(&mut self, name: &str) -> Ident {
@@ -29190,12 +29225,14 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         pm_variant_length(self.ctx, cstr)
     }
 
-    fn type_path(&mut self, _env: EnvRef, ty: TypeExprRef) -> Path {
-        pm_type_path(self.ctx, self.env, ty)
+    fn type_path(&mut self, env: EnvRef, ty: TypeExprRef) -> Path {
+        let env = pm_pattern_env(self.ctx, env);
+        pm_type_path(self.ctx, &env, ty)
     }
 
-    fn row_of(&mut self, _env: EnvRef, ty: TypeExprRef) -> crate::types::type_expr::RowDesc {
-        pm_row_of(self.ctx, self.env, ty)
+    fn row_of(&mut self, env: EnvRef, ty: TypeExprRef) -> crate::types::type_expr::RowDesc {
+        let env = pm_pattern_env(self.ctx, env);
+        pm_row_of(self.ctx, &env, ty)
     }
 }
 
@@ -29238,7 +29275,14 @@ fn pattern_surely_irrefutable(ta: &TypedArena, p: &Pattern) -> bool {
         PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => true,
         PatternDesc::Tpat_alias(p, _, _) => pattern_surely_irrefutable(ta, ta.pattern(*p)),
         PatternDesc::Tpat_tuple(ps) => ta.patterns(*ps).all(|p| pattern_surely_irrefutable(ta, p)),
-        _ => false,
+        PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_construct(..)
+        | PatternDesc::Tpat_variant(..)
+        | PatternDesc::Tpat_record(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_array(_)
+        | PatternDesc::Tpat_or(..) => false,
     }
 }
 

@@ -7566,7 +7566,15 @@ fn push_sig_values_from_env_pattern(
         PatternDesc::Tpat_or(left, _, _) => {
             push_sig_values_from_env_pattern(ta, env, ta.pattern(*left), sig_items);
         }
-        _ => {}
+        PatternDesc::Tpat_dict(entries) => {
+            for entry in entries {
+                push_sig_values_from_env_pattern(ta, env, ta.pattern(entry.tdp_pattern), sig_items);
+            }
+        }
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_variant(_, None, _) => {}
     }
 }
 
