@@ -14344,10 +14344,38 @@ item or member of a unit that declines at its last 1.
 | lines | 0 of 29,509 | 16 of 45,683 |
 | the most frequent first reasons | `RuntimeAnnotation` 49, `IntrinsicExternal` 23, `FfiExternal` 19 | `Expression` 317, `Open` 188, `Module` 115 |
 
-No unit of a real build says anything about speed before R5b. The instructions
-of `check_unit` a line are not measured: there is no optimized build of it yet
-with a counter around the call. The application corpus has no row until it is
-measured again.
+The application corpus has no row until it is measured again.
+
+**What it costs a line.** Real units are not checked to the end before R5b, so
+this is measured on generated ones: type declarations only, in the application's
+proportions (57% records, 14% variants, 21% abbreviations, 9% abstract types).
+The optimized binary of e3e5817db4, clean builds, one worker, six rounds with the
+modes in turn, on a busy machine. All 165 units of the two projects of 165 files
+were checked to the end by the new checker. `new` and `both` run today's checker
+as well, so `new` less `old` is the new checker with its bridge: the import of
+every unit that is named, once a build.
+
+| Lines, files | `old`, whole build, million | `new` less `old`, instructions a line: median (the six rounds) | `both` less `new`, a line |
+|---|---:|---:|---:|
+| 50,001 in 165 | 2,983 (2,916 to 3,018) | 4,800 (4,200 to 5,200) | 46,500 |
+| 50,005 in 17 | 2,856 (2,830 to 2,906) | 4,400 (4,000 to 5,400) | 49,100 |
+| 50,016 in 165, no file names another | 2,727 (2,704 to 2,750) | 2,000 (1,400 to 2,800) | 48,300 |
+
+- A line costs about 4,600, whatever the number of files; a cost a file or a
+  build is below the noise. Of 1,001 and 10,007 lines the medians are 6,300 and
+  4,400, and the smaller is noise for the most part (1,700 to 19,500).
+- Files that name each other cost about 2,400 a line more. That difference holds
+  the conversion of the units named, which goes with today's checker, and the
+  look-ups in them, which stay. The two were not separated.
+- `both` costs ten times the new checker. That is the comparison: it converts
+  every published unit, with a dependent or without, and prints both forms.
+- **Today's checker, an estimate.** The phase times of the same binary
+  (`RESCRIPT_PHASE_TIMINGS`) give type checking 69% of the wall time of the first
+  project (63 to 74 in six runs), 77% of the second (66 to 83) and 54% of the
+  third (50 to 58). As a share of the instructions that would be about 41,000,
+  44,000 and 29,000 a line. It is wall time, and the process waited for most
+  of it, so this gives the order of size and is not to be compared with R5c's
+  60%. For that R5b has to count the instructions around each of the two calls.
 
 **Evidence.** Every file of the runtime library (Belt is in it) and of
 `tests/tests` gets the same verdict from both checkers. The generated groups of
