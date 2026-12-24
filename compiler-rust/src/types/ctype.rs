@@ -3292,18 +3292,8 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
             let cmi = cmi_format::read_cmi(&full_path).ok()?;
             let mut sig_ctx = SigReadContext::new(ctx);
             let mut sig = sig_ctx.read_signature(&cmi.cmi_sign);
-            // Apply path substitution to qualify internal types with the
-            // module path, matching persistent_env::load_module behavior.
-            // Without this, types have bare Pident paths that cause
-            // incorrect path qualification through resolve_module_lid_impl.
-            crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, module_path, ctx);
-            crate::cmi::persistent_env::qualify_unit_sig_decl_paths_in_place(
-                &mut sig,
-                module_path,
-                ctx,
-            );
-            // Also recursively substitute submodule paths.
-            crate::cmi::persistent_env::substitute_submodule_paths(&sig, module_path, ctx);
+            // As `PersistentEnv::load_module` does.
+            crate::cmi::persistent_env::qualify_loaded_signature(&mut sig, module_path, ctx);
             Some(Arc::new(sig))
         }
         PathView::Pdot(parent, module_name, _) => {
@@ -4101,7 +4091,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.lookup_module(module_path)
+                env.find_module_same(id)
                     .or_else(|_| env.find_module(id.name_atom()))
                     .ok()
             };
@@ -4631,7 +4621,7 @@ fn normalize_path_full_inner(
         }
     } else {
         let md = match path.view() {
-            PathView::Pident(id) => env.find_module_same(id),
+            PathView::Pident(id) => env.find_module_same(id).map(std::borrow::Cow::Borrowed),
             _ => env.lookup_module(&path),
         };
         if let Ok(md) = md
@@ -9348,9 +9338,15 @@ fn unify_types(
         // them. It shows only where instances are traced: the expansion puts
         // an abbreviation in its instance set, so the lowering refuses the
         // type itself, which the error then names, and not its expansion.
-        // A variable does not get to `unify2`.
-        let is_var = |ty| matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..));
-        let (head1, head2) = if expands_gadt_instances(ctx, env) && !is_var(t1) && !is_var(t2) {
+        // A variable gets to `unify2` only against a constructor it occurs in
+        // (2239-2240).
+        let reaches_unify2 = |ty, other| match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                matches!(&*ctx.borrow_desc(other), TypeDesc::Tconstr { .. }) && deep_occur(ctx, ty, other)
+            }
+            _ => true,
+        };
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
             expand_heads_unif(ctx, env, t1, t2)?
         } else {
             (t1, t2)
@@ -16308,7 +16304,9 @@ pub fn nondep_type_decl(
         type_attributes: decl.type_attributes.clone(),
         type_immediate: decl.type_immediate,
         type_representation: decl.type_representation,
-        type_path: decl.type_path,
+        // The path a declaration was read at names it no longer once the
+        // parameter is gone; the item is then its own name.
+        type_path: decl.type_path.filter(|path| !path.is_free(mid)),
         type_shape: decl.type_shape.clone(),
         type_inlined_types: decl.type_inlined_types.clone(),
     })

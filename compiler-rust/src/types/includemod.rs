@@ -2693,7 +2693,8 @@ fn value_descriptions(
         (ValueKind::ValPrim(prim), _) => Ok(ModuleCoercion::Tcoerce_primitive(
             crate::types::typedtree::PrimitiveCoercion {
                 pc_desc: (**prim).clone(),
-                pc_type: sig_desc.val_type,
+                pc_type: expected_ty,
+                pc_env: type_ctx.store_typed_env(env),
                 pc_loc: impl_desc.val_loc,
                 pc_id: id,
             },

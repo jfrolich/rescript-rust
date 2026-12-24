@@ -1786,12 +1786,12 @@ fn included_path_is_direct_child(
 /// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
 /// besides `Tconstr` paths (always rewritten).
 #[derive(Clone, Copy)]
-struct TypePathRewriteSites {
+pub(crate) struct TypePathRewriteSites {
     /// Rewrite `Tpackage` paths.
-    package_path: bool,
+    pub(crate) package_path: bool,
     /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
     /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    row_name: bool,
+    pub(crate) row_name: bool,
 }
 
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
@@ -1799,7 +1799,7 @@ struct TypePathRewriteSites {
 /// `rewrite` returns `Some(new_path)` to replace a path. Each node is visited
 /// once (tracked in `visited`); a node is rewritten before its children, and
 /// children are visited in descriptor order.
-fn rewrite_type_paths_in_place(
+pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
     sites: TypePathRewriteSites,
@@ -2020,6 +2020,7 @@ fn rewrite_included_module_type_paths_to_local(
                 crate::types::decl::signature_mut(sig),
                 localization,
                 visited,
+                true,
             );
         }
         crate::types::decl::ModuleType::MtyFunctor {
@@ -2038,6 +2039,7 @@ fn rewrite_included_signature_paths_to_local(
     sig: &mut [crate::types::decl::SignatureItem],
     localization: &IncludeLocalization<'_>,
     visited: &mut HashSet<TypeExprRef>,
+    nested: bool,
 ) {
     for item in sig {
         match item {
@@ -2085,9 +2087,10 @@ fn rewrite_included_signature_paths_to_local(
                 }
             }
             crate::types::decl::SignatureItem::SigModule(id, md, _) => {
-                if md.md_path.is_none() {
-                    md.md_path = Some(Path::pident(*id));
-                }
+                // `Env.add_signature` (typemod.ml:1590) binds the item by its
+                // own identifier, as for a type above; the path it had is one
+                // of the module it was taken from.
+                md.md_path = Some(Path::pident(*id));
                 let keep_strengthened_alias_target = match &md.md_type {
                     crate::types::decl::ModuleType::MtyAlias(..)
                     | crate::types::decl::ModuleType::MtyIdent(_) => {
@@ -2099,7 +2102,9 @@ fn rewrite_included_signature_paths_to_local(
                         // `Subst.signature` (compiler/ml/typemod.ml:1569-1590).
                         // Rewriting `Included.Child` to the fresh local `Child`
                         // would create a self-alias that cannot be expanded.
-                        included_path_is_direct_child(
+                        // An item of a nested signature is another module
+                        // than the included one of its name.
+                        !nested && included_path_is_direct_child(
                             path,
                             localization.root_path,
                             localization.alias_heads,
@@ -2617,6 +2622,7 @@ fn nondep_sig(
                 let new_type = crate::types::ctype::nondep_type(ctx, env, mid, vd.val_type)?;
                 let mut new_vd = vd.clone();
                 new_vd.val_type = new_type;
+                new_vd.val_path = vd.val_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigValue(*id, new_vd));
             }
             SignatureItem::SigType(id, decl, rs) => {
@@ -2645,6 +2651,7 @@ fn nondep_sig(
                 let new_md_type = nondep_mty(ctx, env, mid, va, &md.md_type)?;
                 let mut new_md = md.clone();
                 new_md.md_type = new_md_type;
+                new_md.md_path = md.md_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigModule(*id, new_md, *rs));
             }
             SignatureItem::SigModtype(id, mtd) => {
@@ -3005,7 +3012,7 @@ pub(crate) fn find_type_decl_for_path(
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
             if let Ok(module_desc) = env
-                .lookup_module(parent)
+                .find_module_same(parent_id)
                 .or_else(|_| env.find_module(parent_id.name_atom()))
             {
                 use crate::types::decl::ModuleType;
@@ -8896,7 +8903,7 @@ fn find_module_declaration_for_lid<'a>(
     };
     let decl = match &path.view() {
         PathView::Pident(id) => match env.lookup_module(&path) {
-            Ok(md) => Some(md.clone()),
+            Ok(md) => Some(md.into_owned()),
             Err(_) => tctx
                 .persistent_env
                 .as_mut()
@@ -11252,6 +11259,7 @@ fn localize_scraped_signature_vec(
             modtypes: &modtypes,
         },
         &mut visited,
+        false,
     );
     // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
     // every level: a nested module's items refer to each other by their own
@@ -15614,6 +15622,23 @@ fn type_module_type_of_ident<'a>(
                 }
             };
 
+            // `find_module` (env.ml:865-882) gives the module's own module
+            // type, whose items name each other locally; a loaded signature
+            // names them from its unit.
+            let semantic_mty = match semantic_mty {
+                crate::types::decl::ModuleType::MtySignature(sig)
+                    if matches!(path.view(), PathView::Pdot(..)) =>
+                {
+                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                        tctx.type_ctx,
+                        tctx.persistent_env.as_ref(),
+                        &sig,
+                        &path,
+                    ))
+                }
+                other => other,
+            };
+
             Ok(ModuleExpr {
                 mod_desc: ModuleExprDesc::Tmod_ident(path, *lid),
                 mod_loc: mod_expr.pmod_loc,
@@ -19653,6 +19678,7 @@ fn type_structure_item<'a>(
                         modtypes: &local_include_modtypes,
                     },
                     &mut visited,
+                    false,
                 );
                 sig
             });
