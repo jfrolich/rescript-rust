@@ -2288,7 +2288,7 @@ limit: the bound is the smaller tree's node count plus compared literal bytes.
 | | | 8: each branch is exactly one expression statement | the statement `cond(test, a, b)` |  |
 | | | 9: then is exactly `if (c2) t2 else e2`, and `e2` equals else, or `t2` (not empty) equals else | `if_(test && c2, t2, e2)`; `if_(test && !c2, e2, t2)` |  |
 | | | 10: else is exactly `if (c2) t2 else e2`, and then (not empty) equals `t2`, or equals `e2` | `if_(test \|\| c2, then, e2)`; `if_(test \|\| !c2, then, t2)` |  |
-| J-S4 | `normalize` (B:1268) (every statement constructor) | an integer switch on an integer literal; a string switch on a string literal | the matching clause's body, else the default's, as a block | `js4_normalize` |
+| J-S4 | `normalize` (B:1268) (every statement constructor) | an integer switch on an integer literal; a string switch on a string literal | the matching clause's body, else the default's, as a block, without the `break` it ends in | `js4_normalize` |
 | J-S5 | `unnest_block` (B:1565) | a list that is one block statement | its contents, repeatedly | `js5_unnest_block` |
 
 Rules 5 and 6 of J-S3 return a block, and "ends in" in rule 6 looks at the

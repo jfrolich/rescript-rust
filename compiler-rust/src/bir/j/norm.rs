@@ -575,7 +575,11 @@ pub fn js4_normalize(b: &mut Bir, statement: NodeId) -> NodeId {
     let View::SBlock { statements } = b.view(action) else {
         panic!("switch body must be a statement list");
     };
-    let statements = statements.to_vec();
+    let mut statements = statements.to_vec();
+    // The `break` that leaves the switch goes with it.
+    if statements.last().is_some_and(|last| matches!(b.view(*last), View::SBreak { label: None })) {
+        statements.pop();
+    }
     let comment = b.cold(statement).and_then(|c| c.comment);
     p::retain(b, &[statement], &statements);
     let statements = js5_unnest_block(b, statements);

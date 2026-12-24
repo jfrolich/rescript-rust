@@ -263,7 +263,8 @@ impl JsStmt for Rows {
             "an action of a switch that is no block"
         );
         self.steps += 1 + self.len(a, actions) as u64;
-        S(a.switch_from_list(scrutinee.0, actions, header, u16::from(string)))
+        let switch = a.switch_from_list(scrutinee.0, actions, header, u16::from(string));
+        S(super::norm::js4_normalize(a, switch))
     }
     fn try_(&mut self, a: &mut Pools, body: ListId, handler: Option<(VarId, ListId)>, finaliser: Option<ListId>) -> S {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");

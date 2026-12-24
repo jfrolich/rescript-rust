@@ -1264,6 +1264,17 @@ pub mod stmt {
     }
 
     fn normalize(kind: StmtKind, comment: Option<&str>, j: &mut JsArena) -> Stmt {
+        // The body without the `break` that leaves the switch: a clause that
+        // assigns ends in one (`compile_switch_value_clause`), where OCaml says
+        // `should_break` beside the body. A `break` of the source inside a
+        // switch has a label (lam_compile.ml, `Lbreak`).
+        let taken = |body: StmtList, j: &JsArena| {
+            let mut body = j.block_vec(body);
+            if body.last().is_some_and(|last| matches!(j.sk(*last), StmtKind::Break(None))) {
+                body.pop();
+            }
+            body
+        };
         match kind {
             StmtKind::IntSwitch(e, info) if int_of(j, e).is_some() => {
                 let i = int_of(j, e).unwrap();
@@ -1274,7 +1285,7 @@ pub mod stmt {
                     .find_map(|(case, clause)| (*case == i).then_some(clause.body))
                     .or(info.default)
                     .expect("literal int switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             StmtKind::StringSwitch(e, info) if matches!(j.ek(e), ExprKind::Str(_)) => {
@@ -1292,7 +1303,7 @@ pub mod stmt {
                     })
                     .or(info.default)
                     .expect("literal string switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             _ => {
