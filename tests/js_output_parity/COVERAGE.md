@@ -49,6 +49,8 @@ cross-module optimization modes.
   module type of, includes, local modules:
   `control_module_patterns.res`, `module_pack_patterns.res`,
   `module_value_patterns.res`, `module_boundary_patterns/`.
+- Imports of modules with effects, static and dynamic, without a reference left:
+  `required_modules/`.
 - Interface-backed compilation and CMI flow:
   `interface_patterns.res`, `module_boundary_patterns/`.
 - Namespaced projects and project-level output configuration:
