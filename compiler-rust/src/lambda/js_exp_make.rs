@@ -326,6 +326,10 @@ pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> 
     if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
         return E::bool(l == r, j);
     }
+    // js_exp_make.ml:1382.
+    if let (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) = (j.ek(left), j.ek(right)) {
+        return E::bool(true, j);
+    }
     let left = tag_of_truncation(j, left, right);
     // OCaml's `Js_exp_make.int_equal` (= float_equal) constructs a raw
     // `Bin (EqEqEq, e0, e1)` without going through `bin`/`triple_equal`,
@@ -642,17 +646,6 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-pub(crate) fn raw_typeof_comparison(
-    expr: Expr,
-    op: BinOp,
-    type_name: &str,
-    j: &mut JsArena,
-) -> Expr {
-    let typeof_expr = ocaml_typeof_expr(expr, j);
-    let name = E::string(type_name, j);
-    E::bin(op, typeof_expr, name, j)
-}
-
 pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
     if !js_expr_no_side_effects(a, target) {
         return None;
@@ -822,7 +815,8 @@ pub(crate) fn string_switch_iife(
 }
 
 pub(crate) fn is_type_object_expr(expr: Expr, j: &mut JsArena) -> Expr {
-    raw_typeof_comparison(expr, BinOp::EqEqEq, "object", j)
+    let (typeof_, object) = (ocaml_typeof_expr(expr, j), E::string("object", j));
+    E::string_equal(typeof_, object, j)
 }
 
 pub(crate) fn int_bnot(expr: Expr, j: &mut JsArena) -> Expr {

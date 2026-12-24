@@ -1071,7 +1071,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let keys = std::mem::take(&mut self.arena.pools.switch_keys);
             let key = self.switch_key_expression(&keys[index]);
             self.arena.pools.switch_keys = keys;
-            let test = self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, scrutinee, key);
+            let test = self.primitive_literal_comparison(crate::lambda::Comparison::Eq, scrutinee, key, false);
             let yes = plan.runs[0];
             let no = if plan.groups.bodies.len as usize + usize::from(plan.default.is_some()) == 2 {
                 plan.runs[1]

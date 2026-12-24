@@ -973,12 +973,8 @@ impl LambdaCompiler {
                     return JE::bool(true, &mut self.j);
                 }
 
-                // OCaml's `Js_exp_make.int_comp` falls through to
-                // `bin NotEqEq e0 e1` for the non-special Cneq cases — and
-                // OCaml's `bin` has no NotEqEq case, so the construction is
-                // effectively raw. `Expression::bin`'s `fold_strict_comparison`
-                // would fold `3 !== null` to `true` via the nullish-impossible
-                // rule, diverging from OCaml. Use a raw `Bin` here.
+                // js_exp_make.ml:1547 `int_comp` ends in `bin NotEqEq`, which
+                // folds nothing.
                 JE::raw_bin(comparison_to_binop(cmp), left, right, &mut self.j)
             }
             Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {

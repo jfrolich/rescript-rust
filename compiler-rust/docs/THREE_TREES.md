@@ -110,8 +110,8 @@ allocator.
 
   emits `function f(a, b) { return big(big(b, a), big(a, big(b, big(a, b)))); }`.
   Level L has two uses of `g`. The length of the literal and the comparison
-  are folded by the J constructors (rows J-E2 and J-E4 of BACKEND_LOWERING 6,
-  `build::exp::length` and `fold_int_comparison`; level L has no rule for
+  are folded when the JavaScript is built (row J-E2 of BACKEND_LOWERING 6,
+  `build::exp::length`, and `compile_int_comparison`; level L has no rule for
   `Array.length`), rule 1 of J-S3 keeps one branch, the JavaScript count of
   `g` is one, and the pass inlines it. With `if c { g(b) } else { g(a) }` the
   output keeps `let g = ...` and two `return g(...)`. A decision on level L

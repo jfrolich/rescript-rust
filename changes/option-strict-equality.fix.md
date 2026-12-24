@@ -1,0 +1,1 @@
+- Compare the contents of two options in an unsafe equality, `Some(x)` with `Some(y)`, instead of two wrapped objects.

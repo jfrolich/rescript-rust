@@ -495,13 +495,8 @@ pub mod exp {
         if let Some(expr) = rewrite_length_bin_comparison(op, left, right, j) {
             return expr;
         }
-        if let Some(value) = fold_int_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
-        if let Some(value) = fold_strict_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
         match op {
+            BinOp::EqEqEq => triple_equal(left, right, j),
             BinOp::And => js_and(left, right, j),
             BinOp::Or => js_or(left, right, j),
             _ => raw_bin(op, left, right, j),
@@ -654,32 +649,6 @@ pub mod exp {
         }
     }
 
-    fn fold_int_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        let (Some(left_int), Some(right_int)) = (int_of(j, left), int_of(j, right)) else {
-            return None;
-        };
-        // OCaml's Js_exp_make.int_comp compares the left literal via
-        // Ext_int.int32_unsigned_to_int and the right via Int32.to_int.
-        let left_int = (left_int as u32) as i64;
-        let right_int = right_int as i64;
-        Some(match op {
-            BinOp::Lt => left_int < right_int,
-            BinOp::Le => left_int <= right_int,
-            BinOp::Gt => left_int > right_int,
-            BinOp::Ge => left_int >= right_int,
-            _ => return None,
-        })
-    }
-
-    fn fold_strict_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        // OCaml's `Js_exp_make.bin` (js_exp_make.ml:623-631) routes only
-        // `EqEqEq` through `triple_equal`; `NotEqEq` has no symmetric fold.
-        if !matches!(op, BinOp::EqEqEq) {
-            return None;
-        }
-        fold_strict_equality(j, left, right)
-    }
-
     fn rewrite_length_bin_comparison(
         op: BinOp,
         left: Expr,
@@ -699,49 +668,48 @@ pub mod exp {
         }
     }
 
-    pub(crate) fn fold_strict_equality(j: &JsArena, left: Expr, right: Expr) -> Option<bool> {
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) => {
-                return fold_strict_equality(j, l, r);
+    /// js_exp_make.ml:764-783 `triple_equal`. Two options are compared by what
+    /// is in them, also when that decides nothing: `Some(x) === Some(y)` is
+    /// `x === y`, for two wrapped values are two objects. One step per `Some`.
+    fn triple_equal(mut left: Expr, mut right: Expr, j: &mut JsArena) -> Expr {
+        while let (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) = (j.ek(left), j.ek(right)) {
+            (left, right) = (l, r);
+        }
+        let folded = match (j.ek(left), j.ek(right)) {
+            _ if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right)
+                || is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) =>
+            {
+                Some(false)
             }
             (ExprKind::Number(_), ExprKind::Number(_)) => {
-                if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
-                    return Some(l == r);
-                }
+                int_of(j, left).zip(int_of(j, right)).map(|(l, r)| l == r)
             }
-            _ => {}
-        }
-
-        // js_exp_make.ml `string_comp`: literal strings compare by semantic value.
-        if let (Some(l), Some(r)) = (
-            string_literal_semantic(j, left),
-            string_literal_semantic(j, right),
-        ) {
-            return Some(l == r);
-        }
-
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::Null, ExprKind::Null)
-            | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => return Some(true),
-            (ExprKind::Null, ExprKind::Undefined { .. })
-            | (ExprKind::Undefined { .. }, ExprKind::Null) => return Some(false),
-            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(_, _))
-            | (ExprKind::OptionalBlock(_, _), ExprKind::Undefined { .. })
-                if expression_has_no_side_effects(j, left)
-                    && expression_has_no_side_effects(j, right) =>
+            (ExprKind::Null, ExprKind::Null) | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => Some(true),
+            (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null) => Some(false),
+            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(..))
+            | (ExprKind::OptionalBlock(..), ExprKind::Undefined { .. })
+                if expression_has_no_side_effects(j, left) && expression_has_no_side_effects(j, right) =>
             {
-                return Some(false);
+                Some(false)
             }
-            _ => {}
+            _ => None,
+        };
+        match folded {
+            Some(value) => bool(value, j),
+            None => raw_bin(BinOp::EqEqEq, left, right, j),
         }
+    }
 
-        if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right) {
-            return Some(false);
+    /// js_exp_make.ml:1505 `string_equal`: two string literals compare by
+    /// value, which `bin` does not do.
+    pub fn string_equal(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
+        match (string_literal_semantic(j, left), string_literal_semantic(j, right)) {
+            (Some(l), Some(r)) => {
+                let same = l == r;
+                bool(same, j)
+            }
+            _ => bin(BinOp::EqEqEq, left, right, j),
         }
-        if is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) {
-            return Some(false);
-        }
-        None
     }
 
     fn is_nullish_literal(j: &JsArena, expr: Expr) -> bool {
