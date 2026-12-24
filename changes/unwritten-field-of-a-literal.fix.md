@@ -1,0 +1,1 @@
+- Rust compiler: read an optional field that a record literal leaves out, straight from that literal, as `undefined`, and switch on a value of another module without copying it to a variable first, as the OCaml compiler does.
