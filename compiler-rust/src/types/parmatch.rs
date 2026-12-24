@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 
 use crate::ident::Ident;
+use crate::ocaml_float::float_of_string;
 use crate::parse_arena::{LidentIdx, LocIdx};
 use crate::parser::ast::ClosedFlag;
 use crate::types::MutableFlag;
@@ -680,17 +681,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
 
 /// `const_compare x y` (parmatch.ml:222-229).
 pub(crate) fn const_compare(x: &Constant, y: &Constant) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
     match (x, y) {
         (Constant::Float(f1), Constant::Float(f2)) => {
-            let (a, b) = (parse_ocaml_float(f1), parse_ocaml_float(f2));
-            // OCaml's polymorphic `compare` on floats: nan is equal to itself
-            // and smaller than any other float.
-            match (a.is_nan(), b.is_nan()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            match (float_of_string(f1), float_of_string(f2)) {
+                (Some(a), Some(b)) => a.partial_cmp(&b).expect("a float literal is not nan"),
+                // `0b1.5`: OCaml stops with `Failure "float_of_string"`.
+                // Here such a literal is its own value.
+                (a, b) => a.is_some().cmp(&b.is_some()).then_with(|| f1.cmp(f2)),
             }
         }
         (Constant::BigInt(s1, b1), Constant::BigInt(s2, b2)) => {
@@ -755,12 +752,6 @@ pub(crate) fn make_int_range(p: &Pattern, lo: i64, hi: i64) -> Pattern {
         PatternDesc::Tpat_interval(crate::types::typedtree::IntervalBound::from_constant(konst(lo)), crate::types::typedtree::IntervalBound::from_constant(konst(hi)))
     };
     q
-}
-
-/// OCaml `float_of_string` for the float literals kept in the typed tree.
-fn parse_ocaml_float(text: &str) -> f64 {
-    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
-    cleaned.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// `Bigint_utils.compare` (compiler/ml/bigint_utils.ml:77-96).
@@ -1631,7 +1622,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                         .iter()
                         .filter_map(|(q, _)| match self.desc(*q) {
                             Desc::Constant(c) => match c.as_ref() {
-                                Constant::Float(f) => Some(parse_ocaml_float(f)),
+                                Constant::Float(f) => float_of_string(f),
                                 _ => None,
                             },
                             _ => None,

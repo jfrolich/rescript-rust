@@ -1,0 +1,1 @@
+- Design of the new checker's patterns, `switch`, constructors, records, tuples and arrays: the choice of a member, members of other units, optional fields, and the order of every unification that decides a message.

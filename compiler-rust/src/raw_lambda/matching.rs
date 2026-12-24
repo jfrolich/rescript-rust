@@ -34,7 +34,7 @@ use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorDescription, LabelDescription, RecordRepresentation};
-use crate::types::parmatch::{int_range, make_int_range};
+use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
 use crate::types::typedtree::Partial;
@@ -522,56 +522,6 @@ fn bump_raise_count(next_raise_count: &mut i32) -> i32 {
 /// Make a pattern with given desc, type, and env.
 fn make_pat(desc: PatternDesc, ty: TypeExprRef, env: EnvRef) -> Pattern {
     Pattern::new(desc, LocIdx::none(), ty, env)
-}
-
-/// Compare two typed constants.
-/// Equivalent to OCaml's `const_compare`.
-fn const_compare(c1: &Constant, c2: &Constant) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn normalize_bigint_digits(digits: &str) -> &str {
-        let trimmed = digits.trim_start_matches('0');
-        if trimmed.is_empty() { "0" } else { trimmed }
-    }
-
-    fn compare_bigint(positive1: bool, digits1: &str, positive2: bool, digits2: &str) -> Ordering {
-        if positive1 != positive2 {
-            return if positive1 {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-
-        let digits1 = normalize_bigint_digits(digits1);
-        let digits2 = normalize_bigint_digits(digits2);
-        let abs_cmp = digits1
-            .len()
-            .cmp(&digits2.len())
-            .then_with(|| digits1.cmp(digits2));
-        if positive1 {
-            abs_cmp
-        } else {
-            abs_cmp.reverse()
-        }
-    }
-
-    match (c1, c2) {
-        (Constant::Float(f1), Constant::Float(f2)) => {
-            let v1: f64 = f1.parse().unwrap_or(0.0);
-            let v2: f64 = f2.parse().unwrap_or(0.0);
-            v1.partial_cmp(&v2).unwrap_or(Ordering::Equal)
-        }
-        (Constant::BigInt(s1, b1), Constant::BigInt(s2, b2)) => compare_bigint(*s1, b1, *s2, b2),
-        (Constant::String(s1), Constant::String(s2)) => s1.cmp(s2),
-        (Constant::Int(i1), Constant::Int(i2)) => i1.cmp(i2),
-        (Constant::Char(c1), Constant::Char(c2)) => c1.cmp(c2),
-        _ => {
-            // Fall back to debug-based comparison for mixed types.
-            let d1 = format!("{:?}", c1);
-            let d2 = format!("{:?}", c2);
-            d1.cmp(&d2)
-        }
-    }
 }
 
 fn same_constructor(c1: &ConstructorDescription, c2: &ConstructorDescription) -> bool {
@@ -6714,7 +6664,15 @@ fn as_interval_nofail<B: RawLambdaBuilder>(
 type Intervals<'a, B> = (Vec<(i32, i32, usize)>, StoreExp<'a, B>);
 
 /// `as_interval_ranges fail low high l`: `l` maps disjoint ranges
-/// `lo .. hi` to actions.
+/// `lo .. hi` to actions, so the intervals it returns are ascending and
+/// disjoint too, which the dense switches of `switch.rs` index by.
+///
+/// The ranges of a constant column are disjoint because `divide_constant`
+/// gives each its own key: with an interval in the column the keys are the
+/// pieces between consecutive cuts, and without one they are values no two of
+/// which are equal under `const_compare`, which compares an int and a char by
+/// their value. The other caller switches on the length of an array, with one
+/// key per length.
 fn as_interval_ranges<B: RawLambdaBuilder>(
     b: &B,
     fail: Option<RawLambda>,
@@ -6723,6 +6681,7 @@ fn as_interval_ranges<B: RawLambdaBuilder>(
     mut l: Vec<(i32, i32, RawLambda)>,
 ) -> ((i32, i32), Intervals<'_, B>) {
     l.sort_by_key(|&(i, _, _)| i);
+    debug_assert!(l.windows(2).all(|pair| pair[0].1 < pair[1].0), "ranges of a column are disjoint");
     let edges = get_edges(low, high, &l);
     let result = match fail {
         None => as_interval_nofail(b, l),
