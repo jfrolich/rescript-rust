@@ -6544,7 +6544,7 @@ fn record_pattern_unresolved_label_error(
                     .collect::<Vec<_>>(),
                 // `Typecore.report_error`'s `Wrong_name` asks
                 // `get_jsx_component_props` (typecore.ml:4950-4954).
-                jsx_prop_error_info_from_record_parts(&path, labels, attrs),
+                jsx_prop_error_info_from_record_parts(tctx, &path, labels, attrs),
             ),
             _ => (Vec::new(), None),
         };
@@ -10167,30 +10167,38 @@ fn find_arity_suggestion_for_expression(
     find_arity_suggestion_for_function(tctx, env, tctx.arena.get_longident(lid.txt), target_arity)
 }
 
-fn function_argument_type_clash_context(typed_funct_value_path: Option<&Path>) -> ClashSite {
-    if let Some(path) = typed_funct_value_path {
-        if is_comparison_operator_name(path.head_name()) {
-            return ClashSite::ComparisonOperator;
-        }
-
-        if path.head_name() == "++" {
-            return ClashSite::StringConcat;
-        }
-
-        if let Some((for_float, operator)) = math_operator_from_name(path.head_name()) {
-            return ClashSite::MathOperator {
-                for_float,
-                operator,
-                is_constant: None,
-            };
-        }
-
-        if path.name_eq("Primitive_promise.unsafe_await") {
-            return ClashSite::Await;
-        }
+/// `type_clash_context_from_function` (error_message_utils.ml:820): an
+/// operator is recognised by the unqualified name the source wrote, whatever
+/// it is bound to, and an `await` by its syntax. Cost: O(1).
+fn function_argument_type_clash_context(
+    arena: &ParseArena,
+    typed_funct: &Expression,
+    is_await: bool,
+) -> ClashSite {
+    if is_await {
+        return ClashSite::Await;
     }
-
-    ClashSite::FunctionCall
+    let ExpressionDesc::Texp_ident(_, lid, _) = &typed_funct.exp_desc else {
+        return ClashSite::FunctionCall;
+    };
+    let Longident::Lident(name) = arena.get_longident(lid.txt) else {
+        return ClashSite::FunctionCall;
+    };
+    let name = arena.get_string(*name);
+    if is_comparison_operator_name(name) {
+        return ClashSite::ComparisonOperator;
+    }
+    if name == "++" {
+        return ClashSite::StringConcat;
+    }
+    match math_operator_from_name(name) {
+        Some((for_float, operator)) => ClashSite::MathOperator {
+            for_float,
+            operator,
+            is_constant: None,
+        },
+        None => ClashSite::FunctionCall,
+    }
 }
 
 fn math_operator_constant_text(expr: &ParsedExpression) -> Option<StrIdx> {
@@ -10401,6 +10409,8 @@ fn type_application_parts(
     let inferred = Expected::Infer {
         level: ctx.current_level(), site: InferenceSite::ApplicationFunction,
     };
+    let is_await = matches!(&callee, ApplicationCallee::Promise(lid)
+        if matches!(tctx.arena.get_longident(lid.txt), Longident::Ldot(_, name) if tctx.arena.get_string(*name) == "unsafe_await"));
     let typed_funct = match callee {
         ApplicationCallee::Source(funct) => {
             tctx.deprecated_function_call = true;
@@ -10413,10 +10423,6 @@ fn type_application_parts(
         }
     };
     let funct_loc = typed_funct.exp_loc;
-    let typed_funct_value_path = match &typed_funct.exp_desc {
-        ExpressionDesc::Texp_ident(path, _, _) => Some(*path),
-        _ => None,
-    };
 
     // Backport of upstream #8359:
     // Lowered syntax like `dict{...}` and async wrappers becomes a regular
@@ -10435,7 +10441,7 @@ fn type_application_parts(
     let function_arg_context = if transformed_jsx {
         ClashSite::JsxComponent
     } else {
-        function_argument_type_clash_context(typed_funct_value_path.as_ref())
+        function_argument_type_clash_context(tctx.arena, &typed_funct, is_await)
     };
 
     let lowered_ty = crate::types::ctype::instance_in(ctx, env, typed_funct.exp_type);
@@ -15996,12 +16002,23 @@ fn jsx_component_name_from_props_path(path: &Path) -> Option<String> {
     }
 }
 
+/// `get_jsx_component_props` (error_message_utils.ml:904), which asks by name:
+/// `fragmentProps` of a module named as the configured JSX module, or a
+/// `props` that carries the attribute of a component's props.
 fn jsx_prop_error_info_from_record_parts(
+    tctx: &TypeCheckContext<'_>,
     path: &Path,
     labels: &[crate::types::decl::LabelDeclaration],
     attrs: &[crate::types::decl::Attribute],
 ) -> Option<JsxPropErrorInfo> {
-    let jsx_type = if path.last() == "fragmentProps" {
+    let jsx_module = tctx
+        .persistent_env
+        .as_ref()
+        .map_or("React", |env| env.jsx_module());
+    let is_fragment = matches!(path.view(), PathView::Pdot(parent, name, _)
+        if name.as_str() == "fragmentProps"
+            && matches!(parent.view(), PathView::Pident(id) if id.name() == jsx_module));
+    let jsx_type = if is_fragment {
         JsxPropKind::Fragment
     } else if path.last() == "props" && attributes_include_jsx_component_props(attrs) {
         JsxPropKind::CustomComponent
@@ -16029,7 +16046,7 @@ fn jsx_prop_error_info_for_record_ty(
     let crate::types::TypeKind::TypeRecord(labels, _repr) = &decl.type_kind else {
         return None;
     };
-    jsx_prop_error_info_from_record_parts(&path, labels, &decl.type_attributes)
+    jsx_prop_error_info_from_record_parts(tctx, &path, labels, &decl.type_attributes)
 }
 
 fn wrong_record_field_name_error(
@@ -16050,7 +16067,7 @@ fn wrong_record_field_name_error(
         .map(|label| label.ld_id.name().to_string())
         .collect::<Vec<_>>();
     let jsx_component_info =
-        jsx_prop_error_info_from_record_parts(&path, labels, &decl.type_attributes);
+        jsx_prop_error_info_from_record_parts(tctx, &path, labels, &decl.type_attributes);
 
     Some(TypeCoreError::WrongName {
         loc,
