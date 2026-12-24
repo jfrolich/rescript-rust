@@ -277,7 +277,7 @@ fn branch<B: JsStmt>(js: &mut B, a: &mut Pools, value: B::E) -> Option<B::S> {
 /// (`js_ir::build::stmt::exp`): of a sequence with a trivial side, the
 /// other side, again while there is one. Cost: O(1) a side dropped
 /// (`Js::keep_operand`).
-fn strip<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::E {
+pub(super) fn strip<B: JsStmt>(js: &mut B, a: &mut Pools, mut value: B::E) -> B::E {
     while js.kind(a, B::of(&value)) == Kind::Seq {
         let (first, second) = (js.operand(a, B::of(&value), 0), js.operand(a, B::of(&value), 1));
         let keep = if matches!(js.kind(a, first), Kind::Number | Kind::Undefined) {

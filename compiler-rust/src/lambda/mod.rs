@@ -22,6 +22,7 @@
 //! - [`lam_compile_context`] - Compilation context for Lambda to JS IR
 
 pub mod arena;
+mod asked_modules;
 pub mod js_exp_make;
 pub mod js_pass_external_shadow;
 pub mod js_pass_flatten_and_mark_dead;
@@ -945,13 +946,11 @@ impl Lambda {
     /// Create an if-then-else
     pub fn if_(cond: Lambda, then_: Lambda, else_: Lambda) -> Self {
         match cond {
-            Lambda::Lconst(constant) => {
-                if constant.eval_as_bool() {
-                    then_
-                } else {
-                    else_
-                }
-            }
+            Lambda::Lconst(constant) => match constant.eval_as_bool() {
+                Some(true) => then_,
+                Some(false) => else_,
+                None => make_if(Lambda::Lconst(constant), then_, else_),
+            },
             cond => {
                 if is_assertfalse(&else_) {
                     return Lambda::seq(cond, then_);

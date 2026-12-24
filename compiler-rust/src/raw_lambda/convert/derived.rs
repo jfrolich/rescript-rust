@@ -391,7 +391,7 @@ impl<S: Steps> Lowering<'_, S> {
                         (instance, desc.val_type),
                         self.env_ref,
                         PrimitiveArgs {
-                            first: (first, self.env_ref),
+                            first,
                             count: applied.len() as u16,
                         },
                         || {

@@ -5,3 +5,4 @@
 - Rust compiler: count a pure expression that ends the program as a use of what it reads, as the OCaml compiler does; this decides the names in a record rest pattern.
 - Rust compiler: read an element of an array literal as the element itself before the code around it is simplified (`[1, 2][0] + 1` is `2`), and keep the read of a field by an external on a record literal, as the OCaml compiler does.
 - Rust compiler: write `let b = undefined;` where the OCaml compiler does.
+- Rust compiler: print an assignment whose result nothing reads as `r.f = 1;`, not `r.f = 1, undefined;`, where the OCaml compiler does.

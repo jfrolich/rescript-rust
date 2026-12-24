@@ -343,7 +343,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     None => body,
                 };
                 let source_loc = Some(self.arena.function(header).loc)
-                    .filter(|&loc| header.index() < self.source_functions as usize && self.is_located(loc));
+                    .filter(|&loc| self.is_located(loc));
                 let attr = self.arena.function_attributes(header);
                 let header = if attr.one_unit_arg {
                     self.arena.function_header_from(header, VarSpan::default())

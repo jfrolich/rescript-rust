@@ -6279,8 +6279,7 @@ mod tests {
     /// `moregeneral` linked, and that `equal` and `matches` left
     /// nothing. Today's checker is the judge of the answers; it is NOT
     /// the judge of what the memos hold after `equal` and `matches`
-    /// (it takes no snapshot in `equal`; decision 115), so both sides
-    /// forget the memos after those two. A case that differs is read
+    /// (decision 115), so both sides forget the memos after those two. A case that differs is read
     /// against the OCaml arm before either side is followed (decision
     /// 18); a seed where today's checker departs from ctype.ml is pinned
     /// with its cause by the reviewer, not by the builder.
@@ -6299,8 +6298,8 @@ mod tests {
             let seeds: Vec<u64> = differing.iter().map(|(seed, _)| *seed).collect();
             let mut known: Vec<u64> = match at {
                 0 => Vec::new(),
-                1 => [&ROWS_OLD_EQUAL_DIFFERS[..], &ROWS_OLD_NIL_DIFFERS[..]].concat(),
-                _ => [&UNIVARS_OLD_EQUAL_DIFFERS[..], &UNIVARS_OLD_NIL_DIFFERS[..], &UNIVARS_OLD_FREE_UNIVAR_DIFFERS[..]].concat(),
+                1 => ROWS_OLD_NIL_DIFFERS.to_vec(),
+                _ => [&UNIVARS_OLD_NIL_DIFFERS[..], &UNIVARS_OLD_FREE_UNIVAR_DIFFERS[..]].concat(),
             };
             known.sort_unstable();
             let unknown = differing.iter().find(|(seed, _)| !known.contains(seed));
@@ -6308,12 +6307,8 @@ mod tests {
             assert_eq!(coverage.cases + known.len(), programs as usize * 100);
             let lists: &[(&str, &[u64], SeedClass)] = match at {
                 0 => &[],
-                1 => &[
-                    ("ROWS_OLD_EQUAL_DIFFERS", &ROWS_OLD_EQUAL_DIFFERS, SeedClass::Equal),
-                    ("ROWS_OLD_NIL_DIFFERS", &ROWS_OLD_NIL_DIFFERS, SeedClass::Nil),
-                ],
+                1 => &[("ROWS_OLD_NIL_DIFFERS", &ROWS_OLD_NIL_DIFFERS, SeedClass::Nil)],
                 _ => &[
-                    ("UNIVARS_OLD_EQUAL_DIFFERS", &UNIVARS_OLD_EQUAL_DIFFERS, SeedClass::Equal),
                     ("UNIVARS_OLD_NIL_DIFFERS", &UNIVARS_OLD_NIL_DIFFERS, SeedClass::Nil),
                     ("UNIVARS_OLD_FREE_UNIVAR_DIFFERS", &UNIVARS_OLD_FREE_UNIVAR_DIFFERS, SeedClass::FreeUnivar),
                 ],
@@ -6340,25 +6335,6 @@ mod tests {
         }
     }
 
-    /// Seeds of the relation plan with objects and variants on which
-    /// TODAY'S CHECKER differs from OCaml in `equal`: it answers `false`
-    /// for two rows of which the right one was extended by a
-    /// unification (its `row_more` is a variant node). OCaml's
-    /// `eqtype_row` expands `row_more row2`, the FUNCTION, which follows
-    /// the chain to the row variable (compiler/ml/ctype.ml:3323,
-    /// btype.ml `row_more`); types/ctype.rs `equal_rows_without_renaming`
-    /// expands the FIELD `right.row_more`, finds the inner row and
-    /// compares the left row with that row alone. On each of these seeds
-    /// the two sides agree on everything but `equal = false` (old)
-    /// against `equal = true` (new), seen in the tenth skeleton turn.
-    const ROWS_OLD_EQUAL_DIFFERS: [u64; 52] = [
-        1000013, 3000021, 4000062, 9000070, 11000114, 12000122, 14000076, 17000141, 20000083, 20000109,
-        21000071, 22000117, 23000165, 30000145, 30000180, 32000124, 32000163, 33000101, 35000150, 40000189,
-        40000190, 40000200, 41000213, 42000196, 46000232, 49000208, 49000234, 55000260, 58000191, 58000235,
-        58000270, 65000224, 65000236, 68000208, 68000273, 69000302, 72000300, 75000246, 75000308, 76000293,
-        78000236, 78000242, 78000305, 81000299, 82000304, 84000339, 86000341, 90000348, 91000338, 92000279,
-        95000330, 100000301,
-    ];
     /// Seeds on which TODAY'S CHECKER differs from OCaml in the copy of
     /// `moregeneral`: its `subst_identity_copy` keeps a `Tnil` node as
     /// it keeps a variable (types/ctype.rs, the arm `Tvar | Tunivar |
@@ -6367,12 +6343,6 @@ mod tests {
     /// pattern is then one node with a `Tnil` of the subject. The
     /// answers agree; the old form has fewer `nil` nodes of their own.
     const ROWS_OLD_NIL_DIFFERS: [u64; 4] = [32000157, 54000224, 69000217, 84000296];
-    /// As [`ROWS_OLD_EQUAL_DIFFERS`], on the plan with universal
-    /// variables.
-    const UNIVARS_OLD_EQUAL_DIFFERS: [u64; 16] = [
-        2000018, 6000024, 8000033, 9000110, 11000112, 12000074, 14000060, 22000109, 23000147, 23000165,
-        28000123, 33000167, 37000116, 37000194, 48000215, 49000216,
-    ];
     /// As [`ROWS_OLD_NIL_DIFFERS`], on the plan with universal variables.
     const UNIVARS_OLD_NIL_DIFFERS: [u64; 3] = [5000060, 12000099, 14000052];
     /// Seeds on which TODAY'S CHECKER differs from OCaml in
@@ -6389,14 +6359,10 @@ mod tests {
     const UNIVARS_OLD_FREE_UNIVAR_DIFFERS: [u64; 2] = [5000086, 13000118];
 
     /// The way today's checker differs from OCaml on the seeds of one
-    /// of the five lists above, each stated as what today's checker does
+    /// of the lists above, each stated as what today's checker does
     /// differently and nothing more.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SeedClass {
-        /// [`ROWS_OLD_EQUAL_DIFFERS`], [`UNIVARS_OLD_EQUAL_DIFFERS`]:
-        /// today's `equal` answers `false` for a row that a unification
-        /// extended, where OCaml answers `true`.
-        Equal,
         /// [`ROWS_OLD_NIL_DIFFERS`], [`UNIVARS_OLD_NIL_DIFFERS`]: today's
         /// copy inside `moregeneral` keeps a `nil` node where OCaml copies
         /// it, so a `nil` of the subject is the node of a `nil` of the
@@ -6595,33 +6561,6 @@ mod tests {
             )
         };
         match class {
-            SeedClass::Equal => {
-                if !same_rest {
-                    return failed();
-                }
-                let Some(first) = first else {
-                    return refuse("no line differs", None, None);
-                };
-                if o.len() != n.len() {
-                    return refuse("the forms have a different number of lines", o.get(first).copied(), n.get(first).copied());
-                }
-                for at in first..lines {
-                    if o[at] == n[at] {
-                        continue;
-                    }
-                    match (answer_line(o[at]), answer_line(n[at])) {
-                        (Some((left, "equal", false)), Some((right, "equal", true))) if left == right => {}
-                        _ => {
-                            return refuse(
-                                "a line differs that is not `equal = false` (old) against `equal = true` (new)",
-                                Some(o[at]),
-                                Some(n[at]),
-                            );
-                        }
-                    }
-                }
-                Ok(())
-            }
             SeedClass::FreeUnivar => {
                 let Some(first) = first else {
                     return refuse("no line differs", None, None);
@@ -6748,8 +6687,7 @@ mod tests {
 
     /// `fits` takes each class's real pair and refuses a fault the
     /// seed list alone does not see. The pairs are cut from the forms
-    /// both sides print against the prototype of R3i: `Equal` from seed
-    /// 1,000,013 of [`ROWS_OLD_EQUAL_DIFFERS`], `Nil` from seed
+    /// both sides print against the prototype of R3i: `Nil` from seed
     /// 54,000,224 of [`ROWS_OLD_NIL_DIFFERS`], `FreeUnivar` from seed
     /// 5,000,086 of [`UNIVARS_OLD_FREE_UNIVAR_DIFFERS`]; each fault edits
     /// one or two lines of one side.
@@ -6762,31 +6700,6 @@ mod tests {
             changed: 0,
         };
         let pair = |class: SeedClass, old: &str, new: &str| fits(class, &outcome(old), &outcome(new));
-        // Seed 1,000,013.
-        let equal_old = "1: matches = true\n9: moregeneral = false\n10: equal = false\n11: matches = true\n\
-            0 = &0[0]pv<&1[0](&2[0][closed #B?c() | &3[0]'], &4[0](&5[0]rv, &6[0]'))>\n\
-            1 = &7[G]pv<&8[G](&9[G][closed #B?c() | &10[G]'], &11[G](&12[G]rv, &13[G]'))>\n\
-            2 = @0\n";
-        let equal_new = equal_old.replace("10: equal = false", "10: equal = true");
-        assert_eq!(pair(SeedClass::Equal, equal_old, &equal_new), Ok(()));
-        let failing: [(&str, String); 4] = [
-            ("no line differs", equal_old.to_string()),
-            ("a second, non-answer line differs", equal_new.replace("2 = @0", "2 = @7")),
-            ("the answer the other way round", equal_old.replace("10: equal = false", "10: equal = true")),
-            ("an answer of `moregeneral` differs", equal_new.replace("9: moregeneral = false", "9: moregeneral = true")),
-        ];
-        let refused = pair(SeedClass::Equal, equal_old, &failing[0].1).unwrap_err();
-        assert!(refused.contains("no line differs"), "{}: {refused}", failing[0].0);
-        let refused = pair(SeedClass::Equal, equal_old, &failing[1].1).unwrap_err();
-        assert!(refused.contains("old: 2 = @0\n  new: 2 = @7"), "{}: {refused}", failing[1].0);
-        let refused = pair(SeedClass::Equal, &failing[2].1, equal_old).unwrap_err();
-        assert!(refused.contains("old: 10: equal = true\n  new: 10: equal = false"), "{refused}");
-        let refused = pair(SeedClass::Equal, equal_old, &failing[3].1).unwrap_err();
-        assert!(refused.contains("old: 9: moregeneral = false\n  new: 9: moregeneral = true"), "{refused}");
-        // A failure on one side only.
-        let ended = Outcome { failed: Some(9), ..outcome("") };
-        assert!(fits(SeedClass::Equal, &outcome(equal_old), &ended).is_err());
-
         // Seed 54,000,224: the old subject (operand 2) refers to the
         // pattern's `nil` nodes (`@8`, `@12`), the new one has its own.
         let nil_old = "4: equal = true\n6: moregeneral = true\n8: equal = true\n\
@@ -6892,16 +6805,8 @@ mod tests {
     ///   nodes share (200-202) and a later instance links to the node,
     ///   as on the old side (`ctype::record_trace_expansions`,
     ///   types/ctype.rs). The new side expands no trace yet; owed by
-    ///   the design turn after R3s;
-    /// - 4,000,069: `a3` (a nullary abbreviation whose head, through
-    ///   `t0 := k<int>`, is a member) against a function type at a lower
-    ///   level. unify2 expands `a3` first, and `try_expand_head` adds
-    ///   the chain of `a3` to the set of the head (ctype.ml:1271-1276);
-    ///   `update_level` then refuses `a3` itself (587-589): the pair is
-    ///   `a3` and a variable, and `a3` keeps its level, as on the new
-    ///   side. The old side lowers `a3` and reports a node below it.
-    const EXPLAINED_INSTANCES_DIFFER: [u64; 5] =
-        [4_000_069, 8_000_098, 11_000_046, 17_000_064, 20_000_132];
+    ///   the design turn after R3s.
+    const EXPLAINED_INSTANCES_DIFFER: [u64; 4] = [8_000_098, 11_000_046, 17_000_064, 20_000_132];
 
     /// The acceptance test of R3s on generated cases (section 8.11;
     /// decisions 103 and 110): the fixed cases of

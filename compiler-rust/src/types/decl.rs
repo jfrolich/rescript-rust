@@ -685,6 +685,9 @@ pub struct ModuleDeclaration {
     pub md_loc: DeclLoc,
     /// Qualified path for this module when accessed through an opened parent.
     /// E.g., Pdot(Pident "Stdlib") "Console" for Console from opened Stdlib.
+    ///
+    /// A lookup of the module's bare name returns it, so it is renamed and
+    /// prefixed as a module path wherever the declaration is.
     pub md_path: Option<super::path::Path>,
 }
 

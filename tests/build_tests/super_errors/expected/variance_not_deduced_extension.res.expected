@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_not_deduced_extension.res[0m:[2m3:1-30[0m
+
+  1 [2m│[0m type ph<'a>
+  2 [2m│[0m type t<'p> = ..
+  [1;31m3[0m [2m│[0m [1;31mtype t<'p> += E('g): t<ph<'g>>[0m
+  4 [2m│[0m 
+
+  In this definition, a type variable cannot be deduced
+  from the type parameters.
