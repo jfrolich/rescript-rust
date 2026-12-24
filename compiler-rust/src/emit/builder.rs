@@ -337,7 +337,7 @@ pub(crate) struct Builder<'a> {
     /// it has still to read (beside its work stack). Empty between calls
     /// and kept: they allocate only when a statement is deeper or wider
     /// than any before it.
-    path: Vec<u32>,
+    pub(super) path: Vec<u32>,
     depths: Vec<u32>,
     /// The body of each function literal, a list in flight, dense by the
     /// header [`Builder::function`] is given (the lowering's `FuncId`):
@@ -379,7 +379,7 @@ pub(crate) struct Storage {
     omitted: Vec<Omitted>,
     seen: Vec<bool>,
     aliases: Vec<(u32, u32)>,
-    path: Vec<u32>,
+    pub(super) path: Vec<u32>,
     depths: Vec<u32>,
     literals: Vec<List>,
     spare: Vec<usize>,
@@ -881,11 +881,7 @@ impl<'a> Builder<'a> {
     /// makes neither. O(1).
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> J<'a> {
         debug_assert!(left.row.kind != Kind::Spread && right.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
-        let mut flags = bin_flags(op, left.row, right.row);
-        let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
-        if nests(row(0), right.row) || op == BinOp::Minus && is_zero(left.row) {
-            flags |= flag::SEAL;
-        }
+        let row = Self::bin_row(op, left.row, right.row);
         let expr = match op {
             BinOp::And | BinOp::Or => {
                 let operator =
@@ -916,7 +912,16 @@ impl<'a> Builder<'a> {
                 Expression::new_binary_expression(SPAN, left.expr, operator, right.expr, &self.ast)
             }
         };
-        self.attach(expr, row(flags))
+        self.attach(expr, row)
+    }
+
+    /// The row of `left op right` ([`Builder::bin`]). O(1).
+    pub(super) fn bin_row(op: BinOp, left: Row, right: Row) -> Row {
+        let mut row = Row { flags: bin_flags(op, left, right), kind: Kind::Bin, aux: op as u8, payload: 0 };
+        if nests(row, right) || op == BinOp::Minus && is_zero(left) {
+            row.flags |= flag::SEAL;
+        }
+        row
     }
 
     /// `test ? then : otherwise`, as given (J-E7 is a rule). O(1).
