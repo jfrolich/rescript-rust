@@ -39,6 +39,7 @@ fn compile(registry: &mut ModuleRegistry, units: &BTreeMap<String, Unit>, option
                 compile_source_in_process(text, &file, &name, options, registry, false, None)
             }));
             shadow::switch(false);
+            shadow::name_differences(&name);
             let result = compiled.unwrap_or_else(|payload| {
                 // `misc::fatal_error` prints nothing itself.
                 let message = payload.downcast_ref::<crate::misc::FatalError>();

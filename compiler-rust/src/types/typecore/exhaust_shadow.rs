@@ -38,6 +38,15 @@ pub(crate) fn switch(on: bool) {
     ON.set(on);
 }
 
+/// The differences since the last call are those of unit `name`.
+pub(crate) fn name_differences(name: &str) {
+    COUNTS.with_borrow_mut(|counts| {
+        for text in counts.different.iter_mut().rev().take_while(|text| !text.starts_with("in ")) {
+            *text = format!("in {name}, {text}");
+        }
+    });
+}
+
 pub(crate) fn take() -> Counts {
     COUNTS.take()
 }

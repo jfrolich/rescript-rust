@@ -114,6 +114,8 @@ enum How {
     Plain,
     /// With the `bool` payloads an untagged literal covers (2519).
     Overlaps,
+    /// The same, but the last is a counterexample, taken as it is.
+    OverlapsAndValue,
     /// Each `_` and variable has a node, and its variables.
     Variables,
 }
@@ -293,6 +295,11 @@ impl Exhaust {
         self.m.lists.resize(cases.len(), ANY);
         for (slot, case) in cases.iter().enumerate() {
             self.todo.push(Todo { pat: case.pat, slot: slot as u32, variables: NONE });
+            let how = match how {
+                How::OverlapsAndValue if slot + 1 == cases.len() => How::Plain,
+                How::OverlapsAndValue => How::Overlaps,
+                How::Plain | How::Overlaps | How::Variables => how,
+            };
             while let Some(todo) = self.todo.pop() {
                 #[cfg(test)]
                 steps::tick();
@@ -326,6 +333,8 @@ impl Exhaust {
                 self.todo.push(Todo { pat: row.first, slot, variables });
                 return;
             }
+            // The wildcard of a counterexample for an unknown constructor.
+            PatKind::Any if row.flags & EXTENSION != 0 => node.flags = OTHER_EXTENSION,
             PatKind::Any | PatKind::Var if !own => return,
             PatKind::Any | PatKind::Var => {}
             PatKind::Constant => match pats.constants[row.a as usize] {
@@ -480,7 +489,10 @@ impl Exhaust {
             let (text, node) = self.strings[at];
             let text = host.text(text);
             if at == 0 || host.text(self.strings[at - 1].0) != text {
-                m.measures.push(text.encode_utf16().count() as u32);
+                // The text holds a character a byte, and the parser has refused
+                // what is not UTF-8.
+                let length = crate::string_literal::utf16_length(text).expect("valid string literal");
+                m.measures.push(length as u32);
             }
             m.nodes[node as usize].place = m.measures.len() as u32 - 1;
         }
@@ -735,7 +747,7 @@ impl Exhaust {
         if cases.iter().any(|case| case.guard != NONE) {
             let mut all = cases.to_vec();
             all.push(Case { pat: value, guard: NONE, loc: NONE });
-            self.import(host, &all, How::Overlaps);
+            self.import(host, &all, How::OverlapsAndValue);
             let value = self.cases.pop().expect("the value");
             match self.m.matches_value(&self.cases, value) {
                 // `normalize_pat` stops at a dict (661), and
