@@ -10193,7 +10193,9 @@ pub fn compile_preprocessed_structure_in_process_with_signature_hook(
 /// Cost: one context allocation/setup per unit attempt.
 fn fresh_type_context() -> TypeContext {
     crate::ident::Ident::set_current_time(OCAML_NON_PREDEF_STAMP_START);
-    let id_gen = IdGenerator::with_start_stamp(OCAML_NON_PREDEF_STAMP_START);
+    let id_gen = IdGenerator::with_start_stamp(
+        crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START,
+    );
     // Match OCaml's Parmatch.extra_pat which eagerly calls Ident.create "+"
     // at module initialization, consuming stamp 1000 before any compilation.
     let _ = id_gen.next_stamp();

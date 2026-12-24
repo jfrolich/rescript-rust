@@ -3348,12 +3348,14 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     fn module_declaration_for_path_normalization<'e>(
         env: &'e crate::types::env::Env,
         path: &crate::types::Path,
-    ) -> Option<&'e crate::types::decl::ModuleDeclaration> {
+    ) -> Option<std::borrow::Cow<'e, crate::types::decl::ModuleDeclaration>> {
         match path.view() {
             // OCaml Env.find_module resolves Pident through IdTbl.find_same
             // (compiler/ml/env.ml:865-875). Do not let an opened same-name
             // component answer for an already-selected persistent root.
-            crate::types::path::PathView::Pident(id) => env.find_module_same(id).ok(),
+            crate::types::path::PathView::Pident(id) => {
+                env.find_module_same(id).ok().map(std::borrow::Cow::Borrowed)
+            }
             crate::types::path::PathView::Pdot(..) => env.lookup_module(path).ok(),
             crate::types::path::PathView::Papply(..) => None,
         }
