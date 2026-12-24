@@ -5046,6 +5046,8 @@ fn format_bad_variance_report(
     format_compiler_error_report(arena, source, filename, loc, &message)
 }
 
+/// The report of a warning. Its location can be in another file, whose text
+/// is then read, as OCaml does (location.ml:143): an external's declaration.
 fn format_compiler_warning_report(
     arena: &ParseArena,
     source: &str,
@@ -5054,6 +5056,15 @@ fn format_compiler_warning_report(
 ) -> String {
     let start_pos = arena.loc_start(warning.loc);
     let end_pos = arena.loc_end(warning.loc);
+    let loc_file = arena.get_string(start_pos.file_name);
+    let foreign = !matches!(loc_file, "" | "_none_") && loc_file != filename;
+    let foreign_source = foreign.then(|| std::fs::read(loc_file).ok()).flatten();
+    let foreign_source = foreign_source.map(crate::source_text::latin1_bytes_to_string);
+    let (filename, source) = if foreign {
+        (loc_file, foreign_source.as_deref())
+    } else {
+        (filename, Some(source))
+    };
     let mut output = String::new();
     code_frame::mark_color_setup();
 
@@ -5076,12 +5087,15 @@ fn format_compiler_warning_report(
         output.push_str("\n\n");
         // OCaml `Location.print ~message_kind`: `Code_frame.print ~is_warning`
         // is false for a warning configured as an error (location.ml:143-155).
-        output.push_str(&if warning.is_error {
-            code_frame::print(source, start_pos, end_pos)
-        } else {
-            code_frame::print_warning(source, start_pos, end_pos)
-        });
-        output.push('\n');
+        // A file that cannot be read has no frame.
+        if let Some(source) = source {
+            output.push_str(&if warning.is_error {
+                code_frame::print(source, start_pos, end_pos)
+            } else {
+                code_frame::print_warning(source, start_pos, end_pos)
+            });
+            output.push('\n');
+        }
     }
 
     let indent_after_blank = !matches!(
