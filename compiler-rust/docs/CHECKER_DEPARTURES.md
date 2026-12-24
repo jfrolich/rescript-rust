@@ -29897,10 +29897,13 @@ errors of today's checker, which refuses what OCaml accepts.
 ## H — signs of parameters
 
 Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
-the programs are in `src/tc/r5a7_tests.rs`. In both, the new checker answers as
-OCaml does and today's does not.
+the programs are in `src/tc/r5a7_tests.rs`. The new checker answered both as
+OCaml does. Today's now does too: `check_variance_decl` in types/ctype.rs is
+the `check` part of `compute_variance_type`, for GADT results and extensions
+as well (typedecl.ml:1184-1240, 1286-1317).
 
-- **H-1, open.** Accepted by today's checker:
+- **H-1, corrected.** Was accepted by today's checker
+  (`super_errors/fixtures/variance_two_parameters_one_variable.res`):
 
   ```rescript
   type a<+'p, -'q> = {x: ('p as 'q)}
@@ -29909,7 +29912,8 @@ OCaml does and today's does not.
   OCaml refuses it: "In this definition, expected parameter variances are not
   satisfied. The 2nd type parameter was expected to be contravariant, but it is
   injective covariant."
-- **H-2, open.** Refused by today's checker for its sign:
+- **H-2, corrected.** Was refused by today's checker for its sign
+  (`super_errors/fixtures/variance_hash_name_accepted.res`):
 
   ```rescript
   type \"#foo"<+'p> = 'p => int
@@ -29947,3 +29951,131 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 `cyclic_constraint_dropped_structured.res`,
 `constraint_clash_is_not_a_cycle.res`, and the accepted
 `cyclic_constraint_names_its_user_accepted.res`.
+
+## J — refusals that depend on unused bindings
+
+- **J-1, kept.** OCaml numbers the identifiers of every unit from the same
+  start and tells two of them apart by the number. A name in the interface of
+  another unit may have the number of an unrelated identifier of this one, and
+  OCaml then substitutes the wrong module: it reports a value, type or module
+  as missing, or two equal signatures as different. The identifiers of the
+  unit being compiled have a range of their own here
+  (`ident::UNIT_STAMP_OFFSET`), so the two cannot meet, and the program is
+  accepted.
+
+  The rule: a refusal that disappears when an unused binding is added in front
+  is no answer about the program. A unit accepted here and refused by OCaml
+  counts as this departure only if a variant of its project, with one to five
+  unused `let`s in front of one unit, is accepted by OCaml and every unit of
+  the variant prints what ours prints for the original. A dependent of such a
+  unit is judged by the same test on its whole project. Anything else accepted
+  here and refused by OCaml is an error of ours.
+
+  Found by comparing generated projects: 21 of 10,520 units, from 7 roots, each
+  settled by one `let`. The smallest found has three files. OCaml refuses
+  `U0`, and accepts it with a fifth unused `let` in front:
+
+  ```rescript
+  // A.res
+  let v = "A"
+  type t = K1(int)
+  let k = K1(1)
+  module Al = {
+    type t = K2(int)
+    module W = {
+      type t = K3(int)
+      module Other = {
+        type t = K4(int)
+        module W = {
+          let v = "A.Al.W.Other.W"
+          type t = K5(int)
+          let k = K5(5)
+        }
+        module Sub = W
+      }
+      module Al = {
+        type t = K6(int)
+        module Al = {
+          type t = K7(int)
+          module Other = Other
+          module F8 = (P: {let p: string}) => {
+            let v = P.p ++ Other.W.v
+            let k = Other.W.k
+            module In = Other.W
+          }
+          module X = F8({let p = "A.Al.W.Al.Al.X "})
+          module Deep = Other.W
+          module Al = Other
+        }
+        module W = {
+          let v = "A.Al.W.Al.W"
+          type t = K9(int)
+          let k = K9(9)
+          module Al = Al.Al
+          module Other = Al.Sub
+        }
+        module Sub = W.Al.Sub
+        module Other = {
+          include W.Al.W
+          module Deep = Al.Deep
+        }
+      }
+    }
+    module X = {
+      type t = K10(int)
+      module Sub = W.Al.W
+    }
+    module Sub = W.Al.Al.Al.W
+  }
+  module Other = Al.W.Al.Sub
+  module Sub = Al.W.Al.W
+  module W = {
+    let v = "A.W"
+    type t = K11(int)
+    let k = K11(11)
+    module Sub = Al.W.Al
+  }
+  module Deep = {
+    include W.Sub.Al.Other.W
+    module Other = W.Sub.W.Al.W
+  }
+  ```
+
+  ```rescript
+  // B.res
+  let v = "B"
+  type t = K12(int)
+  let k = K12(12)
+  module F13 = (P: {let p: string}) => {
+    let v = P.p ++ A.Deep.v
+    let k = A.Deep.k
+    module In = A.Deep
+  }
+  module Deep = F13({let p = "B.Deep "})
+  module F14 = (P: {let p: string}) => {
+    let v = P.p ++ A.Sub.Al.W.v
+    let k = A.Sub.Al.W.k
+    module In = A.Sub.Al.W
+  }
+  module Al = F14({let p = "B.Al "})
+  module F15 = (P: {let p: string}) => {
+    let v = P.p ++ A.W.Sub.W.Other.v
+    let k = A.W.Sub.W.Other.k
+    module In = A.W.Sub.W.Other
+  }
+  module Sub = F15({let p = "B.Sub "})
+  module Other = A.Al.W.Other.Sub
+  module X = A.W.Sub.Al.Other
+  ```
+
+  ```rescript
+  // U0.res
+  let u = 0
+  let u = 0
+  let u = 0
+  let u = 0
+  module Al: module type of B.X.Sub = B.X.Sub
+  module Deep: module type of A.Al.X.Sub.Other = A.Al.X.Sub.Other
+  ```
+
+  No fixture: the harnesses record OCaml's answer, which is the refusal.

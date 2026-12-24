@@ -6451,6 +6451,10 @@ fn push_top_level_effect_nop_ref(a: &LamArena, lam: Lam, groups: &mut Vec<TopLev
     }
 }
 
+/// The groups of a program in final order. A bound value is not entered:
+/// `lam_compile_main::handle_exports` has flattened those of the program, and
+/// OCaml does not flatten that of an export, whose effect is therefore the
+/// export's (lam_coercion.ml:122-157). One step per group.
 fn collect_top_level_effect_group_refs(
     a: &LamArena,
     lam: Lam,
@@ -6463,12 +6467,11 @@ fn collect_top_level_effect_group_refs(
             value,
             body,
         } => {
-            let result = collect_top_level_effect_group_refs(a, value, groups);
             groups.push(top_level_effect_group_single_ref(
                 a,
                 kind,
                 a.ident(id),
-                result,
+                value,
             ));
             collect_top_level_effect_group_refs(a, body, groups)
         }

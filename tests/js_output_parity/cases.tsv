@@ -104,3 +104,5 @@ tests/js_output_parity/fixtures/dead_declarations_in_tests.res
 tests/js_output_parity/fixtures/relative_external_exports.res	
 tests/js_output_parity/fixtures/required_modules	
 tests/js_output_parity/fixtures/imports_of_unread_elements.res
+tests/js_output_parity/fixtures/abbreviated_external_types.res	
+tests/js_output_parity/fixtures/external_of_unit_in_an_interface	

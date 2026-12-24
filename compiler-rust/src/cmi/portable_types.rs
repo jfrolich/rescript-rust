@@ -1204,10 +1204,19 @@ fn serialize_pers_struct_inner(
 
 /// Apply the publication's deterministic store-binder mapping before
 /// either shared nodes or bytes are produced. Graph indices are untouched.
+///
+/// A stamp of the unit being compiled leaves that unit's range
+/// ([`crate::ident::UNIT_STAMP_OFFSET`]).
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    if id.stamp() >= crate::ident::STORE_STAMP_BASE
-        && let Some(stamp) = stamps(id.stamp())
-    {
+    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET};
+    let mut stamp = id.stamp();
+    if stamp >= STORE_STAMP_BASE {
+        stamp = stamps(stamp).unwrap_or(stamp);
+    }
+    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
+        stamp -= UNIT_STAMP_OFFSET;
+    }
+    if stamp != id.stamp() {
         *id = id.with_stamp(stamp);
     }
 }
@@ -1973,6 +1982,25 @@ pub enum SignaturePublicationMode {
     /// No dependent in this build; storage may run as soon as lowering finishes.
     /// Hashing and storage retain a graph without installing it in the pool.
     OnDemand,
+}
+
+/// Fail if the signature a compile publishes names an item nothing around
+/// the name binds (`published_names`). One serialization and one walk, in
+/// debug builds.
+#[cfg(debug_assertions)]
+pub(super) fn assert_published_names_bound(
+    ps: &PersStruct,
+    ctx: &TypeContext,
+    arena: Option<&crate::parse_arena::ParseArena>,
+) {
+    let (sig, graph, _) =
+        serialize_signature(&ps.ps_sig, ctx, arena, &mut PortableFileNames::default());
+    let unbound = super::published_names::unbound_paths(&sig, &graph);
+    assert!(
+        unbound.is_empty(),
+        "{} publishes names no item of it binds: {unbound:?}",
+        ps.ps_name
+    );
 }
 
 /// Publish directly from the checker. The portable oracle is check-only;

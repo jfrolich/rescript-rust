@@ -1,0 +1,2 @@
+- Rust compiler: look through a type abbreviation declared in the same submodule, or in a functor argument, when an operator or an external is compiled. `x + y` on `type s = string` gave a number, and an external of `type h = unit` exported through a signature read a global.
+- Rust compiler: name the export with a side effect in the `Not a pure module` comment when it is an external.
