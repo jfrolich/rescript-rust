@@ -54,3 +54,35 @@ let ofBigintConstants = (value: bigintConstants) =>
 external choice: (@int [#a | @as(0x10) #b | #c | @as(1_000) #d | #e], int) => int = "choice"
 let external_ = x => (constant(x), labels(~b=x), choice(#b, x), choice(#c, x), choice(#e, x))
 let choose = (key, x) => choice(key, x)
+
+// More than 32 bits: printed as an int32.
+@val
+external wide: (
+  @as(0xffffffff) _,
+  @as(2147483648) _,
+  @as(4294967296) _,
+  @as(0x7fffffffffffffff) _,
+  int,
+) => int = "wide"
+@obj
+external wideLabels: (
+  ~a: @as(0xffffffff) _,
+  ~b: @as(2147483648) _,
+  ~c: @as(4294967296) _,
+  ~d: int,
+) => {..} = ""
+@val
+external wideChoice: (
+  @int [#a | @as(0xffffffff) #b | #c | @as(2147483648) #d | #e | @as(4294967296) #f | #g],
+  int,
+) => int = "wideChoice"
+let wide_ = x => (wide(x), wideLabels(~d=x))
+let wideChoices = x => (
+  wideChoice(#b, x),
+  wideChoice(#c, x),
+  wideChoice(#d, x),
+  wideChoice(#e, x),
+  wideChoice(#f, x),
+  wideChoice(#g, x),
+)
+let chooseWide = (key, x) => wideChoice(key, x)
