@@ -97,11 +97,15 @@ impl Extras {
                     slots,
                     edges,
                     binders,
+                    univars: poly_univars,
                     delayed,
                     fields: poly_fields,
                     types,
                     call: _,
-                    depth,
+                    entered,
+                    asked,
+                    free_at,
+                    free_trail,
                 },
         } = self;
         descriptors.clear();
@@ -122,10 +126,14 @@ impl Extras {
         slots.clear();
         edges.clear();
         binders.clear();
+        poly_univars.clear();
         delayed.clear();
         poly_fields.clear();
         types.clear();
-        *depth = 0;
+        entered.clear();
+        *asked = 0;
+        free_at.clear();
+        free_trail.clear();
     }
 }
 
@@ -467,14 +475,30 @@ pub fn ref_node(level: u32, holders: u32) -> Node {
     }
 }
 
-/// One row a node of the graph, for the walk of
+/// [`PolySlot::stamp`]: the node is below the root; for a universal
+/// variable, no polymorphic type below the root binds it.
+const MET: u32 = 0;
+/// [`PolySlot::stamp`]: a universal variable one binder binds.
+const BOUND: u32 = 1;
+/// [`PolySlot::stamp`]: a universal variable several binders bind.
+const SHARED: u32 = 2;
+/// [`PolySlot::stamp`]: a universal variable is free below the node
+/// (`not (Type_set.is_empty (free ty))`, compiler/ml/ctype.ml:693-713).
+const HOLDER: u32 = 3;
+
+/// Bit 31 of [`PolyEdge::parent`]: the parent is a polymorphic type and
+/// the child one of the variables it binds.
+const BINDS: u32 = 1 << 31;
+
+/// One row a node of the graph, for the walks of
+/// [`Checker::instance_partial`] and of
 /// [`Checker::instance_poly`] (R3q; CHECKER_REWRITE 8.10): 16 bytes. The
 /// table is [`PolyCopy::slots`], indexed by the node's handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PolySlot {
-    /// `2 * call` when `Checker::mark_holders` of the call met the
-    /// node, `2 * call + 1` when a universal variable is free below it;
+    /// `4 * call` plus one of `MET`, `BOUND`, `SHARED` and
+    /// `HOLDER` when `Checker::mark_holders` of the call met the node;
     /// anything else is a row of an earlier call.
     pub stamp: u32,
     /// The first [`PolyEdge`] of its parents, or `NONE`. Read only while
@@ -484,13 +508,15 @@ pub struct PolySlot {
     /// a universal variable while a binder on the way binds it; `NONE`
     /// otherwise, and always between two calls.
     pub copy: Ty,
-    /// [`PolyCopy::depth`] when `copy` was set.
+    /// How many binders were entered ([`PolyCopy::entered`]) when `copy`
+    /// was set.
     pub depth: u32,
 }
 
 /// One edge of the inverse graph of `Checker::mark_holders`
-/// (`inv_parents`, compiler/ml/ctype.ml:678-681): 8 bytes. `next` is the
-/// next edge of the same child or `NONE`.
+/// (`inv_parents`, compiler/ml/ctype.ml:678-681): 8 bytes. `parent` has
+/// `BINDS` on the edge of a bound variable; `next` is the next edge of
+/// the same child or `NONE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PolyEdge {
@@ -498,8 +524,28 @@ pub struct PolyEdge {
     pub next: u32,
 }
 
-/// The tables and pools of [`Checker::instance_poly`], kept between
-/// calls for their capacity and empty for a unit that never calls it.
+/// What `copy_row` is told besides the source and the copy of a child
+/// ([`Checker::copy_flat_row`]). Built once a row and passed by reference.
+pub(super) struct FlatRow {
+    /// The row the copy takes its `closed`, `fixed` and name from: the last
+    /// one of the chain, as the caller changed it.
+    pub last: VariantRow,
+    /// The descriptor of the node that has it: the arguments of the name.
+    pub last_node: Node,
+    /// The `more` of the copy.
+    pub more: Ty,
+    /// The level of the source's row variable when the copy shares its
+    /// references (`keep`), `NONE` otherwise.
+    pub kept: u32,
+    /// `copy_row`'s own `fixed`.
+    pub fixed: bool,
+    /// Leave out the fields that read `Reither`.
+    pub drop_either: bool,
+}
+
+/// The tables and pools of [`Checker::instance_poly`] and of the question
+/// `Checker::holds_univar`, kept between calls for their capacity and
+/// empty for a unit that has no universal variable.
 #[derive(Default)]
 pub struct PolyCopy {
     /// One row a node of the graph.
@@ -509,6 +555,8 @@ pub struct PolyCopy {
     /// The polymorphic types with bound variables below the body, in
     /// the order the first walk met them.
     pub binders: Vec<Ty>,
+    /// The universal variables below the body, in the same order.
+    pub univars: Vec<Ty>,
     /// `delayed_copy` (compiler/ml/ctype.ml:1027-1028): a stub and the generic
     /// node, without a universal variable, whose copy it becomes a link
     /// to.
@@ -517,11 +565,53 @@ pub struct PolyCopy {
     pub fields: Vec<Ty>,
     /// The types of one `Reither` field while a row is copied.
     pub types: Vec<Ty>,
-    /// The number of the call; a stamp is `2 * call` or `2 * call + 1`.
+    /// The number of the call; a stamp is `4 * call` and two bits.
     pub call: u32,
-    /// How many binders are entered on the way (`List.length bound`,
-    /// counted in binders and not in variables).
-    pub depth: u32,
+    /// The binders entered on the way, outermost first (`bound`, counted in
+    /// binders and not in variables).
+    pub entered: Vec<EnteredBinder>,
+    /// How many of them, from the outermost, `free_at` tells of.
+    pub asked: u32,
+    /// For a node, by its handle: the place in `entered`, from 1, of the
+    /// innermost of the first `asked` binders with a variable free in the
+    /// node; 0 for none, and always between two calls. Empty until
+    /// `Checker::sep_conflicts` is asked once.
+    pub free_at: Vec<u32>,
+    /// What `free_at` held: the node and the place, oldest first.
+    pub free_trail: Vec<[u32; 2]>,
+}
+
+/// One entered binder of [`PolyCopy::entered`]: 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct EnteredBinder {
+    pub binder: Ty,
+    /// The length of [`PolyCopy::free_trail`] when `free_at` was told of
+    /// it; read for the first [`PolyCopy::asked`] only.
+    pub trail: u32,
+}
+
+impl PolyCopy {
+    /// O(1): how many binders are entered on the way.
+    #[inline]
+    fn depth(&self) -> u32 {
+        self.entered.len() as u32
+    }
+
+    /// The innermost binder is left. O(1), and one step for each node
+    /// `free_at` was told of for it.
+    fn leave_binder(&mut self) {
+        let left = self.entered.pop().expect("an entered binder");
+        if self.asked > self.depth() {
+            self.asked = self.depth();
+            while self.free_trail.len() > left.trail as usize {
+                #[cfg(test)]
+                super::steps::tick();
+                let [node, place] = self.free_trail.pop().expect("a longer trail");
+                self.free_at[node as usize] = place;
+            }
+        }
+    }
 }
 
 /// What a field is after its reference is followed (`row_field_repr`,
@@ -1191,9 +1281,17 @@ impl Checker {
     /// (R3e)
     pub fn dup_cell(&mut self, field: Ty, node: Node, first: u32) {
         let rest = self.g.lists[node.b as usize + 1];
-        if !self.ends_in_session(rest, first) {
-            return;
+        let session = self.mark_generation;
+        if self.row_ends(rest, session, |at, node| node.tag() == VAR && at.0 >= first) {
+            self.own_cell(field, node, first);
         }
+    }
+
+    /// `dup_mutability` (compiler/ml/btype.ml:462-472) for a field whose
+    /// row ends in a generic variable: the second half of
+    /// [`Checker::dup_cell`], whose text describes it. O(1) and the links
+    /// of the cell's class.
+    pub(super) fn own_cell(&mut self, field: Ty, node: Node, first: u32) {
         let ExtraDescriptor::Field { name, mutability } = self.extras.descriptors[node.a as usize]
         else {
             unreachable!("a field node");
@@ -1219,17 +1317,18 @@ impl Checker {
         self.g.nodes[field.0 as usize] = Node { a, ..node };
     }
 
-    /// `row_terminator_generic rest` (compiler/ml/btype.ml:478-506) for a
-    /// copy session whose nodes start at `first`: whether the row from
-    /// `rest` ends in a variable the session made. The two latest mark
-    /// generations are the session's (`link_memorized` takes them): the
-    /// newest marks a field node of a row that does, the one before a field
+    /// `row_terminator_generic rest` (compiler/ml/btype.ml:478-506):
+    /// whether the row from `rest` ends in a node `ends` accepts. A pass
+    /// over the nodes a session made asks for a variable of the session; a
+    /// walk over the source asks for a generic variable. `yes` is the newer
+    /// of the two mark generations [`Checker::begin_cell_session`] took: it
+    /// marks a field node of a row that does, the one before it a field
     /// node of a row that does not. A first walk stops at the first marked
     /// node or at the end, a second marks the field nodes the first passed.
     /// One step per node passed or marked, so at most two per field node
     /// over the whole session; links are followed without compression.
-    fn ends_in_session(&mut self, rest: Ty, first: u32) -> bool {
-        let (yes, no) = (self.mark_generation, self.mark_generation - 1);
+    pub(super) fn row_ends(&mut self, rest: Ty, yes: u32, ends: impl Fn(Ty, Node) -> bool) -> bool {
+        let no = yes - 1;
         let mut at = rest;
         let answer = loop {
             at = cell_repr(&self.g, at);
@@ -1242,7 +1341,7 @@ impl Checker {
             let node = self.g.nodes[at.0 as usize];
             match self.field_descriptor(node) {
                 ExtraDescriptor::Field { .. } => at = self.g.lists[node.b as usize + 1],
-                _ => break node.tag() == VAR && at.0 >= first,
+                _ => break ends(at, node),
             }
         };
         let generation = if answer { yes } else { no };
@@ -1263,7 +1362,8 @@ impl Checker {
     }
 
     /// O(1) amortized: two consecutive fresh mark generations for a copy
-    /// session ([`Checker::ends_in_session`] reads them as the two latest).
+    /// session ([`Checker::row_ends`] reads them, the newer one being
+    /// `mark_generation` when this returns).
     pub(super) fn begin_cell_session(&mut self) {
         let older = self.fresh_marks();
         if self.fresh_marks() != older + 1 {
@@ -2837,8 +2937,11 @@ impl Checker {
         // row_fixed = true}` (PR#6163, ctype.ml:826-830): a row over a
         // constructor is copied as a fixed one.
         fixed |= self.g.nodes[more.0 as usize].tag() == CONSTR;
-        // `let keep = more.level <> generic_level` (ctype.ml:813).
-        let keep = more.0 < first;
+        // `let keep = more.level <> generic_level` (ctype.ml:813). A copy
+        // shares a generic row variable in `Checker::duplicate_type` alone,
+        // where it is a universal one (`copy_row .. (not dup)`,
+        // subst.ml:213).
+        let keep = more.0 < first && self.g.nodes[more.0 as usize].level != GENERIC;
         let source = self.g.work[(copy.0 - first) as usize];
         if published >= self.g.nodes[source.0 as usize].arity() {
             if keep {
@@ -4561,7 +4664,7 @@ impl Checker {
             debug_assert_eq!(self.scopes.len(), scopes);
         }
         if !self.compatible.keys.is_empty() {
-            self.compatible.keys.clear();
+            self.compatible.empty();
         }
         result
     }
@@ -4967,14 +5070,14 @@ impl Checker {
 
     /// Start a call: [`PolyCopy::slots`] grown to the graph (new rows
     /// have no stamp and no copy), a new [`PolyCopy::call`], the pools
-    /// and the depth emptied. When the call counter would overflow the
-    /// stamps (`2 * call + 1`), every stamp is cleared once. O(1)
+    /// emptied. When the call counter would overflow the
+    /// stamps (`4 * call + 3`), every stamp is cleared once. O(1)
     /// amortized.
-    fn poly_begin(&mut self) {
+    pub(super) fn poly_begin(&mut self) {
         let poly = &mut self.extras.poly;
         let empty = PolySlot { stamp: 0, parents: NONE, copy: Ty(NONE), depth: 0 };
         poly.slots.resize(self.g.nodes.len(), empty);
-        if poly.call >= u32::MAX / 2 - 1 {
+        if poly.call >= u32::MAX / 4 - 1 {
             for slot in &mut poly.slots {
                 slot.stamp = 0;
             }
@@ -4983,8 +5086,9 @@ impl Checker {
         poly.call += 1;
         poly.edges.clear();
         poly.binders.clear();
+        poly.univars.clear();
         debug_assert!(poly.delayed.is_empty() && poly.fields.is_empty());
-        poly.depth = 0;
+        debug_assert!(poly.entered.is_empty() && poly.free_trail.is_empty());
     }
 
     /// Parts 1 and 2 of [`Checker::instance_poly`] for the `Poly` node
@@ -4994,7 +5098,7 @@ impl Checker {
         let node = self.g.nodes[poly.0 as usize];
         debug_assert_eq!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Poly);
         let body = self.g.lists[node.b as usize];
-        self.mark_holders(node, body);
+        self.mark_holders(body);
         for index in 1..node.arity() {
             let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
             let ExtraDescriptor::Univar(name) = self.extras.descriptors[self.g.nodes[univar.0 as usize].a as usize]
@@ -5015,104 +5119,189 @@ impl Checker {
         instance
     }
 
-    /// `compute_univars sch` (compiler/ml/ctype.ml:693-713), as far as
-    /// [`Checker::copy_sep`] reads it: for every node below `body`,
-    /// whether a universal variable is FREE below it (one that is not
-    /// bound by a polymorphic type on the way from the node to it:
-    /// `| Tpoly (_ty, tl) when List.memq univ (List.map repr tl) -> ()`,
-    /// 699). `poly` is the descriptor of the node whose body `body` is.
-    /// The answer is [`PolySlot::stamp`] `== 2 * call + 1`.
+    /// `compute_univars sch` (compiler/ml/ctype.ml:693-713), as far as its
+    /// two readers ask it: for every node below `root`, whether a
+    /// universal variable is FREE below it, one that no polymorphic type
+    /// on some way from the node to it binds (`| Tpoly (_ty, tl) when
+    /// List.memq univ (List.map repr tl) -> ()`, 699). The answer is
+    /// [`Checker::holds_univar`]. After [`Checker::poly_begin`].
     ///
     /// Two steps, as OCaml's:
-    /// - *the inverse graph* (`inv_type`, 680-691): a walk from `body` on
-    ///   `g.work` that meets each representative once (its stamp becomes
-    ///   `2 * call`) and pushes one [`PolyEdge`] for each child slot of
-    ///   each node (`Checker::child`: every slot of an extended node, the
-    ///   bound variables of a polymorphic type included). A polymorphic
-    ///   type with bound variables is pushed on [`PolyCopy::binders`].
-    /// - *the propagation* (`add_univar`, 696-707), one CLASS at a time:
-    ///   first the bound variables of `poly` (no binder below `body`
-    ///   stops them), then those of each binder met, in the order met.
-    ///   For one class, one new generation of `marks`: from each of its
-    ///   variables that the first step met, up the edges, never through
-    ///   the class's own binder, each node once; every node reached, the
-    ///   variable included, gets the stamp `2 * call + 1`. A node that
-    ///   another class marked is NOT a place to stop: a variable of an
-    ///   outer binder is free further up than one of an inner binder.
+    /// - *the inverse graph* (`inv_type`, 680-691): a walk from `root` on
+    ///   `g.work`, above the length it finds, that meets each
+    ///   representative once ([`MET`]) and pushes one [`PolyEdge`] for each
+    ///   child slot of each node (`Checker::child`: every slot of an
+    ///   extended node, the bound variables of a polymorphic type
+    ///   included, whose edge has [`BINDS`]). The universal variables and
+    ///   the polymorphic types with bound variables are listed.
+    /// - *the propagation* (`add_univar`, 696-707), from each universal
+    ///   variable up the edges and never into a polymorphic type that
+    ///   binds IT. Variables with the same binders make one class, whose
+    ///   nodes are visited once, with one generation of `marks` in which
+    ///   the binders are marked before the climb: the variables nothing
+    ///   below `root` binds (a binder outside, or none); per binder, those
+    ///   it alone binds; and each variable several binders bind, alone. A
+    ///   node another class marked is NOT a place to stop: a variable of
+    ///   an outer binder is free further up than one of an inner binder,
+    ///   which is why "reaches a universal variable" is not the answer.
     ///
     /// Cost: one step a node and one edge (8 bytes) a child slot for the
-    /// first step; for the second, one step a node for each class that
-    /// has a variable free below it: linear for a body without a
-    /// polymorphic type inside, at most nodes times the depth of nested
-    /// binders otherwise (OCaml keeps a set of variables a node: the same
-    /// bound with a set operation a step).
-    fn mark_holders(&mut self, poly: Node, body: Ty) {
-        let seen = 2 * self.extras.poly.call;
-        let holder = seen + 1;
-        self.g.work.clear();
-        let body = self.g.repr(body);
-        let slot = &mut self.extras.poly.slots[body.0 as usize];
-        (slot.stamp, slot.parents) = (seen, NONE);
-        self.g.work.push(body);
-        while let Some(t) = self.g.work.pop() {
+    /// first step; for the second, one step a node for each class that has
+    /// a variable free below it: linear for a type without a polymorphic
+    /// type inside and for binders inside each other whose bodies name
+    /// their own variables, at most nodes times classes otherwise (OCaml
+    /// keeps a set of variables a node: the same bound with a set operation
+    /// a step).
+    pub(super) fn mark_holders(&mut self, root: Ty) {
+        let call = 4 * self.extras.poly.call;
+        let base = self.g.work.len();
+        let root = self.g.repr(root);
+        let slot = &mut self.extras.poly.slots[root.0 as usize];
+        (slot.stamp, slot.parents) = (call + MET, NONE);
+        self.g.work.push(root);
+        while self.g.work.len() > base {
+            let t = self.g.work.pop().expect("an entry above the base");
             #[cfg(test)]
             super::steps::tick();
             let node = self.g.nodes[t.0 as usize];
-            if node.head & EXTENDED != 0
-                && node.arity() > 1
-                && self.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly
-            {
-                self.extras.poly.binders.push(t);
+            let mut binds = 0;
+            if node.head & EXTENDED != 0 {
+                match self.extras.descriptors[node.a as usize] {
+                    ExtraDescriptor::Poly if node.arity() > 1 => {
+                        self.extras.poly.binders.push(t);
+                        binds = BINDS;
+                    }
+                    ExtraDescriptor::Univar(_) => self.extras.poly.univars.push(t),
+                    _ => {}
+                }
             }
             let mut index = 0;
             while let Some(child) = self.child(node, index) {
-                index += 1;
                 let child = self.g.repr(child);
                 let poly = &mut self.extras.poly;
                 let slot = &mut poly.slots[child.0 as usize];
-                if slot.stamp != seen {
-                    (slot.stamp, slot.parents) = (seen, NONE);
+                if slot.stamp != call + MET {
+                    (slot.stamp, slot.parents) = (call + MET, NONE);
                     self.g.work.push(child);
                 }
-                poly.edges.push(PolyEdge { parent: t, next: slot.parents });
+                // Slot 0 of a polymorphic type is its body.
+                let parent = Ty(t.0 | if index == 0 { 0 } else { binds });
+                poly.edges.push(PolyEdge { parent, next: slot.parents });
                 slot.parents = poly.edges.len() as u32 - 1;
+                index += 1;
             }
         }
-        for class in 0..=self.extras.poly.binders.len() {
-            let (binder, vars) = match class {
-                0 => (Ty(NONE), poly),
-                _ => {
-                    let binder = self.extras.poly.binders[class - 1];
-                    (binder, self.g.nodes[binder.0 as usize])
-                }
-            };
-            let generation = self.fresh_marks();
-            for index in 1..vars.arity() {
-                let univar = self.g.repr(self.g.lists[(vars.b + index) as usize]);
-                let slot = &mut self.extras.poly.slots[univar.0 as usize];
-                if slot.stamp & !1 != seen || self.marks[univar.0 as usize] == generation {
-                    continue;
-                }
-                self.marks[univar.0 as usize] = generation;
-                slot.stamp = holder;
+        for at in 0..self.extras.poly.binders.len() {
+            let binder = self.g.nodes[self.extras.poly.binders[at].0 as usize];
+            for index in 1..binder.arity() {
+                let univar = self.g.repr(self.g.lists[(binder.b + index) as usize]);
+                let stamp = &mut self.extras.poly.slots[univar.0 as usize].stamp;
+                *stamp = call + if *stamp == call + MET { BOUND } else { SHARED };
+            }
+        }
+        // The variables nothing below the root binds.
+        for at in 0..self.extras.poly.univars.len() {
+            let univar = self.extras.poly.univars[at];
+            let stamp = &mut self.extras.poly.slots[univar.0 as usize].stamp;
+            if *stamp == call + MET {
+                *stamp = call + HOLDER;
                 self.g.work.push(univar);
             }
-            while let Some(t) = self.g.work.pop() {
-                #[cfg(test)]
-                super::steps::tick();
-                let mut edge = self.extras.poly.slots[t.0 as usize].parents;
-                while edge != NONE {
-                    let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
-                    edge = next;
-                    if parent == binder || self.marks[parent.0 as usize] == generation {
-                        continue;
-                    }
-                    self.marks[parent.0 as usize] = generation;
-                    self.extras.poly.slots[parent.0 as usize].stamp = holder;
-                    self.g.work.push(parent);
+        }
+        if self.g.work.len() > base {
+            let generation = self.fresh_marks();
+            self.climb::<false>(base, generation);
+        }
+        for at in 0..self.extras.poly.binders.len() {
+            let binder = self.extras.poly.binders[at];
+            let node = self.g.nodes[binder.0 as usize];
+            for index in 1..node.arity() {
+                let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
+                let slot = &mut self.extras.poly.slots[univar.0 as usize];
+                if slot.stamp == call + BOUND {
+                    slot.stamp = call + HOLDER;
+                    self.g.work.push(univar);
                 }
             }
+            if self.g.work.len() > base {
+                let generation = self.fresh_marks();
+                self.marks[binder.0 as usize] = generation;
+                self.climb::<false>(base, generation);
+            }
+            for index in 1..node.arity() {
+                let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
+                let PolySlot { stamp, parents, .. } = self.extras.poly.slots[univar.0 as usize];
+                if stamp != call + SHARED {
+                    continue;
+                }
+                let generation = self.fresh_marks();
+                self.mark_binders(parents, generation);
+                self.extras.poly.slots[univar.0 as usize].stamp = call + HOLDER;
+                self.g.work.push(univar);
+                self.climb::<false>(base, generation);
+            }
         }
+    }
+
+    /// Mark the polymorphic types that bind the universal variable whose
+    /// edges start at `edge`, the places a climb from it stops (compiler/ml/
+    /// ctype.ml:699), and count them. One step an edge.
+    fn mark_binders(&mut self, mut edge: u32, generation: u32) -> u32 {
+        let mut count = 0;
+        while edge != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
+            if parent.0 & BINDS != 0 {
+                self.marks[(parent.0 & !BINDS) as usize] = generation;
+                count += 1;
+            }
+            edge = next;
+        }
+        count
+    }
+
+    /// `add_univar` (compiler/ml/ctype.ml:696-707) for the variables on
+    /// `g.work` above `base`: every node up the edges of
+    /// [`Checker::mark_holders`] that `generation` has not marked becomes a
+    /// [`HOLDER`]. With `FREE` they are holders already, and
+    /// [`PolyCopy::free_at`] is told of the binder at place
+    /// [`PolyCopy::asked`]. One step a node, one load an edge.
+    fn climb<const FREE: bool>(&mut self, base: usize, generation: u32) {
+        let holder = 4 * self.extras.poly.call + HOLDER;
+        while self.g.work.len() > base {
+            let t = self.g.work.pop().expect("an entry above the base");
+            #[cfg(test)]
+            super::steps::tick();
+            let mut edge = self.extras.poly.slots[t.0 as usize].parents;
+            while edge != NONE {
+                let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
+                edge = next;
+                let parent = Ty(parent.0 & !BINDS);
+                if self.marks[parent.0 as usize] == generation {
+                    continue;
+                }
+                self.marks[parent.0 as usize] = generation;
+                let poly = &mut self.extras.poly;
+                if FREE {
+                    let place = &mut poly.free_at[parent.0 as usize];
+                    if *place != poly.asked {
+                        poly.free_trail.push([parent.0, *place]);
+                        *place = poly.asked;
+                    }
+                } else {
+                    poly.slots[parent.0 as usize].stamp = holder;
+                }
+                self.g.work.push(parent);
+            }
+        }
+    }
+
+    /// O(1): whether a universal variable is free below `ty`, a
+    /// representative [`Checker::mark_holders`] of this call met.
+    #[inline]
+    pub(super) fn holds_univar(&self, ty: Ty) -> bool {
+        self.extras.poly.slots[ty.0 as usize].stamp == 4 * self.extras.poly.call + HOLDER
     }
 
     /// `copy_sep fixed free bound visited ty` (compiler/ml/ctype.ml:
@@ -5146,7 +5335,7 @@ impl Checker {
                     let slot = &mut self.extras.poly.slots[frame.left.0 as usize];
                     (slot.copy, slot.depth) = (frame.right, frame.extra);
                 }
-                FrameKind::LeavePoly => self.extras.poly.depth = frame.extra,
+                FrameKind::LeavePoly => self.extras.poly.leave_binder(),
                 _ => self.sep_fill(fixed, frame.left, frame.right),
             }
         }
@@ -5156,15 +5345,15 @@ impl Checker {
     /// The first lines of `copy_sep` for one child (compiler/ml/ctype.ml:
     /// 1034-1049): what stands for `child` in the copy. Per
     /// representative `c`:
-    /// - no universal variable is free below it (its stamp is not `2 *
-    ///   call + 1`): `c` itself when it is not generic (1037); otherwise
+    /// - no universal variable is free below it (its stamp is not `4 *
+    ///   call + HOLDER`): `c` itself when it is not generic (1037); otherwise
     ///   a new variable at the current level, pushed with `c` on
     ///   [`PolyCopy::delayed`] (`delayed_copy`, 1039-1041:
     ///   [`Checker::poly_session`] makes it a link to the copy);
     /// - it has a [`PolySlot::copy`] (it is on the way, or it is a bound
     ///   variable): that copy (`List.assq ty visited`, 1044), unless a
     ///   binder was entered since ([`PolySlot::depth`] is below
-    ///   [`PolyCopy::depth`]), `c` is not a universal variable (`if
+    ///   [`PolyCopy::entered`]), `c` is not a universal variable (`if
     ///   is_Tunivar ty then []`, 1045) and [`Checker::sep_conflicts`]
     ///   holds (1046): then it is copied again;
     /// - otherwise a new variable at the current level, the stub (`let t
@@ -5176,7 +5365,7 @@ impl Checker {
     fn sep_child(&mut self, child: Ty) -> Ty {
         let c = self.g.repr(child);
         let slot = self.extras.poly.slots[c.0 as usize];
-        if slot.stamp != 2 * self.extras.poly.call + 1 {
+        if slot.stamp != 4 * self.extras.poly.call + HOLDER {
             if self.g.nodes[c.0 as usize].level != GENERIC {
                 return c;
             }
@@ -5184,7 +5373,7 @@ impl Checker {
             self.extras.poly.delayed.push([stub, c]);
             return stub;
         }
-        if slot.copy.0 != NONE && (slot.depth == self.extras.poly.depth || self.is_univar(c) || !self.sep_conflicts(c))
+        if slot.copy.0 != NONE && (slot.depth == self.extras.poly.depth() || self.is_univar(c) || !self.sep_conflicts(c, slot.depth))
         {
             return slot.copy;
         }
@@ -5194,62 +5383,50 @@ impl Checker {
     }
 
     /// `conflicts univars dl` (compiler/ml/ctype.ml:1046, 1023-1025) for
-    /// `c`, a node on the way that is met again after a binder was
-    /// entered: whether a variable bound SINCE `c` was entered is free in
-    /// `c`. The binders entered since are the [`FrameKind::LeavePoly`]
-    /// frames above the topmost [`FrameKind::Linked`] frame of `c`
-    /// (`left` of a `LeavePoly` frame is the polymorphic type). For each,
-    /// one new generation of `marks` and a walk on `g.work` above the
-    /// length it finds: from its bound variables up the edges of
-    /// [`Checker::mark_holders`], never through the binder; `c` reached
-    /// is "free". When it holds OCaml copies the node again, with the
-    /// new binding; when a node is its own way back to the binder with
-    /// nothing between, OCaml does not end, and neither does this.
+    /// `c`, a node on the way that is met again: whether a variable bound
+    /// since `c` was entered, `depth` binders deep, is free in `c`. When it
+    /// holds OCaml copies the node again, with the new binding; when a node
+    /// is its own way back to the binder with nothing between, OCaml does
+    /// not end, and neither does this.
     ///
-    /// Cost: one step a frame scanned and a node walked: for each binder
-    /// entered since, the nodes its variables are free in. Reached only
-    /// by a type that reaches itself through a polymorphic type.
-    fn sep_conflicts(&mut self, c: Ty) -> bool {
-        let mut at = self.frames.len();
-        loop {
-            at -= 1;
-            let frame = self.frames[at];
-            #[cfg(test)]
-            super::steps::tick();
-            if frame.kind == FrameKind::Linked && frame.left == c {
-                return false;
-            }
-            if frame.kind != FrameKind::LeavePoly {
-                continue;
-            }
-            let binder = frame.left;
+    /// Which nodes a variable is free in does not change during the call, so
+    /// the innermost entered binder with one free in a node is kept a node
+    /// ([`PolyCopy::free_at`]) and the answer is one load. A binder entered
+    /// since the last question is looked at first: from its variables up
+    /// the edges of [`Checker::mark_holders`], as that climbs: together for
+    /// those nothing else binds, one by one for the others.
+    ///
+    /// Cost: O(1), and once for each time a binder is entered below which a
+    /// question is asked: one step a node its variables are free in, and one
+    /// more when it is left. OCaml builds a set of variables a node before
+    /// the copy and asks each variable of it a question. Reached only by a
+    /// type that reaches itself through a polymorphic type.
+    #[cold]
+    #[inline(never)]
+    fn sep_conflicts(&mut self, c: Ty, depth: u32) -> bool {
+        while self.extras.poly.asked < self.extras.poly.depth() {
+            let poly = &mut self.extras.poly;
+            poly.free_at.resize(poly.slots.len(), 0);
+            let entered = &mut poly.entered[poly.asked as usize];
+            entered.trail = poly.free_trail.len() as u32;
+            let binder = entered.binder;
+            poly.asked += 1;
             let node = self.g.nodes[binder.0 as usize];
-            let generation = self.fresh_marks();
-            let start = self.g.work.len();
+            let base = self.g.work.len();
             for index in 1..node.arity() {
                 let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
-                self.marks[univar.0 as usize] = generation;
+                let parents = self.extras.poly.slots[univar.0 as usize].parents;
+                let generation = self.fresh_marks();
                 self.g.work.push(univar);
-            }
-            while self.g.work.len() > start {
-                let t = self.g.work.pop().expect("an entry above the start");
-                #[cfg(test)]
-                super::steps::tick();
-                if t == c {
-                    self.g.work.truncate(start);
-                    return true;
-                }
-                let mut edge = self.extras.poly.slots[t.0 as usize].parents;
-                while edge != NONE {
-                    let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
-                    edge = next;
-                    if parent != binder && self.marks[parent.0 as usize] != generation {
-                        self.marks[parent.0 as usize] = generation;
-                        self.g.work.push(parent);
-                    }
+                if self.mark_binders(parents, generation) > 1 {
+                    self.climb::<true>(self.g.work.len() - 1, generation);
                 }
             }
+            let generation = self.fresh_marks();
+            self.marks[binder.0 as usize] = generation;
+            self.climb::<true>(base, generation);
         }
+        self.extras.poly.free_at[c.0 as usize] > depth
     }
 
     /// The rest of `copy_sep` for one node (compiler/ml/ctype.ml:
@@ -5261,7 +5438,7 @@ impl Checker {
     /// (and for no other node: a field, a polymorphic type and a
     /// universal variable are not in `visited`), a [`FrameKind::Linked`]
     /// frame with the [`PolySlot::copy`] and [`PolySlot::depth`] `c` had,
-    /// and then `stub` and [`PolyCopy::depth`] in their place.
+    /// and then `stub` and the binders entered in their place.
     ///
     /// Then the descriptor, each child through [`Checker::sep_child`]:
     /// - an arrow: the result, then the parameters, into new `Param`
@@ -5269,7 +5446,7 @@ impl Checker {
     /// - a tuple, a constructor (a new empty memo slot: `ref Mnil`,
     ///   btype.ml:514): a new list;
     /// - a polymorphic type (1070-1077): a [`FrameKind::LeavePoly`] frame
-    ///   (`left` the node `c`, `extra` the depth) and the depth one more;
+    ///   and an entry of [`PolyCopy::entered`];
     ///   for each bound variable a new node with the variable's
     ///   descriptor at the current level (`newty t.desc`), a `Linked`
     ///   frame with the slot the variable had, and the new node and the
@@ -5296,7 +5473,7 @@ impl Checker {
         if on_the_way {
             let slot = self.extras.poly.slots[c.0 as usize];
             self.frames.push(Frame { left: c, right: slot.copy, kind: FrameKind::Linked, extra: slot.depth });
-            let depth = self.extras.poly.depth;
+            let depth = self.extras.poly.depth();
             let slot = &mut self.extras.poly.slots[c.0 as usize];
             (slot.copy, slot.depth) = (stub, depth);
         }
@@ -5314,9 +5491,9 @@ impl Checker {
             (_, Some(ExtraDescriptor::Poly)) => {
                 let b = self.g.lists.len() as u32;
                 self.g.lists.resize((b + node.arity()) as usize, Ty(NONE));
-                let depth = self.extras.poly.depth;
-                self.frames.push(Frame { left: c, right: Ty(NONE), kind: FrameKind::LeavePoly, extra: depth });
-                self.extras.poly.depth = depth + 1;
+                let depth = self.extras.poly.depth();
+                self.frames.push(Frame { left: c, right: Ty(NONE), kind: FrameKind::LeavePoly, extra: 0 });
+                self.extras.poly.entered.push(EnteredBinder { binder: c, trail: 0 });
                 for index in 1..node.arity() {
                     let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
                     let copy = self.g.push(Node { level, ..self.g.nodes[univar.0 as usize] });
@@ -5415,36 +5592,64 @@ impl Checker {
     /// `keep`, per `Reither` field with types one node, its slots and 8
     /// bytes of holder.
     fn copy_sep_row(&mut self, fixed: bool, c: Ty, node: Node) -> Node {
-        let level = self.g.level;
-        let row_of = |c: &Checker, node: Node| {
-            let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
-                unreachable!("a variant node");
-            };
-            c.extras.variants[row as usize]
-        };
-        let is_variant = |c: &Checker, node: Node| {
-            node.head & EXTENDED != 0 && matches!(c.extras.descriptors[node.a as usize], ExtraDescriptor::Variant(_))
-        };
-        // The last row of the chain and its `more`.
-        let (mut last, mut last_node) = (row_of(self, node), node);
-        let more = loop {
-            let more = self.g.repr(self.g.lists[(last_node.b + last.more) as usize]);
-            let next = self.g.nodes[more.0 as usize];
-            if !is_variant(self, next) {
-                break more;
-            }
-            (last, last_node) = (row_of(self, next), next);
-        };
+        let (last, last_node, more) = self.end_of_row(node);
         let more_node = self.g.nodes[more.0 as usize];
         let keep = more_node.tag() == VAR && more_node.level != GENERIC;
         let copied_more = self.sep_child(more);
         let fixed = fixed && self.g.nodes[copied_more.0 as usize].tag() == VAR;
+        let kept = if keep { more_node.level } else { NONE };
+        let how = FlatRow { last, last_node, more: copied_more, kept, fixed, drop_either: false };
+        self.copy_flat_row(c, node, &how, |c, ty| c.sep_child(ty))
+    }
+
+    /// The last row of the chain of variant node `node` (`row_repr`,
+    /// compiler/ml/btype.ml:126-135), the descriptor of the node that has
+    /// it, and the representative of its `more`. One step a variant node
+    /// but the first.
+    pub(super) fn end_of_row(&mut self, node: Node) -> (VariantRow, Node, Ty) {
+        let mut node = node;
+        loop {
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
+            let more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            let next = self.g.nodes[more.0 as usize];
+            if !self.is_variant(next) {
+                return (row, node, more);
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            node = next;
+        }
+    }
+
+    /// `copy_row f fixed row keep more` (compiler/ml/btype.ml:366-392) for
+    /// variant node `c` with descriptor `node`, as [`FlatRow`] says: the
+    /// descriptor of a new variant node at the current level with ONE row
+    /// of every field of the chain, its `more` in slot 0, each type through
+    /// `child`, which may make nodes and no list slot. With
+    /// `drop_either` the fields that read `Reither` are left out
+    /// (`Ext_list.filter row.row_fields not_reither`,
+    /// compiler/ml/ctype.ml:856). The bullets of
+    /// [`Checker::copy_sep_row`] on slots, fields and references describe
+    /// it, and its cost is stated there. The two copies that build a row
+    /// flat share it: that one and `Checker::instance_partial`.
+    pub(super) fn copy_flat_row(
+        &mut self,
+        c: Ty,
+        node: Node,
+        how: &FlatRow,
+        mut child: impl FnMut(&mut Checker, Ty) -> Ty,
+    ) -> Node {
+        let FlatRow { last, last_node, fixed, .. } = *how;
+        let level = self.g.level;
         let b = self.g.lists.len() as u32;
-        self.g.lists.push(copied_more);
+        self.g.lists.push(how.more);
         let arguments = if last.name == NONE { Range::default() } else { last.name_arguments };
         for index in 0..arguments.len {
             let argument = self.g.lists[(last_node.b + arguments.start + index) as usize];
-            let argument = self.sep_child(argument);
+            let argument = child(self, argument);
             self.g.lists.push(argument);
         }
         // The fields, home by home.
@@ -5453,7 +5658,10 @@ impl Checker {
         let scratch = self.extras.poly.types.len();
         let (mut home, mut home_node) = (c, node);
         loop {
-            let row = row_of(self, home_node);
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[home_node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
             for at in row.fields.start..row.fields.start + row.fields.len {
                 #[cfg(test)]
                 super::steps::tick();
@@ -5462,10 +5670,11 @@ impl Checker {
                 let mut copy = RowFieldRow { name: field.name, types: Range::default(), link: NONE, kind: now.kind };
                 match now.kind {
                     RowFieldKind::Present if now.types != 0 => {
-                        let ty = self.sep_child(now.first);
+                        let ty = child(self, now.first);
                         copy.types = Range { start: self.g.lists.len() as u32 - b, len: 1 };
                         self.g.lists.push(ty);
                     }
+                    RowFieldKind::Either { .. } if how.drop_either => continue,
                     RowFieldKind::Either { constant, matched } => {
                         let types = &mut self.extras.poly.types;
                         each_field_types(&self.g, home_node.b, home_node.arity(), field, |own| {
@@ -5474,13 +5683,13 @@ impl Checker {
                         copy.types =
                             Range { start: self.g.lists.len() as u32 - b, len: (types.len() - scratch) as u32 };
                         for index in scratch..self.extras.poly.types.len() {
-                            let ty = self.sep_child(self.extras.poly.types[index]);
+                            let ty = child(self, self.extras.poly.types[index]);
                             self.g.lists.push(ty);
                         }
                         self.extras.poly.types.truncate(scratch);
                         copy.kind =
                             RowFieldKind::Either { constant, matched: if last.fixed { fixed } else { matched } };
-                        if keep {
+                        if how.kept != NONE {
                             let name = self.extras.row_fields.len() as u32;
                             self.extras.row_scratch.push(FieldRef { name, at, ty: home });
                         }
@@ -5491,7 +5700,7 @@ impl Checker {
             }
             let next = self.g.repr(self.g.lists[(home_node.b + row.more) as usize]);
             let next_node = self.g.nodes[next.0 as usize];
-            if !is_variant(self, next_node) {
+            if !self.is_variant(next_node) {
                 break;
             }
             (home, home_node) = (next, next_node);
@@ -5531,7 +5740,7 @@ impl Checker {
                 let home_node = self.open_row(home);
                 let end = field_repr(&self.g, home_node.b, home_node.arity(), source).end;
                 if fresh {
-                    self.g.nodes[end.0 as usize].level = more_node.level;
+                    self.g.nodes[end.0 as usize].level = how.kept;
                 }
                 let field = self.extras.row_fields[name as usize];
                 let RowFieldKind::Either { constant, matched } = field.kind else {
@@ -5659,6 +5868,7 @@ mod tests {
         // One a node of the graph, and one a child slot of a body.
         assert_eq!(std::mem::size_of::<PolySlot>(), 16);
         assert_eq!(std::mem::size_of::<PolyEdge>(), 8);
+        assert_eq!(std::mem::size_of::<EnteredBinder>(), 8);
     }
 
     #[test]
