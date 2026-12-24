@@ -21,7 +21,7 @@ use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName, UsedS
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
-use super::asked_modules::AskedModules;
+use super::asked_modules::{AskedModule, AskedModules};
 use crate::lambda::arena::{
     ApplyId, CatchId, IdentId, Lam, LamArena, LamList, Node, PrimId, StrSwitchId, SwitchId, View,
 };
@@ -32,9 +32,8 @@ use crate::lambda::js_pass_flatten_and_mark_dead::{
 use crate::lambda::js_pass_record_rest::apply_js_record_rest_pass;
 use crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass;
 use crate::lambda::js_shake::{
-    apply_js_shake_pass, keeps_declared_same_name_reusable_export_binding,
-    move_reused_same_name_export_binding_to_export_tail,
-    move_same_name_export_alias_to_export_tail, resolve_tail_move_replacement_expression,
+    apply_js_shake_pass, move_same_name_export_alias_to_export_tail,
+    resolve_tail_move_replacement_expression,
 };
 use crate::lambda::lam_analysis;
 use crate::lambda::lam_analysis::{free_variables, has_exit_code};
@@ -43,7 +42,9 @@ use crate::lambda::lam_closure::is_closed_with_map;
 use crate::lambda::lam_compat::{LetKind, SetFieldDbgInfo};
 use crate::lambda::lam_compile_context::ExternalArityInfo;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
+use crate::lambda::lam_pass_collect::{Query, get_arity};
 use crate::lambda::lam_primitive::{Cst, Primitive};
+use crate::lambda::lam_stats::IdentTable;
 use crate::lambda::{ApplyStatus, Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
 use tracing::info_span;
@@ -57,9 +58,7 @@ use super::lam_coercion::{
     ExtractedExports, can_reuse_existing_undefined_export_binding, collect_declared_idents,
     extract_toplevel_exports, insert_rebound_export_before_equivalent_later_binding,
     effect_value_without_unit, keeps_declared_same_name_function_export_alias,
-    push_effect_expression,
-    resolve_declared_same_name_self_alias_target, resolve_export_aliases,
-    reusable_same_name_export_binding,
+    push_effect_expression, resolve_declared_same_name_self_alias_target, resolve_export_aliases,
 };
 
 use super::lam_compile_variant::{BranchCont, empty_switch_case_clause, stable_group_switch_cases};
@@ -220,14 +219,6 @@ fn coerced_program(
         },
         modules: vec![],
         side_effect,
-    }
-}
-
-fn reusable_export_value_candidate(j: &JsArena, value: Expr) -> bool {
-    match j.ek(value) {
-        ExprKind::Var(_) | ExprKind::Qualified(_) => true,
-        ExprKind::StaticIndex(target, _, _) => reusable_export_value_candidate(j, target),
-        _ => false,
     }
 }
 
@@ -398,7 +389,7 @@ pub(crate) struct ExternalModuleCacheKey {
     pub(crate) default: bool,
 }
 
-fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArityInfo {
+pub(crate) fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArityInfo {
     match info {
         CmjExportArity::Single(arity) => ExternalArityInfo::Single(arity),
         CmjExportArity::Submodule(arities) => ExternalArityInfo::Submodule(arities),
@@ -445,6 +436,9 @@ pub struct LambdaCompiler {
     /// compiler/core/lam_stats_export.ml:53-63 and
     /// compiler/core/js_cmj_format.ml:120-128.
     pub(crate) asked: AskedModules,
+    /// What the passes before the lowering know of each identifier, for the
+    /// arity of a callee.
+    ident_tbl: IdentTable,
     pub(crate) cmj_export_constants: AHashMap<String, CmjExportConstant>,
     /// Non-constant `persistent_closed_lambda` exports recorded for
     /// cross-module inlining (compiler/core/lam_stats_export.ml:53-89).
@@ -564,6 +558,7 @@ impl LambdaCompiler {
             cross_module_inline,
             source_map_enabled: false,
             asked: AskedModules::default(),
+            ident_tbl: IdentTable::new(),
             cmj_export_constants: AHashMap::new(),
             cmj_export_lambdas: Default::default(),
             cmj_export_arities: AHashMap::new(),
@@ -797,10 +792,9 @@ impl LambdaCompiler {
                     // registered.
                     let mut shadow_locs = lam_locs.clone();
                     let (mut of_arity, mut of_inline) = (AskedModules::default(), AskedModules::default());
-                    let mut shadow_arity = |module_id: &Ident, field_name: &str| {
-                        module_arity(module_path_resolver, &mut of_arity, module_id, field_name)
-                            .map(cmj_export_arity_to_external)
-                    };
+                    let of_arity = std::cell::RefCell::new(&mut of_arity);
+                    let mut shadow_arity =
+                        ModuleArities { resolver: module_path_resolver, asked: &of_arity };
                     let mut shadow_inline = |module_id: &Ident, field_name: &str| {
                         if !cross_module_inline {
                             return None;
@@ -818,10 +812,8 @@ impl LambdaCompiler {
                     )
                     .err();
                 }
-                let mut external_arity = |module_id: &Ident, field_name: &str| {
-                    module_arity(module_path_resolver, &mut asked.borrow_mut(), module_id, field_name)
-                        .map(cmj_export_arity_to_external)
-                };
+                let mut external_arity =
+                    ModuleArities { resolver: module_path_resolver, asked: &asked };
                 // OCaml asks for the module also when it inlines nothing of it
                 // (lam_pass_remove_alias.ml:151).
                 let mut external_inline = |module_id: &Ident, field_name: &str| {
@@ -848,13 +840,20 @@ impl LambdaCompiler {
             &simplified.arena,
             simplified.lam,
         );
-        self.cmj_export_arities = crate::lambda::lam_compile_main::cmj_export_arities(&simplified);
+        self.cmj_export_arities = {
+            let asked = std::cell::RefCell::new(&mut self.asked);
+            let resolver = self.module_path_resolver.as_ref();
+            crate::lambda::lam_compile_main::cmj_export_arities(
+                &simplified,
+                &mut ModuleArities { resolver, asked: &asked },
+            )
+        };
         let crate::lambda::lam_compile_main::Simplified {
             arena: mut a,
             lam: root,
             meta,
         } = simplified;
-        drop(meta);
+        self.ident_tbl = meta.ident_tbl;
         self.cmj_export_constants = collect_cmj_export_constants_from_simplified_lambda(&a, root);
         self.cmj_export_lambdas = if self.cross_module_inline {
             crate::lambda::CmjExportLambdas::export(
@@ -883,6 +882,7 @@ impl LambdaCompiler {
                 check_div_by_zero: self.check_div_by_zero,
                 jsx_preserve: self.jsx_preserve,
                 registered: &self.asked.log,
+                ident_tbl: Some(&self.ident_tbl),
                 mentioned: Some(&possible_required_modules),
                 ..Default::default()
             }))
@@ -921,10 +921,15 @@ impl LambdaCompiler {
                 apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
             };
             let before = CHECK.then(|| deps.clone());
+            let asked = if CHECK {
+                crate::bir::shadow::first_entries(&self.asked.log)
+            } else {
+                vec![]
+            };
             let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, registered_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, registered_modules, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
@@ -945,6 +950,7 @@ impl LambdaCompiler {
                         Err(_) => stats.names_uncompared = 1,
                     }
                     new_before.modules = vec![];
+                    let asked = [asked, registered_modules[..asked_modules].to_vec()];
                     self.asked.log = registered_modules;
                     // THREE_TREES 11.4, "T5 design": the lowering decided
                     // which references to JavaScript globals are shadowed;
@@ -966,6 +972,7 @@ impl LambdaCompiler {
                         stats,
                         before: [before.expect("check capture"), new_before],
                         after: [deps.clone(), new_after],
+                        asked,
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))
                 }
@@ -1276,26 +1283,6 @@ impl LambdaCompiler {
                 exports.push(*export);
                 continue;
             }
-            if reusable_export_value_candidate(j, value) {
-                // Same OCaml export fold as above: reusable same-name bindings
-                // only arise from variable/module-field export values. See
-                // compiler/core/lam_coercion.ml:99-121.
-                if let Some((late_value, property)) =
-                    move_reused_same_name_export_binding_to_export_tail(j, block, export, value)
-                {
-                    exports.push(*export);
-                    rebound_exports.push(JS::define(*export, Some(late_value), property, j));
-                    continue;
-                }
-                if keeps_declared_same_name_reusable_export_binding(j, block, export, value) {
-                    exports.push(*export);
-                    continue;
-                }
-                if let Some(reused) = reusable_same_name_export_binding(j, block, export, value) {
-                    exports.push(reused);
-                    continue;
-                }
-            }
             if let Some(inserted_export) = insert_rebound_export_before_equivalent_later_binding(
                 j,
                 block,
@@ -1375,6 +1362,7 @@ impl LambdaCompiler {
         items.push(func);
         items.extend_from_slice(a.list(args));
         let (prelude, values) = self.compile_arguments(a, method_callee, items);
+        self.ask_for_callee(a, func);
         let (func_expr, compiled_args) = values.split_first().expect("compiled callee");
         let func_expr = *func_expr;
 
@@ -1388,6 +1376,23 @@ impl LambdaCompiler {
             ),
             finished: OutputFinished::False,
         }
+    }
+
+    /// `call_info_of_apply` (lam_compile.ml:97-109) asks for the arity of the
+    /// callee after the arguments are compiled. Here only its questions count:
+    /// `alpha_conversion` has read the arity. A variable is in the table, and
+    /// the callee of a call was asked for when that call was compiled. Cost:
+    /// one test for a variable or a call, else `get_arity`'s.
+    fn ask_for_callee(&mut self, a: &LamArena, callee: Lam) {
+        if matches!(a.node(callee), Node::Var(_) | Node::Apply { .. }) {
+            return;
+        }
+        let asked = std::cell::RefCell::new(&mut self.asked);
+        let mut external = ModuleArities {
+            resolver: self.module_path_resolver.as_ref(),
+            asked: &asked,
+        };
+        get_arity(a, &self.ident_tbl, callee, Query::Ask, &mut external);
     }
 
     fn resolve_cmj_module_field_lambda_any(
@@ -1423,7 +1428,8 @@ impl LambdaCompiler {
             return None;
         }
 
-        match module_arity(self.module_path_resolver.as_ref(), &mut self.asked, &module.id, field_name)? {
+        let known = self.asked.ask(&module.id);
+        match module_arity(self.module_path_resolver.as_ref(), known, &module.id, field_name)? {
             CmjExportArity::Single(arity) => Some(arity),
             CmjExportArity::Submodule(_) => None,
         }
@@ -1585,7 +1591,9 @@ impl LambdaCompiler {
     /// around an `Ltrywith` is one JS `try`/`catch`/`finally`. `compile`
     /// compiles the body in the try's continuation; with a finally block the
     /// catch handler gets the body's context, since it is not in tail position
-    /// either. The finally block is compiled in `EffectCall Not_tail`.
+    /// either. The finally block is compiled in `EffectCall Not_tail`, before
+    /// the handler: they are optional arguments of `S.try_`, which OCaml
+    /// evaluates from right to left (lam_compile.ml:1488-1507).
     fn compile_try_finally(
         &mut self,
         a: &mut LamArena,
@@ -1598,8 +1606,8 @@ impl LambdaCompiler {
             _ => (body, None),
         };
         let body_block = compile(self, a, body);
-        let catch = catch.map(|(exn, handler)| (exn, compile(self, a, handler)));
         let finally_block = self.compile_effect_block(a, finally);
+        let catch = catch.map(|(exn, handler)| (exn, compile(self, a, handler)));
         JS::try_(
             &body_block,
             catch.as_ref().map(|(id, body)| (*id, body.as_slice())),
@@ -2385,8 +2393,9 @@ impl LambdaCompiler {
         body: Lam,
     ) -> Compiled {
         let (finish, direction) = lower_ocaml_for_range_direction(a, dir, end);
-        let finish_compiled = self.compile_expr(a, finish);
+        // lam_compile.ml:1399: the start is compiled first.
         let start_compiled = self.compile_expr(a, start);
+        let finish_compiled = self.compile_expr(a, finish);
         // Push a fresh loop frame before compiling the body so any
         // nested `Lbreak`/`Lcontinue` resolves against this for-loop.
         // See OCaml `push_loop` in compiler/core/lam_compile.ml.
@@ -3002,6 +3011,9 @@ impl LambdaCompiler {
         self.compile_short_circuit_js(op, lhs_compiled, rhs_compiled)
     }
 
+    /// `compile_sequand` and `compile_sequor` as a value (lam_compile.ml:
+    /// 1262-1337). Cost: O(1), and for an `&&` whose right operand has
+    /// statements a move of the statements of the left one.
     fn compile_short_circuit_js(
         &mut self,
         op: ShortCircuitOp,
@@ -3030,7 +3042,7 @@ impl LambdaCompiler {
         }
 
         let tmp = self.fresh_tmp_ident();
-        prelude.push(JS::variable(
+        let declaration = JS::variable(
             VarDecl {
                 ident: tmp,
                 value: Some(op.default_expr(&mut self.j)),
@@ -3038,7 +3050,13 @@ impl LambdaCompiler {
                 ident_info: IdentInfo::default(),
             },
             &mut self.j,
-        ));
+        );
+        match op {
+            // lam_compile.ml:1293: before the statements of the left operand.
+            ShortCircuitOp::And => prelude.insert(0, declaration),
+            // lam_compile.ml:1331-1336: after them.
+            ShortCircuitOp::Or => prelude.push(declaration),
+        }
 
         let mut then_block = rhs_compiled.prelude;
         let tmp_var = JE::var(tmp, &mut self.j);
@@ -5847,17 +5865,37 @@ fn assign_compiled(j: &mut JsArena, result: &Ident, compiled: Compiled) -> Block
     BlockOutput::make(block)
 }
 
-/// The arity of the export `field_name` of `module`
-/// (`query_external_id_info`). Cost: `AskedModules::ask`'s and one search by
-/// name, and the first time per module one read of its table.
+/// The arities of the exports of other modules, for the passes before the
+/// lowering. `asked` is shared with the inliner, which runs between them.
+struct ModuleArities<'a, 'b> {
+    resolver: Option<&'a ModulePathResolver>,
+    asked: &'a std::cell::RefCell<&'b mut AskedModules>,
+}
+
+impl crate::lambda::lam_pass_collect::ExternalArities for ModuleArities<'_, '_> {
+    /// Cost: `AskedModules::ask`'s and `module_arity`'s.
+    fn ask(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo> {
+        module_arity(self.resolver, self.asked.borrow_mut().ask(module), module, field)
+            .map(cmj_export_arity_to_external)
+    }
+    /// Cost: `AskedModules::read`'s and `module_arity`'s.
+    fn read(&mut self, module: &Ident, field: &str) -> Option<ExternalArityInfo> {
+        module_arity(self.resolver, self.asked.borrow_mut().read(module), module, field)
+            .map(cmj_export_arity_to_external)
+    }
+}
+
+/// The arity of the export `field_name` of `module`, whose entry is `known`
+/// (`query_external_id_info`). Cost: one search by name, and the first time
+/// per module one read of its table.
 fn module_arity(
     resolver: Option<&ModulePathResolver>,
-    asked: &mut AskedModules,
+    known: &mut AskedModule,
     module: &Ident,
     field_name: &str,
 ) -> Option<CmjExportArity> {
-    let arities = &mut asked.ask(module).arities;
-    arities
+    known
+        .arities
         .get_or_insert_with(|| resolver?.module_cmj_export_arities(module.name()))
         .as_ref()?
         .get(field_name)
@@ -6544,6 +6582,10 @@ fn push_top_level_effect_nop_ref(a: &LamArena, lam: Lam, groups: &mut Vec<TopLev
     }
 }
 
+/// The groups of a program in final order. A bound value is not entered:
+/// `lam_compile_main::handle_exports` has flattened those of the program, and
+/// OCaml does not flatten that of an export, whose effect is therefore the
+/// export's (lam_coercion.ml:122-157). One step per group.
 fn collect_top_level_effect_group_refs(
     a: &LamArena,
     lam: Lam,
@@ -6556,12 +6598,11 @@ fn collect_top_level_effect_group_refs(
             value,
             body,
         } => {
-            let result = collect_top_level_effect_group_refs(a, value, groups);
             groups.push(top_level_effect_group_single_ref(
                 a,
                 kind,
                 a.ident(id),
-                result,
+                value,
             ));
             collect_top_level_effect_group_refs(a, body, groups)
         }

@@ -196,6 +196,10 @@ impl Schedule {
                     requested
                 }
             }
+            // The handler under a finaliser, in the context of the body.
+            Kind::Finally if index == 2 => {
+                Self::child_class(kind, 0, len, requested, actual)
+            }
             _ => actual,
         }
     }

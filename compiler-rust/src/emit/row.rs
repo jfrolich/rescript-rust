@@ -29,6 +29,9 @@ pub mod flag {
     pub const HAS_GLOBAL: u16 = 1 << 8;
     /// An integer the source writes as a character (`Js_op.Int {c = Some _}`).
     pub const CHAR: u16 = 1 << 9;
+    /// A number with a comment, which is not printed: `Builder::comments` has
+    /// its id.
+    pub const COMMENT: u16 = 1 << 10;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.
@@ -144,7 +147,8 @@ pub enum Kind {
     Fun,
     /// An object literal; `payload` is the `JsId` of its keys.
     Object,
-    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 unknown.
+    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 for
+    /// a constant (`MutableFlag::NA`).
     Array,
     /// A block literal; `aux` as for `Array`. On rows `payload` is the
     /// `JsId` of its tag information, on the builder the index of its

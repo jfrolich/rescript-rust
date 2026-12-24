@@ -2596,7 +2596,14 @@ fn find_arity_mismatch(
         loop_(type_ctx, env, seen, impl_ret, sig_ret)
     }
 
-    loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty)
+    // The report prints both types as they are. OCaml looks for the mismatch
+    // after it has printed them (includemod.ml:544-580); an expansion here
+    // could put the constraint of the implementation's parameter in the
+    // argument of the signature's.
+    let snapshot = type_ctx.snapshot_type_state();
+    let mismatch = loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty);
+    type_ctx.restore_type_state(snapshot);
+    mismatch
 }
 
 fn value_descriptions(
@@ -2686,7 +2693,8 @@ fn value_descriptions(
         (ValueKind::ValPrim(prim), _) => Ok(ModuleCoercion::Tcoerce_primitive(
             crate::types::typedtree::PrimitiveCoercion {
                 pc_desc: (**prim).clone(),
-                pc_type: sig_desc.val_type,
+                pc_type: expected_ty,
+                pc_env: type_ctx.store_typed_env(env),
                 pc_loc: impl_desc.val_loc,
                 pc_id: id,
             },

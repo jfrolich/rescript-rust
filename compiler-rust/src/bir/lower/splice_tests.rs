@@ -14,6 +14,8 @@ pub(super) struct Gen<'a> {
     /// `projections` is set, so the units without it stay what they are for
     /// each seed.
     blocks: Vec<(Ident, Shape)>,
+    /// Pairs of a null and an undefined test among the arguments.
+    pairs: bool,
     projections: bool,
     /// A recursive group with blocks was made.
     grouped: bool,
@@ -275,11 +277,34 @@ impl Gen<'_> {
         }
     }
     fn argument(&mut self) -> Lam {
+        if self.pairs && self.fuel > 0 && self.next(4) == 0 {
+            return self.nullish_pair();
+        }
         match self.next(8) {
             0 => ext_call(self.a, &[]),
             1 | 2 if self.fuel > 0 => self.function().0,
             _ => self.atom(),
         }
+    }
+    /// `ext(x) === null || ext(y) === undefined`, `y` mostly made as `x` was: one
+    /// tree when it binds nothing, for the printer tests it once then.
+    fn nullish_pair(&mut self) -> Lam {
+        use crate::lambda::lam_primitive::Primitive;
+        // A function called in both is called twice, which no unit says here.
+        let functions = std::mem::take(&mut self.functions);
+        self.fuel -= 1;
+        let (seed, fuel) = (self.seed, self.fuel);
+        let first = self.effect();
+        let after = self.seed;
+        if self.next(4) != 0 {
+            (self.seed, self.fuel) = (seed, fuel);
+        }
+        let second = self.effect();
+        self.seed = after;
+        self.functions = functions;
+        let null = self.a.prim_raw(Primitive::PisNull, &[first], LamLoc::NONE);
+        let undefined = self.a.prim_raw(Primitive::PisUndefined, &[second], LamLoc::NONE);
+        self.a.prim_raw(Primitive::Psequor, &[null, undefined], LamLoc::NONE)
     }
     /// `{...record} without some labels`.
     fn rest(&mut self) -> Lam {
@@ -601,7 +626,7 @@ pub(super) fn unit_from(a: &mut LamArena, seed: u64, fuel: i32, projections: boo
 /// blocks.
 fn made_from(a: &mut LamArena, seed: u64, fuel: i32, projections: bool, stamps: i32) -> (Lam, bool) {
     let (p, q) = (Ident::new("a", stamps + 20, IdentFlags::NONE), Ident::new("b", stamps + 21, IdentFlags::NONE));
-    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: stamps + 1_000, values: vec![p, q], mutable: vec![], blocks: vec![], projections, grouped: false, functions: vec![], fuel };
+    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: stamps + 1_000, values: vec![p, q], mutable: vec![], blocks: vec![], projections, pairs: seed % 4 == 3, grouped: false, functions: vec![], fuel };
     for _ in 0..4 { g.next(2); }
     let body = g.body();
     (g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE), g.grouped)
@@ -717,12 +742,47 @@ pub(super) fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8]) -> 
     new_passes(program, order)
 }
 
+#[test]
+fn a_target_that_prints_once_names_nothing_more() {
+    // `ext(ext(() => ext(a, <global a>)) === null || <the same> === undefined)`:
+    // one tree, whose second function is not printed. The replay and the pass
+    // read both functions. A function that binds a variable is no function's
+    // like in a unit, so both print; for a built tree see `emit/naming.rs`,
+    // `a_target_that_binds_and_prints_once_changes_no_name`.
+    let v = id("a", 1);
+    for binds in [false, true] {
+        let build = |a: &mut LamArena| {
+            use crate::lambda::lam_primitive::Primitive;
+            let mut target = |stamp: i32| {
+                let args = [a.var(v), js_global(a, "location")];
+                let body = ext_call(a, &args);
+                let params = if binds { vec![id("a", stamp)] } else { vec![] };
+                let function = lambda(a, &params, body);
+                ext_call(a, &[function])
+            };
+            let (x, y) = (target(20), target(21));
+            let null = a.prim_raw(Primitive::PisNull, &[x], LamLoc::NONE);
+            let undefined = a.prim_raw(Primitive::PisUndefined, &[y], LamLoc::NONE);
+            let pair = a.prim_raw(Primitive::Psequor, &[null, undefined], LamLoc::NONE);
+            let body = ext_call(a, &[pair]);
+            lambda(a, &[v], body)
+        };
+        let (text, _) = new_text(build, None, &[2, 6]);
+        assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
+        assert_eq!((text.contains(" == null"), text.matches("=>").count()), (!binds, 1 + usize::from(binds)), "{text}");
+        let mut a = LamArena::new();
+        let root = build(&mut a);
+        let (unit, root) = unit_of_function(a, root);
+        names_agree(unit, root, None, false);
+    }
+}
+
 /// Two thousand random units: functions used once, twice or never, called at
 /// a tail with too few, enough or too many arguments, that take functions,
 /// constants and variables; in conditionals, loops, handlers, both switches
 /// and each other; functions that are loops, and function literals wherever
 /// an expression stands. Every eighth is compared once more with its
-/// function copied.
+/// function copied, and every fourth has pairs of a null and an undefined test.
 ///
 /// One form is not made: a function called above its declaration. There the
 /// pass maps the function's old statements again after it spliced them and

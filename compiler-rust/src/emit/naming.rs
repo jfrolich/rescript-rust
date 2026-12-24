@@ -1356,15 +1356,11 @@ fn children(
         | ExprKind::Await(e)
         | ExprKind::Spread(e) => visit(e)?,
         ExprKind::StaticIndex(e, _, _) => visit(e)?,
-        ExprKind::Bin(op, l, r) => {
-            if let Some(target) = walk::nullish_target(a, op, l, r) {
-                visit(target)?;
-            } else {
-                visit(l)?;
-                visit(r)?;
-            }
-        }
-        ExprKind::In(l, r) | ExprKind::Seq(l, r) | ExprKind::ArrayIndex(l, r) => {
+        // Of `x === null || x === undefined`, which prints as one test
+        // (js_dump.ml:811-820), both targets are read. Equal trees have the
+        // same variables and binders, so the second reserves what the first
+        // has reserved already and changes no name.
+        ExprKind::Bin(_, l, r) | ExprKind::In(l, r) | ExprKind::Seq(l, r) | ExprKind::ArrayIndex(l, r) => {
             visit(l)?;
             visit(r)?;
         }
@@ -1815,7 +1811,7 @@ mod counterexample_tests {
     use super::*;
     use crate::ident::IdentFlags;
     use crate::js_ir::arena::{ForRangeInfo, FunInfo, JsProgram};
-    use crate::js_ir::op::MutableFlag;
+    use crate::js_ir::op::{BinOp, MutableFlag};
     use crate::lambda::lam_compat::LetKind;
 
     fn id(name: &str, stamp: i32) -> Ident {
@@ -1894,6 +1890,48 @@ mod counterexample_tests {
         let declare_f = define(&mut a, f, f_value);
         let names = collect(a, vec![declare_f], vec![f]);
         assert_eq!((names.get(&param), names.get(&fresh)), ("param", "param$1"));
+    }
+
+    /// `let v = []; [target === null || target === undefined]`, with the target
+    /// `v' => { let w = [v, v']; return [v'' => [v, v', w, v'']] }`: one tree
+    /// that binds variables, in functions of functions. No unit gives one: each
+    /// binder of a source is a variable of its own, and the import of Lambda
+    /// refuses a shared subtree with a binder (`bir/bridge.rs`). So the tree is
+    /// built here, once as one node and once as two.
+    #[test]
+    fn a_target_that_binds_and_prints_once_changes_no_name() {
+        let (v, outer, w, inner) = (id("v", 1), id("v", 2), id("w", 3), id("v", 4));
+        let target = |a: &mut JsArena| {
+            let result = read(a, &[v, outer, w, inner]);
+            let result = ret(a, result);
+            let nested = fun(a, &[inner], &[result], false);
+            let value = read(a, &[v, outer]);
+            let declared = define(a, w, value);
+            let result = crate::js_ir::build::exp::array(&[nested], MutableFlag::Immutable, a);
+            let result = ret(a, result);
+            fun(a, &[outer], &[declared, result], false)
+        };
+        let names = |targets: usize| {
+            let mut a = JsArena::new();
+            let first = target(&mut a);
+            let second = if targets == 2 { target(&mut a) } else { first };
+            assert!(crate::js_ir::equal::same_expression(&a, first, second));
+            let null = a.expr(ExprKind::Null);
+            let undefined = crate::js_ir::build::exp::undefined(false, &mut a);
+            let mut test = a.expr(ExprKind::Bin(BinOp::EqEqEq, first, null));
+            if targets != 0 {
+                let other = a.expr(ExprKind::Bin(BinOp::EqEqEq, second, undefined));
+                test = a.expr(ExprKind::Bin(BinOp::Or, test, other));
+            }
+            let value = read(&mut a, &[]);
+            let declared = define(&mut a, v, value);
+            let test = a.stmt(StmtKind::Exp(test));
+            let names = collect(a, vec![declared, test], vec![v]);
+            [v, outer, w, inner].map(|id| names.get(&id).to_string())
+        };
+        // Of a single test, of one node twice, of two nodes.
+        assert_eq!(names(0), ["v", "v$1", "w", "v$2"]);
+        assert_eq!((names(1), names(2)), (names(0), names(0)));
     }
 
     #[test]

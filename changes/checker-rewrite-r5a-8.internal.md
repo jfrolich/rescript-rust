@@ -1,0 +1,1 @@
+- Checker rewrite R5a-8: the new checker builds constraints on type parameters: a constraint that is not consistent, a use that does not satisfy one, a type variable that cannot be deduced from the parameters, and recursive groups that go through a constrained abbreviation. It checks no unit of a build yet.

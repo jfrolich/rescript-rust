@@ -2220,9 +2220,8 @@ block, exports, export_set, name_reservations }`, `modules`,
    decisions as pure functions of the JS IR, each a port of the printer
    function named in A.7: `prints_declaration`, `eta_target`,
    `function_form` (arrow, expression body, empty body, declaration),
-   `drops_tail_return`, `else_form`, `drops_unit_argument`, `nullish_target`
-   (compare the two operands structurally instead of by printed text; the
-   harness confirms equality with the textual test), `negation_form`,
+   `drops_tail_return`, `else_form`, `drops_unit_argument`,
+   `negation_form`,
    `block_literal_shape`, `jsx_form`, `member_form`, `property_key_form`,
    `finish_binding`.
 2. `emit::naming` runs the walk once and fills a map from `Ident` to printed

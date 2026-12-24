@@ -7261,12 +7261,17 @@ fn compile_source_to_js_with_options_inner(
 fn build_name_based_coercion(
     impl_sig: &crate::types::decl::Signature,
     intf_sig: &crate::types::decl::Signature,
+    env: crate::types::typedtree::EnvRef,
 ) -> crate::types::typedtree::ModuleCoercion {
     use crate::types::decl::{AliasPresence, ModuleType, SignatureItem, ValueKind};
     use crate::types::includemod::is_runtime_component;
     use crate::types::typedtree::{EnvRef, ModuleCoercion, PrimitiveCoercion};
 
-    fn module_type_coercion(impl_mty: &ModuleType, intf_mty: &ModuleType) -> ModuleCoercion {
+    fn module_type_coercion(
+        impl_mty: &ModuleType,
+        intf_mty: &ModuleType,
+        env: EnvRef,
+    ) -> ModuleCoercion {
         match (impl_mty, intf_mty) {
             (
                 ModuleType::MtyAlias(pres_impl, impl_path),
@@ -7309,7 +7314,7 @@ fn build_name_based_coercion(
                 // structural coercions (compiler/ml/includemod.ml:253-292,
                 // 329-342), so an interface can hide fields inside an exported
                 // module without leaking the implementation block shape.
-                build_name_based_coercion(impl_sig, intf_sig)
+                build_name_based_coercion(impl_sig, intf_sig, env)
             }
             (
                 ModuleType::MtyFunctor {
@@ -7321,7 +7326,7 @@ fn build_name_based_coercion(
                     ..
                 },
             ) => {
-                let result = module_type_coercion(impl_result, intf_result);
+                let result = module_type_coercion(impl_result, intf_result, env);
                 if matches!(result, ModuleCoercion::Tcoerce_none) {
                     ModuleCoercion::Tcoerce_none
                 } else {
@@ -7393,6 +7398,7 @@ fn build_name_based_coercion(
                             ModuleCoercion::Tcoerce_primitive(PrimitiveCoercion {
                                 pc_desc: (**prim).clone(),
                                 pc_type: sig_desc.val_type,
+                                pc_env: env,
                                 pc_loc: impl_desc.val_loc,
                                 pc_id: *impl_id,
                             })
@@ -7403,7 +7409,7 @@ fn build_name_based_coercion(
                 (
                     SignatureItem::SigModule(_, sig_md, _),
                     SignatureItem::SigModule(_, impl_md, _),
-                ) => module_type_coercion(&impl_md.md_type, &sig_md.md_type),
+                ) => module_type_coercion(&impl_md.md_type, &sig_md.md_type, env),
                 _ => ModuleCoercion::Tcoerce_none,
             };
             coercions.push((pos, coercion));
@@ -7764,7 +7770,9 @@ fn compute_raw_implementation_coercion(
     // least filters the export block to the interface's exported items, so
     // functors and other implementation-only items stay out of the module
     // export block.
-    inclusion_result.unwrap_or_else(|_| build_name_based_coercion(impl_sig, &target_sig))
+    inclusion_result.unwrap_or_else(|_| {
+        build_name_based_coercion(impl_sig, &target_sig, type_ctx.store_typed_env(env))
+    })
 }
 
 /// Make the unit's own interface loadable: add the source directory to the
@@ -13337,7 +13345,7 @@ mod tests {
         };
         let sig = vec![SignatureItem::SigModule(module_id, md, RecStatus::TrecNot)];
 
-        let coercion = build_name_based_coercion(&sig, &sig);
+        let coercion = build_name_based_coercion(&sig, &sig, crate::types::typedtree::EnvRef(0));
 
         assert!(matches!(coercion, ModuleCoercion::Tcoerce_none));
     }

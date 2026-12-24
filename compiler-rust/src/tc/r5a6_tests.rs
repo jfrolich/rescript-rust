@@ -3,11 +3,10 @@
 //! which now has to refuse what the new one refuses and nothing more; the
 //! fixed programs carry the answers of an OCaml built from `compiler/`.
 
-use super::Declined;
 use super::decl_oracle::*;
 use super::r5a3_tests::{linear, run};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Declines, Refuses, RefusesLater},
+    Ocaml::{self, Accepts, Refuses},
     answers,
 };
 
@@ -24,9 +23,9 @@ fn generated_rings_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 1152,
-            refused: 1254,
-            tied: 94,
-            mutual: 826,
+            refused: 1338,
+            tied: 10,
+            mutual: 863,
             mutual_accepted: 719,
             ..Tally::default()
         }
@@ -43,9 +42,9 @@ fn generated_hidden_rings_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 2030,
-            refused: 377,
-            tied: 93,
-            mutual: 879,
+            refused: 451,
+            tied: 19,
+            mutual: 917,
             mutual_accepted: 824,
             ..Tally::default()
         }
@@ -57,25 +56,25 @@ fn generated_hidden_rings_agree_with_todays_checker() {
 #[test]
 fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused, mut tied, mut later) = (0, 0, 0, 0);
+    let (mut accepted, mut refused, mut tied) = (0, 0, 0);
     for hidden in [false, true] {
         for seed in 0..2500 {
             let [wrapped, plain] = generate_wrapped_ring(seed, hidden);
             if wrapped == plain {
                 continue;
             }
+            let judges = !tied_member(&plain);
             let (text, plain) = (source(&wrapped), source(&plain));
             match (side.judge(&text), old_judge(&plain)) {
                 (Verdict::Accepted(_), Verdict::Accepted(_)) => accepted += 1,
                 (Verdict::Rejected, Verdict::Rejected) => refused += 1,
-                (Verdict::Declined(Declined::TiedRecursion), _) => tied += 1,
-                (Verdict::Accepted(_), _) if waits_for_constraints(&plain) => later += 1,
+                (Verdict::Accepted(_), Verdict::Rejected) if !judges => tied += 1,
                 (new, old) => panic!("{text}new: {new:?}\ntoday, unwrapped: {old:?}"),
             }
         }
     }
-    println!("wrapped: accepted {accepted} refused {refused} tied {tied} later {later}");
-    assert_eq!((accepted, refused, tied, later), (1297, 677, 95, 0));
+    println!("wrapped: accepted {accepted} refused {refused} tied {tied}");
+    assert_eq!((accepted, refused, tied), (1297, 770, 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -339,36 +338,30 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         ]),
     ),
     // The parameter is a type, and the argument another: "In the definition of
-    // t, type t<string> should be t<int>". `t<string>` is no instance of `t`,
-    // which is step 18's to find.
+    // t, type t<string> should be t<int>". `t<string>` is no instance of `t`.
     (
         "type g<'a> = int\ntype rec t<'a> = (int as 'a, g<t<string>>)",
-        RefusesLater,
+        Refuses,
     ),
     // A member of the group given to an earlier abbreviation whose parameters
-    // are one variable, or of which one is a type. "The definition of t
-    // contains a cycle", twice; accepted; "The type abbreviation t is
-    // cyclic"; and "This type constructor expands to type .. but is used here
+    // are one variable, or of which one is a type. Accepted; "The type
+    // abbreviation t is cyclic"; and "This type constructor expands to type .. but is used here
     // with type ..", of step 10.
     (
-        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = (m<t<'a>, g<'a>> as 'a)",
-        TIED,
-    ),
-    (
-        "type g<'a> = int\ntype i<'a> = 'a\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>",
-        TIED,
-    ),
-    (
         "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<s, t>",
-        Declines(Declined::TiedRecursion, true),
+        Accepts(&[
+            "'0:a, '0:a | '0:a",
+            " | &0(int)",
+            " | &0(un<&1(s), &2(t)>)",
+        ]),
     ),
     (
         "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<t, s>",
-        TIED,
+        Refuses,
     ),
     (
         "type g<'a> = int\ntype p<'a, 'b> = 'a\ntype m<'a, 'b> = g<(array<'b> as 'a)>\ntype rec t<'a> = 'a and u<'a> = (g<m<t<'a>, p<int, 'a>>> as 'a)",
-        TIED,
+        Refuses,
     ),
     // Such an abbreviation without a member of the group, or in a group that
     // is not recursive; and a record, which is not expanded.
@@ -411,9 +404,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         Refuses,
     ),
 ];
-
-/// OCaml and today's checker refuse it.
-const TIED: Ocaml = Declines(Declined::TiedRecursion, false);
 
 /// Today's checker calls `un<s, t>` a cycle (CHECKER_DEPARTURES, G), and it
 /// unifies no stub (`r5a3_tests`), which the last two need.
@@ -534,7 +524,7 @@ fn checks_of_a_group_are_linear() {
             })
         },
         true,
-        100,
+        130,
     );
 }
 
@@ -604,8 +594,3 @@ fn checks_of_a_declaration_are_linear() {
     );
 }
 
-/// A row for each use of a member of the group.
-#[test]
-fn sizes() {
-    assert_eq!(std::mem::size_of::<super::decl_checks::Use>(), 8);
-}

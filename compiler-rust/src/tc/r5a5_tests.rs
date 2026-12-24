@@ -14,7 +14,7 @@ use super::expand::DATATYPE;
 use super::graph::{CONSTR, VAR};
 use super::r5a3_tests::{linear, run};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Refuses, RefusesLater},
+    Ocaml::{self, Accepts, Refuses},
     answers, list, reports_are_ocamls, uses_are_linear,
 };
 use crate::types::TypeDesc;
@@ -26,8 +26,7 @@ use crate::types::decl::{ConstructorArguments, TypeKind};
 
 /// Units of abbreviations, records and variants (labelled arrows, a
 /// constructor twice in a variant and across a group). What declines is an
-/// alias of a variable of a field's binder, and one tied recursion. `refused_later`
-/// is as in `r5a4_tests::generated_records_agree_with_todays_checker`.
+/// alias of a variable of a field's binder and nothing else.
 #[test]
 fn generated_variants_agree_with_todays_checker() {
     let tally = run(0..800, &generate_variants, Refusals::OfAnySlice);
@@ -37,9 +36,11 @@ fn generated_variants_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 422,
-            refused: 330,
-            refused_later: 27,
-            tied: 1,
+            refused: 358,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 20,
             mutual: 23,
             mutual_accepted: 6,
@@ -49,10 +50,7 @@ fn generated_variants_agree_with_todays_checker() {
     for seed in 0..800 {
         let text = source(&generate_variants(seed));
         if let Verdict::Declined(reason) = side.judge(&text) {
-            assert!(
-                matches!(reason, Declined::PolyType | Declined::TiedRecursion),
-                "{text}"
-            );
+            assert_eq!(reason, Declined::PolyType, "{text}");
         }
     }
 }
@@ -68,11 +66,13 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
         tally,
         Tally {
             accepted: 160,
-            refused: 294,
-            refused_later: 34,
-            tied: 1,
+            refused: 329,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 11,
-            mutual: 488,
+            mutual: 489,
             mutual_accepted: 160,
         }
     );
@@ -268,7 +268,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type rec a = array<a> and v = A(a)", Refuses),
     (
         "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x, array<int> as 'x) | B(b<string>)",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type rec v = A(v => int)",
@@ -320,11 +320,6 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
-        ("type t<'a> = A('a) constraint 'a = int", Constraint),
-        (
-            "type rec s = S(t<int>) and t<'a> = A('a) constraint 'a = int",
-            Constraint,
-        ),
         ("@unboxed type t = A(int)", Unboxed),
         ("@tag(\"kind\") type t = A | B(int)", VariantRuntime),
     ] {

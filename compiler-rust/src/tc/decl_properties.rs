@@ -6,12 +6,15 @@
 //! declaration has a row, a change goes only where it is read, and each of
 //! the seven bits of a row or a parameter is set once.
 
-use super::decl::{ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT};
-use super::expand::{IMMEDIATE_TYPE, MAY_NEG, MAY_POS};
-use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
+use super::decl::{
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
+};
+use super::expand::{ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
+use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::Checker;
-use super::{Declined, Stop};
+use super::Stop;
+use crate::fast_hash::AHashMap;
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{Attribute, TypeDeclaration, Variance};
 
@@ -85,6 +88,29 @@ pub struct Param {
     stated: Stated,
 }
 
+/// A declaration with a variable that is in a parameter and is none
+/// ([`Decls::held_variables`]). (R5a-8)
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Held {
+    type_index: u32,
+    /// Its rows of [`Properties::flows`].
+    flows: [u32; 2],
+}
+
+/// The high half of a key of [`Properties::classes`] that starts a type: what
+/// it is, with its type index or its length below. Else the high half is the
+/// class so far and the low half that of the next part, or its label under
+/// [`LABELLED`]. No class reaches bit 30.
+const OF_NODE: u32 = NONE;
+const OF_CONSTRUCTOR: u32 = NONE - 1;
+const OF_TUPLE: u32 = NONE - 2;
+const OF_ARROW: u32 = NONE - 3;
+const LABELLED: u32 = 1 << 30;
+
+/// Bit of an entry of [`Properties::work`]: its parts are done.
+const DONE: u32 = 1 << 31;
+
 /// The scratch of [`Decls::properties`], for one group.
 #[derive(Default)]
 pub struct Properties {
@@ -93,6 +119,20 @@ pub struct Properties {
     params: Vec<Param>,
     /// Types whose variance grew after their parts read it last.
     changed: Vec<u32>,
+    /// Scratch of [`Decls::held_variables`], as all below: the declarations
+    /// it is for.
+    held: Vec<Held>,
+    /// The classes of types that are equal once expanded: from the pair of
+    /// the class of a type's first parts and that of its next. A hash map
+    /// because no dense index of such pairs exists.
+    classes: AHashMap<u64, u32>,
+    /// By class: the variance in the parameters of the types of that class.
+    lower: Vec<u8>,
+    /// Types still to visit, or their rows, and the classes of those done.
+    work: Vec<Ty>,
+    done: Vec<u32>,
+    /// By row of the declaration: [`Properties::lower`] of its class.
+    deduced: Vec<u8>,
 }
 
 impl Properties {
@@ -103,19 +143,47 @@ impl Properties {
             parts,
             params,
             changed,
+            held,
+            classes,
+            lower,
+            work,
+            done,
+            deduced,
         } = self;
         flows.clear();
         parts.clear();
         params.clear();
         changed.clear();
+        held.clear();
+        classes.clear();
+        lower.clear();
+        work.clear();
+        done.clear();
+        deduced.clear();
+    }
+
+    /// The class of the type or part of one that `high` and `low` name. O(1).
+    fn class(&mut self, high: u32, low: u32) -> u32 {
+        let next = self.classes.len() as u32;
+        let key = u64::from(high) << 32 | u64::from(low);
+        *self.classes.entry(key).or_insert(next)
     }
 
     /// Every table as text.
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?}",
-            self.flows, self.parts, self.params, self.changed
+            "{:?} {:?} {:?} {:?} {:?} {} {:?} {:?} {:?} {:?}",
+            self.flows,
+            self.parts,
+            self.params,
+            self.changed,
+            self.held,
+            self.classes.len(),
+            self.lower,
+            self.work,
+            self.done,
+            self.deduced
         )
     }
 
@@ -147,6 +215,63 @@ impl Properties {
             byte => argument(variance, occurs[byte as usize]),
         };
         self.raise(part.to, variance);
+    }
+
+    /// `check` of the types of a body (compiler/ml/typedecl.ml:1207-1232)
+    /// from the rows on [`Properties::work`] down. `start` is the first row
+    /// of the declaration. 1 step a type and a part.
+    fn deduce(&mut self, c: &Checker, start: u32) -> Result<(), Stop> {
+        while let Some(at) = self.work.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let Flow { ty, param, parts, variance, waits } = self.flows[at.0 as usize];
+            let lower = self.deduced[(at.0 - start) as usize];
+            let positive = variance & MAY_POS != 0 && lower & POS == 0;
+            let negative = variance & MAY_NEG != 0 && lower & NEG == 0;
+            if waits || !(positive || negative) {
+                continue;
+            }
+            // Nothing waits any more: the mark of a type visited.
+            self.flows[at.0 as usize].waits = true;
+            if c.g.nodes[ty.0 as usize].tag() == VAR && param == NONE {
+                return Err(Stop::Error);
+            }
+            for part in parts..self.flows[at.0 as usize + 1].parts {
+                #[cfg(test)]
+                super::steps::tick();
+                self.work.push(Ty(self.parts[part as usize].to));
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of the last type's parts. O(1).
+    fn end_flows(&mut self) {
+        self.flows.push(Flow {
+            ty: Ty(NONE),
+            param: NONE,
+            parts: self.parts.len() as u32,
+            variance: 0,
+            waits: false,
+        });
+    }
+
+    /// Give the parts of every type on [`Properties::changed`] what it has,
+    /// until none changes. 1 step a part and a parameter for each time its
+    /// type grew, at most seven.
+    fn settle(&mut self, occurs: &mut [u8], first: u32) {
+        while let Some(at) = self.changed.pop() {
+            let flow = &mut self.flows[at as usize];
+            flow.waits = false;
+            let (start, mut param) = (flow.parts, flow.param);
+            for part in start..self.flows[at as usize + 1].parts {
+                self.read(occurs, part);
+            }
+            while param != NONE {
+                self.grow(occurs, first, param);
+                param = self.params[param as usize].same;
+            }
+        }
     }
 
     /// Parameter `at` of the group from what its node has now; when it got a
@@ -293,18 +418,22 @@ pub(super) fn is_immediate(arena: &ParseArena, attributes: &[Attribute]) -> bool
         .any(|(name, _)| arena.get_string(name.txt) == "immediate")
 }
 
+/// `is_hash` (compiler/ml/typedecl.ml:1360-1362). O(1).
+fn is_hash(arena: &ParseArena, declaration: &TypeDeclaration) -> bool {
+    arena.get_string(declaration.ptype_name.txt).starts_with('#')
+}
+
 impl Decls {
     /// Steps 20, 21 and 23 for the group just checked
     /// (`compute_properties_fixpoint`, compiler/ml/typedecl.ml:1385-1438,
     /// called at 1662-1672): the variance of every parameter goes to
     /// `TypeTable::occurs` and `TypeTable::injective_bits`, the immediacy to
     /// the rows. `Stop::Error` for `Bad_immediate_attribute`, and for
-    /// `Bad_variance` of a parameter that is a variable. Its other codes are
-    /// about a variable that is in a parameter and is none
-    /// (typedecl.ml:1187-1234): a declaration with one declines
-    /// ([`Declined::Constraint`], R5a-8). `Varying_anonymous` needs a stated
-    /// result (R6c). The signs of a type whose name starts with `#` are not
-    /// checked (`is_hash`, 1360-1362 and 1427-1431); `@immediate` is.
+    /// `Bad_variance` of a parameter that is a variable, and of a variable
+    /// that is in a parameter and is none ([`Decls::held_variables`]).
+    /// `Varying_anonymous` needs a stated result (R6c). Neither is asked of
+    /// a type whose name starts with `#` (`is_hash`, 1360-1362 and
+    /// 1427-1431); `@immediate` is.
     ///
     /// OCaml's rounds only add bits, and every rule keeps the order of the
     /// variances, so they end in the least solution, which does not depend on
@@ -338,38 +467,17 @@ impl Decls {
             self.params_of(c, self.group + at as u32, declaration);
         }
         for at in self.group..self.group + self.group_len {
-            self.flows_of(c, at, first)?;
+            self.flows_of(c, at, first);
         }
         let properties = &mut self.properties;
-        // The end of the last type's parts.
-        properties.flows.push(Flow {
-            ty: Ty(NONE),
-            param: NONE,
-            parts: properties.parts.len() as u32,
-            variance: 0,
-            waits: false,
-        });
-        let occurs = &mut c.types.occurs[..];
+        properties.end_flows();
         for at in 0..properties.params.len() as u32 {
-            properties.grow(occurs, first, at);
+            properties.grow(&mut c.types.occurs, first, at);
         }
-        while let Some(at) = properties.changed.pop() {
-            let flow = &mut properties.flows[at as usize];
-            flow.waits = false;
-            let (start, mut param) = (flow.parts, flow.param);
-            for part in start..properties.flows[at as usize + 1].parts {
-                properties.read(occurs, part);
-            }
-            while param != NONE {
-                properties.grow(occurs, first, param);
-                param = properties.params[param as usize].same;
-            }
-        }
+        properties.settle(&mut c.types.occurs, first);
         for (at, declaration) in (self.group..).zip(group) {
             let row = self.rows[at as usize];
-            let signs = !arena
-                .get_string(declaration.ptype_name.txt)
-                .starts_with('#');
+            let signs = !is_hash(arena, declaration);
             let mut injective = 0;
             for position in 0..u32::from(row.arity) {
                 #[cfg(test)]
@@ -386,7 +494,216 @@ impl Decls {
             }
             c.types.injective_bits[at as usize] = injective;
         }
+        let first = self.group;
+        let held = &mut self.properties.held;
+        held.retain(|held| !is_hash(arena, &group[(held.type_index - first) as usize]));
+        if !held.is_empty() {
+            // `backtrack` (1214-1222): an expansion can bind a variable.
+            let token = c.g.speculate();
+            let deduced = self.held_variables(c);
+            c.restore(token);
+            c.cleanup_abbrev();
+            deduced?;
+        }
         Ok(())
+    }
+
+    /// Of each declaration of the group with a variable that is in a
+    /// parameter and is none: where the body has that variable, it can be
+    /// deduced from the parameters, `Bad_variance` with the codes -1, -2 and
+    /// -3 ("a type variable cannot be deduced from the type parameters";
+    /// compiler/ml/typedecl.ml:1187-1234). The types of the body are read
+    /// from its roots down: one that occurs with no more than the variance of
+    /// the types of the parameters that are equal to it once expanded is
+    /// deduced and not entered; a variable that is not is the error.
+    ///
+    /// OCaml compares every type of the body with every one of the
+    /// parameters (`Ctype.equal`, 1217-1221). Here the types that are equal
+    /// have one class ([`Decls::class_of`]), which is asked only when the
+    /// nodes the body has from the parameters are not enough.
+    ///
+    /// Cost: 4 steps a type of the declaration and 1 a part; then, of a
+    /// declaration those do not settle, [`Decls::class_of`] of each type,
+    /// which expands it.
+    #[cold]
+    fn held_variables(&mut self, c: &mut Checker) -> Result<(), Stop> {
+        let base = self.rows[self.group as usize].params;
+        for at in 0..self.properties.held.len() {
+            let Held {
+                type_index,
+                flows: [start, end],
+            } = self.properties.held[at];
+            let row = self.rows[type_index as usize];
+            // The types of the parameters, with the variance written (1196-1205).
+            let marks = self.marks(c.g.nodes.len() as u32);
+            let seeds = self.properties.flows.len() as u32;
+            for at in row.params..row.params + u32::from(row.arity) {
+                #[cfg(test)]
+                super::steps::tick();
+                let stated = self.properties.params[(at - base) as usize].stated;
+                if stated.variable {
+                    continue;
+                }
+                let flow = self.flow(c, marks, seeds, self.params[at as usize]);
+                let variance = match stated.signs() {
+                    (true, true) => FULL,
+                    (true, false) => COVARIANT,
+                    _ => CONTRAVARIANT,
+                };
+                self.properties.raise(flow, variance);
+            }
+            self.parts_of_flows(c, marks, seeds, NONE);
+            let ends = self.properties.flows.len() as u32;
+            self.properties.end_flows();
+            self.properties.settle(&mut c.types.occurs, NONE);
+
+            // By node first, which expands nothing: a type of the body that is
+            // a node of the parameters is deduced by any test below too.
+            self.properties.deduced.resize((end - start) as usize, 0);
+            let nodes = self.marks(ends - seeds);
+            for at in seeds..ends {
+                let ty = self.properties.flows[at as usize].ty;
+                *self.mark(c, ty) = nodes + (at - seeds);
+            }
+            for at in start..end {
+                #[cfg(test)]
+                super::steps::tick();
+                let ty = self.properties.flows[at as usize].ty;
+                if let Some(met) = self.mark(c, ty).checked_sub(nodes) {
+                    let variance = self.properties.flows[(seeds + met) as usize].variance;
+                    self.properties.deduced[(at - start) as usize] = variance;
+                }
+            }
+            let deduced = self.deduce_body(c, type_index, start, end);
+            self.properties.deduced.clear();
+            if deduced.is_ok() {
+                continue;
+            }
+            self.properties.work.clear();
+            for flow in &mut self.properties.flows[start as usize..end as usize] {
+                flow.waits = false;
+            }
+
+            // A mark a class; those not used are given back below.
+            let classes = self.marks(1 << 30);
+            self.properties.classes.clear();
+            self.properties.lower.clear();
+            for at in seeds..ends {
+                let Flow { ty, variance, .. } = self.properties.flows[at as usize];
+                let class = self.class_of(c, classes, ty) as usize;
+                let lower = &mut self.properties.lower;
+                if class >= lower.len() {
+                    lower.resize(class + 1, 0);
+                }
+                lower[class] |= variance;
+            }
+            for at in start..end {
+                let ty = self.properties.flows[at as usize].ty;
+                let class = self.class_of(c, classes, ty);
+                let lower = self.properties.lower.get(class as usize);
+                let lower = lower.copied().unwrap_or(0);
+                self.properties.deduced.push(lower);
+            }
+            // No type has a class above this one.
+            self.next_mark = classes + 1 + self.properties.classes.len() as u32;
+
+            self.deduce_body(c, type_index, start, end)?;
+            self.properties.deduced.clear();
+        }
+        Ok(())
+    }
+
+    /// [`Properties::deduce`] for the body of a declaration, whose rows are
+    /// those from `start` to `end`. 1 step a type.
+    fn deduce_body(
+        &mut self,
+        c: &mut Checker,
+        type_index: u32,
+        start: u32,
+        end: u32,
+    ) -> Result<(), Stop> {
+        let row = self.rows[type_index as usize];
+        let marks = self.marks(end - start);
+        for at in start..end {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = self.properties.flows[at as usize].ty;
+            *self.mark(c, ty) = marks + (at - start);
+        }
+        if row.manifest.0 != NONE {
+            self.properties.work.push(row.manifest);
+        }
+        let members = self.types_of(row);
+        self.properties.work.extend_from_slice(&self.types[members]);
+        let mut roots = std::mem::take(&mut self.properties.work);
+        for ty in &mut roots {
+            let node = c.g.repr(*ty);
+            ty.0 = start + (*self.mark(c, node) - marks);
+        }
+        self.properties.work = roots;
+        self.properties.deduce(c, start)
+    }
+
+    /// The class of a type: two types have one when they are equal once
+    /// expanded (`Ctype.equal`, no renaming), so that a variable has its own.
+    /// So has a node of an extended kind, which no parameter holds: a
+    /// constraint has no polymorphic type. `marks` and the class above it is
+    /// the mark of a type whose class is known.
+    ///
+    /// 2 steps a type and one a part, once a walk of
+    /// [`Decls::held_variables`], and the expansions. A stack, no recursion;
+    /// ends, since no abbreviation keeps itself (step 13).
+    fn class_of(&mut self, c: &mut Checker, marks: u32, root: Ty) -> u32 {
+        let bottom = self.properties.done.len();
+        self.properties.work.push(root);
+        while let Some(ty) = self.properties.work.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let left = ty.0 & DONE != 0;
+            let ty = c.g.repr(Ty(ty.0 & !DONE));
+            let known = *self.mark(c, ty);
+            if known > marks {
+                self.properties.done.push(known - marks - 1);
+                continue;
+            }
+            // Step 18 found every use to be an instance: no clash.
+            let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
+            let node = c.g.nodes[head.0 as usize];
+            let mut parts = 0;
+            while !left && let Some(part) = c.child(node, parts) {
+                if parts == 0 {
+                    self.properties.work.push(Ty(ty.0 | DONE));
+                }
+                self.properties.work.push(part);
+                parts += 1;
+            }
+            if parts != 0 {
+                continue;
+            }
+            let mut class = match node.tag() {
+                CONSTR => self.properties.class(OF_CONSTRUCTOR, node.a),
+                TUPLE => self.properties.class(OF_TUPLE, node.arity()),
+                ARROW => self.properties.class(OF_ARROW, node.arity()),
+                _ => self.properties.class(OF_NODE, head.0),
+            };
+            let mut at = 0;
+            while left && c.child(node, at).is_some() {
+                #[cfg(test)]
+                super::steps::tick();
+                // The last part was pushed last, so it was done first.
+                let part = self.properties.done.pop().expect("a class a part");
+                class = self.properties.class(class, part);
+                if node.tag() == ARROW && at < node.arity() {
+                    let label = c.g.params[(node.b + at) as usize].label;
+                    class = self.properties.class(class | LABELLED, label);
+                }
+                at += 1;
+            }
+            *self.mark(c, ty) = marks + 1 + class;
+            self.properties.done.push(class);
+        }
+        debug_assert_eq!(self.properties.done.len(), bottom + 1);
+        self.properties.done.pop().expect("the class of the root")
     }
 
     /// Whether every declaration of the group is immediate
@@ -394,7 +711,7 @@ impl Decls {
     /// `Bad_immediate_attribute` for one that says so and is not (1420-1426).
     /// A variant is when every constructor is a constant; an abstract type
     /// when it says so; an abbreviation when the type its manifest names is,
-    /// and that one is done before it ([`super::decl_checks::Checks::order`]).
+    /// and that one is done before it ([`super::decl_checks::Checks::finished`]).
     /// `type t = |` is no syntax, so no variant without constructors gets here;
     /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
@@ -412,10 +729,10 @@ impl Decls {
                 self.set_immediate(c, type_index);
             }
         }
-        for at in 0..self.checks.order.len() {
+        for at in 0..self.checks.finished.len() {
             #[cfg(test)]
             super::steps::tick();
-            let type_index = self.checks.order[at];
+            let type_index = self.checks.finished[at];
             let manifest = c.g.repr(self.rows[type_index as usize].manifest);
             let node = c.g.nodes[manifest.0 as usize];
             if node.tag() == CONSTR && c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0 {
@@ -469,10 +786,11 @@ impl Decls {
     /// compiler/ml/typedecl.ml:1074-1164), and the variance the body starts
     /// with: covariant, and a mutable field both ways (`for_constr`,
     /// 1280-1286, 1354-1359). `first` is the byte of the group's first
-    /// parameter. Declines a variable that is no parameter: every variable of
-    /// a declaration is below a parameter (step 15), so it is one of
-    /// `fvl` (1190-1194). 1 step a type and a part.
-    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) -> Result<(), Stop> {
+    /// parameter. A declaration with a variable that is no parameter is
+    /// [`Held`]: every variable is below a parameter (step 15), so it is one
+    /// of `fvl` (1190-1194). 1 step a member's type, and
+    /// [`Decls::parts_of_flows`].
+    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) {
         let row = self.rows[type_index as usize];
         let base = self.rows[self.group as usize].params;
         // A node's mark is this one and the number of its row in the
@@ -499,15 +817,27 @@ impl Decls {
                 self.properties.raise(flow, variance);
             }
         }
+        if self.parts_of_flows(c, marks, start, first) {
+            let end = self.properties.flows.len() as u32;
+            self.properties.held.push(Held {
+                type_index,
+                flows: [start, end],
+            });
+        }
+    }
+
+    /// The parts of the types from row `start` on, whose marks start at
+    /// `marks`, and of those, until no new type is met; whether one is a
+    /// variable that is no parameter. 1 step a type and a part.
+    fn parts_of_flows(&mut self, c: &mut Checker, marks: u32, start: u32, first: u32) -> bool {
+        let mut held = false;
         let mut from = start;
         while let Some(&Flow { ty, param, .. }) = self.properties.flows.get(from as usize) {
             #[cfg(test)]
             super::steps::tick();
             self.properties.flows[from as usize].parts = self.properties.parts.len() as u32;
             let node = c.g.nodes[ty.0 as usize];
-            if node.tag() == VAR && param == NONE {
-                return Err(Stop::Declined(Declined::Constraint));
-            }
+            held |= node.tag() == VAR && param == NONE;
             // The byte of the constructor's first parameter. Every type has
             // its bytes: the predefined ones, those of other units and of
             // earlier groups from before, those of this group from above. The
@@ -531,6 +861,13 @@ impl Decls {
             while let Some(child) = c.child(node, at) {
                 #[cfg(test)]
                 super::steps::tick();
+                if node.tag() == CONSTR
+                    && c.types.constrained(node.a, at)
+                    && self.is_new_variable(c, node.a, child, marks)
+                {
+                    at += 1;
+                    continue;
+                }
                 let by = match node.tag() {
                     ARROW if at < node.arity() => TURNED,
                     CONSTR => bytes + at,
@@ -549,7 +886,21 @@ impl Decls {
             from += 1;
         }
         self.next_mark = marks + (from - start);
-        Ok(())
+        held
+    }
+
+    /// O(1): `child` is a new variable in an argument of an earlier type that
+    /// names itself in a constraint ([`Decls::names_itself`]), met by no type
+    /// whose marks start at `marks`. OCaml has no variable there.
+    fn is_new_variable(&mut self, c: &mut Checker, type_index: u32, child: Ty, marks: u32) -> bool {
+        if c.types.info(type_index).reserved & PLAIN_PARAMS != 0
+            || type_index >= self.group
+            || !self.names_itself(type_index)
+        {
+            return false;
+        }
+        let child = c.g.repr(child);
+        c.g.nodes[child.0 as usize].tag() == VAR && *self.mark(c, child) < marks
     }
 
     /// O(1) amortized: the row of a node of the declaration whose rows start

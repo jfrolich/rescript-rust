@@ -669,13 +669,16 @@ fn a_warm_builder_allocates_nothing_outside_the_arena() {
 
 #[test]
 fn a_warm_builder_builds_float_literals_without_allocating() {
-    // Warm: the arena chunk, and the tables as a unit like this one left them.
-    let texts = ["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."];
-    let literals: Vec<Number> =
-        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect();
+    // Warm: the arena chunk, and the tables as a unit of as many other
+    // literals, with a text as long, left them.
+    let literals = |texts: [&str; 8]| -> Vec<Number> {
+        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect()
+    };
+    let first = literals(["2.5", "9.", "2_000.375", "0.", "1e22", "-0.75", "4.5", "008.5"]);
+    let literals = literals(["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."]);
     let allocator = Allocator::with_capacity(64 << 20);
     let mut b = Builder::new(&allocator);
-    for literal in &literals {
+    for literal in &first {
         b.number(literal);
     }
     b.clear();

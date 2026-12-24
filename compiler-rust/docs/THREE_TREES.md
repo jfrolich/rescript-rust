@@ -1377,12 +1377,19 @@ string, not a handle of the unit, so no dense index exists for it. It is the
 only hash table of the slice.
 
 **Step 3** (`resolve_exports`). The declaration of exports a finished top
-level left undeclared, then `resolve_export_aliases` (its four arms in
-order: a kept function alias, the self-alias target, a reusable same-name
-binding, the alias chain), on the rows of the final block: the declarations
+level left undeclared, then `resolve_export_aliases` (its three arms in
+order: a kept function alias, the self-alias target, the alias chain), on the rows of the final block: the declarations
 the fold added are statements of it. The lowering returns the final
 statement list, the exported identifiers and the reserved names
 (`Lowered::coerced`).
+
+No arm compares initialisers, as `handle_exports` does not
+(`lam_coercion.ml:99-156`): a value that is a variable of the export's name is
+that variable, any other gets a binding of its own. Until 2026-12-24 an export
+took any binding with its name and an equal initialiser (`MovedReused`,
+`KeptReused`, `Reused`, `ReusableDeclared` below). Two reads of a mutable field
+are equal initialisers with different values, and the unit then exported the
+wrong one (`tests/tests/src/same_name_export_*.res`).
 
 **Cost**, asserted at 10,000 in `export.rs`: 2 steps per row and 8 per
 export for 10,000 exports of their own declarations (100,000 steps, no site
@@ -8821,14 +8828,18 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    function literal and a JSX element are not taken apart: no caller does.
 
 8. *`x === null || y === undefined` has an equality of its own*, OCaml's
-   structural `=` (`js_dump.ml:819`), not `equal`: `js_ir/equal.rs` for the naming
-   pass and the printer in use, `Builder::is_one_tree` for the seal. Two located
+   structural `=` (`js_dump.ml:819`), not `equal`: `js_ir/equal.rs` for the
+   printer in use, `Builder::is_one_tree` for the seal. Two located
    nodes are two, so with a source map `r.b === null || r.b === undefined` stays two
    tests; so do two functions that bind a variable, `1.50` and `1.5`, `'a'` and
-   `97`. The seal asks its caller about the ids it was given (`Unit::is_one`).
-   Whatever is one tree to the naming pass must be one to the seal, or the right
-   target prints without its names; the bound variable of a range and the hole of
-   raw JavaScript, which only the builder has, are therefore not compared.
+   `97`, `/* A */0` and `0`. The seal asks its caller about the ids it was given
+   (`Unit::is_one`). The two must answer alike, both ways: what is one tree to the
+   printer in use only, the seal prints twice; what is one to the seal only, it
+   prints once, and a call is lost. What the first reads and no row holds is listed
+   in `emit/builder_equal.rs`; `one_tree` asks both about each such pair.
+   The naming pass and the replay do not ask: they read both targets. Two that are
+   one tree have the same free variables and binders, so the second reserves the
+   names the first has reserved and changes no name, printed or not.
 
 #### T6: forms where OCaml's program does not run
 
@@ -9450,7 +9461,7 @@ walk, seal, print (`emit/program.rs`, `Worker::emit`).
 **What is left of `walk.rs`** is read by the naming pass, which has to meet the
 names in the order they are printed: `prints_declaration`, `function_form` (with
 `eta_target`), `undefined`, `return_undefined`, `omitted_expression`,
-`else_omitted`, `else_if`, `nullish_target`, `block_elements`,
+`else_omitted`, `else_if`, `block_elements`,
 `expression_comment` (with `pure_call`), `tail_effect`, `statement_children` (with
 `finish_binding`), `optional_argument`, `string_children`, `string_leaves`,
 `jsx_form`, `rest_declaration`. The walk itself reads `expression_comment`, `pure_call`, `string_children` and

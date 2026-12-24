@@ -10,9 +10,10 @@ use super::decl_properties::*;
 use super::expand::{MAY_NEG, MAY_POS};
 use super::r5a3_tests::{linear, run, with_group};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Refuses, RefusesLater},
+    Ocaml::{self, Accepts, Refuses},
     answers,
 };
+use crate::cmi::persistent_env::ModuleRegistry;
 use crate::parser::ast::Variance;
 
 // ---------------------------------------------------------------------------
@@ -28,9 +29,11 @@ fn generated_signs_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 1294,
-            refused: 1088,
-            refused_later: 58,
-            tied: 2,
+            refused: 1148,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 58,
             mutual: 64,
             mutual_accepted: 20
@@ -50,11 +53,19 @@ fn generated_rounds_agree_with_todays_checker() {
             refused: 583,
             refused_later: 0,
             tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 0,
             mutual: 750,
             mutual_accepted: 560
         }
     );
+}
+
+/// Today's checker refuses the text for a constraint.
+fn unsatisfied(text: &str) -> bool {
+    todays_answer(&ModuleRegistry::new(), text)
+        .is_err_and(|error| error.contains("Constraints are not satisfied"))
 }
 
 /// A private type, which declines before R6f (`Declined::PrivateType`), is
@@ -88,7 +99,8 @@ fn the_signs_of_a_private_type_count() {
             .collect();
         let old = match old_judge(&private) {
             Verdict::Accepted(signature) => Some(variance_lines(&signature)),
-            _ if waits_for_constraints(&private) => continue,
+            // A private abbreviation is not expanded to match a use.
+            _ if unsatisfied(&private) => continue,
             _ => None,
         };
         side.check(&source(&plain)).unwrap();
@@ -374,13 +386,6 @@ fn a_type_of_more_than_sixteen_bits_of_parameters_declines() {
 // Fixed programs with OCaml's answers.
 // ---------------------------------------------------------------------------
 
-/// Programs that today's checker answers wrongly (CHECKER_DEPARTURES, H).
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type a<+'p, -'q> = {x: ('p as 'q)}",
-    "type \\\"#foo\"<+'p> = 'p => int",
-    "type \\\"#foo\"<+'p> = {mutable x: 'p}",
-];
-
 const PROGRAMS: &[(&str, Ocaml)] = &[
     // Two parameters that are one variable: "The 2nd type parameter was
     // expected to be contravariant, but it is injective covariant".
@@ -504,7 +509,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("@immediate type t = unknown", Refuses),
     // A universal variable leaves its binder through a parameter that an
     // earlier type drops (ctype.ml:1595-1602): an abbreviation is expanded in
-    // the check of the constraints, a variant is not (R5a-8).
+    // the check of the constraints, a variant is not.
     (
         "type t0<'p> = int\ntype t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}",
         Accepts(&[
@@ -514,13 +519,13 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
     (
         "type t0<'p> = A\ntype t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}",
-        RefusesLater,
+        Refuses,
     ),
 ];
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS, &[]);
 }
 
 /// `Builtin_attributes.immediate` reads the name only: a payload, a second one
@@ -613,23 +618,20 @@ fn types_of_other_units_have_their_variance() {
 /// is not unbound, and OCaml checks what it is used with in the parameters
 /// (typedecl.ml:1187-1234). It refuses the second program ("a type variable
 /// cannot be deduced from the type parameters") and accepts the others.
-/// R5a-8 has that check.
 #[test]
-fn a_variable_that_is_no_parameter_declines() {
+fn a_variable_that_is_no_parameter_is_deduced_from_one() {
     let mut side = NewSide::new();
     let b = "and b<'r, 't> = g<(list<'t> as 'r)>";
     let a = "(list<b<list<string>, string>> as 'p, list<int> as 'p)";
-    for text in [
-        format!("type g<'z> = int\ntype rec a<'p> = {{x: {a}}} {b}"),
-        format!("type g<'z> = int\ntype rec a<-'p> = {{x: {a}}} {b}"),
-        format!("type g<'z> = int\ntype rec a<+'p> = {{x: {a}}} {b}"),
-        "type rec a<'p, 's> = {x: (array<b<'s, int>> as 'p, array<list<'s>> as 'p)} and b<'q, 'r> = list<'q>".to_string(),
+    for (text, accepted) in [
+        (format!("type g<'z> = int\ntype rec a<'p> = {{x: {a}}} {b}"), true),
+        (format!("type g<'z> = int\ntype rec a<-'p> = {{x: {a}}} {b}"), false),
+        (format!("type g<'z> = int\ntype rec a<+'p> = {{x: {a}}} {b}"), true),
+        ("type rec a<'p, 's> = {x: (array<b<'s, int>> as 'p, array<list<'s>> as 'p)} and b<'q, 'r> = list<'q>".to_string(), true),
     ] {
-        assert_eq!(
-            side.judge(&text),
-            Verdict::Declined(Declined::Constraint),
-            "{text}"
-        );
+        let answer = side.judge(&text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}");
+        assert_ne!(matches!(answer, Verdict::Rejected), accepted, "{text}");
     }
     // One that is a parameter does not matter.
     assert!(matches!(

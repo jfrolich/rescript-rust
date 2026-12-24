@@ -1,179 +1,1055 @@
 //! The checks of a generalized group of type declarations that read its
-//! types and write none (steps 12 to 15 of CHECKER_REWRITE 10.3; 10.16):
-//! no abbreviation is its own expansion, an abbreviation that names itself
-//! where that is allowed does so with its own parameters, and every variable
-//! is a parameter. (R5a-6)
+//! types and write none (steps 12 to 15 of CHECKER_REWRITE 10.3; 10.16,
+//! 10.21): no abbreviation is its own expansion, an abbreviation that names
+//! itself where that is allowed does so with its own parameters, and every
+//! variable is a parameter. (R5a-6, R5a-8)
 //!
 //! OCaml walks instances and expands them. These walk the declarations' own
-//! generic nodes, each once a declaration, and follow the use of an
-//! abbreviation of the group to that abbreviation's manifest instead of a
-//! copy of it. What an expansion does to a use of an earlier abbreviation is
-//! known from two facts of its declaration, [`Checks::kept`] and
-//! [`Checks::heads`].
+//! types, and follow the use of an abbreviation to its manifest instead of a
+//! copy of it. The manifests are read where `Decls::install` captured them,
+//! as templates: no node of one is a node of another. What an expansion does
+//! to the arguments of a use is known from the [`Part`]s of the parameters.
 
-use super::decl::{DeclRow, Decls, NO_DECL};
-use super::expand::{ABBREV, ALIAS, PRIVATE};
+use super::Stop;
+use super::decl::Decls;
 use super::foreign::ForeignTypes;
-use super::graph::{CONSTR, NONE, Node, Ty, VAR};
+use super::expand::{ABBREV, ALIAS, PLAIN_PARAMS, PRIVATE, PROJECTS, Projected};
+use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
+use super::segment::EXTENDED;
+use super::template::RELATIVE;
 use super::unify::{Checker, childless};
-use super::walk::typetexp::AnnotState;
-use super::{Declined, Stop};
 
-/// A use of an abbreviation of the group in the manifest of another, or in
-/// its own.
+/// A type inside a declaration's parameters: the parameter itself, or a type
+/// below one that a constraint gave a structure. What stands for it in a use
+/// is the argument, or the type at the same place below the argument. 16
+/// bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct Use {
-    /// The constructor node.
-    pub ty: Ty,
-    /// It is met only below an argument that the expansion of an earlier
-    /// abbreviation drops.
-    pub dropped: bool,
+pub struct Part {
+    /// The part it is a child of, or `NONE` for a parameter.
+    pub parent: u32,
+    /// The position of the parameter, or of the child.
+    pub at: u32,
+    /// The template node of the structure it has; [`VARIABLE`], or [`SAME`]
+    /// for a parameter that is a type an earlier parameter has.
+    pub shape: u32,
+    /// The template node, or `NONE` for one inside an expansion.
+    pub node: u32,
 }
+
+/// [`Checks::kept`]: the full expansion of the abbreviation has the part.
+const KEPT: u8 = 1;
+/// Its manifest has it as it is written, for a type whose parameters are no
+/// distinct variables.
+const WRITTEN: u8 = 2;
+/// A part below it is written.
+const PASSED: u8 = 4;
+/// Of a type's first part: a parameter of the type names the type itself.
+const NAMES_ITSELF: u8 = 8;
+
+/// [`Part::shape`] of a variable.
+const VARIABLE: u32 = NONE;
+/// [`Part::shape`] of a parameter that an earlier one binds.
+const SAME: u32 = NONE - 1;
+
+/// A type of a manifest as seen from the type an evaluation started at. 12
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct At {
+    /// The template node.
+    node: u32,
+    /// The row of `TypeTable::manifests` it is in.
+    manifest: u32,
+    /// The [`Entered`] row of the use whose expansion it is in, or `NONE`
+    /// where the evaluation started.
+    env: u32,
+}
+
+/// The expansion of a use was entered: where the use is.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct Entered {
+    site: At,
+}
+
+/// What an evaluation ended at.
+#[derive(Clone, Copy, Debug)]
+enum Head {
+    /// A structure, or a type without children that is no abbreviation.
+    Structure(At),
+    /// A variable that is this part of the declaration it started in.
+    Part(u32),
+    /// The type the last demand asked for ([`Decls::argument`]).
+    Reached(At),
+    /// A variable without a part inside an expansion, or one a demand was
+    /// made of, or a structure other than the demanded one: the use is no
+    /// instance of its declaration, which step 18 refuses.
+    Stuck,
+    /// A variable of the declaration it started in, this node, that has no
+    /// part.
+    Free(u32),
+    /// The parts of this type are not built yet.
+    Needs(u32),
+    /// More than [`LIMIT`] steps.
+    Endless,
+}
+
+/// The steps an evaluation may take, and all those for the parts of one type
+/// together ([`Checks::fuel`]). A type whose head needs itself needs
+/// any number; OCaml refuses the group or overflows its stack, which holds
+/// about 40,000 expansions, one inside the other.
+const LIMIT: u32 = 1 << 20;
+
+/// The parts a type may have. One whose parameter holds itself, once expanded
+/// (`type rec t<'a> = (array<int> as 'a, array<t<'a>> as 'a)`), has any
+/// number, and its declaration is refused as a cycle.
+const PARTS: u32 = 1 << 17;
+
+/// A walk of [`Decls::walk`]: everything one type keeps.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct Walk {
+    /// The type, or `NONE` for the walk of the dropped arguments, and the
+    /// row it is in.
+    node: u32,
+    manifest: u32,
+    /// Where its entries of [`Checks::items`] and [`Checks::found`] start.
+    items: u32,
+    found: u32,
+    /// Its marks: [`ENTERED`], [`QUIET`] and [`LEFT`] from here.
+    marks: u32,
+    /// The abbreviation whose manifest the type is, or `NONE`.
+    type_index: u32,
+}
+
+/// A type still to visit, with [`SILENT`], [`LEAVE`] and [`FIRST`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct Item {
+    at: At,
+    flags: u32,
+}
+
+/// The expansion does not keep the type, but it is checked as if it did.
+const SILENT: u32 = 1;
+/// The children of the node are done.
+const LEAVE: u32 = 2;
+/// The type the walk is of.
+const FIRST: u32 = 4;
+
+/// On the way to the type visited now.
+const ENTERED: u32 = 0;
+/// Done, below a type that is not kept.
+const QUIET: u32 = 1;
+/// Done.
+const LEFT: u32 = 2;
+
+/// [`Checks::walks`] of a type no walk was of, and of one whose walk is under
+/// way; else its row of [`Checks::sets`] plus two.
+const UNKNOWN: u32 = 0;
+const OPEN: u32 = 1;
+
+/// [`Checks::heads`] of a type not evaluated yet, and of one that is no part
+/// once expanded; else that part plus two.
+const NO_PART: u32 = 1;
 
 /// What the checks of a group read of earlier declarations, and their
 /// scratch, which is emptied where it is used.
 #[derive(Default)]
 pub struct Checks {
-    /// Parallel to `Decls::params`: the parameter occurs in the full
-    /// expansion of its abbreviation. False for every parameter of a
-    /// declaration that is no abbreviation.
-    pub kept: Vec<bool>,
-    /// By type index: of an abbreviation whose full expansion is one of its
-    /// parameters, that parameter's position; else `NONE`, as beyond the end.
-    pub heads: Vec<u32>,
-    /// How many of `ForeignTypes::rows` have their two facts
-    /// ([`Decls::facts_of_other_units`]).
+    /// The parts of every abbreviation, those of one together: first its
+    /// parameters, then the parts below them.
+    pub parts: Vec<Part>,
+    /// Parallel to `parts`: [`KEPT`], [`WRITTEN`], [`PASSED`].
+    pub kept: Vec<u8>,
+    /// By type index: the first part of an abbreviation, and how many.
+    parts_of: Vec<[u32; 2]>,
+    /// By template node: its part of its declaration, or `NONE`.
+    slots: Vec<u32>,
+    /// By template node: [`UNKNOWN`], [`NO_PART`] or a part plus two.
+    heads: Vec<u32>,
+    /// By template node: [`UNKNOWN`], [`OPEN`] or a row of `sets` plus two.
+    walks: Vec<u32>,
+    /// Slices of `set`: the parts a walked type keeps.
+    sets: Vec<[u32; 2]>,
+    set: Vec<u32>,
+    /// By template node: the mark of the last walk that met it, and by part
+    /// that of the last walk that found it.
+    marks: Vec<u32>,
+    part_marks: Vec<u32>,
+    next_mark: u32,
+    /// The type table's rows below this have their parts, and the rows of
+    /// `ForeignTypes` below that their walks.
+    types: u32,
     others: u32,
-    /// Types still to visit; [`LEAVE`] marks a node whose children are done.
-    work: Vec<Ty>,
+    /// The template nodes from here on are the group's.
+    own: u32,
+    /// The steps the evaluation under way may still take.
+    fuel: u32,
+    /// The parts under way need themselves ([`Decls::direct_argument`]).
+    direct: bool,
+    /// Written with the `Stop::Error` of [`Decls::build_parts`]: the type
+    /// that is cyclic. Read by [`Decls::check_group`].
+    pub cyclic: u32,
+    /// A type of the group has a variable that no parameter holds
+    /// (`Unbound_type_var`): refused after the walks, which have errors of
+    /// their own (compiler/ml/typedecl.ml:1595-1625).
+    pub unbound: bool,
+    /// A walk met a use that would have closed a cycle but is no instance of
+    /// its declaration ([`Decls::clashes`]).
+    pub clashed: bool,
+    /// The uses whose expansions were entered.
+    entered: Vec<Entered>,
+    /// The parts an evaluation has to go to, the next one last.
+    demands: Vec<u32>,
+    /// The types an evaluation went through where it started, whose head is
+    /// its own.
+    passed: Vec<u32>,
+    stack: Vec<Walk>,
+    items: Vec<Item>,
+    /// Types of a parameter that wait for others of it.
+    later: Vec<Item>,
+    found: Vec<u32>,
     /// Arguments an expansion drops, visited after everything that is kept.
-    dropped: Vec<Ty>,
+    dropped: Vec<At>,
+    /// Whether the group had one.
+    any_dropped: bool,
+    /// The manifests with a use that is no instance of its declaration.
+    stuck: Vec<u32>,
+    /// Whether a member of the group has a use whose parameters are no
+    /// distinct variables.
+    member_parts: bool,
+    /// Types still to visit; [`DONE`] marks a node whose children are done.
+    work: Vec<Ty>,
+    below: Vec<Ty>,
     /// The uses of every declaration of the group, one after the other, and
     /// where those of each start, with the end of the last.
-    uses: Vec<Use>,
+    uses: Vec<At>,
     starts: Vec<u32>,
-    /// The abbreviations of the group, each after every one it names.
-    pub order: Vec<u32>,
-    /// Declarations met by [`Decls::same_parameters`] whose set is not done.
-    stack: Vec<u32>,
+    /// The declarations of the group under way, in the order met.
+    order: Vec<u32>,
+    /// The abbreviations of the group, each after those its manifest names:
+    /// of a use an expansion drops, only when it is no cycle. One can be here
+    /// twice. Read by `Decls::immediacies`.
+    pub finished: Vec<u32>,
     /// By declaration of the group: where a walk over the uses is with it.
-    /// 0 is not met; the walks say what the others are.
     states: Vec<u32>,
-    /// Declarations under way, each with the next of its uses and, for
-    /// [`Decls::same_parameters`], the first declaration met that it reaches.
+    /// Declarations under way, each with the next of its uses and the first
+    /// declaration met that it reaches.
     path: Vec<[u32; 3]>,
-    /// By slot of `Decls::params` of the group, from its first: the position
-    /// of the parameter it has to be, in the first declaration of its set
+    /// By part: the part of the first declaration of its set it has to be
     /// ([`Decls::same_labels`]).
     labels: Vec<u32>,
-    /// By such a position: the declaration that has a parameter with it, and
-    /// that parameter.
+    /// By such a part, from that declaration's first: the declaration that
+    /// has a part with it, and that part.
     owners: Vec<[u32; 2]>,
 }
 
 /// Bit of an entry of [`Checks::work`]; a node's index has 30.
-const LEAVE: u32 = 1 << 31;
+const DONE: u32 = 1 << 31;
 
 impl Checks {
     /// Every table as text.
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            self.parts,
             self.kept,
+            self.parts_of,
+            self.slots,
             self.heads,
+            self.walks,
+            self.sets,
+            self.set,
+            self.types,
             self.others,
-            self.work,
-            self.dropped,
-            self.uses,
-            self.starts,
-            self.order,
-            self.stack,
-            self.states,
-            self.path,
-            self.labels,
-            self.owners
+            self.own,
+            self.entered.len(),
+            self.demands.len(),
+            self.passed.len(),
+            self.stack.len(),
+            self.items.len(),
+            self.found.len(),
+            self.dropped.len() + self.stuck.len(),
+            self.uses.len(),
+            self.labels.len(),
+            self.path.len(),
         )
     }
 
     /// Forget the unit: O(1) a pool. The pattern names every field, as that
-    /// of [`Decls::reset`]. The predefined types have no abbreviation
-    /// with parameters, so nothing of them is kept.
+    /// of [`Decls::reset`]. The marks stay: no later walk uses one again.
     pub(super) fn reset(&mut self) {
         let Checks {
+            parts,
             kept,
+            parts_of,
+            slots,
             heads,
+            walks,
+            sets,
+            set,
+            marks: _,
+            part_marks: _,
+            next_mark: _,
+            types,
             others,
-            work,
+            own,
+            fuel: _,
+            direct,
+            cyclic,
+            unbound,
+            clashed,
+            entered,
+            demands,
+            passed,
+            stack,
+            items,
+            later,
+            found,
             dropped,
+            any_dropped,
+            stuck,
+            member_parts,
+            work,
+            below,
             uses,
             starts,
             order,
-            stack,
+            finished,
             states,
             path,
             labels,
             owners,
         } = self;
+        parts.clear();
         kept.clear();
+        parts_of.clear();
+        slots.clear();
         heads.clear();
+        walks.clear();
+        sets.clear();
+        set.clear();
+        *types = 0;
         *others = 0;
-        work.clear();
+        *own = 0;
+        *direct = false;
+        *cyclic = NONE;
+        *unbound = false;
+        *clashed = false;
+        entered.clear();
+        demands.clear();
+        passed.clear();
+        stack.clear();
+        items.clear();
+        later.clear();
+        found.clear();
         dropped.clear();
+        *any_dropped = false;
+        stuck.clear();
+        *member_parts = false;
+        work.clear();
+        below.clear();
         uses.clear();
         starts.clear();
         order.clear();
-        stack.clear();
+        finished.clear();
         states.clear();
         path.clear();
         labels.clear();
         owners.clear();
     }
+
+    /// Three marks no walk has used, the first of them. O(1).
+    fn fresh_marks(&mut self) -> u32 {
+        let first = self.next_mark.max(1);
+        let (first, next) = match first.checked_add(3) {
+            Some(next) => (first, next),
+            None => {
+                self.marks.fill(0);
+                self.part_marks.fill(0);
+                (1, 4)
+            }
+        };
+        self.next_mark = next;
+        first
+    }
 }
 
-/// The marks of one declaration's walk ([`Decls::marks`]), from the first.
-const PARAMETER: u32 = 0;
-const ENTERED: u32 = 1;
-const LEFT: u32 = 2;
+/// The marks of a declaration's walk ([`Decls::marks`]), from the first.
+/// [`ENTERED`] and [`LEFT`] are two others of it.
+const PARAMETER: u32 = QUIET;
+
+/// O(1): a template node; a type that is not the declaration's own (`NONE`)
+/// reads as one without children.
+fn node_of(c: &Checker, node: u32) -> Node {
+    match c.g.template_nodes.get(node as usize) {
+        Some(&node) => node,
+        None => Node {
+            head: TUPLE,
+            level: 0,
+            a: 0,
+            b: 0,
+        },
+    }
+}
+
+/// O(1): the template node a reference inside row `manifest` names.
+fn target(c: &Checker, manifest: u32, reference: Ty) -> u32 {
+    if reference.0 & RELATIVE == 0 {
+        return NONE;
+    }
+    c.types.manifests[manifest as usize].template.nodes + (reference.0 & !RELATIVE)
+}
+
+/// O(1): child `index` of a node of row `manifest`, as `Checker::child`
+/// orders them, or `None` past the last.
+fn child_of(c: &Checker, manifest: u32, node: Node, index: u32) -> Option<u32> {
+    let arity = node.arity();
+    let pools = c.types.manifests[manifest as usize].template.pools as usize;
+    let list = |at: u32| c.g.template_lists[(c.g.template_pools[pools].lists + at) as usize];
+    let reference = match node.tag() {
+        ARROW if index < arity => {
+            let first = c.g.template_pools[pools].params + node.b;
+            c.g.template_params[(first + index) as usize].ty
+        }
+        ARROW if index == arity => Ty(node.a),
+        CONSTR if index < arity => list(node.b + 1 + index),
+        TUPLE if index < arity => list(node.b + index),
+        _ => return None,
+    };
+    Some(target(c, manifest, reference))
+}
+
+/// O(1): the root of the manifest in row `manifest`.
+fn root_of(c: &Checker, manifest: u32) -> u32 {
+    target(c, manifest, c.types.manifests[manifest as usize].body)
+}
+
+/// O(1): nothing is below the node, expanded or not.
+fn ends(c: &Checker, node: Node) -> bool {
+    childless(node) && abbreviation(c, node).is_none()
+}
+
+/// O(1): both are one constructor, or two tuples or arrows of one length.
+fn same_structure(left: Node, right: Node) -> bool {
+    let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
+    kind(left) == kind(right) && (left.tag() != CONSTR || left.a == right.a)
+}
+
+/// O(1): of a constructor whose type has a manifest, that type
+/// (`find_type_expansion_opt`, compiler/ml/env.ml: a private one too). A
+/// spelling of a private abbreviation of another unit (`expand::ALIAS`)
+/// expands to the declaration, and that one on.
+fn abbreviation(c: &Checker, node: Node) -> Option<u32> {
+    if node.tag() != CONSTR {
+        return None;
+    }
+    let mut index = node.a;
+    let mut info = c.types.info(index);
+    if info.flags & ALIAS != 0 {
+        index = info.manifest;
+        info = c.types.info(index);
+    }
+    (info.flags & (ABBREV | PRIVATE) != 0).then_some(index)
+}
+
+// ---------------------------------------------------------------------------
+// What stands for a part of a parameter, and what a type is once expanded.
+// ---------------------------------------------------------------------------
 
 impl Decls {
-    /// Declines the group just translated when it gives one of its members to
-    /// an earlier abbreviation whose parameters are no plain variables, all
-    /// different (`Declined::TiedRecursion`). To expand such a use is to
-    /// unify its arguments with the parameters and so with each other. While
-    /// the group is open one of them can be a stub, so this ties nothing for
-    /// good; OCaml does it again in `check_well_founded`, on the finished
-    /// types, and what it answers depends on which argument comes first
-    /// (CHECKER_REWRITE 10.16, decision 49; R5a-8).
-    ///
-    /// 1 step a node below the arguments of those uses ([`AnnotState::tied`]),
-    /// each once; none for a group without one.
-    pub(super) fn tied_recursion(&mut self, c: &mut Checker, st: &AnnotState) -> Result<(), Stop> {
-        if st.tied.is_empty() {
-            return Ok(());
-        }
-        let met = self.marks(1);
-        self.checks.work.clear();
-        for &ty in &st.tied {
-            self.push_children(c, c.g.nodes[ty.0 as usize]);
-        }
-        while let Some(ty) = self.checks.work.pop() {
+    /// O(1) amortized: the arguments at `site` stand for the parameters of
+    /// the type whose expansion is entered.
+    fn enter_use(&mut self, site: At) -> u32 {
+        self.checks.entered.push(Entered { site });
+        self.checks.entered.len() as u32 - 1
+    }
+
+    /// What stands for `part` at a use: the argument of its parameter, with
+    /// the way down from there on [`Checks::demands`]. 1 step a level.
+    fn argument(&mut self, c: &Checker, site: At, mut part: u32) -> At {
+        loop {
             #[cfg(test)]
             super::steps::tick();
-            let ty = c.g.repr(ty);
-            if std::mem::replace(self.mark(c, ty), met) == met {
+            self.checks.fuel = self.checks.fuel.saturating_sub(1);
+            let row = self.checks.parts[part as usize];
+            if row.parent == NONE {
+                let node = node_of(c, site.node);
+                let node = child_of(c, site.manifest, node, row.at);
+                let node = node.expect("a use has an argument a parameter");
+                return At { node, ..site };
+            }
+            self.checks.demands.push(part);
+            part = row.parent;
+        }
+    }
+
+    /// The type `at` with its head expanded, as an abstract machine that
+    /// makes no type: a use goes on in the manifest of its declaration, a
+    /// parameter in the argument, and a demand in the child of the structure
+    /// it was waiting for. With `reach` it ends where the last demand does;
+    /// without, a type whose head is known not to be a parameter can be the
+    /// answer when `part` asks only which one it is.
+    ///
+    /// The demands above `base` are taken off on every way out. 1 step an
+    /// expansion, a parameter and a level of a demand. Where the head of a
+    /// type was asked for in its own declaration it is kept
+    /// ([`Checks::heads`]), so a chain is passed once.
+    fn evaluate(&mut self, c: &Checker, at: At, base: usize, reach: bool, part: bool) -> Head {
+        self.checks.passed.clear();
+        let head = self.evaluate_from(c, at, base, reach, part);
+        self.checks.demands.truncate(base);
+        let known = match head {
+            Head::Part(part) => part + 2,
+            Head::Structure(_) => NO_PART,
+            _ => return head,
+        };
+        while let Some(node) = self.checks.passed.pop() {
+            self.checks.heads[node as usize] = known;
+        }
+        head
+    }
+
+    /// The loop of [`Decls::evaluate`], which states its cost.
+    fn evaluate_from(
+        &mut self,
+        c: &Checker,
+        mut at: At,
+        base: usize,
+        reach: bool,
+        part: bool,
+    ) -> Head {
+        let mut demanded = self.checks.demands.len() > base;
+        if reach && !demanded {
+            return Head::Reached(at);
+        }
+        while self.checks.fuel != 0 {
+            #[cfg(test)]
+            super::steps::tick();
+            self.checks.fuel -= 1;
+            if at.env == NONE && !demanded && at.node != NONE {
+                match self.checks.heads[at.node as usize] {
+                    UNKNOWN => self.checks.passed.push(at.node),
+                    NO_PART if part => return Head::Structure(at),
+                    NO_PART => {}
+                    known => return Head::Part(known - 2),
+                }
+            }
+            let node = node_of(c, at.node);
+            if node.tag() == VAR {
+                let slot = self.checks.slots[at.node as usize];
+                if slot == NONE {
+                    if let Some(argument) = self.direct_argument(c, at) {
+                        at = argument;
+                        continue;
+                    }
+                    return match self.unbuilt_site(c, at.env) {
+                        Some(index) => Head::Needs(index),
+                        None if at.env == NONE && !demanded => Head::Free(at.node),
+                        None => Head::Stuck,
+                    };
+                }
+                if at.env == NONE {
+                    return if demanded { Head::Stuck } else { Head::Part(slot) };
+                }
+                at = self.argument(c, self.checks.entered[at.env as usize].site, slot);
+            } else if let Some(index) = abbreviation(c, node) {
+                let info = c.types.info(index);
+                let root = root_of(c, info.manifest);
+                match self.checks.heads.get(root as usize).copied() {
+                    None | Some(UNKNOWN) => {}
+                    Some(NO_PART) if part && !demanded => return Head::Structure(at),
+                    Some(NO_PART) => {}
+                    Some(known) => {
+                        at = self.argument(c, at, known - 2);
+                        demanded = self.checks.demands.len() > base;
+                        continue;
+                    }
+                }
+                at = At {
+                    node: root,
+                    manifest: info.manifest,
+                    env: self.enter_use(at),
+                };
+            } else if !demanded {
+                return Head::Structure(at);
+            } else {
+                let wanted = self.checks.demands.pop().expect("a demand");
+                let row = self.checks.parts[wanted as usize];
+                let shape = self.checks.parts[row.parent as usize].shape;
+                if !same_structure(node, node_of(c, shape)) {
+                    return Head::Stuck;
+                }
+                let node = child_of(c, at.manifest, node, row.at);
+                at.node = node.expect("a structure of the shape has the child");
+                if reach && self.checks.demands.len() == base {
+                    return Head::Reached(at);
+                }
+            }
+            demanded = self.checks.demands.len() > base;
+        }
+        Head::Endless
+    }
+
+    /// The type that stands for `part` at `site`, as it is written there: no
+    /// variable with a part inside an expansion. [`Decls::argument`] and
+    /// [`Decls::evaluate`], again for each such variable on the way, all from
+    /// one [`Checks::fuel`]: an argument can be below itself.
+    fn bound(&mut self, c: &Checker, mut site: At, mut part: u32) -> Head {
+        let base = self.checks.demands.len();
+        while self.checks.fuel != 0 {
+            #[cfg(test)]
+            super::steps::tick();
+            let at = self.argument(c, site, part);
+            let head = self.evaluate(c, at, base, true, false);
+            match head {
+                Head::Reached(at) if at.env != NONE && node_of(c, at.node).tag() == VAR => {
+                    part = self.checks.slots[at.node as usize];
+                    if part == NONE {
+                        return head;
+                    }
+                    site = self.checks.entered[at.env as usize].site;
+                }
+                _ => return head,
+            }
+        }
+        self.checks.demands.truncate(base);
+        Head::Endless
+    }
+
+    /// O(1): the type whose expansion was entered at `env`, when its parts
+    /// are not built.
+    fn unbuilt_site(&self, c: &Checker, env: u32) -> Option<u32> {
+        let site = self.checks.entered.get(env as usize)?.site;
+        let index = abbreviation(c, node_of(c, site.node))?;
+        (!self.has_parts(index)).then_some(index)
+    }
+
+    /// The argument for the variable `at` of an expansion whose type's parts
+    /// are not built and wait for the ones under way, when the variable is a
+    /// parameter as it stands (`type rec t<'a, 'b> = array<'b> constraint
+    /// 'a = t<'x, int>`). 1 step a parameter; O(1) unless [`Checks::direct`].
+    fn direct_argument(&self, c: &Checker, at: At) -> Option<At> {
+        if !self.checks.direct {
+            return None;
+        }
+        let index = self.unbuilt_site(c, at.env)?;
+        let info = c.types.info(index);
+        let position = (0..u32::from(info.arity)).find(|&position| {
+            #[cfg(test)]
+            super::steps::tick();
+            parameter(c, info.manifest, position) == at.node
+        })?;
+        let site = self.checks.entered[at.env as usize].site;
+        let node = child_of(c, site.manifest, node_of(c, site.node), position)?;
+        Some(At { node, ..site })
+    }
+
+    /// O(1): a parameter of the type, an abbreviation, names the type itself.
+    pub(super) fn names_itself(&self, index: u32) -> bool {
+        let first = self.parts_of(index).start as usize;
+        self.checks.kept.get(first).is_some_and(|kept| kept & NAMES_ITSELF != 0)
+            && self.has_parts(index)
+    }
+
+    /// O(1): the parts of a type were built.
+    fn has_parts(&self, index: u32) -> bool {
+        let built = self.checks.parts_of.get(index as usize);
+        built.is_some_and(|range| range[0] != NONE)
+    }
+
+    /// O(1): the parts of an abbreviation.
+    fn parts_of(&self, index: u32) -> std::ops::Range<u32> {
+        match self.checks.parts_of.get(index as usize) {
+            Some(&[first, len]) => first..first + len,
+            None => 0..0,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The parts of the parameters.
+    // -----------------------------------------------------------------------
+
+    /// The parts of every abbreviation entered since the last group, of this
+    /// unit or of another: of one with distinct variables one a parameter;
+    /// of any other [`Decls::build_parts`], for which the parts of the types
+    /// its parameters name come first. When those need its own, what its
+    /// variables stand for is read off the arguments.
+    ///
+    /// Cost: 1 step a type, once a unit, 1 a parameter, and `build_parts`,
+    /// again for a type that had to wait for another.
+    fn new_parts(&mut self, c: &Checker) -> Result<(), Stop> {
+        let nodes = c.g.template_nodes.len();
+        let checks = &mut self.checks;
+        checks.slots.resize(nodes, NONE);
+        checks.heads.resize(nodes, UNKNOWN);
+        checks.walks.resize(nodes, UNKNOWN);
+        checks.marks.resize(checks.marks.len().max(nodes), 0);
+        // No predefined type has an abbreviation with a parameter.
+        let new = checks.types.max(self.first)..c.types.rows.len() as u32;
+        checks.types = new.end;
+        checks.parts_of.resize(new.end as usize, [NONE, 0]);
+        checks.order.clear();
+        for index in new {
+            #[cfg(test)]
+            super::steps::tick();
+            let info = c.types.info(index);
+            if info.flags & (ABBREV | PRIVATE) == 0 || info.flags & ALIAS != 0 {
                 continue;
             }
-            let node = c.g.nodes[ty.0 as usize];
-            if node.tag() == CONSTR && self.in_group(node.a) {
-                return Err(Stop::Declined(Declined::TiedRecursion));
+            if info.reserved & PLAIN_PARAMS == 0 {
+                self.checks.order.push(index);
+                continue;
             }
-            self.push_children(c, node);
+            let first = self.checks.parts.len() as u32;
+            for at in 0..u32::from(info.arity) {
+                #[cfg(test)]
+                super::steps::tick();
+                let node = parameter(c, info.manifest, at);
+                self.checks.slots[node as usize] = first + at;
+                self.checks.parts.push(Part {
+                    parent: NONE,
+                    at,
+                    shape: VARIABLE,
+                    node,
+                });
+            }
+            self.checks.parts_of[index as usize] = [first, u32::from(info.arity)];
         }
+        while let Some(&index) = self.checks.order.last() {
+            if self.has_parts(index) {
+                self.checks.order.pop();
+                continue;
+            }
+            if let Some(needed) = self.build_parts(c, index)? {
+                // One without a first part and with a length waits.
+                self.checks.parts_of[index as usize][1] = 1;
+                if self.checks.parts_of[needed as usize][1] == 0 {
+                    self.checks.order.push(needed);
+                } else {
+                    self.checks.direct = true;
+                }
+            } else {
+                self.checks.direct = false;
+            }
+        }
+        let parts = self.checks.parts.len();
+        self.checks.kept.resize(parts, 0);
+        let marks = self.checks.part_marks.len().max(parts);
+        self.checks.part_marks.resize(marks, 0);
         Ok(())
     }
 
+    /// The parts of an abbreviation with a parameter that is no variable, or
+    /// two that are one: its parameters, then every type below them that is
+    /// met first there, in the order OCaml unifies them with the arguments
+    /// (`subst`, compiler/ml/ctype.ml:1129-1130). A variable met first keeps
+    /// what it is unified with, whatever a later parameter brings: the later
+    /// one is [`SAME`]. Below an abbreviation the types of its expansion are
+    /// read, and what that does not have, has no part. The type whose parts
+    /// have to be built before is the answer, and nothing is kept then.
+    ///
+    /// With [`Checks::direct`] a type of the parameters that asks for these
+    /// very parts comes again after the others; `Stop::Error` when none of
+    /// those left can be read.
+    ///
+    /// 2 steps a node of the parameters and what [`Decls::evaluate`] takes,
+    /// which one [`LIMIT`] bounds for all of them, those that come again too.
+    fn build_parts(&mut self, c: &Checker, index: u32) -> Result<Option<u32>, Stop> {
+        let info = c.types.info(index);
+        let first = self.checks.parts.len() as u32;
+        let entered = self.checks.entered.len();
+        self.checks.items.clear();
+        for at in 0..u32::from(info.arity) {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = parameter(c, info.manifest, at);
+            self.checks.items.push(Item {
+                at: At {
+                    node,
+                    manifest: info.manifest,
+                    env: NONE,
+                },
+                flags: first + at,
+            });
+            self.checks.parts.push(Part {
+                parent: NONE,
+                at,
+                shape: VARIABLE,
+                node: NONE,
+            });
+        }
+        self.checks.items.reverse();
+        if self.checks.direct {
+            // The parameters that are variables first (they are popped from
+            // the end): of `t<'a, 'b>` with `constraint 'a = t<'x, 'b>` the
+            // second has `'b`. A use that `t` left in its own argument has a
+            // variable for the first (`Decls::push_arguments`).
+            self.checks
+                .items
+                .sort_by_key(|item| node_of(c, item.at.node).tag() == VAR);
+        }
+        self.checks.fuel = LIMIT;
+        self.checks.later.clear();
+        // The parts found since the last time round.
+        let mut progress = false;
+        let mut stopped = Ok(None);
+        loop {
+            let Some(Item { at, flags: part }) = self.checks.items.pop() else {
+                if !progress || self.checks.later.is_empty() {
+                    break;
+                }
+                progress = false;
+                let checks = &mut self.checks;
+                checks.items.append(&mut checks.later);
+                checks.items.reverse();
+                continue;
+            };
+            #[cfg(test)]
+            super::steps::tick();
+            let head = self.shape_of_part(c, at, part);
+            let at = match head {
+                Head::Structure(at) => at,
+                Head::Needs(needed) => {
+                    let waits = self.checks.parts_of[needed as usize][1] != 0;
+                    if self.checks.direct && waits {
+                        self.checks.later.push(Item { at, flags: part });
+                        continue;
+                    }
+                    stopped = Ok(Some(needed));
+                    break;
+                }
+                Head::Endless => {
+                    self.checks.cyclic = self.named_by(c, at, index);
+                    stopped = Err(Stop::Error);
+                    break;
+                }
+                // A variable, or a type that has a part.
+                Head::Part(_) | Head::Free(_) | Head::Stuck | Head::Reached(_) => {
+                    progress = true;
+                    continue;
+                }
+            };
+            progress = true;
+            let node = node_of(c, at.node);
+            if self.checks.parts.len() as u32 - first > PARTS {
+                stopped = Err(Stop::Error);
+                break;
+            }
+            self.checks.parts[part as usize].shape = at.node;
+            let children = self.checks.items.len();
+            let mut index = 0;
+            while let Some(child) = child_of(c, at.manifest, node, index) {
+                #[cfg(test)]
+                super::steps::tick();
+                let child = At { node: child, ..at };
+                let row = self.checks.parts.len() as u32;
+                self.checks.parts.push(Part {
+                    parent: part,
+                    at: index,
+                    shape: VARIABLE,
+                    node: NONE,
+                });
+                index += 1;
+                self.checks.items.push(Item {
+                    at: child,
+                    flags: row,
+                });
+            }
+            self.checks.items[children..].reverse();
+        }
+        if let (Ok(None), Some(&Item { at, .. })) = (&stopped, self.checks.later.first()) {
+            self.checks.cyclic = self.named_by(c, at, index);
+            stopped = Err(Stop::Error);
+        }
+        self.checks.later.clear();
+        self.checks.items.clear();
+        self.checks.entered.truncate(entered);
+        if !matches!(stopped, Ok(None)) {
+            self.checks.parts.truncate(first as usize);
+            let template = c.types.manifests[info.manifest as usize].template;
+            let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
+            self.checks.slots[nodes.clone()].fill(NONE);
+            self.checks.heads[nodes].fill(UNKNOWN);
+            return stopped;
+        }
+        let len = self.checks.parts.len() as u32 - first;
+        self.checks.parts_of[index as usize] = [first, len];
+        self.written_parts(c, index);
+        Ok(None)
+    }
+
+    /// The abbreviation without an end that a parameter of `index` names at
+    /// `at`: the one OCaml reports (`check_well_founded_manifest`,
+    /// compiler/ml/typedecl.ml:988-993), since its expansion is what never
+    /// ends. `NONE` for one with parameters: OCaml's walk of it ends with a
+    /// cycle elsewhere, or not at all and a later check refuses the group
+    /// (`type rec t<'p> = array<'x> constraint 'p = t<'x>`: `'x` cannot be
+    /// deduced). O(1).
+    #[cold]
+    fn named_by(&self, c: &Checker, at: At, index: u32) -> u32 {
+        abbreviation(c, node_of(c, at.node))
+            .filter(|&named| self.in_group(named))
+            .or(Some(index))
+            .filter(|&named| c.types.info(named).arity == 0)
+            .unwrap_or(NONE)
+    }
+
+    /// [`WRITTEN`] of the parts the manifest of a type has, and [`PASSED`]
+    /// of those above them. 1 step a node of the manifest and one a part.
+    fn written_parts(&mut self, c: &Checker, index: u32) {
+        let parts = self.parts_of(index);
+        let manifest = c.types.info(index).manifest;
+        let met = self.checks.fresh_marks();
+        self.checks.kept.resize(self.checks.parts.len(), 0);
+        self.checks.found.clear();
+        self.checks.found.push(root_of(c, manifest));
+        while let Some(node) = self.checks.found.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            if node == NONE
+                || std::mem::replace(&mut self.checks.marks[node as usize], met) == met
+            {
+                continue;
+            }
+            // A type below a part is below what stands for that.
+            let slot = self.checks.slots[node as usize];
+            if slot != NONE {
+                self.checks.kept[slot as usize] |= WRITTEN;
+                continue;
+            }
+            let row = node_of(c, node);
+            let mut at = 0;
+            while let Some(child) = child_of(c, manifest, row, at) {
+                self.checks.found.push(child);
+                at += 1;
+            }
+        }
+        for part in parts.clone().rev() {
+            #[cfg(test)]
+            super::steps::tick();
+            let Part { parent, node, .. } = self.checks.parts[part as usize];
+            let own = node != NONE && {
+                let node = node_of(c, node);
+                node.tag() == CONSTR && node.a == index
+            };
+            if own {
+                self.checks.kept[parts.start as usize] |= NAMES_ITSELF;
+            }
+            if parent != NONE && self.checks.kept[part as usize] & (WRITTEN | PASSED) != 0 {
+                self.checks.kept[parent as usize] |= PASSED;
+            }
+        }
+    }
+
+    /// The rows by which the kernel expands a type whose parameters are no
+    /// distinct variables ([`Projected`]), once each of its uses is known to
+    /// be an instance of it: the parts its manifest has, and those above
+    /// them. `expand::PROJECTS` on its row. O(1) for any other type; 1 step
+    /// a part.
+    pub(super) fn install_projection(&mut self, c: &mut Checker, index: u32) {
+        let info = c.types.info(index);
+        let abbreviation = info.flags & (ABBREV | PRIVATE) != 0 && info.flags & ALIAS == 0;
+        if !abbreviation || info.reserved & PLAIN_PARAMS != 0 {
+            return;
+        }
+        let nodes = c.types.manifests[info.manifest as usize].template.nodes;
+        let first = c.types.projected.len();
+        let parts = self.parts_of(index);
+        self.checks.found.clear();
+        for part in parts.clone() {
+            #[cfg(test)]
+            super::steps::tick();
+            self.checks.found.push((c.types.projected.len() - first) as u32);
+            let kept = self.checks.kept[part as usize];
+            if kept & (WRITTEN | PASSED) == 0 {
+                continue;
+            }
+            let Part {
+                parent,
+                at,
+                shape,
+                node,
+            } = self.checks.parts[part as usize];
+            c.types.projected.push(Projected {
+                parent: match parent {
+                    NONE => NONE,
+                    _ => self.checks.found[(parent - parts.start) as usize],
+                },
+                at,
+                shape: if kept & PASSED != 0 { shape } else { NONE },
+                node: if kept & WRITTEN != 0 { node - nodes } else { NONE },
+            });
+        }
+        self.checks.found.clear();
+        let rows = [first as u32, (c.types.projected.len() - first) as u32];
+        if c.types.projected_of.len() <= index as usize {
+            c.types.projected_of.resize(index as usize + 1, [0, 0]);
+        }
+        c.types.projected_of[index as usize] = rows;
+        c.types.rows[index as usize].reserved |= PROJECTS;
+    }
+}
+
+impl Decls {
+    /// The type of the parameters at `at` gets `part`, unless it has one
+    /// ([`SAME`]): the type itself, written in the parameters or reached
+    /// there from inside an expansion, and a variable that is all its
+    /// expansion leaves. Its structure, if it has one, is the answer.
+    fn shape_of_part(&mut self, c: &Checker, mut at: At, part: u32) -> Head {
+        while at.env != NONE && node_of(c, at.node).tag() == VAR {
+            let slot = self.checks.slots[at.node as usize];
+            if slot == NONE {
+                if let Some(argument) = self.direct_argument(c, at) {
+                    at = argument;
+                    continue;
+                }
+                return match self.unbuilt_site(c, at.env) {
+                    Some(index) => Head::Needs(index),
+                    None => Head::Stuck,
+                };
+            }
+            let site = self.checks.entered[at.env as usize].site;
+            match self.bound(c, site, slot) {
+                Head::Reached(next) => at = next,
+                stopped => return stopped,
+            }
+        }
+        if at.env == NONE {
+            let slot = &mut self.checks.slots[at.node as usize];
+            if *slot != NONE && *slot != part {
+                self.checks.parts[part as usize].shape = SAME;
+                return Head::Part(*slot);
+            }
+            *slot = part;
+            self.checks.parts[part as usize].node = at.node;
+        }
+        let base = self.checks.demands.len();
+        let head = self.evaluate(c, at, base, false, false);
+        if let Head::Free(node) = head
+            && self.checks.slots[node as usize] == NONE
+        {
+            // An abbreviation that is its argument, or the variable itself.
+            self.checks.slots[node as usize] = part;
+        }
+        head
+    }
+}
+
+/// O(1): the template node of a parameter.
+fn parameter(c: &Checker, manifest: u32, at: u32) -> u32 {
+    let first = c.types.manifests[manifest as usize].params;
+    target(c, manifest, c.types.roots[(first + at) as usize])
+}
+
+// ---------------------------------------------------------------------------
+// What a type keeps, and that it does not keep itself.
+// ---------------------------------------------------------------------------
+
+impl Decls {
     /// O(1): the type index is one of the group's. One above them is of a type
     /// of another unit that an annotation of the group named first.
     fn in_group(&self, type_index: u32) -> bool {
@@ -182,157 +1058,575 @@ impl Decls {
 
     /// Steps 12 to 15 for the group just installed (compiler/ml/typedecl.ml:
     /// 1601-1625): `Stop::Error` for `Recursive_abbrev`, `Cycle_in_def`,
-    /// `Parameters_differ` and `Unbound_type_var`. CHECKER_REWRITE 10.16 has
-    /// the rules and why they refuse what OCaml's walks refuse.
+    /// `Parameters_differ` and `Unbound_type_var`. CHECKER_REWRITE 10.16 and
+    /// 10.21 have the rules and why they refuse what OCaml's walks refuse.
     ///
-    /// Cost: 2 steps a node of each declaration, 1 a node a manifest keeps,
-    /// 1 a use of an abbreviation of the group, and 3 a declaration; and
+    /// Cost: 2 steps a node of each declaration ([`Decls::visit`]), those of
+    /// [`Decls::new_parts`], and of [`Decls::walk`] for every manifest; and
     /// [`Decls::same_parameters`] for a group that has a use an expansion
-    /// drops. Before that, once for each type of another unit,
-    /// [`Decls::facts_of_other_units`].
+    /// drops.
     pub(super) fn check_recursion(
         &mut self,
         c: &mut Checker,
         foreign: &ForeignTypes,
     ) -> Result<(), Stop> {
-        self.facts_of_other_units(c, foreign);
+        let group = self.group..self.group + self.group_len;
+        let mut own = c.g.template_nodes.len() as u32;
+        for type_index in group.clone() {
+            if self.rows[type_index as usize].manifest.0 != NONE {
+                let manifest = c.types.info(type_index).manifest as usize;
+                own = own.min(c.types.manifests[manifest].template.nodes);
+            }
+        }
         let checks = &mut self.checks;
+        checks.own = own;
         checks.work.clear();
+        checks.below.clear();
+        checks.member_parts = false;
+        checks.any_dropped = false;
         checks.dropped.clear();
-        checks.uses.clear();
-        checks.starts.clear();
-        for type_index in self.group..self.group + self.group_len {
-            self.checks.starts.push(self.checks.uses.len() as u32);
+        checks.stuck.clear();
+        checks.finished.clear();
+        checks.entered.clear();
+        checks.demands.clear();
+        checks.cyclic = NONE;
+        checks.unbound = false;
+        let others = checks.others as usize..foreign.rows.len();
+        checks.others = others.end as u32;
+        self.new_parts(c)?;
+        for row in &foreign.rows[others] {
+            #[cfg(test)]
+            super::steps::tick();
+            self.walk_manifest(c, row.type_index)?;
+            // Its own unit checked its uses.
+            self.install_projection(c, row.type_index);
+        }
+        for type_index in group.clone() {
             self.visit_declaration(c, type_index)?;
         }
-        self.checks.starts.push(self.checks.uses.len() as u32);
-        self.order_group(c)?;
-        for at in 0..self.checks.order.len() {
-            self.expansion_of(c, self.checks.order[at]);
+        for type_index in group {
+            self.walk_manifest(c, type_index)?;
         }
-        // Every use the walk of `order_group` followed is kept, so without a
-        // dropped one no abbreviation reaches itself.
-        if self.checks.uses.iter().any(|row| row.dropped) {
-            self.same_parameters(c)?;
+        if !self.checks.dropped.is_empty() {
+            self.checks.any_dropped = true;
+            self.walk(c, NONE, NONE, NONE)?;
+        }
+        if self.checks.member_parts {
+            self.walk_members(c)?;
+        }
+        self.walk_parameters(c)
+    }
+
+    /// O(1): [`Decls::stop_expansions`] ran for this group.
+    pub(super) fn stopped_expansions(&self) -> bool {
+        !self.checks.stuck.is_empty()
+    }
+
+    /// A manifest with a use that is no instance of its declaration, which
+    /// step 18 refuses, is not expanded by it: OCaml's expansion of the use
+    /// has a clash, and here it could unfold for ever (`type a<'x> = g<'b>
+    /// constraint 'x = ('b, 'c)` and `type rec t<'x> = a<t<'x>>`, where `g`
+    /// drops its argument, so no type is below itself). 1 step a declaration
+    /// and a search among the uses. Runs for a unit that is refused.
+    #[cold]
+    pub(super) fn stop_expansions(&mut self, c: &mut Checker) {
+        if self.checks.stuck.is_empty() {
+            return;
+        }
+        self.checks.stuck.sort_unstable();
+        for type_index in self.group..self.group + self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let info = &mut c.types.rows[type_index as usize];
+            if self.checks.stuck.binary_search(&info.manifest).is_ok() {
+                info.flags &= !ABBREV;
+            }
+        }
+    }
+
+    /// What a constraint wrote stands in the declaration too: the parameters
+    /// of the group's abbreviations that are no distinct variables, walked as
+    /// dropped arguments are. Step 18 does not read them, so a use there that
+    /// is no instance of its declaration is not [`Checks::stuck`]. 1 step a
+    /// declaration and a parameter, and 2 a node.
+    fn walk_parameters(&mut self, c: &Checker) -> Result<(), Stop> {
+        for type_index in self.group..self.group + self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            let info = c.types.info(type_index);
+            if info.flags & ABBREV == 0 || info.reserved & PLAIN_PARAMS != 0 {
+                continue;
+            }
+            for at in 0..u32::from(info.arity) {
+                #[cfg(test)]
+                super::steps::tick();
+                let node = parameter(c, info.manifest, at);
+                self.checks.dropped.push(At {
+                    node,
+                    manifest: info.manifest,
+                    env: NONE,
+                });
+            }
+        }
+        if self.checks.dropped.is_empty() {
+            return Ok(());
+        }
+        let stuck = self.checks.stuck.len();
+        self.checks.clashed = false;
+        self.walk(c, NONE, NONE, NONE)?;
+        self.checks.stuck.truncate(stuck);
+        // Nothing after this refuses such a use.
+        if self.checks.clashed {
+            return Err(Stop::Error);
         }
         Ok(())
     }
 
-    /// [`Checks::kept`] and [`Checks::heads`] of the abbreviations of other
-    /// units entered since the last group, each with a [`DeclRow`] that has
-    /// its parameters and its manifest and nothing else. An abbreviation is
-    /// done when those its expansion goes through are: the walk of one stops
-    /// at a use of another that has no facts and does that one first, with
-    /// its own stack. What an expansion drops is not followed, and nothing
-    /// published reaches itself any other way.
-    ///
-    /// Cost: 1 step a row, once a unit, and for an abbreviation 1 step a
-    /// node its expansion keeps, 1 more a use of one done meanwhile, 2 a
-    /// parameter and 1 an abbreviation at the head of its manifest.
-    fn facts_of_other_units(&mut self, c: &mut Checker, foreign: &ForeignTypes) {
-        /// In [`Checks::heads`]: the facts are still to be found.
-        const PENDING: u32 = NONE - 1;
-        let new = self.checks.others as usize..foreign.rows.len();
-        self.checks.others = new.end as u32;
-        // A type of another unit that a group names first comes after the
-        // group's own rows.
-        self.rows.resize(c.types.rows.len(), NO_DECL);
-        self.checks.heads.resize(c.types.rows.len(), NONE);
-        for at in new.clone() {
-            #[cfg(test)]
-            super::steps::tick();
-            let Some((params, manifest)) = foreign.manifest_of(at) else {
+    /// The members of the group's declarations, for a group in which one has
+    /// a use whose parameters are no distinct variables: what such a use
+    /// keeps is not on the way of [`Decls::visit`]. Their types are captured
+    /// as one tuple a declaration, and walked as a dropped argument is. 2
+    /// steps a node.
+    fn walk_members(&mut self, c: &mut Checker) -> Result<(), Stop> {
+        for type_index in self.group..self.group + self.group_len {
+            let types = self.types_of(self.rows[type_index as usize]);
+            if types.is_empty() {
                 continue;
-            };
-            let index = foreign.rows[at].type_index as usize;
-            self.rows[index] = DeclRow {
-                arity: params.len() as u16,
-                params: self.params.len() as u32,
+            }
+            let manifest = super::decl::capture_types(c, &self.types[types]);
+            let node = root_of(c, manifest);
+            self.checks.dropped.push(At {
+                node,
                 manifest,
-                ..NO_DECL
-            };
-            self.params.extend_from_slice(params);
-            self.checks.heads[index] = PENDING;
+                env: NONE,
+            });
         }
-        self.checks.kept.resize(self.params.len(), false);
-        let met = self.marks(1);
-        self.checks.path.clear();
-        for row in &foreign.rows[new] {
-            if self.checks.heads[row.type_index as usize] != PENDING {
+        let nodes = c.g.template_nodes.len();
+        self.checks.slots.resize(nodes, NONE);
+        self.checks.heads.resize(nodes, UNKNOWN);
+        self.checks.walks.resize(nodes, UNKNOWN);
+        self.checks.marks.resize(self.checks.marks.len().max(nodes), 0);
+        self.walk(c, NONE, NONE, NONE)
+    }
+
+    /// The walk of one type of a manifest: which parts of its declaration
+    /// its full expansion keeps ([`Checks::sets`], [`Checks::kept`]), and
+    /// `Stop::Error` when a type is below itself (`Recursive_abbrev`,
+    /// `Cycle_in_def`: `check` of `check_well_founded`, compiler/ml/
+    /// typedecl.ml:933-986). Without a type, the walk of
+    /// [`Checks::dropped`], each with nothing above it (972-974).
+    ///
+    /// Below a use of an abbreviation is what its expansion keeps of the
+    /// arguments, each where it is written; and below one of the group its
+    /// manifest and every argument (`to_check`, 961-968). A type reached in
+    /// another declaration has a walk of its own, once, and what stands for
+    /// the parts that one keeps goes on in this one. So a type is below
+    /// itself when a node is entered on the way from it, or a walk under way
+    /// is asked for.
+    ///
+    /// The walks are on a stack of their own. 2 steps a node for each walk
+    /// that meets it and has not met it, which is one walk a declaration
+    /// and one for each type that a use reaches inside it; 1 a part kept at
+    /// each use; and [`Decls::bound`] for each part of a use whose
+    /// parameters are no distinct variables.
+    fn walk(
+        &mut self,
+        c: &Checker,
+        node: u32,
+        manifest: u32,
+        type_index: u32,
+    ) -> Result<(), Stop> {
+        self.open_walk(node, manifest, type_index);
+        let result = self.walks(c);
+        self.checks.stack.clear();
+        self.checks.items.clear();
+        self.checks.found.clear();
+        self.checks.entered.clear();
+        self.checks.demands.clear();
+        result
+    }
+
+    /// [`Decls::walk`] of the manifest of a type that is an abbreviation and
+    /// has had none. O(1) else.
+    fn walk_manifest(&mut self, c: &Checker, index: u32) -> Result<(), Stop> {
+        let info = c.types.info(index);
+        if info.flags & (ABBREV | PRIVATE) == 0 || info.flags & ALIAS != 0 {
+            return Ok(());
+        }
+        let root = root_of(c, info.manifest);
+        match self.checks.walks.get(root as usize) {
+            Some(&UNKNOWN) => self.walk(c, root, info.manifest, index),
+            Some(_) => Ok(()),
+            None => {
+                self.finish(index);
+                Ok(())
+            }
+        }
+    }
+
+    /// O(1): an abbreviation of the group comes after those done before
+    /// ([`Checks::finished`]).
+    fn finish(&mut self, type_index: u32) {
+        if self.in_group(type_index) {
+            self.checks.finished.push(type_index);
+        }
+    }
+
+    /// The walk of `node` is on the way. O(1).
+    fn open_walk(&mut self, node: u32, manifest: u32, type_index: u32) {
+        let marks = self.checks.fresh_marks();
+        self.checks.stack.push(Walk {
+            node,
+            manifest,
+            items: self.checks.items.len() as u32,
+            found: self.checks.found.len() as u32,
+            marks,
+            type_index,
+        });
+        if node != NONE {
+            self.checks.walks[node as usize] = OPEN;
+            let at = At {
+                node,
+                manifest,
+                env: NONE,
+            };
+            self.checks.items.push(Item { at, flags: FIRST });
+        }
+    }
+
+    /// The loop of [`Decls::walk`], which states its cost.
+    fn walks(&mut self, c: &Checker) -> Result<(), Stop> {
+        while let Some(&walk) = self.checks.stack.last() {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.checks.items.len() as u32 == walk.items {
+                match self.checks.dropped.pop() {
+                    Some(at) if walk.node == NONE => self.checks.items.push(Item { at, flags: SILENT }),
+                    Some(at) => {
+                        self.checks.dropped.push(at);
+                        self.close_walk(c, walk);
+                    }
+                    None => self.close_walk(c, walk),
+                }
                 continue;
             }
-            let mut next = Some(row.type_index);
-            loop {
-                if let Some(index) = next.take() {
-                    self.checks.heads[index as usize] = NONE;
-                    let below = self.checks.work.len() as u32;
-                    self.checks.path.push([index, below, 0]);
-                    self.checks.work.push(self.rows[index as usize].manifest);
+            let item = self.checks.items.pop().expect("a type to visit");
+            if item.at.env != NONE {
+                self.visit_elsewhere(c, item)?;
+            } else {
+                self.visit_here(c, item, walk)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The walk is done: what it found is its set. 1 step a part.
+    fn close_walk(&mut self, c: &Checker, walk: Walk) {
+        self.checks.stack.pop();
+        self.finish(walk.type_index);
+        if walk.node != NONE {
+            let first = self.checks.set.len() as u32;
+            let found = walk.found as usize;
+            self.checks.set.extend_from_slice(&self.checks.found[found..]);
+            self.checks.sets.push([first, self.checks.set.len() as u32]);
+            self.checks.walks[walk.node as usize] = self.checks.sets.len() as u32 + 1;
+            if root_of(c, walk.manifest) == walk.node {
+                for at in found..self.checks.found.len() {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let part = self.checks.found[at] as usize;
+                    self.checks.kept[part] |= KEPT;
                 }
-                let Some(&[index, below, _]) = self.checks.path.last() else {
-                    break;
+                // Those it names are known, so no chain is passed twice.
+                let at = At {
+                    node: walk.node,
+                    manifest: walk.manifest,
+                    env: NONE,
                 };
-                if self.checks.work.len() as u32 == below {
-                    self.checks.path.pop();
-                    self.keep_marked(c, index, met);
-                    self.checks.heads[index as usize] = self.head_of(c, index);
-                    continue;
-                }
-                #[cfg(test)]
-                super::steps::tick();
-                let ty = c.g.repr(self.checks.work.pop().unwrap());
-                let node = c.g.nodes[ty.0 as usize];
-                let other = abbreviation(c, node);
-                if let Some(other) = other
-                    && self.checks.heads[other as usize] == PENDING
-                {
-                    self.checks.work.push(ty);
-                    next = Some(other);
-                    continue;
-                }
-                if std::mem::replace(self.mark(c, ty), met) == met {
-                    continue;
-                }
-                match other {
-                    Some(other) => self.push_kept(c, node, other, false),
-                    None => self.push_children(c, node),
+                let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
+                self.checks.fuel = LIMIT;
+                self.evaluate(c, at, base, false, true);
+                self.checks.entered.truncate(entered);
+            }
+        }
+        self.checks.found.truncate(walk.found as usize);
+    }
+
+    /// A type inside an expansion this walk entered: what stands for it at
+    /// the use when it has a part; else its own walk and what stands for the
+    /// parts that keeps. 1 step a part.
+    fn visit_elsewhere(&mut self, c: &Checker, item: Item) -> Result<(), Stop> {
+        let site = self.checks.entered[item.at.env as usize].site;
+        let node = item.at.node;
+        if node == NONE {
+            return Ok(());
+        }
+        let slot = self.checks.slots[node as usize];
+        if slot != NONE {
+            return self.visit_bound(c, site, slot, item.flags);
+        }
+        match self.checks.walks[node as usize] {
+            _ if ends(c, node_of(c, node)) => {}
+            OPEN => return Err(Stop::Error),
+            UNKNOWN => {
+                self.checks.items.push(item);
+                self.open_walk(node, item.at.manifest, NONE);
+            }
+            done => self.visit_set(c, site, done, item.flags)?,
+        }
+        Ok(())
+    }
+
+    /// What stands at `site` for each part of a finished walk's set, to
+    /// visit. 1 step a part and [`Decls::bound`].
+    fn visit_set(&mut self, c: &Checker, site: At, done: u32, flags: u32) -> Result<(), Stop> {
+        let [first, end] = self.checks.sets[done as usize - 2];
+        for at in first..end {
+            #[cfg(test)]
+            super::steps::tick();
+            self.visit_bound(c, site, self.checks.set[at as usize], flags)?;
+        }
+        Ok(())
+    }
+
+    /// What stands for `part` at `site`, to visit. A use that is no instance
+    /// of its declaration has nothing there: step 18 refuses it.
+    fn visit_bound(&mut self, c: &Checker, site: At, part: u32, flags: u32) -> Result<(), Stop> {
+        self.checks.fuel = LIMIT;
+        match self.bound(c, site, part) {
+            Head::Reached(at) => self.checks.items.push(Item {
+                at,
+                flags: flags & SILENT,
+            }),
+            Head::Endless => return Err(Stop::Error),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A type of the declaration the walk is in. O(children), and for a use
+    /// [`Decls::visit_set`].
+    fn visit_here(&mut self, c: &Checker, item: Item, walk: Walk) -> Result<(), Stop> {
+        let Item { at, mut flags } = item;
+        if at.node == NONE {
+            return Ok(());
+        }
+        let index = at.node as usize;
+        if flags & LEAVE != 0 {
+            let quiet = flags & SILENT != 0;
+            self.checks.marks[index] = walk.marks + if quiet { QUIET } else { LEFT };
+            return Ok(());
+        }
+        let own = at.node >= self.checks.own;
+        let node = node_of(c, at.node);
+        let slot = self.checks.slots[index];
+        if slot != NONE {
+            if flags & SILENT == 0 {
+                self.find(slot, walk);
+            }
+            // The structure of a parameter is part of the argument, which is
+            // what a use keeps. A declaration of the group is checked itself.
+            if node.tag() == VAR || !own {
+                return Ok(());
+            }
+            flags |= SILENT;
+        }
+        if ends(c, node) {
+            return Ok(());
+        }
+        if flags & FIRST == 0 {
+            match self.checks.walks[index] {
+                UNKNOWN => {}
+                OPEN => return Err(Stop::Error),
+                done => {
+                    if flags & SILENT == 0 {
+                        let [first, end] = self.checks.sets[done as usize - 2];
+                        for at in first..end {
+                            #[cfg(test)]
+                            super::steps::tick();
+                            self.find(self.checks.set[at as usize], walk);
+                        }
+                    }
+                    return Ok(());
                 }
             }
         }
-    }
-
-    /// The position of the parameter that the manifest of a declaration of
-    /// another unit is, expanded, or `NONE`: [`Checks::heads`]. 1 step an
-    /// abbreviation passed and 1 a parameter.
-    fn head_of(&self, c: &mut Checker, index: u32) -> u32 {
-        let row = self.rows[index as usize];
-        let mut ty = c.g.repr(row.manifest);
-        while let Some(argument) = self.head(c, ty) {
-            #[cfg(test)]
-            super::steps::tick();
-            ty = argument;
+        match self.checks.marks[index].checked_sub(walk.marks) {
+            Some(ENTERED) => return Err(Stop::Error),
+            Some(LEFT) => return Ok(()),
+            Some(QUIET) if flags & SILENT != 0 => return Ok(()),
+            _ => {}
         }
-        let params = &self.params[row.params as usize..][..usize::from(row.arity)];
-        let found = params.iter().position(|&param| {
-            #[cfg(test)]
-            super::steps::tick();
-            param == ty
+        let used = abbreviation(c, node);
+        if let Some(used) = used {
+            let manifest = c.types.info(used).manifest;
+            let root = root_of(c, manifest);
+            // A manifest that is no type of its own (`char`) keeps nothing.
+            let state = match self.checks.walks.get(root as usize) {
+                Some(&state) => state,
+                None => {
+                    self.finish(used);
+                    return Ok(());
+                }
+            };
+            match state {
+                OPEN if self.clashes(c, at, used) => {
+                    // OCaml's expansion of the use has a clash too, and its
+                    // walk ends there (984-986). Step 18 refuses the use.
+                    self.checks.clashed = true;
+                    self.checks.stuck.push(at.manifest);
+                    self.checks.marks[index] = walk.marks + ENTERED;
+                    self.checks.items.push(Item {
+                        at,
+                        flags: flags | LEAVE,
+                    });
+                    for index in 0..node.arity() {
+                        #[cfg(test)]
+                        super::steps::tick();
+                        let child = child_of(c, at.manifest, node, index).expect("an argument");
+                        self.checks.items.push(Item {
+                            at: At { node: child, ..at },
+                            flags: SILENT,
+                        });
+                    }
+                    return Ok(());
+                }
+                OPEN => return Err(Stop::Error),
+                UNKNOWN => {
+                    self.checks.items.push(item);
+                    self.open_walk(root, manifest, used);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.checks.marks[index] = walk.marks + ENTERED;
+        self.checks.items.push(Item {
+            at,
+            flags: flags | LEAVE,
         });
-        found.map_or(NONE, |at| at as u32)
-    }
-
-    /// [`Checks::kept`] of a declaration whose expansion's nodes have the
-    /// mark `met`. 1 step a parameter.
-    fn keep_marked(&mut self, c: &mut Checker, index: u32, met: u32) {
-        let row = self.rows[index as usize];
-        for slot in row.params..row.params + u32::from(row.arity) {
+        let Some(used) = used else {
+            let mut index = 0;
+            while let Some(child) = child_of(c, at.manifest, node, index) {
+                self.checks.items.push(Item {
+                    at: At { node: child, ..at },
+                    flags: flags & SILENT,
+                });
+                index += 1;
+            }
+            return Ok(());
+        };
+        let root = root_of(c, c.types.info(used).manifest);
+        let of_group = root >= self.checks.own;
+        let parts = self.parts_of(used);
+        for index in 0..node.arity() {
+            let child = child_of(c, at.manifest, node, index).expect("an argument");
+            let argument = At { node: child, ..at };
+            let kept = self.checks.kept[(parts.start + index) as usize] & KEPT != 0;
+            if of_group {
+                // Visited after what is kept, which is put above it.
+                self.checks.items.push(Item {
+                    at: argument,
+                    flags: SILENT,
+                });
+            }
+            if own && !kept {
+                self.checks.any_dropped = true;
+                if !of_group {
+                    self.checks.dropped.push(argument);
+                }
+            }
+        }
+        if c.types.info(used).reserved & PLAIN_PARAMS != 0 {
+            return self.visit_set(c, at, self.checks.walks[root as usize], flags);
+        }
+        // Every part the manifest has is asked for, kept or not: the kernel
+        // will.
+        for part in parts {
             #[cfg(test)]
             super::steps::tick();
-            let param = c.g.repr(self.params[slot as usize]);
-            self.checks.kept[slot as usize] = *self.mark(c, param) == met;
+            let kept = self.checks.kept[part as usize];
+            if kept & WRITTEN == 0 {
+                continue;
+            }
+            self.checks.fuel = LIMIT;
+            match self.bound(c, at, part) {
+                Head::Reached(next) if kept & KEPT != 0 => self.checks.items.push(Item {
+                    at: next,
+                    flags: flags & SILENT,
+                }),
+                Head::Reached(_) => {}
+                Head::Endless => return Err(Stop::Error),
+                _ => self.checks.stuck.push(at.manifest),
+            }
         }
+        Ok(())
     }
 
+    /// Whether an argument of the use `site` of `used` has another structure
+    /// than its parameter: what would be a cycle through the use is none.
+    /// Asked once for a use of a type whose walk is under way, which a
+    /// refused group has. 1 step a part, [`Decls::bound`] and
+    /// [`Decls::evaluate`].
+    #[cold]
+    fn clashes(&mut self, c: &Checker, site: At, used: u32) -> bool {
+        let info = c.types.info(used);
+        if info.reserved & PLAIN_PARAMS != 0 {
+            return false;
+        }
+        let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
+        let clash = self.parts_of(used).any(|part| {
+            #[cfg(test)]
+            super::steps::tick();
+            let Part { parent, at, shape, .. } = self.checks.parts[part as usize];
+            let shape = match shape {
+                VARIABLE => return false,
+                SAME if parent != NONE => return false,
+                // An earlier parameter has its parts.
+                SAME => {
+                    let node = parameter(c, info.manifest, at);
+                    let own = At {
+                        node,
+                        manifest: info.manifest,
+                        env: NONE,
+                    };
+                    self.checks.fuel = LIMIT;
+                    match self.evaluate(c, own, base, false, false) {
+                        Head::Structure(shape) => shape.node,
+                        _ => return false,
+                    }
+                }
+                shape => shape,
+            };
+            self.checks.fuel = LIMIT;
+            let found = match self.bound(c, site, part) {
+                Head::Reached(at) => self.evaluate(c, at, base, false, false),
+                other => other,
+            };
+            match found {
+                Head::Stuck => true,
+                Head::Structure(at) => !same_structure(node_of(c, at.node), node_of(c, shape)),
+                _ => false,
+            }
+        });
+        self.checks.entered.truncate(entered);
+        clash
+    }
+
+    /// `part` is kept by the type `walk` is of. O(1).
+    fn find(&mut self, part: u32, walk: Walk) {
+        let mark = &mut self.checks.part_marks[part as usize];
+        if std::mem::replace(mark, walk.marks) != walk.marks {
+            self.checks.found.push(part);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The declarations' own types.
+// ---------------------------------------------------------------------------
+
+impl Decls {
     /// `count` marks by node that no walk has used, the first of them
     /// ([`Decls::node_marks`]). O(1).
     pub(super) fn marks(&mut self, count: u32) -> u32 {
@@ -358,27 +1652,25 @@ impl Decls {
         &mut self.node_marks[at]
     }
 
-    /// Every type of one declaration: its parameters, then its manifest,
-    /// whose uses of the group's abbreviations are kept in
-    /// [`Checks::uses`], then its members. A variable that no parameter
-    /// holds is `Unbound_type_var` (`closed_type_decl`, compiler/ml/
-    /// ctype.ml:453-477). 1 step a parameter and a member's type, and
-    /// [`Decls::visit`].
+    /// Every type of one declaration: its parameters, then its manifest, then
+    /// its members. A variable that no parameter holds is `Unbound_type_var`
+    /// (`closed_type_decl`, compiler/ml/ctype.ml:453-477). 1 step a
+    /// parameter and a member's type, and [`Decls::visit`].
     fn visit_declaration(&mut self, c: &mut Checker, type_index: u32) -> Result<(), Stop> {
         let row = self.rows[type_index as usize];
         // Three of the parameters' walk, two more for the rest: a node of a
         // parameter can be the manifest's too and has to be met there.
-        let first = self.marks(5);
+        let first = self.marks(6);
         for at in row.params..row.params + u32::from(row.arity) {
             let param = self.params[at as usize];
             self.visit(c, param, first, first, false)?;
         }
         if row.manifest.0 != NONE {
-            self.visit(c, row.manifest, first, first + 2, true)?;
+            self.visit(c, row.manifest, first, first + 3, false)?;
         }
         for at in self.types_of(row) {
             let ty = self.types[at];
-            self.visit(c, ty, first, first + 2, false)?;
+            self.visit(c, ty, first, first + 3, true)?;
         }
         Ok(())
     }
@@ -392,8 +1684,7 @@ impl Decls {
     /// `parameters` is the mark of a variable of the parameters: the walk of
     /// the parameters (`walk == parameters`) gives it, any other asks for
     /// it. `ENTERED` and `LEFT` of `walk` are the marks of a node on the
-    /// path and of a finished one. With `uses`, those of the group's
-    /// abbreviations are written down.
+    /// path and of a finished one.
     ///
     /// Ends: a node is entered once. 2 steps a node.
     fn visit(
@@ -402,17 +1693,16 @@ impl Decls {
         root: Ty,
         parameters: u32,
         walk: u32,
-        uses: bool,
+        member: bool,
     ) -> Result<(), Stop> {
-        let mut dropped = false;
         let mut next = Some(root);
         while let Some(root) = next {
             self.checks.work.push(root);
             while let Some(ty) = self.checks.work.pop() {
                 #[cfg(test)]
                 super::steps::tick();
-                if ty.0 & LEAVE != 0 {
-                    *self.mark(c, Ty(ty.0 & !LEAVE)) = walk + LEFT;
+                if ty.0 & DONE != 0 {
+                    *self.mark(c, Ty(ty.0 & !DONE)) = walk + LEFT;
                     continue;
                 }
                 let ty = c.g.repr(ty);
@@ -422,7 +1712,7 @@ impl Decls {
                     if walk == parameters {
                         *mark = parameters + PARAMETER;
                     } else if *mark != parameters + PARAMETER {
-                        return Err(Stop::Error);
+                        self.checks.unbound = true;
                     }
                     continue;
                 }
@@ -433,223 +1723,86 @@ impl Decls {
                     return Err(Stop::Error);
                 }
                 *mark = walk + ENTERED;
-                self.checks.work.push(Ty(ty.0 | LEAVE));
+                self.checks.work.push(Ty(ty.0 | DONE));
                 match abbreviation(c, node) {
-                    None => self.push_children(c, node),
-                    Some(index) if self.in_group(index) => {
-                        if uses {
-                            self.checks.uses.push(Use { ty, dropped });
-                        }
-                        self.push_children(c, node);
+                    Some(index) if !self.in_group(index) => {
+                        self.push_arguments(c, node, index, member);
                     }
-                    Some(index) => self.push_kept(c, node, index, true),
+                    _ => {
+                        let mut at = 0;
+                        while let Some(child) = c.child(node, at) {
+                            self.checks.work.push(child);
+                            at += 1;
+                        }
+                    }
                 }
             }
-            next = self.checks.dropped.pop();
-            dropped = true;
+            next = self.checks.below.pop();
         }
         Ok(())
     }
 
-    /// The children of a node on [`Checks::work`]. O(children).
-    fn push_children(&mut self, c: &Checker, node: Node) {
-        let mut at = 0;
-        while let Some(child) = c.child(node, at) {
-            self.checks.work.push(child);
-            at += 1;
-        }
-    }
-
-    /// The arguments of a use of a finished abbreviation, `index`: on
-    /// [`Checks::work`] those its full expansion keeps ([`Checks::kept`]),
-    /// and with `rest` the others on [`Checks::dropped`]. O(arguments).
+    /// The arguments of a use of an abbreviation of an earlier group: those
+    /// its full expansion keeps on [`Checks::work`], the others on
+    /// [`Checks::below`]. All of them there for one whose parameters are no
+    /// distinct variables: what it keeps is found by [`Decls::walk`].
     ///
-    /// A parameter that is no variable needs nothing more. The variables
-    /// inside one are parameters too (nothing else is closed, and no
-    /// constraint is built before R5a-8), and what stands for one of them
-    /// inside the argument is ONE node with that parameter's own argument:
-    /// the use unified them when it was made (`Annot::unify_params`;
-    /// compiler/ml/typetexp.ml:372-389).
-    fn push_kept(&mut self, c: &Checker, node: Node, index: u32, rest: bool) {
-        let first = self.rows[index as usize].params;
+    /// Of `type rec t<'a> = int constraint 'a = t<'x>` a use `t<int>` has the
+    /// argument `t<'x>` with a new `'x`, since both are `int`. No expansion
+    /// reads it, and OCaml leaves a type that holds itself there, without a
+    /// variable (CHECKER_REWRITE 10.21, decision 74): such an argument is not
+    /// asked for a parameter. One where the parameter is a variable is.
+    /// O(arguments).
+    fn push_arguments(&mut self, c: &mut Checker, node: Node, index: u32, member: bool) {
+        let plain = c.types.info(index).reserved & PLAIN_PARAMS != 0;
+        self.checks.member_parts |= member && !plain;
+        let first = self.parts_of(index).start;
+        let own = !plain && self.names_itself(index);
         for at in 0..node.arity() {
             let argument = c.g.lists[(node.b + 1 + at) as usize];
-            if self.checks.kept[(first + at) as usize] {
+            if own && c.types.constrained(index, at) {
+                let argument = c.g.repr(argument);
+                if c.g.nodes[argument.0 as usize].tag() == VAR {
+                    continue;
+                }
+            }
+            if plain && self.checks.kept[(first + at) as usize] & KEPT != 0 {
                 self.checks.work.push(argument);
-            } else if rest {
-                self.checks.dropped.push(argument);
+            } else {
+                self.checks.below.push(argument);
             }
         }
     }
+}
 
-    /// The marks of the parameters of a declaration, for
-    /// [`Decls::position`]: the first of `arity + 1` ([`Decls::marks`]), of
-    /// which a parameter that is a variable gets the one of its position (of
-    /// a variable that is two parameters, the first's). 1 step a parameter.
-    fn positions(&mut self, c: &mut Checker, type_index: u32) -> u32 {
-        let row = self.rows[type_index as usize];
-        let first = self.marks(u32::from(row.arity) + 1);
-        for at in (0..u32::from(row.arity)).rev() {
-            #[cfg(test)]
-            super::steps::tick();
-            let param = c.g.repr(self.params[(row.params + at) as usize]);
-            if c.g.nodes[param.0 as usize].tag() == VAR {
-                *self.mark(c, param) = first + at;
-            }
-        }
-        first
-    }
+// ---------------------------------------------------------------------------
+// An abbreviation that reaches itself does so with its own parameters.
+// ---------------------------------------------------------------------------
 
-    /// The position of the parameter that a type of a declaration is once
-    /// every expansion of its head is done, or `NONE`; `first` is that
-    /// declaration's [`Decls::positions`]. The abbreviations met are
-    /// finished, those of the group by [`Decls::expansion_of`].
-    ///
-    /// 2 steps an abbreviation passed, which gets the mark of the answer
-    /// (`first + arity` for none), so each is passed once a declaration
-    /// however often it is asked for. Each goes on in one of its own
-    /// arguments and no cycle is left, so it ends.
-    fn position(&mut self, c: &mut Checker, type_index: u32, first: u32, ty: Ty) -> u32 {
-        let none = first + u32::from(self.rows[type_index as usize].arity);
-        let ty = c.g.repr(ty);
-        let mut at = ty;
-        let found = loop {
-            #[cfg(test)]
-            super::steps::tick();
-            let mark = *self.mark(c, at);
-            if (first..=none).contains(&mark) {
-                break mark;
-            }
-            match self.head(c, at) {
-                Some(argument) => at = argument,
-                None => break none,
-            }
-        };
-        let mut at = ty;
-        while std::mem::replace(self.mark(c, at), found) != found {
-            #[cfg(test)]
-            super::steps::tick();
-            match self.head(c, at) {
-                Some(argument) => at = argument,
-                None => break,
-            }
-        }
-        if found == none { NONE } else { found - first }
-    }
-
-    /// O(1): the argument that a use of a finished abbreviation is, expanded
-    /// ([`Checks::heads`]).
-    fn head(&self, c: &mut Checker, ty: Ty) -> Option<Ty> {
-        let node = c.g.nodes[ty.0 as usize];
-        match self.checks.heads[abbreviation(c, node)? as usize] {
-            NONE => None,
-            at => Some(c.g.repr(c.g.lists[(node.b + 1 + at) as usize])),
-        }
-    }
-
-    /// O(1): the uses of declaration `at` of the group.
-    fn uses_of(&self, at: u32) -> std::ops::Range<u32> {
-        self.checks.starts[at as usize]..self.checks.starts[at as usize + 1]
-    }
-
-    /// An abbreviation that reaches itself through uses that are kept is a
-    /// cycle (`Recursive_abbrev`, `Cycle_in_def`); the abbreviations go in
-    /// [`Checks::order`], each after those it reaches. A depth-first walk
-    /// with its own stack: 1 step a use and 2 a declaration.
-    fn order_group(&mut self, c: &Checker) -> Result<(), Stop> {
-        const OPEN: u32 = 1;
-        const DONE: u32 = 2;
-        self.checks.order.clear();
-        self.checks.path.clear();
-        self.checks.states.clear();
-        self.checks.states.resize(self.group_len as usize, 0);
-        for root in 0..self.group_len {
-            #[cfg(test)]
-            super::steps::tick();
-            let manifest = self.rows[(self.group + root) as usize].manifest;
-            if manifest.0 == NONE || self.checks.states[root as usize] == DONE {
-                continue;
-            }
-            self.checks.states[root as usize] = OPEN;
-            self.checks.path.push([root, self.uses_of(root).start, 0]);
-            while let Some(&[from, at, _]) = self.checks.path.last() {
-                #[cfg(test)]
-                super::steps::tick();
-                if at == self.uses_of(from).end {
-                    self.checks.path.pop();
-                    self.checks.states[from as usize] = DONE;
-                    self.checks.order.push(self.group + from);
-                    continue;
-                }
-                self.checks.path.last_mut().unwrap()[1] += 1;
-                let row = self.checks.uses[at as usize];
-                if row.dropped {
-                    continue;
-                }
-                let to = c.g.nodes[row.ty.0 as usize].a - self.group;
-                match self.checks.states[to as usize] {
-                    OPEN => return Err(Stop::Error),
-                    DONE => {}
-                    _ => {
-                        self.checks.states[to as usize] = OPEN;
-                        self.checks.path.push([to, self.uses_of(to).start, 0]);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The two facts of an abbreviation, when those of every one it names
-    /// are known: which parameters its full expansion keeps
-    /// ([`Checks::kept`]) and whether it is one of them ([`Checks::heads`]).
-    /// 1 step a node the expansion keeps, 2 a parameter, and
-    /// [`Decls::position`] of the manifest.
-    fn expansion_of(&mut self, c: &mut Checker, type_index: u32) {
-        let row = self.rows[type_index as usize];
-        let first = self.positions(c, type_index);
-        let head = self.position(c, type_index, first, row.manifest);
-        self.checks.heads[type_index as usize] = head;
-        let met = self.marks(1);
-        self.checks.work.push(row.manifest);
-        while let Some(ty) = self.checks.work.pop() {
-            #[cfg(test)]
-            super::steps::tick();
-            let ty = c.g.repr(ty);
-            if std::mem::replace(self.mark(c, ty), met) == met {
-                continue;
-            }
-            let node = c.g.nodes[ty.0 as usize];
-            match abbreviation(c, node) {
-                Some(index) => self.push_kept(c, node, index, false),
-                None if childless(node) => {}
-                None => self.push_children(c, node),
-            }
-        }
-        self.keep_marked(c, type_index, met);
-    }
-
+impl Decls {
     /// `check_abbrev_recursion` of the group (compiler/ml/typedecl.ml:
     /// 1006-1078, called at 1617): wherever the expansions of an
     /// abbreviation with parameters lead to a use of itself, its arguments
     /// are its parameters, in order; else `Parameters_differ`.
     ///
     /// No abbreviation reaches itself through kept uses any more, so a way
-    /// back leads through a dropped one, and a group without those never
-    /// comes here. The abbreviations that reach each other are taken
+    /// back leads through a dropped one, and a group without those is done
+    /// with one load. The abbreviations that reach each other are taken
     /// together (the strongly connected sets of the uses, by Tarjan's walk)
     /// and each set is given to [`Decls::same_labels`]. 1 step a use and 2 a
     /// declaration, and that function's.
-    fn same_parameters(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        // A state is 0, the number of a declaration on `stack` (the first
+    pub(super) fn same_parameters(&mut self, c: &Checker) -> Result<(), Stop> {
+        if !self.checks.any_dropped {
+            return Ok(());
+        }
+        // A state is 0, the number of a declaration on `order` (the first
         // met is 1), or `SET` for one whose set was done.
+        self.uses_of_group(c);
         self.checks.states.clear();
         self.checks.states.resize(self.group_len as usize, 0);
-        self.checks.stack.clear();
+        self.checks.order.clear();
         self.checks.path.clear();
-        let slots = self.params.len() - self.rows[self.group as usize].params as usize;
-        self.checks.labels.clear();
-        self.checks.labels.resize(slots, NONE);
+        self.checks.labels.resize(self.checks.parts.len(), NONE);
         let mut met = 0;
         for root in 0..self.group_len {
             #[cfg(test)]
@@ -689,55 +1842,48 @@ impl Decls {
     fn meet(&mut self, at: u32, met: &mut u32) {
         *met += 1;
         self.checks.states[at as usize] = *met;
-        self.checks.stack.push(at);
+        self.checks.order.push(at);
         self.checks.path.push([at, self.uses_of(at).start, *met]);
     }
 
     /// O(1): the declaration of the group that use `at` names.
     fn target(&self, c: &Checker, at: u32) -> u32 {
-        let ty = self.checks.uses[at as usize].ty;
-        c.g.nodes[ty.0 as usize].a - self.group
+        node_of(c, self.checks.uses[at as usize].node).a - self.group
     }
 
     /// A set of abbreviations that reach each other, the last of
-    /// [`Checks::stack`] from `root` on: each way from one of them back to
+    /// [`Checks::order`] from `root` on: each way from one of them back to
     /// it has to give its own parameters. That is the same as this: every
-    /// variable that is a parameter in the set can be given a position of
-    /// `root`'s parameters, no two of one declaration the same, so that
+    /// variable of the parameters in the set can be given a position of
+    /// `root`'s variables, no two of one declaration the same, so that
     /// `root`'s have their own and the argument of every use inside the set
     /// is, expanded, the variable with the position of the parameter it
     /// stands for (CHECKER_REWRITE 10.16 has the proof). The first use met
     /// of a declaration gives the positions, every other has to agree.
     ///
-    /// A parameter that is no variable is not looked at: the parameters its
-    /// variables are, are; and that an argument is an instance of its
-    /// parameter is step 18's to refuse (R5a-8).
+    /// Asked of the variables: the parts of the parameters that are one, and
+    /// what stands for them. That the rest of an argument is an instance of
+    /// its parameter is step 18's to refuse, and then it is the same.
     ///
-    /// 1 step a declaration, a parameter and an argument of a use, and
-    /// [`Decls::position`] of the argument.
-    fn same_labels(&mut self, c: &mut Checker, root: u32) -> Result<(), Stop> {
+    /// 1 step a declaration, a part and a part at each use, and
+    /// [`Decls::position`] of what stands for it.
+    fn same_labels(&mut self, c: &Checker, root: u32) -> Result<(), Stop> {
         const LABELLED: u32 = SET - 1;
-        let mut set = self.checks.stack.len();
-        while self.checks.stack[set - 1] != root {
+        let mut set = self.checks.order.len();
+        while self.checks.order[set - 1] != root {
             set -= 1;
         }
         set -= 1;
-        let base = self.rows[self.group as usize].params;
-        let own = self.rows[(self.group + root) as usize];
-        let first = self.positions(c, self.group + root);
-        for at in 0..u32::from(own.arity) {
-            // Of a variable that is two parameters, the first's; of a
-            // parameter that is no variable, one nobody reads.
-            let slot = own.params + at;
-            let label = self.position(c, self.group + root, first, self.params[slot as usize]);
-            self.checks.labels[(slot - base) as usize] = label;
+        let own = self.parts_of(self.group + root);
+        for part in own.clone() {
+            #[cfg(test)]
+            super::steps::tick();
+            self.checks.labels[part as usize] = part - own.start;
         }
         self.checks.owners.clear();
-        self.checks
-            .owners
-            .resize(usize::from(own.arity), [NONE, NONE]);
+        self.checks.owners.resize(own.len(), [NONE, NONE]);
         // Every declaration of the set is reached from its root, so the walk
-        // below gives each its positions before it is taken from `path`; the
+        // below gives each its labels before it is taken from `path`; the
         // entries under this one are the caller's.
         let below = self.checks.path.len();
         self.checks.states[root as usize] = LABELLED;
@@ -746,8 +1892,7 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let [from, ..] = self.checks.path.pop().unwrap();
-            let positions = self.own_labels(c, from)?;
-            let own = self.rows[(self.group + from) as usize].params;
+            self.own_labels(from)?;
             for at in self.uses_of(from) {
                 #[cfg(test)]
                 super::steps::tick();
@@ -761,22 +1906,18 @@ impl Decls {
                     self.checks.states[to as usize] = LABELLED;
                     self.checks.path.push([to, 0, 0]);
                 }
-                let node = c.g.nodes[self.checks.uses[at as usize].ty.0 as usize];
-                let first = self.rows[(self.group + to) as usize].params;
-                for index in 0..node.arity() {
+                let site = self.checks.uses[at as usize];
+                for part in self.parts_of(self.group + to) {
                     #[cfg(test)]
                     super::steps::tick();
-                    let param = c.g.repr(self.params[(first + index) as usize]);
-                    if c.g.nodes[param.0 as usize].tag() != VAR {
+                    if self.checks.parts[part as usize].shape != VARIABLE {
                         continue;
                     }
-                    let argument = c.g.lists[(node.b + 1 + index) as usize];
-                    let at = self.position(c, self.group + from, positions, argument);
-                    if at == NONE {
+                    let Some(own) = self.position(c, site, part) else {
                         return Err(Stop::Error);
-                    }
-                    let label = self.checks.labels[(own + at - base) as usize];
-                    let expected = &mut self.checks.labels[(first + index - base) as usize];
+                    };
+                    let label = self.checks.labels[own as usize];
+                    let expected = &mut self.checks.labels[part as usize];
                     if new {
                         *expected = label;
                     } else if *expected != label {
@@ -785,37 +1926,93 @@ impl Decls {
                 }
             }
         }
-        for at in set..self.checks.stack.len() {
-            let done = self.checks.stack[at] as usize;
+        for at in set..self.checks.order.len() {
+            let done = self.checks.order[at] as usize;
             self.checks.states[done] = SET;
         }
-        self.checks.stack.truncate(set);
+        self.checks.order.truncate(set);
         Ok(())
     }
 
-    /// Of a declaration whose parameters have their labels: two variables
-    /// have two; its [`Decls::positions`]. Two parameters that are one
-    /// variable get two labels only from arguments that are no instance of
-    /// them, which is step 18's to refuse (R5a-8). 2 steps a parameter.
-    fn own_labels(&mut self, c: &mut Checker, at: u32) -> Result<u32, Stop> {
-        let row = self.rows[(self.group + at) as usize];
-        let base = self.rows[self.group as usize].params;
-        let positions = self.positions(c, self.group + at);
-        for slot in row.params..row.params + u32::from(row.arity) {
+    /// The part of its declaration that what stands for `part` at `site` is
+    /// once expanded, if it is one. [`Decls::argument`] and
+    /// [`Decls::evaluate`]; O(1) for an argument that was asked before.
+    fn position(&mut self, c: &Checker, site: At, part: u32) -> Option<u32> {
+        let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
+        self.checks.fuel = LIMIT;
+        let at = self.argument(c, site, part);
+        let head = self.evaluate(c, at, base, false, true);
+        self.checks.entered.truncate(entered);
+        match head {
+            Head::Part(part) => Some(part),
+            _ => None,
+        }
+    }
+
+    /// Of a declaration whose variables have their labels: two have two. 1
+    /// step a part.
+    fn own_labels(&mut self, at: u32) -> Result<(), Stop> {
+        for part in self.parts_of(self.group + at) {
             #[cfg(test)]
             super::steps::tick();
-            let param = c.g.repr(self.params[slot as usize]);
-            if c.g.nodes[param.0 as usize].tag() != VAR {
+            if self.checks.parts[part as usize].shape != VARIABLE {
                 continue;
             }
-            let label = self.checks.labels[(slot - base) as usize];
+            let label = self.checks.labels[part as usize];
             let owner = &mut self.checks.owners[label as usize];
-            if owner[0] == at && owner[1] != param.0 {
+            if owner[0] == at && owner[1] != part {
                 return Err(Stop::Error);
             }
-            *owner = [at, param.0];
+            *owner = [at, part];
         }
-        Ok(positions)
+        Ok(())
+    }
+
+    /// [`Checks::uses`] of the group: the uses of its abbreviations in the
+    /// manifest of each, at any depth. 1 step a node of the manifests.
+    fn uses_of_group(&mut self, c: &Checker) {
+        self.checks.uses.clear();
+        self.checks.starts.clear();
+        for type_index in self.group..self.group + self.group_len {
+            #[cfg(test)]
+            super::steps::tick();
+            self.checks.starts.push(self.checks.uses.len() as u32);
+            if self.rows[type_index as usize].manifest.0 == NONE {
+                continue;
+            }
+            let manifest = c.types.info(type_index).manifest;
+            let met = self.checks.fresh_marks();
+            self.checks.found.clear();
+            self.checks.found.push(root_of(c, manifest));
+            while let Some(index) = self.checks.found.pop() {
+                #[cfg(test)]
+                super::steps::tick();
+                if index == NONE
+                    || std::mem::replace(&mut self.checks.marks[index as usize], met) == met
+                {
+                    continue;
+                }
+                let node = node_of(c, index);
+                if abbreviation(c, node).is_some_and(|used| self.in_group(used)) {
+                    self.checks.uses.push(At {
+                        node: index,
+                        manifest,
+                        env: NONE,
+                    });
+                }
+                let mut at = 0;
+                while let Some(child) = child_of(c, manifest, node, at) {
+                    self.checks.found.push(child);
+                    at += 1;
+                }
+            }
+        }
+        self.checks.starts.push(self.checks.uses.len() as u32);
+    }
+
+    /// O(1): the uses of declaration `at` of the group.
+    fn uses_of(&self, at: u32) -> std::ops::Range<u32> {
+        self.checks.starts[at as usize]..self.checks.starts[at as usize + 1]
     }
 }
 
@@ -823,19 +2020,16 @@ impl Decls {
 /// with.
 const SET: u32 = u32::MAX;
 
-/// O(1): of a constructor whose type has a manifest, that type
-/// (`find_type_expansion_opt`, compiler/ml/env.ml: a private one too). A
-/// spelling of a private abbreviation of another unit (`expand::ALIAS`)
-/// expands to the declaration, and that one on.
-fn abbreviation(c: &Checker, node: Node) -> Option<u32> {
-    if node.tag() != CONSTR {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<Part>(), 16);
+        assert_eq!(std::mem::size_of::<At>(), 12);
+        assert_eq!(std::mem::size_of::<Entered>(), 12);
+        assert_eq!(std::mem::size_of::<Item>(), 16);
+        assert_eq!(std::mem::size_of::<Head>(), 16);
     }
-    let mut index = node.a;
-    let mut info = c.types.info(index);
-    if info.flags & ALIAS != 0 {
-        index = info.manifest;
-        info = c.types.info(index);
-    }
-    (info.flags & (ABBREV | PRIVATE) != 0).then_some(index)
 }

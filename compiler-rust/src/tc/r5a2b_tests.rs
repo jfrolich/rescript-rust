@@ -759,6 +759,81 @@ fn a_path_that_names_nothing_says_which_component() {
     }
 }
 
+/// Units `U0`, `U1`, ... of which each names the module `N` of the next as its
+/// own `N`, and the last that of `U{back}`: an interface that was replaced
+/// after the units above it were compiled. `back` is `None` for a last unit
+/// with a structure.
+fn chain_of_units(count: usize, back: Option<usize>) -> Vec<(String, Arc<Segment>)> {
+    let alias = |next: usize| format!("module N = U{next}.N\n");
+    let mut texts = vec![(
+        format!("U{}", count - 1),
+        "module N = {\n  type t = int\n}\n".to_string(),
+    )];
+    texts.extend(
+        (0..count - 1)
+            .rev()
+            .map(|at| (format!("U{at}"), alias(at + 1))),
+    );
+    // Compiled when `U{back}` was still a structure of its own.
+    let texts: Vec<_> = texts
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let mut segments = Library::new(&texts).segments;
+    if let Some(back) = back {
+        let target = format!("U{back}");
+        let last = Library::new(&[
+            (&target, "module N = {\n  type t = int\n}\n"),
+            ("Last", &alias(back)),
+        ]);
+        segments[0].1 = last.segments[1].1.clone();
+    }
+    segments
+}
+
+/// An alias that comes back to itself names no module: of itself, of a ring,
+/// and entered from outside the ring. A chain as long is followed to its end.
+/// OCaml's `normalize_path` (compiler/ml/env.ml:854-880) does not end on one.
+#[test]
+fn an_alias_that_comes_back_to_itself_is_missing() {
+    let steps_of = |count: usize, back: Option<usize>| {
+        let mut worker = NewSide::new();
+        worker.units.list = chain_of_units(count, back);
+        let text = "type a = U0.N.t\n";
+        let steps = steps::scope(|| match back {
+            None => worker.check_only(text),
+            Some(_) => assert_eq!(worker.check(text), Err(Stop::Error), "{count}, {back:?}"),
+        });
+        if back.is_some() {
+            let error = worker.st.unbound.expect("the path's error").error;
+            assert_eq!(
+                (error.kind, error.component),
+                (PathErrorKind::MissingAlias, 1),
+                "{count}, {back:?}"
+            );
+        }
+        steps
+    };
+    for (count, back) in [
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (7, 0),
+        (2, 1),
+        (9, 5),
+        (9, 8),
+        (20, 3),
+    ] {
+        steps_of(count, Some(back));
+    }
+    // Nine steps a unit: loading its interface, and the alias. A ring is found
+    // within three rounds.
+    let (small, large) = (steps_of(20, None), steps_of(200, None));
+    assert!(large - small <= 9 * 180, "{small}, {large}");
+    let ring = steps_of(200, Some(0));
+    assert!(ring <= 4 * large, "{ring}, {large}");
+}
+
 /// An error that is no path's has no row, also after one that was.
 #[test]
 fn another_error_has_no_path() {
@@ -776,9 +851,6 @@ fn what_declines_has_its_name() {
     for (path, reason) in [
         // `module A: S`: the members are the module type's.
         ("Fun.A.t", Declined::AbstractModule),
-        ("Row.k<array<int>>", Declined::ForeignConstraint),
-        // Two parameters that are one variable (`'a as 'b`).
-        ("Row.same<int, int>", Declined::ForeignConstraint),
         ("Row.o", Declined::ObjectType),
         ("Row.v", Declined::PolyVariantType),
         // In the closure of the type named.
@@ -1499,4 +1571,67 @@ fn a_unit_that_names_types_leaves_nothing() {
         assert_eq!(state(&worker), expected, "{first}");
         worker.reset();
     }
+}
+
+/// Types of another unit whose parameters are no distinct variables: an
+/// abbreviation, a record, an abstract type, two parameters that are one, and
+/// each through a module alias. OCaml gives the same verdicts to the units
+/// over modules of the same names. (R5a-8)
+#[test]
+fn constrained_types_of_another_unit() {
+    let library = Library::new(&[
+        (
+            "Con",
+            "type k<'a> = int constraint 'a = array<'b>\n\
+             type elem<'a> = 'b constraint 'a = array<'b>\n\
+             type same<'a, 'b> = ('a as 'b)\n\
+             type box<'a> = {v: 'a} constraint 'a = array<'b>\n\
+             type abs<'a> constraint 'a = (int, 'b)\n\
+             type far<'a> = array<elem<'a>> constraint 'a = array<array<'b>>\n",
+        ),
+        ("Use", "module M = Con\ntype two<'a> = M.elem<array<'a>>\n"),
+    ]);
+    let mut worker = library.worker();
+    for (text, accepted) in [
+        ("type a = Con.k<array<int>>", true),
+        ("type a = Con.k<int>", false),
+        ("type rec a = {x: Con.elem<array<int>>, y: a}", true),
+        ("type a<'p> = (Con.elem<array<'p>> as 'x, 'p as 'x)", true),
+        ("type a = (Con.elem<array<int>> as 'x, int as 'x)", true),
+        ("type a = (Con.elem<array<int>> as 'x, string as 'x)", false),
+        ("type a = (Con.far<array<array<int>>> as 'x, array<array<int>> as 'x)", true),
+        ("type a = Con.far<array<int>>", false),
+        ("type a = Con.same<int, int>", true),
+        ("type a = Con.same<int, string>", false),
+        ("type a<'p> = Con.box<array<'p>>", true),
+        ("type a = Con.box<int>", false),
+        ("type a = Con.abs<(int, string)>", true),
+        ("type a = Con.abs<string>", false),
+        ("type a = Use.M.box<array<int>>", true),
+        ("type a = Use.M.box<int>", false),
+        ("type a = Use.M.abs<(int, string)>", true),
+        ("type a = Use.M.abs<string>", false),
+        (
+            "type a = (Use.M.box<array<int>> as 'x, Con.box<array<int>> as 'x)",
+            true,
+        ),
+        ("type a = (Use.two<int> as 'x, int as 'x)", true),
+        ("type a = (Use.two<int> as 'x, string as 'x)", false),
+        ("type rec a = Con.box<array<b>> and b = {x: a}", true),
+        ("type rec a = Con.elem<array<a>>", false),
+        ("type rec a = Con.k<array<a>>", true),
+        ("type rec a = Con.box<b> and b = int", false),
+    ] {
+        let new = worker.judge(text);
+        assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
+        let old = old_side(&library, text);
+        let agrees = agree(Stage::Properties, Refusals::OfAnySlice, &old, &new) == Agreement::Same;
+        assert!(agrees || shares(Stage::Properties, &old, &new), "{text}: {old:?} {new:?}");
+    }
+    // A member of the group that is an instance once the group is closed
+    // (step 18): OCaml accepts it, today's checker refuses it
+    // (docs/CHECKER_DEPARTURES.md, G-4).
+    let text = "type rec a = Con.box<b> and b = array<int>";
+    assert!(matches!(worker.judge(text), Verdict::Accepted(_)));
+    assert_eq!(old_side(&library, text), Verdict::Rejected);
 }
