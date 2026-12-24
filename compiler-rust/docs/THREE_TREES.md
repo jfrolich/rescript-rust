@@ -8779,7 +8779,6 @@ not proved.
 | nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
-| method without this parameter | `function` | `let f = @this (_: unit) => { use(1); num() }`: `@this` on `()` is an error, on a parameter of type `unit` it is not. OCaml writes a function without parameters; the legacy printer panics | T6v, or the lowering before it, which should keep the parameter |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 
@@ -8788,7 +8787,9 @@ in a container of JSX and a directive that is no string are written, and an
 element whose tag JSX cannot name is its call. T6f removed seven: a float behind
 a radix prefix is written as OCaml writes it, a hole of raw JavaScript cannot
 collide, and five that no source reached with either compiler are assertions
-(`what_has_no_form_is_a_defect`).
+(`what_has_no_form_is_a_defect`). A method without a parameter for `this` is one
+too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
+`mk_builtin`).
 
 **Found for later slices.**
 

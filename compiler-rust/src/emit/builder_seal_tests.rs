@@ -618,7 +618,7 @@ fn let_<'a>(b: &mut Builder<'a>, n: u32, value: J<'a>) -> S<'a> {
 fn function<'a>(b: &mut Builder<'a>, parameters: std::ops::Range<u32>, form: u8, body: impl IntoIterator<Item = S<'a>>) -> J<'a> {
     let body = list(b, body);
     let header = b.literals.len() as u32;
-    b.function(header, parameters, form, None, body).unwrap()
+    b.function(header, parameters, form, None, body)
 }
 
 /// `let v9 = <a function over body>;`: the last statement of `body` is at the
@@ -953,7 +953,7 @@ fn a_function_that_only_calls_another_is_that_one() {
         let body = b.return_(value);
         let body = list(b, [body]);
         let header = b.literals.len() as u32;
-        b.function(header, 1..3, form, directive, body).unwrap()
+        b.function(header, 1..3, form, directive, body)
     }
     let callees: [(Value, &str); 6] = [
         (|b| b.reference(5, 0), "let v9 = v5;"),
@@ -1092,7 +1092,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
             let value = if nothing { b.undefined(false) } else { b.int(7) };
             let body = b.return_(value);
             let body = list(b, [body]);
-            let literal = b.function(0, 0..0, 0, Some("'use x'"), body).unwrap();
+            let literal = b.function(0, 0..0, 0, Some("'use x'"), body);
             [call_of(b, literal)]
         });
     }
@@ -1101,7 +1101,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
         let value = b.int(7);
         let body = b.return_(value);
         let body = list(b, [body]);
-        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body).unwrap();
+        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body);
         [call_of(b, literal)]
     });
 }
@@ -1126,7 +1126,7 @@ fn bare_directive<'a>(b: &mut Builder<'a>) -> J<'a> {
     let body = b.return_(value);
     let body = list(b, [body]);
     let header = b.literals.len() as u32;
-    b.function(header, 0..0, 0, Some("use strict"), body).unwrap()
+    b.function(header, 0..0, 0, Some("use strict"), body)
 }
 
 /// `js_dump.ml:1254`: a function that is a statement stands in parentheses; not

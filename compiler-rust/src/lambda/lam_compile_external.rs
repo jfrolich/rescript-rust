@@ -6,7 +6,7 @@
 use super::js_exp_make::{
     array_index, external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
     js_expr_no_side_effects, js_seq, poly_var_tag_access, poly_var_value_access,
-    runtime_member_for_eta_wrapped_primitive, string_switch_iife,
+    string_switch_iife,
 };
 use super::lam_compile::{ExternalModuleCacheKey, LambdaCompiler};
 use super::lam_compile_arguments::{HeldArgs, delay_safe, is_okay_to_duplicate};
@@ -18,7 +18,7 @@ use crate::js_ir::printer::js_export_name;
 use crate::js_ir::{BinOp, CallInfo, ModuleId};
 use crate::lambda::LamLoc;
 use crate::lambda::TagInfo;
-use crate::lambda::arena::{FuncId, Lam, LamArena, View};
+use crate::lambda::arena::{Lam, LamArena, View};
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_primitive::{
     Attr, DeclKind, ExternalDecl, ExternalModuleName, ImportSource, JsxElement, Label, LabelNoname,
@@ -438,31 +438,6 @@ impl LambdaCompiler {
         let args = self.j.expr_list(&args);
         let info = self.j.call_id(Self::builtin_runtime_call_info());
         JE::with_comment(ExprKind::Call(func, args, info), "@__PURE__", &mut self.j)
-    }
-
-    pub(crate) fn compile_eta_wrapped_runtime_alias(
-        &mut self,
-        a: &LamArena,
-        info: FuncId,
-        body: Lam,
-    ) -> Option<Expr> {
-        let func = a.func_payload(info);
-        if func.attr.one_unit_arg || func.attr.async_ || func.attr.directive.is_some() {
-            return None;
-        }
-
-        let (primitive, args, _) = a.as_prim(body)?;
-        let params = a.params(info);
-        if params.len() != args.len()
-            || !params
-                .iter()
-                .zip(args)
-                .all(|(param, arg)| a.as_var(*arg).is_some_and(|id| id.same(param)))
-        {
-            return None;
-        }
-        let (module_name, member) = runtime_member_for_eta_wrapped_primitive(primitive)?;
-        Some(self.runtime_member_expr(module_name, member))
     }
 
     pub(crate) fn try_compile_identity_module_return_expr(

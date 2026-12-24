@@ -1766,13 +1766,6 @@ impl LambdaCompiler {
                 compiled
             }
             Node::Function { body, info } => {
-                if let Some(expr) = self.compile_eta_wrapped_runtime_alias(a, info, body) {
-                    return Compiled {
-                        prelude: vec![],
-                        expr,
-                        finished: OutputFinished::False,
-                    };
-                }
                 let f = a.func_payload(info);
                 let (return_unit, async_, directive, loc) = (
                     f.attr.return_unit,
