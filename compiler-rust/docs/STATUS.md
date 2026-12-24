@@ -335,10 +335,9 @@ $ sed -n 22,26p src/bir/shadow.rs
   lines.
 - The oxc emitter (`src/emit`, 5,420 lines) is selected by
   `RESCRIPT_JS_PRINTER=oxc`, per file, with a whole-file fallback. It emits
-  1,105 of the 1,109 outputs of the four corpora of
-  `tests/printer_coverage.json`; the four fallbacks are `delete call syntax`
-  (2), `JSX sequence container` (1) and `raw literal expression statement
-  elision` (1). CI runs the output suites with it.
+  1,107 of the 1,109 outputs of the four corpora of
+  `tests/printer_coverage.json`; the two fallbacks are `JSX sequence
+  container` (1) and `raw literal expression statement elision` (1). CI runs the output suites with it.
 - It was not made the default. `PRINTER_INSTRUCTIONS.md` measured, on
   `tests/tests`: legacy 4,357.2 M instructions, oxc on the JS IR 4,422.8 M
   (+1.51%), oxc on J-level `Bir` 4,803.1 M (+10.23%). The naming pass alone
