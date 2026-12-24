@@ -6564,8 +6564,8 @@ mod tests {
 
     /// What is handed to the choice of a primitive per application.
     #[test]
-    fn primitive_args_are_twelve_bytes() {
-        assert_eq!(std::mem::size_of::<PrimitiveArgs>(), 12);
+    fn primitive_args_are_eight_bytes() {
+        assert_eq!(std::mem::size_of::<PrimitiveArgs>(), 8);
     }
 
     use super::*;
