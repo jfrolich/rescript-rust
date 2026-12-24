@@ -259,8 +259,8 @@ impl<'a> Builder<'a> {
     /// that is an element. The callee, and the tag of `<>`, are dropped: JSX
     /// has no place for them.
     ///
-    /// One step per attribute and child, two or
-    /// three per member of the tag, and the bytes of its name; one string of the indentation for all children.
+    /// One step per attribute and child, two or three per member of the tag,
+    /// and the bytes of its name.
     pub fn write_element(&mut self, element: &mut Expression<'a>, indent: usize, named: impl Fn(u32) -> bool) -> bool {
         let row = self.row(element);
         if row.kind != Kind::Jsx || row.aux & jsx::PRESERVE == 0 {
@@ -356,14 +356,26 @@ impl<'a> Builder<'a> {
         JSXAttributeItem::SpreadAttribute(ArenaBox::new_in(JSXSpreadAttribute::new(SPAN, value, &self.ast), &self.ast))
     }
 
+    /// A line break and `levels` levels of indentation: the start of one
+    /// string that all elements share, so that elements nested n deep cost
+    /// O(n) bytes and not a string of its own for each. O(1), but for the
+    /// growth of the string, which doubles.
+    fn line(&mut self, levels: usize) -> &'a str {
+        let length = 1 + 2 * levels;
+        if self.indentation.len() < length {
+            self.text.clear();
+            self.text.push('\n');
+            self.text.extend(std::iter::repeat_n("  ", 2 * levels));
+            self.indentation = self.ast.allocator().alloc_str(&self.text);
+        }
+        &self.indentation[..length]
+    }
+
     /// The children `value` holds, one or an array of them, each on a line of
     /// its own. An element is a child itself, also under `Some`s that print as
     /// their value; anything else stands in braces. One step per child.
     fn jsx_children(&mut self, value: Expression<'a>, indent: usize, attributes: bool) -> ArenaVec<'a, JSXChild<'a>> {
-        self.text.clear();
-        self.text.push('\n');
-        self.text.extend(std::iter::repeat_n("  ", indent + 1));
-        let line = self.ast.allocator().alloc_str(&self.text);
+        let line = self.line(indent + 1);
         let text = |b: &Self, line: &'a str| JSXChild::Text(ArenaBox::new_in(JSXText::new(SPAN, line, Some(line.into()), &b.ast), &b.ast));
         let mut children;
         match value {

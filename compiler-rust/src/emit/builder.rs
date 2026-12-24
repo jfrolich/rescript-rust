@@ -339,6 +339,9 @@ pub(crate) struct Builder<'a> {
     /// to put in the list around them. Empty between calls and kept.
     pub(super) spliced: Vec<Statement<'a>>,
     pub(super) parts: Vec<Expression<'a>>,
+    /// A line break and the deepest indentation written so far
+    /// (`emit/builder_jsx.rs`, `line`).
+    pub(super) indentation: &'a str,
     /// What a release and a copy keep (`emit/builder_copy.rs`).
     pub(super) scratch: Scratch<'a>,
 }
@@ -423,6 +426,7 @@ impl<'a> Builder<'a> {
             qualified: false,
             spliced: Vec::new(),
             parts: Vec::new(),
+            indentation: "",
             scratch: Scratch::default(),
         }
     }
