@@ -245,7 +245,7 @@ impl Bir {
             }
             let actual = self.effects(id, |c| effects[c.index()]);
             effects[id.index()] = actual;
-            if let Some(actual) = j::facts::purity(self, id, true, |c| strict[c.index()]) {
+            if let Some(actual) = j::facts::purity(self, id, |c| strict[c.index()]) {
                 strict[id.index()] = actual;
                 let sub = j::facts::subexpression(self, id, |c| subexpression[c.index()]);
                 subexpression[id.index()] = sub;
@@ -295,7 +295,7 @@ impl Bir {
                         return fail("live let has no value");
                     }
                 }
-                _ if flags.contains(NodeFlags::DEAD) && j::facts::purity(self, id, false, |_| false).is_none() => return fail("DEAD flag on non-let"),
+                _ if flags.contains(NodeFlags::DEAD) && j::facts::purity(self, id, |_| false).is_none() => return fail("DEAD flag on non-let"),
                 _ => {}
             }
         }

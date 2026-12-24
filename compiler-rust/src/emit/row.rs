@@ -5,9 +5,10 @@
 //! kinds and flags through it. Data only: nothing here builds a node.
 /// The facts of one node, as bits of [`Row::flags`].
 pub mod flag {
-    /// B:102 `expression_has_no_side_effects`.
+    /// Evaluating it runs no code and throws nothing (js_analyzer.ml:105).
     pub const PURE: u16 = 1 << 0;
-    /// E:15 `js_expr_no_side_effects`.
+    /// The same fact as `PURE`, which the lowering reads under this name and may
+    /// set itself (`assume_strict`).
     pub const STRICT: u16 = 1 << 1;
     /// A:28 `delay_safe`.
     pub const DELAY_SAFE: u16 = 1 << 2;

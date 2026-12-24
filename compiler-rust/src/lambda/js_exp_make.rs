@@ -5,98 +5,11 @@
 //! `js_ir::build`).
 
 use crate::js_ir::CallInfo;
-use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, PropName, StringClauseInfo};
+use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, StringClauseInfo};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
 use crate::lambda::lam_compat::Comparison;
 use crate::lambda::{SwitchCaseTag, TagInfo};
-
-#[cfg(test)]
-thread_local! {
-    /// The nodes `js_expr_no_side_effects` read, for the tests of its callers.
-    pub(crate) static PURITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn js_expr_no_side_effects(a: &JsArena, expr: Expr) -> bool {
-    #[cfg(test)]
-    PURITY_STEPS.with(|steps| steps.set(steps.get() + 1));
-    let pure = |e: Expr| js_expr_no_side_effects(a, e);
-    match a.ek(expr) {
-        ExprKind::Undefined { .. }
-        | ExprKind::Null
-        | ExprKind::Bool(_)
-        | ExprKind::Var(_)
-        | ExprKind::Qualified(_)
-        | ExprKind::Fun(_)
-        | ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::JsonLiteral(_) => true,
-        ExprKind::StaticIndex(target, _, _) => pure(target),
-        ExprKind::ArrayIndex(left, right)
-        | ExprKind::In(left, right)
-        | ExprKind::StringAppend(left, right)
-        | ExprKind::Seq(left, right) => pure(left) && pure(right),
-        ExprKind::IsNullOrUndefined(inner)
-        | ExprKind::Length(inner, _)
-        | ExprKind::Typeof(inner)
-        | ExprKind::JsNot(inner)
-        | ExprKind::JsBnot(inner)
-        | ExprKind::CamlBlockTag(inner, _)
-        | ExprKind::OptionalBlock(inner, _) => pure(inner),
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            a.exprs(items).iter().all(|e| pure(*e))
-        }
-        ExprKind::Jsx(_) => false,
-        ExprKind::Object(props) => a.props(props).iter().all(|(name, value)| match name {
-            PropName::Spread => false,
-            PropName::Lit(_) | PropName::Symbol | PropName::RecordSpread => pure(*value),
-        }),
-        ExprKind::Cond(test, consequent, alternate) => {
-            pure(test) && pure(consequent) && pure(alternate)
-        }
-        ExprKind::Bin(BinOp::Eq, _, _) => false,
-        ExprKind::Bin(op @ (BinOp::Pow | BinOp::Div | BinOp::Mod), left, right) => {
-            // js_analyzer.ml: on BigInt operands these throw (`**` on a
-            // negative exponent, `/` and `%` on a zero divisor). The operand
-            // types are not known here, so only a literal right operand that
-            // cannot throw is taken as pure.
-            let safe_literal = match a.ek(right) {
-                ExprKind::Number(n) => match a.number(n) {
-                    Number::BigInt(lit) => {
-                        if op == BinOp::Pow {
-                            lit.positive
-                        } else {
-                            lit.value != "0"
-                        }
-                    }
-                    Number::Int { i, .. } => op == BinOp::Pow || *i != 0,
-                    Number::Float(_) => true,
-                },
-                _ => false,
-            };
-            safe_literal && pure(left)
-        }
-        ExprKind::Bin(_, left, right) => pure(left) && pure(right),
-        ExprKind::TaggedTemplate(tag, _, values) => {
-            pure(tag) && a.exprs(values).iter().all(|e| pure(*e))
-        }
-        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|e| pure(*e)),
-        ExprKind::Call(func, args, _)
-            if a.exprs(args).len() == 1
-                && crate::js_ir::build::is_array_is_array_callee(a, func) =>
-        {
-            pure(a.exprs(args)[0])
-        }
-        ExprKind::FlatCall(_, _)
-        | ExprKind::Call(_, _, _)
-        | ExprKind::New(_, _)
-        | ExprKind::RawJsCode(_)
-        | ExprKind::Await(_)
-        | ExprKind::Spread(_)
-        | ExprKind::RecordRest(_, _) => false,
-    }
-}
 
 /// js_exp_make.ml:36-50 `remove_pure_sub_exp`: an impure expression is kept
 /// as it is (`Some x`), including its comment and source location.
@@ -223,7 +136,7 @@ pub(crate) fn is_nullish_eq_impossible_non_null_expr(a: &JsArena, expr: Expr) ->
             | ExprKind::Fun(_)
             | ExprKind::Array(_, _)
             | ExprKind::CamlBlock(_, _, _)
-    ) && js_expr_no_side_effects(a, expr)
+    ) && expression_has_no_side_effects(a, expr)
 }
 
 pub(crate) fn compile_nullish_strict_comparison(
@@ -644,7 +557,7 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
 }
 
 pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
+    if !expression_has_no_side_effects(a, target) {
         return None;
     }
 
@@ -685,7 +598,7 @@ pub(crate) fn pure_record_field_item(
     field: &str,
     idx: i32,
 ) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
+    if !expression_has_no_side_effects(a, target) {
         return None;
     }
 
@@ -718,7 +631,7 @@ pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
 
 pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {
     match j.ek(target) {
-        ExprKind::CamlBlock(items, _, _) if js_expr_no_side_effects(j, target) => *j
+        ExprKind::CamlBlock(items, _, _) if expression_has_no_side_effects(j, target) => *j
             .exprs(items)
             .first()
             .expect("polyvariant tag access expects a tag element"),
@@ -728,7 +641,7 @@ pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {
 
 pub(crate) fn poly_var_value_access(target: Expr, j: &mut JsArena) -> Expr {
     match j.ek(target) {
-        ExprKind::CamlBlock(items, _, _) if js_expr_no_side_effects(j, target) => *j
+        ExprKind::CamlBlock(items, _, _) if expression_has_no_side_effects(j, target) => *j
             .exprs(items)
             .get(1)
             .expect("polyvariant value access expects a payload element"),

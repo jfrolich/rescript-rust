@@ -50,12 +50,17 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(self.lost({**self.UNITS, "new": "Open", "newer": CHECKED}), [])
 
     def test_a_unit_that_was_there_fails(self):
-        self.assertEqual(self.lost({**self.UNITS, "d": "Open"}), [("Open", 2, 3)])
+        self.assertEqual(self.lost({**self.UNITS, "d": "Open"}), [
+            ("d", CHECKED, "Open"), ("Open", 2, 3)])
         self.assertEqual(self.lost({**self.UNITS, "b": "Include"}), [("Include", 1, 2)])
 
     def test_a_removed_unit_hides_no_loss(self):
         units = {"b": "Open", "c": "Include", "d": "Open"}
-        self.assertEqual(self.lost(units), [("Open", 1, 2)])
+        self.assertEqual(self.lost(units), [("d", CHECKED, "Open"), ("Open", 1, 2)])
+
+    def test_a_gained_unit_hides_no_loss(self):
+        self.assertEqual(self.lost({**self.UNITS, "a": CHECKED, "d": "Open"}),
+                         [("d", CHECKED, "Open")])
 
     def test_a_new_reason_fails_whatever_the_unit(self):
         self.assertEqual(self.lost({**self.UNITS, "new": "Module"}), [("Module", 0, 1)])

@@ -52,29 +52,6 @@ fn escaped<W: Write>(f: &mut Formatter<W>, s: &str) {
     }
 }
 
-/// `Ext_util.string_of_int_as_char` (compiler/ext/ext_util.ml:36-53).
-fn string_of_int_as_char(i: i32) -> String {
-    if (0..=255).contains(&i) {
-        // `%C`: `Char.escaped` in single quotes.
-        let escaped = match i as u8 {
-            b'\'' => "\\'".to_string(),
-            b'\\' => "\\\\".to_string(),
-            b'\n' => "\\n".to_string(),
-            b'\t' => "\\t".to_string(),
-            b'\r' => "\\r".to_string(),
-            8 => "\\b".to_string(),
-            c @ b' '..=b'~' => (c as char).to_string(),
-            c => format!("\\{c:03}"),
-        };
-        return format!("'{escaped}'");
-    }
-    let s = match char::from_u32(i as u32) {
-        Some(c) => c.to_string(),
-        None => format!("\\u{{{i:X}}}"),
-    };
-    format!("'{s}'")
-}
-
 /// `Lambda.tag_label_of_tag_info`.
 fn tag_label(tag_info: &TagInfo) -> &str {
     tag_info.tag_label()
@@ -85,7 +62,7 @@ fn struct_const<W: Write>(f: &mut Formatter<W>, cst: &Constant) {
     match cst {
         Constant::Int { i, .. } => f.print(format_args!("{i}")),
         Constant::NativeInt { i, .. } => f.print(format_args!("{i}")),
-        Constant::Char(i) => f.string(&string_of_int_as_char(*i)),
+        Constant::Char(i) => f.string(&crate::string_literal::string_of_int_as_char(*i)),
         Constant::String(s) | Constant::ImmString(s) => quoted_string(f, s),
         Constant::Float(s) => f.string(s),
         Constant::BigInt { negative, value } => {

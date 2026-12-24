@@ -236,7 +236,7 @@ fn catch(
         work.push(Work::Enter(n));
     } else {
         let immediate = matches!(e.bir().node(handler).op(), Op::Var | Op::Const)
-            || (uses == 1 && label as i32 >= 0);
+            || (uses == 1 && !is_exception_label(label));
         work.push(Work::Handler(n, uses, immediate, *revision));
         work.push(Work::Enter(handler));
     }
@@ -377,7 +377,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                 };
                 let h = *e.bir().catch(header);
                 let small = !immediate
-                    && h.label as i32 >= 0
+                    && !is_exception_label(h.label)
                     && no_bounded_variables(e.bir(), handler)
                     && {
                         let size = size_upto(e.bir(), handler, 7);
@@ -449,7 +449,7 @@ mod tests {
         let expected_counts = crate::lambda::lam_pass_exits::count_helper(&a, root);
         assert_eq!(counts.iter().filter(|&&n| n != 0).count(), expected_counts.len());
         for (label, count) in expected_counts {
-            let header = imported.arena.pools.catch_labels[&(label as u32)];
+            let header = imported.arena.pools.catch_labels[&label_in(label)];
             assert_eq!(counts[header.index()], count);
         }
         let generator = crate::context::IdGenerator::new();

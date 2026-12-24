@@ -4,13 +4,13 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    js_expr_no_side_effects, poly_var_tag_access, poly_var_value_access, pure_indexed_block_item,
+    poly_var_tag_access, poly_var_value_access, pure_indexed_block_item,
     pure_record_field_item,
 };
 use super::lam_compile::{LambdaCompiler, pointer_info_comment_text};
 use crate::cmi::persistent_env::CmjExportConstant;
 use crate::js_ir::arena::{Expr, ExprKind, JsArena};
-use crate::js_ir::build::exp as E;
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects};
 use crate::js_ir::op::{Kind, MutableFlag, Number};
 use crate::js_ir::{BinOp, ModuleId};
 use crate::lambda::lam_compat::FieldDbgInfo;
@@ -245,7 +245,7 @@ impl LambdaCompiler {
         value: Expr,
     ) -> Expr {
         let j = &mut self.j;
-        if js_expr_no_side_effects(j, target)
+        if expression_has_no_side_effects(j, target)
             && matches!(
                 j.ek(target),
                 ExprKind::Array(_, _) | ExprKind::CamlBlock(_, _, _)

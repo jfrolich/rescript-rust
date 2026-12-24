@@ -101,9 +101,8 @@ enum Folded {
 
 /// Rows N1 and N2: `LamArena::fold_prim`, same tests in the same order.
 fn fold(b: &Bir, p: &Primitive, args: &[&Constant]) -> Option<Folded> {
-    // The legacy fold parses the spelling with Rust's parser, not OCaml's.
     let float = |c: &Constant| match c {
-        Constant::Float(f) => b.text(f.spelling()).parse::<f64>().ok(),
+        Constant::Float(f) => crate::ocaml_float::float_of_string(b.text(f.spelling())),
         _ => None,
     };
     match *args {
@@ -1154,12 +1153,23 @@ mod tests {
             }),
             &[(N1, 1)],
         );
-        for spelling in ["3.7", "-0.5", "1e40", "nan", "0x1p3", "1_0.0"] {
-            agrees(|a, smart| {
-                let f = a.const_(C::Float(spelling.to_owned()));
-                prim(a, smart, Primitive::Pintoffloat, &[f])
-            });
+        for spelling in ["3.7", "-0.5", "1e40", "0x1p3", "1_0.0"] {
+            only(
+                agrees(|a, smart| {
+                    let f = a.const_(C::Float(spelling.to_owned()));
+                    prim(a, smart, Primitive::Pintoffloat, &[f])
+                }),
+                &[(N1, 1)],
+            );
         }
+        // No number: OCaml's parser refuses it.
+        only(
+            agrees(|a, smart| {
+                let f = a.const_(C::Float("0b1.5".to_owned()));
+                prim(a, smart, Primitive::Pintoffloat, &[f])
+            }),
+            &[],
+        );
         // Not a fold: negating a variable.
         only(
             agrees(|a, smart| {

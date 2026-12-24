@@ -1,0 +1,182 @@
+//! `let` (CHECKER_REWRITE.md 10.22).
+
+use super::super::graph::{NONE, Ty};
+use super::super::scope::BinderKind;
+use super::super::{Declined, Stop};
+use super::{Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use crate::parse_arena::ExprIdx;
+use crate::parser::ast::{ExpressionDesc, ValueBinding};
+
+/// The bit of a binding's slot: its body is expansive.
+const EXPANSIVE: u32 = 1 << 31;
+
+impl<'a> Walker<'a> {
+    /// `Pexp_let` that is not recursive (compiler/ml/typecore.ml:2717-2737).
+    ///
+    /// Slots: those of [`Walker::open_bindings`]. State `i` is the body of
+    /// binding `i`, the state after the last one the expression below.
+    ///
+    /// Cost: that of [`Walker::open_bindings`] and
+    /// [`Walker::close_bindings`]; 2 steps a variable, bound and taken back.
+    pub(super) fn enter_let(
+        &mut self,
+        node: ExprIdx,
+        bindings: &'a [ValueBinding],
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.push_frame(node, FrameKind::Let, walk);
+        self.open_bindings(bindings)?;
+        Ok(self.child(bindings[0].pvb_expr, walk.infer()))
+    }
+
+    /// A binding's body or the expression below is typed.
+    pub(super) fn resume_let(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        let arena = self.annot.arena;
+        let open = self.w.frames[frame];
+        let ExpressionDesc::Pexp_let((_, bindings, below)) =
+            &arena.get_expanded_expr(open.node).pexp_desc
+        else {
+            unreachable!("the frame of a let");
+        };
+        let bindings = arena.vb_list(*bindings);
+        let at = open.state as usize;
+        let base = open.base as usize;
+        let Some(binding) = bindings.get(at) else {
+            // The type is that of the expression below, which was expected to
+            // have the same. Its one slot says whether the bodies are expansive.
+            self.leave_scope();
+            let flags = child.flags & self.w.values[base];
+            self.pop_frame();
+            let ty = child.ty;
+            return Ok(self.done(open.node, Typed { ty, flags }, NONE));
+        };
+        self.bound(base, at, binding, child)?;
+        self.w.frames[frame].state += 1;
+        if let Some(next) = bindings.get(at + 1) {
+            return Ok(self.child(next.pvb_expr, open.walk.infer()));
+        }
+        let variables = self.w.values[base];
+        let flags = self.close_bindings(base, bindings.len());
+        self.w.values.truncate(base);
+        self.w.values.push(flags);
+        self.annot.scopes.enter();
+        self.bind_variables(variables);
+        Ok(self.child(*below, open.walk.expect(open.walk.expected)))
+    }
+
+    /// `type_binding` (compiler/ml/typecore.ml:5164-5175): a `let` that is an
+    /// item. Its variables are bound in the current scope, and
+    /// `WalkState::weak` is set when one of its types is not closed. The cost of
+    /// [`Walker::enter_let`], and one walk of the types of an expansive binding.
+    pub fn value_item(&mut self, bindings: &'a [ValueBinding]) -> Result<(), Stop> {
+        self.annot.st.vars.reset(self.annot.c.g.level);
+        let base = self.w.values.len();
+        let pool = self.w.pats.rows.len();
+        self.open_bindings(bindings)?;
+        for (at, binding) in bindings.iter().enumerate() {
+            let body = self.child_of_item(binding.pvb_expr)?;
+            self.bound(base, at, binding, body)?;
+        }
+        let variables = self.w.values[base];
+        let flags = self.close_bindings(base, bindings.len());
+        self.w.values.truncate(base);
+        // Every variable was generalized but those `generalize_expansive`
+        // lowered.
+        if flags & NONEXPANSIVE == 0 {
+            for at in pool..self.w.pats.rows.len() {
+                let ty = self.w.pats.rows[at].ty;
+                self.w.weak = self.w.weak || !self.annot.c.closed_schema(ty);
+            }
+        }
+        let bound = &self.w.variables[variables as usize..];
+        self.w.exports.extend_from_slice(bound);
+        self.bind_variables(variables);
+        Ok(())
+    }
+
+    /// The body of an item's binding, walked to its end.
+    fn child_of_item(&mut self, body: ExprIdx) -> Result<Typed, Stop> {
+        self.expression(body, START)
+    }
+
+    /// `type_let` up to the bodies (compiler/ml/typecore.ml:4943-5062): one level
+    /// more, then every pattern. The variables are made and armed, not bound.
+    ///
+    /// Slots pushed: the length of `WalkState::variables`, that of the pool,
+    /// and a binding's pattern, to which [`Walker::bound`] adds
+    /// [`EXPANSIVE`].
+    ///
+    /// Cost: 1 step a binding and [`Walker::pattern`].
+    fn open_bindings(&mut self, bindings: &[ValueBinding]) -> Result<(), Stop> {
+        // 4963.
+        self.annot.c.g.begin_def();
+        self.begin_patterns();
+        let variables = self.w.variables.len() as u32;
+        self.w.values.push(variables);
+        self.w.values.push(self.w.pats.rows.len() as u32);
+        for binding in bindings {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.no_warning_scope(&binding.pvb_attributes)?;
+            if binding.pvb_jsx_component.is_some() {
+                return Err(Stop::Declined(Declined::Jsx));
+            }
+            if self.annot.arena.value_constraint(binding.pvb_pat).is_some() {
+                return Err(Stop::Declined(Declined::Expression));
+            }
+            let pat = self.pattern(binding.pvb_pat, Ty(NONE), BinderKind::Let)?;
+            self.w.values.push(pat);
+        }
+        self.arm_variables(variables);
+        Ok(())
+    }
+
+    /// The body of binding `at` of the bindings whose slots start at `base` is
+    /// typed. Its pattern, a variable or `_`, has its type: OCaml unifies the
+    /// body's with the variable it made for the pattern, at this level
+    /// (decision 79). O(1) and the lowering.
+    fn bound(
+        &mut self,
+        base: usize,
+        at: usize,
+        binding: &ValueBinding,
+        body: Typed,
+    ) -> Result<(), Stop> {
+        self.lower(binding.pvb_expr, body.ty)?;
+        let slot = base + 2 + at;
+        let pat = self.w.values[slot];
+        self.settle_pattern(binding.pvb_pat, pat, body.ty);
+        if body.flags & NONEXPANSIVE == 0 {
+            self.w.values[slot] |= EXPANSIVE;
+        }
+        Ok(())
+    }
+
+    /// `type_let` after the bodies (compiler/ml/typecore.ml:5138-5145): the level
+    /// is left, `generalize_expansive` of the patterns whose body is expansive,
+    /// then `generalize` of all. Whether every body is [`NONEXPANSIVE`].
+    ///
+    /// Cost: the walks over the types; no step of its own.
+    fn close_bindings(&mut self, base: usize, count: usize) -> u32 {
+        self.annot.c.g.end_def();
+        let first = self.w.values[base + 1];
+        let mut flags = NONEXPANSIVE;
+        let mut start = first;
+        for at in base + 2..base + 2 + count {
+            let end = (self.w.values[at] & !EXPANSIVE) + 1;
+            if self.w.values[at] & EXPANSIVE != 0 {
+                flags = 0;
+                for pat in start..end {
+                    let ty = self.w.pats.rows[pat as usize].ty;
+                    self.annot.c.generalize_expansive(ty);
+                }
+            }
+            start = end;
+        }
+        for pat in first..start {
+            let ty = self.w.pats.rows[pat as usize].ty;
+            self.annot.c.generalize(ty);
+        }
+        flags
+    }
+}

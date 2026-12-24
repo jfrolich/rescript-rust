@@ -13,8 +13,48 @@ pub(crate) mod steps;
 pub(crate) enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// A `let` or an expression that stands alone. (R5b)
+    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
+    /// annotation in an expression. (R5b-1)
     Expression,
+    /// A value of another unit, or one named by a path. (R5b-1)
+    ForeignValue,
+    /// `switch`, and the patterns `P as x`, `P | Q`, a constant, an interval.
+    /// (R5b-2)
+    Match,
+    /// A constructor, built or matched. (R5b-2)
+    Constructor,
+    /// A record, a field read or written, a record pattern. (R5b-2)
+    RecordExpression,
+    /// A tuple or an array, built or matched. (R5b-2)
+    Collection,
+    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
+    Labels,
+    /// JSX, and a component. (R5b-3)
+    Jsx,
+    /// A match whose cases must be checked. (R5b-4)
+    Exhaustiveness,
+    /// A template, plain or tagged. (R5b-6)
+    Template,
+    /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
+    Dict,
+    /// `async` and `await`. (R5b-6)
+    Async,
+    /// `while`, `for`, `break`, `continue`. (R5b-6)
+    Loop,
+    /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
+    Raw,
+    /// `try`, `assert`, an exception pattern. (R5b-6)
+    Try,
+    /// A polymorphic variant, built or matched. (R6b)
+    VariantExpression,
+    /// An object, a member of one read or written. (R6b)
+    ObjectExpression,
+    /// `(e :> t)`. (R6b)
+    Coercion,
+    /// `(type t) => ..`. (R6c)
+    Newtype,
+    /// `module(M)`, built or matched. (R6d)
+    Pack,
     /// `module M = ..`. (R5b, functors R6d)
     Module,
     /// `module rec`. (R6d)
@@ -168,6 +208,14 @@ pub(crate) mod decl_regular;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+// R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
+// allowance is for what a later slice reads first; the slice that owns a file
+// takes it off.
+#[allow(dead_code)]
+pub(crate) mod pattern;
+#[allow(dead_code)]
+pub(crate) mod exhaust;
+mod generalize;
 pub(crate) mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
@@ -185,6 +233,13 @@ mod differential;
 mod owed_tests;
 #[cfg(test)]
 mod unit_tests;
+// The oracle of generated units with values, and the tests of the walk.
+#[cfg(test)]
+mod walk_oracle;
+#[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
+mod driver_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
