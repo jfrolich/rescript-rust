@@ -49,15 +49,6 @@ pub fn same_vident(left: VRef<'_>, right: VRef<'_>) -> bool {
     }
 }
 
-/// Structural `VIdent` equality (the derived `PartialEq` of the tree IR).
-pub fn vident_eq(left: VRef<'_>, right: VRef<'_>) -> bool {
-    match (left, right) {
-        (VRef::Id(l), VRef::Id(r)) => l == r,
-        (VRef::Qualified(lm, lmem), VRef::Qualified(rm, rmem)) => lm == rm && lmem == rmem,
-        _ => false,
-    }
-}
-
 fn same_vident_kind(left: &Kind, right: &Kind) -> bool {
     match (left, right) {
         (Kind::Ml, Kind::Ml) | (Kind::Runtime, Kind::Runtime) => true,
@@ -1517,18 +1508,12 @@ pub mod stmt {
         }
     }
 
-    fn same_assignment_target(j: &JsArena, lhs: Expr, rhs: Expr) -> bool {
+    /// Whether both assignments write one local variable. An assignment to a
+    /// field or to an array item stays in its branch, as in OCaml
+    /// (compiler/core/js_stmt_make.ml:277-306). Cost: two node reads.
+    fn same_assigned_variable(j: &JsArena, lhs: Expr, rhs: Expr) -> bool {
         match (j.ek(lhs), j.ek(rhs)) {
-            (
-                ExprKind::Var(_) | ExprKind::Qualified(_),
-                ExprKind::Var(_) | ExprKind::Qualified(_),
-            ) => vident_eq(vident(j, lhs).unwrap(), vident(j, rhs).unwrap()),
-            (ExprKind::StaticIndex(lo, lf, lp), ExprKind::StaticIndex(ro, rf, rp)) => {
-                j.text(lf) == j.text(rf) && lp == rp && same_assignment_target(j, lo, ro)
-            }
-            (ExprKind::ArrayIndex(lo, li), ExprKind::ArrayIndex(ro, ri)) => {
-                same_assignment_target(j, lo, ro) && same_assignment_target(j, li, ri)
-            }
+            (ExprKind::Var(l), ExprKind::Var(r)) => j.ident(l).same(&j.ident(r)),
             _ => false,
         }
     }
@@ -1635,7 +1620,7 @@ pub mod stmt {
         if let (Some((lhs_then, rhs_then)), Some((lhs_else, rhs_else))) = (
             single_assignment_expr(j, &then_),
             single_assignment_expr(j, &else_),
-        ) && same_assignment_target(j, lhs_then, lhs_else)
+        ) && same_assigned_variable(j, lhs_then, lhs_else)
         {
             let c = E::cond(cond, rhs_then, rhs_else, j);
             let assign = E::bin(BinOp::Eq, lhs_then, c, j);
