@@ -439,11 +439,14 @@ pub(crate) struct Options<'a> {
     /// with those the legacy pass takes on the program before it
     /// (`shadow::compare_decisions`). One step per node exported.
     pub keep_unsealed: bool,
+    /// The modules the passes before the lowering asked for, in order
+    /// (`State::registered_modules`).
+    pub registered: &'a [crate::js_ir::ModuleId],
 }
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[] }
     }
 }
 
@@ -532,9 +535,12 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    /// The external modules, each where its first reference was lowered, and
-    /// the modules of dynamic imports (compiler/core/lam_compile_env.ml:65-95,
-    /// 146-153): imported also when no reference is left.
+    /// The modules in the order in which they were first asked for, each once:
+    /// another module where its exports were first read, an external module
+    /// where its first reference was lowered, and the modules of dynamic
+    /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
+    /// imported also when no reference is left, and statically or not as
+    /// their entry says.
     registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
@@ -927,7 +933,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
-        globals::decide(&mut self.arena, &self.idents, &self.registered_modules);
+        globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
         let sealed = self.names.sealed();
@@ -996,10 +1002,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
-        // A registered external module that no longer has a reference.
+        // A registered module that has an effect and no reference any more.
         storage.imports.extend(self.registered_modules.iter().copied().filter(|import| {
-            !modules[import.index()].dynamic_import
+            let module = &modules[import.index()];
+            !module.dynamic_import
                 && scope.import_uses.get(import.index()).is_none_or(|&uses| uses == 0)
+                && (!matches!(module.kind, crate::js_ir::Kind::Ml)
+                    || self.resolver.is_none_or(|resolver| resolver.module_side_effect_reason(module).is_some()))
         }));
         storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out

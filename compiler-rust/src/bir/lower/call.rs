@@ -77,6 +77,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.call_reversed = reversed;
         let external = self.module_field_apply_target(callee);
         let external = if let Some((module, member)) = external {
+            self.note_asked(module);
             let name = self.arena.text(member);
             let module_name = self.arena.pools.j_modules[module.index()].id.name();
             if self.cross_module_inline {

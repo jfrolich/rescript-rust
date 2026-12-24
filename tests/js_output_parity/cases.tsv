@@ -95,3 +95,4 @@ tests/js_output_parity/fixtures/numeric_polyvar_names.res
 tests/js_output_parity/fixtures/block_projections.res	
 tests/js_output_parity/fixtures/dead_declarations_in_tests.res	
 tests/js_output_parity/fixtures/relative_external_exports.res	
+tests/js_output_parity/fixtures/required_modules	
