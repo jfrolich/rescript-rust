@@ -4,7 +4,7 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
+    array_index, external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
     js_expr_no_side_effects, js_seq, poly_var_tag_access, poly_var_value_access,
     runtime_member_for_eta_wrapped_primitive, string_switch_iife,
 };
@@ -1310,10 +1310,10 @@ impl LambdaCompiler {
             DeclKind::DeclGetIndex => {
                 let (assembled, effect) = self.assemble_external_args_no_splice(arg_types, args);
                 let expr = match <[Expr; 2]>::try_from(assembled) {
-                    Ok([receiver, index]) => JE::new(
-                        ExprKind::ArrayIndex(self.apply_scoped_access(receiver, scopes), index),
-                        &mut self.j,
-                    ),
+                    Ok([receiver, index]) => {
+                        let receiver = self.apply_scoped_access(receiver, scopes);
+                        array_index(receiver, index, &mut self.j)
+                    }
                     Err(_) => unreachable!("@get_index external takes an object and an index"),
                 };
                 self.add_external_effect(effect, expr)
@@ -1321,15 +1321,13 @@ impl LambdaCompiler {
             DeclKind::DeclSetIndex => {
                 let (assembled, effect) = self.assemble_external_args_no_splice(arg_types, args);
                 let expr = match <[Expr; 3]>::try_from(assembled) {
-                    Ok([receiver, index, value]) => JE::bin(
-                        BinOp::Eq,
-                        JE::new(
-                            ExprKind::ArrayIndex(self.apply_scoped_access(receiver, scopes), index),
-                            &mut self.j,
-                        ),
-                        value,
-                        &mut self.j,
-                    ),
+                    Ok([receiver, index, value]) => {
+                        let receiver = self.apply_scoped_access(receiver, scopes);
+                        // The place and not the element, which OCaml reads
+                        // (js_of_lam_array.ml:30).
+                        let target = JE::new(ExprKind::ArrayIndex(receiver, index), &mut self.j);
+                        JE::bin(BinOp::Eq, target, value, &mut self.j)
+                    }
                     Err(_) => {
                         unreachable!("@set_index external takes an object, an index and a value")
                     }

@@ -2104,10 +2104,11 @@ fn jm11_direct_projection_matches_index_and_field_contract() {
                         vec![array(a, &[v], block)]
                     },
                     |a, v| {
-                        crate::lambda::js_exp_make::direct_projection_from_pure_literal(
-                            a, v[0], field, index,
-                        )
-                        .unwrap_or(v[0])
+                        let item = index.and_then(|index| match field {
+                            Some(field) => crate::lambda::js_exp_make::pure_record_field_item(a, v[0], field, index),
+                            None => crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index),
+                        });
+                        item.unwrap_or(v[0])
                     },
                     |b, v| n::jm11_projection(b, v[0], field, index).unwrap_or(v[0]),
                 );

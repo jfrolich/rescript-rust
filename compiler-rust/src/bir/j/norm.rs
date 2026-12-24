@@ -1124,7 +1124,9 @@ pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         }
         _ => false,
     };
-    let value = if floats {
+    // js_exp_make.ml:1382.
+    let undefined = matches!((b.view(left), b.view(right)), (View::JUndefined, View::JUndefined));
+    let value = if floats || undefined {
         Some(true)
     } else {
         p::int_of(b, left)

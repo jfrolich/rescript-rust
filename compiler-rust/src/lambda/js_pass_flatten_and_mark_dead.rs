@@ -19,9 +19,7 @@ use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children
 use crate::lambda::TagInfo;
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::{
-    direct_projection_from_pure_literal, int_literal, js_expr_no_side_effects,
-};
+use super::js_exp_make::{int_literal, js_expr_no_side_effects};
 use super::js_pass_external_shadow::var_may_change;
 
 pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -178,25 +176,6 @@ impl Mapper for Substitute<'_> {
         }
 
         match j.ek(expr) {
-            ExprKind::ArrayIndex(left, right) => {
-                let left = self.expression(j, left);
-                let right = self.expression(j, right);
-                if let Some(rewritten) =
-                    direct_projection_from_pure_literal(j, left, None, int_literal(j, right))
-                {
-                    return rewritten;
-                }
-                j.rekind_expr(expr, ExprKind::ArrayIndex(left, right))
-            }
-            ExprKind::StaticIndex(target, field, pos) => {
-                let target = self.expression(j, target);
-                if let Some(rewritten) =
-                    direct_projection_from_pure_literal(j, target, Some(j.text(field)), pos.get())
-                {
-                    return rewritten;
-                }
-                j.rekind_expr(expr, ExprKind::StaticIndex(target, field, pos))
-            }
             // In JSX preserve mode, keep a JSX tag like `M.make` as it is: the
             // field's value may be a variable with a lowercase name, which JSX
             // reads as an intrinsic element, so the printer would have to print
@@ -350,23 +329,18 @@ fn is_simple_block_binding_item(j: &JsArena, assignable: &HashSet<Ident>, expr: 
     )
 }
 
+/// The elements a read is replaced by; a boolean is not one of them
+/// (js_pass_flatten_and_mark_dead.ml:309).
 fn is_simple_substituted_index_value(j: &JsArena, expr: Expr) -> bool {
-    match j.ek(expr) {
+    matches!(
+        j.ek(expr),
         ExprKind::Var(_)
-        | ExprKind::Qualified(_)
-        | ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::Undefined { .. } => true,
-        ExprKind::CamlBlock(items, MutableFlag::Immutable, tag)
-            if matches!(j.tag(tag), TagInfo::Constructor(_)) =>
-        {
-            j.exprs(items)
-                .iter()
-                .all(|item| is_simple_substituted_index_value(j, *item))
-        }
-        _ => false,
-    }
+            | ExprKind::Qualified(_)
+            | ExprKind::Number(_)
+            | ExprKind::Str(_)
+            | ExprKind::TemplateLiteral(_)
+            | ExprKind::Undefined { .. }
+    )
 }
 
 fn block_substitution_name(ident: &Ident, tag_info: &TagInfo, index: usize) -> String {
