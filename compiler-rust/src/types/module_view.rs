@@ -2115,9 +2115,10 @@ mod tests {
             let unit = unit_of("Forced", shape);
             let view = view_of(&unit);
             let built = subst_map_builds() - before;
-            // The component substitution when an item needs it, and the
-            // one the opened module types are described with.
-            assert_eq!(built, if bare { 0 } else { 2 }, "bare: {bare}");
+            // The component substitution when an item needs it. The opened
+            // modules are placed by the names the signature binds, one
+            // table with no substitution.
+            assert_eq!(built, if bare { 0 } else { 1 }, "bare: {bare}");
             let world = World::current();
             for round in 0..2 {
                 for n in 0..10_000 {
@@ -2133,7 +2134,7 @@ mod tests {
             }
             assert_eq!(
                 subst_map_builds() - before,
-                if bare { 1 } else { 2 },
+                1,
                 "bare: {bare}"
             );
             // A cell per child module, none per other item.

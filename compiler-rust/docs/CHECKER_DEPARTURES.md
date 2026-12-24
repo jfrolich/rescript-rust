@@ -29914,7 +29914,7 @@ fixed: the new checker replaces it (R5c).
   unit is judged by the same test on its whole project. Anything else accepted
   here and refused by OCaml is an error of ours.
 
-  Found by comparing generated projects: 21 of 10,520 units, from 6 roots, each
+  Found by comparing generated projects: 21 of 10,520 units, from 7 roots, each
   settled by one `let`. The smallest found has three files. OCaml refuses
   `U0`, and accepts it with a fifth unused `let` in front:
 
