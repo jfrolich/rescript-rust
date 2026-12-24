@@ -1,6 +1,9 @@
 // `x === null || y === undefined` prints as one test when x and y are one
 // expression to the compiler. Two that only print alike stay two tests: each
 // runs, and a function that binds a variable is never its like.
+// `f` can return any type, so a call that is a statement gives warning 21.
+@@warning("-21")
+
 external magic: 'a => 'b = "%identity"
 @val external f: 'a => 'b = "f"
 type r = {b: int, c: int}
