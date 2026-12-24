@@ -64,6 +64,10 @@ pub enum TypeError {
     /// Recursive type detected (occurs check failed).
     RecursiveType(TypeExprRef),
 
+    /// The expansion of an abbreviation came back to a type it had expanded:
+    /// the abbreviation is cyclic. OCaml expands it without end.
+    CyclicAbbreviation,
+
     /// Cannot expand a type abbreviation.
     CannotExpand,
 
@@ -4853,6 +4857,18 @@ pub(crate) type Expansion = Result<Option<TypeExprRef>, HeadClash>;
 pub(crate) struct HeadClash(Box<(TypeExprRef, TypeError)>);
 
 impl HeadClash {
+    /// The expansion of `head` is one its chain has met.
+    #[cold]
+    #[inline(never)]
+    fn cycle_at(head: TypeExprRef) -> Self {
+        Self(Box::new((head, TypeError::CyclicAbbreviation)))
+    }
+
+    /// Whether the expansion ended in a cycle, not in a clash.
+    pub(crate) fn is_cycle(&self) -> bool {
+        matches!(self.0.1, TypeError::CyclicAbbreviation)
+    }
+
     /// `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `Cannot_expand`.
     #[cold]
     #[inline(never)]
@@ -7691,16 +7707,11 @@ fn label_declaration_runtime_name(label: &LabelDeclaration) -> &str {
 }
 
 /// The expansion of a head outside an instance scope, for a representative
-/// `ty` that is a constructor. `Err` is a clash, with the head it was met at.
-/// OCaml `try_expand_head` (compiler/ml/ctype.ml:1267-1285): expand until the
-/// head cannot be expanded, however many expansions that takes.
-///
-/// The first [`SEEN_HEADS`] heads are kept in a stack array and a head met
-/// again among them ends the expansion; past them the expansion goes on
-/// with no array, as OCaml's does. A declared abbreviation cannot be cyclic
-/// (`cyclic_abbrev` refuses it), so the chain of a well-formed environment
-/// ends. Cost: one memo scan, or one declaration lookup and a substitution,
-/// an expansion, plus a scan of the up to [`SEEN_HEADS`] heads seen.
+/// `ty` that is a constructor. `Err` is a clash or a cycle, with the head it
+/// was met at. OCaml `try_expand_head` (compiler/ml/ctype.ml:1267-1285):
+/// expand until the head cannot be expanded, however many expansions that
+/// takes. Cost: one memo scan, or one declaration lookup and a substitution,
+/// an expansion, and the test of [`HeadCycle`].
 fn expand_head_plain(
     ctx: &TypeContext,
     env: &Env,
@@ -7708,53 +7719,65 @@ fn expand_head_plain(
     mode: ExpandHeadMode,
 ) -> Result<TypeExprRef, HeadClash> {
     let mut current = ty;
-    // Linear scan of a stack array: cheaper than a set for the short
-    // chains nearly every head has.
-    let mut seen = [TypeExprRef(0); SEEN_HEADS];
-    for seen_len in 0..seen.len() {
-        seen[seen_len] = current;
-        let Some(expanded) = try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())?
-        else {
-            return Ok(current);
-        };
-        let expanded = ctx.repr(expanded);
-        if !has_constructor_head(ctx, expanded) {
-            return Ok(expanded);
-        }
-        if seen[..=seen_len].contains(&expanded) {
-            return Ok(current);
-        }
-        current = expanded;
-    }
-    expand_head_plain_past_seen(ctx, env, current, mode)
-}
-
-/// The rest of a chain longer than the [`SEEN_HEADS`] heads of
-/// [`expand_head_plain`]: expand `current` on to its end. Out of line so
-/// that the hot function keeps one call of [`try_expand_head_with_mode`].
-#[cold]
-#[inline(never)]
-fn expand_head_plain_past_seen(
-    ctx: &TypeContext,
-    env: &Env,
-    mut current: TypeExprRef,
-    mode: ExpandHeadMode,
-) -> Result<TypeExprRef, HeadClash> {
+    let mut cycle = HeadCycle::starting_at(ty);
     while let Some(expanded) =
         try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())?
     {
         let expanded = ctx.repr(expanded);
+        if !has_constructor_head(ctx, expanded) {
+            return Ok(expanded);
+        }
         if expanded == current {
             break;
+        }
+        if cycle.closes_at(expanded) {
+            return Err(HeadClash::cycle_at(current));
         }
         current = expanded;
     }
     Ok(current)
 }
 
-/// The heads [`expand_head_plain`] and [`expand_head_traced`] keep to stop
-/// at a head met again. Not a bound: a longer chain is expanded on.
-const SEEN_HEADS: usize = 20;
+/// Finds a cycle in the expansions of a head (Brent's algorithm): a head is
+/// compared with one earlier head, the mark, which moves up to the current
+/// one after 1, 2, 4, ... expansions. A cycle of `c` heads entered after `t`
+/// expansions is found within `2 * max(t + 1, c) + c` of them; a chain without
+/// a cycle pays one comparison and one count an expansion.
+///
+/// Only a group of declarations that is still being checked has a cycle
+/// (`check_well_founded` refuses it); OCaml does not return from one.
+struct HeadCycle {
+    mark: TypeExprRef,
+    /// Expansions since the mark, and how many move it.
+    since: u32,
+    until: u32,
+}
+
+impl HeadCycle {
+    fn starting_at(head: TypeExprRef) -> Self {
+        Self {
+            mark: head,
+            since: 0,
+            until: 1,
+        }
+    }
+
+    /// Whether the next head of the chain is one it has met. Constant.
+    fn closes_at(&mut self, head: TypeExprRef) -> bool {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        if head == self.mark {
+            return true;
+        }
+        self.since += 1;
+        if self.since == self.until {
+            self.mark = head;
+            self.since = 0;
+            self.until = self.until.saturating_mul(2);
+        }
+        false
+    }
+}
 
 /// OCaml `expand_head_unif` (compiler/ml/ctype.ml:2289-2292) of both sides
 /// of a unification: two [`expand_head_unif`].
@@ -7781,11 +7804,11 @@ fn ambiguous_instance(ctx: &TypeContext, ty: TypeExprRef) -> TypeError {
 
 /// OCaml `try_expand_head` (compiler/ml/ctype.ml:1266-1276) in an
 /// environment with an instance scope: expand the head of `ty` until it
-/// cannot be expanded. With `PROPAGATE` an ambiguous GADT instance or a clash is `Err`
-/// (`try_expand_once`); without, it ends the expansion (`try_expand_safe`).
-/// When the result is an instance, `ty` and the expansions memorized from
-/// it join its set. Like [`expand_head_plain`], it keeps the first
-/// [`SEEN_HEADS`] heads and expands a longer chain on to its end.
+/// cannot be expanded. With `PROPAGATE` an ambiguous GADT instance, a clash
+/// or a cycle is `Err` (`try_expand_once`); without, it ends the expansion
+/// (`try_expand_safe`). When the result is an instance, `ty` and the
+/// expansions memorized from it join its set. Cost: one
+/// [`try_expand_head_traced`] an expansion and the test of [`HeadCycle`].
 fn expand_head_traced<const PROPAGATE: bool>(
     ctx: &TypeContext,
     env: &Env,
@@ -7794,35 +7817,27 @@ fn expand_head_traced<const PROPAGATE: bool>(
 ) -> Result<TypeExprRef, NoExpansion> {
     let start = ctx.repr(ty);
     let mut current = start;
-    let mut seen = [TypeExprRef(0); SEEN_HEADS];
-    'expand: {
-        for seen_len in 0..seen.len() {
-            if seen[..seen_len].contains(&current) {
-                break 'expand;
-            }
-            seen[seen_len] = current;
-            let seen_len = seen_len + 1;
-            match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
-                Ok(Some(expanded)) => {
-                    let expanded = ctx.repr(expanded);
-                    if expanded == current {
-                        break 'expand;
-                    }
-                    if seen[..seen_len].contains(&expanded) {
-                        break 'expand;
-                    }
+    let mut cycle = HeadCycle::starting_at(start);
+    loop {
+        let stop = match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
+            Ok(Some(expanded)) => {
+                let expanded = ctx.repr(expanded);
+                if expanded == current {
+                    break;
+                }
+                if !cycle.closes_at(expanded) {
                     current = expanded;
+                    continue;
                 }
-                Ok(None) => break 'expand,
-                Err(clash) => {
-                    if PROPAGATE {
-                        return Err(clash);
-                    }
-                    break 'expand;
-                }
+                NoExpansion::Clash(HeadClash::cycle_at(current))
             }
+            Ok(None) => break,
+            Err(stop) => stop,
+        };
+        if PROPAGATE {
+            return Err(stop);
         }
-        current = expand_head_traced_past_seen::<PROPAGATE>(ctx, env, current, mode)?;
+        break;
     }
     // ctype.ml:1273-1275.
     if current != start
@@ -7831,38 +7846,6 @@ fn expand_head_traced<const PROPAGATE: bool>(
         ctx.add_gadt_instance_chain(env.gadt_instance_scope(), level, start);
     }
     Ok(current)
-}
-
-/// The rest of a chain longer than the [`SEEN_HEADS`] heads of
-/// [`expand_head_traced`]: expand `current` on to its end, with the same
-/// handling of an ambiguous instance. Out of line so that the hot function
-/// keeps one call of [`try_expand_head_traced`].
-#[cold]
-#[inline(never)]
-fn expand_head_traced_past_seen<const PROPAGATE: bool>(
-    ctx: &TypeContext,
-    env: &Env,
-    mut current: TypeExprRef,
-    mode: ExpandHeadMode,
-) -> Result<TypeExprRef, NoExpansion> {
-    loop {
-        match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
-            Ok(Some(expanded)) => {
-                let expanded = ctx.repr(expanded);
-                if expanded == current {
-                    return Ok(current);
-                }
-                current = expanded;
-            }
-            Ok(None) => return Ok(current),
-            Err(clash) => {
-                if PROPAGATE {
-                    return Err(clash);
-                }
-                return Ok(current);
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -8286,8 +8269,19 @@ fn subst_with_memo(
         );
     }
 
-    // 3. Set global abbreviations context so copy_type_cached can use find_repr
-    ctx.set_current_abbreviations(memo_ref);
+    // 3. Set global abbreviations context so copy_type_cached can use find_repr.
+    // A nullary constructor memorizes in the shared table, but its body is
+    // copied with the constructor's own memo (`abbreviations := abbrev`,
+    // ctype.ml:1127, not the `proper_abbrevs` of 1124). With the shared table
+    // every constructor of the copy would seem to have a memorized expansion
+    // (`has_cached_expansion`), and two of the same name would be expanded
+    // where OCaml links them.
+    let body_memo = if memo_ref == ctx.simple_abbrevs_memo() {
+        AbbrevMemoRef::nil()
+    } else {
+        memo_ref
+    };
+    ctx.set_current_abbreviations(body_memo);
 
     // 4. `instance_parameterized_type` (ctype.ml:1087). `copy` leaves
     // non-generic nodes shared (ctype.ml `copy`: level <> generic_level), so
@@ -9350,10 +9344,19 @@ fn unify_types(
 
     // Match OCaml update-level behavior before structural matching.
     if let Some(env) = state.env() {
-        let lv1 = ctx.get_level(t1);
-        let lv2 = ctx.get_level(t2);
-        let lv = std::cmp::min(lv1, lv2);
-        // OCaml ctype.ml:2154-2155 `update_level !env lv t2; update_level !env lv t1`.
+        // `unify2` (ctype.ml:2276-2286) expands both heads before it lowers
+        // them. It shows only where instances are traced: the expansion puts
+        // an abbreviation in its instance set, so the lowering refuses the
+        // type itself, which the error then names, and not its expansion.
+        // A variable does not get to `unify2`.
+        let is_var = |ty| matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..));
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && !is_var(t1) && !is_var(t2) {
+            expand_heads_unif(ctx, env, t1, t2)?
+        } else {
+            (t1, t2)
+        };
+        let lv = std::cmp::min(ctx.get_level(head1), ctx.get_level(head2));
+        // OCaml ctype.ml:2285-2286 `update_level !env lv t2; update_level !env lv t1`.
         update_level_checked(ctx, env, lv, t2)?;
         update_level_checked(ctx, env, lv, t1)?;
     }
@@ -9913,19 +9916,11 @@ fn unify_types(
 
             if is_constr1 || is_constr2 {
                 if let Some(env) = state.env() {
-                    // Fully expand both sides through all aliases
-                    // An ambiguous GADT instance fails as in OCaml's
-                    // `expand_head_unif` (ctype.ml:2291-2292).
-                    let exp1 = if is_constr1 {
-                        expand_head_unif(ctx, env, t1)?
-                    } else {
-                        t1
-                    };
-                    let exp2 = if is_constr2 {
-                        expand_head_unif(ctx, env, t2)?
-                    } else {
-                        t2
-                    };
+                    // `unify2` (ctype.ml:2279-2282). A clash leaves the
+                    // unification: to undo it here would forget the memory of
+                    // the expansions that are still running, and each would
+                    // start again.
+                    let (exp1, exp2) = expand_heads_unif(ctx, env, t1, t2)?;
                     // Only retry if at least one side actually changed
                     if exp1 != t1 || exp2 != t2 {
                         return unify_after_expansion(ctx, state, t1, exp1, t2, exp2);
@@ -17072,6 +17067,47 @@ mod tests {
         // `row_field_repr` joins the conjunctions along the link
         // (btype.ml `row_field_repr_aux`): both sides' 5,000 payloads.
         assert_eq!(types.len(), 10_000);
+    }
+
+    /// The heads `0, 1, ..., tail - 1`, then the cycle of `cycle` heads after
+    /// them: how many expansions [`HeadCycle`] looks at before it closes, or
+    /// `None` within `most`.
+    fn expansions_until_closed(tail: u32, cycle: u32, most: u32) -> Option<u32> {
+        let head = |at: u32| {
+            TypeExprRef(if at < tail { at } else { tail + (at - tail) % cycle })
+        };
+        let mut heads = HeadCycle::starting_at(head(0));
+        (1..=most).find(|&at| heads.closes_at(head(at)))
+    }
+
+    #[test]
+    fn a_cycle_of_heads_is_found_within_its_bound() {
+        for tail in 0..40 {
+            for cycle in 1..40 {
+                let bound = 2 * (tail + 1).max(cycle) + cycle;
+                let found = expansions_until_closed(tail, cycle, bound);
+                assert!(found.is_some(), "tail {tail}, cycle {cycle}, bound {bound}");
+                // Not before a head was met twice.
+                assert!(found >= Some(tail + cycle));
+            }
+        }
+        // Ten times the heads, ten times the expansions at most.
+        for heads in [1_000, 10_000] {
+            assert!(expansions_until_closed(0, heads, 3 * heads).is_some());
+            assert!(expansions_until_closed(heads, 1, 2 * heads + 3).is_some());
+        }
+    }
+
+    #[test]
+    fn a_chain_of_heads_without_a_cycle_is_never_closed() {
+        for heads in [1_000, 10_000] {
+            let mut found = Some(0);
+            let steps = crate::tc::steps::scope(|| {
+                found = expansions_until_closed(heads + 1, 1, heads)
+            });
+            assert_eq!(found, None);
+            assert_eq!(steps, u64::from(heads));
+        }
     }
 
     #[test]

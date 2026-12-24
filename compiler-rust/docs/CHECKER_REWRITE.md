@@ -13774,12 +13774,11 @@ draws one second use in a ring of more than 4 for that reason. The 65
 programs of `r5a6_tests::PROGRAMS` have OCaml's verdict and its printed
 declarations.
 
-**Today's checker differs from OCaml** in one more way: it compares the
-arguments of a recursive use without expanding them. The smallest:
-`type g<'a> = int`, `type i<'a> = 'a` and `type rec t<'a> = g<t<i<'a>>>`, which OCaml
-accepts and it refuses. Four such programs are in
-`r5a6_tests::OLD_DIFFERS_FROM_OCAML`. R5c removes it. It also refuses
-`un<s, t>` of decision 49. Both are in CHECKER_DEPARTURES, G.
+**Today's checker differed from OCaml** in one more way: it compared the
+arguments of a recursive use without expanding them, so it refused
+`type g<'a> = int`, `type i<'a> = 'a` and `type rec t<'a> = g<t<i<'a>>>`. It
+calls `ctype::equal` now. It still refuses `un<s, t>` of decision 49. Both
+are in CHECKER_DEPARTURES, G.
 
 **Owed.** A constraint that is written, and with it a variable of a
 parameter that is no parameter (decision 45): R5a-8, as the verdict for
