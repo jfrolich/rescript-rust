@@ -299,10 +299,13 @@ pub fn get_as_string(arena: &ParseArena, attributes: &Attributes) -> Read<Option
     })
 }
 
-/// The integer payload of `@as`.
-pub fn get_as_int(arena: &ParseArena, attributes: &Attributes) -> Read<Option<i32>> {
+/// The integer payload of `@as`, as OCaml's `int_of_string` reads it
+/// (Annotation.ml:129-134).
+pub fn get_as_int(arena: &ParseArena, attributes: &Attributes) -> Read<Option<i64>> {
     Ok(match get_attribute_payload(arena, tag_is_as, attributes)? {
-        Some((_, AttributePayload::IntPayload(s))) => s.parse().ok(),
+        Some((_, AttributePayload::IntPayload(s))) => {
+            crate::types::decl::parse_ocaml_int_literal(&s)
+        }
         _ => None,
     })
 }
@@ -708,14 +711,6 @@ fn decl_attribute_payload_as_string(
     payload.semantic_string().ok().flatten().map(str::to_string)
 }
 
-fn decl_attribute_payload_as_int(payload: &crate::types::decl::AttributePayload) -> Option<i32> {
-    match payload {
-        crate::types::decl::AttributePayload::Int(n) => i32::try_from(*n).ok(),
-        crate::types::decl::AttributePayload::IntLiteral(s) => s.parse().ok(),
-        _ => None,
-    }
-}
-
 /// The first attribute `check_text` accepts, as `get_attribute_payload`
 /// finds it (Annotation.ml:69-95), with its payload decoded:
 /// `semantic_string_of_expression` raises on a template it cannot read.
@@ -767,11 +762,6 @@ pub fn get_decl_gentype_as_renaming(
 pub fn get_decl_as_string(attributes: &[crate::types::decl::Attribute]) -> Read<Option<String>> {
     Ok(get_decl_attribute_payload(tag_is_as, attributes)?
         .and_then(decl_attribute_payload_as_string))
-}
-
-/// [`get_as_int`] for declaration attributes.
-pub fn get_decl_as_int(attributes: &[crate::types::decl::Attribute]) -> Read<Option<i32>> {
-    Ok(get_decl_attribute_payload(tag_is_as, attributes)?.and_then(decl_attribute_payload_as_int))
 }
 
 /// [`get_doc_payload`] for declaration attributes.

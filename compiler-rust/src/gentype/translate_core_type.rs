@@ -348,7 +348,7 @@ fn translate_variant(
         crate::gentype::annotation::tag_is_int,
         &core_type.ctyp_attributes,
     )?;
-    let mut last_bs_int = -1;
+    let mut last_bs_int: i64 = -1;
     let no_payloads = no_payloads
         .into_iter()
         .map(|(label, attributes)| {
@@ -367,7 +367,7 @@ fn translate_variant(
                         LabelJs::IntLabel(n.to_string())
                     }
                     None => {
-                        last_bs_int += 1;
+                        last_bs_int = crate::types::decl::wrap_ocaml_int(last_bs_int + 1);
                         LabelJs::IntLabel(last_bs_int.to_string())
                     }
                 }
