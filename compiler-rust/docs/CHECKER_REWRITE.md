@@ -11444,7 +11444,7 @@ Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
 
 | Row | Bytes | One per | Layout |
 |---|---:|---|---|
-| `DeclRow` | 32 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`, `variance: u32` (first of `arity` bytes in `Decls::variance`) |
+| `DeclRow` | 28 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`. (Its variances are found through `TypeTable::variances`: 10.17) |
 | `MemberRow` | 16 | constructor, label | `name: Name`, `result: Ty` (the type a use of it belongs to, one generic node a declaration), `types: u32` (the first of its types in `Decls::types`), `flags: u32` (as `decl.rs` has it: `MEMBER_MUTABLE` bit 0, `MEMBER_OPEN_ROW` bit 1, `MEMBER_RESULT` bit 2 (a stated result, the predefined `Unknown` only), the number of types from bit 8, `MEMBER_ARGS_SHIFT`, which is 1 for a label and the arity of a constructor; no optional bit: an optional field declines in R5a). Its position is its index less `DeclRow::members` (10.14, decision 33) |
 | `Template` | 16 | scheme of a manifest | the kernel's; of `(parameters.., body)` (the form `expand::Manifest` already reads) |
 | `CoreTypeRow` | 8 | type annotation node | `ty: Ty`, `resolved: u32` (the `Resolved` of a constructor's path; none for every other node) |
@@ -11452,8 +11452,8 @@ Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
 | `DeclWarning` | 20 | warning 30 raised | `at` (its place among `Scopes::warnings`), `loc`, `name`, `first`, `second` (the two declarations; bit 31 a label) |
 | `Frame` | 12 | annotation node being translated | `node: u32`, `next: u32` (the child to do next), `base: u32` (where its children's results start on the value stack) |
 
-The task text's "`TypeDecl` (32 bytes)" is confirmed, with two changes of
-what the 32 bytes hold against 3.2. (1) `path` is `name`: a declaration of
+The task text's "`TypeDecl` (32 bytes)" is 28 as built (R5a-7 took out
+`variance`), with two changes of what it holds against 3.2. (1) `path` is `name`: a declaration of
 the unit being checked is named by its binder and its type index; a path
 is made at publication only. (2) `manifest` and `params` are nodes of the
 unit's graph while the group is checked, and the templates are captured
@@ -11700,7 +11700,8 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    each round can only clear bits of a finite set of flags. The walks of
    well-foundedness end by OCaml's own `visited` sets. R5a-6 and R5a-7
    write that argument beside their loops and bound nothing. (As built,
-   R5a-6 has no parent sets: each node is entered once. 10.16.)
+   R5a-6 has no parent sets: each node is entered once. 10.16. R5a-7 has
+   no rounds, and OCaml's set flags, they never clear one: 10.17.)
 8. **`globalize_used_variables` visits the used variables in the
    increasing order of their names' bytes, and skips one that does not
    unify.** (Where this decision says OCaml "skips", the new checker
@@ -11845,8 +11846,8 @@ annotation node (N).
 | 17 | `check_manifest_annotation` each (1650-1653; 355-360, `Ast_untagged_variants.Error`) | nothing in R5a: it reads attributes that decline | | 0 |
 | 18 | `check_constraints` each (1654); raises `Unavailable_type_constructor` (817), `Constraint_failed` (819) | R5a-8 | nodes | N |
 | 19 | `name_recursion` (1656-1660) | nothing: it names the row of a fixed type, which is declined | | 0 |
-| 20 | `required`: `add_injectivity` of the written variances (1662-1667) | R5a-7 reads the parse tree's variance marks | | 1 a parameter |
-| 21 | `compute_properties_fixpoint env decls required ..` (1668-1672): on `env`, the environment BEFORE the group, to which the fixpoint adds the declarations itself each round; not on `newenv` | R5a-7: variance and immediacy to their end, then the required variances and `@immediate` with every row final (1420-1427). The rows the fixpoint reads for the group are its own working rows, not the installed ones | `variance` | N a round |
+| 20 | `required`: `add_injectivity` of the written variances (1662-1667) | `Decls::properties` reads the marks from the parse tree (`Stated`, R5a-7) | | 1 a parameter |
+| 21 | `compute_properties_fixpoint env decls required ..` (1668-1672): on `env`, the environment BEFORE the group, to which the fixpoint adds the declarations itself each round; not on `newenv` | `Decls::properties` (R5a-7): immediacy, then `@immediate` (1420-1427), then the variances to their end by a work list, then the signs, with every variance final. The bytes of the group are read and written in place: 10.17 | `TypeTable::occurs` | 1 a node and part, again only when one grew |
 | 22 | `check_abbrev` each: re-exportation (1674; `check_coherence` raises `Definition_mismatch` 923, 925 and `Unavailable_type_constructor` 924) | declined (`Reexport`) | | 0 |
 | 23 | the final declarations (1676-1680) | `Decls::properties` writes `TypeTable::variances`, `occurs`, `injective_bits` | | 1 a parameter |
 
@@ -11894,7 +11895,7 @@ was declined for the feature before the error could be met, "R5b" and
 | R5a-4 | `Duplicate_label` inside one record (176, at the second label's name; 683 is reached through a spread only: `RecordSpread`) |
 | R5a-5 | `Duplicate_constructor` inside one variant (487-488, at `sdecl.ptype_loc`) |
 | R5a-6 | `Recursive_abbrev` and `Cycle_in_def` of `check_well_founded` (942-943), `Parameters_differ`, `Unbound_type_var` (at `sdecl.ptype_loc`, 1619-1625) |
-| R5a-7 | `Bad_variance`, `Varying_anonymous`, `Bad_immediate_attribute` |
+| R5a-7 | `Bad_immediate_attribute`, and `Bad_variance` of a parameter (at `sdecl.ptype_loc`). Its codes -1, -2 and -3 are R5a-8's (10.17, decision 53); `Varying_anonymous` needs a stated result: R6c |
 | R5a-8 | `Inconsistent_constraint` (757-763, inside `transl_declaration`), `Constraint_failed` (819) and `Unavailable_type_constructor` of `check_constraints_rec` (817), `Multiple_constraints_on_type`; the `Unavailable_type_constructor` of `check_coherence` (924) is behind `Reexport` |
 | R5a-9 | `Null_arity_external` (at `pval_type.ptyp_loc`, typedecl.ml:1970-1975), for an intrinsic only; an external the resolver rewrites declines before it (`FfiExternal`, decision 11) |
 | pre-scan (R5a-10) | `Nonrec_gadt`, `Bad_fixed_type`, `Bad_unboxed_attribute`, `Definition_mismatch`, `Object_spread_with_record_field`, `Variant_runtime_representation_mismatch`, `Variant_spread_fail`, `Unbound_type_var_ext`, `Cannot_extend_private_type`, `Not_extensible_type`, `Extension_mismatch`, `Rebind_wrong_type`, `Rebind_mismatch`, `Rebind_private`, `Present_has_conjunction`, `Present_has_no_type`, `Constructor_mismatch`, `Not_a_variant`, `Method_mismatch`, `Opened_object`, `Not_an_object`, `Unbound_type_constructor_2` |
@@ -11955,7 +11956,8 @@ another session changes one count of one line, as today
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
 | `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
-| `Constraint` | `constraint 'a = ...` on a declaration (until R5a-8) | R5a-8 |
+| `Constraint` | `constraint 'a = ...` on a declaration, and a parameter that holds a variable that is no parameter (10.17, decision 53) (until R5a-8) | R5a-8 |
+| `Arity` | a type of more than 65,535 parameters, a constructor of more than 65,535 arguments (10.17, decision 55) | none |
 | `TiedRecursion` | a member of a recursive group in an argument of an earlier abbreviation of which a parameter is a type or two are one variable (10.16, decision 49) | R5a-8 |
 | `PrivateType` | `type t = private ...` that is not a row | R6f |
 | `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
@@ -11970,7 +11972,7 @@ another session changes one count of one line, as today
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
-| `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
+| `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration but one `@immediate` without a payload (10.17, decision 54) | R6e |
 | `TypeAttribute` | any attribute on an annotation node, a declaration's type parameter included (`transl_type_param` opens a warning scope for it, typetexp.ml:266-270), or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
@@ -13369,7 +13371,7 @@ the type name", typemod.ml): the item walk (R5b). An attribute on a
 parameter declines (`TypeAttribute`): R5b, which builds the warning scope
 it opens (10.5). The variance written on a parameter is not read, and a
 declaration of more than 65,535 parameters declines (`NotBuilt`:
-`TypeInfo::arity` is 16 bits): R5a-7.
+`TypeInfo::arity` is 16 bits): R5a-7 (done, 10.17).
 
 ### 10.14 R5a-4 as built
 
@@ -13781,6 +13783,150 @@ variant, which starts with nothing above it
 (`rec_ok`, 953-957): the slice that builds rows, R6b. `check_recursion` with
 a private abbreviation: R6f.
 
+### 10.17 R5a-7 as built
+
+The numbers follow 10.16's. The code is `src/tc/decl_properties.rs`, called
+once a group after the checks of 10.16.
+
+50. **Why there are no rounds.** OCaml starts with no variance and no
+    immediacy, computes every declaration from the results of the last round,
+    and goes on until a round changes nothing (1385-1438). Each round only
+    adds: the new variances are united with the old (1407). Each rule between
+    a type and its parts, and between what a parameter occurs with and what is
+    written, never gives less for more; `r5a7_tests::every_rule_is_monotone`
+    tries every rule on all 128 variances, one bit at a time. From nothing
+    upwards such rules have one least solution, whatever the order they are
+    applied in. So a change is passed on where it is read, and to nowhere else.
+    No rule had to be taken out: the one that looks as if it were none, "put
+    `May_weak` to `May_neg`" (1262-1264), clears a bit that `May_neg`, once
+    there, sets for good.
+51. **The tables.** `flows` has a row for each node of a declaration, with the
+    variance it occurs with (`visited`, 1072). `parts` has a row for each part
+    of such a type: what the variance of one gives the other. It is the same
+    (tuple, result), turned (parameter of an arrow), or goes through one byte
+    of `TypeTable::occurs` (argument of a constructor). `params` has a row for
+    each parameter of the group, with the list of the parts that read it. A
+    type that gets a bit is put on a list once, and gives its parts what it
+    has; a parameter that gets one makes its readers read again. There are
+    seven bits, so a row is read again at most seven times. A parameter
+    that is one node with another gets what that node gets (`Param::same`).
+    An earlier type's bytes are final; they are read the same way.
+52. **Immediacy needs one pass.** Only an abbreviation reads another type's
+    (`compute_immediacy`, 1361-1380), and only the one its manifest names,
+    without expanding it (`maybe_pointer_type`, ctype.ml:4559). `Checks::order`
+    has that one first. `type id<'a> = 'a` and `type t = id<int>`: `t` is not
+    immediate, as in OCaml.
+53. **The second check of `compute_variance_type` belongs to R5a-8, and it
+    can be reached without a written constraint.** It is about variables that
+    are in a parameter and are none (1187-1234). The design took them for
+    impossible in R5a. They are not: step 10 gives the use of an abbreviation of
+    the group new arguments when the use was unified with that type's own
+    expansion, a new variable among them is not unbound when a parameter
+    holds it, and it can have a variance when it is below a parameter that is no
+    variable. OCaml refuses
+
+    ```
+    type g<'z> = int
+    type rec a<-'p> = {x: (list<b<list<string>, string>> as 'p, list<int> as 'p)}
+    and b<'r, 't> = g<(list<'t> as 'r)>
+    ```
+
+    with "a type variable cannot be deduced from the type parameters" (code
+    -2), and accepts it with `+'p` or without a sign. The check compares every type
+    of the body with every type of the parameters, expanded (`Ctype.equal`,
+    1218); with a written constraint that is needed for ordinary programs.
+    Until then a declaration with such a variable declines as `Constraint`,
+    whether or not it has a sign. Without such a variable OCaml's check does
+    nothing.
+54. **`@immediate` is built when it is all there is.** One `@immediate`
+    without a payload is a bit of the row (`MARKED_IMMEDIATE`), checked and
+    printed. With a payload, twice, or beside another attribute the
+    declaration declines as before (`RecordAttribute`): the attributes themselves are
+    kept by the slice that keeps the others, R6e.
+55. **The arity stays 16 bits.** More than 65,535 parameters, or arguments of
+    a constructor, decline under a name of their own, `Arity`. (They were
+    `NotBuilt`, which is a slice's debt.) `injective_bits` has 32 of them, and a
+    later parameter reads as not injective, which was decision 66 of 8.9; its
+    byte of `occurs` is whole.
+56. **What is written goes into the variance in three cases only**: an
+    abstract type, a private one, and a parameter that is no variable. For any
+    other it is only checked. Private types decline (R6f), so their rule is
+    tested on groups marked by hand, against today's checker on the source
+    with `private`.
+57. **The oracle compares the whole text of a declaration**, nothing cut. It
+    found one fault of its own: a universal variable can leave its binder
+    through a parameter that an earlier type drops (`type t0<'p> = int`,
+    `type t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}`, accepted by OCaml), and an
+    instance of `m1` keeps it.
+58. **A type of another unit has its variance before the group that names it
+    first.** Its row lies behind the group's, so the entries of the group are
+    written at their index, after the tables were extended to all rows.
+    `occurs` keeps the whole published byte. OCaml takes an argument of a type
+    it does not find to occur in every way (`Not_found`, 1125); here such
+    a type has declined (`MissingType`), so every constructor has its bytes, and that
+    is asserted.
+
+**Cost.** OCaml needs a round for each step of the longest way: a chain of
+200, 400 and 800 records whose variances come from the other end takes 0.35,
+1.3 and 4.8 seconds, and 0.04, 0.04 and 0.07 when every member knows its
+own. Here, steps an element at 1,000 and at 10,000, the whole group with its
+translation, the same at both:
+
+| Shape | Steps |
+|---|---:|
+| a chain of records with two uses each, known from either end | 140 |
+| a cycle of n records with one mutable field | 94 |
+| n groups that need two rounds | 87 a group |
+| a chain of n immediate abbreviations | 33 |
+| n types that use one | 75 |
+| n parameters, used by three others | 96 |
+| n uses in a declaration | 19 |
+| a parameter below n arrows | 25 |
+
+The shapes of 10.16 with a parameter cost 6 to 24 steps more than in its
+table, which is without these steps.
+
+**Evidence.** Against today's checker, on the whole text, no difference; the
+tests assert these numbers, and those of 10.16 did not change. `not_built` is
+0.
+
+| Class | Seeds | Accepted by both | Refused by both | Refused later | Declined |
+|---|---:|---:|---:|---:|---:|
+| `generate_signs`: signs, mutable fields, arrows, phantom parameters | 2,500 | 1,294 | 1,088 | 58 | 60 |
+| `generate_rounds`: groups of 2 to 12 that need up to a round a member | 2,500 | 1,917 | 583 | 0 | 0 |
+| both, made private | 1,170 | 916 | 254 | 0 | 0 |
+| the units over a library of 10.18 | 2,600 | 1,551 | 1,049 | 0 | 0 |
+
+The groups of the real sources (10.18) are compared on the whole text too,
+no difference: 369 of the runtime library and 565 of `tests/tests` judged
+(8 of these in verdict only).
+
+OCaml, asked once, prints no variance. So each unit accepted here was asked
+twice more: with an alias of every type that has the strongest signs its
+variances allow, which must be accepted, and with one that has a sign they
+do not, which must be refused. Of the units OCaml refuses for a constraint,
+those accepted here are R5a-8's.
+
+| Units | Asked | Accepted by both | Refused by both | Refused by OCaml for a constraint | Declined |
+|---|---:|---:|---:|---:|---:|
+| `generate_signs` | 2,500 | 1,276 | 1,115 | 63 | 46 |
+| ..and the strongest signs | 1,339 | 1,275 | 2 | 62 | 0 |
+| ..and one sign too many | 836 | 128 | 667 | 41 | 0 |
+| `generate_rounds` | 2,500 | 1,874 | 626 | 0 | 0 |
+| ..and the strongest signs | 1,874 | 1,874 | 0 | 0 | 0 |
+| ..and one sign too many | 1,718 | 0 | 1,718 | 0 | 0 |
+
+(The 128 are aliases whose parameter is a type and no variable, on which a
+sign is not checked; both accept them.) What OCaml's source gives for the
+other bits, `Pos`, `Neg`, `Inv` and `Inj`, is compared with today's checker
+only.
+
+**Owed.** Decision 53, and `Unavailable_type_constructor`: R5a-8. Objects,
+polymorphic variants and packages have their own rules here (1127-1152): the
+slices that build them, R6b and R6d (a debug assertion in `flows_of` stops
+one that comes early). `Varying_anonymous` and the variance of a stated
+result: R6c. An unboxed type is immediate when its content is: R6e.
+
 ### 10.18 R5a-2b as built: paths, and types of other units
 
 `tc/foreign.rs`, `Annot::{find_type, find_path}`, `Scopes::{type_path,
@@ -14036,10 +14182,7 @@ an abbreviation never one of its parameters; one with a later row not done
 first; a private one through an alias taken for a data type; the facts kept
 from the previous unit.
 
-**Owed.** To R5a-7: the variances of a group's rows are WRITTEN AT their
-index, after `variances` and `injective_bits` were extended to all rows; cut
-to the group's first row and pushed, they would take the entries of the types
-of other units the group named first. R5a-8: a declaration whose parameters
+**Owed.** R5a-8: a declaration whose parameters
 are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
 (F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
 variant, an object or a package, the only ones the corpora have being

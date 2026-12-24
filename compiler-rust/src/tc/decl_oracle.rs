@@ -12,9 +12,10 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, MEMBER_MUTABLE, MemberRow, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
+    RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::TypeTable;
+use super::expand::{IMMEDIATE_TYPE, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::names::ModuleShape;
@@ -125,7 +126,19 @@ pub(crate) struct Decl {
     pub body: Body,
     /// How it is introduced.
     pub starts: Starts,
+    /// The variances written on its parameters.
+    pub signs: [Sign; 2],
 }
+
+/// `+`, `-` or nothing before a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sign {
+    None,
+    Plus,
+    Minus,
+}
+
+pub(crate) const PLAIN: [Sign; 2] = [Sign::None; 2];
 
 /// The word before a declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +226,7 @@ pub(crate) fn generate(seed: u64) -> Group {
                 arity,
                 body,
                 starts: Starts::And,
+                signs: PLAIN,
             }
         })
         .collect();
@@ -339,6 +353,7 @@ fn generate_unit(mut rng: Rng, body: &DrawBody<'_>) -> Group {
             arity: arities[index],
             body: body(&mut rng, &arities, &targets, arities[index]),
             starts: starts[index],
+            signs: PLAIN,
         });
     }
     Group(decls)
@@ -529,6 +544,7 @@ fn mutual(
             arity,
             body,
             starts,
+            signs: PLAIN,
         });
     }
     bind_variables(&mut Rng(seed), &mut group);
@@ -641,6 +657,7 @@ pub(crate) fn generate_fault(seed: u64) -> Group {
         arity,
         body: Body::Abbreviation(fault),
         starts,
+        signs: PLAIN,
     });
     group
 }
@@ -819,6 +836,11 @@ pub(crate) fn source(group: &Group) -> String {
                 if param != 0 {
                     out.push_str(", ");
                 }
+                out.push_str(match decl.signs[usize::from(param)] {
+                    Sign::None => "",
+                    Sign::Plus => "+",
+                    Sign::Minus => "-",
+                });
                 let _ = write!(out, "'p{param}");
             }
             out.push('>');
@@ -1014,6 +1036,13 @@ fn smaller(group: &Group) -> Vec<Group> {
             }
             out.push(next);
         }
+        for at in 0..2 {
+            if group.0[removed].signs[at] != Sign::None {
+                let mut next = group.clone();
+                next.0[removed].signs[at] = Sign::None;
+                out.push(next);
+            }
+        }
         let members = match &group.0[removed].body {
             Body::Record(fields) => fields.len(),
             Body::Variant(constructors) => constructors.len(),
@@ -1159,6 +1188,7 @@ pub(crate) fn generate_expansion(seed: u64) -> Group {
             arity: 2,
             body: Body::Abbreviation(T::Tuple(pair.to_vec())),
             starts: Starts::And,
+            signs: PLAIN,
         });
         return group;
     }
@@ -1234,6 +1264,7 @@ pub(crate) fn generate_head_cycle(seed: u64) -> Group {
                     arity,
                     body: Body::Abbreviation(T::Ref((index + 1) % count, args)),
                     starts: Starts::And,
+                    signs: PLAIN,
                 }
             })
             .collect(),
@@ -1255,6 +1286,7 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
                 _ => T::Ref(index - 1, vec![T::Var(0)]),
             }),
             starts: Starts::Type,
+            signs: PLAIN,
         })
         .collect();
     let own = T::Ref(links, (0..arity).map(T::Var).collect());
@@ -1271,6 +1303,7 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
         arity,
         body: Body::Abbreviation(body),
         starts: Starts::Rec,
+        signs: PLAIN,
     });
     Group(decls)
 }
@@ -1307,6 +1340,7 @@ fn finished() -> Vec<Decl> {
         arity,
         body,
         starts: Starts::Type,
+        signs: PLAIN,
     });
     decls.collect()
 }
@@ -1439,6 +1473,7 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
             arity,
             body,
             starts: if index == 0 { Starts::Rec } else { Starts::And },
+            signs: PLAIN,
         });
     }
     Group(decls)
@@ -1458,6 +1493,112 @@ pub(crate) fn generate_hidden_ring(seed: u64) -> Group {
 /// A unit of either class with wrapped parameters, and the same without.
 pub(crate) fn generate_wrapped_ring(seed: u64, hidden: bool) -> [Group; 2] {
     [ring(seed, hidden, true), ring(seed, hidden, false)]
+}
+
+/// A sign on one parameter in three.
+fn sign(rng: &mut Rng, group: &mut Group) {
+    for decl in &mut group.0 {
+        for sign in decl.signs.iter_mut().take(usize::from(decl.arity)) {
+            *sign = match rng.below(6) {
+                0 => Sign::Plus,
+                1 => Sign::Minus,
+                _ => Sign::None,
+            };
+        }
+    }
+}
+
+/// The unit of a seed for variances and immediacy (R5a-7): one of
+/// [`generate_variants`], which has mutable fields, arrows with labels,
+/// parameters that are not used and constant constructors, without a cycle
+/// of abbreviations as far as the seed allows, and signs ([`sign`]).
+pub(crate) fn generate_signs(seed: u64) -> Group {
+    let mut at = seed;
+    let mut group = loop {
+        let group = generate_variants(at);
+        if !cyclic(&group) {
+            break group;
+        }
+        at += 1 << 32;
+    };
+    sign(&mut Rng(seed ^ 0x1F83D9ABFB41BD6B), &mut group);
+    group
+}
+
+/// A recursive group of 2 to 12 declarations, most of them records and
+/// variants, each naming the next one or two with its parameters: as they
+/// are, changed, one twice, below an arrow, an array or a type of its own
+/// group. What a parameter is depends on the end of the way, so OCaml needs
+/// a round for each step. The last has something of its own: a mutable
+/// field, an arrow, a phantom parameter. One unit in four has signs.
+pub(crate) fn generate_rounds(seed: u64) -> Group {
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x5BE0CD19137E2179);
+    let count = 2 + rng.below(11) as usize;
+    let mut decls = Vec::new();
+    for index in 0..count {
+        let mut fields = Vec::new();
+        for _ in 0..1 + rng.below(2) {
+            let to = match rng.below(4) {
+                0 => rng.below(count as u64) as usize,
+                _ => (index + 1) % count,
+            };
+            let (left, right) = match rng.below(6) {
+                0 | 1 => (T::Var(0), T::Var(1)),
+                2 | 3 => (T::Var(1), T::Var(0)),
+                4 => (T::Var(0), T::Var(0)),
+                _ => (T::Arrow(Box::new(T::Var(1)), Box::new(T::Int)), T::Var(0)),
+            };
+            let next = T::Ref(to, vec![left, right]);
+            fields.push(match rng.below(6) {
+                0 => T::Arrow(Box::new(next), Box::new(T::Int)),
+                1 => T::Option(Box::new(next)),
+                2 => T::Tuple(vec![T::Int, next]),
+                _ => next,
+            });
+        }
+        if index + 1 == count || rng.below(6) == 0 {
+            fields.push(match rng.below(4) {
+                0 => T::Array(Box::new(T::Var(0))),
+                1 => T::Arrow(Box::new(T::Var(1)), Box::new(T::Var(0))),
+                2 => T::Var(rng.below(2) as u8),
+                _ => T::Int,
+            });
+        }
+        let body = match rng.below(5) {
+            // A cycle of abbreviations only is refused; a tuple is not one.
+            0 if index % 3 == 1 => Body::Abbreviation(T::Tuple(fields)),
+            0 | 1 => Body::Variant(vec![
+                Constructor {
+                    name: None,
+                    args: fields,
+                },
+                Constructor {
+                    name: None,
+                    args: Vec::new(),
+                },
+            ]),
+            _ => Body::Record(
+                fields
+                    .into_iter()
+                    .map(|ty| Field {
+                        mutable: rng.below(8) == 0,
+                        ..Field::plain(ty)
+                    })
+                    .collect(),
+            ),
+        };
+        decls.push(Decl {
+            arity: 2,
+            body,
+            starts: if index == 0 { Starts::Rec } else { Starts::And },
+            signs: PLAIN,
+        });
+    }
+    let mut group = Group(decls);
+    if rng.below(4) == 0 {
+        sign(&mut rng, &mut group);
+    }
+    group
 }
 
 /// The slice whose bodies are being judged: what of a verdict is
@@ -1907,9 +2048,33 @@ impl NewSide {
         let name = self.scopes.names.text(row.name);
         let params: Vec<String> = printed.by_ref().take(arity).collect();
         let _ = writeln!(out, "type {name} {word}");
-        let _ = writeln!(out, "  params [{}] arity={arity} Public", params.join(", "));
+        let private = if row.flags & PRIVATE != 0 {
+            "Private"
+        } else {
+            "Public"
+        };
+        let immediate = row.flags & IMMEDIATE != 0;
+        assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate);
+        let _ = writeln!(
+            out,
+            "  params [{}] arity={arity} {private} immediate={immediate} Boxed",
+            params.join(", ")
+        );
+        let variances = self.c.types.variances[type_index as usize] as usize;
+        let variances = &self.c.types.occurs[variances..variances + arity];
+        let _ = writeln!(
+            out,
+            "  variance {:?}",
+            variances
+                .iter()
+                .map(|&bits| crate::types::Variance::from_bits(bits))
+                .collect::<Vec<_>>()
+        );
         if row.manifest.0 != NONE {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
+        }
+        if row.flags & MARKED_IMMEDIATE != 0 {
+            out.push_str("  @immediate Structure([])\n");
         }
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
@@ -1971,6 +2136,7 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = &self.decls.types[member.types()];
         let mut own = params.to_vec();
+        let mut bound = 0;
         let mut copies = Vec::new();
         let result = if kind == VARIANT {
             own.extend_from_slice(types);
@@ -1983,6 +2149,7 @@ impl NewSide {
                 && self.c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
             if poly {
                 // The body, then the bound variables.
+                bound = node.arity() as usize - 1;
                 own.extend_from_slice(&self.c.g.lists[node.b as usize..][..node.arity() as usize]);
             } else {
                 own.push(ty);
@@ -2000,11 +2167,16 @@ impl NewSide {
             instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
             "every node is the instance's own"
         );
-        let own: Vec<String> = self
-            .print(&own, false)
-            .iter()
-            .map(|text| text.replace('!', "'"))
-            .collect();
+        // A universal variable the field does not bind stays one: it left
+        // its binder through an argument an abbreviation drops.
+        let mut own = self.print(&own, false);
+        let bound = own.split_off(own.len() - bound);
+        for text in &mut own {
+            for variable in &bound {
+                *text = with_variable(text, variable);
+            }
+        }
+        own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
         assert_eq!(self.print(&instance, false), own);
     }
 
@@ -2251,6 +2423,19 @@ pub(crate) fn plain_layout(constructors: &[(&str, bool)]) -> String {
         })
         .collect();
     format!("unboxed=false tag_name=None [{}]", cases.join(", "))
+}
+
+/// `text` with the universal variable `variable` (`!3`) as a variable (`'3`).
+fn with_variable(text: &str, variable: &str) -> String {
+    let mut parts = text.split(variable);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let longer = part.starts_with(|next: char| next.is_ascii_digit());
+        out.push(if longer { '!' } else { '\'' });
+        out.push_str(&variable[1..]);
+        out.push_str(part);
+    }
+    out
 }
 
 #[cfg(test)]

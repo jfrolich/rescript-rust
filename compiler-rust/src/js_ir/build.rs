@@ -1410,8 +1410,13 @@ pub mod stmt {
     /// A variable declaration; one without a value when that is `undefined`
     /// (js_stmt_make.ml:65 `define_variable`). A later pass can put an
     /// `undefined` in a declaration, which is printed. O(1).
+    #[inline]
     pub fn variable(mut decl: VarDecl, j: &mut JsArena) -> Stmt {
-        decl.value = decl.value.filter(|value| !matches!(j.ek(*value), ExprKind::Undefined { .. }));
+        if let Some(value) = decl.value
+            && matches!(j.ek(value), ExprKind::Undefined { .. })
+        {
+            decl.value = None;
+        }
         let v = j.var_id(decl);
         new(StmtKind::Variable(v), j)
     }
