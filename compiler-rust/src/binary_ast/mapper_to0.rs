@@ -2486,6 +2486,7 @@ impl<'a> Mapper<'a> {
                 Some(current::PrimitiveRepr::PrimName(idx)) => vec![self.get_str(*idx).to_string()],
                 Some(
                     current::PrimitiveRepr::PrimFfi { .. }
+                    | current::PrimitiveRepr::PrimRefused { .. }
                     | current::PrimitiveRepr::PrimInlineConst(_),
                 ) => {
                     panic!(

@@ -2283,8 +2283,8 @@ fn marshal_prim(prim: &Option<PrimitiveRepr>, w: &mut MarshalWriter<'_>) {
     // `bsc -bs-ast` writes the AST after the builtin PPX digested externals
     // (js_implementation.ml `after_parsing_impl`).
     let prim = match prim {
-        PrimitiveRepr::PrimName(prim) => prim,
-        PrimitiveRepr::PrimFfi { name, spec } => {
+        PrimitiveRepr::PrimName(prim) | PrimitiveRepr::PrimRefused { name: prim, .. } => prim,
+        PrimitiveRepr::PrimFfi { name, spec, .. } => {
             w.write_block_header(0, 1);
             w.write_block_header(1, 2);
             w.write_str(name);

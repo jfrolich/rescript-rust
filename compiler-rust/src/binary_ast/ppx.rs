@@ -16,6 +16,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::diagnostics::{Warning, WarningConfig};
 use crate::intern::StrIdx;
 
@@ -67,7 +69,7 @@ pub const ACCESSORS_VARIANT_RECORD_ARG_ERROR: &str = "@deriving(accessors) from 
 pub const AWAIT_NOT_ASYNC_CONTEXT_ERROR: &str = "Await on expression not in an async context";
 
 /// A warning raised by the builtin PPX.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PpxWarning {
     /// Where the warning is reported.
     pub loc: LocIdx,
@@ -85,7 +87,7 @@ pub struct WarningAttributeSpec {
 }
 
 /// A fatal builtin PPX error, with any warnings raised before it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PpxError {
     loc: Option<LocIdx>,
     message: String,
@@ -131,6 +133,11 @@ impl PpxError {
     /// Warnings raised before the error, to report alongside it.
     pub fn warnings(&self) -> &[PpxWarning] {
         &self.warnings
+    }
+
+    /// Take the warnings, for a caller that reports them itself.
+    pub fn take_warnings(&mut self) -> Vec<PpxWarning> {
+        std::mem::take(&mut self.warnings)
     }
 }
 
@@ -1317,6 +1324,7 @@ macro_rules! validation_methods {
             // the signature of the include that wraps a relative one, which
             // has its location, is not checked again.
             match &vd.pval_prim {
+                Some(PrimitiveRepr::PrimRefused { .. }) => return,
                 Some(PrimitiveRepr::PrimFfi { .. }) => {
                     sweep_state!(self, $state).ffi_loc = Some(vd.pval_loc);
                     return;
@@ -4582,8 +4590,36 @@ fn filter_ffi_attributes(attrs: &[Attribute], arena: &mut ParseArena) -> Vec<Att
     result
 }
 
-/// Encode external value description with FFI metadata
-pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> EncodedExternal {
+/// The checks and warnings of `Ast_external_process.resolve` for the FFI
+/// external `vd`, as written: its warnings, or the primitive the type checker
+/// refuses where it reaches the declaration. One call per external.
+fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<PpxWarning>, PrimitiveRepr> {
+    let Some(PrimitiveRepr::PrimName(name)) = vd.pval_prim else {
+        unreachable!("an FFI external has the primitive the parser wrote")
+    };
+    let mut warnings = Vec::new();
+    match validate_external_attribute_errors(vd, arena, &mut warnings) {
+        Ok(()) => Ok(warnings),
+        Err(mut error) => {
+            warnings.append(&mut error.warnings);
+            error.warnings = warnings;
+            Err(PrimitiveRepr::PrimRefused { name, error: Box::new(error) })
+        }
+    }
+}
+
+/// `vd` with a primitive the type checker refuses.
+fn refused_external(vd: &ValueDescription, refused: PrimitiveRepr) -> Box<ValueDescription> {
+    Box::new(ValueDescription { pval_prim: Some(refused), ..vd.clone() })
+}
+
+/// Encode an external [`check_external`] accepted with FFI metadata and the
+/// warnings it gave.
+fn encode_external(
+    vd: &ValueDescription,
+    warnings: Vec<PpxWarning>,
+    arena: &mut ParseArena,
+) -> EncodedExternal {
     // `Ast_external_process.handle_attributes_as_prim`.
     let Some(PrimitiveRepr::PrimName(prim_name)) = &vd.pval_prim else {
         return EncodedExternal {
@@ -4643,6 +4679,7 @@ pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> Encoded
         pval_prim: Some(PrimitiveRepr::PrimFfi {
             name: prim_name,
             spec: Box::new(ffi),
+            warnings,
         }),
         pval_attributes: filtered_attrs,
         has_relative_path,
@@ -4938,7 +4975,8 @@ fn inline_string_semantic(expr: &Expression, arena: &ParseArena) -> PpxResult<Op
 
 /// A payload read in the rewrite, which runs only on a tree the check pass
 /// (`ppx/check.rs`) accepted after raising, in the mapper's order, where the
-/// OCaml readers raise on the same payload.
+/// OCaml readers raise on the same payload; for an external, on one
+/// [`check_external`] accepted.
 fn checked<T>(read: PpxResult<T>) -> T {
     read.expect("the check pass raised on this payload")
 }
@@ -10380,61 +10418,6 @@ pub fn rewrite_signature_with_warnings(
     (rewritten, warnings)
 }
 
-/// Externals nested below a top-level item (in submodules, module types, local
-/// modules, or functor bodies). OCaml's builtin mapper validates every external
-/// it reaches (compiler/frontend/bs_builtin_ppx.ml structure_item /
-/// signature_item mappers), not just top-level ones.
-#[derive(Default)]
-struct NestedExternals {
-    externals: Vec<ValueDescription>,
-}
-
-impl super::ast_iter::AstIter for NestedExternals {
-    fn expr(&mut self, arena: &ParseArena, idx: ExprIdx) {
-        if !arena.expr_needs_no_rewrite(idx) {
-            super::ast_iter::walk_expr(self, arena, idx);
-        }
-    }
-
-    fn structure_item(&mut self, arena: &ParseArena, item: &StructureItem) {
-        if let StructureItemDesc::Pstr_primitive(vd) = &item.pstr_desc {
-            self.externals.push((**vd).clone());
-        }
-        super::ast_iter::walk_structure_item(self, arena, item);
-    }
-
-    fn signature_item(&mut self, arena: &ParseArena, item: &SignatureItem) {
-        if let SignatureItemDesc::Psig_value(vd) = &item.psig_desc {
-            self.externals.push((**vd).clone());
-        }
-        super::ast_iter::walk_signature_item(self, arena, item);
-    }
-}
-
-fn validate_nested_structure_externals(
-    item: &StructureItem,
-    arena: &mut ParseArena,
-) -> PpxResult<()> {
-    let mut nested = NestedExternals::default();
-    super::ast_iter::walk_structure_item(&mut nested, arena, item);
-    for vd in &nested.externals {
-        validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-    }
-    Ok(())
-}
-
-fn validate_nested_signature_externals(
-    item: &SignatureItem,
-    arena: &mut ParseArena,
-) -> PpxResult<()> {
-    let mut nested = NestedExternals::default();
-    super::ast_iter::walk_signature_item(&mut nested, arena, item);
-    for vd in &nested.externals {
-        validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-    }
-    Ok(())
-}
-
 fn try_rewrite_signature_items(
     items: &[SignatureItem],
     arena: &mut ParseArena,
@@ -10446,10 +10429,6 @@ fn try_rewrite_signature_items(
             derive::expand_signature_item_with_mapper(item, arena, spice_mapper_active)
                 .map_err(PpxError::message)?;
         for expanded in expanded_items {
-            if let SignatureItemDesc::Psig_value(vd) = &expanded.psig_desc {
-                validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-            }
-            validate_nested_signature_externals(&expanded, arena)?;
             let rewritten_item = rewrite_signature_item_no_spice(&expanded, arena);
             rewritten.extend(expand_signature_deriving_items(
                 &expanded,
@@ -10552,10 +10531,6 @@ fn try_rewrite_structure_item(
         derive::expand_structure_item_in_scope(item, arena, spice_mapper_active, result_shadowed)
         .map_err(PpxError::message)?
     {
-        if let StructureItemDesc::Pstr_primitive(vd) = &expanded.pstr_desc {
-            validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-        }
-        validate_nested_structure_externals(&expanded, arena)?;
         result.extend(rewrite_structure_item_no_spice(&expanded, arena));
     }
     Ok(result)
@@ -10569,40 +10544,38 @@ fn try_rewrite_structure_item(
 pub fn resolve_top_level_externals_structure(
     structure: Vec<StructureItem>,
     arena: &mut ParseArena,
-) -> PpxResult<Vec<StructureItem>> {
+) -> Vec<StructureItem> {
     let mut resolved = Vec::with_capacity(structure.len());
     for item in structure {
         match &item.pstr_desc {
             StructureItemDesc::Pstr_primitive(vd)
                 if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) =>
             {
-                validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
                 resolved.extend(rewrite_structure_item_body(&item, arena));
             }
             _ => resolved.push(item),
         }
     }
-    Ok(resolved)
+    resolved
 }
 
 /// [`resolve_top_level_externals_structure`] for a signature.
 pub fn resolve_top_level_externals_signature(
     signature: Vec<SignatureItem>,
     arena: &mut ParseArena,
-) -> PpxResult<Vec<SignatureItem>> {
+) -> Vec<SignatureItem> {
     let mut resolved = Vec::with_capacity(signature.len());
     for item in signature {
         match &item.psig_desc {
             SignatureItemDesc::Psig_value(vd)
                 if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) =>
             {
-                validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
                 resolved.push(rewrite_signature_item_no_spice(&item, arena));
             }
             _ => resolved.push(item),
         }
     }
-    Ok(resolved)
+    resolved
 }
 
 /// Rewrite a structure item, potentially returning multiple items for @deriving.
@@ -10649,6 +10622,15 @@ fn rewrite_structure_item_body(
     match &item.pstr_desc {
         StructureItemDesc::Pstr_primitive(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
+                let warnings = match check_external(vd, arena) {
+                    Ok(warnings) => warnings,
+                    Err(refused) => {
+                        return vec![StructureItem {
+                            pstr_desc: StructureItemDesc::Pstr_primitive(refused_external(vd, refused)),
+                            pstr_loc: item.pstr_loc,
+                        }];
+                    }
+                };
                 // OCaml rewrites attributes (e.g. "js" -> "*j" in strings) before
                 // encoding the external (ast_external.ml line 59).
                 let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
@@ -10664,7 +10646,7 @@ fn rewrite_structure_item_body(
                     pval_loc: vd.pval_loc,
                 };
 
-                let encoded = encode_external(&rewritten_vd, arena);
+                let encoded = encode_external(&rewritten_vd, warnings, arena);
                 let no_inline = encoded.has_relative_path;
                 // OCaml's FFI processing (ast_external_process.ml handle_attributes)
                 // reconstructs the arrow type with ptyp_loc = pval_loc.
@@ -11146,6 +11128,15 @@ fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena)
             // bs_builtin_ppx.ml line 409).
             let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
+                let warnings = match check_external(vd, arena) {
+                    Ok(warnings) => warnings,
+                    Err(refused) => {
+                        return SignatureItem {
+                            psig_desc: SignatureItemDesc::Psig_value(refused_external(vd, refused)),
+                            psig_loc: item.psig_loc,
+                        };
+                    }
+                };
                 // OCaml runs type mapping before external encoding.
                 let vd_type = arena.get_core_type(vd.pval_type).clone();
                 let rewritten_type = rewrite_core_type(&vd_type, arena);
@@ -11157,7 +11148,7 @@ fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena)
                     pval_attributes: rewritten_attrs.into(),
                     pval_loc: vd.pval_loc,
                 };
-                let encoded = encode_external(&rewritten_vd, arena);
+                let encoded = encode_external(&rewritten_vd, warnings, arena);
                 // OCaml's FFI processing reconstructs the arrow type with ptyp_loc = pval_loc
                 // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
                 let pval_type =
@@ -12227,7 +12218,7 @@ let f = value => {
         let StructureItemDesc::Pstr_primitive(vd) = &structure[0].pstr_desc else {
             panic!("expected external");
         };
-        let encoded = encode_external(vd, &mut arena);
+        let encoded = encode_external(vd, Vec::new(), &mut arena);
         let Some(PrimitiveRepr::PrimFfi { spec, .. }) = encoded.pval_prim else {
             panic!("expected encoded FFI primitive");
         };

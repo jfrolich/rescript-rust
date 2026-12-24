@@ -1315,10 +1315,12 @@ fn primitive_description_from_value_decl(
     use crate::types::decl::PrimKind;
     // `Primitive.parse_declaration` (primitive.ml:55-70).
     let (prim_name, prim_kind) = match val_prim {
-        PrimitiveRepr::PrimName(name) => {
+        // A refused external is an error where its declaration is typed
+        // (`check_resolved_external`); an approximation may read it before.
+        PrimitiveRepr::PrimName(name) | PrimitiveRepr::PrimRefused { name, .. } => {
             (arena.get_string(*name).to_string(), PrimKind::KindIntrinsic)
         }
-        PrimitiveRepr::PrimFfi { name, spec } => {
+        PrimitiveRepr::PrimFfi { name, spec, .. } => {
             (name.clone(), PrimKind::KindExternal(std::sync::Arc::new((**spec).clone())))
         }
         PrimitiveRepr::PrimInlineConst(c) => (String::new(), PrimKind::KindInlineConst(c.clone())),
@@ -1358,31 +1360,42 @@ fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::type
 
 /// What `Ast_external.resolve` checks when the type checker reaches an
 /// external: the primitive name `@inline` constants use is not available to
-/// externals, and a resolved FFI external's warnings are reported within its
+/// externals, and an FFI external's warnings and error are reported within its
 /// warning scope (typedecl.ml `transl_value_decl` is wrapped in
-/// `Builtin_attributes.warning_scope`).
+/// `Builtin_attributes.warning_scope`). One call per declaration; it allocates
+/// only for warnings and errors.
 fn check_resolved_external(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     vd: &crate::parser::ast::ValueDescription,
 ) -> TypeModResult<()> {
+    use crate::binary_ast::ppx::PpxWarning;
     use crate::parser::ast::PrimitiveRepr;
+    let report = |tctx: &mut TypeCheckContext<'_>, warnings: Vec<PpxWarning>| {
+        if warnings.is_empty() {
+            return Ok(());
+        }
+        with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
+            for warning in warnings {
+                let index = tctx.warnings.len();
+                tctx.report_warning_at(index, warning.loc, warning.warning);
+            }
+            Ok::<(), TypeModError>(())
+        })
+    };
     match &vd.pval_prim {
         Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
-        Some(PrimitiveRepr::PrimFfi { .. }) => {
-            let warnings = crate::binary_ast::ppx::resolved_external_warnings(vd, arena);
-            if warnings.is_empty() {
-                return Ok(());
-            }
-            with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
-                for warning in warnings {
-                    let index = tctx.warnings.len();
-                    tctx.report_warning_at(index, warning.loc, warning.warning);
-                }
-                Ok::<(), TypeModError>(())
-            })
+        Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
+            let mut warnings = warnings.clone();
+            warnings.extend(crate::binary_ast::ppx::resolved_external_warnings(vd, arena));
+            report(tctx, warnings)
+        }
+        Some(PrimitiveRepr::PrimRefused { error, .. }) => {
+            let mut error = error.clone();
+            report(tctx, error.take_warnings())?;
+            Err(TypeModError::RefusedExternal { error })
         }
         _ => Ok(()),
     }
@@ -3490,6 +3503,11 @@ pub enum TypeModError {
         loc: LocIdx,
         /// The unification trace of the failed constraint.
         trace: Vec<(TypeExprRef, TypeExprRef)>,
+    },
+    /// An FFI external the resolver refuses (ast_external.ml `resolve`).
+    RefusedExternal {
+        /// What its attributes or type do not allow.
+        error: Box<crate::binary_ast::ppx::PpxError>,
     },
     /// An external names the primitive of `@inline` constants
     /// (ast_external.ml `resolve`).
