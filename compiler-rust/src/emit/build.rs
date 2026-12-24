@@ -1324,12 +1324,17 @@ impl<'a, 'r> Build<'a, 'r> {
     }
     fn effect(&self, e: Expr, out: &mut ArenaVec<'a, Statement<'a>>) -> Result<(), Unsupported> {
         if !walk::omitted_expression(self.arena, e) {
-            let expression = if let ExprKind::RawJsCode(id) = self.arena.ek(e) {
+            let mut expression = if let ExprKind::RawJsCode(id) = self.arena.ek(e) {
                 walk::expression_comment(self.arena, e)?;
                 self.raw(id, walk::RawContext::Statement)?
             } else {
                 self.expr(e)?
             };
+            // js_dump.ml:219 `exp_need_paren`: a function that is a statement
+            // is in parentheses, which `oxc_codegen` reads on the function.
+            if let Expression::ArrowFunctionExpression(function) = &mut expression {
+                function.pife = matches!(self.arena.ek(e), ExprKind::Fun(_));
+            }
             out.push(self.expression_statement(expression));
         }
         Ok(())

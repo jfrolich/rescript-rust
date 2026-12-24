@@ -1179,8 +1179,12 @@ impl<'a> Builder<'a> {
     }
 
     /// The expression statement `value;`, as given (J-S1 is a rule). Raw
-    /// JavaScript is written as a statement there. O(1).
-    pub fn exp(&mut self, value: J<'a>) -> S<'a> {
+    /// JavaScript is written as a statement there, a function in parentheses
+    /// (js_dump.ml:219 `exp_need_paren`). O(1).
+    pub fn exp(&mut self, mut value: J<'a>) -> S<'a> {
+        if let Expression::ArrowFunctionExpression(function) = &mut value.expr {
+            function.pife = true;
+        }
         self.place(value.row, RawContext::Statement);
         let row = Self::statement(Kind::Exp, value.row.flags);
         let stmt = Statement::new_expression_statement(SPAN, value.expr, &self.ast);

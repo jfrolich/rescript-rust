@@ -842,6 +842,11 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
+    // So has one that is a statement.
+    b.clear();
+    let literal = b.plain(0, List::EMPTY);
+    let statement = b.exp(literal);
+    assert_eq!(text(&mut b, statement).unwrap(), "(() => {});");
     // Refused: a method without `this`, a directive that is no string.
     let method = b.function(2, std::iter::empty(), fun::METHOD, None, List::EMPTY);
     assert_eq!(method.err(), Some(Unsupported("method without this parameter")));
