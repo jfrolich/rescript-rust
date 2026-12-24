@@ -62,10 +62,18 @@ fn flatten_and_mark_dead_program(
         id_gen,
         assignable,
         substitution: HashMap::new(),
+        written: HashSet::new(),
         jsx_preserve,
     };
     let block = std::mem::take(&mut program.block);
-    program.block = subst.block_items(&mut program.arena, &block);
+    let mut substituted = subst.block_items(&mut program.arena, &block);
+    // A read of a written item can stand before the assignment and run after
+    // it, so the reads are left alone in a second run, which knows them all.
+    if !subst.written.is_empty() {
+        subst.substitution.clear();
+        substituted = subst.block_items(&mut program.arena, &block);
+    }
+    program.block = substituted;
     mark_dead_code(program);
 }
 
@@ -75,6 +83,10 @@ struct Substitute<'g> {
     /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
     assignable: &'g HashSet<Ident>,
     substitution: HashMap<Ident, Expr>,
+    /// The items `x[i]` and `x.f` some assignment writes, for `x` in
+    /// `substitution`: not the value they were built with any more. Empty but
+    /// for a program that writes to an immutable value through an external.
+    written: HashSet<(Ident, i32)>,
     jsx_preserve: bool,
 }
 
@@ -178,6 +190,11 @@ impl Mapper for Substitute<'_> {
         }
 
         match j.ek(expr) {
+            ExprKind::Bin(BinOp::Eq, target, value) => {
+                let target = self.assignment_target(j, target);
+                let value = self.expression(j, value);
+                j.rekind_expr(expr, ExprKind::Bin(BinOp::Eq, target, value))
+            }
             ExprKind::ArrayIndex(left, right) => {
                 let left = self.expression(j, left);
                 let right = self.expression(j, right);
@@ -240,24 +257,39 @@ impl Mapper for Substitute<'_> {
 }
 
 impl Substitute<'_> {
-    fn try_substitute_caml_block_projection(&self, j: &JsArena, expr: Expr) -> Option<Expr> {
-        match j.ek(expr) {
-            ExprKind::ArrayIndex(left, right) => {
-                let ExprKind::Var(id) = j.ek(left) else {
-                    return None;
-                };
-                let i = int_literal(j, right)?;
-                self.substituted_caml_block_item(j, &j.ident(id), None, i)
-            }
-            ExprKind::StaticIndex(target, field, pos) => {
-                let index = pos.get()?;
-                let ExprKind::Var(id) = j.ek(target) else {
-                    return None;
-                };
-                self.substituted_caml_block_item(j, &j.ident(id), Some(j.text(field)), index)
-            }
-            _ => None,
+    /// The left side of an assignment. An item of a literal, or of a variable
+    /// bound to one, is a place and not the item's value: OCaml reads it
+    /// (compiler/core/js_exp_make.ml:530 and
+    /// js_pass_flatten_and_mark_dead.ml:270-289) and writes `x = 2` for
+    /// `[x][0] = 2`. The object and the index are reads as any other. Cost:
+    /// that of `expression` on these two, and one insertion for an item of a
+    /// variable in `substitution`.
+    fn assignment_target(&mut self, j: &mut JsArena, target: Expr) -> Expr {
+        if self.try_substitute_caml_block_projection(j, target).is_some()
+            && let Some((id, _, index)) = item_of_variable(j, target)
+        {
+            self.written.insert((id, index));
         }
+        match j.ek(target) {
+            ExprKind::ArrayIndex(object, index) => {
+                let object = self.expression(j, object);
+                let index = self.expression(j, index);
+                j.rekind_expr(target, ExprKind::ArrayIndex(object, index))
+            }
+            ExprKind::StaticIndex(object, field, pos) => {
+                let object = self.expression(j, object);
+                j.rekind_expr(target, ExprKind::StaticIndex(object, field, pos))
+            }
+            _ => self.expression(j, target),
+        }
+    }
+
+    fn try_substitute_caml_block_projection(&self, j: &JsArena, expr: Expr) -> Option<Expr> {
+        let (id, field, index) = item_of_variable(j, expr)?;
+        if !self.written.is_empty() && self.written.contains(&(id, index)) {
+            return None;
+        }
+        self.substituted_caml_block_item(j, &id, field, index)
     }
 
     fn substituted_caml_block_item(
@@ -293,6 +325,20 @@ impl Substitute<'_> {
         let item = *items.get(usize::try_from(index).ok()?)?;
         substitutable(item).then_some(item)
     }
+}
+
+/// The variable, the field's name and the position of `x[i]` and `x.f`.
+/// Cost: three node reads.
+fn item_of_variable(j: &JsArena, expr: Expr) -> Option<(Ident, Option<&str>, i32)> {
+    let (object, field, index) = match j.ek(expr) {
+        ExprKind::ArrayIndex(object, index) => (object, None, int_literal(j, index)?),
+        ExprKind::StaticIndex(object, field, pos) => (object, Some(j.text(field)), pos.get()?),
+        _ => return None,
+    };
+    let ExprKind::Var(id) = j.ek(object) else {
+        return None;
+    };
+    Some((j.ident(id), field, index))
 }
 
 fn should_materialize_block_binding_items(
@@ -1036,6 +1082,74 @@ fn flatten_sequence_expressions(j: &mut JsArena, expr: Expr, out: &mut Vec<Expr>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program `let t = [x, 1]; <body>` after the pass.
+    fn after_a_tuple(body: impl FnOnce(&mut JsArena, Ident, Ident) -> Vec<Stmt>) -> String {
+        let mut j = JsArena::new();
+        let (x, t) = (Ident::create_local("x"), Ident::create_local("t"));
+        let items = [E::var(x, &mut j), E::int(1, &mut j)];
+        let tuple = E::caml_block(&items, MutableFlag::Immutable, TagInfo::Tuple, &mut j);
+        let mut block = vec![S::define(t, Some(tuple), LetKind::Strict, &mut j)];
+        block.extend(body(&mut j, x, t));
+        let mut program = Program::new_in(block, vec![], j);
+        let id_gen = IdGenerator::with_start_stamp(Ident::current_local_stamp());
+        flatten_and_mark_dead_program(&mut program, &id_gen, &HashSet::new(), false);
+        crate::js_ir::printer::print_stmts(&program.arena, &program.block)
+    }
+    /// `object[index]`.
+    fn item(j: &mut JsArena, object: Expr, index: i32) -> Expr {
+        let index = E::int(index, j);
+        j.expr(ExprKind::ArrayIndex(object, index))
+    }
+    /// `target = value;`.
+    fn write(j: &mut JsArena, target: Expr, value: i32) -> Stmt {
+        let value = E::int(value, j);
+        let assignment = E::bin(BinOp::Eq, target, value, j);
+        S::exp(assignment, j)
+    }
+
+    /// js_exp_make.ml:530 reads the target: OCaml writes `x = 2`.
+    #[test]
+    fn an_item_of_a_literal_is_assigned_and_not_read() {
+        let text = after_a_tuple(|j, x, _| {
+            let x = E::var(x, j);
+            let items = E::list(&[x], j);
+            let array = j.expr(ExprKind::Array(items, MutableFlag::Mutable));
+            let inner = E::list(&[array], j);
+            let nested = j.expr(ExprKind::Array(inner, MutableFlag::Mutable));
+            let direct = item(j, array, 0);
+            let object = item(j, nested, 0);
+            let below = item(j, object, 0);
+            vec![write(j, direct, 2), write(j, below, 3)]
+        });
+        assert!(text.contains("[x][0] = 2;"), "{text}");
+        assert!(text.contains("[x][0] = 3;"), "{text}");
+    }
+
+    /// js_pass_flatten_and_mark_dead.ml:270-289 does so for a variable. Only
+    /// the reads of the written item stay, before the write too.
+    #[test]
+    fn an_item_of_a_bound_literal_is_assigned_and_read_after_it() {
+        let text = after_a_tuple(|j, _, t| {
+            let t = E::var(t, j);
+            let reads = |j: &mut JsArena| {
+                [0, 1].map(|index| {
+                    let read = item(j, t, index);
+                    let f = E::var(Ident::create_persistent("f"), j);
+                    let call = E::call(f, &[read], Default::default(), j);
+                    S::exp(call, j)
+                })
+            };
+            let mut body = reads(j).to_vec();
+            let target = item(j, t, 0);
+            body.push(write(j, target, 5));
+            body.extend(reads(j));
+            body
+        });
+        assert_eq!(text.matches("f(t[0]);").count(), 2, "{text}");
+        assert_eq!(text.matches("f(1);").count(), 2, "{text}");
+        assert!(text.contains("t[0] = 5;"), "{text}");
+    }
 
     #[test]
     fn a_range_loop_uses_its_held_variable() {

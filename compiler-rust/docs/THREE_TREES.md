@@ -8506,6 +8506,26 @@ compiler from the source shown; `ext` and `later` are externals.
    let b = -007.5
    let c = 0_00.5
    ```
+6. *An assignment to an item of a literal.* OCaml builds the target with the
+   rule for reads, "an item of an array literal is that item"
+   (js_exp_make.ml:530, #3084), and does the same for an immutable literal of
+   two or more items that is bound to a variable
+   (js_pass_flatten_and_mark_dead.ml:270-289). It writes `x = 2` for the first
+   line, which assigns another variable, and `1 = 2` for the second, which does
+   not parse. The compiler in use and the new side write `[x][0] = 2`,
+   `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
+   somewhere from `t`. Some of OCaml's programs of this form do run: `y = y`
+   for `[y][0] = y`, and `t_0 = 5` for an item with a variable of its own when
+   `t` is only read item by item. They are written as the others: the text
+   does not depend on what is read later. The rule is in the pass both sides run
+   (`Substitute::assignment_target`); T4e has to take it over.
+   `tests/build_tests/js_set_of_literal` runs the programs.
+
+   ```rescript
+   let f = x => { Array.set([x], 0, 2); x }
+   let g = () => Array.setUnsafe([1], 0, 2)
+   let h = x => { let t = (x, 1); setItem(t, 0, 5); (x, t) }
+   ```
 
 #### T6d: statements, functions, JSX and the program
 
