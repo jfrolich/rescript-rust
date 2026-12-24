@@ -154,3 +154,21 @@ let accentedTag = (v: accented) =>
   | G({z}) => z
   }
 let accentedValue = F({x: 1, y: 2})
+
+// A receiver after statements: a tag is held in a variable, a field is not.
+external objTag: 'a => {"len": int} = "%obj_tag"
+type boxed = {inner: {"len": int}}
+let tagReceiver = (v: v, n: int) =>
+  {
+    for _ in 0 to n {
+      ignore(ext(1, 2))
+    }
+    objTag(v)
+  }["len"]
+let fieldReceiver = (v: boxed, n: int) =>
+  {
+    for _ in 0 to n {
+      ignore(ext(1, 2))
+    }
+    v.inner
+  }["len"]
