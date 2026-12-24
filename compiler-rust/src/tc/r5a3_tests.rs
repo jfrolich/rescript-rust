@@ -60,9 +60,9 @@ fn generated_abbreviations_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 881,
+            accepted: 880,
             refused: 1113,
-            refused_later: 6,
+            refused_later: 7,
             ..Tally::default()
         }
     );

@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_dropped_structured.res[0m:[2m2:14-20[0m
+
+  1 [2m│[0m type rec ok = {y: t1<array<string>>}
+  [1;31m2[0m [2m│[0m and t0 = {x: [1;31mt1<int>[0m}
+  3 [2m│[0m and t1<'p0> = int constraint 'p0 = array<'b>
+  4 [2m│[0m 
+
+  Constraints are not satisfied in this type.
+  Type t1<int> should be an instance of t1<array<'a>>
