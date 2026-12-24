@@ -128,3 +128,34 @@ let clauses = y =>
         }
       ) === Nullable.undefined,
   )
+
+// A function in the target reads a global whose name a local has.
+@val external name: string = "name"
+let shadowed = (r: {"name": string}) => {
+  let name_ = r["name"]
+  f(name_)
+  f(f(() => f(name)) === Nullable.null || f(() => f(name)) === Nullable.undefined)
+}
+let shadows = () => {
+  let global = () => name
+  {
+    let name = f(1)
+    f([name, name])
+    f(f(() => f([global(), name])) === Nullable.null || f(() => f([global(), name])) === Nullable.undefined)
+  }
+}
+
+// The only reads of a private variable, and names that meet in the target.
+let only = {
+  let hidden = f(2)
+  () => f(f(() => f(hidden)) === Nullable.null || f(() => f(hidden)) === Nullable.undefined)
+}
+let nested = x => {
+  let y = f(x)
+  f(
+    f(() => f(() => f([x, y]))) === Nullable.null ||
+      f(() => f(() => f([x, y]))) === Nullable.undefined,
+  )
+  let after = f(y)
+  y => f([after, y, x])
+}
