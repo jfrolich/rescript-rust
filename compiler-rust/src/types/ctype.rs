@@ -9233,6 +9233,8 @@ fn unify_types(
         // !univar_pairs; update_level !env t1.level t2; link_type t1 t2`.
         (TypeDesc::Tunivar(..), TypeDesc::Tunivar(..)) => {
             unify_univar(ctx, state, t1, t2)?;
+            // As OCaml has it. No program is known in which a universal
+            // variable is in an instance set, so none is known to need it.
             update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(t1), t2)?;
             link_type(ctx, t1, t2);
             Ok(())
@@ -12972,6 +12974,13 @@ fn counted_instance<R>(
 /// With `keep = false`, non-generic subtrees without free universal variables
 /// are forgotten as fresh variables at the current level instead of being
 /// copied structurally. This is used by polymorphic variant pattern typing.
+///
+/// `copy` also makes the copy of a member of a GADT instance set a member
+/// (ctype.ml:770-774). Not here: every caller passes a type `correct_levels`
+/// has just copied (typecore.ml:4056, 4803), whose new nodes are in no set.
+///
+/// Cost: one walk of `ty` for the nodes that hold a universal variable, and
+/// one step per copied node.
 pub fn instance_partial(ctx: &TypeContext, ty: TypeExprRef, keep: bool) -> TypeExprRef {
     if ctx.counts_this_call() {
         return counted_instance(ctx, [ty], || instance_partial(ctx, ty, keep));
@@ -14257,23 +14266,6 @@ pub fn subst_identity_copy_many(ctx: &TypeContext, types: &[TypeExprRef]) -> Vec
     })
 }
 
-/// [`subst_identity_copy`], optionally reopening closed variant rows
-/// (`instance ~partial:false` for `erase_either`).
-pub fn subst_identity_copy_with_partial(
-    ctx: &TypeContext,
-    ty: TypeExprRef,
-    reopen_closed_variant_rows: bool,
-) -> TypeExprRef {
-    subst_identity_copy_with_mode(
-        ctx,
-        ty,
-        SubstCopyMode {
-            reopen_closed_variant_rows,
-            for_saving: false,
-        },
-    )
-}
-
 /// OCaml `Subst.type_expr (Subst.for_saving Subst.identity) ty`, which
 /// `type_cases` and `type_function` use to "copy variables too"
 /// (typecore.ml:4877-4880, typecore.ml:4171-4174): unlike
@@ -14284,7 +14276,6 @@ pub fn subst_for_saving_copy(ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef 
         ctx,
         ty,
         SubstCopyMode {
-            reopen_closed_variant_rows: false,
             for_saving: true,
         },
     )
@@ -14299,17 +14290,14 @@ fn subst_norm(desc: &TypeDesc, _node: TypeExprRef) -> TypeDesc {
     }
 }
 
-/// How [`subst_identity_copy_rec`] copies: `for_saving` is `Subst.for_saving`;
-/// `reopen_closed_variant_rows` is the `instance ~partial:false` row reopening.
+/// How [`subst_identity_copy_rec`] copies: `for_saving` is `Subst.for_saving`.
 #[derive(Clone, Copy)]
 struct SubstCopyMode {
-    reopen_closed_variant_rows: bool,
     for_saving: bool,
 }
 
 impl SubstCopyMode {
     const IDENTITY: Self = Self {
-        reopen_closed_variant_rows: false,
         for_saving: false,
     };
 }
@@ -14488,7 +14476,7 @@ fn subst_identity_copy_rec(
                 }
                 TypeDesc::Tvariant(row) => {
                     let row = *row;
-                    let mut row = row_repr(ctx, &ctx.row_desc(row));
+                    let row = row_repr(ctx, &ctx.row_desc(row));
                     let more = ctx.repr(row.row_more);
                     if let Some(marker) = row_more_markers.get(&more).copied() {
                         // OCaml Subst.typexp fast-path:
@@ -14498,8 +14486,7 @@ fn subst_identity_copy_rec(
                         seen.insert(ty, marker.variant);
                         TypeDesc::Tlink(marker.variant)
                     } else {
-                        let keep = ctx.get_level(more) != GENERIC_LEVEL;
-                        let (dup, mut more_copy) = {
+                        let (dup, more_copy) = {
                             let more_desc = ctx.get_desc(more).into_desc();
                             let more_is_constr = matches!(&more_desc, TypeDesc::Tconstr { .. });
                             let dup = mode.for_saving
@@ -14539,36 +14526,6 @@ fn subst_identity_copy_rec(
                             };
                             (dup, more_copy)
                         };
-                        if mode.reopen_closed_variant_rows {
-                            let has_reither = row.row_fields.iter().any(|(_, field)| {
-                                matches!(
-                                    super::btype::row_field_repr(ctx, field),
-                                    crate::types::type_expr::RowField::Reither { .. }
-                                )
-                            });
-                            if row.row_closed && !row.row_fixed && has_reither {
-                                if more == ctx.repr(more_copy) {
-                                    let fresh = ctx.new_var(None);
-                                    let lv = if keep {
-                                        ctx.get_level(more)
-                                    } else {
-                                        ctx.current_level()
-                                    };
-                                    ctx.set_level(fresh, lv);
-                                    more_copy = fresh;
-                                }
-                                row.row_fields.retain(|(_, field)| {
-                                    !matches!(
-                                        super::btype::row_field_repr(ctx, field),
-                                        crate::types::type_expr::RowField::Reither { .. }
-                                    )
-                                });
-                                row.row_more = more_copy;
-                                row.row_closed = false;
-                                row.row_fixed = false;
-                                row.row_name = None;
-                            }
-                        }
                         let marker_tuple = ctx.new_generic_type(TypeDesc::Ttuple(
                             ctx.new_type_list(&[more_copy, placeholder]),
                         ));
@@ -15061,12 +15018,9 @@ pub(crate) fn copy_type_cached(
                     };
                     // PR#6163 (ctype.ml:825-830): a row over a constructor is
                     // fixed, before the test that opens a row.
-                    let mut changed_row = None;
-                    if !row.row_fixed
-                        && matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. })
-                    {
-                        changed_row = Some(RowDesc { row_fixed: true, ..row.clone() });
-                    }
+                    let fixed = row.row_fixed
+                        || matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. });
+                    let mut opened_row = None;
                     if let Some(partial) = cache.partial.as_ref().filter(|partial| !partial.keep) {
                         // ctype.ml:836-843: EVERY row of the copy, opened or
                         // not, ends in a variable of its own. A copy that
@@ -15080,11 +15034,11 @@ pub(crate) fn copy_type_cached(
                             |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
                         // ctype.ml:849-863.
                         if row.row_closed
-                            && !changed_row.as_ref().unwrap_or(row).row_fixed
+                            && !fixed
                             && !partial.holds_univar(ty)
                             && row.row_fields.iter().any(|(_, field)| is_either(field))
                         {
-                            changed_row = Some(RowDesc {
+                            opened_row = Some(RowDesc {
                                 row_fields: row
                                     .row_fields
                                     .iter()
@@ -15112,8 +15066,8 @@ pub(crate) fn copy_type_cached(
                             variant: placeholder,
                         },
                     );
-                    let row_for_copy = changed_row.as_ref().unwrap_or(row);
-                    let row_copy = copy_row_cached(ctx, row_for_copy, true, keep, more_copy, cache);
+                    let row_for_copy = opened_row.as_ref().unwrap_or(row);
+                    let row_copy = copy_row_cached(ctx, row_for_copy, fixed, keep, more_copy, cache);
                     TypeDesc::Tvariant(ctx.new_row_desc(row_copy))
                 }
                 CopyAction::Package { path, lids, args } => {
@@ -15141,6 +15095,7 @@ pub(crate) fn copy_type_cached(
 }
 
 /// Copy a row descriptor (OCaml `Btype.copy_row`, compiler/ml/btype.ml:366-379).
+/// `fixed` is the flag of the copy.
 ///
 /// A field that `row_field_repr` resolves to `Rpresent None` or `Rabsent` is
 /// copied as the row holds it (`| _ -> fi`): a resolved conjunctive field
@@ -15181,7 +15136,7 @@ fn copy_row_cached(
                             .iter()
                             .map(|t| copy_type_cached(ctx, *t, cache))
                             .collect(),
-                        matched: if row.row_fixed { fixed } else { matched },
+                        matched: fixed || matched,
                         link: if keep {
                             link
                         } else {
@@ -15195,7 +15150,7 @@ fn copy_row_cached(
             .collect(),
         row_more: more,
         row_closed: row.row_closed,
-        row_fixed: row.row_fixed && fixed,
+        row_fixed: fixed,
         row_name: row.row_name.as_ref().map(|(path, types)| {
             (
                 *path,
