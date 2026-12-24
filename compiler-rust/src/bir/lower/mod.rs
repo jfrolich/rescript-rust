@@ -379,7 +379,7 @@ pub(crate) struct Lowered {
     pub finished: Finished,
     /// The exports after coercion and the names they reserve (`export.rs`).
     pub coerced: export::Coerced,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    pub registered_modules: Vec<crate::js_ir::ModuleId>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -515,7 +515,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    dynamic_imports: Vec<crate::bir::ImportId>,
+    registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -686,7 +686,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            dynamic_imports: Vec::new(), import_storage: Default::default(),
+            registered_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -872,7 +872,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         self.arena.finish_bulk(root);
         // Materialize legacy-owned dependency records only at the output boundary.
-        let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
+        let registered_modules = self.registered_modules.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -910,7 +910,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             #[cfg(test)]
             finished: _finished,
             coerced,
-            dynamic_imports,
+            registered_modules,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
