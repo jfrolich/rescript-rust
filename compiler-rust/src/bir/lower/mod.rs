@@ -387,7 +387,9 @@ pub(crate) struct Lowered {
     pub finished: Finished,
     /// The exports after coercion and the names they reserve (`export.rs`).
     pub coerced: export::Coerced,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    /// The modules that are imported also without a reference
+    /// (`State::registered_modules`).
+    pub registered_modules: Vec<crate::js_ir::ModuleId>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -523,7 +525,10 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    dynamic_imports: Vec<crate::bir::ImportId>,
+    /// The external modules, each where its first reference was lowered, and
+    /// the modules of dynamic imports (compiler/core/lam_compile_env.ml:65-95,
+    /// 146-153): imported also when no reference is left.
+    registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -694,7 +699,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            dynamic_imports: Vec::new(), import_storage: Default::default(),
+            registered_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -889,7 +894,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         self.arena.finish_bulk(root);
         // Materialize legacy-owned dependency records only at the output boundary.
-        let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
+        let registered_modules = self.registered_modules.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -913,7 +918,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
-        globals::decide(&mut self.arena, &self.idents);
+        globals::decide(&mut self.arena, &self.idents, &self.registered_modules);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
         let sealed = self.names.sealed();
@@ -927,7 +932,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             #[cfg(test)]
             finished: _finished,
             coerced,
-            dynamic_imports,
+            registered_modules,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
@@ -962,7 +967,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// `printed`; what the replay did and the imports it named in the
     /// program. The
     /// program's imports are those with a live reference that are neither
-    /// dynamic nor unresolved, in the order of the module list
+    /// dynamic nor unresolved, and the registered external modules, in the
+    /// order of the module list
     /// (`ModuleId::sort_cmp`). The replay's storage is the
     /// state's (`names::Storage`), sized by `State::finish` once per
     /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
@@ -980,6 +986,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
+        // A registered external module that no longer has a reference.
+        storage.imports.extend(self.registered_modules.iter().copied().filter(|import| {
+            !modules[import.index()].dynamic_import
+                && scope.import_uses.get(import.index()).is_none_or(|&uses| uses == 0)
+        }));
         storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.

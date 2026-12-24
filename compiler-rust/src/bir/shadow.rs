@@ -943,7 +943,7 @@ pub(crate) struct LowerCandidate {
     /// original identifiers whose names they reserve.
     pub exports: Vec<crate::ident::Ident>,
     pub reservations: Vec<crate::ident::Ident>,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    pub registered_modules: Vec<crate::js_ir::ModuleId>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1069,7 +1069,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.coerced.exports,
         reservations: lowered.coerced.reservations,
-        dynamic_imports: lowered.dynamic_imports,
+        registered_modules: lowered.registered_modules,
         stats,
         names,
     })

@@ -429,10 +429,12 @@ pub struct LambdaCompiler {
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
     pub(crate) external_module_ids: AHashMap<ExternalModuleCacheKey, Ident>,
-    /// Modules registered by dynamic imports (`Lam_compile_primitive`'s
-    /// `Pimport` registers them in `Lam_compile_env.cached_tbl`), which feed
-    /// `populate_required_modules` like every other cached module.
-    pub(crate) dynamic_import_modules: Vec<ModuleId>,
+    /// The modules of `Lam_compile_env.cached_tbl` that the compilation
+    /// registers: each external module where its first reference is compiled
+    /// (`add_js_module`, lam_compile_env.ml:65-95), and the modules of dynamic
+    /// imports. `populate_required_modules` imports them also when the program
+    /// no longer reads them.
+    pub(crate) registered_modules: Vec<ModuleId>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
     pub(crate) try_body_depth: usize,
@@ -541,7 +543,7 @@ impl LambdaCompiler {
             lam_locs: LamLocTable::opaque(),
             if_return_finished: AHashMap::new(),
             external_module_ids: AHashMap::new(),
-            dynamic_import_modules: Vec::new(),
+            registered_modules: Vec::new(),
             static_jump_handlers: Vec::new(),
             fallthrough_return_handlers: Vec::new(),
             try_body_depth: 0,
@@ -746,7 +748,7 @@ impl LambdaCompiler {
         )
         .entered();
         self.external_module_ids.clear();
-        self.dynamic_import_modules.clear();
+        self.registered_modules.clear();
         self.if_return_finished.clear();
         self.j = JsArena::new();
         let mut simplified =
@@ -903,7 +905,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, dynamic_imports: dynamic, mut stats, decisions, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, registered_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
@@ -924,7 +926,7 @@ impl LambdaCompiler {
                         Err(_) => stats.names_uncompared = 1,
                     }
                     new_before.modules = vec![];
-                    self.dynamic_import_modules = dynamic;
+                    self.registered_modules = registered_modules;
                     // THREE_TREES 11.4, "T5 design": the lowering decided
                     // which references to JavaScript globals are shadowed;
                     // the new side writes them and runs no external-shadow
@@ -1064,7 +1066,7 @@ impl LambdaCompiler {
                 &deps.program.block,
                 &mut required_modules,
             );
-            for module in std::mem::take(&mut self.dynamic_import_modules) {
+            for module in std::mem::take(&mut self.registered_modules) {
                 if required_module_side_effect_reason(
                     self.module_path_resolver.as_ref(),
                     std::slice::from_ref(&module),
