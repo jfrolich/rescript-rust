@@ -1257,9 +1257,6 @@ struct UnusedAttributeSweep<'w> {
     stopped: bool,
     /// An error raised by the sweep (`Location.raise_errorf`).
     error: Option<PpxError>,
-    /// The location of the last resolved FFI external the sweep skipped. The
-    /// signature of the include that wraps a relative one has it too.
-    ffi_loc: Option<LocIdx>,
 }
 
 impl UnusedAttributeSweep<'_> {
@@ -1320,17 +1317,11 @@ macro_rules! validation_methods {
             }
             // bs_ast_invariant.ml `emit_external_warnings`: the type checker
             // checks a resolved FFI external in its resolved form
-            // (`check_resolved_attributes`), within its warning scope; so
-            // the signature of the include that wraps a relative one, which
-            // has its location, is not checked again.
-            match &vd.pval_prim {
-                Some(PrimitiveRepr::PrimRefused { .. }) => return,
-                Some(PrimitiveRepr::PrimFfi { .. }) => {
-                    sweep_state!(self, $state).ffi_loc = Some(vd.pval_loc);
-                    return;
-                }
-                None if sweep_state!(self, $state).ffi_loc == Some(vd.pval_loc) => return,
-                _ => {}
+            // (`check_resolved_attributes`), within its warning scope.
+            if let Some(PrimitiveRepr::PrimRefused { .. } | PrimitiveRepr::PrimFfi { .. }) =
+                &vd.pval_prim
+            {
+                return;
             }
             // bs_ast_invariant.ml:119-142.
             if let Some(PrimitiveRepr::PrimName(byte_name)) = &vd.pval_prim {
@@ -1614,7 +1605,7 @@ pub fn check_resolved_attributes(
     arena: &ParseArena,
     warnings: &mut Vec<PpxWarning>,
 ) -> Option<PpxError> {
-    let mut sweep = UnusedAttributeSweep { warnings, stopped: false, error: None, ffi_loc: None };
+    let mut sweep = UnusedAttributeSweep { warnings, stopped: false, error: None };
     super::ast_iter::walk_value_description(&mut sweep, arena, vd);
     sweep.error
 }
@@ -1637,7 +1628,6 @@ pub fn collect_unused_attribute_warnings_structure(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         super::ast_iter::walk_structure(&mut sweep, arena, items);
         let error = sweep.error.take();
@@ -1657,7 +1647,6 @@ pub fn collect_unused_attribute_warnings_structure(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         let mut counts = super::derive::census::SyntaxCounts::default();
         super::ast_iter::walk_structure(
@@ -1748,7 +1737,6 @@ pub fn collect_unused_attribute_warnings_signature(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         super::ast_iter::walk_signature(&mut sweep, arena, items);
         let error = sweep.error.take();
@@ -1768,7 +1756,6 @@ pub fn collect_unused_attribute_warnings_signature(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         let mut counts = super::derive::census::SyntaxCounts::default();
         super::ast_iter::walk_signature(
@@ -4454,7 +4441,6 @@ fn build_external_decl(desc: &ExternalDesc, prim_name: &str, arity: usize) -> Ex
     }
 }
 
-use crate::types::external_ffi_types::is_package_relative_path;
 
 fn valid_js_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
@@ -4500,20 +4486,11 @@ fn validate_external_module_name(
     Ok(())
 }
 
-/// `External_ffi_types.check_decl`: validate a declaration; returns whether
-/// the binding refers to a package-relative path (which disables
-/// cross-module inlining). The checks mirror the historical per-runtime-shape
+/// `External_ffi_types.check_decl`: validate a declaration. The checks mirror the historical per-runtime-shape
 /// checks exactly, including their asymmetries.
-fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bool> {
-    let mut xrelative = false;
-    let mut upgrade = |b: bool| {
-        if !xrelative {
-            xrelative = b;
-        }
-    };
+fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<()> {
     match &decl.module_ {
         Some(ModuleSource::ModuleItself) => {
-            upgrade(is_package_relative_path(prim_name));
             if prim_name.is_empty() {
                 return Err(PpxError::at_loc(loc, "empty name encountered"));
             }
@@ -4526,14 +4503,9 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             match &decl.kind {
                 DeclKind::DeclVal { name } => {
                     if decl.effective_arity == 0 {
-                        upgrade(is_package_relative_path(name));
-                        if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
-                        }
                         validate_global_name(name, loc)?;
                     } else {
                         if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
                             validate_external_module_name(emn, Some(loc))?;
                         }
                         validate_global_name(name, loc)?;
@@ -4541,7 +4513,6 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
                 }
                 DeclKind::DeclNew { name } => {
                     if let Some(emn) = emn {
-                        upgrade(is_package_relative_path(&emn.bundle));
                         validate_external_module_name(emn, Some(loc))?;
                     }
                     validate_global_name(name, loc)?;
@@ -4554,7 +4525,7 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             }
         }
     }
-    Ok(xrelative)
+    Ok(())
 }
 
 /// Result of encoding an external: new pval_prim and filtered attributes
@@ -4563,10 +4534,6 @@ pub struct EncodedExternal {
     pub pval_prim: Option<PrimitiveRepr>,
     /// The attributes left after removing the FFI attributes the encoding consumed.
     pub pval_attributes: Vec<Attribute>,
-    /// The FFI references a package-relative path, so the external must be
-    /// wrapped in `Pstr_include` to prevent cross-module inlining
-    /// (ast_external.ml lines 78-98).
-    pub has_relative_path: bool,
 }
 
 /// Filter out ReScript FFI attributes (they're consumed by encoding)
@@ -4605,14 +4572,13 @@ fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<P
 }
 
 /// `Ast_external.resolve` for the FFI external `vd`, which the built-in PPX has
-/// mapped when it runs: the declaration the type checker reads, and whether it
-/// has a relative path. An external the type checker refuses keeps what is
-/// written. One call per external, O(its attributes and type).
-fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> (ValueDescription, bool) {
+/// mapped when it runs: the declaration the type checker reads. An external it
+/// refuses keeps what is written. One call per external, O(its attributes and type).
+fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
     let warnings = match check_external(vd, arena) {
         Ok(warnings) => warnings,
         Err(refused) => {
-            return (ValueDescription { pval_prim: Some(refused), ..vd.clone() }, false);
+            return ValueDescription { pval_prim: Some(refused), ..vd.clone() };
         }
     };
     let encoded = encode_external(vd, warnings, arena);
@@ -4621,79 +4587,13 @@ fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> (ValueDesc
     // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
     let written = arena.get_core_type(vd.pval_type).clone();
     let pval_type = process_obj_type(&written, vd.pval_loc, &vd.pval_attributes, arena);
-    let resolved = ValueDescription {
+    ValueDescription {
         pval_jsx_component: vd.pval_jsx_component.clone(),
         pval_name: vd.pval_name,
         pval_type: arena.push_core_type(pval_type),
         pval_prim: encoded.pval_prim,
         pval_attributes: encoded.pval_attributes.into(),
         pval_loc: vd.pval_loc,
-    };
-    (resolved, encoded.has_relative_path)
-}
-
-/// The structure item of the FFI external `vd`, resolved. One with a relative
-/// path is wrapped in an `include` that exports it as a value, so that other
-/// modules do not inline it (typemod.ml:1476).
-fn resolve_structure_external(
-    vd: &ValueDescription,
-    pstr_loc: LocIdx,
-    arena: &mut ParseArena,
-) -> StructureItem {
-    let (resolved, has_relative_path) = resolve_external(vd, arena);
-    if !has_relative_path {
-        return StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
-            pstr_loc,
-        };
-    }
-    let loc = vd.pval_loc;
-    // The external opens its warning scope; the value it exports must not open
-    // it again.
-    let exported_attributes = resolved
-        .pval_attributes
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(arena.get_string(name.txt), "warning" | "warnerror" | "ppwarning")
-        })
-        .cloned()
-        .collect();
-    let sig_value = ValueDescription {
-        pval_prim: None,
-        pval_attributes: exported_attributes,
-        ..resolved.clone()
-    };
-    let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
-        pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
-            pstr_loc,
-        }])),
-        pmod_loc: loc,
-        pmod_attributes: Attributes::new(),
-    });
-    let sig_mod_type_idx = arena.push_mod_type(ModuleType {
-        pmty_desc: ModuleTypeDesc::Pmty_signature(Box::new(vec![SignatureItem {
-            psig_desc: SignatureItemDesc::Psig_value(Box::new(sig_value)),
-            // This signature describes the same declaration as the
-            // implementation, not a second unused value. Preserve
-            // its identity even when source spans are not retained.
-            psig_loc: pstr_loc,
-        }])),
-        pmty_loc: loc,
-        pmty_attributes: Attributes::new(),
-    });
-    let constrained_idx = arena.push_mod_expr(ModuleExpr {
-        pmod_desc: ModuleExprDesc::Pmod_constraint(inner_mod_idx, sig_mod_type_idx),
-        pmod_loc: loc,
-        pmod_attributes: Attributes::new(),
-    });
-    StructureItem {
-        pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
-            pincl_mod: constrained_idx,
-            pincl_loc: loc,
-            pincl_attributes: Attributes::new(),
-        })),
-        pstr_loc: loc,
     }
 }
 
@@ -4717,7 +4617,6 @@ fn encode_external(
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     };
     let prim_name = arena.get_string(*prim_name).to_string();
@@ -4726,7 +4625,6 @@ fn encode_external(
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     }
 
@@ -4747,21 +4645,14 @@ fn encode_external(
         arena,
     ));
 
-    let (ffi, has_relative_path) = if desc.mk_obj {
+    let ffi = if desc.mk_obj {
         // @obj external: build FfiObjCreate with field names
-        (build_obj_ffi_type(&vd_type, arena), false)
+        build_obj_ffi_type(&vd_type, arena)
     } else {
         let decl = build_external_decl(&desc, prim_name.as_str(), arity);
-        // `check_ffi` reports whether the FFI references a package-relative
-        // path; validation errors were already reported by
-        // `validate_external_attribute_errors`.
-        let has_relative_path = check_decl(&decl, prim_name.as_str(), vd.pval_loc).unwrap_or(false);
         // `check_return_wrapper` keeps the declared wrapper; whether a
         // unit-returning call is replaced by unit is decided at translation.
-        (
-            ExternalFfi::FfiBs(params, desc.return_wrapper, decl),
-            has_relative_path,
-        )
+        ExternalFfi::FfiBs(params, desc.return_wrapper, decl)
     };
 
     // Filter out consumed FFI attributes
@@ -4774,7 +4665,6 @@ fn encode_external(
             warnings: (!warnings.is_empty()).then(|| Box::new(warnings)),
         }),
         pval_attributes: filtered_attrs,
-        has_relative_path,
     }
 }
 
@@ -10509,8 +10399,6 @@ fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDes
 
 /// `step` runs once per module node and per item of one.
 fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
-    // What resolving adds is resolved already.
-    let written_types = arena.mod_type_indices();
     for idx in arena.mod_expr_indices() {
         step();
         let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
@@ -10522,7 +10410,7 @@ fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
         resolve_structure_items(&mut items, arena);
         arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
     }
-    for idx in written_types {
+    for idx in arena.mod_type_indices() {
         step();
         let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
         else {
@@ -10537,11 +10425,10 @@ fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
 
 fn resolve_structure_items(items: &mut [StructureItem], arena: &mut ParseArena) {
     for item in items {
-        if let StructureItemDesc::Pstr_primitive(vd) = &item.pstr_desc
+        if let StructureItemDesc::Pstr_primitive(vd) = &mut item.pstr_desc
             && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
         {
-            let vd = with_own_arguments(vd, arena);
-            *item = resolve_structure_external(&vd, item.pstr_loc, arena);
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
         }
     }
 }
@@ -10551,7 +10438,7 @@ fn resolve_signature_items(items: &mut [SignatureItem], arena: &mut ParseArena) 
         if let SignatureItemDesc::Psig_value(vd) = &mut item.psig_desc
             && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
         {
-            **vd = resolve_external(&with_own_arguments(vd, arena), arena).0;
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
         }
     }
 }
@@ -10601,7 +10488,12 @@ fn rewrite_structure_item_body(
         StructureItemDesc::Pstr_primitive(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
                 let mapped = map_external(vd, arena);
-                vec![resolve_structure_external(&mapped, item.pstr_loc, arena)]
+                vec![StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolve_external(
+                        &mapped, arena,
+                    ))),
+                    pstr_loc: item.pstr_loc,
+                }]
             } else {
                 // Non-ReScript externals still need attribute and type rewriting
                 // (e.g. "js" -> "*j" in @ocaml.doc string delimiters and @as attributes in types)
@@ -11016,7 +10908,7 @@ fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena)
         SignatureItemDesc::Psig_value(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
                 let mapped = map_external(vd, arena);
-                let (resolved, _) = resolve_external(&mapped, arena);
+                let resolved = resolve_external(&mapped, arena);
                 SignatureItem {
                     psig_desc: SignatureItemDesc::Psig_value(Box::new(resolved)),
                     psig_loc: item.psig_loc,
@@ -12098,15 +11990,17 @@ let f = value => {
                     pstr_loc: loc,
                 });
             }
-            let written = arena.mod_expr_indices().count();
             let mut steps = 0;
             resolve_nested_externals(&mut arena, || steps += 1);
-            for idx in arena.mod_expr_indices().take(written) {
+            for idx in arena.mod_expr_indices() {
                 let ModuleExprDesc::Pmod_structure(items) = &arena.get_mod_expr(idx).pmod_desc
                 else {
                     panic!("only structures were written");
                 };
-                assert!(matches!(items[0].pstr_desc, StructureItemDesc::Pstr_include(_)));
+                let StructureItemDesc::Pstr_primitive(vd) = &items[0].pstr_desc else {
+                    panic!("an external comes first");
+                };
+                assert!(matches!(vd.pval_prim, Some(PrimitiveRepr::PrimFfi { .. })));
             }
             steps
         };
