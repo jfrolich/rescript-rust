@@ -216,6 +216,20 @@ pub struct PairSet {
 }
 
 impl PairSet {
+    /// Empty the set, and give a table back that is much larger than what
+    /// it held. A clear writes every control byte, so without that one
+    /// relation over n pairs would make every later relation that adds a
+    /// pair cost O(n). O(pairs held) amortized: what is cleared is at most
+    /// 16 times that or 256 slots, and a table given back was paid for by
+    /// the insertions that grew it.
+    pub fn empty(&mut self) {
+        if self.keys.capacity() > 256.max(16 * self.keys.len()) {
+            self.keys = Default::default();
+        } else {
+            self.keys.clear();
+        }
+    }
+
     /// O(1): the key of the pair of two nodes whatever their order, the
     /// smaller index in the high half (`order_type_pair`,
     /// compiler/ml/ctype.ml:2105: `if t1.id <= t2.id then (t1, t2) else
@@ -2375,7 +2389,7 @@ impl Checker {
         self.gadt = self.gadt & !GADT_PATTERN | pattern;
         self.newtype_level = 0;
         if !self.pairs.keys.is_empty() {
-            self.pairs.keys.clear();
+            self.pairs.empty();
         }
         result
     }

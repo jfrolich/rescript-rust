@@ -118,6 +118,8 @@ pub(crate) mod scope_oracle;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod owed_tests;
+#[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
 mod r3_tests;

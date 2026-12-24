@@ -4615,7 +4615,7 @@ impl Checker {
             debug_assert_eq!(self.scopes.len(), scopes);
         }
         if !self.compatible.keys.is_empty() {
-            self.compatible.keys.clear();
+            self.compatible.empty();
         }
         result
     }
