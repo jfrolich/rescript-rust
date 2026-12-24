@@ -16,6 +16,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// table. Cost: O(1), one row read of the table; no allocation.
     pub(super) fn is_located(&self, loc: LamLoc) -> bool {
         self.locations
+            .as_deref()
             .and_then(|locations| locations.get(loc))
             .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0)
     }
@@ -23,7 +24,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// O(newly visited source nodes), amortized across all clauses. There is no
     /// recursion, including a source-map-enabled chain of 10,000 switches.
     pub(super) fn switch_location(&mut self, root: NodeId) -> Option<LamLoc> {
-        self.locations?;
+        self.locations.as_deref()?;
         self.switch_locations
             .resize(self.source.nodes.len(), Fact::default());
         let mut work = std::mem::take(&mut self.location_work);
@@ -54,11 +55,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.switch_locations[node.index()] = Fact { loc, ready: true };
         }
         self.location_work = work;
-        self.switch_locations[root.index()].loc.filter(|&loc| {
-            self.locations
-                .and_then(|t| t.get(loc))
-                .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0)
-        })
+        self.switch_locations[root.index()]
+            .loc
+            .filter(|&loc| self.is_located(loc))
     }
 
     /// C: source_loc_of_lam's search order. O(1), at most two candidates.
@@ -169,7 +168,7 @@ mod oracle_tests {
         let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
         let root = input.root;
         let mut state = State::new(input);
-        state.locations = Some(&locations);
+        state.locations = Some(&mut locations);
         assert_eq!(state.switch_location(root), Some(loc));
         assert_eq!(state.location_steps, 10_001);
         assert_eq!(state.switch_location(root), Some(loc));
@@ -196,6 +195,73 @@ mod oracle_tests {
             root = if right { a.seq_raw(part, root) } else { a.seq_raw(root, part) };
         }
         root
+    }
+
+    /// `typeof` has its own location and its operand keeps its own
+    /// (js_exp_make.ml:297).
+    #[test]
+    fn a_typeof_and_its_operand_are_both_mapped() {
+        for operand_located in [false, true] {
+            let mut a = LamArena::new();
+            let mut locations = crate::lambda::LamLocTable::located(Default::default());
+            let operand = if operand_located {
+                located_sequence(&mut a, &mut locations, 1, 1, true)
+            } else {
+                a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE))
+            };
+            let own = crate::location::Location::new(Default::default(), 50, 60);
+            let root = a.prim_raw(P::Ptypeof, &[operand], locations.intern(own));
+            super::super::oracle_tests::compare_mapped(a, root, &locations);
+        }
+    }
+
+    /// An object primitive has no location (lam_compile.ml:1883-1945),
+    /// another primitive its own.
+    #[test]
+    fn an_object_primitive_is_not_mapped() {
+        use crate::lambda::lam_primitive::{Attr, Label, ObjParam};
+        let field = ObjParam {
+            obj_arg_type: Attr::Nothing,
+            obj_arg_label: Label::ObjLabel { name: "a".into() },
+        };
+        for (primitive, operands) in [
+            (P::PjsObjectCreate(vec![field]), 1),
+            (P::PjsObjectGet("a".into()), 1),
+            (P::PjsObjectSet("a".into()), 2),
+            (P::Parrayrefu, 2),
+        ] {
+            let mut a = LamArena::new();
+            let mut locations = crate::lambda::LamLocTable::located(Default::default());
+            let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+            let own = crate::location::Location::new(Default::default(), 50, 60);
+            let root = a.prim_raw(primitive, &[x, x][..operands], locations.intern(own));
+            super::super::oracle_tests::compare_mapped(a, root, &locations);
+        }
+    }
+
+    /// An element of an array literal has the location of the read, unless
+    /// it has its own (js_exp_make.ml:530).
+    #[test]
+    fn an_element_of_a_literal_has_the_location_of_the_read() {
+        for located in [false, true] {
+            let mut a = LamArena::new();
+            let mut locations = crate::lambda::LamLocTable::located(Default::default());
+            let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+            let x = if located {
+                let own = crate::location::Location::new(Default::default(), 5, 6);
+                a.prim_raw(P::Pobjtag, &[x], locations.intern(own))
+            } else {
+                x
+            };
+            let array = a.prim_raw(P::Pmakearray, &[x], crate::lambda::LamLoc::NONE);
+            let zero = a.const_(crate::lambda::Constant::Int {
+                i: 0,
+                comment: None,
+            });
+            let own = crate::location::Location::new(Default::default(), 50, 60);
+            let root = a.prim_raw(P::Parrayrefu, &[array, zero], locations.intern(own));
+            super::super::oracle_tests::compare_mapped(a, root, &locations);
+        }
     }
 
     /// `await` stands where its operand does, which keeps its own mapping; its
@@ -293,7 +359,7 @@ mod oracle_tests {
                 let input = crate::bir::bridge::import_lambda(&a, inner).unwrap();
                 let root = input.root;
                 let mut state = State::new(input);
-                state.locations = Some(&locations);
+                state.locations = Some(&mut locations);
                 assert_eq!(state.switch_location(root).is_some(), located);
             }
         }

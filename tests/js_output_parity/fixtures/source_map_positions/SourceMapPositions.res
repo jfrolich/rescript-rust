@@ -1,3 +1,5 @@
+@@config({flags: ["-bs-cross-module-opt"]})
+
 // The map is compared with OCaml's. One form per place that gives a
 // position to a node, or none.
 module type S = {
@@ -71,3 +73,55 @@ let compare = Pervasives.compare
 let callback = f => f((x, y) => compare(x, y))
 @val external load: string => string = "require"
 let kind = () => typeof(load)
+
+// The value a match reads once has the name the pattern gives it.
+@unboxed type boxed = Boxed(int)
+@val external make: unit => boxed = "make"
+@val external two: (int, int) => int = "two"
+let named = () =>
+  switch make() {
+  | Boxed(x) => two(x, 1)
+  }
+let result = x => {
+  let r = switch x {
+  | Pair((a, _)) => a
+  }
+  r + r
+}
+
+// Creating, reading and writing an object has no position of its own. The
+// operand of `typeof` and an optional argument that is held keep theirs.
+@obj external options: (~a: int, ~b: int=?, unit) => {..} = ""
+@val external load_length: string => string = "load"
+let literal = x => {"a": x, "f": (y, z) => y + z}
+let created = x => options(~a=x, ())
+let held = (f, x) => options(~a=1, ~b=?f(x), ())
+let read = o => o["width"]
+let write = o => o["width"] = 1
+let method: @this (({"length": int}, int) => int) = @this (o, x) => o["length"] + x
+let kindOfCall = x => typeof(load_length(x))
+
+// An element of a literal has the position of the read.
+let element = f => f([0, 1, 2]->Array.getUnsafe(1))
+
+// The body of a function of another module has the positions of its file.
+let inlined = f => SourceMapPositionsLib.minus(f(1), f(2))
+let inlinedFunction = f => SourceMapPositionsLib.adder(f(1))
+// With a local `ref` among the arguments the lowering inlines the call.
+let inlinedLate = x => {
+  let s = ref(0)
+  let bump = () => {
+    s := s.contents + 10
+    1
+  }
+  SourceMapPositionsLib.minusLast(x, s.contents, bump())
+}
+let inlinedFunctionLate = x => {
+  let s = ref(0)
+  let bump = () => {
+    s := s.contents + 10
+    1
+  }
+  let first = bump()
+  (first, SourceMapPositionsLib.adderLast(x, s.contents))
+}

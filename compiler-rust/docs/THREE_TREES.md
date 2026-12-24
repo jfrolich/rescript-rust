@@ -3501,8 +3501,7 @@ element 92 in 6 and fragment 9 in 4; unary 89 in 24; template 74 in 26, tagged
 14 in 3; conditional 11 in 4; function 7 in 2; sequence 2 in 2. Most begin where
 their first operand does (call, member, binary), which is located itself or not.
 The driver `Walk` refuses the last three causes of the table as today's emitter
-does; the builder has no check of its own for them. T6v's owed item (the brace
-of an object literal, "T4g") is a mapping too.
+does; the builder has no check of its own for them.
 
 *The rule*, read from `js_dump.ml` and `js_source_map.ml`. A mark is made at:
 
@@ -3520,10 +3519,19 @@ wins; a ghost position and one below zero are no mark
 have the position of their operand, which is marked again after the keyword. A
 module path has no position.
 
-The printer in use follows it: 26,490 mappings of the 1,150 outputs that
-`tests/tests/src` and the fixtures of the JavaScript parity test give without
-their dependencies, equal to OCaml's in both module formats. The fixture
-`source_map_positions` has one form per row that differed before.
+*Which nodes have a position* is decided in the lowering. The result of a
+primitive has the primitive's, unless a node it returns has one
+(`compile_primitive_default`, `lam_compile.ml:1819`). Creating, reading and
+writing an object and `debugger` have cases of their own without one, so `{"a":
+1}`, `o["a"]` and an object made by an external have none; a method has that of
+its function.
+
+The printer in use follows the rule: 25,053 mappings of the 807 modules of
+`tests/tests`, compiled with their dependencies, equal OCaml's, and so do the
+fixtures of the JavaScript parity test. The new lowering gives the same
+mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
+(check mode with source maps on). The fixture `source_map_positions` has one
+form per kind of place that differed before; check mode compares it in CI.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
@@ -8169,9 +8177,8 @@ the splice had OCaml's output in each: a function spliced inside a function
 literal in the head of a statement, a loop whose self call was folded away,
 and the locations of the clauses of a string `switch`.
 
-Two differences come from the lowering, without any splice, and are owed.
-T6v: the lowering maps the brace of an object literal in the source map, OCaml
-does not. The other has no slice, as no source reaches it: a `switch` on a
+One difference comes from the lowering, without any splice, and is owed. It
+has no slice, as no source reaches it: a `switch` on a
 literal in raw Lambda is folded by the lowering in use and printed whole by
 this one, but the Lambda passes build a `switch` through
 `LamArena::switch_with`, which picks the action of a constant itself.

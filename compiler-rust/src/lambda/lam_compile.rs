@@ -865,7 +865,7 @@ impl LambdaCompiler {
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
         let candidate = if CHECK {
             Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
-                locations: self.source_map_enabled.then_some(&self.lam_locs),
+                locations: self.source_map_enabled.then_some(&mut self.lam_locs),
                 resolver: self.module_path_resolver.as_ref(),
                 cross_module_inline: self.cross_module_inline,
                 check_div_by_zero: self.check_div_by_zero,

@@ -97,11 +97,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// P: compile_primitive_js / compile_debugger source locations on statements.
     /// O(1): one location lookup and one statement push.
     fn primitive_statement(&mut self, mut statement: B::S, loc: crate::lambda::LamLoc) {
-        if self
-            .locations
-            .and_then(|locations| locations.get(loc))
-            .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0)
-        {
+        if self.is_located(loc) {
             self.js.locate_stmt(&mut self.arena, &mut statement, loc);
         }
         self.statements.push(statement);
@@ -328,7 +324,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Primitive::Parrayrefs => self.runtime("Primitive_array", "get", &mut values),
             Primitive::Parrayrefu => {
                 if values.len() == 2 {
-                    self.js.index(&mut self.arena, take(&mut values), take(&mut values))
+                    let (array, index) = (take(&mut values), take(&mut values));
+                    // js_exp_make.ml:530: an element of a pure literal is
+                    // folded here, before the read's location is given to it.
+                    let at = self.js.int(&self.arena, B::of(&index));
+                    match self.js.project(&mut self.arena, array, None, at) {
+                        Ok(element) => {
+                            self.js.release(&mut self.arena, index);
+                            element
+                        }
+                        Err(array) => self.js.index(&mut self.arena, array, index),
+                    }
                 } else {
                     for v in values.by_ref() {
                         self.js.release(&mut self.arena, v);
@@ -692,16 +698,22 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 unreachable!("PextensionSlotEq is lowered in raw_lambda::lower")
             }
         };
-        // C: primitive_uses_default_compilation / with_source_loc. Preserve
-        // a child's existing location when a normalizer returns that child.
+        // Only `compile_primitive_default` locates its result
+        // (lam_compile.ml:1819). A `debugger` and the object primitives
+        // have cases of their own without a location, and a method keeps that
+        // of its function. A child a normalizer returns keeps its own.
         let located = match primitive {
-            Primitive::Pdebugger => false,
+            Primitive::Pdebugger
+            | Primitive::PjsObjectGet(_)
+            | Primitive::PjsObjectSet(_)
+            | Primitive::PjsObjectCreate(_)
+            | Primitive::PjsFnMethod => false,
             Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
                 !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
             _ => true,
         };
         if located && !self.js.located(&self.arena, B::of(&value))
-            && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
+            && self.is_located(payload.loc) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
         Ok(self.primitive_result(

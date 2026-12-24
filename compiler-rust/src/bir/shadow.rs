@@ -1004,7 +1004,7 @@ pub(crate) fn compare_decisions(
 pub(crate) fn prepare_lower(
     arena: &LamArena,
     root: Lam,
-    options: super::lower::Options<'_>,
+    mut options: super::lower::Options<'_>,
 ) -> Result<LowerCandidate, LowerFailure> {
     use super::lower::Options;
     let (input, catch_only) = super::bridge::import_for_lowering(arena, root);
@@ -1012,7 +1012,14 @@ pub(crate) fn prepare_lower(
         "shared Lambda subtree with binder" | "shared Lambda expansion" => LowerFailure::Unsupported(reason, catch_only),
         _ => LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")),
     })?;
-    let lowered = super::lower::lower_with(input, Options { keep_unsealed: true, ..options }).map_err(|reason| LowerFailure::Unsupported(reason, false))?;
+    let lowered = super::lower::lower_with(
+        input,
+        Options {
+            keep_unsealed: true,
+            ..options.reborrow()
+        },
+    )
+    .map_err(|reason| LowerFailure::Unsupported(reason, false))?;
     lowered
         .program
         .arena
