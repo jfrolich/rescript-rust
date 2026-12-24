@@ -41,7 +41,7 @@
 //! operands is dropped, the rest may stay on the stack, and only
 //! [`Builder::clear`] may follow.
 use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, PURITY, Row, flag, of_operand};
-use super::{literal, walk};
+use super::literal;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -292,7 +292,7 @@ impl Facts {
 /// the arena.
 pub(super) fn property_key<'a>(name: &str, ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
     let computed = name == "__proto__";
-    let (name, identifier) = walk::member_form(name);
+    let (name, identifier) = literal::member_form(name);
     if identifier && !computed {
         let name = IdentifierName::new(SPAN, ast.allocator().alloc_str(name), ast);
         return (

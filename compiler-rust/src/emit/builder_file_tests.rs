@@ -1,6 +1,6 @@
 //! The file of a unit against the legacy printer and the OCaml compiler
 //! (THREE_TREES 11.4, "T6d: statements, functions, JSX and the program" and
-//! "T6f: the opt-in printer on the builder"): the walk of the JS IR, the seal
+//! "The opt-in printer on the builder"): the walk of the JS IR, the seal
 //! and the text.
 use super::super::build::tests::copied;
 use super::super::program::{FileOptions, Worker, emit};
@@ -330,6 +330,33 @@ fn the_tag_of_an_element_is_that_of_the_legacy_printer() {
                 assert_eq!(text.contains("</"), jsx, "{name} {module} {read:?}: {text}");
             }
         }
+    }
+}
+
+/// The fields of a list cell are not indented and those of another block are
+/// (`js_dump.ml`, `print_caml_block`), which the lines of a kept element show:
+/// of two blocks in a unit, each has its own answer.
+#[test]
+fn a_list_cell_beside_another_block_has_its_own_indentation() {
+    use crate::js_ir::arena::JsxInfo;
+    use crate::js_ir::op::MutableFlag;
+    use crate::lambda::TagInfo;
+    for tags in [["::", "A"], ["A", "::"]] {
+        let mut a = JsArena::default();
+        let statements = tags.map(|tag| {
+            let (callee, child, name) = (a.expr(ExprKind::Null), a.expr(ExprKind::Bool(true)), a.str("p"));
+            let tag_name = a.expr(ExprKind::Str(name));
+            let (props, children) = (a.prop_list(&[]), Some(a.expr_list(&[child])));
+            let element = JsxInfo { callee, tag: tag_name, spread: None, props, children, key: None, multi: false, fragment: false };
+            let element = a.jsx_id(element);
+            let element = a.expr(ExprKind::Jsx(element));
+            let (items, tag) = (a.expr_list(&[element, child]), a.tag_id(TagInfo::constructor(tag, 1)));
+            let block = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
+            let new = a.expr_list(&[block]);
+            let new = a.expr(ExprKind::New(callee, Some(new)));
+            a.stmt(StmtKind::Exp(new))
+        });
+        statements_agreed(statements.to_vec(), a, true);
     }
 }
 

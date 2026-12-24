@@ -104,6 +104,81 @@ pub(super) fn fill<'p>(
     Ok(())
 }
 
+/// Raw text meets no IR identifiers. Statements keep surrounding newlines and
+/// their trailing semicolon, except comment-only snippets. Expressions use the
+/// existing classifier's grouping rule; arrow bodies and expression statements
+/// add the legacy outer parentheses. No new parser is used by the emitter.
+#[derive(Clone, Copy)]
+pub(super) enum RawContext {
+    Expression,
+    Arrow,
+    Statement,
+}
+
+/// What a parse of raw JavaScript says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawClass {
+    /// Statements.
+    Statement,
+    /// Statements that are only a comment.
+    Comment,
+    /// A literal: as a statement it is not printed, or only its comment.
+    Literal,
+    /// An expression printed in parentheses.
+    Grouped,
+    /// An expression printed as it is.
+    Plain,
+}
+
+/// The class of `code`, and the comment that leads it when it is a literal.
+/// One parse: O(length).
+pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String>) {
+    use crate::binary_ast::ppx::{
+        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
+    };
+    if statement {
+        let comment = matches!(classify_js_stmt(code), JsStmtClassification::JsStmtComment);
+        return (if comment { RawClass::Comment } else { RawClass::Statement }, None);
+    }
+    match classify_js_exp(code) {
+        JsExpClassification::JsLiteral { comment } => (RawClass::Literal, comment),
+        class if crate::js_ir::printer::raw_js_expression_needs_paren_classified(code, &class) => {
+            (RawClass::Grouped, None)
+        }
+        _ => (RawClass::Plain, None),
+    }
+}
+
+impl RawClass {
+    /// What stands before and after the text, and what goes with its hole.
+    /// O(1).
+    pub(super) fn wrapping(
+        self,
+        context: RawContext,
+    ) -> Result<(&'static str, &'static str, Eats), Unsupported> {
+        let grouped = match (self, context) {
+            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", Eats::Nothing)),
+            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", Eats::Semicolon)),
+            (RawClass::Statement | RawClass::Comment, _) => {
+                return Err(Unsupported("raw statement in expression position"));
+            }
+            // Legacy drops the literal and may keep only one leading comment.
+            // Keeping the entire payload would violate that rule.
+            (RawClass::Literal, RawContext::Statement) => {
+                return Err(Unsupported("raw literal expression statement elision"));
+            }
+            (RawClass::Grouped, _) => true,
+            (RawClass::Literal | RawClass::Plain, _) => false,
+        };
+        let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
+        Ok(match (grouped, outer) {
+            (false, false) => ("", "", Eats::Nothing),
+            (true, true) => ("((", "))", Eats::Nothing),
+            _ => ("(", ")", Eats::Nothing),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

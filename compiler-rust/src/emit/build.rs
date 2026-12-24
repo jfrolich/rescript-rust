@@ -1,4 +1,4 @@
-//! The walk of the JS IR into the builder (THREE_TREES 11.4, "T6f: the opt-in
+//! The walk of the JS IR into the builder (THREE_TREES 11.4, "The opt-in
 //! printer on the builder"): one constructor per node, from the leaves up, as
 //! the node is given. Every decision of the printed form is the builder's or
 //! the seal's; the text around the tree is `emit/program.rs`.
@@ -135,10 +135,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 // Two uses of one node, which the lowering does not make.
                 return Ok(self.b.is_nullish(kept));
             }
-            // The spans of the two tests go with them.
-            let spans = self.spans.take();
             let dropped = self.expr(target)?;
-            self.spans = spans;
             let (null, undefined) = (self.b.null(), self.b.undefined(false));
             let left = self.b.bin(BinOp::EqEqEq, kept, null);
             let right = self.b.bin(BinOp::EqEqEq, dropped, undefined);

@@ -24,8 +24,8 @@
 //! no walk of the builder enters a node after that.
 use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, flag};
 use super::builder_shape::{Scalar, is_row, property_key};
-use super::walk::{RawClass, RawContext};
-use super::{Unsupported, literal, raw, walk};
+use super::raw::{RawClass, RawContext};
+use super::{Unsupported, literal, raw};
 use crate::js_ir::op::Kind as Module;
 use crate::js_ir::{ForDirection, printer};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -513,7 +513,7 @@ impl<'a> Builder<'a> {
         if statement.row.kind == Kind::Throw { self.without_stack(value) } else { value }
     }
 
-    /// Give `statement` the span `span` of the source map (`Build::stmt`):
+    /// Give `statement` the span `span` of the source map:
     /// `Err` for a statement `oxc_codegen` writes no token for. O(1).
     pub fn locate_statement(&mut self, statement: &mut S<'a>, span: Span) -> Result<(), Unsupported> {
         match &mut statement.stmt {
@@ -733,10 +733,10 @@ impl<'a> Builder<'a> {
     /// is chosen when the unit is printed. The text is printed as it is,
     /// without indentation of its own (`js_dump.ml:654`, `Raw_js_code`), and
     /// its parentheses are chosen by where it stands. One step, the bytes of
-    /// the text and one parse of it (`walk::raw_class`).
+    /// the text and one parse of it (`raw::raw_class`).
     pub fn raw(&mut self, text: &str, id: u32, statement: bool, variable: u32) -> J<'a> {
         let allocator = self.ast.allocator();
-        let (class, comment) = walk::raw_class(text, statement);
+        let (class, comment) = raw::raw_class(text, statement);
         let index = self.raws.len() as u32;
         self.raws.push(Raw {
             text: literal::arena_raw(text, allocator),
@@ -859,8 +859,8 @@ impl<'a> Builder<'a> {
         self.attach(expr, Row { flags, kind: Kind::Qualified, aux: 0, payload: import })
     }
 
-    /// Give the expression `value` the span `span` of the source map
-    /// (`Build::expr_at`), or the value inside a `Some` that prints as its
+    /// Give the expression `value` the span `span` of the source map,
+    /// or the value inside a `Some` that prints as its
     /// value. `Err` for an expression `oxc_codegen` writes no token for that
     /// is its start; a function literal is refused when it is written as an
     /// expression. O(1).

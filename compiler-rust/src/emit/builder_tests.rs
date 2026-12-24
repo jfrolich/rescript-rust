@@ -425,7 +425,7 @@ fn two_nullish_tests_of_different_targets_have_no_rule() {
     let T::Bin(op, l, r) = &t else { unreachable!() };
     let (l, r) = (built(l, &mut b), built(r, &mut b));
     let value = b.bin(*op, l, r);
-    // The emitter's rule today (`walk::nullish_target`): the whole unit falls
+    // The naming pass's rule (`walk::nullish_target`): the whole unit falls
     // back. The reason must stay the same string.
     assert_eq!(sealed(&mut b, value).err(), Some(Unsupported("nullish comparison target equality")));
 }

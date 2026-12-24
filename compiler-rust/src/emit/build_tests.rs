@@ -1,4 +1,4 @@
-//! The walk of the JS IR into the builder (THREE_TREES 11.4, "T6f: the opt-in
+//! The walk of the JS IR into the builder (THREE_TREES 11.4, "The opt-in
 //! printer on the builder"), against the legacy printer; and the copy of a unit
 //! that every file of a test is printed from too.
 use super::super::builder_copy::{Fresh, Released};
@@ -749,6 +749,19 @@ fn a_unit_after_a_large_one_costs_what_it_costs() {
     let second = emit(&large);
     assert!(second.2 < first.2 && second.3 < first.3, "{} {}", second.2, first.2);
     assert_eq!(second.0, first.0);
+}
+
+/// Nothing of a unit is in the facts of the next.
+#[test]
+fn emptied_facts_are_empty() {
+    let mut facts = Facts::default();
+    facts.label("outer");
+    facts.call(&CallInfo::default());
+    facts.block(&TagInfo::Tuple, 2);
+    facts.function(Some(1));
+    let facts = facts.emptied();
+    assert_eq!([facts.labels.len(), facts.full_calls.len(), facts.list_cells.len(), facts.this.len()], [0; 4]);
+    assert!(facts.full_calls.capacity() > 0, "the storage stays");
 }
 
 /// What is handed down the walk or kept in its stacks for a node.

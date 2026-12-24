@@ -1,6 +1,5 @@
 //! Shared token-shape decisions. Unsupported decisions reject the entire module.
 use super::Unsupported;
-use super::raw::Eats;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
 use crate::js_ir::op::{BinOp, Number, UsedStats};
 use crate::js_ir::{CallArity, CallKind};
@@ -18,7 +17,7 @@ pub(super) fn prints_declaration(decl: &VarDecl) -> Declaration {
     }
 }
 
-pub(super) fn eta_target(a: &JsArena, f: FunId) -> Option<Expr> {
+fn eta_target(a: &JsArena, f: FunId) -> Option<Expr> {
     let f = a.fun(f);
     if f.is_method || f.async_ || f.directive.is_some() {
         return None;
@@ -169,17 +168,6 @@ pub(super) fn nullish_target(
         Err(Unsupported("nullish comparison target equality"))
     }
 }
-pub(super) fn member_form(name: &str) -> (&str, bool) {
-    let name = name
-        .strip_prefix("\\\"")
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(name);
-    let mut chars = name.chars();
-    let dot = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    (name, dot)
-}
-
 /// Children in legacy print order, with their original field indices.
 /// `print_caml_block` skips only literal Undefined optional fields: such a
 /// node cannot contain any identifiers. The legacy free-variable scan visits
@@ -226,81 +214,6 @@ fn numeric_decoration(a: &JsArena, e: Expr) -> bool {
     matches!(a.ek(e), ExprKind::Number(n) if matches!(a.number(n), Number::Int { i, .. } if *i >= 0))
 }
 
-/// Raw text meets no IR identifiers. Statements keep surrounding newlines and
-/// their trailing semicolon, except comment-only snippets. Expressions use the
-/// existing classifier's grouping rule; arrow bodies and expression statements
-/// add the legacy outer parentheses. No new parser is used by the emitter.
-#[derive(Clone, Copy)]
-pub(super) enum RawContext {
-    Expression,
-    Arrow,
-    Statement,
-}
-
-/// What a parse of raw JavaScript says of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RawClass {
-    /// Statements.
-    Statement,
-    /// Statements that are only a comment.
-    Comment,
-    /// A literal: as a statement it is not printed, or only its comment.
-    Literal,
-    /// An expression printed in parentheses.
-    Grouped,
-    /// An expression printed as it is.
-    Plain,
-}
-
-/// The class of `code`, and the comment that leads it when it is a literal.
-/// One parse: O(length).
-pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String>) {
-    use crate::binary_ast::ppx::{
-        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
-    };
-    if statement {
-        let comment = matches!(classify_js_stmt(code), JsStmtClassification::JsStmtComment);
-        return (if comment { RawClass::Comment } else { RawClass::Statement }, None);
-    }
-    match classify_js_exp(code) {
-        JsExpClassification::JsLiteral { comment } => (RawClass::Literal, comment),
-        class if crate::js_ir::printer::raw_js_expression_needs_paren_classified(code, &class) => {
-            (RawClass::Grouped, None)
-        }
-        _ => (RawClass::Plain, None),
-    }
-}
-
-impl RawClass {
-    /// What stands before and after the text, and what goes with its hole.
-    /// O(1).
-    pub(super) fn wrapping(
-        self,
-        context: RawContext,
-    ) -> Result<(&'static str, &'static str, Eats), Unsupported> {
-        let grouped = match (self, context) {
-            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", Eats::Nothing)),
-            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", Eats::Semicolon)),
-            (RawClass::Statement | RawClass::Comment, _) => {
-                return Err(Unsupported("raw statement in expression position"));
-            }
-            // Legacy drops the literal and may keep only one leading comment.
-            // Keeping the entire payload would violate that rule.
-            (RawClass::Literal, RawContext::Statement) => {
-                return Err(Unsupported("raw literal expression statement elision"));
-            }
-            (RawClass::Grouped, _) => true,
-            (RawClass::Literal | RawClass::Plain, _) => false,
-        };
-        let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
-        Ok(match (grouped, outer) {
-            (false, false) => ("", "", Eats::Nothing),
-            (true, true) => ("((", "))", Eats::Nothing),
-            _ => ("(", ")", Eats::Nothing),
-        })
-    }
-}
-
 /// `print_exp_statement_of`: only unit tails discard numbers/undefined and
 /// simplify sequences with a trivial side. Naming visits only the surviving
 /// expression; the builder supplies statement parentheses and semicolons.
@@ -316,7 +229,7 @@ pub(super) fn tail_effect(a: &JsArena, e: Expr) -> Option<Expr> {
 
 /// Range loops name their binder, then a synthetic finish binder, then visit
 /// start, finish and body. Only numbers and variable references avoid caching.
-pub(super) fn finish_binding(a: &JsArena, e: Expr) -> bool {
+fn finish_binding(a: &JsArena, e: Expr) -> bool {
     !matches!(
         a.ek(e),
         ExprKind::Number(_) | ExprKind::Var(_) | ExprKind::Qualified(_)
@@ -474,10 +387,3 @@ pub(super) fn rest_declaration(
     }
 }
 
-/// Canonical i64 text is a numeric index; leading zeros, +, -0 and overflow
-/// remain strings (js_ir/printer.rs::print_property_access).
-pub(super) fn numeric_member(name: &str) -> Option<i64> {
-    let digits = name.strip_prefix('-').unwrap_or(name);
-    let canonical = name == "0" || matches!(digits.as_bytes(), [b'1'..=b'9', ..]);
-    canonical.then(|| name.parse::<i64>().ok()).flatten()
-}

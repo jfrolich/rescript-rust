@@ -902,7 +902,7 @@ fn an_else_is_omitted_an_if_or_a_block() {
 }
 
 /// `js_dump.ml:1603`: OCaml prints `[s; return undefined]` as `s` that is not
-/// the last statement. Today's emitter takes `s` for the last, `walk::function_body`.
+/// the last statement.
 #[test]
 fn the_statement_before_a_dropped_return_is_not_the_last() {
     prints("function v9() { if (v5) { v1(); } else { return; } }", |b, _| {

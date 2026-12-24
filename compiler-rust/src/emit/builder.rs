@@ -56,8 +56,8 @@ use super::builder_jsx::{each_part, each_part_mut};
 use super::builder_copy::Scratch;
 use super::builder_program::{Raw, ends_case};
 use super::builder_shape::{self as shape, Omitted, Shape};
-use super::walk::RawContext;
-use super::{literal, walk};
+use super::raw::RawContext;
+use super::literal;
 use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
 use oxc_allocator::{Allocator, CloneIn, GetAllocator, Vec as ArenaVec};
@@ -75,7 +75,7 @@ const LITERAL: u16 =
     flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
 
 /// [`Row::payload`] of a float literal whose text is `0.`: the one float
-/// `0 - x` prints as `-x` for (`walk::negation_form`, OCaml
+/// `0 - x` prints as `-x` for (OCaml
 /// `compiler/core/js_dump.ml`, `Bin (Minus, Number (Float {f = "0."}), e)`).
 /// The text is not in the row otherwise; every other float has payload 0.
 const FLOAT_ZERO_TEXT: u32 = 1;
@@ -111,7 +111,7 @@ pub(super) fn chains(row: Row) -> bool {
 }
 
 /// Whether `row` is the zero that `0 - x` prints as `-x` for: `0` or a float
-/// written `0.` (`walk::negation_form`). O(1).
+/// written `0.`. O(1).
 pub(super) fn is_zero(row: Row) -> bool {
     row.int() == Some(0) || row.kind == Kind::Number && row.aux & num::CLASS == num::FLOAT && row.payload == FLOAT_ZERO_TEXT
 }
@@ -307,11 +307,11 @@ pub(crate) struct Builder<'a> {
     /// ([`Shape`]). 4 bytes an operand omitted.
     pub(super) omitted: Vec<Omitted>,
     /// Constructors of variants print the name of the constructor under
-    /// `[Symbol.for("name")]` (`Build::debug`, the `-bs-g` flag): a fact of
+    /// `[Symbol.for("name")]` (the `-bs-g` flag): a fact of
     /// the unit, set where the builder is made and kept by
     /// [`Builder::clear`].
     pub debug: bool,
-    /// The unit prints JSX as JSX (`Build::jsx_preserve`), set as
+    /// The unit prints JSX as JSX, set as
     /// [`Builder::debug`] is.
     pub preserve: bool,
     /// The raw JavaScript of the unit, by the payload of its row.
@@ -599,14 +599,14 @@ impl<'a> Builder<'a> {
     }
 
     /// `target.name`, or `target[name]` with a numeric or string key when
-    /// the name is no identifier (`Build::member`). O(length of the name):
+    /// the name is no identifier. O(length of the name):
     /// the name is copied into the arena.
     pub(super) fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
-        let (name, dot) = walk::member_form(name);
+        let (name, dot) = literal::member_form(name);
         if dot {
             return self.dot_member(target, name);
         }
-        let key = match walk::numeric_member(name) {
+        let key = match literal::numeric_member(name) {
             Some(index) => {
                 let value = self.numeric(index.unsigned_abs() as f64);
                 if index < 0 { self.negation(value) } else { value }
@@ -1106,8 +1106,7 @@ impl<'a> Builder<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
         let is_array = self.is_array_is_array(&callee);
-        // A call whose only argument is the unit value prints `f()`
-        // (`walk::arguments`).
+        // A call whose only argument is the unit value prints `f()`.
         let unit = count == 1 && {
             let row = self.operands[start].row;
             row.kind == Kind::Undefined && row.aux == 1

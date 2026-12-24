@@ -9,7 +9,7 @@ use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
 use super::super::builder_program::{Arrow, Bound, Case, Raw, fun};
 use super::super::builder_shape::{Key, Scalar};
-use super::super::{Unsupported, walk::RawContext};
+use super::super::{Unsupported, raw::RawContext};
 use crate::js_ir::ForDirection;
 use crate::js_ir::op::{BinOp, Kind as Module};
 use crate::lambda::TagInfo;
