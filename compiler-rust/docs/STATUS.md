@@ -32,7 +32,7 @@ How to read it.
   W4 whole or nearly, W5 in part). The old mechanisms J.2 lists as "gone" are
   still there in 10 of 13 rows.
 - **That decision was reversed after this audit.** CHECKER_REWRITE builds a
-  new checker beside today's (`src/tc`), and it checks no unit yet. Its
+  new checker beside today's (`src/tc`), and it checks 7 units of 1,028 to their end. Its
   state by slice is in section 1.6.
 - **The backend's new structures exist beside the old ones and none is on the
   default path.** The new lowering handles 1,453 of 1,454 units of the three
@@ -214,6 +214,7 @@ Added after the audit; the row is kept by the pull request that changes it.
 | --- | --- | --- | --- | --- |
 | 8.14 | The copy of a scrutinee's type, `instance ~partial:false` (decision 133) | `Checker::instance_partial`, `contains_variant_either` and `duplicate_type` as `correct_levels` (`src/tc/partial.rs`, `relate.rs`), judged on 17,000 generated cases | built beside; its callers are R5b's | none: on `compiler-next` |
 | R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`); records, `Duplicate_label` and warning 30 for labels (R5a-4); variants, `Duplicate_constructor`, warning 30 for constructors and the members of the predefined variants (R5a-5); paths of several components and types of other units (R5a-2b, `src/tc/foreign.rs`); cycles, recursive uses with other arguments and unbound variables refused (R5a-6, `src/tc/decl_checks.rs`); variance and immediacy (R5a-7, `src/tc/decl_properties.rs`); constraints on type parameters (R5a-8, `src/tc/decl_constraints.rs`); whole units read under `both` and `new`: scanned for what is not built, checked to the end when nothing is, the verdict compared (R5a-10, `src/tc/unit.rs`) | done in part, built beside: R5a-9 is not started | - |
+| R5b | Expressions, patterns and structures in the new checker | Nothing. Designed and cut into slices in 10.22, with the constructs of three corpora counted | designed | - |
 
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 
