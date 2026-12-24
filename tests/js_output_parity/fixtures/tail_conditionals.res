@@ -148,3 +148,27 @@ let throwingCases = (n, name) => {
   }
   log(3)
 }
+
+// A short circuit in a returned branch is a conditional too, so OCaml
+// compiles its right side once more.
+let labelsUnderShortCircuit = n =>
+  if n > 5 {
+    log(1)
+    test(n)
+  } else {
+    switch number(n) {
+    | 6 => throw(Ended("six"))
+    | _ =>
+      (test(4) || test(5)) && {
+          for i in 0 to 2 {
+            switch number(i) {
+            | 1 => continue
+            | 2 => break
+            | 3 => log(3)
+            | _ => log(4)
+            }
+          }
+          test(6)
+        }
+    }
+  }

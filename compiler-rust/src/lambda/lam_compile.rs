@@ -2188,9 +2188,19 @@ impl LambdaCompiler {
                 None if first.compiled.finished == OutputFinished::True => Some(first.compiled),
                 None => None,
             }
-        } else if let Some(body) = a.empty_group_body(lam) {
-            // The one binding without a statement: what follows it decides.
-            self.compile_tail_value(a, targets, body)
+        } else if let Node::Let { kind, id, value, body } = a.node(lam) {
+            let id = a.ident(id);
+            match self.try_compile_record_spread(a, &id, value, body) {
+                Some(copy) => Some(copy),
+                None => {
+                    let binding = self.compile_let_binding_output(a, kind, &id, value);
+                    self.compile_tail_value_after(a, targets, binding, body)
+                }
+            }
+        } else if let Node::LetRec { ids, values, body } = a.node(lam) {
+            let bindings = letrec_bindings(a, ids, values);
+            let binding = self.compile_recursive_bindings_output(a, &bindings);
+            self.compile_tail_value_after(a, targets, binding, body)
         } else if is_call_of(a, targets, lam) {
             self.compile_expr(a, lam);
             None
@@ -2203,6 +2213,20 @@ impl LambdaCompiler {
             self.discarded_labels.insert((lam, Discarded::TailValue), labels);
         }
         output
+    }
+
+    /// The value of `body` behind `binding`, which has statements unless it is
+    /// the empty group that `deep_flatten` leaves. Cost: that of
+    /// [`Self::compile_tail_value`].
+    fn compile_tail_value_after(
+        &mut self,
+        a: &mut LamArena,
+        targets: &[Ident],
+        binding: BlockOutput,
+        body: Lam,
+    ) -> Option<Compiled> {
+        let value = self.compile_tail_value(a, targets, body);
+        value.filter(|_| binding.block.is_empty())
     }
 
     /// The labels used up by the assignments OCaml makes of a branch after it

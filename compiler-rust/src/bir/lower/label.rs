@@ -1,6 +1,6 @@
 //! Symbolic label scheduling for discarded conditional probes (§4.5).
 //! Only the retained lowering builds J. This pooled program records control
-//! events and their six continuation costs during that same source traversal.
+//! events and their costs in seven continuations during that same source traversal.
 use super::*;
 use crate::bir::{NodeFlags, StrId};
 
@@ -11,6 +11,21 @@ const E: usize = 2;
 const R: usize = 3;
 const T: usize = 4;
 const D: usize = 5;
+/// The value asked of a branch in a return position (`NeedValue should_return`):
+/// `V`, except that a short circuit is a conditional
+/// (compiler/core/lam_compile.ml:1257-1260 and 1296-1299).
+const W: usize = 6;
+const CLASSES: usize = 7;
+
+/// The continuation in which the branches of a conditional are asked for a
+/// value first. O(1).
+fn probe(c: usize) -> usize {
+    if matches!(c, R | T | W) { W } else { V }
+}
+/// Whether a branch or case in this continuation assigns a result. O(1).
+fn assigns(c: usize) -> bool {
+    matches!(c, V | D | W)
+}
 
 /// Labels wrap around at 31 bits: a discarded pass can use up twice as many
 /// for each level of a conditional. `NONE` is never a sum. O(1).
@@ -117,7 +132,7 @@ pub(super) struct Schedule {
     values: Vec<Edge>,
     edges: Vec<Edge>,
     steps: Vec<Step>,
-    costs: Vec<[Cost; 6]>,
+    costs: Vec<[Cost; CLASSES]>,
     numbers: Vec<Option<u32>>,
     work: Vec<Work>,
     resolved_loops: usize,
@@ -159,19 +174,19 @@ impl Schedule {
         match kind {
             Kind::Forward | Kind::Group if index + 1 == len => requested,
             Kind::Switch if index != 0 => {
-                if requested == V || requested == D {
+                if assigns(requested) {
                     A
                 } else {
                     requested
                 }
             }
             Kind::Try | Kind::Finally if index == 0 => match requested {
-                V | D => A,
+                V | D | W => A,
                 T => R,
                 c => c,
             },
             Kind::Try if index == 1 => {
-                if requested == V || requested == D {
+                if assigns(requested) {
                     A
                 } else {
                     requested
@@ -186,25 +201,25 @@ impl Schedule {
         if requested == A {
             Some(A)
         } else if both_free {
-            Some(V)
+            Some(probe(requested))
         } else if requested == E && edge.free && edge.pure {
             None
         } else {
-            Some(if requested == V || requested == D {
+            Some(if assigns(requested) {
                 A
             } else {
                 requested
             })
         }
     }
-    /// O(arity): compute all six costs while source children complete. The
+    /// O(arity): compute the cost of each class while source children complete. The
     /// number of continuation classes is fixed; no source body is revisited.
     fn complete(&mut self, free: bool) {
         let frame = self.frames.pop().expect("label frame");
         let start = self.edges.len();
         self.edges.extend(self.values.drain(frame.base as usize..));
         let len = self.edges.len() - start;
-        let mut costs = [Cost::EMPTY; 6];
+        let mut costs = [Cost::EMPTY; CLASSES];
         for (c, cost) in costs.iter_mut().enumerate() {
             let mut total = Cost::EMPTY;
             if frame.kind == Kind::Request {
@@ -214,14 +229,14 @@ impl Schedule {
                 total = self.cost(test, V);
                 let branches = &self.edges[start + 1..start + len];
                 let both_free = branches.iter().all(|b| b.free);
-                if frame.kind == Kind::Short && c != R && c != T {
+                if frame.kind == Kind::Short && probe(c) == V {
                     for &b in branches {
                         total = total.then(self.cost(b, V));
                     }
                 } else {
                     if c != A && !both_free {
                         for &b in branches {
-                            total = total.then(self.cost(b, V));
+                            total = total.then(self.cost(b, probe(c)));
                         }
                     }
                     for &b in branches {
@@ -283,7 +298,7 @@ impl Schedule {
     }
 
     /// O(retained events): render only retained paths. Skipped passes use the
-    /// six cached costs; an explicit stack handles 10,000 nested loops.
+    /// cached costs; an explicit stack handles 10,000 nested loops.
     fn number(&mut self, counter: &mut u32, loops: usize) {
         self.numbers.resize(loops, None);
         let Some(root) = self.values.pop() else {
@@ -315,7 +330,7 @@ impl Schedule {
                 self.skip(edge, c, counter);
             } else if matches!(step.kind, Kind::If | Kind::Short) && len > 1 {
                 let both_free = self.edges[start + 1..start + len].iter().all(|e| e.free);
-                if step.kind == Kind::Short && c != R && c != T {
+                if step.kind == Kind::Short && probe(c) == V {
                     for i in (0..len).rev() {
                         work.push(Work::new(self.edges[start + i], V, false));
                     }
@@ -328,7 +343,7 @@ impl Schedule {
                     }
                     if c != A && !both_free {
                         for i in (1..len).rev() {
-                            work.push(Work::new(self.edges[start + i], V, true));
+                            work.push(Work::new(self.edges[start + i], probe(c), true));
                         }
                     }
                     work.push(Work::new(self.edges[start], V, false));

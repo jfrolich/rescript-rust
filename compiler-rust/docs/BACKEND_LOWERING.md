@@ -1728,8 +1728,8 @@ The rule lives in `bir/lower/label.rs`. Only retained lowering builds J:
   statements and jumps, including copied untagged arms, share that handle.
   Group finalization aliases its string-pool entry to the numbered spelling;
   no J traversal or per-user patch list is needed.
-- During the same source traversal, a pooled event program summarizes six
-  continuation classes: **V**, **D**, **A**, **E**, **R**, and named tail-loop
+- During the same source traversal, a pooled event program summarizes seven
+  continuation classes: **V**, **VR**, **D**, **A**, **E**, **R**, and named tail-loop
   **R**. **D** cannot alias **A** (it probes conditional branches), nor **V**
   (only **V** resets counters along a top-level binding spine).
 - Each summary is a pair: internal allocations and the offset of the first
