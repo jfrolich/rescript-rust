@@ -11747,7 +11747,11 @@ another session changes one count of one line, as today
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
 | `PackageType` | `module(S)` in an annotation | R6d |
 | `ExtensionType` | `%ext` in an annotation | R6e |
-| `TypePath` | `M.t` in an annotation (until R5a-2) | R5a-2 |
+| `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
+| `FunctorApplication` | a path of a type that applies a functor | R6d |
+| `ForeignConstraint` | a type of another unit with a parameter that is no variable, or two that are one | R5a-8 |
+| `MissingType` | a type of another unit whose manifest names a type that is not there | R5a-2b |
+| `ModulePath` | a published alias with more components waiting than `module_shape` keeps | R5a-2b |
 | `AliasType` | `t as 'a` in an annotation (until R5a-2) | R5a-2 |
 | `RecordAttribute` | `@as` on a field, an optional field `x?: int`, `@deriving`, `@genType` and any attribute on a declaration the checker or the backend reads | R6e |
 | `TypeAttribute` | any attribute on an annotation node, a declaration's type parameter included (`transl_type_param` opens a warning scope for it, typetexp.ml:266-270), or on an arrow's parameter (`@as`, `@warning`, `@this`, `@uncurry`): the warning scope of `Builtin_attributes.warning_scope` and what the frontend left for the checker | R5b for the warning scope; R6e for the rest |
@@ -13344,3 +13348,53 @@ scope over the types built here. GADT constructors, and a pattern on
 `Unknown`: R6c.
 Runtime attributes, spreads and inline records: R6e. The checks of a
 generalized group: R5a-6 to R5a-8.
+
+### 10.18 R5a-2b: types of other units (in progress)
+
+`tc/foreign.rs`, `Annot::find_type` and `Scopes::{type_path,
+published_type}`. One decision is open and stops the slice.
+
+- **43. Identity and rows.** The identity of a type of another unit is
+  (unit, `type_declarations` row). `ForeignTypes::slots` has its type index,
+  or `NONE`, after two loads. The row is translated into this unit's pools
+  when first named, with the rows its manifest needs, so that an expansion
+  reads no segment, looks no name up and cannot meet something it would have
+  to decline. The sizes the alternative (rows kept foreign) was to be
+  compared on are NOT measured yet.
+- **47. Members.** Never read here. `ForeignType` keeps the declaration, from
+  which R5a-9 and R5b read them.
+
+**Open: a path through a module alias.** The task of this slice gives a type
+reached through a module alias the type index of its declaration. OCaml does
+not: a path is kept as written, and when it has no expansion of its own it
+expands to a new node of the normalized path (`expand_abbrev_gen`,
+compiler/ml/ctype.ml:1208-1213). Today's checker does the same, and the
+kernel has a row for it (`expand::ALIAS`, 8.2). With one index the printed
+type differs from OCaml's, on units named as in `r5a2b_tests::LIBRARY`:
+
+    type t0 = (Mid.B.loop<Top.t> as 'x, Mid.B.loop<Top.M.t> as 'x)
+    OCaml, today   (Mid.B.loop<Top.t>, Mid.B.loop<Top.M.t>)
+    one index      (Base.loop<Mid.t>, Base.loop<Mid.t>)
+
+Even with every path rewritten to its declaration's, the arguments differ.
+Of 2,600 generated units (`Stage::Shapes`):
+
+| units | agree | only shared nodes differ | the written type differs | the verdict differs |
+|---|---|---|---|---|
+| without a path through an alias | 2,600 (1,529 accepted, 1,071 refused) | 0 | 0 | 0 |
+| with such paths | 2,227 | 207 | 166 | 0 |
+
+`r5a2b_tests::units_over_the_library_agree` fails for this reason and stays
+as it is until the decision. The two ways out:
+
+1. One row for the declaration, and an `ALIAS` row for each spelling that
+   goes through a module alias. It follows OCaml and uses what the kernel
+   has. It needs a table that finds the row of a spelling without comparing
+   names, and "one type index" becomes "one declaration row".
+2. One index, and the contract says that this difference is accepted. Then
+   the oracle has to compare less.
+
+**Not built or not measured:** the measurements of decision 43, the real
+sources, the step tests, the reset test over other units, the wrong bodies,
+the tests of each error's kind and of the deprecation at the use, and the
+generated units put to the OCaml compiler.

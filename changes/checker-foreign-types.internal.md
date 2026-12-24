@@ -1,0 +1,1 @@
+- Enter types of other units in the new Rust checker's type declarations (in progress).

@@ -1040,7 +1040,7 @@ impl Scopes {
             #[cfg(test)]
             super::steps::tick();
             let item = segment.items[index as usize];
-            let name = names.intern(segment_string(segment, item.name));
+            let name = names.intern(segment.text(item.name));
             // `ExportKind`'s discriminants are `Namespace`'s.
             imported_members.push(Member {
                 key: name.0 << 3 | item.kind as u32,
@@ -1068,12 +1068,6 @@ impl Scopes {
         let segment = &*self.units[(member.origin & UNIT_MASK) as usize].segment;
         (segment, &segment.items[member.target as usize])
     }
-}
-
-/// O(len), no allocation: the text of string `index` of a segment's string
-/// pool. Names are written from Rust strings, so the bytes are UTF-8.
-fn segment_string(segment: &Segment, index: u32) -> &str {
-    std::str::from_utf8(segment_bytes(segment, index)).expect("a segment string is UTF-8")
 }
 
 /// O(attributes of the item's declaration), no step, no allocation:

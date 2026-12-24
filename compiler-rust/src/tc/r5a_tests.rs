@@ -12,6 +12,7 @@
 //! do: the predefined types through `Decls::predefine`, and the two
 //! abstract types of [`PRELUDE`] as rows and binders.
 
+use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::expand::{LOCAL, PLAIN_PARAMS, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
@@ -91,10 +92,9 @@ const REJECTED: [&str; 5] = [
 ];
 
 /// Annotations R5a-1 declines, with the variant (CHECKER_REWRITE 10.5).
-const DECLINED: [(&str, Declined); 5] = [
+const DECLINED: [(&str, Declined); 4] = [
     ("{\"x\": int}", Declined::ObjectType),
     ("[#a | #b]", Declined::PolyVariantType),
-    ("M.t", Declined::TypePath),
     ("module(S)", Declined::PackageType),
     ("(@as(\"x\") int) => int", Declined::TypeAttribute),
 ];
@@ -151,6 +151,7 @@ struct World {
     scopes: Scopes,
     decls: Decls,
     st: AnnotState,
+    units: Published,
 }
 
 fn world() -> World {
@@ -158,7 +159,7 @@ fn world() -> World {
         c: Checker::new(Graph::default(), TypeTable::default()),
         scopes: Scopes::new(),
         decls: Decls::default(),
-        st: AnnotState::default(),
+        st: AnnotState::default(), units: Published::default(),
     };
     w.scopes.enter();
     w.decls.predefine(&mut w.c, &mut w.scopes, &mut w.st);
@@ -202,6 +203,7 @@ fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Polic
         scopes: &mut w.scopes,
         arena,
         st: &mut w.st,
+        units: &mut w.units,
     }
     .transl_type(root, policy)
 }

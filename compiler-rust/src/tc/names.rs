@@ -25,7 +25,9 @@ use super::scope::{
     NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
     ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
 };
-use super::segment::{FUNCTOR_SCOPE, ModuleTypeRow, PathRow, Segment, SignatureKind};
+use super::segment::{
+    ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
+};
 
 /// What a module is, for a path that goes through it: 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,19 +63,56 @@ pub enum PathErrorKind {
     UnboundModule,
     /// A component before the last is a functor.
     Functor,
-    /// A component is a module whose members R4 cannot list: a functor
-    /// application in a published path, a module type that is not a
-    /// signature or a name of one. The unit is declined by the slice that
-    /// owns module types (R6d).
+    /// A module component is an alias of a module that is not there: its
+    /// unit has no interface, or no longer has the member
+    /// (`Cannot_scrape_alias`, compiler/ml/typetexp.ml:82-83: `scrape_alias`
+    /// leaves the alias, compiler/ml/env.ml:1492-1497).
+    MissingAlias,
+    /// A module component is a module of a recursive group whose module
+    /// types are being approximated ([`RECURSIVE_MODULE`]; `Env.Recmodule`,
+    /// compiler/ml/env.ml:1120-1123;
+    /// `Illegal_reference_to_recursive_module`).
+    RecursiveModule,
+    /// A component is a module whose members are those of a module type: a
+    /// module of a named module type or a functor's parameter for
+    /// [`Scopes::type_path`], a module type without a signature for every
+    /// lookup. The unit is declined by the slice that owns module types
+    /// (R6d).
+    Abstract,
+    /// A published path applies a functor. (R6d)
+    Application,
+    /// An alias of a dependency with more than [`PENDING`] components
+    /// waiting, or a published row that names no module. The unit is
+    /// declined.
     Unsupported,
+}
+
+/// The payload of a [`BinderKind::Module`] binder whose module type is not
+/// known yet: a module of a recursive group while the module types of the
+/// group are approximated (`#recmod#`, compiler/ml/typemod.ml). A path
+/// through it is [`PathErrorKind::RecursiveModule`]. [`NONE`] is a functor.
+pub const RECURSIVE_MODULE: u32 = NONE - 1;
+
+/// What a published path of a type names: 12 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeTarget {
+    /// A predefined type, by name.
+    Predefined(Name),
+    /// `type_declarations` row `declaration` of the worker's unit `unit`.
+    Declared { unit: u32, declaration: u32 },
 }
 
 /// The answer for a module R4 cannot list, about component 0: the caller
 /// that knows the component rewrites it.
-const UNSUPPORTED: PathError = PathError {
-    kind: PathErrorKind::Unsupported,
-    component: 0,
-};
+const UNSUPPORTED: PathError = module_error(PathErrorKind::Unsupported);
+
+/// The same for any kind. O(1).
+const fn module_error(kind: PathErrorKind) -> PathError {
+    PathError { kind, component: 0 }
+}
+
+/// The answer for a published path whose target is not there.
+const MISSING: PathError = module_error(PathErrorKind::MissingAlias);
 
 /// How many components of dependencies' paths [`Scopes::module_shape`]
 /// keeps waiting at once: one a `Dot` of an alias or module type name it
@@ -116,16 +155,6 @@ enum At {
     },
 }
 
-/// O(1), no allocation: the text of string `index` of a segment's string
-/// pool. Names are written from Rust strings, so the bytes are UTF-8.
-fn segment_text(segment: &Segment, index: u32) -> &str {
-    let range = segment.signature.strings[index as usize];
-    std::str::from_utf8(
-        &segment.signature.bytes[range.start as usize..(range.start + range.len) as usize],
-    )
-    .expect("a segment string is UTF-8")
-}
-
 /// O(1): the error `kind` about component `component` (a path longer
 /// than `u16::MAX` reports its last representable component).
 fn path_error(kind: PathErrorKind, component: usize) -> PathError {
@@ -161,7 +190,10 @@ impl Scopes {
     ///   resolves the module type the same way and gives `Abstract` of its
     ///   signature; `Functor` gives `Functor`.
     ///
-    /// Anything else is `PathErrorKind::Unsupported` with component 0.
+    /// An alias whose target is not there is [`PathErrorKind::MissingAlias`],
+    /// a module of a recursive group that has no module type yet
+    /// [`PathErrorKind::RecursiveModule`]; the other errors are
+    /// [`PathErrorKind`]'s. All have component 0.
     /// `Env.find_module_descr` and `normalize_path`,
     /// compiler/ml/env.ml:732-760, 854-880.
     pub fn module_shape(
@@ -169,12 +201,21 @@ impl Scopes {
         module: Resolved,
         source: &mut dyn UnitSource,
     ) -> Result<ModuleShape, PathError> {
+        self.follow(At::Resolved(module), source)
+    }
+
+    /// [`Scopes::module_shape`] from any place a path can be at, with its
+    /// cost.
+    fn follow(
+        &mut self,
+        mut at: At,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleShape, PathError> {
         // The components of the dependencies' paths still to be read, the
         // innermost path's root-most component on top: an alias `A.B.C`
         // pushes `C` then `B` and continues with `A`.
         let mut pending = [Pending { unit: 0, name: 0 }; PENDING];
         let mut depth = 0;
-        let mut at = At::Resolved(module);
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
@@ -184,6 +225,9 @@ impl Scopes {
                             // A functor's binder has no table (`Functor_comps`,
                             // compiler/ml/env.ml:966).
                             BinderKind::Module if payload == NONE => ModuleShape::Functor,
+                            BinderKind::Module if payload == RECURSIVE_MODULE => {
+                                return Err(module_error(PathErrorKind::RecursiveModule));
+                            }
                             BinderKind::Module => ModuleShape::Structure(TableId(payload)),
                             BinderKind::FunctorParameter => ModuleShape::Abstract(TableId(payload)),
                             // `module N = M`: the alias is followed when its
@@ -223,7 +267,7 @@ impl Scopes {
                     let declared = pools.modules[row as usize].module_type;
                     if declared == NONE {
                         // An abstract module type has no members.
-                        return Err(UNSUPPORTED);
+                        return Err(module_error(PathErrorKind::Abstract));
                     }
                     match pools.module_types[declared as usize] {
                         ModuleTypeRow::Signature(signature) => {
@@ -286,9 +330,12 @@ impl Scopes {
     /// `IdentRow::scope` is an item index names that item of the same
     /// unit: its declaration, no name lookup. A persistent identifier
     /// (scope `NONE`, stamp 0) names a unit: one intern of its name and one
-    /// [`Scopes::unit_by_name`]. `module_type` says that the path's last
-    /// component names a module type. A functor application, a functor's
-    /// parameter, the unit itself, an unknown unit, a kind that does not
+    /// [`Scopes::unit_by_name`]; the unit's own name (`UNIT_SCOPE`) is the
+    /// unit. `module_type` says that the path's last
+    /// component names a module type. A functor application is
+    /// [`PathErrorKind::Application`], a functor's parameter
+    /// [`PathErrorKind::Abstract`], an unknown unit
+    /// [`PathErrorKind::MissingAlias`]; a kind that does not
     /// match and more than [`PENDING`] components waiting are
     /// [`PathErrorKind::Unsupported`].
     fn path_root(
@@ -317,7 +364,7 @@ impl Scopes {
                     row = parent;
                     module_type = false;
                 }
-                PathRow::Apply { .. } => return Err(UNSUPPORTED),
+                PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
             }
         };
         if ident.scope < FUNCTOR_SCOPE {
@@ -336,14 +383,20 @@ impl Scopes {
                 module_type,
             });
         }
+        if ident.scope == UNIT_SCOPE && !module_type {
+            return Ok(At::Resolved(Resolved::unit(unit)));
+        }
+        if ident.scope < UNIT_SCOPE {
+            return Err(module_error(PathErrorKind::Abstract));
+        }
         if ident.scope != NONE || ident.stamp != 0 || module_type {
             return Err(UNSUPPORTED);
         }
         let Scopes { names, units, .. } = self;
-        let name = names.intern(segment_text(&units[unit as usize].segment, ident.name));
+        let name = names.intern(units[unit as usize].segment.text(ident.name));
         match self.unit_by_name(name, source) {
             Some(unit) => Ok(At::Resolved(Resolved::unit(unit))),
-            None => Err(UNSUPPORTED),
+            None => Err(MISSING),
         }
     }
 
@@ -351,22 +404,25 @@ impl Scopes {
     /// allocation: the member `component` names in the module whose shape
     /// is `shape`. A name the worker never interned is in no table it
     /// imported. A functor, or a name the table does not have, is
-    /// [`PathErrorKind::Unsupported`]: a published path names a member.
+    /// [`PathErrorKind::MissingAlias`]: a published path names a member of
+    /// the interface its unit was compiled against, and that interface has
+    /// changed since (`scrape_alias`'s `Not_found`,
+    /// compiler/ml/env.ml:1492-1497).
     fn read_component(&self, shape: ModuleShape, component: Pending) -> Result<At, PathError> {
         let table = match shape {
             ModuleShape::Structure(table) | ModuleShape::Abstract(table) => table,
-            ModuleShape::Functor => return Err(UNSUPPORTED),
+            ModuleShape::Functor => return Err(MISSING),
         };
         let module_type = component.unit & PENDING_MODULE_TYPE != 0;
         let unit = component.unit & !PENDING_MODULE_TYPE;
-        let text = segment_text(&self.units[unit as usize].segment, component.name);
-        let name = self.names.find(text).ok_or(UNSUPPORTED)?;
+        let text = self.units[unit as usize].segment.text(component.name);
+        let name = self.names.find(text).ok_or(MISSING)?;
         let ns = if module_type {
             Namespace::ModuleType
         } else {
             Namespace::Module
         };
-        let row = self.search(table, Key::new(name, ns)).ok_or(UNSUPPORTED)?;
+        let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
         let item = self.row_item(table, row);
         if !module_type {
             return Ok(At::Resolved(item));
@@ -408,6 +464,40 @@ impl Scopes {
         modules: &mut Vec<Found>,
         source: &mut dyn UnitSource,
     ) -> Result<Found, PathError> {
+        let (found, _) = self.walk_path(ns, path, modules, source)?;
+        Ok(found)
+    }
+
+    /// [`Scopes::lookup_path`] of a type, for a caller that needs the
+    /// type's identity: a path that goes through a module of a named module
+    /// type or a functor's parameter ([`ModuleShape::Abstract`]) is
+    /// [`PathErrorKind::Abstract`] at the first such component when the type
+    /// exists, because the row found is the module type's item, which every
+    /// module of that type shares (`module M: S` and `module N: S` have two
+    /// types `t`). The other errors come first, as in OCaml. The cost is
+    /// `lookup_path`'s. (R5a-2b)
+    pub fn type_path(
+        &mut self,
+        path: &[Name],
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<Found, PathError> {
+        match self.walk_path(Namespace::Type, path, modules, source)? {
+            (found, NONE) => Ok(found),
+            (_, component) => Err(path_error(PathErrorKind::Abstract, component as usize)),
+        }
+    }
+
+    /// The walk of [`Scopes::lookup_path`], with its cost: the item, and the
+    /// first component whose module is a [`ModuleShape::Abstract`], or
+    /// [`NONE`].
+    fn walk_path(
+        &mut self,
+        ns: Namespace,
+        path: &[Name],
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<(Found, u32), PathError> {
         modules.clear();
         let (&first, rest) = path.split_first().expect("a path has a component");
         #[cfg(test)]
@@ -431,13 +521,20 @@ impl Scopes {
             None => return Err(path_error(PathErrorKind::Unbound, 0)),
         };
         let layer = current.layer;
+        let mut first_abstract = NONE;
         for (index, &name) in rest.iter().enumerate() {
             #[cfg(test)]
             super::steps::tick();
             modules.push(current);
             // `index` is the component of the module the name is read from.
             let table = match self.module_shape(current.item, source) {
-                Ok(ModuleShape::Structure(table) | ModuleShape::Abstract(table)) => table,
+                Ok(ModuleShape::Structure(table)) => table,
+                Ok(ModuleShape::Abstract(table)) => {
+                    if first_abstract == NONE {
+                        first_abstract = index as u32;
+                    }
+                    table
+                }
                 Ok(ModuleShape::Functor) => {
                     return Err(path_error(PathErrorKind::Functor, index));
                 }
@@ -459,10 +556,84 @@ impl Scopes {
                 None => return Err(path_error(PathErrorKind::Unbound, index + 1)),
             };
         }
-        Ok(Found {
+        let found = Found {
             item: current.item,
             layer,
-        })
+        };
+        Ok((found, first_abstract))
+    }
+
+    /// What `paths` row `path` of `unit`'s segment names as a type: the
+    /// type a constructor node of a published template is of. An identifier
+    /// bound by a type item of the unit is that item's declaration, one
+    /// without a binder a predefined type; a member of a module is found as
+    /// [`Scopes::type_path`] finds it, so a path through an alias, the
+    /// unit's own name or another unit ends at the declaration itself. The
+    /// units read on the way are logged. [`PathErrorKind::Abstract`] and
+    /// [`PathErrorKind::Application`] as there; a member that is not there
+    /// is [`PathErrorKind::MissingAlias`].
+    ///
+    /// Cost: 1 step, [`Scopes::module_shape`]'s for the module, one search,
+    /// and one probe of the name table a component: no index joins a
+    /// segment's strings and a worker's names (CHECKER_REWRITE 10.2,
+    /// decision 9). Never called by an expansion. (R5a-2b)
+    pub fn published_type(
+        &mut self,
+        unit: u32,
+        path: u32,
+        source: &mut dyn UnitSource,
+    ) -> Result<TypeTarget, PathError> {
+        #[cfg(test)]
+        super::steps::tick();
+        let segment = &self.units[unit as usize].segment;
+        let pools = &segment.signature;
+        let (parent, name) = match pools.paths[path as usize] {
+            PathRow::Ident(ident) => {
+                let ident = pools.identifiers[ident as usize];
+                if ident.scope == NONE {
+                    let name = self.names.find(segment.text(ident.name));
+                    return name.map(TypeTarget::Predefined).ok_or(MISSING);
+                }
+                let item = pools.ordered_items.get(ident.scope as usize);
+                return match item {
+                    Some(item) if item.kind == SignatureKind::Type => Ok(TypeTarget::Declared {
+                        unit,
+                        declaration: item.declaration,
+                    }),
+                    _ => Err(UNSUPPORTED),
+                };
+            }
+            PathRow::Dot { parent, name, .. } => (parent, name),
+            PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
+        };
+        let module = At::Path {
+            unit,
+            path: parent,
+            module_type: false,
+        };
+        let table = match self.follow(module, source)? {
+            ModuleShape::Structure(table) => table,
+            ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
+            ModuleShape::Functor => return Err(MISSING),
+        };
+        let text = self.units[unit as usize].segment.text(name);
+        let name = self.names.find(text).ok_or(MISSING)?;
+        let row = self.search(table, Key::new(name, Namespace::Type)).ok_or(MISSING)?;
+        match self.row_item(table, row).kind() {
+            ResolvedKind::Import(row) => Ok(self.imported_type(row)),
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    /// O(1), three loads: the declaration an imported member of the type
+    /// namespace names. (R5a-2b)
+    pub fn imported_type(&self, row: u32) -> TypeTarget {
+        let (_, item) = self.item(row);
+        debug_assert_eq!(item.kind, ExportKind::Type);
+        TypeTarget::Declared {
+            unit: self.imported_members[row as usize].origin & UNIT_MASK,
+            declaration: item.payload,
+        }
     }
 
     /// Every member of `key` in a module's table, in candidate order,
@@ -892,6 +1063,7 @@ impl Scopes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::segment::Segment;
     use super::*;
 
     #[test]

@@ -17,12 +17,13 @@ use super::decl::{
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::Scopes;
-use super::segment::{EXTENDED, ExtraDescriptor};
+use super::scope::{Scopes, UnitSource};
+use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::{Declined, Stop};
-use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use super::r4_tests::segment_of;
 use crate::cmi::portable_types::internalize_pers_struct;
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -51,6 +52,8 @@ pub(crate) enum T {
     X(u8),
     /// A name written as it stands: the faults of [`generate_fault`].
     Raw(&'static str),
+    /// A type of another unit by the path written, with its arguments.
+    Named(&'static str, Vec<T>),
     /// Parameter `i` of the declaration it stands in.
     Var(u8),
     /// Declaration `i` of the unit, with its arguments.
@@ -139,10 +142,10 @@ pub(crate) enum Starts {
 pub(crate) struct Group(pub Vec<Decl>);
 
 /// A linear congruential generator: the cases of a seed never change.
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) % n
     }
@@ -665,7 +668,7 @@ fn drop_aliases(ty: &mut T) {
 }
 
 /// The types directly below a type.
-fn parts(ty: &mut T) -> Vec<&mut T> {
+pub(crate) fn parts(ty: &mut T) -> Vec<&mut T> {
     match ty {
         T::Int | T::Str | T::Bool | T::Unit | T::Var(_) | T::X(_) | T::Raw(_) | T::Univ(_) => {
             Vec::new()
@@ -678,7 +681,7 @@ fn parts(ty: &mut T) -> Vec<&mut T> {
         T::Array(inner) | T::Option(inner) | T::List(inner) => vec![inner],
         T::As(inner, _) | T::AsParam(inner, _) => vec![inner],
         T::Result(left, right) | T::Arrow(left, right) => vec![left, right],
-        T::Tuple(types) | T::Ref(_, types) => types.iter_mut().collect(),
+        T::Tuple(types) | T::Ref(_, types) | T::Named(_, types) => types.iter_mut().collect(),
     }
 }
 
@@ -722,8 +725,18 @@ fn print_type(out: &mut String, ty: &T, parenthesize: bool) {
         T::Var(index) => {
             let _ = write!(out, "'p{index}");
         }
-        T::Ref(target, args) => {
-            let _ = write!(out, "t{target}");
+        T::Ref(..) | T::Named(..) => {
+            let args = match ty {
+                T::Ref(target, args) => {
+                    let _ = write!(out, "t{target}");
+                    args
+                }
+                T::Named(path, args) => {
+                    out.push_str(path);
+                    args
+                }
+                _ => unreachable!("one of the two"),
+            };
             if !args.is_empty() {
                 out.push('<');
                 for (at, arg) in args.iter().enumerate() {
@@ -875,16 +888,24 @@ pub(crate) enum Verdict {
     Declined(Declined),
 }
 
-/// Today's checker on a source text.
+/// Today's checker on a source text that names no other unit.
 pub(crate) fn old_judge(text: &str) -> Verdict {
-    let options = CompilerOptions {
+    old_judge_in(&ModuleRegistry::new(), text)
+}
+
+fn old_options() -> CompilerOptions {
+    CompilerOptions {
         check_only: true,
         nopervasives: true,
         warning_specs: vec!["-a".to_string()],
         ..Default::default()
-    };
-    let registry = ModuleRegistry::new();
-    match compile_source_in_process(text, "Case.res", "Case", &options, &registry, false, None) {
+    }
+}
+
+/// Today's checker on a source text that can name the units of `registry`.
+pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
+    let options = old_options();
+    match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(_) => Verdict::Rejected,
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
@@ -914,7 +935,7 @@ fn replace_refs(ty: &mut T, removed: usize) {
         .for_each(|part| replace_refs(part, removed));
 }
 
-fn types_of(body: &mut Body) -> Vec<&mut T> {
+pub(crate) fn types_of(body: &mut Body) -> Vec<&mut T> {
     match body {
         Body::Abstract => Vec::new(),
         Body::Abbreviation(ty) => vec![ty],
@@ -1027,7 +1048,7 @@ pub(crate) fn shrink(group: &Group, differs: &dyn Fn(&Group) -> bool) -> Group {
 }
 
 /// The arguments put for the parameters of an abbreviation's body.
-fn substitute(ty: &mut T, args: &[T]) {
+pub(crate) fn substitute(ty: &mut T, args: &[T]) {
     if let T::Var(index) = ty {
         *ty = args[*index as usize].clone();
         return;
@@ -1137,7 +1158,9 @@ pub(crate) fn cyclic(group: &Group) -> bool {
                 }
             }
             T::Array(element) => reaches(group, element, target, seen),
-            T::Tuple(elements) => elements.iter().any(|e| reaches(group, e, target, seen)),
+            T::Tuple(elements) | T::Named(_, elements) => {
+                elements.iter().any(|e| reaches(group, e, target, seen))
+            }
             T::Arrow(param, result) => {
                 reaches(group, param, target, seen) || reaches(group, result, target, seen)
             }
@@ -1341,6 +1364,18 @@ pub(crate) fn first_difference(
     stage: Stage,
     judge: &dyn Fn(&str) -> Verdict,
 ) -> Result<Tally, Box<Difference>> {
+    first_difference_from(seeds, make, refusals, stage, &old_judge, judge)
+}
+
+/// [`first_difference`] with today's checker as `old_judge` drives it.
+pub(crate) fn first_difference_from(
+    seeds: std::ops::Range<u64>,
+    make: &dyn Fn(u64) -> Group,
+    refusals: Refusals,
+    stage: Stage,
+    old_judge: &dyn Fn(&str) -> Verdict,
+    judge: &dyn Fn(&str) -> Verdict,
+) -> Result<Tally, Box<Difference>> {
     let judged = |group: &Group| {
         let text = source(group);
         let new = judge(&text);
@@ -1390,6 +1425,70 @@ pub(crate) struct NewSide {
     pub scopes: Scopes,
     pub decls: Decls,
     pub st: AnnotState,
+    /// The units its units can name.
+    pub units: Published,
+}
+
+/// Units today's checker compiled, for both sides: its registry of them, and
+/// their segments.
+pub(crate) struct Library {
+    pub registry: ModuleRegistry,
+    pub segments: Vec<(String, Arc<Segment>)>,
+}
+
+impl Library {
+    /// Compile `units`, name and source, in order: each can name those
+    /// before it.
+    pub fn new(units: &[(&str, &str)]) -> Library {
+        let mut library = Library {
+            registry: ModuleRegistry::new(),
+            segments: Vec::new(),
+        };
+        for &(name, text) in units {
+            let file = format!("{name}.res");
+            let compiled = compile_source_in_process(
+                text,
+                &file,
+                name,
+                &old_options(),
+                &library.registry,
+                false,
+                None,
+            );
+            let compiled = compiled.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let unit = compiled.pers_struct.expect("a published unit");
+            library.segments.push((name.to_string(), segment_of(name, &unit)));
+            library.registry.register_module_arc(
+                name,
+                unit,
+                InMemoryModuleInfo::new(file.into(), true, Default::default(), false),
+            );
+        }
+        library
+    }
+
+    /// A worker of the new checker whose units can name these.
+    pub fn worker(&self) -> NewSide {
+        let mut side = NewSide::new();
+        side.units.list = self.segments.clone();
+        side
+    }
+}
+
+/// A [`UnitSource`] over a list of published units.
+#[derive(Default)]
+pub(crate) struct Published {
+    pub list: Vec<(String, Arc<Segment>)>,
+    /// How often a unit was asked for.
+    pub asked: u32,
+}
+
+impl UnitSource for Published {
+    fn segment(&mut self, name: &str) -> Option<Arc<Segment>> {
+        self.asked += 1;
+        let found = self.list.iter().find(|(unit, _)| unit == name);
+        found.map(|(_, segment)| segment.clone())
+    }
 }
 
 impl NewSide {
@@ -1400,6 +1499,7 @@ impl NewSide {
             scopes: Scopes::new(),
             decls: Decls::default(),
             st: AnnotState::default(),
+            units: Published::default(),
         };
         side.scopes.enter();
         side.decls
@@ -1449,12 +1549,14 @@ impl NewSide {
             scopes,
             decls,
             st,
+            units,
         } = self;
         let mut annot = Annot {
             c,
             scopes,
             arena,
             st,
+            units,
         };
         decls.check_group(&mut annot, recursive, group)?;
         Ok(recursive)
@@ -1710,7 +1812,16 @@ impl NewSide {
             CONSTR => {
                 match PREDEFINED.get(node.a as usize) {
                     Some(declared) => out.push_str(declared.name),
-                    None => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                    None => match self.st.foreign.rows.iter().find(|row| row.type_index == node.a) {
+                        Some(row) => {
+                            let unit = &self.scopes.units[row.unit as usize];
+                            out.push_str(self.scopes.names.text(unit.name));
+                            write_declared(out, &unit.segment, row.declaration);
+                        }
+                        None => {
+                            out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name));
+                        }
+                    },
                 }
                 if node.arity() == 0 {
                     ("", "", node.b + 1)
@@ -1759,6 +1870,39 @@ impl NewSide {
         }
         out.push_str(close);
         out.push(')');
+    }
+}
+
+/// `.` and the path of a declaration in its published unit, found through the export tables: the module that declares it.
+fn write_declared(out: &mut String, segment: &Segment, declaration: u32) {
+    fn find(segment: &Segment, table: u32, declaration: u32, path: &mut Vec<u32>) -> bool {
+        let range = segment.children[table as usize];
+        let items = &segment.items[range.start as usize..(range.start + range.len) as usize];
+        items.iter().any(|item| {
+            path.push(item.name);
+            let found = match item.kind {
+                ExportKind::Type => item.payload == declaration,
+                ExportKind::Module => {
+                    let pools = &segment.signature;
+                    let module_type = pools.modules[item.payload as usize].module_type;
+                    match pools.module_types[module_type as usize] {
+                        ModuleTypeRow::Signature(child) => find(segment, child, declaration, path),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if !found {
+                path.pop();
+            }
+            found
+        })
+    }
+    let mut path = Vec::new();
+    assert!(find(segment, 0, declaration, &mut path), "an exported type");
+    for name in path {
+        out.push('.');
+        out.push_str(segment.text(name));
     }
 }
 

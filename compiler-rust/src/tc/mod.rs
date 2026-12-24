@@ -32,7 +32,20 @@ pub(crate) enum Declined {
     PolyType,
     PackageType,
     ExtensionType,
-    TypePath,
+    /// A path of a type goes through a module of a named module type or a
+    /// functor's parameter: the declaration found is the module type's, not
+    /// the module's own. (R6d)
+    AbstractModule,
+    /// A path of a type applies a functor. (R6d)
+    FunctorApplication,
+    /// A type of another unit has a parameter that is no variable, or two
+    /// that are one. (R5a-8)
+    ForeignConstraint,
+    /// The manifest of a type of another unit names a type that is not there.
+    MissingType,
+    /// A published alias has more components waiting than
+    /// `names::Scopes::module_shape` keeps.
+    ModulePath,
     AliasType,
     RecordAttribute,
     TypeAttribute,
@@ -104,6 +117,8 @@ pub mod scope;
 pub(crate) mod decl;
 #[allow(dead_code)]
 pub(crate) mod walk;
+#[allow(dead_code)]
+pub(crate) mod foreign;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -136,3 +151,5 @@ mod r5a3_tests;
 mod r5a4_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a5_tests;
+#[cfg(test)]
+mod r5a2b_tests;
