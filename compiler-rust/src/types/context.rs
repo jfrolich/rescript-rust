@@ -6545,7 +6545,9 @@ mod tests {
         let b = TypeContext::new(Arc::new(IdGenerator::with_start_stamp(10)));
         assert!(matches!(*b.borrow_desc(var), TypeDesc::Tvar(None)));
         assert_eq!(b.get_level(var), GENERIC_LEVEL);
+        let world = a.world().clone();
         std::thread::spawn(move || {
+            world.enter();
             let c = TypeContext::new(Arc::new(IdGenerator::with_start_stamp(10)));
             assert!(matches!(*c.borrow_desc(var), TypeDesc::Tvar(None)));
             assert!(matches!(*c.borrow_desc(nil), TypeDesc::Tnil));
