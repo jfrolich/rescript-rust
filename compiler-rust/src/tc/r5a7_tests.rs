@@ -437,6 +437,36 @@ fn an_attribute_that_is_not_kept_declines() {
     }
 }
 
+/// A parameter can hold a variable that is no parameter without a written
+/// constraint: the use of `b` leaves a new one (step 10), below a parameter it
+/// is not unbound, and OCaml checks what it is used with in the parameters
+/// (typedecl.ml:1187-1234). It refuses the second program ("a type variable
+/// cannot be deduced from the type parameters") and accepts the others.
+/// R5a-8 has that check.
+#[test]
+fn a_variable_that_is_no_parameter_declines() {
+    let mut side = NewSide::new();
+    let b = "and b<'r, 't> = g<(list<'t> as 'r)>";
+    let a = "(list<b<list<string>, string>> as 'p, list<int> as 'p)";
+    for text in [
+        format!("type g<'z> = int\ntype rec a<'p> = {{x: {a}}} {b}"),
+        format!("type g<'z> = int\ntype rec a<-'p> = {{x: {a}}} {b}"),
+        format!("type g<'z> = int\ntype rec a<+'p> = {{x: {a}}} {b}"),
+        "type rec a<'p, 's> = {x: (array<b<'s, int>> as 'p, array<list<'s>> as 'p)} and b<'q, 'r> = list<'q>".to_string(),
+    ] {
+        assert_eq!(
+            side.judge(&text),
+            Verdict::Declined(Declined::Constraint),
+            "{text}"
+        );
+    }
+    // One that is a parameter does not matter.
+    assert!(matches!(
+        side.judge("type t<'a, 'b> = {x: (list<'b> as 'a)}"),
+        Verdict::Accepted(_)
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Cost.
 // ---------------------------------------------------------------------------

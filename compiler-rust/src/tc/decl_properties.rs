@@ -6,7 +6,6 @@
 //! declaration has a row, a change goes only where it is read, and each of
 //! the seven bits of a row or a parameter is set once.
 
-use super::Stop;
 use super::decl::{
     ABSTRACT, DeclRow, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
@@ -14,6 +13,7 @@ use super::expand::{IMMEDIATE_TYPE, MAY_NEG, MAY_POS};
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::Checker;
+use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{Attribute, Payload, TypeDeclaration, Variance};
 
@@ -305,9 +305,11 @@ impl Decls {
     /// called at 1662-1672): the variance of every parameter goes to
     /// `TypeTable::occurs` and `TypeTable::injective_bits`, the immediacy to
     /// the rows. `Stop::Error` for `Bad_immediate_attribute`, and for
-    /// `Bad_variance` of a parameter that is a variable. Its other codes need
-    /// a variable that is in a parameter and is none (R5a-8), and
-    /// `Varying_anonymous` a stated result (R6c).
+    /// `Bad_variance` of a parameter that is a variable. Its other codes are
+    /// about a variable that is in a parameter and is none
+    /// (typedecl.ml:1187-1234): a declaration with one declines
+    /// ([`Declined::Constraint`], R5a-8). `Varying_anonymous` needs a stated
+    /// result (R6c).
     ///
     /// OCaml's rounds only add bits, and every rule keeps the order of the
     /// variances, so they end in the least solution, which does not depend on
@@ -338,7 +340,7 @@ impl Decls {
             self.params_of(c, self.group + at as u32, declaration);
         }
         for at in self.group..self.group + self.group_len {
-            self.flows_of(c, at, first);
+            self.flows_of(c, at, first)?;
         }
         let properties = &mut self.properties;
         // The end of the last type's parts.
@@ -468,8 +470,10 @@ impl Decls {
     /// compiler/ml/typedecl.ml:1074-1164), and the variance the body starts
     /// with: covariant, and a mutable field both ways (`for_constr`,
     /// 1280-1286, 1354-1359). `first` is the byte of the group's first
-    /// parameter. 1 step a type and a part.
-    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) {
+    /// parameter. Declines a variable that is no parameter: every variable of
+    /// a declaration is below a parameter (step 15), so it is one of
+    /// `fvl` (1190-1194). 1 step a type and a part.
+    fn flows_of(&mut self, c: &mut Checker, type_index: u32, first: u32) -> Result<(), Stop> {
         let row = self.rows[type_index as usize];
         let base = self.rows[self.group as usize].params;
         // A node's mark is this one and the number of its row in the
@@ -497,11 +501,14 @@ impl Decls {
             }
         }
         let mut from = start;
-        while let Some(&Flow { ty, .. }) = self.properties.flows.get(from as usize) {
+        while let Some(&Flow { ty, param, .. }) = self.properties.flows.get(from as usize) {
             #[cfg(test)]
             super::steps::tick();
             self.properties.flows[from as usize].parts = self.properties.parts.len() as u32;
             let node = c.g.nodes[ty.0 as usize];
+            if node.tag() == VAR && param == NONE {
+                return Err(Stop::Declined(Declined::Constraint));
+            }
             // The byte of the constructor's first parameter.
             let bytes = match node.tag() {
                 CONSTR => c
@@ -544,6 +551,7 @@ impl Decls {
             from += 1;
         }
         self.next_mark = marks + (from - start);
+        Ok(())
     }
 
     /// O(1) amortized: the row of a node of the declaration whose rows start

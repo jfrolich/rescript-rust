@@ -135,19 +135,21 @@ fn head_cycles_are_refused() {
 /// overflows its stack on 4 of them), 769 for an unbound variable and 69 for
 /// a cycle; it accepts 602 of the others, and 306 of those compared in print
 /// are the same type; it refuses the other 27 because an argument does not
-/// satisfy a constraint (step 18).
+/// satisfy a constraint (step 18). In 60 of the two a parameter holds a
+/// variable that is no parameter, which declines before R5a-8.
 #[test]
 fn a_type_tied_to_its_own_expansion() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused) = (0, 0);
+    let (mut accepted, mut refused, mut declined) = (0, 0, 0);
     for seed in 0..1500 {
         match side.judge(&source(&generate_expansion(seed))) {
             Verdict::Accepted(_) => accepted += 1,
             Verdict::Rejected => refused += 1,
+            Verdict::Declined(Declined::Constraint) => declined += 1,
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
-    assert_eq!((accepted, refused), (629, 871));
+    assert_eq!((accepted, refused, declined), (569, 871, 60));
 }
 
 /// Every unit ends, also when abbreviations come back to themselves while
