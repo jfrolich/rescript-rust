@@ -406,6 +406,18 @@ fn null_binding(e: &mut Engine<'_>, n: NodeId, beta: &mut Vec<bool>) -> bool {
     true
 }
 
+/// `Lam_group.nop_cons` (lam_group.ml:36-39): a term whose value nobody reads,
+/// kept only for its effects. One read of its node.
+fn nop_cons(e: &mut Engine<'_>, groups: &mut Vec<Group>, n: NodeId) {
+    if matches!(e.bir().node(n).op(), Op::Var | Op::Const | Op::Fun) {
+        e.release(n);
+        fired(e, "pure-sequence-head");
+    } else {
+        groups.push(Group::Nop(n));
+        fired(e, "sequence-head");
+    }
+}
+
 /// Flatten's named block arm, legacy lines 165-187 (OCaml:142-213).
 fn block_binding(
     e: &mut Engine<'_>,
@@ -428,10 +440,10 @@ fn block_binding(
     let kind = e.bir().node(n).aux();
     for (i, arg) in args.into_iter().enumerate() {
         e.detach(arg);
-        groups.push(match mapping.get(i) {
-            Some(var) => Group::Single(kind, var, arg),
-            None => Group::Nop(arg),
-        });
+        match mapping.get(i) {
+            Some(var) => groups.push(Group::Single(kind, var, arg)),
+            None => nop_cons(e, groups, arg),
+        }
     }
     e.release(value);
     fired(e, "named-block");
@@ -653,13 +665,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                 work.push(Work::Flat(body, index));
             }
             Work::Sequence(second, index) => {
-                if matches!(e.bir().node(result).op(), Op::Var | Op::Const | Op::Fun) {
-                    e.release(result);
-                    fired(e, "pure-sequence-head");
-                } else {
-                    groups[index].push(Group::Nop(result));
-                    fired(e, "sequence-head");
-                }
+                nop_cons(e, &mut groups[index], result);
                 work.push(Work::Flat(second, index));
             }
             Work::Fold(n, index) => {
