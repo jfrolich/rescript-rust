@@ -13,7 +13,7 @@ use crate::ident::Ident;
 use crate::js_ir::arena::{
     Block, Clause, Expr, ExprKind, JsArena, Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
-use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
+use crate::js_ir::build::{exp as JE, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Number};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::arena::{Lam, LamArena, SwitchPayload};
@@ -1028,20 +1028,22 @@ impl LambdaCompiler {
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Assign(result), *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| {
                         self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
                     })
                     .unwrap_or_default();
+                let then_block = self.compile_switch_branch(a, BranchCont::Assign(result), *body);
                 Some(self.compile_test_assignment(declaration, result, cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block =
-                    self.compile_switch_branch(a, BranchCont::Assign(result), *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block =
                     self.compile_switch_branch(a, BranchCont::Assign(result), *else_body);
+                let then_block =
+                    self.compile_switch_branch(a, BranchCont::Assign(result), *then_body);
                 Some(self.compile_test_assignment(declaration, result, cond, then_block, else_block))
             }
             _ => None,
@@ -1067,16 +1069,18 @@ impl LambdaCompiler {
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Return, *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                     .unwrap_or_default();
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *body);
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Return, *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = self.compile_switch_branch(a, BranchCont::Return, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *then_body);
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             _ => None,
@@ -1132,16 +1136,18 @@ impl LambdaCompiler {
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                     .unwrap_or_default();
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *body);
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = self.compile_switch_branch(a, BranchCont::Effect, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *then_body);
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             _ => None,
@@ -1239,34 +1245,6 @@ impl LambdaCompiler {
         complete: bool,
         allow_small: bool,
     ) -> Block {
-        if complete
-            && default.is_none()
-            && expression_has_no_side_effects(&self.j, test)
-            && cases.split_first().is_some_and(|((_, first_body), rest)| {
-                rest.iter().all(|(_, body)| a.eq_approx(*first_body, *body))
-            })
-        {
-            let body = self.compile_switch_branch(a, BranchCont::Return, cases[0].1);
-            if !body.is_empty() {
-                // OCaml returns the body directly only for the one-case
-                // Complete arm (compiler/core/lam_compile.ml:543). The
-                // two-case Complete arm stays on the `S.if_` path
-                // (compiler/core/lam_compile.ml:558-566), so it must fall
-                // through to `compile_small_string_switch_return` to preserve
-                // the observable statement shape. For 3+ cases OCaml takes
-                // the `_, _` arm (compiler/core/lam_compile.ml:567+) which
-                // keeps the switch form even when all bodies are identical.
-                if allow_small && cases.len() == 1 {
-                    return body;
-                }
-            }
-            // Body compiles to empty (e.g. all dispatched cases are
-            // fallthrough static raises). Fall through to the regular
-            // dispatch path so OCaml's `S.if_ cond [] []` -> `S.exp cond`
-            // rule (js_stmt_make.ml:242 + 45-53) preserves bare comparisons
-            // like `tmp === null;`.
-        }
-
         if allow_small {
             if let Some(block) =
                 self.compile_small_string_switch_return(a, test, cases, default, complete)
@@ -1333,32 +1311,27 @@ impl LambdaCompiler {
             [(_tag, body)] if complete && default.is_none() => {
                 Some(self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body))
             }
-            [(tag, body)] => Some(vec![JS::if_(
-                self.switch_case_test(test, tag),
-                &self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body),
-                &default
+            [(tag, body)] => {
+                // lam_compile.ml:747, 756: the else branch is compiled first.
+                let else_block = default
                     .map(|fallback| {
                         let cont = BranchCont::TailLoopReturn(tail_loop);
                         self.compile_switch_branch(a, cont, fallback)
                     })
-                    .unwrap_or_default(),
-                &mut self.j,
-            )]),
+                    .unwrap_or_default();
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let then_block = self.compile_switch_branch(a, cont, *body);
+                let test = self.switch_case_test(test, tag);
+                Some(vec![JS::if_(test, &then_block, &else_block, &mut self.j)])
+            }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
-                Some(vec![JS::if_(
-                    self.switch_case_test(test, tag),
-                    &self.compile_switch_branch(
-                        a,
-                        BranchCont::TailLoopReturn(tail_loop),
-                        *then_body,
-                    ),
-                    &self.compile_switch_branch(
-                        a,
-                        BranchCont::TailLoopReturn(tail_loop),
-                        *else_body,
-                    ),
-                    &mut self.j,
-                )])
+                // lam_compile.ml:747, 756: the else branch is compiled first.
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let else_block = self.compile_switch_branch(a, cont, *else_body);
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let then_block = self.compile_switch_branch(a, cont, *then_body);
+                let test = self.switch_case_test(test, tag);
+                Some(vec![JS::if_(test, &then_block, &else_block, &mut self.j)])
             }
             _ => None,
         }
