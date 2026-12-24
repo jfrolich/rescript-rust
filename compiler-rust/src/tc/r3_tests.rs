@@ -10664,6 +10664,51 @@ fn a_member_that_is_a_variable_is_not_lowered_below_its_set() {
     }
 }
 
+/// The right one of two universal variables is lowered to the left one's
+/// level by `update_level !env t1.level t2` (compiler/ml/ctype.ml:2246),
+/// which refuses a member of an instance set above it (586-589), before the
+/// link: `u` at `CASE - 1`, `v` at `CASE + 1` a member of the case's set,
+/// both bound. The type around them does not refuse first: `unify2` lowers
+/// both sides to the lower ROOT level, and a child may be below its root.
+///
+/// - `u` against `v`: refused; no link, `v` keeps its level; in
+///   `Mode::Explain` the trace ends in `v` and a variable at `CASE - 1`.
+/// - `v` against `u`: accepted, `u` is not above `v`.
+/// - the same with `v` in no set: accepted, `v` was lowered.
+///
+/// Seen to be ACCEPTED with the plain write of the level.
+#[test]
+fn a_member_that_is_a_universal_variable_is_not_lowered_below_its_set() {
+    for mode in [Mode::Success, Mode::Explain] {
+        for (member, swapped) in [(true, false), (true, true), (false, false)] {
+            let mut c = case_checker(mode);
+            let (u, v) = (univar_at(&mut c, CASE - 1), univar_at(&mut c, CASE + 1));
+            let other = var_at(&mut c, CASE);
+            c.add_instances(CASE, &[if member { v } else { other }]);
+            let (first, second) = if swapped { (v, u) } else { (u, v) };
+            let (left, right) =
+                (poly_of(&mut c, CASE - 1, first, &[first]), poly_of(&mut c, CASE - 1, second, &[second]));
+            let (left, right) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
+            c.enter_poly(left, right).unwrap();
+            let result = c.unify(first, second);
+            let refused = member && !swapped;
+            assert_eq!(result.is_err(), refused, "{mode:?} {member} {swapped}");
+            if refused {
+                assert_eq!((c.g.repr(u), c.g.repr(v)), (u, v));
+                assert_eq!(c.g.nodes[v.0 as usize].level, CASE + 1);
+                if mode == Mode::Explain {
+                    let &[node, variable] = c.trace.last().expect("the pair of the refusal");
+                    let variable = c.g.nodes[variable.0 as usize];
+                    assert_eq!((node, variable.tag(), variable.level), (v, VAR, CASE - 1));
+                }
+            } else {
+                assert_eq!(c.g.repr(first), second);
+                assert_eq!(c.g.nodes[second.0 as usize].level, CASE - 1);
+            }
+        }
+    }
+}
+
 /// The two lowerings under tracing at 10,000 (CHECKER_REWRITE 8.6,
 /// decision 131): the pass of `unify_fields` that gives each common
 /// field's frame the row variable, the lowering of each field's type

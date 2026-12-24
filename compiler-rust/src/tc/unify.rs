@@ -921,13 +921,22 @@ impl Checker {
     /// link_type t1 t2`, compiler/ml/ctype.ml:2244-2247): `left` and
     /// `right` are distinct representatives with descriptors `l` and `r`.
     /// A universal variable has no child and no scope, so the level
-    /// update is one write when `right` is above `left`. Out of line: a
+    /// update is one write when `right` is above `left`. In a unit with a
+    /// member of an instance set it is [`Checker::lower`], which refuses a
+    /// member above the left one's level (586-589), before the link: one
+    /// load of [`Checker::gadt`] and one branch where a level is written, as
+    /// in [`Checker::bind_leaf`] (decision 132). Out of line: a
     /// rare arm of [`Checker::unify_pair`]. O(1) plus
     /// [`Checker::unify_univar`].
     #[inline(never)]
     fn unify_univars(&mut self, [left, right]: [Ty; 2], l: Node, r: Node) -> Result<(), Clash> {
         self.unify_univar(left, right)?;
         if r.level > l.level {
+            if self.gadt & GADT_MEMBER != 0 {
+                self.lower(right, l.level)?;
+                self.g.link(left, right);
+                return Ok(());
+            }
             self.g.write(
                 right,
                 Node {
