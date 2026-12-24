@@ -83,7 +83,7 @@ fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
 /// programs.
 const PROGRAMS: &[(&str, Ocaml)] = &[
     // "The type abbreviation t is cyclic" and "The definition of t
-    // contains a cycle" (typedecl.ml:933-976): whatever a manifest is made
+    // contains a cycle" (typedecl.ml:933-986): whatever a manifest is made
     // of, but not through a record or a variant.
     ("type rec t = id<t> and id<'a> = 'a", Refuses),
     ("type rec a = b and b = c and c = a", Refuses),
@@ -139,7 +139,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type rec g<'a> = int and r<'p> = {x: (g<'p> as 'p), y: 'p}",
         Refuses,
     ),
-    // "In the definition of t, type .. should be .." (1004-1078): the
+    // "In the definition of t, type .. should be .." (1006-1078): the
     // arguments of a use of itself are the parameters, in order, on every
     // way through the group.
     (

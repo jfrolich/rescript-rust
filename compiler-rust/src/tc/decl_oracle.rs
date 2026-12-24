@@ -1275,7 +1275,7 @@ fn finished() -> Vec<Decl> {
 /// With `wrapped`, one parameter in five is passed on through `t6`: the same
 /// unit otherwise, and the same answer. Today's checker is not asked about
 /// those: it compares the arguments of a recursive use without expanding
-/// them, where OCaml does (`Ctype.equal`, compiler/ml/typedecl.ml:1023), and
+/// them, where OCaml does (`Ctype.equal`, compiler/ml/typedecl.ml:1020), and
 /// refuses `type rec t<'p> = t0<t<t6<'p>>>`.
 fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
     let salt = if hidden {

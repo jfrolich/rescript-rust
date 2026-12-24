@@ -33,10 +33,9 @@ pub struct Use {
 /// scratch, which is emptied where it is used.
 #[derive(Default)]
 pub struct Checks {
-    /// Parallel to `Decls::params`: the parameter is a variable that occurs
-    /// in the full expansion of its abbreviation. False for a parameter that
-    /// is no variable, and for every parameter of a declaration that is no
-    /// abbreviation.
+    /// Parallel to `Decls::params`: the parameter occurs in the full
+    /// expansion of its abbreviation. False for every parameter of a
+    /// declaration that is no abbreviation.
     pub kept: Vec<bool>,
     /// By type index: of an abbreviation whose full expansion is one of its
     /// parameters, that parameter's position; else `NONE`, as beyond the end.
@@ -214,9 +213,9 @@ impl Decls {
 
     /// The nodes below `root` that this walk has not met. A node met below
     /// itself is a cycle (`Recursive_abbrev`, `Cycle_in_def`: `check` of
-    /// `check_well_founded`, compiler/ml/typedecl.ml:933-976). The argument
+    /// `check_well_founded`, compiler/ml/typedecl.ml:933-986). The argument
     /// that an earlier abbreviation drops is not below the use, but is
-    /// visited on its own (962-963: read again without parents).
+    /// visited on its own (972-974: read again without parents).
     ///
     /// `parameters` is the mark of a variable of the parameters: the walk of
     /// the parameters (`walk == parameters`) gives it, any other asks for
@@ -293,12 +292,12 @@ impl Decls {
     /// [`Checks::work`] those its full expansion keeps ([`Checks::kept`]),
     /// and with `rest` the others on [`Checks::dropped`]. O(arguments).
     ///
-    /// The argument of a parameter that is no variable is a dropped one. The
-    /// variables inside such a parameter are parameters too (nothing else is
-    /// closed, and no constraint is built before R5a-8), and what stands for
-    /// one of them inside the argument is ONE node with that parameter's own
-    /// argument: the use unified them when it was made
-    /// (`Annot::unify_params`; compiler/ml/typetexp.ml:372-389).
+    /// A parameter that is no variable needs nothing more. The variables
+    /// inside one are parameters too (nothing else is closed, and no
+    /// constraint is built before R5a-8), and what stands for one of them
+    /// inside the argument is ONE node with that parameter's own argument:
+    /// the use unified them when it was made (`Annot::unify_params`;
+    /// compiler/ml/typetexp.ml:372-389).
     fn push_kept(&mut self, c: &Checker, node: Node, rest: bool) {
         let first = self.rows[node.a as usize].params;
         for at in 0..node.arity() {
@@ -462,13 +461,12 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let param = c.g.repr(self.params[slot as usize]);
-            self.checks.kept[slot as usize] =
-                c.g.nodes[param.0 as usize].tag() == VAR && *self.mark(c, param) == met;
+            self.checks.kept[slot as usize] = *self.mark(c, param) == met;
         }
     }
 
     /// `check_abbrev_recursion` of the group (compiler/ml/typedecl.ml:
-    /// 1004-1078, called at 1617): wherever the expansions of an
+    /// 1006-1078, called at 1617): wherever the expansions of an
     /// abbreviation with parameters lead to a use of itself, its arguments
     /// are its parameters, in order; else `Parameters_differ`.
     ///
