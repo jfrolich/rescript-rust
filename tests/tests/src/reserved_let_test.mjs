@@ -6,13 +6,19 @@ import * as Reserved_let_lib from "./reserved_let_lib.mjs";
 
 let $$let = Reserved_let_lib.W.D;
 
+let $$let$1 = Reserved_let_lib.W.D;
+
 Mocha.describe("Reserved_let_test", () => {
-  Mocha.test("a constrained path", () => Test_utils.eq("File \"reserved_let_test.res\", line 11, characters 38-45", $$let.v, "value"));
+  Mocha.test("a constrained path", () => Test_utils.eq("File \"reserved_let_test.res\", line 17, characters 38-45", $$let.v, "value"));
+  Mocha.test("a packed path", () => Test_utils.eq("File \"reserved_let_test.res\", line 20, characters 7-14", $$let$1.v, "value"));
 });
 
 let Constrained = $$let;
 
+let packed = $$let$1;
+
 export {
   Constrained,
+  packed,
 }
 /*  Not a pure module */
