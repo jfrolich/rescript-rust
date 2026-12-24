@@ -194,8 +194,14 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
         Group::Nop(_) => true,
         Group::Recursive(ids, values) => {
             let values = a.list(values);
-            let bindings = a.ident_run(ids, values.len()).iter().copied().zip(values.iter().copied());
-            let kept: Vec<_> = bindings.filter(|(id, _)| !unnamed.contains_key(id)).collect();
+            let bindings = a
+                .ident_run(ids, values.len())
+                .iter()
+                .copied()
+                .zip(values.iter().copied());
+            let kept: Vec<_> = bindings
+                .filter(|(id, _)| !unnamed.contains_key(id))
+                .collect();
             if kept.len() != values.len() && !kept.is_empty() {
                 let (ids, values) = a.bindings(&kept);
                 *group = Group::Recursive(ids, values);
@@ -218,12 +224,7 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// reached, one step per node (`steps`) and one lookup per variable, until each
 /// binding was named: a module without an unreached binding stops at the first
 /// use of the last one, one with an unreached binding reads all.
-fn unreached(
-    a: &LamArena,
-    groups: &[Group],
-    last: Lam,
-    steps: &mut usize,
-) -> AHashMap<Ident, Lam> {
+fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> AHashMap<Ident, Lam> {
     let mut unnamed: AHashMap<Ident, Lam> = AHashMap::new();
     let mut work = Vec::new();
     for group in groups {
@@ -249,11 +250,16 @@ fn unreached(
             }
         }
     }
-    // The exports before any value: most bindings are exported.
-    a.iter_children(last, |export| match a.node(export) {
+    // The exports before any value: most bindings are exported. A term that is
+    // no program can end in a variable in place of the block.
+    let mut export = |export| match a.node(export) {
         Node::Var(id) => work.extend(unnamed.remove(&a.ident(id))),
         _ => work.push(export),
-    });
+    };
+    match a.node(last) {
+        Node::Var(_) => export(last),
+        _ => a.iter_children(last, export),
+    }
     while !unnamed.is_empty() {
         let Some(lam) = work.pop() else { break };
         *steps += 1;
@@ -708,8 +714,8 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    use crate::lambda::Lambda;
     use crate::ident::IdentFlags;
+    use crate::lambda::Lambda;
     fn id(name: &str, stamp: i32) -> Ident {
         Ident::new(name, stamp, IdentFlags::NONE)
     }
@@ -902,12 +908,20 @@ mod regression_tests {
     }
 
     fn function(a: &mut LamArena, body: Lam) -> Lam {
-        a.function_(0, &[], body, crate::lambda::FunctionAttribute::default(), LamLoc::NONE)
+        a.function_(
+            0,
+            &[],
+            body,
+            crate::lambda::FunctionAttribute::default(),
+            LamLoc::NONE,
+        )
     }
 
     fn single(a: &mut LamArena, kind: LetKind, id: Ident, value: Lam) -> Group {
         let binding = a.let_(kind, id, value, value);
-        let Node::Let { id, .. } = a.node(binding) else { unreachable!() };
+        let Node::Let { id, .. } = a.node(binding) else {
+            unreachable!()
+        };
         Group::Single(kind, id, value)
     }
 
@@ -917,8 +931,15 @@ mod regression_tests {
     #[test]
     fn what_an_assignment_an_alias_or_an_effect_names_stays() {
         let mut a = LamArena::new();
-        let [s, h, b, j, e, dead] = [("s", 1), ("h", 2), ("b", 3), ("j", 4), ("e", 5), ("dead", 6)]
-            .map(|(name, stamp)| id(name, stamp));
+        let [s, h, b, j, e, dead] = [
+            ("s", 1),
+            ("h", 2),
+            ("b", 3),
+            ("j", 4),
+            ("e", 5),
+            ("dead", 6),
+        ]
+        .map(|(name, stamp)| id(name, stamp));
         let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
         let (vh, vb, vj) = (a.var(h), a.var(b), a.var(j));
         let effect = a.prim_raw(Primitive::Praise, &[vj], LamLoc::NONE);
@@ -938,6 +959,9 @@ mod regression_tests {
         let last = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
         remove_unreachable(&mut a, &mut groups, last);
         assert_eq!(names(&a, &groups), ["s", "h", "b", "j", "e"]);
+        groups.truncate(3);
+        remove_unreachable(&mut a, &mut groups, vb);
+        assert_eq!(names(&a, &groups), ["h", "b"]);
     }
 
     /// `n` functions, each with a body of two nodes: exported, none is read; one
@@ -981,15 +1005,30 @@ mod regression_tests {
         let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);
         let awaited = a.prim_raw(Primitive::Pawait, &[import], LamLoc::NONE);
         let root = a.let_(LetKind::Strict, unit, awaited, plain);
-        assert_eq!(awaited_units(&a, root).into_iter().collect::<Vec<_>>(), [unit]);
+        assert_eq!(
+            awaited_units(&a, root).into_iter().collect::<Vec<_>>(),
+            [unit]
+        );
         assert_eq!(awaited_units(&a.clone(), root).len(), 1);
     }
 
     #[test]
     fn a_toplevel_binding_stays_when_an_export_or_an_effect_reaches_it() {
-        assert_eq!(kept("", false), ["t"], "a cycle and a pure statement reach nothing");
+        assert_eq!(
+            kept("", false),
+            ["t"],
+            "a cycle and a pure statement reach nothing"
+        );
         assert_eq!(kept("g", false), ["t", "g"], "half of a group");
-        assert_eq!(kept("f", false), ["t", "a", "f"], "through the value of a function");
-        assert_eq!(kept("", true), ["t", "g"], "through a statement with an effect");
+        assert_eq!(
+            kept("f", false),
+            ["t", "a", "f"],
+            "through the value of a function"
+        );
+        assert_eq!(
+            kept("", true),
+            ["t", "g"],
+            "through a statement with an effect"
+        );
     }
 }
