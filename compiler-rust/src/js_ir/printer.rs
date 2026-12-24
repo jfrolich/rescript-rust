@@ -1713,15 +1713,14 @@ impl<'r> JsPrinter<'r> {
                     this.print_object_entries(1, false, 0..count, |this, index| {
                         let spread_count = usize::from(jsx.spread.is_some());
                         if index < spread_count {
-                            this.write("...");
-                            this.print_expression(jsx.spread.unwrap(), 13);
+                            this.print_object_entry(PropName::RecordSpread, jsx.spread.unwrap());
                         } else if let Some((name, value)) = props.get(index - spread_count) {
                             this.print_object_entry(*name, *value);
                         } else {
                             this.write("children: ");
                             let children = a.exprs(jsx.children.unwrap());
                             match children {
-                                [child] if !jsx.multi => this.print_expression(*child, 1),
+                                [child] if !jsx.multi => this.print_property_value(*child),
                                 children => this.print_array_literal(children),
                             }
                         }
@@ -2256,7 +2255,7 @@ impl<'r> JsPrinter<'r> {
                     |this, (field_name, elem)| {
                         this.print_literal_property_name(field_name);
                         this.write(": ");
-                        this.print_expression(elem, 1);
+                        this.print_property_value(elem);
                     },
                 );
             }
@@ -2300,7 +2299,7 @@ impl<'r> JsPrinter<'r> {
                         (Some(field_name), Some(elem)) => {
                             this.print_literal_property_name(field_name);
                             this.write(": ");
-                            this.print_expression(elem, 1);
+                            this.print_property_value(elem);
                         }
                         _ => unreachable!("inline record literal properties stay aligned"),
                     },
@@ -2314,7 +2313,7 @@ impl<'r> JsPrinter<'r> {
                         let field_name = convert_ident_cow(field_name);
                         this.print_literal_property_name(&field_name);
                         this.write(": ");
-                        this.print_expression(*elem, 1);
+                        this.print_property_value(*elem);
                     },
                 );
             }
@@ -2328,9 +2327,9 @@ impl<'r> JsPrinter<'r> {
                         self.write_char('(');
                     }
                     self.write("{hd: ");
-                    self.print_expression(*hd, 1);
+                    self.print_property_value(*hd);
                     self.write(", tl: ");
-                    self.print_expression(*tl, 1);
+                    self.print_property_value(*tl);
                     self.write_char('}');
                     if needs_paren {
                         self.write_char(')');
@@ -2349,7 +2348,7 @@ impl<'r> JsPrinter<'r> {
                                 }
                             }
                             this.write(": ");
-                            this.print_expression(*elem, 1);
+                            this.print_property_value(*elem);
                         },
                     );
                 } else {
@@ -2377,7 +2376,7 @@ impl<'r> JsPrinter<'r> {
                                 this.write("_");
                                 this.write(&i.to_string());
                                 this.write(": ");
-                                this.print_expression(elem, 1);
+                                this.print_property_value(elem);
                             }
                             (Some(i), None) if i == usize::MAX => {
                                 this.print_property_name(PropName::Symbol);
@@ -2410,7 +2409,7 @@ impl<'r> JsPrinter<'r> {
                         } else {
                             this.write("NAME: ");
                         }
-                        this.print_expression(value, 1);
+                        this.print_property_value(value);
                     },
                 );
             }
@@ -2485,7 +2484,7 @@ impl<'r> JsPrinter<'r> {
             this.print_literal_property_name(name);
             this.write(": ");
             if let Some(value) = value {
-                this.print_expression(*value, 1);
+                this.print_property_value(*value);
             } else {
                 this.write("new Error()");
             }
@@ -2589,9 +2588,21 @@ impl<'r> JsPrinter<'r> {
             PropName::Lit(_) | PropName::Symbol => {
                 self.print_property_name(name);
                 self.write(": ");
-                self.print_expression(value, 1);
+                self.print_property_value(value);
             }
         }
+    }
+
+    /// The value of a property after its colon. A variable is written by name
+    /// there, not as an expression, so it is not mapped (js_dump.ml:1146).
+    /// O(1) besides printing the value.
+    fn print_property_value(&mut self, value: Expr) {
+        let variable = match self.a.ek(value) {
+            ExprKind::Var(_) => true,
+            ExprKind::Qualified(q) => self.a.qual(q).1.is_none(),
+            _ => false,
+        };
+        self.print_expression_with_mark(value, 1, !variable);
     }
 
     fn print_member_target_expression(&mut self, expr: Expr, extra_group_indent: bool) {

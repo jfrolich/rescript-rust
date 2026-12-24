@@ -125,3 +125,16 @@ let inlinedFunctionLate = x => {
   let first = bump()
   (first, SourceMapPositionsLib.adderLast(x, s.contents))
 }
+
+// A variable as the value of a property is written by name, without a position.
+type fields = {left: int, right: int}
+let variableOfLiteral = (f, y) => {
+  f([[0, y]->Array.getUnsafe(1), 1])
+  f([[0, y]->Array.getUnsafe(1)]->Array.concat([]))
+  let record = {left: [0, y]->Array.getUnsafe(1), right: [0, y]->Array.getUnsafe(0)}
+  let object = {"left": [0, y]->Array.getUnsafe(1), "right": 1}
+  let list = list{[0, y]->Array.getUnsafe(1)}
+  let variant = #K([0, y]->Array.getUnsafe(1))
+  let created = options(~a=[0, y]->Array.getUnsafe(1), ())
+  (record, object, list, variant, created, () => [0, y]->Array.getUnsafe(1))
+}

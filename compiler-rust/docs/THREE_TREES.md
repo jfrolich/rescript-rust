@@ -3512,6 +3512,7 @@ does; the builder has no check of its own for them.
 | A clause of a `switch`, after `case ` and its comment, at the value | `js_dump.ml:521` |
 | A declaration whose value is a function, before `let` or `function`; also when it prints as the function it calls | `js_dump.ml:1183` |
 | Not a function that is returned: it is printed without `expression` | `js_dump.ml:1481` |
+| Not a variable that is the value of a property: it is written by name. The element of an array literal can be a variable with a position | `js_dump.ml:1146` |
 
 Of several marks at one generated column the first stays, so the outermost node
 wins; a ghost position and one below zero are no mark
