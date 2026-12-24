@@ -268,6 +268,42 @@ fn every_parameter_has_its_variance() {
     assert_eq!(variance_lines(&signature), variance_lines(&old)[..]);
 }
 
+/// `TypeTable::injective`, which unification reads and no text prints, says
+/// of each parameter what today's checker has in its variance, and "no" from
+/// the 33rd on (CHECKER_REWRITE 8.9, decision 66).
+#[test]
+fn the_kernel_reads_which_parameters_are_injective() {
+    let params: Vec<String> = (0..40).map(|at| format!("'p{at}")).collect();
+    let params = params.join(", ");
+    let text = format!(
+        "type drop<'a, 'b> = array<'b>\ntype box<'a, 'b> = {{b: 'b}}\ntype hidden<'a>\n\
+         type rec x<'a, 'b> = (drop<'a, 'b>, y<'b>) and y<'a> = Y(drop<'a, int>)\n\
+         type wide<{params}> = {{all: ({params})}}\ntype alias<{params}> = ({params})\n"
+    );
+    let mut side = NewSide::new();
+    side.check_only(&text);
+    let Verdict::Accepted(old) = old_judge(&text) else {
+        panic!("accepted")
+    };
+    let mut lines = variance_lines(&old).into_iter();
+    let (mut yes, mut no) = (0, 0);
+    for at in side.decls.first..side.decls.rows.len() as u32 {
+        let line = lines.next().expect("a line a declaration");
+        let bits = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|number| !number.is_empty())
+            .map(|number| number.parse::<u8>().unwrap() & INJECTIVE != 0);
+        let todays: Vec<bool> = bits.enumerate().map(|(at, bit)| bit && at < 32).collect();
+        let arity = u32::from(side.decls.rows[at as usize].arity);
+        let new: Vec<bool> = (0..arity).map(|p| side.c.types.injective(at, p)).collect();
+        assert_eq!(new, todays, "declaration {at}: {line}");
+        yes += new.iter().filter(|bit| **bit).count();
+        no += new.iter().filter(|bit| !**bit).count();
+    }
+    assert_eq!(lines.next(), None);
+    assert!(yes > 64 && no > 16, "{yes} injective, {no} not");
+}
+
 /// `Declined::Arity`: the arity of a type and of a constructor is 16 bits.
 #[test]
 fn a_type_of_more_than_sixteen_bits_of_parameters_declines() {
