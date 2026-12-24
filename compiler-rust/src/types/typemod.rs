@@ -1374,10 +1374,9 @@ fn written_attributes(
 
 /// What `Ast_external.resolve` checks when the type checker reaches an
 /// external: the primitive name `@inline` constants use is not available to
-/// externals, and an FFI external's warnings and error are reported within its
-/// warning scope (typedecl.ml `transl_value_decl` is wrapped in
-/// `Builtin_attributes.warning_scope`). One call per declaration; it allocates
-/// only for warnings and errors.
+/// externals, and an FFI external's warnings and error are reported. The caller
+/// has opened the declaration's warning scope. One call per declaration; it
+/// allocates only for warnings and errors.
 fn check_resolved_external(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
@@ -1386,16 +1385,10 @@ fn check_resolved_external(
     use crate::binary_ast::ppx::PpxWarning;
     use crate::parser::ast::PrimitiveRepr;
     let report = |tctx: &mut TypeCheckContext<'_>, warnings: Vec<PpxWarning>| {
-        if warnings.is_empty() {
-            return Ok(());
+        for warning in warnings {
+            let index = tctx.warnings.len();
+            tctx.report_warning_at(index, warning.loc, warning.warning);
         }
-        with_warning_scope(tctx, arena, &written_attributes(vd), false, |tctx| {
-            for warning in warnings {
-                let index = tctx.warnings.len();
-                tctx.report_warning_at(index, warning.loc, warning.warning);
-            }
-            Ok::<(), TypeModError>(())
-        })
     };
     match &vd.pval_prim {
         Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
@@ -1405,7 +1398,7 @@ fn check_resolved_external(
             let mut warnings = warnings.clone();
             let error =
                 crate::binary_ast::ppx::check_resolved_attributes(vd, arena, &mut warnings);
-            report(tctx, warnings)?;
+            report(tctx, warnings);
             match error {
                 Some(error) => Err(TypeModError::RefusedExternal { error: Box::new(error) }),
                 None => Ok(()),
@@ -1413,7 +1406,7 @@ fn check_resolved_external(
         }
         Some(PrimitiveRepr::PrimRefused { error, .. }) => {
             let mut error = error.clone();
-            report(tctx, error.take_warnings())?;
+            report(tctx, error.take_warnings());
             Err(TypeModError::RefusedExternal { error })
         }
         _ => Ok(()),
@@ -16203,7 +16196,9 @@ pub fn transl_signature<'a>(
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;
         let desc = match &item.psig_desc {
-            PSigDesc::Psig_value(vd) => {
+            // typedecl.ml:2005-2007: the whole declaration is typed in the
+            // warning scope of its attributes.
+            PSigDesc::Psig_value(vd) => with_warning_scope(tctx, arena, &written_attributes(vd), true, |tctx| {
                 let name_str = arena.get_string(vd.pval_name.txt).to_string();
                 check_resolved_external(tctx, arena, vd)?;
                 // Use transl_type_scheme pattern: begin_def/end_def/generalize
@@ -16240,23 +16235,18 @@ pub fn transl_signature<'a>(
                 // typedecl.ml:1918-1919: `Env.enter_value ~check:(fun s ->
                 // Unused_value_declaration s)`.
                 // `Types.val_loc` is the signature item loc passed by
-                // typemod.ml:755-757 (typedecl.ml:1883-1889). The check is
-                // made in the value's warning scope (typedecl.ml:2005-2007),
-                // so `@warning("-32")` on the value turns it off.
-                with_warning_scope(tctx, arena, &written_attributes(vd), false, |tctx| {
-                    tctx.add_value_usage_check(
-                        &name_str,
-                        arena.to_location(item.psig_loc),
-                        item.psig_loc,
-                        Warning::UnusedValueDeclaration {
-                            name: name_str.clone(),
-                        },
-                    );
-                    Ok::<(), TypeModError>(())
-                })?;
+                // typemod.ml:755-757 (typedecl.ml:1883-1889).
+                tctx.add_value_usage_check(
+                    &name_str,
+                    arena.to_location(item.psig_loc),
+                    item.psig_loc,
+                    Warning::UnusedValueDeclaration {
+                        name: name_str.clone(),
+                    },
+                );
                 let val_prim = vd.pval_prim.clone();
                 let val_desc = tctx.typed.push_core_type(typed_ctype);
-                TSigDesc::Tsig_value(tctx.typed.push_value_description(
+                Ok::<_, TypeModError>(TSigDesc::Tsig_value(tctx.typed.push_value_description(
                     crate::types::typedtree::TypedValueDescription {
                         val_id: id,
                         val_name: Located {
@@ -16270,8 +16260,8 @@ pub fn transl_signature<'a>(
                         // typedecl.ml transl_value_decl: the attributes as written.
                         val_attributes: crate::ast_jsx_component::description_attributes(arena, vd),
                     },
-                ))
-            }
+                )))
+            })?,
             PSigDesc::Psig_type(inner) => {
                 let (ref rec_flag, ref decls) = **inner;
                 let typed_decls =
@@ -17675,8 +17665,9 @@ fn type_structure_item<'a>(
             ))
         }
 
-        ParsedStructureItemDesc::Pstr_primitive(vd) => {
-            // Primitive declaration: external f : t = "..."
+        // Primitive declaration: external f : t = "...", typed in the warning
+        // scope of its attributes (typedecl.ml:2005-2007).
+        ParsedStructureItemDesc::Pstr_primitive(vd) => with_warning_scope(tctx, arena, &written_attributes(vd), true, |tctx| {
             let name_str = arena.get_string(vd.pval_name.txt).to_string();
             check_resolved_external(tctx, arena, vd)?;
 
@@ -17784,7 +17775,7 @@ fn type_structure_item<'a>(
                 vec![sig_item],
                 new_env,
             ))
-        }
+        }),
 
         ParsedStructureItemDesc::Pstr_type(inner) => {
             let (ref rec_flag, ref decls) = **inner;

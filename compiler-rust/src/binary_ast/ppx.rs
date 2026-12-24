@@ -4648,7 +4648,21 @@ fn resolve_structure_external(
         };
     }
     let loc = vd.pval_loc;
-    let sig_value = ValueDescription { pval_prim: None, ..resolved.clone() };
+    // The external opens its warning scope; the value it exports must not open
+    // it again.
+    let exported_attributes = resolved
+        .pval_attributes
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(arena.get_string(name.txt), "warning" | "warnerror" | "ppwarning")
+        })
+        .cloned()
+        .collect();
+    let sig_value = ValueDescription {
+        pval_prim: None,
+        pval_attributes: exported_attributes,
+        ..resolved.clone()
+    };
     let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
         pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![StructureItem {
             pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
