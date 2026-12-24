@@ -4790,6 +4790,11 @@ exception Failed(int)
                 "return (1)`a${x}`;",
             ),
         ];
+        // Without parentheses JavaScript reads this text as the same program.
+        let more = [(
+            "let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }",
+            "for (let i = sql`p${(use(1), num())}q`; i <= n; ++i) {",
+        )];
         let kept = [
             (
                 "let f = () => { ignore(Some({\"a\": num()})); g() }",
@@ -4836,7 +4841,7 @@ exception Failed(int)
             ),
             (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
         ];
-        for (source, expected) in changed.into_iter().chain(kept) {
+        for (source, expected) in changed.into_iter().chain(more).chain(kept) {
             let options = CompilerOptions {
                 nopervasives: true,
                 ..CompilerOptions::default()

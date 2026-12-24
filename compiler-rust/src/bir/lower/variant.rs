@@ -53,7 +53,7 @@ pub(super) fn prepare(arena: &mut Bir) -> Metadata {
                 Literal::String(s) => CaseKey::String(arena.intern_text(s)),
                 Literal::Float(s) => {
                     let text = arena.intern_text(s);
-                    let value = arena.intern_float(s).expect("valid constructor float");
+                    let value = arena.intern_float(s);
                     metadata.numbers.resize(arena.pools.strings.len(), [None; 2]);
                     metadata.numbers[text.index()][0] = Some(value);
                     CaseKey::Float(text)
@@ -261,12 +261,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     let mut spelling = std::mem::take(&mut self.switch_spelling);
                     debug_assert!(spelling.is_empty());
                     write!(&mut spelling, "{i}").unwrap();
-                    let value = self.arena.intern_float(&spelling).unwrap();
+                    let value = self.arena.intern_float(&spelling);
                     spelling.clear(); self.switch_spelling = spelling;
                     self.js.number(&mut self.arena, value)
                 }
                 Tag::Float(s) => {
-                    let value = self.arena.intern_float(s).unwrap();
+                    let value = self.arena.intern_float(s);
                     self.js.number(&mut self.arena, value)
                 }
                 Tag::BigInt(s) => {

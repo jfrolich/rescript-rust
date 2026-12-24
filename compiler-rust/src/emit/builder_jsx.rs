@@ -8,9 +8,8 @@
 //!
 //! The props object and the array of children have no row. They hold operands,
 //! and [`each_part`] looks through them.
-use super::Unsupported;
 use super::raw::Eats;
-use super::builder::{Builder, INHERITED, J, Kind, Mark, Row, flag};
+use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, Row, flag};
 use super::builder_shape::{self as shape, Key, argument_value, element_value, is_row, property_key, property_value, symbol_key};
 use crate::js_ir::printer;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -60,6 +59,7 @@ pub(super) fn each_part<'s, 'a>(value: &'s Expression<'a>, each: &mut impl FnMut
 }
 
 /// [`each_part`], to be changed.
+#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 pub(super) fn each_part_mut<'s, 'a>(value: &'s mut Expression<'a>, each: &mut impl FnMut(&'s mut Expression<'a>)) {
     if is_row(value) || !matches!(value, Expression::ObjectExpression(_)) {
         return each(value);
@@ -94,9 +94,9 @@ impl<'a> Builder<'a> {
     /// [`Builder::preserve`] the row says whether the header lets the element
     /// print as JSX, for [`Builder::write_element`].
     ///
-    /// `Err` for a spread child and for a spread among the keys. One step, one
-    /// per operand, and the bytes of the names. Panics when the operands are
-    /// not those `element` and `keys` say.
+    /// One step, one per operand, and the bytes of the names. Panics when the
+    /// operands are not those `element` and `keys` say, and for a spread among
+    /// the keys (JSX spreads one object, and no child).
     pub fn jsx<'s>(
         &mut self,
         callee: J<'a>,
@@ -105,15 +105,13 @@ impl<'a> Builder<'a> {
         keys: impl ExactSizeIterator<Item = Key>,
         text: impl Fn(u32) -> &'s str,
         info: u32,
-    ) -> Result<J<'a>, Unsupported> {
+    ) -> J<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
         let children = element.children.unwrap_or(0) as usize;
         let said = 1 + usize::from(element.spread) + keys.len() + children + usize::from(element.key);
         assert_eq!(count, said, "the operands of an element");
-        if self.operands[start..].iter().any(|operand| operand.row.kind == Kind::Spread) {
-            return Err(Unsupported("standalone spread"));
-        }
+        debug_assert!(self.operands[start..].iter().all(|operand| operand.row.kind != Kind::Spread), "{MISPLACED_SPREAD}");
         let mut flags = callee.row.flags;
         let Self { ast, operands, .. } = self;
         let mut operands = operands.drain(start..).map(|operand| {
@@ -143,7 +141,7 @@ impl<'a> Builder<'a> {
                             printable = false;
                             symbol_key(ast)
                         }
-                        Key::Spread | Key::RecordSpread => return Err(Unsupported("standalone spread")),
+                        Key::Spread | Key::RecordSpread => unreachable!("the spread of an element is no property"),
                     };
                     properties.push(shape::property(key, next(), ast));
                 }
@@ -173,7 +171,7 @@ impl<'a> Builder<'a> {
             aux |= jsx::PRESERVE | if fragment { jsx::FRAGMENT } else { 0 };
         }
         let expr = Expression::new_call_expression(SPAN, callee.expr, None, arguments, false, &self.ast);
-        Ok(self.attach(expr, Row { flags, kind: Kind::Jsx, aux, payload: info }))
+        self.attach(expr, Row { flags, kind: Kind::Jsx, aux, payload: info })
     }
 
     /// Whether JSX can name `tag` (`printer::is_jsx_tag`): an intrinsic
