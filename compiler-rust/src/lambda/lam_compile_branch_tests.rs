@@ -134,6 +134,40 @@ fn a_conditional_with_pure_branches_is_a_statement() {
     assert_eq!(compiler.compile_effect_block(&mut a, value).len(), 1);
 }
 
+/// lam_compile.ml:1701-1716: a conditional in return position is one returned
+/// value only when neither branch needs statements, and a conditional with
+/// pure arms is a statement, also when its test is pure too.
+#[test]
+fn a_returned_conditional_is_a_value_only_without_statements() {
+    for (statement, pure_test) in [(false, false), (true, false), (true, true)] {
+        let mut a = LamArena::new();
+        let mut compiler = LambdaCompiler::new();
+        let mut branch = || {
+            let head = call(&mut a, LamLoc::NONE);
+            let mut lam = head;
+            if statement {
+                let test = if pure_test {
+                    a.var(Ident::new("y", 8, IdentFlags::NONE))
+                } else {
+                    call(&mut a, LamLoc::NONE)
+                };
+                let one = a.const_(Constant::Int { i: 1, comment: None });
+                let two = a.const_(Constant::Int { i: 2, comment: None });
+                let conditional = a.if_raw(test, one, two);
+                lam = a.seq_raw(head, conditional);
+            }
+            let last = call(&mut a, LamLoc::NONE);
+            a.seq_raw(lam, last)
+        };
+        let (then_, else_) = (branch(), branch());
+        let test = a.var(Ident::new("x", 9, IdentFlags::NONE));
+        let lam = a.if_raw(test, then_, else_);
+        let block = compiler.compile_return_output(&mut a, lam).block;
+        let returned = matches!(compiler.j.sk(block[0]), StmtKind::Return(_));
+        assert_eq!(returned, !statement, "statement {statement}, pure test {pure_test}");
+    }
+}
+
 /// The leading expressions of a branch are one statement in every
 /// continuation, so the flatten pass drops its location
 /// (js_pass_flatten.ml:36-41).

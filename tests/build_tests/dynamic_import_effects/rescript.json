@@ -1,0 +1,12 @@
+{
+  "name": "dynamic_import_effects",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  },
+  "warnings": {
+    "number": "-32"
+  }
+}

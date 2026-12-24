@@ -6137,8 +6137,12 @@ fn touch_manifest_cyclic_abbrev_check(
             break;
         }
         seen.push(current_repr);
-        let Some(expanded) = crate::types::ctype::expand_abbrev_opt_once(ctx, env, current_repr)
-        else {
+        let Ok(Some(expanded)) = crate::types::ctype::expand_abbrev_opt_once(
+            ctx,
+            env,
+            current_repr,
+            crate::types::ctype::Clash::Undo,
+        ) else {
             if let crate::types::type_expr::TypeDesc::Tconstr { path, .. } =
                 &*ctx.get_desc(current_repr)
             {
@@ -6512,13 +6516,20 @@ fn check_well_founded(
         visited: im_rc::HashMap<TypeExprRef, WellFoundedParents>,
     }
 
+    /// What ends the check: an error, or OCaml's `Unify` for an argument that
+    /// is no instance of its parameter.
+    enum Stop {
+        Error(TypeModError),
+        Clash,
+    }
+
     impl WellFounded<'_> {
         fn check(
             &mut self,
             ty0: TypeExprRef,
             parents: &WellFoundedParents,
             ty: TypeExprRef,
-        ) -> TypeModResult<()> {
+        ) -> Result<(), Stop> {
             let ctx = self.ctx;
             let ty = ctx.repr(ty);
             if parents.contains(&ty) {
@@ -6526,7 +6537,7 @@ fn check_well_founded(
                     &*ctx.get_desc(ctx.repr(ty0)),
                     TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
                 );
-                return Err(if is_path {
+                return Err(Stop::Error(if is_path {
                     TypeModError::RecursiveAbbrev {
                         loc: self.loc,
                         name: self.path.name(),
@@ -6537,7 +6548,7 @@ fn check_well_founded(
                         name: self.path.name(),
                         ty: ty0,
                     }
-                });
+                }));
             }
             let (fini, parents) = match self.visited.get(&ty) {
                 Some(prev) if parents.is_subset(prev) => (true, parents.clone()),
@@ -6580,12 +6591,18 @@ fn check_well_founded(
                         }
                         arg_exn
                     };
-                    match crate::types::ctype::expand_abbrev_opt_once(ctx, self.env, ty) {
-                        Some(expanded) => {
+                    match crate::types::ctype::expand_abbrev_opt_once(
+                        ctx,
+                        self.env,
+                        ty,
+                        crate::types::ctype::Clash::Keep,
+                    ) {
+                        Ok(Some(expanded)) => {
                             let ty0 = if parents.is_empty() { ty } else { ty0 };
                             self.check(ty0, &parents.update(ty), expanded)
                         }
-                        None => arg_exn,
+                        Ok(None) => arg_exn,
+                        Err(_) => Err(Stop::Clash),
                     }
                 }
                 _ => arg_exn,
@@ -6641,7 +6658,17 @@ fn check_well_founded(
         to_check,
         visited: im_rc::HashMap::new(),
     };
-    checker.check(ty, &WellFoundedParents::new(), ty)
+    let snapshot = ctx.snapshot_type_state();
+    match checker.check(ty, &WellFoundedParents::new(), ty) {
+        Ok(()) => Ok(()),
+        // "Will be detected by check_recursion" (typedecl.ml:990-992), or by
+        // `check_constraints`: nothing of the walk is left.
+        Err(Stop::Clash) => {
+            ctx.restore_type_state(snapshot);
+            Ok(())
+        }
+        Err(Stop::Error(error)) => Err(error),
+    }
 }
 
 /// OCaml `Typedecl.check_well_founded_manifest` (typedecl.ml:943-947).

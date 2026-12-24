@@ -646,17 +646,6 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-pub(crate) fn raw_typeof_comparison(
-    expr: Expr,
-    op: BinOp,
-    type_name: &str,
-    j: &mut JsArena,
-) -> Expr {
-    let typeof_expr = ocaml_typeof_expr(expr, j);
-    let name = E::string(type_name, j);
-    E::bin(op, typeof_expr, name, j)
-}
-
 pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
     if !js_expr_no_side_effects(a, target) {
         return None;
@@ -688,8 +677,13 @@ fn record_block_field(a: &JsArena, target: Expr, field: &str) -> Option<Option<E
     }
 }
 
+/// `record_access` (js_exp_make.ml:565) of a record literal without effect: the
+/// value of `field`. The block of a sparse record lacks the fields that are not
+/// written; OCaml's holds `undefined` at their positions.
+///
+/// Cost: one step per node of the literal and per field.
 pub(crate) fn pure_record_field_item(
-    a: &JsArena,
+    a: &mut JsArena,
     target: Expr,
     field: &str,
     idx: i32,
@@ -699,6 +693,12 @@ pub(crate) fn pure_record_field_item(
     }
 
     match record_block_field(a, target, field) {
+        Some(None)
+            if matches!(a.ek(target), ExprKind::CamlBlock(_, _, tag)
+                if a.tag(tag).is_sparse_at(idx)) =>
+        {
+            Some(E::undefined(false, a))
+        }
         Some(found) => found,
         None => pure_indexed_block_item(a, target, idx),
     }
@@ -812,7 +812,8 @@ pub(crate) fn string_switch_iife(
 }
 
 pub(crate) fn is_type_object_expr(expr: Expr, j: &mut JsArena) -> Expr {
-    raw_typeof_comparison(expr, BinOp::EqEqEq, "object", j)
+    let (typeof_, object) = (ocaml_typeof_expr(expr, j), E::string("object", j));
+    E::string_equal(typeof_, object, j)
 }
 
 pub(crate) fn int_bnot(expr: Expr, j: &mut JsArena) -> Expr {

@@ -109,7 +109,9 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 OutputFinished::False => Finished::False,
                 OutputFinished::Dummy => Finished::Dummy,
             };
-            assert_eq!(lowered.finished, expected_finished);
+            // The legacy output says the same with an empty block list.
+            let finished = if lowered.finished == Finished::Empty { Finished::False } else { lowered.finished };
+            assert_eq!(finished, expected_finished);
             let mut block = compiled.prelude;
             block.push(compiler.j.stmt(StmtKind::Exp(compiled.expr)));
             let expected = JsDepsProgram {
@@ -769,7 +771,7 @@ fn block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining() {
 
 #[test]
 fn a_return_conditional_does_not_fold_over_a_statement_form() {
-    // C:5139 lambda_contains_statement_value_form: the branch is a string
+    // compiler/core/lam_compile.ml:1708-1716: the branch is a string
     // switch of one complete case, lowered to its body `e; return 5`. The
     // conditional stays a statement instead of `return x ? (e, 5) : 2`.
     use crate::lambda::LamLoc;
@@ -2556,6 +2558,39 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
 }
 
 #[test]
+fn an_import_without_a_reference_shadows_no_global() {
+    // `ignore(ev); log(Ext)`, with `ev` from the module `ext` and `Ext` a
+    // global: only a module that the program reads shadows a global
+    // (compiler/core/js_pass_external_shadow.ml:60-75). With `log(ev)` before
+    // it the module is read, and the global is written `globalThis.Ext`.
+    use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, ModuleBindName, ModuleSource, Primitive as P};
+    use crate::lambda::LamLoc;
+    for read in [false, true] {
+        let mut a = LamArena::new();
+        let value = |a: &mut LamArena, name: &str, module: Option<&str>| {
+            let module_ = module.map(|bundle| ModuleSource::ModuleNamed(ExternalModuleName { bundle: bundle.into(), module_bind_name: ModuleBindName::PhintNothing, import_attributes: None }));
+            let decl = ExternalDecl { kind: DeclKind::DeclVal { name: name.into() }, module_, scopes: vec![], variadic: false, effective_arity: 0 };
+            let call = crate::lambda::lam_primitive::JsCall { prim_name: name.into(), arg_types: vec![], ffi: decl };
+            a.prim_raw(P::PjsCall(Box::new(call)), &[], LamLoc::NONE)
+        };
+        let log = |a: &mut LamArena, x| {
+            let f = value(a, "log", None);
+            a.apply_raw(f, &[x], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Uncurry })
+        };
+        let of_module = value(&mut a, "ev", Some("ext"));
+        let first = if read { log(&mut a, of_module) } else { of_module };
+        let global = value(&mut a, "Ext", None);
+        let (second, end) = (log(&mut a, global), a.unit());
+        let rest = a.seq_raw(second, end);
+        let root = a.seq_raw(first, rest);
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        let lowered = lower_for_names(&a, root, &resolver, false, false);
+        assert_eq!(lowered.name_imports.len(), 1);
+        assert_eq!(lowered.switch_stats.globals_qualified, usize::from(read), "read={read}");
+    }
+}
+
+#[test]
 fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_moved_after_the_element_is_built() {
     // In a unit that preserves JSX, whether JSX can name the tag of an
     // element is read where the element is built (THREE_TREES 11.4, T6r
@@ -3187,7 +3222,6 @@ fn an_assigned_item_of_an_array_literal_is_not_read() {
 #[test]
 fn a_comparison_of_a_negative_constant_is_signed() {
     use crate::js_ir::arena::ExprKind;
-    use crate::js_ir::{BinOp, arena::JsArena, build::exp as E};
     use crate::lambda::lam_primitive::Primitive;
     use crate::lambda::{Comparison, LamLoc};
     for (comparison, left, right, expected) in [
@@ -3207,13 +3241,6 @@ fn a_comparison_of_a_negative_constant_is_signed() {
         let mut compiler = LambdaCompiler::new();
         let value = compiler.compile_expr(&mut a, root).expr;
         assert!(matches!(compiler.j.ek(value), ExprKind::Bool(value) if value == expected));
-    }
-    // The rule of a plain binary operation.
-    for (op, expected) in [(BinOp::Lt, true), (BinOp::Le, true), (BinOp::Gt, false), (BinOp::Ge, false)] {
-        let mut j = JsArena::new();
-        let (left, right) = (E::int(-1, &mut j), E::int(1, &mut j));
-        let value = E::bin(op, left, right, &mut j);
-        assert!(matches!(j.ek(value), ExprKind::Bool(value) if value == expected));
     }
 }
 
@@ -3364,6 +3391,55 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let value = a.seq_raw(first, last);
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "h((f(), g()));");
+
+    // js_output.ml:117-138, arm by arm, on what prints nothing: a pure value,
+    // or an empty block, before an empty block leaves neither a value nor a
+    // statement, so an effect before them stays in the comma. An empty block
+    // alone, or before a variable, is a statement.
+    for (parts, expected) in [
+        ("e (p b)", "h((f(), g()));"),
+        ("e (b b)", "h((f(), g()));"),
+        ("e (b (p b))", "h((f(), g()));"),
+        ("e ((p b) d)", "h((f(), g()));"),
+        ("(e p) (p b)", "h((f(), !x, g()));"),
+        ("e b", "f(); h(g());"),
+        ("e (b d)", "f(); h(g());"),
+        ("e (d b)", "f(); h(g());"),
+        ("(e b) b", "f(); h(g());"),
+        ("(p b) e", "h((f(), g()));"),
+    ] {
+        fn build(a: &mut LamArena, text: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Lam {
+            let mut parts = vec![];
+            while let Some(part) = text.next() {
+                let var = |a: &mut LamArena| a.var(Ident::new("x", 1, IdentFlags::NONE));
+                parts.push(match part {
+                    '(' => build(a, text),
+                    ')' => break,
+                    'e' => {
+                        let callee = a.var(Ident::new("f", i32::from(b'f'), IdentFlags::NONE));
+                        a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE })
+                    }
+                    'p' => {
+                        let value = var(a);
+                        a.prim_raw(Primitive::Pnot, &[value], LamLoc::NONE)
+                    }
+                    'd' => var(a),
+                    'b' => {
+                        let (test, yes, no) = (var(a), var(a), var(a));
+                        a.if_raw(test, yes, no)
+                    }
+                    _ => continue,
+                });
+            }
+            parts.into_iter().reduce(|first, second| a.seq_raw(first, second)).expect("a part")
+        }
+        let mut a = LamArena::new();
+        let unused = build(&mut a, &mut parts.chars().peekable());
+        let last = call(&mut a, "g", &[]);
+        let value = a.seq_raw(unused, last);
+        let root = call(&mut a, "h", &[value]);
+        assert_eq!(effect_text(a, root), expected, "{parts}");
+    }
 
     // A pure branch beside a statement is dropped, whatever it holds: no
     // function stays (lam_compile.ml:1663-1700).

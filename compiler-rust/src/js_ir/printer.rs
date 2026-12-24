@@ -861,8 +861,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -888,8 +890,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -4172,6 +4176,40 @@ mod tests {
     use crate::js_ir::test_util::{test_fun, test_props};
     use crate::js_ir::{CallInfo, JsRawInfo, ModuleId};
     use crate::lambda::TagInfo;
+
+    /// `P.brace_vgroup` (ext_pp.ml:178) closes on a line of its own.
+    #[test]
+    fn an_empty_default_leaves_the_closing_brace_on_its_own_line() {
+        let mut j = JsArena::new();
+        let clause = Clause {
+            body: j.stmt_list(&[]),
+            should_break: true,
+            comment: None,
+            source_loc: None,
+        };
+        let empty = Some(j.stmt_list(&[]));
+        let int = j.int_switch_id(IntSwitchInfo {
+            clauses: vec![(1, clause)],
+            default: empty,
+        });
+        let string = j.string_switch_id(StringSwitchInfo {
+            clauses: vec![StringClauseInfo {
+                tag_type: SwitchCaseTag::Int(1),
+                clause,
+            }],
+            default: empty,
+        });
+        let x = JE::var(Ident::create_local("x"), &mut j);
+        for kind in [StmtKind::IntSwitch(x, int), StmtKind::StringSwitch(x, string)] {
+            let stmt = j.stmt(kind);
+            let mut printer = JsPrinter::new(&j);
+            printer.print_statements(&[stmt], false);
+            assert_eq!(
+                printer.into_output(),
+                "switch (x) {\n  case 1 :\n    break;\n  default:\n    \n}"
+            );
+        }
+    }
 
     /// Prints `body` as a function body.
     fn print_function_body_of(j: &JsArena, body: &[Stmt], return_unit: bool) -> String {

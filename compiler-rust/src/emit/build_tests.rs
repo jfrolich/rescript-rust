@@ -1,6 +1,7 @@
 //! The walk of the JS IR into the builder (THREE_TREES 11.4, "The opt-in
 //! printer on the builder"), against the legacy printer; and the copy of a unit
 //! that every file of a test is printed from too.
+use super::super::builder::Kind;
 use super::super::builder_copy::{Fresh, Released};
 use super::*;
 use crate::js_ir::Number;
@@ -87,15 +88,21 @@ fn walked(a: &JsArena, block: &[Stmt]) -> Result<u64> {
 /// whose layout is a fixed point of it.
 fn oracle(a: JsArena, block: Vec<Stmt>, debug: bool) -> String {
     use super::super::builder_file::tests::reformatted;
+    let (legacy, actual) = written(a, block, debug).unwrap();
+    assert_eq!(reformatted(&legacy).unwrap(), actual, "{legacy}");
+    assert_eq!(reformatted(&actual).unwrap(), actual);
+    actual
+}
+
+/// The file of `block` as the legacy printer and as this one write it.
+fn written(a: JsArena, block: Vec<Stmt>, debug: bool) -> Result<(String, String)> {
     use crate::js_ir::arena::{JsDepsProgram, JsProgram};
     let p = JsDepsProgram { program: JsProgram::new_in(block, vec![], a), modules: vec![], side_effect: None };
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let legacy =
         crate::js_ir::program_printer::print_deps_program_with_directives_and_options(&p, Some(&resolver), &[], debug, false, true);
-    let (actual, _) = crate::emit::emit(&p, &resolver, &[], debug, false, true).unwrap();
-    assert_eq!(reformatted(&legacy).unwrap(), actual, "{legacy}");
-    assert_eq!(reformatted(&actual).unwrap(), actual);
-    actual
+    let (actual, _) = crate::emit::emit(&p, &resolver, &[], debug, false, true)?;
+    Ok((legacy, actual))
 }
 
 /// [`oracle`] of `values`, each in a declaration.
@@ -561,21 +568,24 @@ mod remaining_expression_tests {
         let inner = a.expr_commented(ExprKind::StringAppend(value, value), "keep me");
         let root = a.expr(ExprKind::StringAppend(value, inner));
         let statement = a.stmt(StmtKind::Exp(root));
-        let error = super::walked(&a, &[statement]).unwrap_err();
-        assert_eq!(error, Unsupported("non-decoration expression comment"));
+        let error = Unsupported("non-decoration expression comment");
         assert_eq!(walk::string_leaves(&a, root, &mut Vec::new(), |_| Ok(())), Err(error));
+        // The naming pass refuses the unit, so the walk does not look.
+        assert_eq!(super::written(a, vec![statement], false).unwrap_err(), error);
     }
 
     #[test]
     fn nullish_comparison_oracle() {
         let mut a = JsArena::new();
-        let value = a.expr(ExprKind::Bool(true));
+        // A node each, as every occurrence of a name has.
+        let name = a.ident_id(crate::ident::Ident::create_js("name"));
+        let (first, second) = (a.expr(ExprKind::Var(name)), a.expr(ExprKind::Var(name)));
         let null = a.expr(ExprKind::Null);
         let undefined = a.expr(ExprKind::Undefined { is_unit: false });
         let mut values = Vec::new();
         for (left, right) in [(null, undefined), (undefined, null), (null, null)] {
-            let left = a.expr(ExprKind::Bin(BinOp::EqEqEq, value, left));
-            let right = a.expr(ExprKind::Bin(BinOp::EqEqEq, value, right));
+            let left = a.expr(ExprKind::Bin(BinOp::EqEqEq, first, left));
+            let right = a.expr(ExprKind::Bin(BinOp::EqEqEq, second, right));
             values.push(a.expr(ExprKind::Bin(BinOp::Or, left, right)));
         }
         oracle(a, &values);

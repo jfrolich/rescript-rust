@@ -74,13 +74,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     pub(super) fn primitive_field(&mut self, idx: i32, info: &FieldDbgInfo, target: B::E) -> B::E {
         if let FieldDbgInfo::Module { name } = info {
             if let Some((module, None)) = self.js.qualified_of(&self.arena, B::of(&target)) {
-                let module_name = self.arena.pools.j_modules[module.index()].id.name();
                 // Acquire each immutable summary once per compilation, indexed
                 // by ImportId. Fields have names but no export handles yet.
                 if matches!(
                     self.module_constants[module.index()],
                     ModuleConstants::Unread
                 ) {
+                    self.note_asked(module);
+                    let module_name = self.arena.pools.j_modules[module.index()].id.name();
                     self.module_constants[module.index()] = match self
                         .resolver
                         .and_then(|r| r.module_cmj_export_constants(module_name))

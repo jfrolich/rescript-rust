@@ -172,7 +172,8 @@ impl LambdaCompiler {
         let resolver = &self.module_path_resolver;
         let constants = super::lam_compile::cached_cmj_table(
             &mut self.cmj_constant_cache,
-            module.id.name(),
+            &module.id,
+            &mut self.registered_modules,
             || {
                 resolver
                     .as_ref()
@@ -211,7 +212,7 @@ impl LambdaCompiler {
             FieldDbgInfo::Record { name }
             | FieldDbgInfo::RecordInline { name }
             | FieldDbgInfo::RecordExtension { name } => {
-                pure_record_field_item(&self.j, target, name, idx).unwrap_or_else(|| {
+                pure_record_field_item(&mut self.j, target, name, idx).unwrap_or_else(|| {
                     // OCaml `record_access` keeps the field position in
                     // `Static_index` so `js_pass_flatten_and_mark_dead` can
                     // substitute projections from materialized blocks

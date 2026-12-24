@@ -157,6 +157,9 @@ pub trait Realizer<B: js::Js> {
     /// `seq` in effect position, where the tail may have pushed statements
     /// after `slot`.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B>;
+    /// `second`, used for its effect, after the empty block of a pure
+    /// conditional.
+    fn after_block(&mut self, second: Out<B>) -> Out<B>;
     /// An effect as a statement before its tail.
     fn effect(&mut self, first: B::E) -> Span;
     /// K6: C:5144 compile_if_return_output; combine lowered branches.
@@ -436,11 +439,14 @@ pub(crate) struct Options<'a> {
     /// with those the legacy pass takes on the program before it
     /// (`shadow::compare_decisions`). One step per node exported.
     pub keep_unsealed: bool,
+    /// The modules the passes before the lowering asked for, in order
+    /// (`State::registered_modules`).
+    pub registered: &'a [crate::js_ir::ModuleId],
 }
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[] }
     }
 }
 
@@ -529,9 +535,12 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    /// The external modules, each where its first reference was lowered, and
-    /// the modules of dynamic imports (compiler/core/lam_compile_env.ml:65-95,
-    /// 146-153): imported also when no reference is left.
+    /// The modules in the order in which they were first asked for, each once:
+    /// another module where its exports were first read, an external module
+    /// where its first reference was lowered, and the modules of dynamic
+    /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
+    /// imported also when no reference is left, and statically or not as
+    /// their entry says.
     registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
@@ -924,7 +933,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
-        globals::decide(&mut self.arena, &self.idents, &self.registered_modules);
+        globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
         let sealed = self.names.sealed();
@@ -993,10 +1002,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
-        // A registered external module that no longer has a reference.
+        // A registered module that has an effect and no reference any more.
         storage.imports.extend(self.registered_modules.iter().copied().filter(|import| {
-            !modules[import.index()].dynamic_import
+            let module = &modules[import.index()];
+            !module.dynamic_import
                 && scope.import_uses.get(import.index()).is_none_or(|&uses| uses == 0)
+                && (!matches!(module.kind, crate::js_ir::Kind::Ml)
+                    || self.resolver.is_none_or(|resolver| resolver.module_side_effect_reason(module).is_some()))
         }));
         storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out
@@ -1304,19 +1316,43 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     fn hold(&mut self) -> u32 {
         self.statements.reserve()
     }
-    /// The head is a statement in `slot` when the tail is one, also one that
-    /// prints nothing (compiler/core/js_output.ml:131-137), else a comma with the tail's
-    /// value. O(1), plus the scan of a tail without statements.
+    /// compiler/core/js_output.ml:117-138 append_output of a value and the
+    /// output of its tail. The head is a statement in `slot` when the tail is
+    /// one, also an empty block, which leaves nothing of a head without
+    /// effect. Else it is a comma with the tail's value, or the value itself.
+    /// O(1), plus the scan of a tail without statements.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
         let run = self.statements.since(Span { start: slot, len: 0 });
-        let is_statement = second.value.is_none() && second.finished != Finished::Dummy;
-        if is_statement || self.statements.has_statements(run) {
+        if self.statements.has_statements(run) {
             self.hold_effect(slot, first);
             return Out { stmts: run, ..second };
+        }
+        if second.value.is_none() && second.finished == Finished::False {
+            if !self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+                self.hold_effect(slot, first);
+                return Out { stmts: run, ..second };
+            }
+            self.js.release(&mut self.arena, first);
+            self.statements.remove_empty(run);
+            return Out { stmts: self.statements.mark(), value: None, finished: Finished::Empty };
         }
         self.statements.remove_empty(run);
         let stmts = self.statements.mark();
         self.seq(cx, first, Out { stmts, ..second })
+    }
+    /// compiler/core/js_output.ml:117-138 append_output of `[Block []]` and
+    /// `second`: `dummy` leaves the block, everything else opens it. O(1),
+    /// plus the scan of an output without statements.
+    fn after_block(&mut self, second: Out<B>) -> Out<B> {
+        if second.value.is_some() || self.statements.has_statements(second.stmts) {
+            return second;
+        }
+        let finished = match second.finished {
+            Finished::True => Finished::True,
+            Finished::Dummy => Finished::False,
+            Finished::False | Finished::Empty => Finished::Empty,
+        };
+        Out { finished, ..second }
     }
     /// The head of a deferred sequence as a statement. O(1).
     fn effect(&mut self, first: B::E) -> Span {

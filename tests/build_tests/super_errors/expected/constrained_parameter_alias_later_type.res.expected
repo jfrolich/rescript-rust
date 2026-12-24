@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_alias_later_type.res[0m:[2m2:19-25[0m
+
+  1 [2m│[0m // `t2` and `t0` are declared after the use that breaks the constraint.
+  [1;31m2[0m [2m│[0m type rec t1 = {x: [1;31mt2<int>[0m}
+  3 [2m│[0m and t2<'p0> = array<'p0> constraint 'p0 = t0
+  4 [2m│[0m and t0 = bool
+
+  Constraints are not satisfied in this type.
+  Type t2<int> should be an instance of t2<t0>

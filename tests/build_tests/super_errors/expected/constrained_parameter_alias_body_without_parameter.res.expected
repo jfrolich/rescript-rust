@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_alias_body_without_parameter.res[0m:[2m1:19-25[0m
+
+  [1;31m1[0m [2m│[0m type rec t1 = {x: [1;31mt2<int>[0m}
+  2 [2m│[0m and t2<'p0> = array<t0> constraint 'p0 = t0
+  3 [2m│[0m and t0 = bool
+
+  Constraints are not satisfied in this type.
+  Type t2<int> should be an instance of t2<t0>
