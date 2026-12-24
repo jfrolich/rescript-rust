@@ -595,6 +595,9 @@ pub struct ParseArena {
     /// Whether the builtin spice mapper stands in for a configured external
     /// spice derive (see `binary_ast::derive`).
     builtin_spice_disabled: bool,
+    /// The built-in PPX, which drops the `l` of an integer such as `1l`, does
+    /// not run on this tree (bs_builtin_ppx.ml:144).
+    integer_suffix_kept: bool,
     /// Why the derive seam plans no item of this tree, or `None` when it
     /// plans. Only a tree that is compiled in the same process is planned:
     /// one that is stored, printed or handed to another program holds syntax.
@@ -1104,6 +1107,7 @@ impl Default for ParseArena {
             value_constraint_varify_errors: HashMap::new(),
             ppx_deferred_error: None,
             builtin_spice_disabled: false,
+            integer_suffix_kept: false,
             derived_plans_off: Some(crate::binary_ast::derive::GeneralReason::Switch),
             experimental_let_unwrap: false,
             used_attributes: std::sync::Mutex::new(HashSet::new()),
@@ -3430,6 +3434,17 @@ impl ParseArena {
         self.builtin_spice_disabled = !enabled;
     }
 
+    /// The built-in PPX does not run: an integer keeps its `l` suffix, which
+    /// the type checker does not know.
+    pub fn keep_integer_suffix(&mut self) {
+        self.integer_suffix_kept = true;
+    }
+
+    /// Whether [`Self::keep_integer_suffix`] was called. O(1).
+    pub fn integer_suffix_kept(&self) -> bool {
+        self.integer_suffix_kept
+    }
+
     /// Let the derive seam plan items (`None`), or keep every item on the
     /// general path for `off`. Cost: O(1).
     pub fn set_derived_plans(&mut self, off: Option<crate::binary_ast::derive::GeneralReason>) {
@@ -3786,6 +3801,26 @@ impl ParseArena {
     #[inline]
     pub fn get_mod_expr(&self, idx: ModExprIdx) -> &ModuleExpr {
         self.mod_exprs.get(idx)
+    }
+
+    /// The module expressions allocated so far, in allocation order.
+    pub fn mod_expr_indices(&self) -> impl Iterator<Item = ModExprIdx> + use<> {
+        (0..self.mod_exprs.len() as u32).map(ModExprIdx)
+    }
+
+    /// Get a module expression by index, to change it in place.
+    pub fn get_mod_expr_mut(&mut self, idx: ModExprIdx) -> &mut ModuleExpr {
+        self.mod_exprs.get_mut(idx)
+    }
+
+    /// The module types allocated so far, in allocation order.
+    pub fn mod_type_indices(&self) -> impl Iterator<Item = ModTypeIdx> + use<> {
+        (0..self.mod_types.len() as u32).map(ModTypeIdx)
+    }
+
+    /// Get a module type by index, to change it in place.
+    pub fn get_mod_type_mut(&mut self, idx: ModTypeIdx) -> &mut ModuleType {
+        self.mod_types.get_mut(idx)
     }
 
     /// Push a module type into the arena and return its index.

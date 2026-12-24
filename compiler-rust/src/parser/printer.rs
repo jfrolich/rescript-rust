@@ -9313,7 +9313,9 @@ fn print_value_description(
     let prim_doc = if is_external {
         // res_printer.ml:1266-1273.
         let s = match &val_desc.pval_prim {
-            Some(PrimitiveRepr::PrimName(s)) => arena.get_string(*s),
+            Some(PrimitiveRepr::PrimName(s) | PrimitiveRepr::PrimRefused { name: s, .. }) => {
+                arena.get_string(*s)
+            }
             Some(PrimitiveRepr::PrimFfi { name, .. }) => name.as_str(),
             Some(PrimitiveRepr::PrimInlineConst(_)) | None => "",
         };
