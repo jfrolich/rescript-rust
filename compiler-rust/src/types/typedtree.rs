@@ -762,8 +762,12 @@ pub enum ModuleCoercion {
 pub struct PrimitiveCoercion {
     /// Primitive description.
     pub pc_desc: crate::types::PrimitiveDescription,
-    /// Type of the primitive (from the signature).
+    /// Type of the primitive (from the signature), with the types of the
+    /// implementation in place of those the signature declares.
     pub pc_type: crate::types::TypeExprRef,
+    /// The environment of the inclusion, which knows the types of `pc_type`
+    /// (`pc_env`, includecore.ml:58).
+    pub pc_env: EnvRef,
     /// Location of the primitive declaration (its `val_loc`), resolved
     /// through the compilation's `TypeContext`.
     pub pc_loc: crate::types::DeclLoc,
