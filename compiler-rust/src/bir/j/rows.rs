@@ -474,11 +474,15 @@ impl Js for Rows {
     }
     #[inline]
     fn await_(&mut self, a: &mut Pools, value: E) -> E {
-        self.leaf(a, View::JAwait { value: value.0 }, 0)
+        let node = self.leaf(a, View::JAwait { value: value.0 }, 0);
+        plain::copy_cold(a, value.0, node.0);
+        node
     }
     #[inline]
     fn spread(&mut self, a: &mut Pools, value: E) -> E {
-        self.leaf(a, View::JSpread { value: value.0 }, 0)
+        let node = self.leaf(a, View::JSpread { value: value.0 }, 0);
+        plain::copy_cold(a, value.0, node.0);
+        node
     }
     #[inline]
     fn optional(&mut self, a: &mut Pools, value: E, identity: bool) -> E {

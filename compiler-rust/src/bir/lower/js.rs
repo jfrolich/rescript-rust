@@ -258,9 +258,11 @@ pub trait Js {
     /// `object.name`; `position` is the field's position in its block,
     /// `tag` says the read is of a block's tag.
     fn dot(&mut self, a: &mut Pools, object: Self::E, name: StrId, position: FieldPos, tag: bool) -> Self::E;
-    /// `await value`.
+    /// `await value`, with the location and comment of `value`, which keeps
+    /// them (lam_compile_primitive.ml:615). O(1).
     fn await_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// `...value`.
+    /// `...value`, with the location and comment of `value`, which keeps
+    /// them (js_exp_make.ml:1835). O(1).
     fn spread(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// `Some(value)`; `identity` says it prints as its value.
     fn optional(&mut self, a: &mut Pools, value: Self::E, identity: bool) -> Self::E;

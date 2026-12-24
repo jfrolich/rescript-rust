@@ -1628,18 +1628,23 @@ impl<'r> JsPrinter<'r> {
 
     fn print_expression_with_mark(&mut self, expr: Expr, level: u8, mark: bool) {
         let a = self.a;
+        self.print_expression_cold(expr, mark);
+        self.print_expression_desc(a.ek(expr), level);
+    }
+
+    /// What `expression` writes before the expression itself: its comment,
+    /// then its mark (js_dump.ml:564-566). O(1).
+    fn print_expression_cold(&mut self, expr: Expr, mark: bool) {
+        let a = self.a;
         let cold = a.expr_cold(expr);
-        // Print comment if present
         if let Some(comment) = cold.comment {
             self.write("/* ");
             self.write(a.text(comment));
             self.write(" */");
         }
-
         if mark {
             self.mark_source_loc(cold.source_loc);
         }
-        self.print_expression_desc(a.ek(expr), level);
     }
 
     fn paren_if(&mut self, needs_paren: bool, action: impl FnOnce(&mut Self)) {
@@ -2425,6 +2430,9 @@ impl<'r> JsPrinter<'r> {
     fn print_object_entry(&mut self, name: PropName, value: Expr) {
         match name {
             PropName::Spread | PropName::RecordSpread => {
+                // js_dump.ml:1015 `{e with expression_desc = Spread e}`: the
+                // value's comment and location, before the dots and after.
+                self.print_expression_cold(value, true);
                 self.write("...");
                 self.print_expression(value, 13);
             }
