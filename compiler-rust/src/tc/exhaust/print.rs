@@ -10,7 +10,7 @@ use crate::parser::ast::{
 use crate::tc::pattern::*;
 #[cfg(test)]
 use crate::tc::steps;
-use crate::types::decl::Constant;
+use crate::types::typedtree::Constant;
 use crate::types::typecore::untype_constant;
 
 /// `optional_field_state` (28).
@@ -38,12 +38,17 @@ fn is_named(host: &impl Host, pat: u32, name: &str) -> Option<Option<u32>> {
 }
 
 /// `classify_optional_field_state` (39). Every constructor of a
-/// counterexample is one it calls generated. One step a `Some`.
+/// counterexample is one it calls generated, but the `Some` that typing it
+/// again put around a field's pattern (`wrap_some`,
+/// compiler/ml/typecore.ml:1339). One step a `Some`.
 fn state_of(host: &impl Host, mut pat: u32) -> Field {
     let mut inside = false;
     loop {
         #[cfg(test)]
         steps::tick();
+        if host.pats().rows[pat as usize].flags & IMPLICIT_OPTION != 0 {
+            return Field::Normal;
+        }
         if is_named(host, pat, "None") == Some(None) {
             return if inside { Field::PresentNone } else { Field::Missing };
         }

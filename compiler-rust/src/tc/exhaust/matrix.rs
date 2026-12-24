@@ -222,8 +222,8 @@ pub const SOME_OTHER_TAG: u32 = NONE;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Unused,
-    /// This side of an or-pattern in it.
-    UnusedPart(u32),
+    /// A side of an or-pattern in it: the node, and 0 or 1.
+    UnusedPart(u32, u32),
 }
 
 /// `answer` (1539).
@@ -231,7 +231,8 @@ pub enum Verdict {
 enum Use {
     Used,
     Unused,
-    /// The sides that are not, linked through [`Matrix::found`].
+    /// The sides that are not, linked through [`Matrix::found`]: twice the
+    /// or-pattern's node, and 1 for the second.
     Partly(Found),
 }
 
@@ -399,8 +400,8 @@ enum UseKind {
     /// The or-pattern `next` of `qs.ors` was checked.
     Elements { rows: (u32, u32), qs: UseRow, next: u32, sofar: Use },
     /// `every_both`: the first side was asked.
-    First { rows: (u32, u32), qs: UseRow, sides: (u32, u32) },
-    Second { first: Use, sides: (u32, u32) },
+    First { rows: (u32, u32), qs: UseRow, or: u32 },
+    Second { first: Use, or: u32 },
     Pieces { rows: (u32, u32), qs: UseRow, column: Column, q: u32, cuts: (u32, u32), piece: u32, sofar: Use },
 }
 
@@ -1680,8 +1681,9 @@ impl Matrix {
                         asked = Some(self.element(rows, qs, next - 1, answer));
                     }
                 }
-                UseKind::First { rows, qs, sides } => {
-                    self.wait_use(UseKind::Second { first: answer, sides });
+                UseKind::First { rows, qs, or } => {
+                    self.wait_use(UseKind::Second { first: answer, or });
+                    let sides = self.sides(or);
                     let right = UseRow { active: self.row_of(sides.1), ..qs };
                     if !self.relate(types, Relation::Compatible, sides.0, sides.1) {
                         asked = Some((rows, right));
@@ -1693,7 +1695,7 @@ impl Matrix {
                     self.use_rows.extend_from_within(rows.0 as usize..rows.1 as usize);
                     asked = Some(((first, self.use_rows.len() as u32), right));
                 }
-                UseKind::Second { first, sides } => answer = self.both(first, answer, sides),
+                UseKind::Second { first, or } => answer = self.both(first, answer, or),
                 UseKind::Pieces { rows, qs, column, q, cuts, piece, sofar } => {
                     let sofar = self.pieces_together(sofar, answer);
                     answer = sofar;
@@ -1820,10 +1822,15 @@ impl Matrix {
         }
         let rows = (first, self.use_rows.len() as u32);
         let qs = self.take_element(qs, element);
-        let node = self.nodes[self.pop(qs.active).0 as usize];
-        let sides = (self.lists[node.first as usize], self.lists[node.first as usize + 1]);
-        self.wait_use(UseKind::First { rows, qs, sides });
-        (rows, UseRow { active: self.row_of(sides.0), ..qs })
+        let or = self.pop(qs.active).0;
+        self.wait_use(UseKind::First { rows, qs, or });
+        let left = self.sides(or).0;
+        (rows, UseRow { active: self.row_of(left), ..qs })
+    }
+
+    fn sides(&self, or: u32) -> (u32, u32) {
+        let first = self.nodes[or as usize].first as usize;
+        (self.lists[first], self.lists[first + 1])
     }
 
     fn take_element(&mut self, row: UseRow, element: u32) -> UseRow {
@@ -1883,14 +1890,14 @@ impl Matrix {
     }
 
     /// What `every_both` makes of its two answers. O(1).
-    fn both(&mut self, left: Use, right: Use, sides: (u32, u32)) -> Use {
+    fn both(&mut self, left: Use, right: Use, or: u32) -> Use {
         let left_out = match left {
-            Use::Unused => self.one(sides.0),
+            Use::Unused => self.one(2 * or),
             Use::Used => NOTHING,
             Use::Partly(found) => found,
         };
         let right_out = match right {
-            Use::Unused => self.one(sides.1),
+            Use::Unused => self.one(2 * or + 1),
             Use::Used => NOTHING,
             Use::Partly(found) => found,
         };
@@ -2262,7 +2269,7 @@ impl Matrix {
                 let mut at = found.first;
                 while at != NONE {
                     let (node, next) = self.found[at as usize];
-                    out.push(Verdict::UnusedPart(node));
+                    out.push(Verdict::UnusedPart(node / 2, node % 2));
                     at = next;
                 }
             }

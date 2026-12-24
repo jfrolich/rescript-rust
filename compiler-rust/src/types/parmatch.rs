@@ -3649,7 +3649,7 @@ pub(crate) fn payload_liveness<'p>(ctx: &TypeContext, ta: &'p TypedArena, p: &'p
 }
 
 /// `Typedtree.iter_pattern_desc`'s children, in its order.
-fn pattern_children<'p>(ta: &'p TypedArena, p: &'p Pattern) -> Vec<&'p Pattern> {
+pub(crate) fn pattern_children<'p>(ta: &'p TypedArena, p: &'p Pattern) -> Vec<&'p Pattern> {
     match &p.pat_desc {
         PatternDesc::Tpat_alias(p, _, _) => vec![ta.pattern(*p)],
         PatternDesc::Tpat_tuple(ps) | PatternDesc::Tpat_array(ps) => ta.patterns(*ps).collect(),

@@ -166,6 +166,8 @@ pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
 #[allow(dead_code)]
 pub(crate) mod walk;
+pub(crate) mod exhaust;
+pub(crate) mod pattern;
 #[allow(dead_code)]
 pub(crate) mod foreign;
 pub(crate) mod unit;

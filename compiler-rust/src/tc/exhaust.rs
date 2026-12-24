@@ -5,6 +5,13 @@ pub(crate) mod check;
 pub(crate) mod matrix;
 pub(crate) mod print;
 
+#[cfg(test)]
+mod generate;
+#[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
+mod tests;
+
 /// A case of a match: 12 bytes. The cases of one match are a run of
 /// `WalkState::cases`, which live until the delayed checks have run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

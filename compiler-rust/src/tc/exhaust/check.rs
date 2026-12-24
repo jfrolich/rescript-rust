@@ -7,11 +7,11 @@ use super::{Case, Partial};
 #[cfg(test)]
 use crate::tc::steps;
 use crate::tc::pattern::*;
+use crate::ocaml_float::float_of_string;
 use crate::parse_arena::LocIdx;
 use crate::tc::Stop;
 use crate::types::typecore::{hash_number_as_i32, is_valid_hash_number};
 use std::cmp::Ordering;
-use std::ops::Range;
 
 /// The warnings of this file, each with a bit for [`Host::is_on`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +176,8 @@ pub struct Exhaust {
     /// The constants of the match: the word of its text or value, the node.
     ints: Vec<(i64, i64, u32)>,
     strings: Vec<(u32, u32)>,
-    floats: Vec<(f64, u32)>,
+    /// The value, the text and the node.
+    floats: Vec<(Option<f64>, u32, u32)>,
     bigints: Vec<(u32, u32)>,
     /// The key and first word of every dict entry, in the order met.
     keys: Vec<(u32, u32)>,
@@ -204,22 +205,24 @@ pub struct Exhaust {
 
 impl Pats {
     /// How many children a pattern has. O(1).
-    pub(super) fn count(&self, pat: Pat) -> u32 {
+    pub(crate) fn count(&self, pat: Pat) -> u32 {
         if pat.len == LONG { self.lists[pat.first as usize - 1] } else { u32::from(pat.len) }
     }
 
     /// The words of its children: from, to, how many apart, and which of them
     /// is the pattern. O(1).
-    pub(super) fn parts(&self, pat: Pat) -> (u32, u32, u32) {
+    pub(crate) fn parts(&self, pat: Pat) -> (u32, u32, u32) {
         let step = match pat.kind {
             PatKind::Any | PatKind::Var | PatKind::Alias | PatKind::Constant | PatKind::Interval => return (0, 0, 1),
             PatKind::Tuple | PatKind::Construct | PatKind::Variant | PatKind::Array | PatKind::Or => 1,
             PatKind::Record => 2,
             PatKind::Dict => 3,
         };
+        if pat.len == 0 {
+            return (0, 0, step);
+        }
         let first = pat.first + step - 1;
-        let count = if pat.kind == PatKind::Or { 2 } else { self.count(pat) };
-        if count == 0 { (0, 0, step) } else { (first, first + step * count, step) }
+        (first, first + step * self.count(pat), step)
     }
 }
 
@@ -233,19 +236,22 @@ fn compare_bigints(left: &str, right: &str) -> Ordering {
     split(left).cmp(&split(right))
 }
 
-/// `float_of_string` of a literal. O(characters).
-fn float(text: &str) -> f64 {
-    if text.contains('_') {
-        return text.replace('_', "").parse().unwrap_or(f64::NAN);
+/// `const_compare` (317) of two floats. OCaml stops at a literal like `0b1.5`,
+/// which `float_of_string` does not read; here it is its own value, as in
+/// `types::parmatch::const_compare`. O(characters) for such a one, else O(1).
+fn compare_floats(host: &impl Host, left: (Option<f64>, u32), right: (Option<f64>, u32)) -> Ordering {
+    match (left.0, right.0) {
+        (Some(left), Some(right)) => left.partial_cmp(&right).expect("a float literal is not nan"),
+        (None, None) => host.text(left.1).cmp(host.text(right.1)),
+        (left, right) => left.is_some().cmp(&right.is_some()),
     }
-    text.parse().unwrap_or(f64::NAN)
 }
 
 /// `Variant_runtime.same_literal_value` (compiler/ml/variant_runtime.ml:102).
-fn same_value(left: Literal, right: Literal) -> bool {
+fn same_value(left: Literal<'_>, right: Literal<'_>) -> bool {
     let number = |literal| match literal {
         Literal::Int(value) => Some(f64::from(value)),
-        Literal::Float(text) => Some(float(text)),
+        Literal::Float(text) => float_of_string(text),
         _ => None,
     };
     match (left, right) {
@@ -261,7 +267,7 @@ fn same_value(left: Literal, right: Literal) -> bool {
     }
 }
 
-fn literal_text(literal: Literal) -> String {
+fn literal_text(literal: Literal<'_>) -> String {
     match literal {
         Literal::String(text) => format!("\"{text}\""),
         Literal::Int(value) => value.to_string(),
@@ -331,7 +337,7 @@ impl Exhaust {
                 }
                 PatConstant::Float(text) => {
                     node.kind = Kind::Float;
-                    self.floats.push((float(host.text(text)), self.m.nodes.len() as u32));
+                    self.floats.push((float_of_string(host.text(text)), text, self.m.nodes.len() as u32));
                 }
                 PatConstant::Bigint(text) => {
                     node.kind = Kind::BigInt;
@@ -478,14 +484,14 @@ impl Exhaust {
             m.nodes[node as usize].place = m.measures.len() as u32 - 1;
         }
         self.strings.clear();
-        self.floats.sort_unstable_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
+        self.floats.sort_by(|left, right| compare_floats(host, (left.0, left.1), (right.0, right.1)));
         let mut before = None;
-        for &(value, node) in &self.floats {
+        for &(value, text, node) in &self.floats {
             tick();
-            if before != Some(value) {
-                let whole = value >= 0.0 && value < f64::from(u32::MAX) && value.fract() == 0.0;
-                m.measures.push(if whole { value as u32 } else { NONE });
-                before = Some(value);
+            if before.is_none_or(|before| compare_floats(host, before, (value, text)) != Ordering::Equal) {
+                let whole = |value: &f64| *value >= 0.0 && *value < f64::from(u32::MAX) && value.fract() == 0.0;
+                m.measures.push(value.filter(whole).map_or(NONE, |value| value as u32));
+                before = Some((value, text));
             }
             m.nodes[node as usize].place = m.measures.len() as u32 - 1;
         }
@@ -632,7 +638,6 @@ impl Exhaust {
                 Kind::Record => (pat.kind, pat.flags) = (PatKind::Record, source.expect("a record of the match").flags & REST),
             }
             if node.len > 0 {
-                let like = source.map(|source| (source, host.pats().lists[source.first as usize]));
                 if pat.len == LONG {
                     host.pats_mut().lists.push(node.len);
                 }
@@ -649,14 +654,15 @@ impl Exhaust {
                             let key = self.key_texts[position as usize];
                             host.pats_mut().lists.extend([key, u32::from(optional)]);
                         } else {
-                            let like = like.expect("a record of the match").1 & !FIELD_OPTIONAL;
+                            let source = source.expect("a record of the match");
+                            let like = host.pats().lists[source.first as usize] & !FIELD_OPTIONAL;
                             let member = host.label_like(like, position);
                             host.pats_mut().lists.push(member | if optional { FIELD_OPTIONAL } else { 0 });
                         }
                     }
                     host.pats_mut().lists.push(child);
                 }
-                if let Some((source, _)) = like
+                if let Some(source) = source
                     && pat.flags & REST != 0
                 {
                     let rest = host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
@@ -731,8 +737,11 @@ impl Exhaust {
             self.import(host, &all, How::Overlaps);
             let value = self.cases.pop().expect("the value");
             match self.m.matches_value(&self.cases, value) {
-                // `normalize_pat` has no answer for a dict (708), and the
-                // message is lost.
+                // `normalize_pat` stops at a dict (661), and
+                // `do_check_partial` makes no text of what stops (2132), so
+                // the warning has none, nor the hint. Nothing else it calls
+                // there can stop: an or-pattern is split before (1932), and a
+                // record only meets a record (589).
                 None => return String::new(),
                 Some(true) => text.push_str("\n(However, some guarded clause may match this value.)"),
                 Some(false) => {}
@@ -888,8 +897,10 @@ impl Exhaust {
         for at in 0..self.verdicts.len() {
             match self.verdicts[at] {
                 Verdict::Unused => host.warn(loc, Found::UnusedMatch(String::new())),
-                Verdict::UnusedPart(node) => {
-                    let part = self.m.nodes[node as usize].source as usize;
+                Verdict::UnusedPart(node, side) => {
+                    // The side as the source has it, with its aliases.
+                    let or = host.pats().rows[self.m.nodes[node as usize].source as usize];
+                    let part = host.pats().lists[(or.first + side) as usize] as usize;
                     let loc = host.pats().locs[part];
                     if host.pats().rows[part].flags & FROM_SPREAD == 0 && !self.reported.contains(&loc) {
                         host.warn(loc, Found::UnusedPattern(String::new()));
