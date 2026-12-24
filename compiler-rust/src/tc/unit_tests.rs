@@ -756,8 +756,8 @@ fn a_deep_item_that_declines_is_not_entered() {
     };
     for text in [
         nested("type t = ", "array<", ">") + "let x = 1",
-        nested("let x = ", "(y => ", ")"),
-        nested("module M = {let x = ", "(y => ", ")")
+        nested("let x = ", "[", "]"),
+        nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
             + "}",
