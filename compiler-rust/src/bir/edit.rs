@@ -896,14 +896,6 @@ impl Bir {
             _ => return (NodeFlags::default(), empty),
         };
         let view = node.view(&self.lists);
-        let tail = match view {
-            View::Const { value } => return (NodeFlags(if matches!(self.constant(value), Constant::Undefined(true)) {
-                NodeFlags::TRIVIAL_UNIT
-            } else { 0 }), empty),
-            View::Seq { second, .. } => Some(second),
-            View::Let { value: Some(_), body, .. } => Some(body),
-            _ => None,
-        };
         let loop_body = match view {
             View::While { body, .. }
             | View::ForOf { body, .. } | View::ForAwaitOf { body, .. } => Some(body),
@@ -916,7 +908,6 @@ impl Bir {
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => Some(scrutinee),
             _ => None,
         };
-        let mut unit = tail.is_some();
         let both = NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
         let mut facts = NodeFlags(if own { NodeFlags::HAS_STATEMENT } else { 0 });
         let mut loops = empty;
@@ -924,7 +915,6 @@ impl Bir {
             let child = view.child_at(at);
             let (flags, jumps) = child_facts(child);
             facts.0 |= flags.0 & both;
-            unit &= flags.contains(if tail == Some(child) { NodeFlags::TRIVIAL_UNIT } else { NodeFlags::PURE });
             if let Some(body) = loop_body {
                 if body == child {
                     if jumps.0 & L::SWITCH_JUMP != 0 { loops.0 |= L::NEEDS_LABEL; }
@@ -943,7 +933,6 @@ impl Bir {
                 }
             }
         }
-        if unit { facts.0 |= NodeFlags::TRIVIAL_UNIT; }
         (facts, loops)
     }
     /// O(affected ancestor edges and their direct operands); stops at an unchanged fact.
