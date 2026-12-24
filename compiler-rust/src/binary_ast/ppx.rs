@@ -1257,9 +1257,6 @@ struct UnusedAttributeSweep<'w> {
     stopped: bool,
     /// An error raised by the sweep (`Location.raise_errorf`).
     error: Option<PpxError>,
-    /// The location of the last resolved FFI external the sweep skipped. The
-    /// signature of the include that wraps a relative one has it too.
-    ffi_loc: Option<LocIdx>,
 }
 
 impl UnusedAttributeSweep<'_> {
@@ -1320,17 +1317,11 @@ macro_rules! validation_methods {
             }
             // bs_ast_invariant.ml `emit_external_warnings`: the type checker
             // checks a resolved FFI external in its resolved form
-            // (`check_resolved_attributes`), within its warning scope; so
-            // the signature of the include that wraps a relative one, which
-            // has its location, is not checked again.
-            match &vd.pval_prim {
-                Some(PrimitiveRepr::PrimRefused { .. }) => return,
-                Some(PrimitiveRepr::PrimFfi { .. }) => {
-                    sweep_state!(self, $state).ffi_loc = Some(vd.pval_loc);
-                    return;
-                }
-                None if sweep_state!(self, $state).ffi_loc == Some(vd.pval_loc) => return,
-                _ => {}
+            // (`check_resolved_attributes`), within its warning scope.
+            if let Some(PrimitiveRepr::PrimRefused { .. } | PrimitiveRepr::PrimFfi { .. }) =
+                &vd.pval_prim
+            {
+                return;
             }
             // bs_ast_invariant.ml:119-142.
             if let Some(PrimitiveRepr::PrimName(byte_name)) = &vd.pval_prim {
@@ -1614,7 +1605,11 @@ pub fn check_resolved_attributes(
     arena: &ParseArena,
     warnings: &mut Vec<PpxWarning>,
 ) -> Option<PpxError> {
-    let mut sweep = UnusedAttributeSweep { warnings, stopped: false, error: None, ffi_loc: None };
+    let mut sweep = UnusedAttributeSweep {
+        warnings,
+        stopped: false,
+        error: None,
+    };
     super::ast_iter::walk_value_description(&mut sweep, arena, vd);
     sweep.error
 }
@@ -1637,7 +1632,6 @@ pub fn collect_unused_attribute_warnings_structure(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         super::ast_iter::walk_structure(&mut sweep, arena, items);
         let error = sweep.error.take();
@@ -1657,7 +1651,6 @@ pub fn collect_unused_attribute_warnings_structure(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         let mut counts = super::derive::census::SyntaxCounts::default();
         super::ast_iter::walk_structure(
@@ -1748,7 +1741,6 @@ pub fn collect_unused_attribute_warnings_signature(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         super::ast_iter::walk_signature(&mut sweep, arena, items);
         let error = sweep.error.take();
@@ -1768,7 +1760,6 @@ pub fn collect_unused_attribute_warnings_signature(
             warnings: &mut warnings,
             stopped: false,
             error: None,
-            ffi_loc: None,
         };
         let mut counts = super::derive::census::SyntaxCounts::default();
         super::ast_iter::walk_signature(
@@ -4454,7 +4445,6 @@ fn build_external_decl(desc: &ExternalDesc, prim_name: &str, arity: usize) -> Ex
     }
 }
 
-use crate::types::external_ffi_types::is_package_relative_path;
 
 fn valid_js_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
@@ -4500,20 +4490,12 @@ fn validate_external_module_name(
     Ok(())
 }
 
-/// `External_ffi_types.check_decl`: validate a declaration; returns whether
-/// the binding refers to a package-relative path (which disables
-/// cross-module inlining). The checks mirror the historical per-runtime-shape
-/// checks exactly, including their asymmetries.
-fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bool> {
-    let mut xrelative = false;
-    let mut upgrade = |b: bool| {
-        if !xrelative {
-            xrelative = b;
-        }
-    };
+/// `External_ffi_types.check_decl`: validate a declaration. The checks mirror
+/// the historical per-runtime-shape checks exactly, including their
+/// asymmetries.
+fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<()> {
     match &decl.module_ {
         Some(ModuleSource::ModuleItself) => {
-            upgrade(is_package_relative_path(prim_name));
             if prim_name.is_empty() {
                 return Err(PpxError::at_loc(loc, "empty name encountered"));
             }
@@ -4526,14 +4508,9 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             match &decl.kind {
                 DeclKind::DeclVal { name } => {
                     if decl.effective_arity == 0 {
-                        upgrade(is_package_relative_path(name));
-                        if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
-                        }
                         validate_global_name(name, loc)?;
                     } else {
                         if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
                             validate_external_module_name(emn, Some(loc))?;
                         }
                         validate_global_name(name, loc)?;
@@ -4541,7 +4518,6 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
                 }
                 DeclKind::DeclNew { name } => {
                     if let Some(emn) = emn {
-                        upgrade(is_package_relative_path(&emn.bundle));
                         validate_external_module_name(emn, Some(loc))?;
                     }
                     validate_global_name(name, loc)?;
@@ -4554,7 +4530,7 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             }
         }
     }
-    Ok(xrelative)
+    Ok(())
 }
 
 /// Result of encoding an external: new pval_prim and filtered attributes
@@ -4563,10 +4539,6 @@ pub struct EncodedExternal {
     pub pval_prim: Option<PrimitiveRepr>,
     /// The attributes left after removing the FFI attributes the encoding consumed.
     pub pval_attributes: Vec<Attribute>,
-    /// The FFI references a package-relative path, so the external must be
-    /// wrapped in `Pstr_include` to prevent cross-module inlining
-    /// (ast_external.ml lines 78-98).
-    pub has_relative_path: bool,
 }
 
 /// Filter out ReScript FFI attributes (they're consumed by encoding)
@@ -4605,14 +4577,17 @@ fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<P
 }
 
 /// `Ast_external.resolve` for the FFI external `vd`, which the built-in PPX has
-/// mapped when it runs: the declaration the type checker reads, and whether it
-/// has a relative path. An external the type checker refuses keeps what is
-/// written. One call per external, O(its attributes and type).
-fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> (ValueDescription, bool) {
+/// mapped when it runs: the declaration the type checker reads. An external it
+/// refuses keeps what is written. One call per external, O(its attributes and
+/// type).
+fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
     let warnings = match check_external(vd, arena) {
         Ok(warnings) => warnings,
         Err(refused) => {
-            return (ValueDescription { pval_prim: Some(refused), ..vd.clone() }, false);
+            return ValueDescription {
+                pval_prim: Some(refused),
+                ..vd.clone()
+            };
         }
     };
     let encoded = encode_external(vd, warnings, arena);
@@ -4621,79 +4596,13 @@ fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> (ValueDesc
     // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
     let written = arena.get_core_type(vd.pval_type).clone();
     let pval_type = process_obj_type(&written, vd.pval_loc, &vd.pval_attributes, arena);
-    let resolved = ValueDescription {
+    ValueDescription {
         pval_jsx_component: vd.pval_jsx_component.clone(),
         pval_name: vd.pval_name,
         pval_type: arena.push_core_type(pval_type),
         pval_prim: encoded.pval_prim,
         pval_attributes: encoded.pval_attributes.into(),
         pval_loc: vd.pval_loc,
-    };
-    (resolved, encoded.has_relative_path)
-}
-
-/// The structure item of the FFI external `vd`, resolved. One with a relative
-/// path is wrapped in an `include` that exports it as a value, so that other
-/// modules do not inline it (typemod.ml:1476).
-fn resolve_structure_external(
-    vd: &ValueDescription,
-    pstr_loc: LocIdx,
-    arena: &mut ParseArena,
-) -> StructureItem {
-    let (resolved, has_relative_path) = resolve_external(vd, arena);
-    if !has_relative_path {
-        return StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
-            pstr_loc,
-        };
-    }
-    let loc = vd.pval_loc;
-    // The external opens its warning scope; the value it exports must not open
-    // it again.
-    let exported_attributes = resolved
-        .pval_attributes
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(arena.get_string(name.txt), "warning" | "warnerror" | "ppwarning")
-        })
-        .cloned()
-        .collect();
-    let sig_value = ValueDescription {
-        pval_prim: None,
-        pval_attributes: exported_attributes,
-        ..resolved.clone()
-    };
-    let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
-        pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
-            pstr_loc,
-        }])),
-        pmod_loc: loc,
-        pmod_attributes: Attributes::new(),
-    });
-    let sig_mod_type_idx = arena.push_mod_type(ModuleType {
-        pmty_desc: ModuleTypeDesc::Pmty_signature(Box::new(vec![SignatureItem {
-            psig_desc: SignatureItemDesc::Psig_value(Box::new(sig_value)),
-            // This signature describes the same declaration as the
-            // implementation, not a second unused value. Preserve
-            // its identity even when source spans are not retained.
-            psig_loc: pstr_loc,
-        }])),
-        pmty_loc: loc,
-        pmty_attributes: Attributes::new(),
-    });
-    let constrained_idx = arena.push_mod_expr(ModuleExpr {
-        pmod_desc: ModuleExprDesc::Pmod_constraint(inner_mod_idx, sig_mod_type_idx),
-        pmod_loc: loc,
-        pmod_attributes: Attributes::new(),
-    });
-    StructureItem {
-        pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
-            pincl_mod: constrained_idx,
-            pincl_loc: loc,
-            pincl_attributes: Attributes::new(),
-        })),
-        pstr_loc: loc,
     }
 }
 
@@ -4717,7 +4626,6 @@ fn encode_external(
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     };
     let prim_name = arena.get_string(*prim_name).to_string();
@@ -4726,7 +4634,6 @@ fn encode_external(
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     }
 
@@ -4747,21 +4654,14 @@ fn encode_external(
         arena,
     ));
 
-    let (ffi, has_relative_path) = if desc.mk_obj {
+    let ffi = if desc.mk_obj {
         // @obj external: build FfiObjCreate with field names
-        (build_obj_ffi_type(&vd_type, arena), false)
+        build_obj_ffi_type(&vd_type, arena)
     } else {
         let decl = build_external_decl(&desc, prim_name.as_str(), arity);
-        // `check_ffi` reports whether the FFI references a package-relative
-        // path; validation errors were already reported by
-        // `validate_external_attribute_errors`.
-        let has_relative_path = check_decl(&decl, prim_name.as_str(), vd.pval_loc).unwrap_or(false);
         // `check_return_wrapper` keeps the declared wrapper; whether a
         // unit-returning call is replaced by unit is decided at translation.
-        (
-            ExternalFfi::FfiBs(params, desc.return_wrapper, decl),
-            has_relative_path,
-        )
+        ExternalFfi::FfiBs(params, desc.return_wrapper, decl)
     };
 
     // Filter out consumed FFI attributes
@@ -4774,7 +4674,6 @@ fn encode_external(
             warnings: (!warnings.is_empty()).then(|| Box::new(warnings)),
         }),
         pval_attributes: filtered_attrs,
-        has_relative_path,
     }
 }
 
@@ -4886,47 +4785,74 @@ fn build_obj_ffi_type(typ: &CoreType, arena: &mut ParseArena) -> ExternalFfi {
     ExternalFfi::FfiObjCreate(obj_params)
 }
 
-/// `Ast_external_mk.inline_string`.
-pub fn inline_string_primitive(semantic: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstString(semantic.to_string())))
-}
-
-/// `Ast_external_mk.inline_bool`.
-pub fn inline_bool_primitive(b: bool) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBool(b)))
-}
-
-/// `Ast_external_mk.inline_int`.
-pub fn inline_int_primitive(i: i32) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstInt(i)))
-}
-
-/// `Ast_external_mk.inline_float`.
-pub fn inline_float_primitive(f: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstFloat(f.to_string())))
-}
-
-/// `Ast_external_mk.inline_bigint` (compiler/frontend/ast_external_mk.ml):
-/// `Bigint_utils.parse_bigint`'s sign flag is true for a positive literal.
-pub fn inline_bigint_primitive(s: &str) -> PrimitiveRepr {
-    let (positive, digits) = crate::types::typecore::parse_bigint_literal(s);
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBigint { positive, digits }))
-}
-
 // ========== @inline Handling ==========
 
-/// `Ast_external_mk.inline_int_of_literal`: an inlined int constant is
-/// emitted as a 32-bit JS integer, so a literal outside that range cannot be
-/// inlined; the built-in PPX reports it.
-fn inline_int_of_literal(arena: &mut ParseArena, digits: StrIdx, loc: LocIdx) -> Option<i32> {
-    let value = crate::types::typecore::int32_of_string_ocaml(arena.get_string(digits));
-    if value.is_none() {
-        arena.defer_ppx_error(PpxError::at_loc(
-            loc,
-            "This @inline integer constant is outside the int range (-2147483648 to 2147483647).",
-        ));
+/// `Ast_external_mk.inline_const_of_expression`: the constant `@inline` puts
+/// in place of the declaration, `None` when `expr` is none. An inlined int is
+/// emitted as a 32-bit JavaScript integer, so one outside that range is an
+/// error. O(length of the literal).
+fn inline_const_of_expression(
+    expr: &Expression,
+    arena: &ParseArena,
+) -> PpxResult<Option<InlineConst>> {
+    let expr = crate::ast_payload::unwrap_braces(arena, expr);
+    if let Some(semantic) = inline_string_semantic(expr, arena)? {
+        return Ok(Some(InlineConst::ConstString(semantic)));
     }
-    value
+    Ok(match &expr.pexp_desc {
+        ExpressionDesc::Pexp_constant(constant) => match constant {
+            Constant::Integer(digits, None | Some('l')) => {
+                let value =
+                    crate::types::typecore::int32_of_string_ocaml(arena.get_string(*digits));
+                let Some(value) = value else {
+                    return Err(PpxError::at_loc(
+                        expr.pexp_loc,
+                        "This @inline integer constant is outside the int range (-2147483648 to 2147483647).",
+                    ));
+                };
+                Some(InlineConst::ConstInt(value))
+            }
+            // `Bigint_utils.parse_bigint`'s sign flag is true for a positive
+            // literal.
+            Constant::Integer(digits, Some('n')) => {
+                let (positive, digits) =
+                    crate::types::typecore::parse_bigint_literal(arena.get_string(*digits));
+                Some(InlineConst::ConstBigint { positive, digits })
+            }
+            Constant::Float(digits, None) => Some(InlineConst::ConstFloat(
+                arena.get_string(*digits).to_string(),
+            )),
+            _ => None,
+        },
+        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
+            match arena.get_longident(lid.txt) {
+                Longident::Lident(name) => match arena.get_string(*name) {
+                    "true" => Some(InlineConst::ConstBool(true)),
+                    "false" => Some(InlineConst::ConstBool(false)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// `Ast_external_mk.inline_const_declaration`.
+fn inline_const_declaration(
+    pval_name: Located<StrIdx>,
+    pval_type: CoreTypeIdx,
+    pval_loc: LocIdx,
+    constant: InlineConst,
+) -> ValueDescription {
+    ValueDescription {
+        pval_jsx_component: None,
+        pval_name,
+        pval_type,
+        pval_prim: Some(PrimitiveRepr::PrimInlineConst(Box::new(constant))),
+        pval_attributes: Attributes::new(),
+        pval_loc,
+    }
 }
 
 /// Check if attributes contain @inline
@@ -4937,117 +4863,40 @@ fn has_inline_attr(attrs: &[Attribute], arena: &ParseArena) -> bool {
     })
 }
 
-/// Find @inline attribute with a payload containing an expression.
-/// Returns the expression from @inline(expr) if found.
-/// This is used for signature items like: @inline("value") let x: t
+/// The expression in the payload of the first `@inline`
+/// (`Ast_attributes.has_inline_payload`), as in `@inline("value") let x: t`.
 fn find_inline_payload_expr<'a>(
-    attrs: &[Attribute],
+    attrs: &'a [Attribute],
     arena: &'a ParseArena,
 ) -> Option<&'a Expression> {
-    for (attr_name, payload) in attrs {
-        let name = arena.get_string(attr_name.txt);
-        if name == "inline" {
-            // @inline(expr) has PStr with a single Pstr_eval
-            if let Some(items) = payload_str_items(payload) {
-                if items.len() == 1 {
-                    if let StructureItemDesc::Pstr_eval(eval_inner) = &items[0].pstr_desc {
-                        let (ref expr, _) = **eval_inner;
-                        return Some(crate::ast_payload::unwrap_braces(
-                            arena,
-                            arena.get_expr(*expr),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let (_, payload) = attrs
+        .iter()
+        .find(|(name, _)| arena.get_string(name.txt) == "inline")?;
+    let [
+        StructureItem {
+            pstr_desc: StructureItemDesc::Pstr_eval(eval),
+            ..
+        },
+    ] = payload_str_items(payload)?
+    else {
+        return None;
+    };
+    Some(arena.get_expr(eval.0))
 }
 
-/// Transform @inline("value") let x: t in a signature to a primitive
+/// `@inline(value) let x: t` in a signature, as a primitive.
 fn transform_inline_sig_value(
     vd: &ValueDescription,
-    arena: &mut ParseArena,
+    arena: &ParseArena,
 ) -> Option<ValueDescription> {
-    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?.clone();
-
-    // bs_builtin_ppx.ml `signature_item_mapper`: an ordinary string or a
-    // non-interpolated template becomes an inline string of its semantic value.
-    if let Some(semantic) = checked(inline_string_semantic(&expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(ValueDescription {
-            pval_jsx_component: None,
-            pval_name: vd.pval_name,
-            pval_type: vd.pval_type,
-            pval_prim: Some(prim),
-            pval_attributes: Attributes::new(), // Clear attributes
-            pval_loc: vd.pval_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline(42) let x: t
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = inline_int_of_literal(arena, digits, expr.pexp_loc)?;
-                let prim = inline_int_primitive(i);
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(42n) let x: t (bigint)
-            Constant::Integer(s, Some('n')) => {
-                let prim = inline_bigint_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(3.14) let x: t
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline(true) or @inline(false) let x: t
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: vd.pval_name,
-                        pval_type: vd.pval_type,
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(), // Clear attributes
-                        pval_loc: vd.pval_loc,
-                    });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?;
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    Some(inline_const_declaration(
+        vd.pval_name,
+        vd.pval_type,
+        vd.pval_loc,
+        constant,
+    ))
 }
 
 /// The `Pexp_constant (Pconst_string _) | Pexp_template {source_segments =
@@ -5072,7 +4921,8 @@ fn inline_string_semantic(expr: &Expression, arena: &ParseArena) -> PpxResult<Op
 fn checked<T>(read: PpxResult<T>) -> T {
     read.expect("the check pass raised on this payload")
 }
-/// Transform an @inline let binding into a primitive
+
+/// `@inline let x = value`, as a primitive.
 fn transform_inline_binding(
     pval_name: &Located<StrIdx>,
     expr: &Expression,
@@ -5080,128 +4930,33 @@ fn transform_inline_binding(
     pstr_loc: LocIdx,
     arena: &mut ParseArena,
 ) -> Option<StructureItem> {
-    // bs_builtin_ppx.ml `structure_item_mapper` matches
-    // `(Ast_payload.unwrap_braces pvb_expr).pexp_desc`.
-    let expr = &crate::ast_payload::unwrap_braces(arena, expr).clone();
-    // @inline let x = "string" (or a non-interpolated template)
-    if let Some(semantic) = checked(inline_string_semantic(expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                pval_jsx_component: None,
-                pval_name: Located {
-                    txt: pval_name.txt,
-                    loc: pval_name.loc,
-                },
-                pval_type: arena.ast_literal_type_string(),
-                pval_prim: Some(prim),
-                pval_attributes: Attributes::new(),
-                pval_loc: pvb_loc,
-            })),
-            pstr_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline let x = 42
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = inline_int_of_literal(arena, digits, expr.pexp_loc)?;
-                let prim = inline_int_primitive(i);
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_int(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            // @inline let x = 10n (ast_external_mk.ml
-            // `inline_const_of_expression`, shared with signatures)
-            Constant::Integer(s, Some('n')) => {
-                let prim = inline_bigint_primitive(arena.get_string(*s));
-                let bigint = arena.push_lident_static("bigint");
-                let pval_type = arena.push_core_type(CoreType {
-                    ptyp_desc: CoreTypeDesc::Ptyp_constr((
-                        Located {
-                            txt: bigint,
-                            loc: LocIdx::none(),
-                        },
-                        crate::parse_arena::ArenaList::EMPTY,
-                    )),
-                    ptyp_loc: LocIdx::none(),
-                    ptyp_attributes: Attributes::new(),
-                });
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type,
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            // @inline let x = 3.14
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_float(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline let x = true or @inline let x = false
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(StructureItem {
-                        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                            pval_jsx_component: None,
-                            pval_name: Located {
-                                txt: pval_name.txt,
-                                loc: pval_name.loc,
-                            },
-                            pval_type: arena.ast_literal_type_bool(),
-                            pval_prim: Some(prim),
-                            pval_attributes: Attributes::new(),
-                            pval_loc: pvb_loc,
-                        })),
-                        pstr_loc,
-                    });
-                }
-            }
-            None
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    let pval_type = match &constant {
+        InlineConst::ConstString(_) => arena.ast_literal_type_string(),
+        InlineConst::ConstInt(_) => arena.ast_literal_type_int(),
+        InlineConst::ConstFloat(_) => arena.ast_literal_type_float(),
+        InlineConst::ConstBool(_) => arena.ast_literal_type_bool(),
+        InlineConst::ConstBigint { .. } => {
+            let bigint = arena.push_lident_static("bigint");
+            arena.push_core_type(CoreType {
+                ptyp_desc: CoreTypeDesc::Ptyp_constr((
+                    Located {
+                        txt: bigint,
+                        loc: LocIdx::none(),
+                    },
+                    crate::parse_arena::ArenaList::EMPTY,
+                )),
+                ptyp_loc: LocIdx::none(),
+                ptyp_attributes: Attributes::new(),
+            })
         }
-        _ => None,
-    }
+    };
+    Some(StructureItem {
+        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(inline_const_declaration(
+            *pval_name, pval_type, pvb_loc, constant,
+        ))),
+        pstr_loc,
+    })
 }
 
 // ========== Extension Point Handling ==========
@@ -10667,8 +10422,6 @@ fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDes
 
 /// `step` runs once per module node and per item of one.
 fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
-    // What resolving adds is resolved already.
-    let written_types = arena.mod_type_indices();
     for idx in arena.mod_expr_indices() {
         step();
         let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
@@ -10680,7 +10433,7 @@ fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
         resolve_structure_items(&mut items, arena);
         arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
     }
-    for idx in written_types {
+    for idx in arena.mod_type_indices() {
         step();
         let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
         else {
@@ -10695,11 +10448,10 @@ fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
 
 fn resolve_structure_items(items: &mut [StructureItem], arena: &mut ParseArena) {
     for item in items {
-        if let StructureItemDesc::Pstr_primitive(vd) = &item.pstr_desc
+        if let StructureItemDesc::Pstr_primitive(vd) = &mut item.pstr_desc
             && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
         {
-            let vd = with_own_arguments(vd, arena);
-            *item = resolve_structure_external(&vd, item.pstr_loc, arena);
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
         }
     }
 }
@@ -10709,7 +10461,7 @@ fn resolve_signature_items(items: &mut [SignatureItem], arena: &mut ParseArena) 
         if let SignatureItemDesc::Psig_value(vd) = &mut item.psig_desc
             && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
         {
-            **vd = resolve_external(&with_own_arguments(vd, arena), arena).0;
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
         }
     }
 }
@@ -10759,7 +10511,12 @@ fn rewrite_structure_item_body(
         StructureItemDesc::Pstr_primitive(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
                 let mapped = map_external(vd, arena);
-                vec![resolve_structure_external(&mapped, item.pstr_loc, arena)]
+                vec![StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolve_external(
+                        &mapped, arena,
+                    ))),
+                    pstr_loc: item.pstr_loc,
+                }]
             } else {
                 // Non-ReScript externals still need attribute and type rewriting
                 // (e.g. "js" -> "*j" in @ocaml.doc string delimiters and @as attributes in types)
@@ -11174,7 +10931,7 @@ fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena)
         SignatureItemDesc::Psig_value(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
                 let mapped = map_external(vd, arena);
-                let (resolved, _) = resolve_external(&mapped, arena);
+                let resolved = resolve_external(&mapped, arena);
                 SignatureItem {
                     psig_desc: SignatureItemDesc::Psig_value(Box::new(resolved)),
                     psig_loc: item.psig_loc,
@@ -12256,15 +12013,17 @@ let f = value => {
                     pstr_loc: loc,
                 });
             }
-            let written = arena.mod_expr_indices().count();
             let mut steps = 0;
             resolve_nested_externals(&mut arena, || steps += 1);
-            for idx in arena.mod_expr_indices().take(written) {
+            for idx in arena.mod_expr_indices() {
                 let ModuleExprDesc::Pmod_structure(items) = &arena.get_mod_expr(idx).pmod_desc
                 else {
                     panic!("only structures were written");
                 };
-                assert!(matches!(items[0].pstr_desc, StructureItemDesc::Pstr_include(_)));
+                let StructureItemDesc::Pstr_primitive(vd) = &items[0].pstr_desc else {
+                    panic!("an external comes first");
+                };
+                assert!(matches!(vd.pval_prim, Some(PrimitiveRepr::PrimFfi { .. })));
             }
             steps
         };

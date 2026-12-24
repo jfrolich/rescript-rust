@@ -3114,8 +3114,28 @@ pub(crate) fn annotation_variable_name(name: &str) -> Option<crate::name::Name> 
     }
 }
 
-/// Inner function for type translation.
+/// `Typetexp.transl_type` (typetexp.ml:280-282): one node of a type is
+/// translated in the warning scope of its attributes. One read of the
+/// attribute list for a type without attributes.
 fn transl_type_inner(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    styp: &crate::parser::ast::CoreType,
+) -> TypeCoreResult<(crate::types::typedtree::TypedCoreType, TypeExprRef)> {
+    if styp.ptyp_attributes.is_empty() {
+        return transl_type_aux(tctx, env, styp);
+    }
+    crate::types::typemod::with_warning_scope(
+        tctx,
+        tctx.arena,
+        &styp.ptyp_attributes,
+        true,
+        |tctx| transl_type_aux(tctx, env, styp),
+    )
+}
+
+/// Inner function for type translation.
+fn transl_type_aux(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
     styp: &crate::parser::ast::CoreType,
@@ -3621,7 +3641,14 @@ fn transl_type_inner(
                         // OCaml uses transl_poly_type which applies force_poly before
                         // translation: if already Ptyp_poly, translate as-is; otherwise
                         // wrap in Ptyp_poly([], t) first. We check post-translation.
-                        let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, field_ct)?;
+                        // typetexp.ml:620-623: in the field's warning scope.
+                        let (inner_ctyp, inner_ty) = crate::types::typemod::with_warning_scope(
+                            tctx,
+                            tctx.arena,
+                            attrs,
+                            true,
+                            |tctx| transl_type_inner(tctx, env, field_ct),
+                        )?;
 
                         // Apply force_poly: if already Ttyp_poly, don't double-wrap
                         let (poly_ctyp, poly_ty) = match &inner_ctyp.ctyp_desc {
@@ -3872,12 +3899,22 @@ fn transl_type_inner(
                             .collect();
                         let mut typed_args = Vec::new();
                         let mut arg_types = Vec::new();
-                        for arg in &args {
-                            let arg_ct = tctx.arena.get_core_type(*arg);
-                            let (arg_ctyp, arg_ty) = transl_type_inner(tctx, env, arg_ct)?;
-                            typed_args.push(arg_ctyp);
-                            arg_types.push(arg_ty);
-                        }
+                        // typetexp.ml:466-469: in the tag's warning scope.
+                        crate::types::typemod::with_warning_scope(
+                            tctx,
+                            tctx.arena,
+                            attrs,
+                            true,
+                            |tctx| {
+                                for arg in &args {
+                                    let arg_ct = tctx.arena.get_core_type(*arg);
+                                    let (arg_ctyp, arg_ty) = transl_type_inner(tctx, env, arg_ct)?;
+                                    typed_args.push(arg_ctyp);
+                                    arg_types.push(arg_ty);
+                                }
+                                Ok::<_, TypeCoreError>(())
+                            },
+                        )?;
 
                         let is_reither = labels.as_ref().is_some_and(|present| {
                             !present

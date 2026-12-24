@@ -14,6 +14,9 @@ use(@directive("'use server'") x => use(x))
 let declared = @directive("'use server'") () => ()
 let declaredAsync = @directive("'use server'") async () => ()
 let declaredNone = @directive("'use server'") (): option<int> => None
+// Letters outside ASCII are written as they are.
+let named = @directive("'usé ☃'") () => num()
+use(@directive("'usé'") () => num())
 let empty = () => ()
 let local = () => {
   let f = @directive("'use server'") () => ()
