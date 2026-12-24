@@ -4188,7 +4188,7 @@ mod tests {
         };
         let empty = Some(j.stmt_list(&[]));
         let int = j.int_switch_id(IntSwitchInfo {
-            clauses: vec![(1, clause.clone())],
+            clauses: vec![(1, clause)],
             default: empty,
         });
         let string = j.string_switch_id(StringSwitchInfo {
