@@ -51,8 +51,8 @@ impl VarFacts {
     /// A parameter of a spliced function that is given a constant.
     pub(crate) const CONSTANT: u32 = 4;
     const RECURSIVE_SHIFT: u32 = 8;
-    /// The row of `Scope::recursive` of a block literal of a recursive
-    /// group. O(1).
+    /// The row of `Scope::recursive` of a member of a recursive group that is
+    /// no function. O(1).
     pub(crate) fn recursive(self) -> Option<usize> {
         ((self.state >> Self::RECURSIVE_SHIFT) as usize).checked_sub(1)
     }
@@ -122,7 +122,7 @@ pub(crate) struct Scope {
     pub(crate) import_heads: Vec<u32>,
     /// Dense by VarId.
     pub(crate) facts: Vec<VarFacts>,
-    /// One per block literal of a recursive group.
+    /// One per member of a recursive group that is no function.
     pub(crate) recursive: Vec<Recursive>,
     /// One per declaration, in the order the lists close.
     pub(crate) decisions: Vec<Decision>,
@@ -226,12 +226,14 @@ impl Scope {
         index
     }
 
-    /// `var` is declared by a block literal of a recursive group: a row for
-    /// it, which `recursive_starts` and `recursive_ends` fill. Cost: O(1).
+    /// `var` is a member of a recursive group that is no function, so its value
+    /// can be a block literal: a row for it, which `recursive_starts` and
+    /// `recursive_ends` fill, in place of an older one. Cost: O(1).
     pub(crate) fn recursive_block(&mut self, var: VarId) {
         self.recursive.push(Recursive::default());
         let row = u32::try_from(self.recursive.len()).ok().filter(|row| *row < 1 << (32 - VarFacts::RECURSIVE_SHIFT)).expect("recursive block capacity");
-        self.facts[var.index()].state |= row << VarFacts::RECURSIVE_SHIFT;
+        let state = &mut self.facts[var.index()].state;
+        *state = *state & ((1 << VarFacts::RECURSIVE_SHIFT) - 1) | row << VarFacts::RECURSIVE_SHIFT;
     }
     /// The lowering starts the member `var`. Cost: O(1).
     pub(crate) fn recursive_starts(&mut self, var: VarId) {

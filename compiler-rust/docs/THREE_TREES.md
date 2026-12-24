@@ -8309,7 +8309,7 @@ it marks the declarations nothing uses. The new side of check mode runs no
 | What | Known | Where |
 | --- | --- | --- |
 | A declaration of an immutable block literal that is not dead | when its list closes: the value and the status do not change after that | the seal's walk, `Record::close`: one row (`project::Block`) |
-| Whether a read stands before the declaration | when the group is lowered: only a recursive group has such a read | `rec.rs`: one row per block of a group (`scope::Recursive`) |
+| Whether a read stands before the declaration | when the group is lowered: only a recursive group has such a read | `rec.rs`: one row per member of a group that is no function (`scope::Recursive`); the member of a recursive module is its declarations and then its block |
 | What each element is | after the splice and the rests: a parameter becomes a variable or a constant, `s.a` the variable of a field | `project::project`, over the rows |
 | The reads | when they are built: a read is a site of the variable | the chain of sites, no node looked for |
 | Where the declarations of the elements go | when the list of the block is final | the replay, where it opens the list (`splice::open_list`) |
