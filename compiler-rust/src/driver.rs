@@ -6836,9 +6836,21 @@ fn compile_source_to_js_with_options_inner(
     // OCaml compiler/ml/typemod.ml:1769-1776 forces delayed checks before
     // compiler/core/js_implementation.ml:148-156 prints `-dtyped-sexp`; Rust
     // typedtree-only runs must therefore flush value-usage checks before the dump.
-    tctx.flush_value_usage_checks();
+    let delayed = tctx.flush_value_usage_checks();
     let delayed_warnings = &tctx.warnings[delayed_type_warning_start..];
     attempt_output.warnings(arena, source, filename, delayed_warnings);
+    if let Err(error) = delayed {
+        let suppress_info_style =
+            !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
+        return Err(type_mod_error_to_anyhow(
+            error.into(),
+            type_ctx,
+            arena,
+            source,
+            filename,
+            suppress_info_style,
+        ));
+    }
     // `Warnings.check_fatal` only runs at lam_compile_main.ml:420 (or right
     // after typing for typedtree/cmi-only runs, js_implementation.ml:158-159),
     // so a fatal typing warning still lets Translmod report its warnings.
@@ -8006,7 +8018,8 @@ pub fn typecheck_interface_source(
         ));
     }
     // js_implementation.ml:64 `Delayed_checks.force_delayed_checks ()`.
-    tctx.flush_value_usage_checks();
+    // A signature has no pattern, so no delayed check of one can fail.
+    let _: Result<(), _> = tctx.flush_value_usage_checks();
     attempt_output.warnings(parser.arena(), source, filename, &tctx.warnings);
     if ppx_warnings_have_errors || type_warnings_have_errors(&tctx.warnings) {
         return Err(UserDiagnostic::new(String::new(), 2).into());
@@ -10922,7 +10935,16 @@ fn compile_until_js(
     }
     // typemod.ml:1769-1776 forces the delayed usage checks before Lambda
     // translation, as the file compile does.
-    tctx.flush_value_usage_checks();
+    if let Err(error) = tctx.flush_value_usage_checks() {
+        return Err(in_process_typed_unit_error(
+            error.into(),
+            type_ctx,
+            arena,
+            &source,
+            filename,
+            &tctx.warnings,
+        ));
+    }
     let mut located_warnings = None;
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
@@ -11916,7 +11938,8 @@ pub fn typecheck_preprocessed_signature_in_process(
         ));
     }
     // js_implementation.ml:64 `Delayed_checks.force_delayed_checks ()`.
-    tctx.flush_value_usage_checks();
+    // A signature has no pattern, so no delayed check of one can fail.
+    let _: Result<(), _> = tctx.flush_value_usage_checks();
     let mut located_warnings = None;
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
@@ -12575,7 +12598,7 @@ mod tests {
                             assert!(crate::types::ctype::unify(ctx, &mut tctx.unify_state, left, right).is_err());
                         }
                         let result = super::type_structure(tctx, env, syntax.arena, syntax.tree);
-                        tctx.flush_value_usage_checks();
+                        tctx.flush_value_usage_checks().expect("no pattern of the fixture is absent");
                         result
                     },
                     |ctx, tctx, typed, _, _reports| {
