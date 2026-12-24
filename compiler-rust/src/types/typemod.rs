@@ -6186,42 +6186,6 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
-fn type_var_name_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    ty: TypeExprRef,
-) -> Option<crate::name::Name> {
-    match &*ctx.get_desc(ctx.repr(ty)) {
-        TypeDesc::Tvar(name) | TypeDesc::Tunivar(name) => *name,
-        _ => None,
-    }
-}
-
-fn instance_parameterized_type_keep_names_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    params: &[TypeExprRef],
-    body: TypeExprRef,
-) -> (Vec<TypeExprRef>, TypeExprRef) {
-    let (fresh_params, fresh_body) =
-        crate::types::ctype::instance_parameterized_type(ctx, params, body);
-    for (param, fresh_param) in params.iter().zip(fresh_params.iter()) {
-        let Some(name) = type_var_name_for_abbrev_recursion(ctx, *param) else {
-            continue;
-        };
-        let fresh_param = ctx.repr(*fresh_param);
-        let replacement = match &*ctx.get_desc(fresh_param) {
-            TypeDesc::Tvar(..) => Some(TypeDesc::Tvar(
-                Some(name))),
-            TypeDesc::Tunivar(..) => Some(TypeDesc::Tunivar(
-                Some(name))),
-            _ => None,
-        };
-        if let Some(replacement) = replacement {
-            ctx.set_desc(fresh_param, replacement);
-        }
-    }
-    (fresh_params, fresh_body)
-}
-
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
     ctx: &'a crate::types::context::TypeContext,
@@ -6358,7 +6322,7 @@ fn check_type_declaration_abbrev_recursion(
         return Ok(());
     };
 
-    let (args, body) = instance_parameterized_type_keep_names_for_abbrev_recursion(
+    let (args, body) = crate::types::ctype::instance_parameterized_type_keep_names(
         ctx,
         &internal_decl.type_params,
         manifest,

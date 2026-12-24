@@ -13224,6 +13224,32 @@ pub fn instance_parameterized_type(
     (fresh_params, fresh_body)
 }
 
+/// [`instance_parameterized_type`] with `~keep_names:true`: a variable of the
+/// copy has the name of the one it copies (ctype.ml:744, btype.ml:509-511). One
+/// step more a copied node.
+pub(crate) fn instance_parameterized_type_keep_names(
+    ctx: &TypeContext,
+    params: &[TypeExprRef],
+    body: TypeExprRef,
+) -> (Vec<TypeExprRef>, TypeExprRef) {
+    let mut cache = CopyCache::new(ctx);
+    let fresh_params = params
+        .iter()
+        .map(|&param| copy_type_cached(ctx, param, &mut cache))
+        .collect();
+    let fresh_body = copy_type_cached(ctx, body, &mut cache);
+    cache.nodes.for_each(|ty, &copy| {
+        let name = match *ctx.borrow_desc(ty) {
+            TypeDesc::Tvar(name) => name,
+            _ => None,
+        };
+        if name.is_some() && matches!(*ctx.borrow_desc(copy), TypeDesc::Tvar(None)) {
+            ctx.set_desc(copy, TypeDesc::Tvar(name));
+        }
+    });
+    (fresh_params, fresh_body)
+}
+
 fn diff_bound_list(bound: &[TypeExprRef], bound_t: &[TypeExprRef]) -> Vec<TypeExprRef> {
     if bound == bound_t {
         return vec![];
