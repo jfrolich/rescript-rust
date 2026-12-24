@@ -1,7 +1,7 @@
 //! Shared token-shape decisions. Unsupported decisions reject the entire module.
 use super::Unsupported;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
-use crate::js_ir::op::{BinOp, Number, UsedStats};
+use crate::js_ir::op::{Number, UsedStats};
 use crate::js_ir::{CallArity, CallKind};
 
 pub(super) enum Declaration {
@@ -127,22 +127,6 @@ pub(super) fn else_if(a: &JsArena, body: &[Stmt]) -> Option<Stmt> {
         },
         _ => None,
     }
-}
-
-/// The `x` of `x === null || x === undefined`, in either order, which prints as
-/// one test (js_dump.ml:811-820): naming meets the left target only.
-pub(super) fn nullish_target(a: &JsArena, op: BinOp, l: Expr, r: Expr) -> Option<Expr> {
-    if op != BinOp::Or {
-        return None;
-    }
-    let (ExprKind::Bin(BinOp::EqEqEq, x, lx), ExprKind::Bin(BinOp::EqEqEq, y, ly)) = (a.ek(l), a.ek(r)) else {
-        return None;
-    };
-    let pair = matches!(
-        (a.ek(lx), a.ek(ly)),
-        (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null)
-    );
-    (pair && crate::js_ir::equal::same_expression(a, x, y)).then_some(x)
 }
 
 /// Children in legacy print order, with their original field indices.
