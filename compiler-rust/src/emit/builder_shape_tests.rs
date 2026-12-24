@@ -203,7 +203,7 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
     Ok(match t {
         T::Var(index, known) => b.reference(*index, *known),
         T::Int(i) => b.int(*i),
-        T::Str(s) => b.string(s),
+        T::Str(s) => b.string(s, 0),
         T::Null => b.null(),
         T::Undefined(unit) => b.undefined(*unit),
         T::Call(f, args) => {
@@ -543,7 +543,10 @@ fn printed(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsuppor
         false,
         false,
     );
-    let today = crate::emit::emit(&program, &resolver, &[], debug, false, false);
+    // Without the comparison of `emit::program::emit`: the texts differ in
+    // one key.
+    let options = crate::emit::program::FileOptions { debug, jsx_preserve: false, header: false };
+    let today = crate::emit::program::emit_file(&program, &resolver, &[], options, None, None);
     (framed(&printed), today.map(|(text, _)| framed(&text)))
 }
 

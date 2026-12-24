@@ -110,6 +110,11 @@ impl Names {
         &self.printed[id]
     }
 
+    #[cfg(test)]
+    pub(super) fn is_named(&self, id: &Ident) -> bool {
+        self.printed.contains_key(id)
+    }
+
     pub(super) fn finish(&self, s: Stmt) -> &str {
         &self.finishes[&s]
     }
@@ -1346,7 +1351,6 @@ fn children(
             visit(f)?;
         }
         ExprKind::Call(f, args, _) => {
-            walk::call_supported(a, f)?;
             visit(f)?;
             for e in a.exprs(args) {
                 visit(*e)?;
@@ -1379,7 +1383,7 @@ fn children(
         }
         ExprKind::RawJsCode(_) => {}
         ExprKind::Jsx(id) => {
-            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve)?;
+            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve);
             if matches!(form, walk::JsxForm::Runtime) {
                 visit(jsx.callee)?;
             }
