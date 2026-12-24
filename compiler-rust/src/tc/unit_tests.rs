@@ -599,6 +599,7 @@ fn a_unit_starts_with_its_opens() {
             "Dep",
             "type d = int\ntype both = string\nmodule Sub = {type s = int}",
         ),
+        ("Case", "type old = int\nmodule In = {type i = int}"),
     ]);
     let mut side = library.worker();
     let mut check = |text: &str, nopervasives: bool, modules: &[&str]| {
@@ -627,6 +628,9 @@ fn a_unit_starts_with_its_opens() {
     assert_eq!(check("type t = int", true, &["Dep.Missing"]), error);
     // The unit of the tests is `Case`.
     assert_eq!(check("type t = d", true, &["Case", "Dep"]), Ok(()));
+    // It is there under its name for no path (compiler/ml/env.ml:1094).
+    assert_eq!(check("type t = Case.old", true, &[]), error);
+    assert_eq!(check("type t = int", true, &["Case.In"]), error);
     // A unit that the scan declines asks for no unit.
     let asked = side.units.asked;
     let (arena, structure) = parsed("type t = p\nlet x = 1");

@@ -7790,7 +7790,11 @@ fn load_interface_unit(
     if !pers.load_path_contains(&source_dir) {
         pers.add_load_path(source_dir);
     }
-    let _ = pers.find_pers_struct(module_name, type_ctx);
+    if pers.is_compiling_module(module_name) {
+        pers.load_own_interface(module_name, type_ctx);
+    } else {
+        let _ = pers.find_pers_struct(module_name, type_ctx);
+    }
 }
 
 /// Output of [`run_interface_frontend`].

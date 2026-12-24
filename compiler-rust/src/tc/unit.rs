@@ -363,7 +363,8 @@ pub struct Opens<'a> {
 
 /// What [`Worker::check_unit`] is given. Passed by reference, once a unit.
 pub struct Unit<'a> {
-    /// Its module's name: an `-open` of it is skipped.
+    /// Its module's name: an `-open` of it is skipped, and no path starts with
+    /// it.
     pub name: &'a str,
     pub arena: &'a ParseArena,
     pub items: Items<'a>,
@@ -483,6 +484,8 @@ impl Worker {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit, &mut self.groups).map_err(Stop::Declined)?;
         self.scopes.enter();
+        let own = self.scopes.names.intern(unit.name);
+        self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
         self.scopes.enter();
         self.generation = match self.generation.checked_add(1) {
