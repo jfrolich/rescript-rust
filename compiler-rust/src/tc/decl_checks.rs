@@ -885,12 +885,17 @@ impl Decls {
     /// The abbreviation without an end that a parameter of `index` names at
     /// `at`: the one OCaml reports (`check_well_founded_manifest`,
     /// compiler/ml/typedecl.ml:988-993), since its expansion is what never
-    /// ends. O(1).
+    /// ends. `NONE` for one with parameters: OCaml's walk of it ends with a
+    /// cycle elsewhere, or not at all and a later check refuses the group
+    /// (`type rec t<'p> = array<'x> constraint 'p = t<'x>`: `'x` cannot be
+    /// deduced). O(1).
     #[cold]
     fn named_by(&self, c: &Checker, at: At, index: u32) -> u32 {
         abbreviation(c, node_of(c, at.node))
             .filter(|&named| self.in_group(named))
-            .unwrap_or(index)
+            .or(Some(index))
+            .filter(|&named| c.types.info(named).arity == 0)
+            .unwrap_or(NONE)
     }
 
     /// [`WRITTEN`] of the parts the manifest of a type has, and [`PASSED`]

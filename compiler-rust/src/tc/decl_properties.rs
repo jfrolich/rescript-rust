@@ -7,7 +7,7 @@
 //! the seven bits of a row or a parameter is set once.
 
 use super::decl::{
-    ABSTRACT, DeclRow, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
 use super::expand::{ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
 use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty, VAR};
@@ -417,6 +417,11 @@ pub(super) fn is_immediate(arena: &ParseArena, attributes: &[Attribute]) -> bool
         if items.is_empty() && arena.get_string(name.txt) == "immediate")
 }
 
+/// `is_hash` (compiler/ml/typedecl.ml:1360-1362). O(1).
+fn is_hash(arena: &ParseArena, declaration: &TypeDeclaration) -> bool {
+    arena.get_string(declaration.ptype_name.txt).starts_with('#')
+}
+
 impl Decls {
     /// Steps 20, 21 and 23 for the group just checked
     /// (`compute_properties_fixpoint`, compiler/ml/typedecl.ml:1385-1438,
@@ -425,19 +430,22 @@ impl Decls {
     /// the rows. `Stop::Error` for `Bad_immediate_attribute`, and for
     /// `Bad_variance` of a parameter that is a variable, and of a variable
     /// that is in a parameter and is none ([`Decls::held_variables`]).
-    /// `Varying_anonymous` needs a stated
-    /// result (R6c).
+    /// `Varying_anonymous` needs a stated result (R6c). Neither is asked of
+    /// a type whose name starts with `#` (`is_hash`, 1360-1362 and
+    /// 1427-1431); `@immediate` is.
     ///
     /// OCaml's rounds only add bits, and every rule keeps the order of the
     /// variances, so they end in the least solution, which does not depend on
     /// the order of the reads (CHECKER_REWRITE 10.17).
     ///
     /// Ends: a type and a parameter are read again only when they got a bit
-    /// they had not, and there are seven. Cost: 2 steps a parameter, 1 a
-    /// type, and 1 a part for each time its type or its parameter grew.
+    /// they had not, and there are seven. Cost: 3 steps a parameter and 1 more
+    /// each time it grew, 1 a type, and 1 a part, once made and once for each
+    /// time its type or its parameter grew; [`Decls::immediacies`] besides.
     pub(super) fn properties(
         &mut self,
         c: &mut Checker,
+        arena: &ParseArena,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.properties.clear();
@@ -466,18 +474,17 @@ impl Decls {
             properties.grow(&mut c.types.occurs, first, at);
         }
         properties.settle(&mut c.types.occurs, first);
-        for at in self.group..self.group + self.group_len {
+        for (at, declaration) in (self.group..).zip(group) {
             let row = self.rows[at as usize];
+            let signs = !is_hash(arena, declaration);
             let mut injective = 0;
             for position in 0..u32::from(row.arity) {
                 #[cfg(test)]
                 super::steps::tick();
                 let at = row.params - base + position;
                 let param = self.properties.params[at as usize];
-                if param
-                    .stated
-                    .refuses(self.properties.flows[param.flow as usize].variance)
-                {
+                let variance = self.properties.flows[param.flow as usize].variance;
+                if signs && param.stated.refuses(variance) {
                     return Err(Stop::Error);
                 }
                 if position < 32 && c.types.occurs[(first + at) as usize] & INJECTIVE != 0 {
@@ -486,7 +493,10 @@ impl Decls {
             }
             c.types.injective_bits[at as usize] = injective;
         }
-        if !self.properties.held.is_empty() {
+        let first = self.group;
+        let held = &mut self.properties.held;
+        held.retain(|held| !is_hash(arena, &group[(held.type_index - first) as usize]));
+        if !held.is_empty() {
             // `backtrack` (1214-1222): an expansion can bind a variable.
             let token = c.g.speculate();
             let deduced = self.held_variables(c);
@@ -701,7 +711,8 @@ impl Decls {
     /// A variant is when every constructor is a constant; an abstract type
     /// when it says so; an abbreviation when the type its manifest names is,
     /// and that one is done before it ([`super::decl_checks::Checks::finished`]).
-    /// 2 steps a declaration.
+    /// `type t = |` is no syntax, so no variant without constructors gets here;
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -727,13 +738,12 @@ impl Decls {
                 self.set_immediate(c, type_index);
             }
         }
-        let refused =
-            |row: &DeclRow| row.flags & (IMMEDIATE | MARKED_IMMEDIATE) == MARKED_IMMEDIATE;
-        if self.rows[group.start as usize..group.end as usize]
-            .iter()
-            .any(refused)
-        {
-            return Err(Stop::Error);
+        for row in &self.rows[group.start as usize..group.end as usize] {
+            #[cfg(test)]
+            super::steps::tick();
+            if row.flags & (IMMEDIATE | MARKED_IMMEDIATE) == MARKED_IMMEDIATE {
+                return Err(Stop::Error);
+            }
         }
         Ok(())
     }

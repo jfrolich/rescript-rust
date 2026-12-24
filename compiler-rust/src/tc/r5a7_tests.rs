@@ -118,8 +118,8 @@ fn the_signs_of_a_private_type_count() {
         types.occurs.truncate(types.variances[group.start] as usize);
         types.variances.truncate(group.start);
         types.injective_bits.truncate(group.start);
-        let result = with_group(&source(&signed), |_, declarations| {
-            side.decls.properties(&mut side.c, declarations)
+        let result = with_group(&source(&signed), |arena, declarations| {
+            side.decls.properties(&mut side.c, arena, declarations)
         });
         let new = result.ok().map(|()| {
             let types = &side.c.types;
@@ -287,12 +287,13 @@ fn every_parameter_has_its_variance() {
 /// the 33rd on (CHECKER_REWRITE 8.9, decision 66).
 #[test]
 fn the_kernel_reads_which_parameters_are_injective() {
-    let params: Vec<String> = (0..40).map(|at| format!("'p{at}")).collect();
-    let params = params.join(", ");
+    let names: Vec<String> = (0..40).map(|at| format!("'p{at}")).collect();
+    let (params, late) = (names.join(", "), names[8..].join(", "));
     let text = format!(
         "type drop<'a, 'b> = array<'b>\ntype box<'a, 'b> = {{b: 'b}}\ntype hidden<'a>\n\
          type rec x<'a, 'b> = (drop<'a, 'b>, y<'b>) and y<'a> = Y(drop<'a, int>)\n\
-         type wide<{params}> = {{all: ({params})}}\ntype alias<{params}> = ({params})\n"
+         type wide<{params}> = {{all: ({params})}}\ntype alias<{params}> = ({params})\n\
+         type late<{params}> = ({late})\n"
     );
     let mut side = NewSide::new();
     side.check_only(&text);
@@ -315,7 +316,53 @@ fn the_kernel_reads_which_parameters_are_injective() {
         no += new.iter().filter(|bit| !**bit).count();
     }
     assert_eq!(lines.next(), None);
-    assert!(yes > 64 && no > 16, "{yes} injective, {no} not");
+    assert!(yes > 88 && no > 32, "{yes} injective, {no} not");
+}
+
+/// The same of a type of another unit, by its path and through an alias. An
+/// abbreviation that gives a type its own parameters is injective in those
+/// that the type is, in today's checker too.
+#[test]
+fn the_kernel_reads_which_parameters_of_another_unit_are_injective() {
+    let library = Library::new(&[
+        (
+            "Dep",
+            "type sink<-'a, 'b>\ntype drop<'a, 'b> = int\ntype half<'a, 'b> = array<'b>\n\
+             type other<'a, 'b> = array<'a>\ntype box<'a, 'b> = {b: 'b}\n",
+        ),
+        ("Way", "module D = Dep\n"),
+    ]);
+    let of = ["sink", "drop", "half", "other", "box"];
+    let mut met = [0; 4];
+    for way in ["Dep", "Way.D"] {
+        // One group, so its rows follow each other.
+        let text = of.map(|name| format!("{name}<'a, 'b> = {way}.{name}<'a, 'b>"));
+        let text = format!("type rec {}\n", text.join("\nand "));
+        let Verdict::Accepted(old) = old_judge_in(&library.registry, &text) else {
+            panic!("accepted")
+        };
+        let mut side = library.worker();
+        side.scopes.enter();
+        side.check_only(&text);
+        let mut lines = variance_lines(&old).into_iter();
+        for at in side.decls.first..side.decls.first + of.len() as u32 {
+            let line = lines.next().expect("a line a declaration");
+            let todays: Vec<bool> = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|number| !number.is_empty())
+                .map(|number| number.parse::<u8>().unwrap() & INJECTIVE != 0)
+                .collect();
+            let manifest = side.c.g.repr(side.decls.rows[at as usize].manifest);
+            let foreign = side.c.g.nodes[manifest.0 as usize].a;
+            assert_ne!(foreign, at);
+            for index in [at, foreign] {
+                let new = [0, 1].map(|param| side.c.types.injective(index, param));
+                assert_eq!(new[..], todays, "{way}, {line}");
+            }
+            met[usize::from(todays[0]) * 2 + usize::from(todays[1])] += 1;
+        }
+    }
+    assert_eq!(met, [4, 2, 2, 2]);
 }
 
 /// `Declined::Arity`: the arity of a type and of a constructor is 16 bits.
@@ -343,7 +390,29 @@ fn a_type_of_more_than_sixteen_bits_of_parameters_declines() {
 // Fixed programs with OCaml's answers.
 // ---------------------------------------------------------------------------
 
+/// Programs that today's checker answers wrongly (CHECKER_DEPARTURES, H).
+const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
+    "type a<+'p, -'q> = {x: ('p as 'q)}",
+    "type \\\"#foo\"<+'p> = 'p => int",
+    "type \\\"#foo\"<+'p> = {mutable x: 'p}",
+];
+
 const PROGRAMS: &[(&str, Ocaml)] = &[
+    // Two parameters that are one variable: "The 2nd type parameter was
+    // expected to be contravariant, but it is injective covariant".
+    ("type a<+'p, -'q> = {x: ('p as 'q)}", Refuses),
+    // The signs of a type whose name starts with `#` are not checked
+    // (typedecl.ml:1360, 1425), its `@immediate` is.
+    (
+        "type \\\"#foo\"<+'p> = 'p => int",
+        Accepts(&["'0:p | &0(('0:p) => &1(int))"]),
+    ),
+    (
+        "type \\\"#foo\"<+'p> = {mutable x: 'p}",
+        Accepts(&["'0:p | record; mutable x: '0:p"]),
+    ),
+    ("type \\\"foo bar\"<+'p> = 'p => int", Refuses),
+    ("@immediate type \\\"#foo\" = string", Refuses),
     // What is written on an abstract type is its variance.
     ("type t<+'a>", Accepts(&["'0:a |"])),
     ("type t<-'a>", Accepts(&["'0:a |"])),
@@ -467,7 +536,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, &[]);
+    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
 }
 
 /// What declines: any other attribute beside `@immediate`, and a payload.
@@ -664,8 +733,7 @@ fn variances_of_a_group_are_linear() {
 }
 
 /// One declaration with n parameters and a few that use it; one with a few
-/// that n others use; n uses in one declaration; one use met with a variance
-/// that grows bit by bit.
+/// that n others use; n uses in one declaration; one use below n arrows.
 #[test]
 fn variances_of_a_declaration_are_linear() {
     let params = |n: usize| {

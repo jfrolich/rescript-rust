@@ -1,0 +1,1 @@
+- Both sides of an or-pattern over dicts, as in `dict{"a": n} | dict{"b": n}`, bind the same variable; the JavaScript named one that was not declared. A variable bound by a dict pattern in a module's `let` is a value of that module.

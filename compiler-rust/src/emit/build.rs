@@ -5,14 +5,15 @@
 use super::builder::{Builder, J, List, Mark, S, recycle, var};
 use super::builder_jsx::Element;
 use super::builder_program::{Bound, Case, fun};
+use super::builder_equal::Shared;
 use super::builder_seal::Unit;
 use super::builder_shape::{Key, Scalar};
 use super::naming::Names;
 use super::sourcemap::Spans;
 use super::{Unsupported, walk};
-use crate::js_ir::arena::{Clause, Expr, ExprKind, FunId, JsArena, JsxId, PropName, Stmt, StmtKind, StmtList, StrId};
+use crate::js_ir::arena::{CallId, Clause, Expr, ExprKind, ExprList, FunId, JsArena, JsxId, PropList, PropName, RestId, Stmt, StmtKind, StmtList, StrId, TagId};
 use crate::js_ir::op::{BinOp, MutableFlag};
-use crate::js_ir::{CallArity, CallInfo, CallKind, printer};
+use crate::js_ir::{CallArity, CallKind, printer};
 use crate::lambda::TagInfo;
 
 type Result<T> = std::result::Result<T, Unsupported>;
@@ -22,11 +23,28 @@ type Result<T> = std::result::Result<T, Unsupported>;
 #[derive(Default)]
 pub(super) struct Facts<'r> {
     labels: Vec<&'r str>,
-    full_calls: Vec<bool>,
-    list_cells: Vec<bool>,
-    /// The variable of a method's first parameter when its body reads it, by
-    /// the header of the literal.
-    this: Vec<Option<u32>>,
+    calls: Vec<CallId>,
+    blocks: Vec<BlockFacts>,
+    functions: Vec<Header>,
+    keys: Vec<PropList>,
+    fields: Vec<RestId>,
+    json: Vec<StrId>,
+}
+
+#[derive(Clone, Copy)]
+struct BlockFacts {
+    tag: TagId,
+    mutability: MutableFlag,
+    /// A list cell.
+    cons: bool,
+}
+
+/// The header of a function literal.
+#[derive(Clone, Copy)]
+pub(super) struct Header {
+    pub source: FunId,
+    /// The variable of a method's first parameter when its body reads it.
+    pub this: Option<u32>,
 }
 
 /// Room in `ids` for `value`, and its index. O(1).
@@ -39,27 +57,40 @@ impl<'r> Facts<'r> {
     pub(super) fn label(&mut self, label: &'r str) -> u32 {
         next(&mut self.labels, label)
     }
-    fn call(&mut self, info: &CallInfo) -> u32 {
-        let full = matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full;
-        next(&mut self.full_calls, full)
+    fn call(&mut self, info: CallId) -> u32 {
+        next(&mut self.calls, info)
     }
-    fn block(&mut self, tag: &TagInfo, count: usize) -> u32 {
-        next(&mut self.list_cells, count == 2 && matches!(tag, TagInfo::Constructor(c) if c.name == "::"))
+    fn block(&mut self, a: &JsArena, items: ExprList, mutability: MutableFlag, tag: TagId) -> u32 {
+        let cons = a.exprs(items).len() == 2 && matches!(a.tag(tag), TagInfo::Constructor(c) if c.name == "::");
+        next(&mut self.blocks, BlockFacts { tag, mutability, cons })
     }
-    pub(super) fn function(&mut self, this: Option<u32>) -> u32 {
-        next(&mut self.this, this)
+    pub(super) fn function(&mut self, header: Header) -> u32 {
+        next(&mut self.functions, header)
+    }
+    fn keys(&mut self, keys: PropList) -> u32 {
+        next(&mut self.keys, keys)
+    }
+    fn fields(&mut self, fields: RestId) -> u32 {
+        next(&mut self.fields, fields)
+    }
+    fn json(&mut self, text: StrId) -> u32 {
+        next(&mut self.json, text)
     }
     /// The same facts without any, over the same storage. O(1).
     pub(super) fn emptied<'s>(mut self) -> Facts<'s> {
-        self.full_calls.clear();
-        self.list_cells.clear();
-        self.this.clear();
-        Facts { labels: recycle(self.labels), full_calls: self.full_calls, list_cells: self.list_cells, this: self.this }
+        self.calls.clear();
+        self.blocks.clear();
+        self.functions.clear();
+        self.keys.clear();
+        self.fields.clear();
+        self.json.clear();
+        Facts { labels: recycle(self.labels), ..self }
     }
 }
 
 /// The facts of a unit and its names, which the seal reads.
 pub(super) struct Printed<'u, 'r> {
+    pub a: &'r JsArena,
     pub facts: &'u Facts<'r>,
     pub names: &'u Names,
 }
@@ -72,13 +103,38 @@ impl Unit for Printed<'_, '_> {
         self.facts.labels[label as usize]
     }
     fn is_full_call(&self, info: u32) -> bool {
-        self.facts.full_calls[info as usize]
+        let info = self.a.call_info(self.facts.calls[info as usize]);
+        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full
     }
     fn this(&self, header: u32) -> Option<u32> {
-        self.facts.this[header as usize]
+        self.facts.functions[header as usize].this
     }
     fn is_cons(&self, info: u32) -> bool {
-        self.facts.list_cells[info as usize]
+        self.facts.blocks[info as usize].cons
+    }
+    fn is_one(&self, what: Shared, left: u32, right: u32) -> bool {
+        let Self { a, facts, .. } = self;
+        let (l, r) = (left as usize, right as usize);
+        match what {
+            Shared::Call => a.call_info(facts.calls[l]).kind == a.call_info(facts.calls[r]).kind,
+            Shared::Tag => {
+                let (l, r) = (facts.blocks[l], facts.blocks[r]);
+                l.mutability == r.mutability && a.tag(l.tag) == a.tag(r.tag)
+            }
+            Shared::This => {
+                let this = |at: usize| a.ident_slice(a.fun(facts.functions[at].source).params)[0];
+                this(l) == this(r)
+            }
+            Shared::Keys => {
+                let (l, r) = (a.props(facts.keys[l]), a.props(facts.keys[r]));
+                l.len() == r.len() && l.iter().zip(r).all(|((l, _), (r, _))| crate::js_ir::equal::same_key(a, *l, *r))
+            }
+            Shared::Fields => {
+                let labels = |at: usize| a.rest(facts.fields[at]).iter().map(|field| &field.label);
+                labels(l).eq(labels(r))
+            }
+            Shared::Json => a.text(facts.json[l]) == a.text(facts.json[r]),
+        }
     }
 }
 
@@ -210,7 +266,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 self.b.seq(first, second)
             }
             ExprKind::Call(callee, args, info) => {
-                let info = self.facts.call(a.call_info(info));
+                let info = self.facts.call(info);
                 let callee = self.expr(callee)?;
                 let mark = self.operands(a.exprs(args).iter().copied())?;
                 self.b.call(callee, mark, info, walk::pure_call(a, e))
@@ -241,9 +297,10 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 self.b.array(mark, u8::from(mutability == MutableFlag::Mutable))
             }
             ExprKind::Object(props) => {
+                let info = self.facts.keys(props);
                 let props = a.props(props);
                 let mark = self.operands(props.iter().map(|(_, value)| *value))?;
-                self.b.object(mark, keys(props), |at| name(a, props, at), 0)
+                self.b.object(mark, keys(props), |at| name(a, props, at), info)
             }
             ExprKind::Fun(f) => self.function(f)?,
             ExprKind::Await(e) => {
@@ -255,10 +312,9 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 self.b.optional(value, identity)
             }
             ExprKind::CamlBlock(items, mutability, tag) => {
-                let tag = a.tag(tag);
-                let info = self.facts.block(tag, a.exprs(items).len());
+                let info = self.facts.block(a, items, mutability, tag);
                 let mark = self.operands(a.exprs(items).iter().copied())?;
-                self.b.block_literal(mark, tag, info, u8::from(mutability == MutableFlag::Mutable))
+                self.b.block_literal(mark, a.tag(tag), info, u8::from(mutability == MutableFlag::Mutable))
             }
             ExprKind::RawJsCode(id) => {
                 if self.spans.is_some() {
@@ -282,15 +338,15 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 let mark = self.operands(a.exprs(values).iter().copied())?;
                 self.b.tagged(tag, a.tagged(strings).iter().map(|s| s.as_str()), mark, 0)
             }
-            ExprKind::JsonLiteral(source) => self.b.json(a.text(source), 0),
+            ExprKind::JsonLiteral(source) => self.b.json(a.text(source), self.facts.json(source)),
             ExprKind::FlatCall(callee, args) => {
                 let (callee, args) = (self.expr(callee)?, self.expr(args)?);
                 self.b.flat_call(callee, args)
             }
             ExprKind::Spread(_) => unreachable!("the lowering makes a spread as an element or an argument"),
             ExprKind::RecordRest(fields, source) => {
-                let source = self.expr(source)?;
-                self.b.record_rest(source, a.rest(fields).iter().map(|field| field.label.as_str()), 0)
+                let (info, source) = (self.facts.fields(fields), self.expr(source)?);
+                self.b.record_rest(source, a.rest(fields).iter().map(|field| field.label.as_str()), info)
             }
         })
     }
@@ -311,7 +367,8 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             multi: jsx.multi,
             fragment: jsx.fragment,
         };
-        Ok(self.b.jsx(callee, mark, element, keys(props), |at| name(a, props, at), 0))
+        let info = self.facts.keys(jsx.props);
+        Ok(self.b.jsx(callee, mark, element, keys(props), |at| name(a, props, at), info))
     }
 
     fn function(&mut self, f: FunId) -> Result<J<'a>> {
@@ -324,7 +381,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         let directive = info.directive.map(|directive| self.a.text(directive));
         let parameters = self.a.ident_slice(info.params);
         let this = (info.is_method && self.names.method_this_used(f)).then(|| self.names.variable(&parameters[0]));
-        let header = self.facts.function(this);
+        let header = self.facts.function(Header { source: f, this });
         let parameters = parameters.iter().map(|id| self.names.variable(id));
         Ok(self.b.function(header, parameters, form, directive, body))
     }

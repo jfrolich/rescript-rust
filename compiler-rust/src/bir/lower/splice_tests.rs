@@ -211,7 +211,8 @@ impl Gen<'_> {
             }
             1 | 2 => {
                 // `let rec f = () => .. and t = {..} and g = () => .. and u =
-                // {..}`, whose functions read both blocks.
+                // {..}`, whose functions read both blocks. A block can be that
+                // of a recursive module, `t = (let h = () => ..; {h, ..})`.
                 let (f, g, second) = (self.id(&["f"]), self.id(&["g"]), self.id(&["t", "u"]));
                 let other = Shape::ALL[self.next(6) as usize];
                 self.blocks.extend([(id, shape), (second, other)]);
@@ -229,7 +230,13 @@ impl Gen<'_> {
                     lambda(this.a, &[], body)
                 };
                 let (first, last) = (function(self), function(self));
-                let (one, two) = (self.block_of(shape, member), self.block_of(other, member));
+                let block = |this: &mut Self, shape| {
+                    if this.next(2) == 0 { return this.block_of(shape, member) }
+                    let (h, value) = (this.id(&["h", "t", "location"]), function(this));
+                    let block = this.block_of(shape, |this| if this.next(2) == 0 { this.a.var(h) } else { member(this) });
+                    this.a.let_(LetKind::Strict, h, value, block)
+                };
+                let (one, two) = (block(self, shape), block(self, other));
                 self.functions.push((f, 0, 1));
                 let rest = self.body();
                 self.functions.pop();

@@ -461,7 +461,7 @@ Other printer decisions (each a function in `printer.rs`):
 | A unit function drops its final `return`, and an `else` that only returns undefined | `print_function_body`, `print_function_tail_statement`, `else_block_is_omitted_like_ocaml` |
 | `else { if ... }` prints `else if` | `single_else_if_stmt_like_ocaml` |
 | A call whose only argument is the unit value prints `f()` | `print_expression_desc` (call case) |
-| `x === null \|\| x === undefined` prints `x == null` | `nullish_or_target` (compares the two operands' printed text) |
+| `x === null \|\| x === undefined` prints `x == null` | `nullish_or_target` (`js_ir/equal.rs`, OCaml's structural `=`) |
 | `0 - x` prints `-x` | `print_expression_desc` (binary case) |
 | Runtime shape of blocks: records as objects or arrays, variants with `TAG`, lists as `hd`/`tl`, optional fields omitted when undefined, exceptions, debug-mode names | `print_caml_block`, `try_print_exception_block`, `print_exception_block_literal` |
 | JSX syntax or a call of the JSX runtime | `print_jsx`, `print_jsx_call`, `jsx_printable` |

@@ -45,8 +45,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let var = VarId(first + i as u32);
                 let mode = self.recursive_mode(source, var, first, count as u32);
                 if functions { self.register_tail_function(source, var); }
-                if mode == Mode::Declare && matches!(self.source.view(source), View::Prim { primitive, .. }
-                    if matches!(self.arena.primitive(primitive).primitive, Primitive::Pmakeblock(..))) {
+                // Any member that is no function can end in a block: the one of
+                // a recursive module is `let odd = ..; {odd}`.
+                if mode == Mode::Declare && !functions {
                     self.arena.js_scope.as_mut().expect("lowering scope").recursive_block(var);
                 }
                 self.rec_members.push(Member { source, var, code: None, placeholder: None,

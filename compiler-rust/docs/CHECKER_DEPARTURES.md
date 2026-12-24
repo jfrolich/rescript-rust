@@ -29972,3 +29972,27 @@ OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
 is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
 the same use in the next declaration, and in the same group when the body is
 `array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).
+
+## H — signs of parameters
+
+Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
+the programs are in `src/tc/r5a7_tests.rs`. In both, the new checker answers as
+OCaml does and today's does not.
+
+- **H-1, open.** Accepted by today's checker:
+
+  ```rescript
+  type a<+'p, -'q> = {x: ('p as 'q)}
+  ```
+
+  OCaml refuses it: "In this definition, expected parameter variances are not
+  satisfied. The 2nd type parameter was expected to be contravariant, but it is
+  injective covariant."
+- **H-2, open.** Refused by today's checker for its sign:
+
+  ```rescript
+  type \"#foo"<+'p> = 'p => int
+  ```
+
+  OCaml does not check the signs of a type whose name starts with `#`
+  (`is_hash`, typedecl.ml:1360, 1425).

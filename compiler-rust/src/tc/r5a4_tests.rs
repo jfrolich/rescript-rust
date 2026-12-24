@@ -368,7 +368,7 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
 
 /// Every program of `programs` gets OCaml's answer from the new checker,
 /// alone on a new worker and in turn on one worker; today's checker gives
-/// the same, but for the programs of `old_differs`.
+/// the same, but for the programs of `old_differs`, where it gives the other.
 pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
     let mut worker = NewSide::new();
     let mut differ = 0;
@@ -391,7 +391,9 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                 }
             }
             (Refuses, Verdict::Rejected) => {
-                assert_eq!(old, Verdict::Rejected, "{text}");
+                let accepted = matches!(old, Verdict::Accepted(_));
+                assert_eq!(accepted, old_differs.contains(text), "{text}");
+                differ += usize::from(accepted);
             }
             (_, new) => panic!("{text}: {new:?}"),
         }

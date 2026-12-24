@@ -1035,3 +1035,29 @@ fn finite_expansions_ocaml_calls_a_cycle() {
         }
     }
 }
+
+/// The variables of a type whose name starts with `#` need not be deduced
+/// (compiler/ml/typedecl.ml:1427-1431). OCaml accepts the first text only.
+#[test]
+fn a_type_with_a_hash_deduces_nothing() {
+    let own = |name: &str| format!("type g<'a> = int\ntype {name}<'p> = array<'x> constraint 'p = g<'x>");
+    for (name, accepted) in [("\\\"#t\"", true), ("t", false)] {
+        let text = own(name);
+        let answer = NewSide::new().judge(&text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
+    }
+}
+
+/// A variable that only a constraint on the own type names: refused, and not
+/// as a cyclic type.
+#[test]
+fn a_constraint_on_the_own_type_is_no_cyclic_type() {
+    for text in [
+        "type rec t<'p> = array<'x> constraint 'p = t<'x>",
+        "type rec t<'p> = array<'x> constraint 'p = array<t<'x>>",
+    ] {
+        let mut side = NewSide::new();
+        assert_eq!(side.check(text), Err(Stop::Error), "{text}");
+        assert_eq!(side.decls.error, None, "{text}");
+    }
+}

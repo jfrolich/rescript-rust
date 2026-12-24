@@ -677,8 +677,13 @@ fn record_block_field(a: &JsArena, target: Expr, field: &str) -> Option<Option<E
     }
 }
 
+/// `record_access` (js_exp_make.ml:565) of a record literal without effect: the
+/// value of `field`. The block of a sparse record lacks the fields that are not
+/// written; OCaml's holds `undefined` at their positions.
+///
+/// Cost: one step per node of the literal and per field.
 pub(crate) fn pure_record_field_item(
-    a: &JsArena,
+    a: &mut JsArena,
     target: Expr,
     field: &str,
     idx: i32,
@@ -688,6 +693,12 @@ pub(crate) fn pure_record_field_item(
     }
 
     match record_block_field(a, target, field) {
+        Some(None)
+            if matches!(a.ek(target), ExprKind::CamlBlock(_, _, tag)
+                if a.tag(tag).is_sparse_at(idx)) =>
+        {
+            Some(E::undefined(false, a))
+        }
         Some(found) => found,
         None => pure_indexed_block_item(a, target, idx),
     }

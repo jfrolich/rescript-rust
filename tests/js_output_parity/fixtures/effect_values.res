@@ -235,6 +235,39 @@ let inFunction = () => {
   1
 }
 
+// A recursive value that is no function keeps what it reads.
+let read = f(1)
+type rec ring = {v: int, next: unit => ring}
+%%private(let rec ring = {v: read, next: () => ring})
+
+// An optional field that a literal of a large record leaves out, read from the
+// literal, through a function, and from a variable that an array read gives.
+module Unwritten = {
+  type wide = {
+    w0: int, w1?: int, w2?: int, w3?: int, w4?: int, w5?: int, w6?: int, w7?: int,
+    w8?: int, w9?: int, w10?: int, w11?: int, w12?: int, w13?: int, w14?: int,
+    w15?: int, w16?: int, w17?: int, w18: string, w19: pair, w20: int,
+  }
+  type part = {x: int, y?: int}
+  let literal = n => ({w0: n, w3: 4, w18: "a", w19: (1, 2), w20: 9}: wide).w5
+  let written = n => ({w0: n, w3: 4, w18: "a", w19: (1, 2), w20: 9}: wide).w3
+  let effect = n => ({w0: f(n), w18: "a", w19: (1, 2), w20: 9}: wide).w5
+  let both = r => (r.w1, r.w2, r.w3)
+  let inlined = n => both({w0: n, w3: 4, w18: "a", w19: (1, 2), w20: 9})
+  let field = n => {x: n, y: ?({w0: n, w18: "a", w19: (1, 2), w20: 9}: wide).w5}
+  let element = n => {
+    let r = Array.getUnsafe(
+      [
+        ({w0: n, w18: "a", w19: (1, n), w20: 3}: wide),
+        {w0: read, w18: "b", w19: (n, 2), w20: 4},
+      ],
+      1,
+    )
+    g(r.w5)
+    g(r.w20)
+  }
+}
+
 // A pure expression that ends the program is a use of what it reads.
 type whole = {first: int, second: int}
 type part = {second: int}

@@ -66,10 +66,11 @@ pub fn simplify_for_js_backend(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     let mut a = LamArena::with_capacity(1024);
     let lam = a.import(lam);
-    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity)
+    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity, flat_make_paths)
 }
 
 /// [`simplify_for_js_backend`] over a program already in `a`.
@@ -79,6 +80,7 @@ pub fn simplify_in_arena(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     // `meta` is built once with the `Translmod.transl_implementation`
     // exports (lam_compile_main.ml:150-153), which the lowered Lambda carries
@@ -127,9 +129,11 @@ pub fn simplify_in_arena(
     // Last, after every pass that can produce `if a then raise e else c`.
     let lam = lam_pass_guard_raises::guard_raises(a, lam);
     // lam_compile_main.ml:212, lam_coercion.ml:196
-    let lam = handle_exports(a, &mut meta, lam);
+    let lam = handle_exports(a, &mut meta, lam, flat_make_paths.is_empty());
     let arena = std::mem::take(a);
-    Simplified { arena, lam, meta }
+    let mut simplified = Simplified { arena, lam, meta };
+    add_flat_make_aliases(&mut simplified, flat_make_paths);
+    simplified
 }
 
 /// `Lam_coercion.handle_exports` (lam_coercion.ml:82-172) on the trailing
@@ -137,12 +141,16 @@ pub fn simplify_in_arena(
 /// binds every export argument that is not a same-named variable to a fresh
 /// group; the JS compiler here walks one term, so those groups become `let`s
 /// just outside the block, the first export's outermost.
-fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
+///
+/// `ends`: no flat `make` alias follows the program. OCaml has the aliases
+/// among the groups when it joins them (lam_compile_main.ml:372), so an
+/// expression before one is a statement of its own.
+fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam, ends: bool) -> Lam {
     let mut groups = Vec::new();
     let last = toplevel_groups(a, &mut groups, lam);
     remove_unreachable(a, &mut groups, last);
     let mut result = bind_exports(a, meta, last);
-    if matches!(a.node(result), Node::Prim { .. }) {
+    if ends && matches!(a.node(result), Node::Prim { .. }) {
         join_last_expressions(a, &mut groups);
     }
     for group in groups.into_iter().rev() {
@@ -218,7 +226,7 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// an effect. A simplified program has unreached bindings only in recursive
 /// groups, and where only they, an alias or a pure statement name them.
 ///
-/// Cost: two steps per toplevel binding, one step per export, and the empty
+/// Cost: three steps per toplevel binding, one step per export, and the empty
 /// table: one entry per stamp between the lowest and the highest of the
 /// functions, aliases and `StrictOpt` bindings. A module that exports all of
 /// these is done then, no value read. Another one reads the values reached, one
@@ -227,25 +235,17 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// use of the last one, one with an unreached binding reads all.
 fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Unnamed {
     let mut unnamed = Unnamed::between(a, groups);
-    if unnamed.values.is_empty() {
+    if unnamed.entries.is_empty() {
         return unnamed;
     }
-    let mut work = Vec::with_capacity(groups.len());
     for group in groups {
-        if let Group::Nop(first) = *group {
-            if !no_side_effects(a, first) {
-                work.push(first);
-            }
-            continue;
-        }
         group.bindings(a, |id, value, droppable| {
             if droppable {
                 unnamed.add(id, value);
-            } else {
-                work.push(value);
             }
         });
     }
+    let mut work = Vec::with_capacity(groups.len());
     // The exports before any value: most bindings are exported. A term that is
     // no program can end in a variable in place of the block.
     let mut export = |export| match a.node(export) {
@@ -255,6 +255,21 @@ fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Un
     match a.node(last) {
         Node::Var(_) => export(last),
         _ => a.iter_children(last, export),
+    }
+    if unnamed.left == 0 {
+        return unnamed;
+    }
+    for group in groups {
+        if let Group::Nop(first) = *group
+            && !no_side_effects(a, first)
+        {
+            work.push(first);
+        }
+        group.bindings(a, |_, value, droppable| {
+            if !droppable {
+                work.push(value);
+            }
+        });
     }
     while unnamed.left != 0 {
         let Some(lam) = work.pop() else { break };
@@ -272,30 +287,33 @@ fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Un
 struct Unnamed {
     /// The stamp of the first entry.
     low: i32,
-    values: Vec<Option<Lam>>,
-    /// The entries that hold a value.
+    /// By stamp the position in `values` and one more, or 0: all zeros at
+    /// first, which an allocation gives without a write per entry.
+    entries: Vec<u32>,
+    values: Vec<Lam>,
+    /// The entries that are not 0.
     left: usize,
 }
 
 impl Unnamed {
     /// The empty table for the droppable bindings of `groups`. One step per
-    /// binding, one per entry.
+    /// binding, and one table of zeros.
     fn between(a: &LamArena, groups: &[Group]) -> Self {
-        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        let (mut low, mut high, mut count) = (i32::MAX, i32::MIN, 0);
         for group in groups {
             group.bindings(a, |id, _, droppable| {
                 if droppable {
                     low = low.min(id.stamp());
                     high = high.max(id.stamp());
+                    count += 1;
                 }
             });
         }
-        let entries = if low > high { 0 } else { high.abs_diff(low) as usize + 1 };
-        Self { low, values: vec![None; entries], left: 0 }
+        let entries = if count == 0 { 0 } else { high.abs_diff(low) as usize + 1 };
+        Self { low, entries: vec![0; entries], values: Vec::with_capacity(count), left: 0 }
     }
 
-    /// The entry of `id`, which another variable of the program can be outside
-    /// of. O(1).
+    /// The entry of `id`; past the end for a variable outside the range. O(1).
     #[inline]
     fn at(&self, id: Ident) -> usize {
         id.stamp().wrapping_sub(self.low) as u32 as usize
@@ -305,21 +323,23 @@ impl Unnamed {
     #[inline]
     fn add(&mut self, id: Ident, value: Lam) {
         let at = self.at(id);
-        self.left += usize::from(self.values[at].replace(value).is_none());
+        self.values.push(value);
+        self.left += usize::from(self.entries[at] == 0);
+        self.entries[at] = self.values.len() as u32;
     }
 
     /// The value of `id` when this is the first time it is named. O(1).
     #[inline]
     fn take(&mut self, id: Ident) -> Option<Lam> {
         let at = self.at(id);
-        let value = self.values.get_mut(at)?.take();
-        self.left -= usize::from(value.is_some());
-        value
+        let position = std::mem::take(self.entries.get_mut(at)?).checked_sub(1)?;
+        self.left -= 1;
+        Some(self.values[position as usize])
     }
 
     /// O(1).
     fn holds(&self, id: Ident) -> bool {
-        self.values.get(self.at(id)).is_some_and(Option::is_some)
+        self.entries.get(self.at(id)).is_some_and(|entry| *entry != 0)
     }
 }
 
@@ -471,7 +491,7 @@ fn bind_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
 /// the runtime field positions, which a coerced module block shares with its
 /// signature. The name check that raises in OCaml runs at the end of
 /// translation (`RawLambdaConverter::check_flat_make_exports`).
-pub fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
+fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
     if paths.is_empty() {
         return;
     }
@@ -807,9 +827,7 @@ mod regression_tests {
     }
 
     fn run(input: Lambda, paths: &[FlatMakePath]) -> Simplified {
-        let mut result = simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None);
-        add_flat_make_aliases(&mut result, paths);
-        result
+        simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None, paths)
     }
     fn export_values(result: &Simplified) -> Vec<(Ident, Lambda)> {
         let mut groups = AHashMap::new();
@@ -1059,6 +1077,36 @@ mod regression_tests {
                 assert_eq!(steps, if chained { 2 * (n as usize - 1) } else { 0 });
             }
         }
+    }
+
+    /// `n` expressions without an effect of their own at the end of a program:
+    /// one group and one node per expression, and no recursion along the
+    /// program, which a small stack shows.
+    #[test]
+    fn the_groups_of_a_long_program_are_linear() {
+        let run = |n: usize| {
+            let mut a = LamArena::new();
+            let object = a.var(id("r", 1));
+            let field = || Primitive::Pfield(0, FieldDbgInfo::Record { name: crate::name::Name::new("a") });
+            let end = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
+            let mut root = end;
+            for _ in 0..n {
+                let read = a.prim_raw(field(), &[object], LamLoc::NONE);
+                root = a.seq_raw(read, root);
+            }
+            let mut groups = Vec::new();
+            assert_eq!(toplevel_groups(&a, &mut groups, root), end);
+            assert_eq!(groups.len(), n);
+            let nodes = a.node_count();
+            join_last_expressions(&mut a, &mut groups);
+            assert_eq!((groups.len(), a.node_count() - nodes), (1, n - 1));
+        };
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || [1_000, 10_000].map(run))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// An awaited unit is found, also in a copy of the arena, and an arena

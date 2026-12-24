@@ -312,9 +312,6 @@ pub struct Decls {
     pub types: Vec<Ty>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
-    /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
-    /// (R5a-7)
-    pub variance: Vec<u8>,
     /// Per declaration of the group being translated, from `group` on:
     /// the variable `enter_type` gave a declaration with a manifest, or
     /// `Ty(NONE)`. Empty for a group that is not recursive.
@@ -563,7 +560,6 @@ impl Decls {
             members,
             types,
             params,
-            variance,
             stubs,
             group,
             group_len,
@@ -585,7 +581,6 @@ impl Decls {
         members.truncate(kept.members as usize);
         types.truncate(kept.types as usize);
         params.clear();
-        variance.clear();
         stubs.clear();
         *group = 0;
         *group_len = 0;
@@ -693,7 +688,7 @@ impl Decls {
         for type_index in self.group..self.group + self.group_len {
             self.install_projection(annot.c, type_index);
         }
-        self.properties(annot.c, group)
+        self.properties(annot.c, annot.arena, group)
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -1515,8 +1510,8 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     }
 }
 
-/// The first feature of `declaration` that no slice up to R5a-5 builds, as
-/// the variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
+/// The first feature of `declaration` that no slice builds yet, as the
+/// variant of CHECKER_REWRITE 10.5 (decision 2: the pre-scan of R5a-10
 /// asks the same of a whole unit). `Arity` is a declaration of more than
 /// 65,535 parameters or a constructor of more arguments than that: an arity
 /// is 16 bits. What an annotation of the declaration has is the walk's to

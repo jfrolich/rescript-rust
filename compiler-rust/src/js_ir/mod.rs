@@ -17,6 +17,7 @@ pub mod arena;
 pub mod build;
 #[cfg(test)]
 pub mod dump;
+pub(crate) mod equal;
 pub mod op;
 pub mod printer;
 pub mod program_printer;

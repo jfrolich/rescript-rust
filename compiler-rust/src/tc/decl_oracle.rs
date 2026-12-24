@@ -2686,7 +2686,7 @@ impl NewSide {
     /// the order first met. `scheme` says they are the declaration's own
     /// nodes: every one is generic, and a variable's name is printed. An
     /// instance has neither.
-    pub(super) fn print(&mut self, types: &[Ty], scheme: bool) -> Vec<String> {
+    fn print(&mut self, types: &[Ty], scheme: bool) -> Vec<String> {
         let mut seen = (Vec::new(), Vec::new());
         types
             .iter()
