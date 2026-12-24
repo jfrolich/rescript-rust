@@ -697,9 +697,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let external_field = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
             && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
         if external_field {
-            value = self.plain_value(cx, value);
+            // Its operand is a module, which makes no statement.
+            let reserved = self.statements.since(Span { start: statements.start, len: 0 });
+            self.statements.remove_empty(reserved);
+            return Ok(self.probe_plain(cx, value));
         }
-        let located = !external_field && !matches!(primitive, Primitive::Pdebugger);
+        let located = !matches!(primitive, Primitive::Pdebugger);
         if located && !self.js.located(&self.arena, B::of(&value))
             && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);

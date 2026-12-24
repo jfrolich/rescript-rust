@@ -311,7 +311,7 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
+    /// B:1565 unnest_block and C:7612 statements_output replace the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
     /// statement is such a slot (`only` and `first_single_slot` give it),
@@ -681,6 +681,9 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
+    /// One that has no value where only its effect counts
+    /// (`State::plain_value`), which is known when it is realized.
+    Plain(B::E),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -716,6 +719,7 @@ pub struct FreePool<B: Js> {
 enum RealizeWork<B: Js> {
     Enter(FreeId, Cx),
     Seq(B::E, Cx),
+    EffectSeq(B::E, Cx, u32),
     After(Span),
     Cond(B::E, Cx),
 }
@@ -778,14 +782,15 @@ impl<B: Js> FreePool<B> {
                         .expect("Free realized twice")
                     {
                         Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
+                        Free::Plain(value) => outputs.push(emit.plain(cx, value)),
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
-                            if matches!(
-                                cx.cont,
-                                super::Cont::Value(_) | super::Cont::Effect(super::Tail::No)
-                            ) {
+                            // In effect position the tail decides.
+                            if matches!(cx.cont, super::Cont::Value(_)) {
                                 work.push(RealizeWork::Seq(first, cx));
+                            } else if matches!(cx.cont, super::Cont::Effect(super::Tail::No)) {
+                                work.push(RealizeWork::EffectSeq(first, cx, emit.hold()));
                             } else {
                                 work.push(RealizeWork::After(emit.effect(first)));
                             }
@@ -807,6 +812,10 @@ impl<B: Js> FreePool<B> {
                 RealizeWork::Seq(first, cx) => {
                     let second = outputs.pop().expect("sequence child");
                     outputs.push(emit.seq(cx, first, second));
+                }
+                RealizeWork::EffectSeq(first, cx, slot) => {
+                    let second = outputs.pop().expect("sequence child");
+                    outputs.push(emit.effect_seq(cx, slot, first, second));
                 }
                 RealizeWork::After(head) => {
                     let mut second = outputs.pop().expect("sequence child");
@@ -851,9 +860,18 @@ mod tests {
             self.visits.push(value.0);
             output(Span::default(), Some(value), Finished::False)
         }
+        fn plain(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
+            self.leaf(cx, value)
+        }
         fn seq(&mut self, _: Cx, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.visits.push(Rows::node(first).0);
             second
+        }
+        fn hold(&mut self) -> u32 {
+            0
+        }
+        fn effect_seq(&mut self, cx: Cx, _: u32, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
+            self.seq(cx, first, second)
         }
         fn effect(&mut self, first: <Rows as Js>::E) -> Span {
             self.visits.push(Rows::node(first).0);
@@ -897,7 +915,7 @@ mod tests {
         assert_eq!(stack.mark(), Span::default());
     }
     /// A hold of one statement is a slot `only` and `first_single_slot`
-    /// give, so `at` reads it and `take` moves it out, as a statement slot.
+    /// give, and `take` moves it out, as a statement slot.
     #[test]
     fn a_hold_of_one_statement_is_read_and_taken_as_a_slot_of_one() {
         let mut stack = StatementStack::<Rows>::default();

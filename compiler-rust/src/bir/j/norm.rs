@@ -753,10 +753,10 @@ pub(crate) fn simplify_if_head<L: IfLists>(
         };
         let no_only = lists.only(b, *no);
         if let Some(n) = returned(b, no_only) {
-            b.detach(n);
-            lists.release(b, *no);
             let yes_only = lists.only(b, *yes);
             if let Some(y) = returned(b, yes_only) {
+                b.detach(n);
+                lists.release(b, *no);
                 b.detach(y);
                 lists.release(b, *yes);
                 let value = je7_cond(b, *test, y, n);
@@ -764,8 +764,9 @@ pub(crate) fn simplify_if_head<L: IfLists>(
                 return Some(IfHead { statement: Some(statement), tail: lists.empty(b) });
             }
             let test = je8_not(b, *test);
-            let ret = p::node(b, View::SReturn { value: n }, 0);
-            let then_ = b.lists.push(&[ret]);
+            // The guard holds the statement itself, which keeps its location
+            // (compiler/core/js_stmt_make.ml:255-261).
+            let then_ = lists.take(b, *no);
             let else_ = b.lists.push(&[]);
             let statement = raw_if(b, test, then_, else_);
             return Some(IfHead { statement: Some(statement), tail: *yes });
@@ -1530,6 +1531,33 @@ pub fn jm13_int32_mod(b: &mut Bir, check_zero: bool, left: NodeId, right: NodeId
     je4_bin(b, BinOp::Mod, left, right)
 }
 
+/// O:397 effect_value_without_unit: an assignment used as a value is the pair
+/// `(target = value, undefined)`, and the pair has the location. Where the pair
+/// `value` is dropped for its `first`, the assignment keeps it. O(1).
+fn keep_assignment_location(b: &mut Bir, value: NodeId, first: NodeId, second: NodeId) {
+    if p::undefined(b, second)
+        && b.node(second).aux() == 0
+        && p::binary(b, first, BinOp::Eq).is_some()
+        && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
+        && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
+    {
+        let outer = b.cold(value).unwrap();
+        let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
+        b.set_cold(first, crate::bir::Cold { loc: outer.loc, comment });
+        let mut flags = b.node(first).flags();
+        flags.0 |= NodeFlags::JS_LOC_PRESENT;
+        b.nodes[first.index()].set_flags(flags);
+    }
+}
+
+/// O:397 on a value that is used for its effect, before J-M1 joins it to what
+/// precedes it. O(1).
+pub fn effect_value_location(b: &mut Bir, value: NodeId) {
+    if let View::JSeq { first, second } = b.view(value) {
+        keep_assignment_location(b, value, first, second);
+    }
+}
+
 /// J-M14, O:339 push_effect_expression. Drop a strictly pure value; split
 /// another at its commas left-to-right, keep its pure operands except numbers
 /// and `undefined`, and preserve assignment locations carried by unit pairs.
@@ -1547,25 +1575,7 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
     work.push(value);
     while let Some(value) = work.pop() {
         if let View::JSeq { first, second } = b.view(value) {
-            if p::undefined(b, second)
-                && b.node(second).aux() == 0
-                && p::binary(b, first, BinOp::Eq).is_some()
-                && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
-                && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
-            {
-                let outer = b.cold(value).unwrap();
-                let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
-                b.set_cold(
-                    first,
-                    crate::bir::Cold {
-                        loc: outer.loc,
-                        comment,
-                    },
-                );
-                let mut flags = b.node(first).flags();
-                flags.0 |= NodeFlags::JS_LOC_PRESENT;
-                b.nodes[first.index()].set_flags(flags);
-            }
+            keep_assignment_location(b, value, first, second);
             p::retain(b, &[value], &[first, second]);
             work.push(second);
             work.push(first);
@@ -1576,6 +1586,63 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
         }
     }
     b.effect_work = work;
+}
+/// J-M14 as one comma expression with the nesting of `value`: nothing for a
+/// value without effect, else `value` without its parts that are numbers or
+/// `undefined`. One step per part when all stay, which is read first and
+/// builds nothing; else a second step per part, and one node per pair that
+/// stays.
+pub fn jm14_effect_parts(b: &mut Bir, value: NodeId) -> Option<NodeId> {
+    if super::facts::strictly_pure(b, value) {
+        discard_pure_effect(b, value);
+        return None;
+    }
+    let mut work = std::mem::take(&mut b.effect_work);
+    work.push(value);
+    let mut drops = false;
+    while let Some(part) = work.pop() {
+        if let View::JSeq { first, second } = b.view(part) {
+            work.extend([second, first]);
+        } else if trivial(b, part) {
+            drops = true;
+            work.clear();
+        }
+    }
+    b.effect_work = work;
+    if !drops {
+        return Some(value);
+    }
+    enum Work {
+        Read(NodeId),
+        Join,
+    }
+    let mut work = vec![Work::Read(value)];
+    let mut kept: Vec<Option<NodeId>> = vec![];
+    while let Some(next) = work.pop() {
+        match next {
+            Work::Read(value) => {
+                if let View::JSeq { first, second } = b.view(value) {
+                    keep_assignment_location(b, value, first, second);
+                    p::retain(b, &[value], &[first, second]);
+                    work.extend([Work::Join, Work::Read(second), Work::Read(first)]);
+                } else if trivial(b, value) {
+                    b.release(value);
+                    kept.push(None);
+                } else {
+                    kept.push(Some(value));
+                }
+            }
+            Work::Join => {
+                let second = kept.pop().expect("the second part was read");
+                let first = kept.pop().expect("the first part was read");
+                kept.push(match (first, second) {
+                    (Some(first), Some(second)) => Some(p::seq(b, first, second)),
+                    (first, second) => first.or(second),
+                });
+            }
+        }
+    }
+    kept.pop().flatten()
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.
 pub fn jm14_push_s_exp(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
