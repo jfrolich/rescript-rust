@@ -6480,7 +6480,9 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      the unexpanded abbreviation a member before unify2 lowers it
      (ctype.ml:1271-1276 then 587-589): the new side refuses the
      abbreviation itself, the old side lowers it and reports a node
-     below it. The lists of the pattern plan: `UNTIL_R3S` becomes
+     below it (since corrected on the old side, which expands both
+     heads before it lowers where instances are traced: the seed
+     agrees, and four are listed). The lists of the pattern plan: `UNTIL_R3S` becomes
      empty (all seven agree); of `EXPLAINED_UNTIL_R3S` four agree and
      20,000,132 does NOT: decision 79 took it for the memo of R3s,
      and it is the trace expansion above, as is 4,000,045, which
