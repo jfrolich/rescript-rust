@@ -9348,9 +9348,15 @@ fn unify_types(
         // them. It shows only where instances are traced: the expansion puts
         // an abbreviation in its instance set, so the lowering refuses the
         // type itself, which the error then names, and not its expansion.
-        // A variable does not get to `unify2`.
-        let is_var = |ty| matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..));
-        let (head1, head2) = if expands_gadt_instances(ctx, env) && !is_var(t1) && !is_var(t2) {
+        // A variable gets to `unify2` only against a constructor it occurs in
+        // (2239-2240).
+        let reaches_unify2 = |ty, other| match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                matches!(&*ctx.borrow_desc(other), TypeDesc::Tconstr { .. }) && deep_occur(ctx, ty, other)
+            }
+            _ => true,
+        };
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
             expand_heads_unif(ctx, env, t1, t2)?
         } else {
             (t1, t2)
