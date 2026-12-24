@@ -503,7 +503,9 @@ if [[ -f "$CASES_FILE" ]]; then
     # A directory is one fixture; a `.resi` belongs to the `.res` beside it.
     while IFS= read -r fixture; do
         fixture="${fixture#$PROJECT_ROOT/}"
-        if ! cut -f1 "$CASES_FILE" | grep -qxF -- "$fixture"; then
+        # Not `grep -q`: it ends at the first match, and `cut` then fails the
+        # pipe under `pipefail`.
+        if ! cut -f1 "$CASES_FILE" | grep -xF -- "$fixture" > /dev/null; then
             record_failure "$fixture" "not listed in cases.tsv" || break
         fi
     done < <(find "$FIXTURE_DIR" -mindepth 1 -maxdepth 1 \( -type d -o -name '*.res' \) | sort)
