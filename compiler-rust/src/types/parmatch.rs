@@ -1874,9 +1874,12 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 .exhaust_gadt_aux(count, ext, &extra, n.saturating_sub(1))
                 .map(|rows| rows.into_iter().map(|row| prepend(q0, &row)).collect());
         }
-        // `try_many_gadt try_non_omega constrs`: results appended in order.
-        let mut before: ExhaustResult = None;
-        for (p, pss) in &constrs {
+        // `try_many_gadt try_non_omega constrs` (parmatch.ml:1335-1337): OCaml
+        // evaluates `rappend (f x) (try_many_gadt f rest)` from the right, so
+        // the last constructor spends the count first. The results are
+        // appended in order.
+        let mut results = Vec::with_capacity(constrs.len());
+        for (p, pss) in constrs.iter().rev() {
             let r = if self.is_absent_pat(*p) {
                 None
             } else {
@@ -1888,8 +1891,9 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                             .collect()
                     })
             };
-            before = rappend(before, r);
+            results.push(r);
         }
+        let before = results.into_iter().rev().fold(None, rappend);
         if self.full_match(false, &constrs) && !self.should_extend(ext, &constrs) {
             return before;
         }
