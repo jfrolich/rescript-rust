@@ -670,7 +670,7 @@ pub mod exp {
 
     /// js_exp_make.ml:764-783 `triple_equal`. Two options are compared by what
     /// is in them, also when that decides nothing: `Some(x) === Some(y)` is
-    /// `x === y`, for two wrapped values are two objects. One step per `Some`.
+    /// `x === y`. One step per `Some`.
     fn triple_equal(mut left: Expr, mut right: Expr, j: &mut JsArena) -> Expr {
         while let (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) = (j.ek(left), j.ek(right)) {
             (left, right) = (l, r);

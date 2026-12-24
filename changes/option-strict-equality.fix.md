@@ -1,1 +1,1 @@
-- Compare the contents of two options in an unsafe equality, `Some(x)` with `Some(y)`, instead of two wrapped objects.
+- Write an unsafe equality of two options as one of their contents again, `x === y` for `Some(x)` and `Some(y)`.

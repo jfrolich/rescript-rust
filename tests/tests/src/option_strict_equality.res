@@ -1,5 +1,5 @@
-// `%unsafe_eq` of two options compares what is in them, for a wrapped
-// `undefined` or option is a new object each time. `===` keeps the wrapping.
+// `%unsafe_eq` of two options compares what is in them; `===` keeps the
+// wrapping. The answer is the same: the runtime has one object for each depth.
 external eq: ('a, 'a) => bool = "%unsafe_eq"
 
 let values = (x, y) => Some(x) === Some(y)
