@@ -29871,8 +29871,7 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 
 Found while the checks of a group were built in the new checker
 (CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
-errors of today's checker, which refuses what OCaml accepts. Neither is
-fixed: the new checker replaces it (R5c).
+errors of today's checker, which refuses what OCaml accepts.
 
 - **G-1, open.** "The type abbreviation t is cyclic":
 
@@ -29884,7 +29883,7 @@ fixed: the new checker replaces it (R5c).
 
   OCaml accepts it, and refuses `un<t, s>` as cyclic. The new checker
   declines both (`TiedRecursion`).
-- **G-2, open.** "In the definition of t, type t<i<'a>> should be t<'a>":
+- **G-2, fixed.** "In the definition of t, type t<i<'a>> should be t<'a>":
 
   ```rescript
   type g<'a> = int
@@ -29893,4 +29892,7 @@ fixed: the new checker replaces it (R5c).
   ```
 
   OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
-  expands them, and accepts it; today's checker compares them as written.
+  expands them, and accepts it; today's checker compared them as written. It
+  calls `ctype::equal` now. Fixtures
+  `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
+  `recursive_use_differs_after_expansion.res`.
