@@ -566,7 +566,7 @@ impl Names {
     ) -> Result<(), Unsupported> {
         self.charge(1)?;
         match a.sk(s) {
-            StmtKind::Block(b) => self.block(a, a.stmts(b), false, None)?,
+            StmtKind::Block(b) => self.block(a, a.stmts(b), top, None)?,
             StmtKind::Variable(v) => {
                 let d = a.var(v);
                 match walk::prints_declaration(d) {

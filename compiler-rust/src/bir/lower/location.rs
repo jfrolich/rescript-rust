@@ -61,7 +61,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         })
     }
 
-    /// C: source_loc_of_lam's search order. O(1), at most three candidates.
+    /// C: source_loc_of_lam's search order. O(1), at most two candidates.
     fn location_children(&self, view: View<'_>, mut visit: impl FnMut(NodeId)) {
         match view {
             View::Let { value, body, .. } => {
@@ -79,30 +79,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             | View::ForAwaitOf { body, .. } => visit(body),
             View::Seq { second, .. } => visit(second),
             View::If { then_, .. } => visit(then_),
+            // The first arm there is, located or not (lam_compile.ml:47-58):
+            // the constants, then the blocks, then the default.
             View::StrSwitch {
                 actions, header, ..
-            } => {
-                let h = self.arena.switch(header);
-                if !h.keys.is_empty() {
-                    visit(actions[0]);
-                }
-                if h.has_default {
-                    visit(actions[h.keys.len()]);
-                }
             }
-            View::Switch {
+            | View::Switch {
                 actions, header, ..
             } => {
                 let h = self.arena.switch(header);
-                let n = h.constants as usize;
-                if n > 0 {
+                if !h.keys.is_empty() || h.has_default {
                     visit(actions[0]);
-                }
-                if n < h.keys.len() {
-                    visit(actions[n]);
-                }
-                if h.has_default {
-                    visit(actions[h.keys.len()]);
                 }
             }
             View::Exit { args, .. } => {
@@ -187,6 +174,167 @@ mod oracle_tests {
         assert_eq!(state.location_steps, 10_001);
         assert_eq!(state.switch_location(root), Some(loc));
         assert_eq!(state.location_steps, 10_001);
+    }
+
+    /// `n` located calls in a sequence, nested to the right or to the left.
+    fn located_sequence(
+        a: &mut LamArena,
+        locations: &mut crate::lambda::LamLocTable,
+        at: usize,
+        n: usize,
+        right: bool,
+    ) -> crate::lambda::arena::Lam {
+        let mut call = |a: &mut LamArena, i: usize| {
+            let start = at + i * 10;
+            let loc = crate::location::Location::new(Default::default(), start, start + 5);
+            let value = a.const_(Constant::Int { i: start as i32, comment: None });
+            a.prim_raw(P::PinitMod, &[value], locations.intern(loc))
+        };
+        let mut root = call(a, 0);
+        for i in 1..n {
+            let part = call(a, i);
+            root = if right { a.seq_raw(part, root) } else { a.seq_raw(root, part) };
+        }
+        root
+    }
+
+    /// Branches of one, two and three expressions: the sequences are joined,
+    /// so an `if` folds the same branches and keeps the same locations.
+    #[test]
+    fn sequence_branches_and_defaults_have_the_mappings_of_legacy() {
+        for cases in 1..=3 {
+            for sizes in 0..27 {
+                for right in [false, true] {
+                    let mut a = LamArena::new();
+                    let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                    let bodies: Vec<_> = [sizes % 3, sizes / 3 % 3, sizes / 9, 1]
+                        .into_iter()
+                        .take(cases + 1)
+                        .enumerate()
+                        .map(|(i, n)| {
+                            located_sequence(&mut a, &mut locations, 100 * i, n + 1, right)
+                        })
+                        .collect();
+                    let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                    let keys = ["a", "b", "c"];
+                    let refs: Vec<_> = keys.into_iter().zip(bodies.iter().copied()).take(cases).collect();
+                    let root = a.string_switch(x, &refs, Some(bodies[cases]));
+                    super::super::oracle_tests::compare_mapped(a, root, &locations);
+                }
+            }
+        }
+    }
+
+    /// The parts of a branch are joined in one step each, whatever their
+    /// nesting, and stay one statement.
+    #[test]
+    fn the_sequence_of_a_branch_is_joined_in_linear_steps() {
+        let steps = |n: usize, right: bool| {
+            let mut a = LamArena::new();
+            let mut locations = crate::lambda::LamLocTable::located(Default::default());
+            let body = located_sequence(&mut a, &mut locations, 0, n, right);
+            let default = located_sequence(&mut a, &mut locations, 5, n, right);
+            let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+            let root = a.string_switch(x, &[("a", body)], Some(default));
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let root = input.root;
+            let mut state = State::new(input);
+            state.probe(Cx::effect(), root).unwrap();
+            (state.source_steps, state.statements.pushed)
+        };
+        for right in [false, true] {
+            let (source, pushed) = steps(1_000, right);
+            let (source10, pushed10) = steps(10_000, right);
+            assert!(source10 <= 10 * source, "{source} to {source10} source steps");
+            assert!(pushed10 <= 10 * pushed, "{pushed} to {pushed10} statements");
+        }
+    }
+
+    /// lam_compile.ml:47-58: the first arm there is decides, so an arm
+    /// without a location hides the arms after it.
+    #[test]
+    fn an_unlocated_first_arm_hides_the_arms_after_it() {
+        for direct in [false, true] {
+            for located in [false, true] {
+                let mut a = LamArena::new();
+                let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                let call = located_sequence(&mut a, &mut locations, 1, 1, true);
+                let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                let first = if located { call } else { x };
+                let inner = if direct {
+                    let header = a.add_switch(false, [SwitchKey::Int(0)], true, [], true, SwitchDispatch::Direct);
+                    let bodies = a.add_list(&[first, call]);
+                    a.switch_raw(x, bodies, header)
+                } else {
+                    a.string_switch(x, &[("a", first)], Some(call))
+                };
+                let mut compiler = crate::lambda::lam_compile::LambdaCompiler::new();
+                compiler.set_source_map_enabled(true);
+                compiler.set_lam_locs(locations.clone());
+                assert_eq!(compiler.source_loc_of_lam(&a, inner).is_some(), located);
+                let input = crate::bir::bridge::import_lambda(&a, inner).unwrap();
+                let root = input.root;
+                let mut state = State::new(input);
+                state.locations = Some(&locations);
+                assert_eq!(state.switch_location(root).is_some(), located);
+            }
+        }
+    }
+
+    /// A sequence that ends in a conditional: with a pure arm that becomes a
+    /// statement, which must follow the head of the sequence.
+    #[test]
+    fn a_conditional_that_ends_a_branch_follows_its_head() {
+        for arms in 0..4 {
+            for branch in [false, true] {
+                let mut a = LamArena::new();
+                let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                let mut arm = |a: &mut LamArena, at: usize, effect: bool| {
+                    if effect {
+                        located_sequence(a, &mut locations, at, 1, true)
+                    } else {
+                        a.const_(Constant::Int { i: 1, comment: None })
+                    }
+                };
+                let then_ = arm(&mut a, 100, arms & 1 != 0);
+                let else_ = arm(&mut a, 200, arms & 2 != 0);
+                let head = arm(&mut a, 0, true);
+                let default = arm(&mut a, 300, true);
+                let conditional = a.if_raw(x, then_, else_);
+                let mut root = a.seq_raw(head, conditional);
+                if branch {
+                    root = a.string_switch(x, &[("a", root)], Some(default));
+                }
+                super::super::oracle_tests::compare_mapped(a, root, &locations);
+            }
+        }
+    }
+
+    /// Two and three catches in one table, with located, equal and sequence
+    /// handlers: the clauses of the dispatch follow the rule of a switch.
+    #[test]
+    fn the_handlers_of_a_catch_table_have_the_mappings_of_legacy() {
+        for catches in 1..=3 {
+            for sizes in 0..8 {
+                for equal in [false, true] {
+                    let mut a = LamArena::new();
+                    let mut locations = crate::lambda::LamLocTable::located(Default::default());
+                    let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+                    let raises: Vec<_> = (0..catches).map(|i| a.static_raise(i as i32 + 1, &[])).collect();
+                    let keys = ["a", "b", "c"];
+                    let refs: Vec<_> = keys.into_iter().zip(raises).collect();
+                    let last = located_sequence(&mut a, &mut locations, 900, 1, true);
+                    let mut root = a.string_switch(x, &refs, Some(last));
+                    for i in 0..catches {
+                        let at = if equal { 0 } else { 100 * i };
+                        let handler = located_sequence(&mut a, &mut locations, at, 1 + (sizes >> i & 1), true);
+                        root = a.static_catch(root, i as i32 + 1, &[], handler);
+                    }
+                    super::super::oracle_tests::compare_mapped(a, root, &locations);
+                }
+            }
+        }
     }
 
     #[test]

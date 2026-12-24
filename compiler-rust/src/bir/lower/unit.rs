@@ -61,7 +61,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
         let mut out = state.realize(cx, probed);
         if next.is_some() {
             if let Some(value) = out.value.take() {
-                state.drop_pure_effect(value);
+                state.push_effect_value(value);
                 out.stmts = state.statements.since(Span { start: out.stmts.start, len: 0 });
             }
         }

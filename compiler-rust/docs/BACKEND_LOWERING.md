@@ -1003,10 +1003,11 @@ guard remains unwrapped.
 | **E** | row R4 step 1 |
 | **R** | `return ` the **V** result, finished |
 
-`realize(Free::Seq { first, second }, k)`: in **V**, `js_seq(first,
-realize(second, V))`, or the second part alone when `first` has no effect;
+`realize(Free::Seq { first, second }, k)`: in **V** and **E**, `js_seq(first,
+realize(second, k))`, or the second part alone when `first` has no effect; in
+**E** `first` is a statement when the second part pushed statements;
 in the other continuations `first` as a statement
-(`push_effect_expression` (O:339)) followed by `realize(second, k)`.
+(one, a comma included) followed by `realize(second, k)`.
 `realize(Free::Leaf(v), k)`: conv.
 
 Incidental, all three stay in the lowering:
@@ -1224,10 +1225,41 @@ Source locations (only with source maps on; `source_map_enabled`):
   `Prim` when the primitive is lowered by the default path
   (`primitive_uses_default_compilation` (C:7846)), if the location maps to source
   (`mappable_loc` (C:905)) and the expression has none yet;
-- the first statement of a switch clause gets the location found by
-  descending from the case body to the first located node
+- the first statement of every branch of a switch, its default included, gets
+  the location found by descending from the branch to the first located node
   (`source_loc_of_lam` (C:915), `with_block_source_loc` (C:2578)); an empty
-  fall-through clause carries it on the clause;
+  fall-through clause carries it on the clause. OCaml has one rule for this,
+  `output_block_with_source_loc` (`compiler/core/lam_compile.ml:719-722`), and
+  so has each backend: `compile_switch_branch_output` (V) and
+  `locate_switch_run`. The dispatch of a static catch is such a switch, so its
+  handlers follow the rule too; the fallback clause of an untagged plan has no
+  location of its own, only its first statement has;
+- the descent looks at the first arm of a nested switch and at no other, located
+  or not (`compiler/core/lam_compile.ml:47-58`);
+- the leading expressions of a branch are one comma expression with the nesting
+  of the source, in every continuation (`compiler/core/js_output.ml:127-137`),
+  until the branch has met `S.if_` and got its location. `S.if_` merges two
+  branches only when they are equal, and `a, (b, c)` is not `(a, b), c`; the
+  flatten pass splits the comma and drops its location. An effect conditional
+  is a value only when both branches are values with an effect; with a pure
+  branch, or two, it is a statement (`compiler/core/lam_compile.ml:1645-1662`)
+  and ends the comma. A branch that is one block is opened before it is located
+  (`output_as_block`);
+- V keeps commas (`comma_sequences`) where they are read: in the branches of an
+  `if`, and with source maps on in every branch. A clause of a `switch`
+  statement is not compared, so without source maps it is split at once and no
+  comma node is built; the default is compiled as a branch. The lowering always keeps them. The nesting does not
+  depend on source maps where it is compared, so the text does not either;
+- a rule that puts an existing statement in a guard moves the statement
+  (J-S3 rule 5, `compiler/core/js_stmt_make.ml:255-261`), and an assignment
+  that loses its `undefined` to J-M1 takes the location of the pair;
+- a store that ends a sequence keeps its location as an effect and loses it as
+  a value. The branches of an effect `if` are values when both are free and
+  effects otherwise (`compiler/core/lam_compile.ml:1637-1700`), which is known
+  after both are probed. So a sequence with a free tail stays `Free::Seq` in
+  effect position too. `Realizer::leaf` gives the store its location in effect
+  position, and `effect_seq` puts the head before the statements of a tail that
+  turned out to need some;
 - `throw` and `debugger` get the primitive's location.
 
 The descent of `source_loc_of_lam` follows first children and is bounded by
@@ -2211,18 +2243,18 @@ limit: the bound is the smaller tree's node count plus compared literal bytes.
 | | | both operands pure | J-E9, if it gives a result |  |
 | J-E6 | `js_or` (B:836) | `x \|\| x`; `x \|\| (x \|\| r)`; `x \|\| (l \|\| x)` | `x`; the right operand; `x \|\| l` | `je6_js_or` |
 | | | both operands pure | J-E10, if it gives a result |  |
-| J-E7 | `cond` (B:512), tried in this order | both branches are `(effect, undefined)` | `(cond(test, effect_t, effect_e), undefined)` | `je7_cond` |
-| | | the test is `false` or the integer `0` | the else branch |  |
+| J-E7 | `cond` (B:512), in the order of `econd` (js_exp_make.ml:1336-1377) | the test is `false` or the integer `0` | the else branch | `je7_cond` |
 | | | the test is `true`, or a pure number, array or block literal | the then branch |  |
 | | | the branches are `true` and `false` | the test |  |
-| | | the branches are equal | the branch if the test is pure, else `(test, branch)` |  |
 | | | then is `c2 ? a : b` and `b` equals else | `cond(test && c2, a, else)` |  |
 | | | then is `c2 ? a : b` and `a` equals else | `cond(test && !c2, b, else)` |  |
 | | | else is `c2 ? a : b` and then equals `a` | `cond(test \|\| c2, then, b)` |  |
 | | | else is `c2 ? a : b` and then equals `b` | `cond(test \|\| !c2, then, a)` |  |
-| | | the test is `!c` | `cond(c, else, then)` if else is neither the integer `0` nor `undefined`; otherwise the node as given, the `!` rebuilt without its comment |  |
+| | | the test is `!c` and else is neither the integer `0` nor `undefined` | `cond(c, else, then)` |  |
+| | | both branches are `(effect, undefined)` | `J-M1(cond(test, effect_t, effect_e), undefined)` |  |
 | | | else is `false` and J-E9 applies to `(test, then)` | its result |  |
-| | | then is `false` and J-E9 applies to `(!test, else)` | its result |  |
+| | | then is `false`, else is not, and J-E9 applies to `(!test, else)` | its result |  |
+| | | the branches are equal | the branch if the test is pure, else `J-M1(test, branch)` |  |
 | J-E8 | `not` (B:599) | an integer literal | `true` for 0, else `false` | `je8_not` |
 | | | `!x` | `x` |  |
 | | | a boolean literal | the other one |  |
@@ -2516,7 +2548,9 @@ S3.4 switch costs (`switch.rs`, `variant.rs`, `untagged.rs`, `location.rs`):
 | nested untagged payload dispatches | 20,001 | 10,000 | 0 |
 
 A separate 10,000-switch source-location chain takes 10,001 location visits;
-repeating the search takes none. Mapped oracle tests cover all four dispatch
+repeating the search takes none. The value of
+an effect branch is one comma expression; dropping its parts without effect
+takes one step per part. Mapped oracle tests cover all four dispatch
 families and all five continuations. Normalized J expressions also cache delay
 safety from immediate children: corpus checking exposed an unnecessary held
 arithmetic argument when a later argument was an untagged switch.

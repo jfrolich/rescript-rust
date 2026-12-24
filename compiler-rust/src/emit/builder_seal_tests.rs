@@ -45,8 +45,6 @@ struct At {
     loops: bool,
     /// In a function that returns the unit value.
     unit: bool,
-    /// A block among the statements of the unit.
-    top_block: bool,
     depth: u32,
 }
 
@@ -318,7 +316,7 @@ impl Random {
         let count = least + self.below(3) + u32::from(is_method);
         let params: Vec<_> = (0..count).map(|_| self.bind(Bound::Parameter)).collect();
         let async_ = !is_method && self.once_in(6);
-        self.at = At { function: true, awaits: async_, unit: self.once_in(3), loops: false, top_block: false, depth: outer.depth + 1 };
+        self.at = At { function: true, awaits: async_, unit: self.once_in(3), loops: false, depth: outer.depth + 1 };
         let callee = self.scope.iter().rposition(|(_, bound)| *bound == Bound::Function(count));
         let forwards = callee.filter(|_| self.once_in(2));
         let body = if let Some(callee) = forwards {
@@ -333,9 +331,7 @@ impl Random {
         } else {
             self.body()
         };
-        let only_undefined = matches!(body[..], [only] if matches!(self.a.sk(only), StmtKind::Return(e) if matches!(self.a.ek(e), ExprKind::Undefined { .. })));
-        // The legacy printer keeps the directive there, OCaml does not.
-        let directive = (!only_undefined && self.once_in(8)).then(|| self.a.str("'use x'"));
+        let directive = self.once_in(8).then(|| self.a.str("'use x'"));
         let (params, body) = (self.a.ident_list(&params), self.a.stmt_list(&body));
         let info = FunInfo { is_method, params, loop_params: None, body, return_unit: self.at.unit, async_, directive };
         self.at = outer;
@@ -426,14 +422,14 @@ impl Random {
     }
 
     fn declaration(&mut self) -> StmtKind {
-        let function = self.once_in(3) && !self.at.top_block;
+        let function = self.once_in(3);
         let used_stats = [UsedStats::Used, UsedStats::Used, UsedStats::DeadPure, UsedStats::DeadNonPure][self.below(4) as usize];
         let (value, bound) = if function && used_stats != UsedStats::DeadNonPure {
             let (function, count) = self.function_of(false, 0);
             (Some(function), Bound::Function(count))
         } else if self.once_in(5) {
             (if self.once_in(2) { Some(self.undefined(false)) } else { None }, Bound::Value)
-        } else if used_stats == UsedStats::DeadNonPure || self.at.top_block {
+        } else if used_stats == UsedStats::DeadNonPure {
             (Some(self.expr(2)), Bound::Value)
         } else {
             (Some(self.value(2)), Bound::Value)
@@ -452,10 +448,7 @@ impl Random {
             7 if outer.function => return self.return_(),
             7 | 8 => StmtKind::Exp(self.leaf()),
             9..=11 => self.if_(),
-            12 => {
-                self.at.top_block = !outer.function && (outer.top_block || outer.depth == 0);
-                StmtKind::Block(self.list(2))
-            }
+            12 => StmtKind::Block(self.list(2)),
             13 | 14 => self.loop_(),
             15 | 16 => self.switch(),
             17 => {
@@ -480,7 +473,7 @@ impl Random {
         self.at.loops = true;
         let form = self.below(3);
         if form == 0 {
-            let test = self.expr(1);
+            let test = if self.once_in(4) { self.number(1) } else { self.expr(1) };
             return StmtKind::While(None, test, self.list(2));
         }
         let first = self.leaf();
@@ -766,8 +759,7 @@ fn a_while_has_a_semicolon_and_no_number_that_is_one() {
 }
 
 /// `js_dump.ml:1262`: the statements of a block stand where it stood, at the
-/// top too. (The legacy printer of this repository writes `let v9 = ...` for a
-/// function in a block at the top.)
+/// top too.
 #[test]
 fn a_block_in_a_list_is_its_statements() {
     prints("v1(); v2(); v3(); v4();", |b, _| {
@@ -2059,12 +2051,10 @@ fn the_seal_costs_its_parts_however_they_nest() {
     assert_eq!(costs, expected);
 }
 
-/// What the legacy printer of this repository writes other than OCaml, whose
-/// text (made with the OCaml compiler, or read in `js_dump.ml` at the line
-/// named) is the builder's. A line here that fails was corrected in that
-/// printer: then the shape goes into [`Random`].
+/// Three texts of OCaml (made with the OCaml compiler, or read in `js_dump.ml`
+/// at the line named) that the legacy printer had wrong: both write them.
 #[test]
-fn where_the_legacy_printer_is_not_ocaml() {
+fn a_loop_a_directive_and_a_block_as_both_printers_write_them() {
     fn both(make: impl FnOnce(&mut Random) -> Stmt) -> [String; 2] {
         let resolver = ModulePathResolver::from_compile_options(None, None, Some(ModuleFormat::EsModule), None, None, None, false);
         let mut random = Random::new(1);
@@ -2086,7 +2076,7 @@ fn where_the_legacy_printer_is_not_ocaml() {
         let (one, body) = (random.number(1), random.a.stmt_list(&[]));
         random.a.stmt(StmtKind::While(None, one, body))
     });
-    assert!(builder.contains("while (true)") && legacy.contains("while (1)"), "{builder}\n{legacy}");
+    assert!([&builder, &legacy].iter().all(|text| text.contains("while (true)")), "{builder}\n{legacy}");
     // `js_dump.ml:468`.
     let [builder, legacy] = both(|random| {
         let undefined = random.undefined(false);
@@ -2096,7 +2086,7 @@ fn where_the_legacy_printer_is_not_ocaml() {
         let call = random.call(call, &[literal], false);
         random.a.stmt(StmtKind::Exp(call))
     });
-    assert!(builder.contains("g(() => {})") && legacy.contains("use x"), "{builder}\n{legacy}");
+    assert!([&builder, &legacy].iter().all(|text| text.contains("g(() => {})")), "{builder}\n{legacy}");
     // `js_dump.ml:1262`.
     let [builder, legacy] = both(|random| {
         let body = [random.a.stmt(StmtKind::Debugger), random.a.stmt(StmtKind::Debugger)];
@@ -2109,5 +2099,5 @@ fn where_the_legacy_printer_is_not_ocaml() {
         let list = random.a.stmt_list(&[decl]);
         random.a.stmt(StmtKind::Block(list))
     });
-    assert!(builder.contains("function ") && legacy.contains("() =>"), "{builder}\n{legacy}");
+    assert!([&builder, &legacy].iter().all(|text| text.contains("function ")), "{builder}\n{legacy}");
 }
