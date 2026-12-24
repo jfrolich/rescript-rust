@@ -646,6 +646,9 @@ The head is in **E** in every legacy pass, so it is lowered once and never
 probed. A structural head (a switch, a catch, a `try`, and a conditional
 unless both branches have an effect) is statements, also when that is one
 expression. An empty block, which J-S3 makes of a pure conditional, is none.
+Used for its effect it still is a statement, so it drops a pure head before it,
+also when only a unit follows (`Free::BareAfterBlock`).
+
 A `Seq` is free (1.5) when the head has no statements and the second part is
 free.
 
@@ -661,13 +664,12 @@ or function are dropped before lowering
 (`drop_toplevel_pure_sequence_heads` (C:7803)); in the new design `handle_exports`
 of round 7 does not build them.
 
-Legacy irregularity (read): `LetRec` has an arm in K1, K3 and K6 only. In K2,
-K4, K5 and K7 it falls to the default arm, so its body is lowered in **V** and
+Legacy irregularity (read): `LetRec` has an arm in every group but K4,
+where it falls to the default arm, so its body is lowered in **V** and
 converted. OCaml lowers the body in the continuation of the `LetRec`
-(`lam_compile.ml:2046-2056`). The new lowering follows OCaml. Open (Q4):
-whether the difference is reachable (a `LetRec` in **D** is removed by
-`deep_flatten`; in **A** it needs a `let rec` at the end of a branch whose
-value is assigned).
+(`lam_compile.ml:2048-2061`), and so does the new lowering. In **A** the
+difference was an extra `tmp` (fixture `recursive_in_a_branch.res`). In **D** a
+`LetRec` is removed by `deep_flatten`.
 
 ### 3.5 `Prim`
 

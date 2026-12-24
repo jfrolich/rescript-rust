@@ -4990,6 +4990,14 @@ impl LambdaCompiler {
                 let body = self.compile_assign_to_target_output(a, result, body);
                 binding.append(body)
             }
+            Node::LetRec { ids, values, body } => {
+                // lam_compile.ml:2048-2061: the body has the continuation of
+                // the whole, so a switch at its end assigns `result` itself.
+                let bindings = letrec_bindings(a, ids, values);
+                let bindings = self.compile_recursive_bindings_output(a, &bindings);
+                let body = self.compile_assign_to_target_output(a, result, body);
+                bindings.append(body)
+            }
             Node::Apply { func, args, info } => {
                 let compiled = self.compile_apply_call(a, func, args, info);
                 let mut block = compiled.prelude;
