@@ -14528,8 +14528,9 @@ n on n parameters, 205 for n constrained abbreviations each using the next.
 ### 10.22 R5b as designed: expressions, patterns, structures
 
 Replaces 6.7. Decisions are numbered after 10.21. Line numbers without a file
-are compiler/ml/typecore.ml. Nothing here is built. A figure is counted,
-measured or estimated, and says which.
+are compiler/ml/typecore.ml. Built: the skeleton (the first commit of R5b-1);
+where it differs from what was designed, the decision says so. A figure is
+counted, measured or estimated, and says which.
 
 **What the code uses** (counted on the parse trees OCaml's parser prints; no
 type information, so a value whose type has an object or a variant in it, from
@@ -14595,10 +14596,10 @@ its families to those above it. Whole units, and their share of the lines:
     impl Walker<'_> {
         /// The one entry: the walk of `root` to its end.
         pub fn expression(&mut self, root: ExprIdx, walk: Walk) -> Result<Typed, Stop>;
-        /// Asked by an arm that then answers Flow::Child.
-        pub fn child(&mut self, node: ExprIdx, walk: Walk);
+        /// Asks for a child; an arm answers with it.
+        pub fn child(&mut self, node: ExprIdx, walk: Walk) -> Flow;
         /// `rue` (2607): the type unified with the expected one, left to right.
-        pub fn result(&mut self, node: ExprIdx, walk: Walk, typed: Typed) -> Result<Flow, Stop>;
+        pub fn result(&mut self, node: ExprIdx, walk: Walk, typed: Typed, resolved: u32) -> Result<Flow, Stop>;
     }
     // Each family, in its own file, the same two functions; the dispatch in
     // mod.rs is a match with an arm for every kind of node and no rest.
@@ -14629,9 +14630,13 @@ its families to those above it. Whole units, and their share of the lines:
     local `open`, `module` or `exception`; a structure. A `let` item binds in the
     structure's scope after its bodies, before them when recursive. The kernel's
     memos are forgotten when the environment changes
-    (compiler/ml/ctype.ml:1163): `Scopes` numbers its environments, a new number at
-    each binding, open and scope, the old one back when a scope is left, and
-    the walk hands it to `Checker::set_env` where a kernel call can expand. That
+    (compiler/ml/ctype.ml:1163): `Scopes::environment` numbers them, and the walk
+    hands the number to `Checker::set_env` when the scope changed. A type, a module, a
+    module type, an open and a local constraint give a new number, a scope that is
+    left gives the old one back. A value gives none: it cannot change an expansion, and
+    OCaml, which compares environments by address, says itself that it forgets more
+    than it must (ctype.ml:1153-1158). `Scopes::number_values` numbers every binding, for
+    a test that the verdicts and the types are the same both ways. That
     answers question 4 of 8.6.
 82. **Levels, exactly where OCaml has them.** `g` is `generalize`, `gs`
     `generalize_structure`, `ge` `generalize_expansive`.
@@ -14661,7 +14666,12 @@ its families to those above it. Whole units, and their share of the lines:
     declaration's scope (`init_def (Ident.current_time ())`,
     compiler/ml/typemod.ml:1696): `TypeInfo::scope` against `Graph::level`, no
     clock.
-83. **Schemes.** A binder holds its node. The first use of a scheme is a copy
+    *As built:* an item gets that level only from the first item on that leaves a
+    variable that is not generic (`WalkState::weak`), and only types declared after one
+    have a scope: without such a variable nothing is left that a type
+    could be bound to too early, and `Checker::lower` tests no scope.
+83. **Schemes.** A binder's payload is a row of `WalkState::schemes`, 8 bytes: the node and
+    the template. The first use of a scheme is a copy
     (`Checker::copy`); the second captures a template, which later uses
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
@@ -14702,25 +14712,38 @@ its families to those above it. Whole units, and their share of the lines:
         pub kind: PatKind,             // u8: Any, Var, Alias, Constant, Interval, Tuple, Construct,
                                        // Variant, Record, Array, Dict, Or
         pub flags: u8, pub len: u16,   // len: NONE16 when the count is in `lists`
-        pub a: u32,                    // constant, member, binder or tag
-        pub first: u32,                // of its children in Pats::lists
-        pub ty: Ty,
+        pub a: u32,                    // row of Pats::constants, member, binder or tag
+        pub first: u32,                // of its children in Pats::lists; PatKind has the words
+        pub ty: Ty,                    // the expected type, on every row
     }
-    pub struct Pats { pub rows: Vec<Pat>, pub lists: Vec<u32>, pub locs: Vec<u32>, .. }
+    pub struct Pats { pub rows: Vec<Pat>, pub lists: Vec<u32>, pub locs: Vec<u32>, pub constants: Vec<PatConstant> }
     impl Walker<'_> {
         /// type_pattern (1977). Binds nothing: the variables are in WalkState::variables.
-        pub fn pattern(&mut self, node: PatIdx, expected: Ty) -> Result<u32, Stop>;
-        /// partial_pred (1925): whether the pool pattern can have this type. Undone.
-        pub fn possible(&mut self, pat: u32, expected: Ty, explode: u32) -> Result<bool, Stop>;
+        /// `binds`: what the variables are, for their warnings.
+        pub fn pattern(&mut self, node: PatIdx, expected: Ty, binds: BinderKind) -> Result<u32, Stop>;
+        /// partial_pred (1925): the pattern typed again with this type, which is what
+        /// warning 8 prints, or None. Its types are undone; the caller cuts its rows off.
+        /// `mode`: Normal for check_partial, SplitOr for check_unused.
+        pub fn possible(&mut self, pat: u32, expected: Ty, explode: u32, mode: PossibleMode) -> Result<Option<u32>, Stop>;
     }
     // src/tc/exhaust.rs
-    pub struct Case { pub pat: u32, pub guarded: bool, pub loc: u32 }    // 12
+    pub struct Case { pub pat: u32, pub guard: u32, pub loc: u32 }       // 12
     pub enum Partial { Total, Partial }
     /// check_partial (1943): at once. `cases` is a run of WalkState::cases.
     pub fn check_partial(w: &mut Walker<'_>, ty: Ty, loc: u32, cases: Range<u32>) -> Result<Partial, Stop>;
     /// check_unused (1954) and check_ambiguous_bindings, at once or from the delayed list.
     pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(), Stop>;
     ```
+
+    `Case::guard` is the start of a run of `Pats::lists`: a count, then the variables of the
+    case that the guard uses (`all_rhs_idents`, compiler/ml/parmatch.ml:2835). The arm of the
+    cases writes it when it leaves the guard, from the use bits of the case's own
+    variables: none has a use before. The pattern rows of one call are a run that
+    ends with the root. A record field is two words (member with a bit for `?`,
+    pattern), sorted by position, `...rest` one more; a dict entry three. Flags tell a part of
+    a variant spread, which is never reported as unused, and an exception. `locs` tells
+    whether a row is ghost, a variable of both sides of an or-pattern has one
+    binder, and pool, lists and cases live until the delayed checks have run.
 
     `Checker::instance_partial` (8.14) is called where OCaml writes `?partial`
     (4065, 4848), so only when a pattern names a polymorphic variant: R6b, with
@@ -14745,11 +14768,12 @@ its families to those above it. Whole units, and their share of the lines:
     built declines where the walk enters it, with a reason of its family.
     Nothing is published before the end, so it costs the work done till
     then, for units of today's road only. `Declined::Expression` is split:
-    `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`,
-    `UnifiedOperator` (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Async`, `Loop`,
+    `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
+    (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
-    (R6b), `Newtype`, `GadtPattern` (R6c), `Pack` (R6d). A slice
-    deletes its own.
+    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` and `ForeignValue` are what is
+    left of R5b-1. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop
     first gives back the speculations of the frames, innermost first,
