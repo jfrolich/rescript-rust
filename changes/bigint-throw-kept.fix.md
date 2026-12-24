@@ -1,0 +1,1 @@
+- Keep a bigint `**`, `/` or `%` that may throw when its value is not needed, as OCaml does: `if x ** y == 1n { () }` dropped the power, and with it the `RangeError` of a negative exponent.

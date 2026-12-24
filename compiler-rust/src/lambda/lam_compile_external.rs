@@ -5,7 +5,7 @@
 
 use super::js_exp_make::{
     array_index, external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
-    js_expr_no_side_effects, js_seq, poly_var_tag_access, poly_var_value_access,
+    js_seq, poly_var_tag_access, poly_var_value_access,
     string_switch_iife,
 };
 use super::lam_compile::{ExternalModuleCacheKey, LambdaCompiler};
@@ -48,7 +48,7 @@ fn literal_polyvar_block(j: &JsArena, arg: Expr) -> Option<(crate::js_ir::arena:
 /// function that switches on it. That is the same as reading it in place
 /// when the read has no effect and cannot await.
 pub(crate) fn polyvar_dispatch_in_place(j: &JsArena, arg: Expr) -> bool {
-    js_expr_no_side_effects(j, arg)
+    expression_has_no_side_effects(j, arg)
 }
 
 /// js_of_lam_variant.ml `eval_as_event_in_place`: an event-style argument
@@ -319,8 +319,8 @@ impl LambdaCompiler {
             let (mut block, value) = self.hold_external_arg(arg_label, &param.obj_arg_type, arg);
             let order_matters = |later: Expr| {
                 !(delay_safe(&self.j, &self.assignable, later)
-                    || js_expr_no_side_effects(&self.j, value)
-                        && js_expr_no_side_effects(&self.j, later))
+                    || expression_has_no_side_effects(&self.j, value)
+                        && expression_has_no_side_effects(&self.j, later))
             };
             if matches!(arg_label, LabelNoname::ArgOptional)
                 && presence_unknown(&self.j, value)

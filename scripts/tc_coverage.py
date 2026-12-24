@@ -13,6 +13,7 @@ tc_coverage_units.txt has one per unit of a corpus of this repository:
 `<corpus> <reason, or Checked> <path>`. Those are the units that were there when
 the counts were written, so a file added since is known to be new. It fails when
 
+- a unit that was checked declines, whatever others gained,
 - more of the units that were there decline for a reason than did, or
 - a corpus has a reason it has no count of, whatever the unit.
 
@@ -36,6 +37,25 @@ CHECKED = "Checked"
 REASONS = [
     "Arity",
     "Expression",
+    "ForeignValue",
+    "Match",
+    "Constructor",
+    "RecordExpression",
+    "Collection",
+    "Labels",
+    "Jsx",
+    "Exhaustiveness",
+    "Template",
+    "Dict",
+    "Async",
+    "Loop",
+    "Raw",
+    "Try",
+    "VariantExpression",
+    "ObjectExpression",
+    "Coercion",
+    "Newtype",
+    "Pack",
     "Module",
     "RecursiveModule",
     "ModuleType",
@@ -128,9 +148,10 @@ def read_units(path):
 
 
 def regressions(before, before_units, corpus, measured):
-    """What a corpus lost: (reason, count before, count now). `before` has the
-    counts of every corpus, `before_units` the units of this one, or None when
-    only their number is known. O(units)."""
+    """What a corpus lost: (reason, count before, count now), and for a unit that
+    was checked (its path, Checked, reason). `before` has the counts of every
+    corpus, `before_units` the units of this one, or None when only their number
+    is known. O(units)."""
     lost = [(reason, 0, count) for reason, count in sorted(counts(measured).items())
             if (corpus, reason) not in before]
     if before_units is None:
@@ -139,6 +160,8 @@ def regressions(before, before_units, corpus, measured):
         there = before_units.keys() & measured.keys()
         was = counts({unit: before_units[unit] for unit in there})
         now = counts({unit: measured[unit] for unit in there})
+        lost += [(unit, CHECKED, measured[unit]) for unit in sorted(there)
+                 if before_units[unit] == CHECKED != measured[unit]]
     new = {reason for reason, _, _ in lost}
     return lost + [(reason, was.get(reason, 0), count) for reason, count in sorted(now.items())
                    if reason not in new and count > was.get(reason, 0)]

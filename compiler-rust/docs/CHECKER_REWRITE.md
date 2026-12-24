@@ -1366,7 +1366,7 @@ prompt in section 6.
 | R3 | `tc/unify.rs`, `tc/expand.rs`: unification with every case of `ctype.rs`, expansion and its memo, `moregeneral`, `equal`, subtyping; the simple-abbreviation memo and the copy-time nullary `find_repr` lookup in general copies and template instances | Nothing yet | 6,000 | differential property test: random graphs converted both ways, the same operations on both, canonical forms and failures equal; the `checker_identity_*` shapes as unit tests on the new graph | kernel operations with abbreviations added, reported | R1, R2 | no |
 | R4 | `tc/scope.rs`, `tc/names.rs`: binders, scopes, open layers over export tables, path resolution, usage bits, lookup-time warnings | `types/env_log.rs`, `types/env_log_tests.rs` (4,466 lines: the binding log P6 built and did not switch on) | 3,000 | step counts at 10,000 binders and 10,000 nested scopes; a differential test of lookups against `Env` on every identifier of both corpora in `both` mode | lookup by name at most 80 instructions, by binder at most 10, in the crate's bench | R2 | no |
 | R5a | `tc/decl.rs`, `tc/walk/typetexp.rs`: type declarations (records, variants, abbreviations, abstract, externals), annotations | Nothing yet | 4,000 | `both` mode on declaration-only units | - | R3, R4 | no |
-| R5b | `tc/walk/`: the core expression language on the success path, patterns, `tc/exhaust.rs`, `tc/rows.rs`; structures, aliases and opens in `tc/module.rs` | Nothing yet | 9,000 | step counts at 10,000 for sequences, applications, record fields, match cases | - | R5a | no |
+| R5b | `tc/walk/`: the core expression language on the success path, patterns, `tc/exhaust.rs`, `tc/rows.rs`; structures, aliases and opens in `tc/module.rs`. Four things of `tc/unit.rs` change for it (10.19, "What R5b changes") | Nothing yet | 9,000 | step counts at 10,000 for sequences, applications, record fields, match cases | - | R5a | no |
 | R5c | The driver takes the new road for units that are not declined; `to_old` for rows (typed tree for the backend); `RESCRIPT_CHECKER=new` works | The ratchet entries of every unit now covered | 2,500 | the oracle, first time on real units | type checking of the covered units of the test project at most 60% of the old checker's instructions for the same units, the bridge included | R5b | no |
 | R6a..R6f | One family each, each with its `Declined` reasons: (a) labelled and optional arguments, JSX; (b) polymorphic variants, objects, rows; (c) GADTs, existentials, locally abstract types; (d) functors, module types, `include`, first-class and recursive modules; (e) exceptions, `async`, dicts, unboxed and untagged variants, coercions; (f) interface files and signature inclusion (`tc/include.rs`) | The `Declined` variants of the family and their ratchet rows | 2,000 to 5,000 each | the oracle; the family's `super_errors` fixtures still fail (through the old checker) | the declined count of the family goes to 0 on both corpora; instructions per line of type checking reported | R5c | first of each kind no, then yes |
 | R6g | Derived items (3.9): `tc/derived.rs`, a port of `types/derived.rs::discharge` onto templates, member declarations and scopes, with the per-item fallback to the general form; the binding and obligation tables; `to_old` for them | `Declined::DerivedItem` and its ratchet rows | 1,200 | `RESCRIPT_DERIVED_PATH=check` builds `tests/ppx_spice` with no difference under `RESCRIPT_CHECKER=new`; the 14 fixtures of `tests/build_tests/super_errors_derived` give their expected files; the oracle | declined units with a plan go to 0 on every corpus; a discharge is at most 3 steps an obligation and 2 a skeleton node at 10,000 | R5c, and R6a for labelled arguments in skeletons | yes |
@@ -13377,11 +13377,11 @@ forward order (`type t<'b, 'a> = (('a as 'b), 'b, 'a)` keeps the name
 (`'\"1a". '\"1a" => int` in `r5a2_tests::FIELDS`).
 
 **Owed.** Two declarations of one name in a unit ("Multiple definition of
-the type name", typemod.ml): the item walk (R5b). An attribute on a
-parameter declines (`TypeAttribute`): R5b, which builds the warning scope
-it opens (10.5). The variance written on a parameter is not read, and a
-declaration of more than 65,535 parameters declines (`NotBuilt`:
-`TypeInfo::arity` is 16 bits): R5a-7 (done, 10.17).
+the type name", typemod.ml): done, 10.19, decision 64. A warning attribute
+on a parameter declines (`WarningAttribute`): R5b, which builds the warning
+scope it opens (10.5). The variance written on a parameter: done, 10.17. A
+declaration of more than 65,535 parameters declines (`Arity`:
+`TypeInfo::arity` is 16 bits).
 
 ### 10.14 R5a-4 as built
 
@@ -14258,7 +14258,22 @@ call. The numbers follow 10.17's.
     dependencies only, a unit can be compiled again under `watch`, and a name
     that no unit had can have one later. `Scopes::unit_by_name` now asks the
     source once a name and unit, and knows a segment it has read by its
-    identity, so nothing is imported twice. A new build has a new worker.
+    identity, so a segment is imported once. For that a unit has to be one
+    segment: the registry keeps the one of a unit compiled in the process, and
+    `Kept` in `tc/bridge/units.rs` those of the units loaded from a file, by the
+    file, for one build and thread. Without the second, such a unit was another
+    segment for each unit that named it, and the worker's tables grew by it. A
+    new build has a new worker.
+
+    One name is never asked: the unit's own (`Scopes::hide_unit`,
+    compiler/ml/env.ml:1094, 1134). The registry can have an entry of it, from
+    the last build under `watch` or from its interface, and OCaml's answer is
+    "The module or file Own can't be found." An `-open` of the unit itself is
+    passed over; one of a module in it is an error too (CHECKER_DEPARTURES,
+    L-1). Every other `-open` is
+    looked up as any path is, so a module of an earlier one, or of the Stdlib,
+    comes before a unit of the name (res_compmisc.ml:42-46, env.ml:1114-1136).
+    Today's checker had both wrong and has been repaired with this one.
 64. **A unit declares a type name once** (`Repeated_name`,
     compiler/ml/typemod.ml:1523 and, in a signature, 801): "Multiple definition
     of the type name t". No slice of a group could see it. One load a
@@ -14268,7 +14283,9 @@ call. The numbers follow 10.17's.
     dropped; on a decline or an error it has forgotten it already. After the
     first units a worker allocates nothing: 1,000 units on one worker, two of
     three of them stopped in the middle, are 0 allocations and leave every table as
-    long as it was.
+    long as it was. That is the worker. The driver's road to it is not free: for
+    a unit that names another it makes a type context and an environment, once,
+    and drops them with the answer. They are today's checker's and go with it.
 66. **Interfaces.** A `.resi` is a unit like any other: OCaml checks its groups
     with the same function (compiler/ml/typemod.ml:801). `let x: t` in one is
     `ValueDeclaration`. An implementation that has an interface declines as
@@ -14288,7 +14305,9 @@ call. The numbers follow 10.17's.
     units that were there declining for a reason fail it, and so does a reason
     a corpus did not have, whatever the unit; a new file alone does not, and it
     cannot hide a unit that was lost. A corpus outside the repository has counts
-    only. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    only. A unit that was checked to its end and is not any more fails it by its
+    name, also when another was gained; one that goes from a reason to another
+    counts for the second. `tc::tests::the_ratchet_knows_every_reason` compares the script's
     list with the enum.
 70. **An attribute declines where the checker reads it, and nowhere else.**
     Before, any attribute did, a doc comment (`res.doc`) too. The readers of
@@ -14377,6 +14396,13 @@ every unit that is named, once a build.
   44,000 and 29,000 a line. It is wall time, and the process waited for most
   of it, so this gives the order of size and is not to be compared with R5c's
   60%. For that R5b has to count the instructions around each of the two calls.
+- **Against the budget.** 5.3% of the application's lines are type declarations
+  (30,380 of 574,097 in 3,572 files, by a count over the text, blank lines and
+  comments left out of the first number only). The generated files have a blank
+  line in five, so 4,600 a line is 5,800 a line of a declaration, and that share
+  makes about 300 instructions a line of all code (280 to 350 by the spread of
+  the rounds). 7.1 allows 700, and counts `external`s and declarations of
+  modules, which are not in the 300; the bridge is in it.
 
 **Evidence.** Every file of the runtime library (Belt is in it) and of
 `tests/tests` gets the same verdict from both checkers. The generated groups of
@@ -14385,6 +14411,25 @@ generated files with items of every kind in every order stop at the first
 reason by a second definition written on the snippets: 2,954 at one the tree
 shows, 1,132 at one the walk meets, 1,035 at an error, and 6,879 are checked to
 the end.
+
+The road from the driver is held by `tc/driver_tests.rs`, which compiles units
+under `both` and reads what the new checker was asked and answered.
+
+**What R5b changes.** Four shapes that are right for a unit of types only:
+
+- `walk` goes over the groups. A `let`, an `open` or a module between two
+  groups changes what the later one sees, so it becomes one loop over the items
+  in source order, and `groups` a result of it. The scan before it can stay.
+- `named` and `generation` hold one set of type names a unit. OCaml has a set
+  for types, one for modules and one for module types, and new ones for each
+  structure and signature (`check_name`, compiler/ml/typemod.ml): key them by
+  structure and namespace before the first nested module.
+- `Unit::has_interface` says only that there is one. The inclusion (R6f) reads
+  the published interface, and since a unit does not find itself by its name, it
+  has to be a field of `Unit`.
+- Warnings go with the unit, and `both` compares accepted or refused only. A
+  warning made an error decides the verdict, so the rows have to come out of
+  `check_unit`.
 
 **Owed.** R5b: opens, structures, the warning scope. R5a-8: what decision 67
 says of constraints. R5c: the digest, and reading the answer.
@@ -14582,8 +14627,9 @@ n on n parameters, 205 for n constrained abbreviations each using the next.
 ### 10.22 R5b as designed: expressions, patterns, structures
 
 Replaces 6.7. Decisions are numbered after 10.21. Line numbers without a file
-are compiler/ml/typecore.ml. Nothing here is built. A figure is counted,
-measured or estimated, and says which.
+are compiler/ml/typecore.ml. Built: the skeleton (the first commit of R5b-1);
+where it differs from what was designed, the decision says so. A figure is
+counted, measured or estimated, and says which.
 
 **What the code uses** (counted on the parse trees OCaml's parser prints; no
 type information, so a value whose type has an object or a variant in it, from
@@ -14649,10 +14695,10 @@ its families to those above it. Whole units, and their share of the lines:
     impl Walker<'_> {
         /// The one entry: the walk of `root` to its end.
         pub fn expression(&mut self, root: ExprIdx, walk: Walk) -> Result<Typed, Stop>;
-        /// Asked by an arm that then answers Flow::Child.
-        pub fn child(&mut self, node: ExprIdx, walk: Walk);
+        /// Asks for a child; an arm answers with it.
+        pub fn child(&mut self, node: ExprIdx, walk: Walk) -> Flow;
         /// `rue` (2607): the type unified with the expected one, left to right.
-        pub fn result(&mut self, node: ExprIdx, walk: Walk, typed: Typed) -> Result<Flow, Stop>;
+        pub fn result(&mut self, node: ExprIdx, walk: Walk, typed: Typed, resolved: u32) -> Result<Flow, Stop>;
     }
     // Each family, in its own file, the same two functions; the dispatch in
     // mod.rs is a match with an arm for every kind of node and no rest.
@@ -14683,9 +14729,13 @@ its families to those above it. Whole units, and their share of the lines:
     local `open`, `module` or `exception`; a structure. A `let` item binds in the
     structure's scope after its bodies, before them when recursive. The kernel's
     memos are forgotten when the environment changes
-    (compiler/ml/ctype.ml:1163): `Scopes` numbers its environments, a new number at
-    each binding, open and scope, the old one back when a scope is left, and
-    the walk hands it to `Checker::set_env` where a kernel call can expand. That
+    (compiler/ml/ctype.ml:1163): `Scopes::environment` numbers them, and the walk
+    hands the number to `Checker::set_env` when the scope changed. A type, a module, a
+    module type, an open and a local constraint give a new number, a scope that is
+    left gives the old one back. A value gives none: it cannot change an expansion, and
+    OCaml, which compares environments by address, says itself that it forgets more
+    than it must (ctype.ml:1153-1158). `Scopes::number_values` numbers every binding, for
+    a test that the verdicts and the types are the same both ways. That
     answers question 4 of 8.6.
 82. **Levels, exactly where OCaml has them.** `g` is `generalize`, `gs`
     `generalize_structure`, `ge` `generalize_expansive`.
@@ -14715,7 +14765,12 @@ its families to those above it. Whole units, and their share of the lines:
     declaration's scope (`init_def (Ident.current_time ())`,
     compiler/ml/typemod.ml:1696): `TypeInfo::scope` against `Graph::level`, no
     clock.
-83. **Schemes.** A binder holds its node. The first use of a scheme is a copy
+    *As built:* an item gets that level only from the first item on that leaves a
+    variable that is not generic (`WalkState::weak`), and only types declared after one
+    have a scope: without such a variable nothing is left that a type
+    could be bound to too early, and `Checker::lower` tests no scope.
+83. **Schemes.** A binder's payload is a row of `WalkState::schemes`, 8 bytes: the node and
+    the template. The first use of a scheme is a copy
     (`Checker::copy`); the second captures a template, which later uses
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
@@ -14731,9 +14786,16 @@ its families to those above it. Whole units, and their share of the lines:
 85. **Undoing.** Two arms unify under a speculation: a field of polymorphic type is
     typed again without its type when it is expansive and the first
     attempt fails (4327-4357), and `for..of` falls back to an array (3440-3468). The
-    frame holds the token. The second attempt takes back scopes, warnings and the
-    armed checks; `Checker` does the rest. No program is known that only
-    the second attempt accepts; R5b-2 finds one or says why there is none.
+    frame holds the token. The second attempt takes back types only
+    (`Btype.backtrack`, 4344): the warnings, the armed checks and the uses of the first
+    stay. Only the second accepts this program:
+
+    ```rescript
+    type t<'a> = list<'b> constraint 'a = array<'b>
+    type r = {f: 'b. t<array<'b>>}
+    @val external mk: unit => list<'c> = "mk"
+    let x = {f: mk()}
+    ```
 86. **Expansive or not** (2036-2170) is one bit of `Typed`, joined as children answer,
     and no second walk. **`Rec_check`** (compiler/ml/rec_check.ml) is a walk of
     the bodies in OCaml, for a recursive `let` only. A body that is a function literal
@@ -14744,7 +14806,8 @@ its families to those above it. Whole units, and their share of the lines:
     (959-1061): by the head of the expected type when it is known, also for a member that
     is not in scope; else the first candidate. The candidates of a record are
     filtered by all its labels, once a type (1090-1130), with marks by member and no
-    hashing. Warnings 40, 41 and 42 and the shadowing of an open (9.7, decision
+    hashing. Warning 41 (40 and 42 do not exist here,
+    compiler/ext/warnings.ml) and the shadowing of an open (9.7, decision
     6) are decided here.
 88. **Patterns.** Typed on their own frames, `type_pat`'s continuations being
     states of a frame. A typed pattern is pushed once to the pool that
@@ -14756,25 +14819,38 @@ its families to those above it. Whole units, and their share of the lines:
         pub kind: PatKind,             // u8: Any, Var, Alias, Constant, Interval, Tuple, Construct,
                                        // Variant, Record, Array, Dict, Or
         pub flags: u8, pub len: u16,   // len: NONE16 when the count is in `lists`
-        pub a: u32,                    // constant, member, binder or tag
-        pub first: u32,                // of its children in Pats::lists
-        pub ty: Ty,
+        pub a: u32,                    // row of Pats::constants, member, binder or tag
+        pub first: u32,                // of its children in Pats::lists; PatKind has the words
+        pub ty: Ty,                    // the expected type, on every row
     }
-    pub struct Pats { pub rows: Vec<Pat>, pub lists: Vec<u32>, pub locs: Vec<u32>, .. }
+    pub struct Pats { pub rows: Vec<Pat>, pub lists: Vec<u32>, pub locs: Vec<u32>, pub constants: Vec<PatConstant> }
     impl Walker<'_> {
         /// type_pattern (1977). Binds nothing: the variables are in WalkState::variables.
-        pub fn pattern(&mut self, node: PatIdx, expected: Ty) -> Result<u32, Stop>;
-        /// partial_pred (1925): whether the pool pattern can have this type. Undone.
-        pub fn possible(&mut self, pat: u32, expected: Ty, explode: u32) -> Result<bool, Stop>;
+        /// `binds`: what the variables are, for their warnings.
+        pub fn pattern(&mut self, node: PatIdx, expected: Ty, binds: BinderKind) -> Result<u32, Stop>;
+        /// partial_pred (1925): the pattern typed again with this type, which is what
+        /// warning 8 prints, or None. Its types are undone; the caller cuts its rows off.
+        /// `mode`: Normal for check_partial, SplitOr for check_unused.
+        pub fn possible(&mut self, pat: u32, expected: Ty, explode: u32, mode: PossibleMode) -> Result<Option<u32>, Stop>;
     }
     // src/tc/exhaust.rs
-    pub struct Case { pub pat: u32, pub guarded: bool, pub loc: u32 }    // 12
+    pub struct Case { pub pat: u32, pub guard: u32, pub loc: u32 }       // 12
     pub enum Partial { Total, Partial }
     /// check_partial (1943): at once. `cases` is a run of WalkState::cases.
     pub fn check_partial(w: &mut Walker<'_>, ty: Ty, loc: u32, cases: Range<u32>) -> Result<Partial, Stop>;
     /// check_unused (1954) and check_ambiguous_bindings, at once or from the delayed list.
     pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(), Stop>;
     ```
+
+    `Case::guard` is the start of a run of `Pats::lists`: a count, then the variables of the
+    case that the guard uses (`all_rhs_idents`, compiler/ml/parmatch.ml:2835). The arm of the
+    cases writes it when it leaves the guard, from the use bits of the case's own
+    variables: none has a use before. The pattern rows of one call are a run that
+    ends with the root. A record field is two words (member with a bit for `?`,
+    pattern), sorted by position, `...rest` one more; a dict entry three. Flags tell a part of
+    a variant spread, which is never reported as unused, and an exception. `locs` tells
+    whether a row is ghost, a variable of both sides of an or-pattern has one
+    binder, and pool, lists and cases live until the delayed checks have run.
 
     `Checker::instance_partial` (8.14) is called where OCaml writes `?partial`
     (4065, 4848), so only when a pattern names a polymorphic variant: R6b, with
@@ -14787,8 +14863,9 @@ its families to those above it. Whole units, and their share of the lines:
     unified with `unit` when 109 is on (5188). So `Unit` gets the set it starts with. A
     use inside a recursive `let` waits for its binding (`current_slot`,
     5003-5060), which is `Scopes::mark_type`'s mechanism, for values too.
-    Delayed checks are one list of 12-byte rows in the order added (compiler/ml/
-    delayed_checks.ml): unused binder, open, cases, the result of `ignore`. They run
+    Delayed checks are one list in the order added (compiler/ml/
+    delayed_checks.ml), `Scopes::armed`, a word each: an unused binder, an open, a
+    match (a row of `WalkState::delayed`), the result of `ignore`. They run
     after the end of the unit under one speculation.
 90. **The end of a unit.** A value of the signature with a variable that is not
     generic is an error (`check_nongen_schemes`), and so are names that JavaScript
@@ -14799,16 +14876,23 @@ its families to those above it. Whole units, and their share of the lines:
     built declines where the walk enters it, with a reason of its family.
     Nothing is published before the end, so it costs the work done till
     then, for units of today's road only. `Declined::Expression` is split:
-    `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`,
-    `UnifiedOperator` (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Async`, `Loop`,
+    `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
+    (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
-    (R6b), `Newtype`, `GadtPattern` (R6c), `Pack` (R6d). A slice
-    deletes its own.
+    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` and `ForeignValue` are what is
+    left of R5b-1. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop
     first gives back the speculations of the frames, innermost first,
     because `Checker::reset` takes no open one. Test: refused and declined in the middle
     of each kind of frame, then a unit that must answer as on a new worker.
+    `Walker::give_back` matches on the kind of each frame, without a rest.
+
+    The first error is kept: `WalkState::error`, its kind, OCaml's place and one word.
+    `Walker::unify_exp`, `unify_pat` and `lower` take the node whose clash they report
+    and read its location only on a clash. The oracles compare verdict, kind and place;
+    the text is R8c's.
 93. **`check_unit`** (the review of R5a-10). One loop over the items in source order;
     a group is a result of it. Names used once are kept by structure and
     namespace. `Unit` gets the published interface in place of the bool when R6f
@@ -14903,7 +14987,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `with_passive_variants` | 8.6, decision 34 | R5b-2 (`possible`) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warnings 40 to 42 | 9.3 | R5b-2 |
+| the choice by expected type, warning 41 | 9.3 | R5b-2 |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |

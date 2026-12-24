@@ -62,6 +62,7 @@ pub mod lam_stats;
 pub mod lam_subst;
 pub mod lam_tag_info;
 pub mod lam_util;
+pub(crate) mod rec_groups;
 pub mod lambda_traverse;
 pub mod printlambda;
 pub mod sexp_lambda;
@@ -585,9 +586,9 @@ impl Lambda {
                     Lambda::Lconst(Constant::int(i.wrapping_neg()))
                 }
                 // lam.ml:487-488 — Pintoffloat (float as string -> int via parse).
-                (Primitive::Pintoffloat, Constant::Float(s)) => match s.parse::<f64>() {
-                    Ok(f) => Lambda::Lconst(Constant::int(f as i32)),
-                    Err(_) => default(primitive, args, loc),
+                (Primitive::Pintoffloat, Constant::Float(s)) => match crate::ocaml_float::float_of_string(s) {
+                    Some(f) => Lambda::Lconst(Constant::int(f as i32)),
+                    None => default(primitive, args, loc),
                 },
                 // lam.ml:491-492 — Pstringlength on bare string literal.
                 (Primitive::Pstringlength, Constant::String(s)) => Lambda::Lconst(Constant::int(
@@ -614,8 +615,8 @@ impl Lambda {
                 }),
                 // lam.ml:503-506 — Pfloatcomp (parsed from string).
                 (Primitive::Pfloatcomp(cmp), Constant::Float(af), Constant::Float(bf)) => {
-                    match (af.parse::<f64>(), bf.parse::<f64>()) {
-                        (Ok(av), Ok(bv)) => Lambda::Lconst(if cmp.cmp_float(av, bv) {
+                    match (crate::ocaml_float::float_of_string(af), crate::ocaml_float::float_of_string(bf)) {
+                        (Some(av), Some(bv)) => Lambda::Lconst(if cmp.cmp_float(av, bv) {
                             Constant::JsTrue
                         } else {
                             Constant::JsFalse

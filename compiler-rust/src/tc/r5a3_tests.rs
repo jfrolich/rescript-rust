@@ -1046,7 +1046,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
 /// `Scopes::mark_type`.
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
-    use Declined::{Expression, ObjectType, PolyType, RecordAttribute, VariantRuntime};
+    use Declined::{ExtensionItem, ObjectType, PolyType, RecordAttribute, VariantRuntime};
     let first: [(&str, Option<Stop>); 39] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
@@ -1220,8 +1220,8 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             Some(Stop::Error),
         ),
         (
-            "type c<'a> = int as 'a\nlet x = 1",
-            Some(Stop::Declined(Expression)),
+            "type c<'a> = int as 'a\n%%ext",
+            Some(Stop::Declined(ExtensionItem)),
         ),
     ];
     let second = "type rec a<'p> = (list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q> and u = a<int>\n\
