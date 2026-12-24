@@ -424,7 +424,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     self.js.kind(&self.arena, value),
                     Kind::Var | Kind::Undefined | Kind::Null
                 ) {
-                    let copy = self.js.copy_leaf(&mut self.arena, value);
+                    let copy = self.primitive_leaf_copy(value);
                     let test = if nullable {
                         self.js.is_nullish(&mut self.arena, copy)
                     } else {

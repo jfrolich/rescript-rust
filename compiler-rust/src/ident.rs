@@ -45,6 +45,18 @@ thread_local! {
 /// (`cmi::portable_types::serialize_pers_struct`).
 pub const STORE_STAMP_BASE: i32 = 1 << 29;
 
+/// What the stamps of the unit being compiled are above their published ones.
+///
+/// Every unit numbers its identifiers from the same start, and the signature
+/// of a loaded unit names its own items by them. In a range of their own the
+/// identifiers of the unit being compiled are never the same as such a name
+/// (`Ident::same`), so no lookup by stamp in one unit answers for another. The
+/// range is above the published one, for a loaded identifier is older than
+/// every type variable of the unit, and below `GENERIC_LEVEL`, with which
+/// levels taken from stamps are compared.
+/// `cmi::portable_types::remap_saved_ident` takes it off again.
+pub const UNIT_STAMP_OFFSET: i32 = 50_000_000;
+
 /// Flags for identifier properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IdentFlags(u8);

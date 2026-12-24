@@ -246,9 +246,8 @@ pub(crate) fn primitive_reads_syntax(prim: &crate::types::PrimitiveDescription) 
 /// ([`RawLambdaConverter::translate_primitive_application_raw`]).
 #[derive(Clone, Copy)]
 struct PrimitiveArgs {
-    /// The type of the first argument and the environment it was typed in;
-    /// the null type when there is no argument.
-    first: (TypeExprRef, EnvRef),
+    /// The type of the first argument; the null type when there is none.
+    first: TypeExprRef,
     /// The number of arguments the primitive is applied to.
     count: u16,
 }
@@ -1531,14 +1530,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         ))
     }
 
-    fn translate_unified_ops_primitive(
-        &self,
-        prim_name: &str,
-        lhs_type: TypeExprRef,
-    ) -> Option<Primitive> {
-        self.translate_unified_ops_primitive_with_env(prim_name, lhs_type, self.env)
-    }
-
     fn translate_unified_ops_primitive_with_env(
         &self,
         prim_name: &str,
@@ -1931,24 +1922,19 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    /// Translcore.transl_primitive for a coercion (`~val_type:pc_type`,
-    /// translmod.ml:94-95 and 352-354).
+    /// Translcore.transl_primitive for a coercion (translmod.ml:105 and 320),
+    /// in the environment of the inclusion: the type of `pc` can name an
+    /// abbreviation that only a submodule or a functor argument declares.
     fn transl_primitive_raw(
         &mut self,
-        prim: &crate::types::PrimitiveDescription,
-        ty: TypeExprRef,
-        loc: SrcLoc,
+        pc: &crate::types::typedtree::PrimitiveCoercion,
     ) -> RawLambda {
-        let env = self.env;
-        self.translate_primitive_raw_in_env(loc, prim, ty, env, ty, None)
-    }
-
-    fn specialize_primitive_raw(
-        &self,
-        prim: &crate::types::PrimitiveDescription,
-        ty: TypeExprRef,
-    ) -> Option<Primitive> {
-        self.specialize_primitive_raw_with_env(prim, ty, self.env)
+        let loc = SrcLoc::from(self.type_ctx.resolve_loc(pc.pc_loc));
+        let env = self
+            .type_ctx
+            .get_typed_env(pc.pc_env)
+            .expect("the environment of an inclusion");
+        self.translate_primitive_raw_in_env(loc, &pc.pc_desc, pc.pc_type, &env, pc.pc_type, None)
     }
 
     fn specialize_primitive_raw_with_env(
@@ -1981,15 +1967,15 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     fn primitive_args(args: &[&Expression]) -> PrimitiveArgs {
         PrimitiveArgs {
             count: args.len() as u16,
-            first: args
-                .first()
-                .map_or((TypeExprRef::null(), EnvRef(0)), |arg| (arg.exp_type, arg.exp_env)),
+            first: args.first().map_or(TypeExprRef::null(), |arg| arg.exp_type),
         }
     }
 
     /// The primitive an application of the builtin `prim` is, or `None` for
     /// an external (translcore.ml `transl_primitive_application`). `ty` is
-    /// the type of the applied value; `constant_constructor` says whether
+    /// the type of the applied value and `env` the environment of the
+    /// application, which knows the abbreviations of the module it stands in;
+    /// `constant_constructor` says whether
     /// an argument is a constant constructor, and is asked only for a
     /// comparison.
     /// Cost: O(1) type inspections; one copy of the primitive's name.
@@ -1997,38 +1983,35 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         prim: &crate::types::PrimitiveDescription,
         ty: TypeExprRef,
+        env: &crate::types::env::Env,
         args: PrimitiveArgs,
         constant_constructor: impl FnOnce() -> bool,
         loc: SrcLoc,
     ) -> Option<Primitive> {
         let prim_name = Self::raw_primitive_name(&prim.prim_name).to_string();
-        let (first_type, first_env) = args.first;
+        let first_type = args.first;
 
         if matches!(args.count, 1 | 2) {
-            if let Some(primitive) = self.translate_unified_ops_primitive(&prim_name, first_type) {
+            if let Some(primitive) =
+                self.translate_unified_ops_primitive_with_env(&prim_name, first_type, env)
+            {
                 return Some(primitive);
             }
         }
 
         if args.count == 2 {
             if let Some(table) = Self::comparison_specialization(&prim_name) {
-                if self.is_base_type(first_type, "bool") {
+                if self.is_base_type_with_env(first_type, "bool", env) {
                     return Some(table.boolcomp);
                 }
                 if table.simplify_constant_constructor && constant_constructor() {
                     return Some(table.intcomp);
                 }
-                // Use arg's type directly for specialization, matching OCaml's
-                // transl_prim_2 which checks the arg's exp_type via its env.
-                // specialize_primitive_raw falls back to funct.exp_type with self.env
-                // which may not have local type definitions, causing incorrect expansion.
-                let env = self.type_ctx.get_typed_env(first_env);
-                let env = env.as_deref().unwrap_or(self.env);
                 return Some(self.specialize_comparison_in_env(table, first_type, env));
             }
         }
 
-        let primitive = self.specialize_primitive_raw(prim, ty);
+        let primitive = self.specialize_primitive_raw_with_env(prim, ty, env);
         if primitive.is_none() {
             // translcore.ml:852-855.
             self.report_unknown_builtin_primitive(loc, &prim_name);
@@ -3348,12 +3331,14 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     fn module_declaration_for_path_normalization<'e>(
         env: &'e crate::types::env::Env,
         path: &crate::types::Path,
-    ) -> Option<&'e crate::types::decl::ModuleDeclaration> {
+    ) -> Option<std::borrow::Cow<'e, crate::types::decl::ModuleDeclaration>> {
         match path.view() {
             // OCaml Env.find_module resolves Pident through IdTbl.find_same
             // (compiler/ml/env.ml:865-875). Do not let an opened same-name
             // component answer for an already-selected persistent root.
-            crate::types::path::PathView::Pident(id) => env.find_module_same(id).ok(),
+            crate::types::path::PathView::Pident(id) => {
+                env.find_module_same(id).ok().map(std::borrow::Cow::Borrowed)
+            }
             crate::types::path::PathView::Pdot(..) => env.lookup_module(path).ok(),
             crate::types::path::PathView::Papply(..) => None,
         }
@@ -4009,11 +3994,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 let carg = self.apply_coercion_raw(loc, LetKind::Alias, cc_arg, rb.var(param));
                 self.apply_coercion_result_raw(loc, strict, arg, param, carg, cc_res)
             }
-            ModuleCoercion::Tcoerce_primitive(pc) => self.transl_primitive_raw(
-                &pc.pc_desc,
-                pc.pc_type,
-                SrcLoc::from(self.type_ctx.resolve_loc(pc.pc_loc)),
-            ),
+            ModuleCoercion::Tcoerce_primitive(pc) => self.transl_primitive_raw(pc),
             ModuleCoercion::Tcoerce_alias(env_ref, path, inner) => {
                 self.name_lambda_raw(strict, arg, |this, _| {
                     let translated = if let Some(env) = this.type_ctx.get_typed_env(*env_ref) {
@@ -4078,11 +4059,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             if is_top_level {
                                 export_ids.push(pc.pc_id);
                             }
-                            block_fields.push(self.transl_primitive_raw(
-                                &pc.pc_desc,
-                                pc.pc_type,
-                                SrcLoc::from(self.type_ctx.resolve_loc(pc.pc_loc)),
-                            ));
+                            block_fields.push(self.transl_primitive_raw(pc));
                         }
                         _ => {
                             // Use position-based lookup, but verify the name matches.
@@ -6171,9 +6148,12 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ) -> RawLambda {
         let rb = self.b;
         let raw_name = Self::raw_primitive_name(&prim.prim_name);
+        let env = self.type_ctx.get_typed_env(env);
+        let env = env.as_deref().unwrap_or(self.env);
         match self.translate_primitive_application_raw(
             prim,
             applied_type,
+            env,
             args,
             constant_constructor,
             loc,
@@ -6195,11 +6175,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         self.lam_loc(loc),
                     )
                 }
-                _ => {
-                    let env = self.type_ctx.get_typed_env(env);
-                    let env = env.as_deref().unwrap_or(self.env);
-                    self.transl_external_application(loc, env, prim, declared_type, arg_lams)
-                }
+                _ => self.transl_external_application(loc, env, prim, declared_type, arg_lams),
             },
             Some(primitive) => {
                 self.report_polymorphic_comparison_warning(loc_idx, &primitive, &arg_lams);
@@ -6588,8 +6564,8 @@ mod tests {
 
     /// What is handed to the choice of a primitive per application.
     #[test]
-    fn primitive_args_are_twelve_bytes() {
-        assert_eq!(std::mem::size_of::<PrimitiveArgs>(), 12);
+    fn primitive_args_are_eight_bytes() {
+        assert_eq!(std::mem::size_of::<PrimitiveArgs>(), 8);
     }
 
     use super::*;

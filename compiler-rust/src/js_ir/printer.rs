@@ -2173,7 +2173,10 @@ impl<'r> JsPrinter<'r> {
                     // argument so `Some(())` prints as `Primitive_option.some()`.
                     self.write("Primitive_option.some(");
                     if !matches!(a.ek(e), ExprKind::Undefined { is_unit: true }) {
-                        self.print_expression(e, 1);
+                        // It prints as a call (js_dump.ml:862), so a function
+                        // has no mark, as in `ExprKind::Call`.
+                        let mark = !matches!(a.ek(e), ExprKind::Fun(_));
+                        self.print_expression_with_mark(e, 1, mark);
                     }
                     self.write_char(')');
                 }
@@ -3894,7 +3897,8 @@ pub(crate) fn is_js_keyword_or_global(s: &str) -> bool {
     is_reserved_word(s)
         || matches!(
             s,
-            "await"
+            "let"
+                | "await"
                 | "static"
                 | "yield"
                 | "implements"
