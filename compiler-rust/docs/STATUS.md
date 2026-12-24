@@ -212,7 +212,7 @@ Added after the audit; the row is kept by the pull request that changes it.
 
 | Slice | End state in the document | Code today | Status | Pull requests |
 | --- | --- | --- | --- | --- |
-| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`); records, `Duplicate_label` and warning 30 for labels (R5a-4); variants, `Duplicate_constructor`, warning 30 for constructors and the members of the predefined variants (R5a-5). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-6 to R5a-10 are not started | #430, #435, #436, #438, #444, #454, #456 |
+| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`); records, `Duplicate_label` and warning 30 for labels (R5a-4); variants, `Duplicate_constructor`, warning 30 for constructors and the members of the predefined variants (R5a-5); cycles, recursive uses with other arguments and unbound variables refused (R5a-6, `src/tc/decl_checks.rs`). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-7 to R5a-10 are not started | #430, #435, #436, #438, #444, #454, #456, #464 |
 
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 
