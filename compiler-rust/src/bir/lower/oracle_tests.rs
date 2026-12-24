@@ -3155,6 +3155,35 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "h((f(), g()));");
 
+    // Neither is a member of another module, nor a flat `make`
+    // (lam_compile.ml:424-430 and 1829-1832); any other member of a module is
+    // a value (1840-1842).
+    let member = |a: &mut LamArena, name: &str, of: Lam| {
+        let field = crate::lambda::FieldDbgInfo::Module { name: crate::name::Name::new(name) };
+        a.prim_raw(Primitive::Pfield(0, field), &[of], LamLoc::NONE)
+    };
+    for (names, global, expected) in [
+        (&["v"][..], true, "f();"),
+        (&["N", "make"][..], true, "f();"),
+        (&["N", "w"][..], true, "f(); Other.N.w;"),
+        (&["v"][..], false, "f(); x.v;"),
+        (&["N", "w"][..], false, "f(); x.N.w;"),
+        (&["N", "make"][..], false, "f(); x.N.make;"),
+    ] {
+        let mut a = LamArena::new();
+        let first = call(&mut a, "f", &[]);
+        let mut value = if global {
+            a.global_module(Ident::create_persistent("Other"))
+        } else {
+            x(&mut a)
+        };
+        for name in names {
+            value = member(&mut a, name, value);
+        }
+        let root = a.seq_raw(first, value);
+        assert_eq!(effect_text(a, root), expected);
+    }
+
     // A conditional with nothing in its branches is a statement.
     let mut a = LamArena::new();
     let (first, test, last) = (call(&mut a, "f", &[]), call(&mut a, "c", &[]), call(&mut a, "g", &[]));

@@ -772,8 +772,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Free(self.free.push(Free::Leaf(value)))
         }
     }
-    /// [`Self::probe_leaf`] of a function, a variable, a constant or a field
-    /// of a module (`Free::Bare`). Cost: O(1).
+    /// [`Self::probe_leaf`] of a function, a variable, a constant or a member
+    /// of another module (`Free::Bare`). Cost: O(1).
     fn probe_bare(&mut self, cx: Cx, value: B::E) -> Probed<B> {
         if self.direct && !cx.probing {
             Probed::Out(self.bare(cx, value))

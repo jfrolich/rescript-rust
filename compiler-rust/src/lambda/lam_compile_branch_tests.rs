@@ -1,5 +1,6 @@
 //! The one rule for the branches of a switch
 //! (`LambdaCompiler::compile_switch_branch_output`).
+use super::super::js_exp_make::PURITY_STEPS;
 use super::*;
 use super::super::lam_compile::first_location;
 use crate::ident::IdentFlags;
@@ -158,7 +159,8 @@ fn leading_expressions_are_one_statement_in_every_continuation() {
 
 /// The parts of a sequence are one comma expression in every branch and
 /// clause, with source maps or without, at one node per joined pair
-/// (js_output.ml:127-137).
+/// (js_output.ml:127-137). The value of a part is read once and not again
+/// with what is joined to it, whichever way the sequence is nested.
 #[test]
 fn a_sequence_costs_one_comma_per_joined_pair() {
     std::thread::Builder::new()
@@ -171,11 +173,13 @@ fn a_sequence_costs_one_comma_per_joined_pair() {
                         let root = sequence(&mut a, n, right);
                         let mut compiler = LambdaCompiler::new();
                         compiler.set_source_map_enabled(maps);
+                        PURITY_STEPS.set(0);
                         if clause {
                             compiler.compile_switch_clause(&mut a, BranchCont::Effect, root);
                         } else {
                             compiler.compile_switch_branch(&mut a, BranchCont::Effect, root);
                         }
+                        assert!(PURITY_STEPS.get() <= 8 * n, "{} nodes read", PURITY_STEPS.get());
                         compiler.j.node_counts().0
                     };
                     let one = nodes(false, true);

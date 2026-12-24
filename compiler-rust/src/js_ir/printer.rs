@@ -7070,6 +7070,26 @@ mod tests {
         }
     }
 
+    /// js_dump.ml:219: a call of raw code is in parentheses as a statement and
+    /// as the body of an arrow; what is in a `Some` decides for an arrow only.
+    #[test]
+    fn some_and_a_call_of_raw_code_have_the_parentheses_of_ocaml() {
+        let mut j = JsArena::new();
+        let items = JE::list(&[JE::string("a", &mut j)], &mut j);
+        let tag = j.tag_id(TagInfo::Extension);
+        let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+        let some = JE::new(ExprKind::OptionalBlock(block, true), &mut j);
+        let raw = j.raw_id(JsRawInfo { code: "f".to_string(), is_stmt: false });
+        let raw = JE::new(ExprKind::RawJsCode(raw), &mut j);
+        let call = JE::call(raw, &[], CallInfo::default(), &mut j);
+        let printer = JsPrinter::with_capacity(&j, 0);
+        for (expr, arrow, expected) in
+            [(some, true, true), (some, false, false), (call, true, true), (call, false, true)]
+        {
+            assert_eq!(printer.exp_needs_paren(expr, arrow), expected, "arrow {arrow}");
+        }
+    }
+
     #[test]
     fn test_print_record_extension_exception_uses_named_fields() {
         let mut j = JsArena::new();

@@ -311,7 +311,7 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
+    /// B:1565 unnest_block replaces the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
     /// statement is such a slot (`only` and `first_single_slot` give it),
@@ -681,8 +681,8 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
-    /// The leaf of a function, a variable, a constant or a field of a module:
-    /// no value at all where a value is used for its effect
+    /// The leaf of a function, a variable, a constant or a member of another
+    /// module: no value at all where a value is used for its effect
     /// (js_output.ml:42, `no_effects_const`).
     Bare(B::E),
     /// Deferred conditional combination.

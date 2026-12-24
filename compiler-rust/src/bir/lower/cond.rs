@@ -1695,7 +1695,7 @@ mod tests {
         }
     }
 
-    /// C:4884 compile_if_effect_block steps 4 on two blocks, written with
+    /// C:4884 compile_if_effect_output steps 4 on two blocks, written with
     /// J-S3 on vectors: the guard is one statement, the other branch follows.
     fn effect_reference(yes: &str, no: &str) -> String {
         let mut hand = Hand::new();

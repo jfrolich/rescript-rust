@@ -137,6 +137,60 @@ let sequencesInATest = (f, k: int => int) => {
   }
 }
 
+// A conditional or a call of which nothing stays is no statement, so what is
+// around it is still one comma.
+@val external two: ('a, 'b) => int = "two"
+let nothingInAComma = (a, q) => {
+  use({
+    use(1)
+    ignore(q ? 1 : 2)
+    num()
+  })
+  use(bool() ? {
+      use(2)
+      ignore(q ? 1 : 2)
+      ignore(h(3))
+    } : ())
+  while {
+    h(4)
+    ignore(q ? 1 : a)
+    bool()
+  } {
+    use(5)
+  }
+  two(num(), {
+    ignore(q ? 1 : a)
+    a
+  })
+}
+
+// An unused `switch` stays, also when its cases are empty.
+let emptySwitches = (s, n) => {
+  ignore(
+    switch s {
+    | "a" => 1
+    | "b" => 2
+    | "c" => 3
+    | _ => 4
+    },
+  )
+  use(1)
+  ignore(
+    switch n {
+    | 1 => 1
+    | 2 => 2
+    | 3 => 3
+    | _ => 4
+    },
+  )
+}
+
+// What a `Some` holds, and a call of raw code, as the body of an arrow.
+let arrows = () => {
+  use(() => Some(A(num())))
+  use(() => %raw("f")(1))
+}
+
 // An object is in parentheses where it is a statement.
 let unusedObjects = (g: unit => int) => {
   let a = A(num())
@@ -147,5 +201,111 @@ let unusedObjects = (g: unit => int) => {
   let c = #tag(num())
   h(2)
   ignore(c)
+  h(3)
+}
+
+// The member of a local module is a value like any other; that of another
+// module is none.
+module type Members = {
+  let v: int
+  module N: {
+    let w: int
+  }
+}
+module LocalMembers = (X: Members) => {
+  let argument = two(
+    {
+      use(1)
+      ignore({
+        use(2)
+        X.v
+      })
+      num()
+    },
+    3,
+  )
+  let sequence = () => {
+    ignore({
+      h(1)
+      X.v
+    })
+    h(2)
+  }
+  let branches = c => {
+    if c {
+      ignore({
+        h(1)
+        X.N.w
+      })
+    } else {
+      ignore(num())
+    }
+    h(2)
+  }
+  let clauses = c => {
+    switch c {
+    | 0 =>
+      h(1)
+      ignore(X.v)
+    | 1 => h(2)
+    | 2 => ignore(num())
+    | _ =>
+      ignore({
+        h(3)
+        X.N.w
+      })
+    }
+    h(4)
+  }
+  let loops = () => {
+    for _ in 0 to 3 {
+      h(1)
+      ignore(X.v)
+    }
+    while bool() {
+      ignore({
+        h(2)
+        X.v
+      })
+    }
+  }
+}
+let unpacked = (m: module(Members)) => {
+  module M = unpack(m)
+  ignore({
+    h(1)
+    M.v
+  })
+  h(2)
+}
+module Bound = {
+  let v = num()
+  let f = () => 1
+}
+let boundInAFunction = c => {
+  module B = {
+    let v = num()
+    let f = () => Bound.v
+  }
+  if c {
+    h(1)
+    ignore(B.v)
+  }
+  ignore({
+    h(2)
+    Bound.v
+  })
+  h(3)
+  B.f
+}
+let ofAnotherModule = c => {
+  if c {
+    h(1)
+    ignore(Math.abs)
+  }
+  ignore({
+    h(2)
+    Math.Constants.pi
+  })
   h(3)
 }
