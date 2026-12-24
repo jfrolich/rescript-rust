@@ -90,5 +90,6 @@ tests/js_output_parity/fixtures/no_builtin_ppx_externals.res	-bs-no-builtin-ppx
 tests/js_output_parity/fixtures/no_builtin_ppx_externals_no_interface.res	-bs-no-builtin-ppx -bs-jsx 4
 tests/js_output_parity/fixtures/numeric_polyvar_names.res	
 tests/js_output_parity/fixtures/block_projections.res	
+tests/js_output_parity/fixtures/recursive_modules.res	
 tests/js_output_parity/fixtures/dead_declarations_in_tests.res	
 tests/js_output_parity/fixtures/relative_external_exports.res	

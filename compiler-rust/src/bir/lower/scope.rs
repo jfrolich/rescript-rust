@@ -148,12 +148,13 @@ impl Scope {
         self.uses.reserve(self.uses.len());
         self.facts.reserve(self.facts.len());
         self.decisions.reserve(self.decisions.len());
+        self.recursive.reserve(self.recursive.len());
         self.names.reserve_repeat();
     }
     #[cfg(test)]
-    pub(super) fn capacities(&self) -> [usize; 5] {
+    pub(super) fn capacities(&self) -> [usize; 6] {
         [self.sites.capacity(), self.site_heads.capacity(), self.uses.capacity(),
-         self.facts.capacity(), self.decisions.capacity()]
+         self.facts.capacity(), self.decisions.capacity(), self.recursive.capacity()]
     }
 
     /// Allocate zeroed rows once at lowering entry. Cost: O(variables).
