@@ -1032,8 +1032,10 @@ impl Decls {
         if let Head::Free(node) = head
             && self.checks.slots[node as usize] == NONE
         {
-            // An abbreviation that is its argument, or the variable itself.
+            // An abbreviation that is its argument, or the variable itself:
+            // the body has the variable, not the use around it.
             self.checks.slots[node as usize] = part;
+            self.checks.parts[part as usize].node = node;
         }
         head
     }

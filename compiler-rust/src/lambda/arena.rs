@@ -1750,10 +1750,25 @@ impl LamArena {
     /// `Lam.apply`. An async function or one with a directive stays a
     /// function (lambda.ml:1096-1097, `lfunction_can_be_inlined`).
     pub fn apply(&mut self, func: Lam, args: &[Lam], info: ApInfo) -> Lam {
+        self.apply_building(func, args, info, Self::prim)
+    }
+
+    /// [`Self::apply`], building the primitive a call reduces to with
+    /// `prim`. The translation to raw Lambda and the lowering of it fold
+    /// different spellings of a constant, so each passes its own.
+    /// Cost: the callee's head, and one step for each parameter when its body
+    /// is a primitive on the parameters. It does not walk the body.
+    pub(crate) fn apply_building(
+        &mut self,
+        func: Lam,
+        args: &[Lam],
+        info: ApInfo,
+        prim: fn(&mut Self, Primitive, &[Lam], LamLoc) -> Lam,
+    ) -> Lam {
         match self.node(func) {
             Node::Function { body, info: f } => {
                 if crate::lambda::lam_analysis::lfunction_can_be_inlined(self, f)
-                    && let Some(reduced) = self.eta_reduce_function_apply(f, body, args, &info)
+                    && let Some(reduced) = self.eta_reduce_function_apply(f, body, args, &info, prim)
                 {
                     return reduced;
                 }
@@ -1765,7 +1780,7 @@ impl LamArena {
                 value,
                 body,
             } if matches!(self.node(body), Node::Function { .. }) => {
-                let inner = self.apply(body, args, info);
+                let inner = self.apply_building(body, args, info, prim);
                 self.let_with(kind, id, value, inner)
             }
             _ => self.apply_raw(func, args, info),
@@ -1790,6 +1805,7 @@ impl LamArena {
         body: Lam,
         args: &[Lam],
         ap_info: &ApInfo,
+        prim: fn(&mut Self, Primitive, &[Lam], LamLoc) -> Lam,
     ) -> Option<Lam> {
         let params = self.funcs[function.index()].params;
         match self.node(body) {
@@ -1819,8 +1835,8 @@ impl LamArena {
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
                 let wrap_prim = self.prims[wrap.index()].primitive.clone();
-                let inner = self.prim(inner_prim, &eta_args, ap_info.loc);
-                Some(self.prim(wrap_prim, &[inner], ap_info.loc))
+                let inner = prim(self, inner_prim, &eta_args, ap_info.loc);
+                Some(prim(self, wrap_prim, &[inner], ap_info.loc))
             }
             Node::Prim {
                 args: inner_args,
@@ -1828,7 +1844,7 @@ impl LamArena {
             } => {
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
-                Some(self.prim(inner_prim, &eta_args, ap_info.loc))
+                Some(prim(self, inner_prim, &eta_args, ap_info.loc))
             }
             Node::Sequence(first, second) => {
                 let Node::Prim {
@@ -1843,7 +1859,7 @@ impl LamArena {
                 }
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
-                let inner = self.prim(inner_prim, &eta_args, ap_info.loc);
+                let inner = prim(self, inner_prim, &eta_args, ap_info.loc);
                 Some(self.seq(inner, second))
             }
             _ => None,

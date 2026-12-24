@@ -1,5 +1,6 @@
 """Test the exit-status guard of the res_parser JSX warning stage, and that
-the compiler cases report the same results run one at a time or in parallel.
+the compiler cases report the same results run one at a time or in parallel,
+and compare the JavaScript of a fixture both compilers accept.
 
 Runs the real test_error_output_parity.sh (`--parser-only`, limited to the
 JSX warning fixtures) with fake OCaml and Rust parsers. The fakes print the
@@ -83,13 +84,19 @@ class JsxParserWarningStatusTests(unittest.TestCase):
 
 # `bsc flags... file`: prints a diagnostic naming the file. The Rust side
 # (FAKE_SIDE=rust) prints a different one for files containing FAKE_DIFFER and
-# exits 124, like a timeout, for files containing FAKE_TIMEOUT.
+# exits 124, like a timeout, for files containing FAKE_TIMEOUT. A file
+# containing FAKE_ACCEPT is accepted by both, with a warning and with different
+# JavaScript.
 FAKE_BSC = r'''
 import os, sys
 path = sys.argv[-1]
 side = os.environ["FAKE_SIDE"]
 if side == "rust" and os.environ["FAKE_TIMEOUT"] in path:
     sys.exit(124)
+if os.environ["FAKE_ACCEPT"] in path:
+    sys.stderr.write("\\n  Warning number 27\\n\\n")
+    print(f"let side = '{side}';")
+    sys.exit(0)
 text = "rust" if side == "rust" and os.environ["FAKE_DIFFER"] in path else "same"
 sys.stderr.write(f"\\n  {text} diagnostic\\n  {path}:1:1\\n\\n")
 sys.exit(1)
@@ -112,12 +119,13 @@ class ParallelCompilerCaseTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
-    def run_cases(self, jobs):
+    def run_cases(self, jobs, cases="fixtures/jsx_", **extra):
         env = dict(os.environ, OCAML_BSC=str(self.root / "ocaml_bsc"),
                    RUST_BSC=str(self.root / "rust_bsc"), RUST_TARGET="none",
                    PARITY_JOBS=str(jobs), FAKE_DIFFER="jsx_warning_then_error",
-                   FAKE_TIMEOUT="jsx_error_then_warning")
-        result = subprocess.run(["bash", str(SCRIPT), "--compiler-only", "fixtures/jsx_"],
+                   FAKE_TIMEOUT="jsx_error_then_warning",
+                   FAKE_ACCEPT="jsx_with_props_payload_warning", **extra)
+        result = subprocess.run(["bash", str(SCRIPT), "--compiler-only", cases],
                                 env=env, capture_output=True, text=True, timeout=120)
         output = (result.stdout + result.stderr).replace("\x1b", "")
         summary = output[output.index("Error output parity summary"):]
@@ -129,7 +137,16 @@ class ParallelCompilerCaseTests(unittest.TestCase):
         self.assertEqual(serial[0], 1, serial[1])
         self.assertIn("jsx_warning_then_error.res (output differs)", serial[1])
         self.assertIn("jsx_error_then_warning.res (exit status differs)", serial[1])
+        self.assertIn("jsx_with_props_payload_warning.res (JavaScript differs)", serial[1])
+        self.assertIn("JavaScript compared: 1", serial[1])
         self.assertEqual(self.run_cases(4), serial)
+
+    def test_a_package_that_does_not_build_fails(self):
+        for jobs in (1, 4):
+            with self.subTest(jobs=jobs):
+                code, summary = self.run_cases(jobs, "cases/missing_module.res", RESCRIPT_CLI="false")
+                self.assertEqual(code, 1, summary)
+                self.assertIn("(preparation failed)", summary)
 
 
 if __name__ == "__main__":
