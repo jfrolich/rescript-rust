@@ -13,13 +13,14 @@ use super::*;
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
 pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
-    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed } = options;
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
     state.direct = direct;
     state.keep_unsealed = keep_unsealed;
     state.resolver = resolver;
+    state.register(registered);
     state.cross_module_inline = cross_module_inline;
     state.check_div_by_zero = check_div_by_zero;
     state.arena.js_scope.as_mut().expect("lowering scope").names.jsx_preserve = jsx_preserve;

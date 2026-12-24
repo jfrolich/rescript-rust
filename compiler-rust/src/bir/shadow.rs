@@ -282,10 +282,8 @@ pub fn check_flatten(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<
     generator.set_current_stamp(stamp);
     let mut legacy = arena.clone();
     let expected = crate::lambda::lam_pass_deep_flatten::deep_flatten(&mut legacy, root, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -356,10 +354,8 @@ pub fn check_exits(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()
         anyhow::bail!("{unit}: lambda-exits ordered count mismatch");
     }
     let expected = crate::lambda::lam_pass_exits::simplify_exits(&mut legacy, expected, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -857,10 +853,8 @@ pub fn check_alias(
         Ok(exported) => exported,
         Err(reason) => return report(unit, STAGE, Some(reason.0), None),
     };
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();

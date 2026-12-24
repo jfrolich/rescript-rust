@@ -97,14 +97,14 @@ fn regroups(e: &Engine<'_>, n: NodeId, beta: &[bool]) -> bool {
             Primitive::PnullToOpt | Primitive::PnullUndefinedToOpt => {
                 !matches!(args, [x] if e.bir().node(*x).op() == Op::Var)
             }
-            Primitive::Pmakeblock(_, Mutable::Immutable) => named(e, n, var),
+            Primitive::Pmakeblock(_, Mutable::Immutable) => named(e, e.bir().node(n).aux(), var),
             _ => false,
         },
         _ => false,
     }
 }
-fn named(e: &Engine<'_>, n: NodeId, var: VarId) -> bool {
-    e.bir().node(n).aux() <= 2
+fn named(e: &Engine<'_>, kind: u16, var: VarId) -> bool {
+    kind <= 2
         && matches!(
             e.bir().vars().name(var).as_str(),
             "match" | "include" | "param"
@@ -329,12 +329,35 @@ enum Group {
 enum Work {
     Aux(NodeId),
     Finish(NodeId, u64, bool),
-    Flat(NodeId, usize),
+    // These belong to the innermost spine.
+    Flat(NodeId),
     Return(NodeId),
-    Binding(NodeId, NodeId, usize, bool),
-    Rec(NodeId, usize),
-    Sequence(NodeId, usize),
-    Fold(NodeId, usize),
+    Binding(Binding, bool),
+    Sequence(NodeId),
+    Fold,
+}
+/// An ordinary let taken apart, without its value.
+struct Binding {
+    kind: u16,
+    var: VarId,
+    body: NodeId,
+}
+/// One invocation of `flatten`: the let whose slot the folded groups fill,
+/// and the groups so far.
+struct Spine {
+    root: NodeId,
+    groups: Vec<Group>,
+}
+
+/// Free the shell of `n`, whose kept children are detached: `flatten` goes on
+/// below it, and an edit there repairs the facts of every parent it finds, so
+/// no parent may keep a child that is gone. The root of the spine has no
+/// child that names it as its parent either, and keeps its slot for `fold`.
+/// One step per node freed.
+fn leave(e: &mut Engine<'_>, spine: &Spine, n: NodeId) {
+    if n != spine.root {
+        e.release(n);
+    }
 }
 
 /// Null conversion arm, legacy lines 142-162; OCaml:126-141. Allocate the
@@ -409,15 +432,12 @@ fn null_binding(e: &mut Engine<'_>, n: NodeId, beta: &mut Vec<bool>) -> bool {
 /// Flatten's named block arm, legacy lines 165-187 (OCaml:142-213).
 fn block_binding(
     e: &mut Engine<'_>,
-    n: NodeId,
+    &Binding { kind, var, body }: &Binding,
     value: NodeId,
     groups: &mut Vec<Group>,
     mapping: &mut DenseTable<VarId>,
 ) -> Option<NodeId> {
-    let View::Let { var, body, .. } = e.bir().view(n) else {
-        unreachable!()
-    };
-    if !named(e, n, var) || !immutable(e.bir(), value) {
+    if !named(e, kind, var) || !immutable(e.bir(), value) {
         return None;
     }
     let View::Prim { args, .. } = e.bir().view(value) else {
@@ -425,7 +445,6 @@ fn block_binding(
     };
     let stripped = eliminate_tuple(e, var, body, args.len(), mapping)?;
     let args = args.to_vec();
-    let kind = e.bir().node(n).aux();
     for (i, arg) in args.into_iter().enumerate() {
         e.detach(arg);
         groups.push(match mapping.get(i) {
@@ -434,13 +453,18 @@ fn block_binding(
         });
     }
     e.release(value);
+    if stripped != body {
+        // The projections: their variables are the groups' now.
+        e.detach(stripped);
+        e.release(body);
+    }
     fired(e, "named-block");
     Some(stripped)
 }
 
 /// Legacy lambda_of_groups, lines 32-41 (OCaml:108). Each group is folded
 /// once. Detached children retain their original use weight.
-fn fold(e: &mut Engine<'_>, root: NodeId, groups: Vec<Group>, mut result: NodeId) {
+fn fold(e: &mut Engine<'_>, Spine { root, groups }: Spine, mut result: NodeId) {
     let weight = e.weight(root);
     vacate(e, root);
     for group in groups.into_iter().rev() {
@@ -492,11 +516,10 @@ fn aux_binding(work: &mut Vec<Work>, n: NodeId, value: NodeId, body: NodeId, rev
 }
 
 /// aux's regrouping let arm, legacy:235-239; OCaml:96-266.
-fn aux_regroup(work: &mut Vec<Work>, groups: &mut Vec<Vec<Group>>, n: NodeId) {
-    let index = groups.len();
-    groups.push(Vec::new());
-    work.push(Work::Fold(n, index));
-    work.push(Work::Flat(n, index));
+fn aux_regroup(work: &mut Vec<Work>, spines: &mut Vec<Spine>, n: NodeId) {
+    spines.push(Spine { root: n, groups: Vec::new() });
+    work.push(Work::Fold);
+    work.push(Work::Flat(n));
 }
 
 /// aux's let-rec arm, legacy:240-249; OCaml:96-266.
@@ -518,20 +541,22 @@ fn flatten_residue(e: &mut Engine<'_>, work: &mut Vec<Work>, value: NodeId) {
 }
 
 /// flatten's ordinary let arm, legacy:139-190; OCaml:126-213.
-fn flatten_binding(work: &mut Vec<Work>, value: NodeId, index: usize) {
-    work.push(Work::Flat(value, index));
+fn flatten_binding(work: &mut Vec<Work>, value: NodeId) {
+    work.push(Work::Flat(value));
 }
 
-/// flatten's recursive arm, legacy:192-197; OCaml:96-266.
-fn flatten_recursive(work: &mut Vec<Work>, n: NodeId, values: &[NodeId], index: usize) {
-    work.push(Work::Rec(n, index));
+/// flatten's recursive arm, legacy:192-197; OCaml:96-266. The group is
+/// complete already: a value keeps its slot while it is rewritten.
+fn flatten_recursive(work: &mut Vec<Work>, spine: &mut Spine, first: VarId, values: Vec<NodeId>, body: NodeId) {
+    work.push(Work::Flat(body));
     work.extend(values.iter().rev().copied().map(Work::Aux));
+    spine.groups.push(Group::Recursive(first, values));
 }
 
 /// flatten's sequence arm, legacy:198-210; lam_group.ml:36-39.
-fn flatten_sequence(work: &mut Vec<Work>, first: NodeId, second: NodeId, index: usize) {
-    work.push(Work::Sequence(second, index));
-    work.push(Work::Flat(first, index));
+fn flatten_sequence(work: &mut Vec<Work>, first: NodeId, second: NodeId) {
+    work.push(Work::Sequence(second));
+    work.push(Work::Flat(first));
 }
 
 /// flatten's terminal arm, legacy:211; OCaml:96-266.
@@ -551,7 +576,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
     // scratch table is reused for every candidate, clearing touched fields.
     let mut mapping = DenseTable::new(e.bir().nodes.len());
     let mut work = vec![Work::Aux(root)];
-    let mut groups: Vec<Vec<Group>> = Vec::new();
+    let mut spines: Vec<Spine> = Vec::new();
     let mut result = root;
     let mut revision = 0;
     while let Some(task) = work.pop() {
@@ -569,7 +594,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                         aux_binding(&mut work, n, value, body, revision);
                     }
                     View::Let { .. } => {
-                        aux_regroup(&mut work, &mut groups, n);
+                        aux_regroup(&mut work, &mut spines, n);
                     }
                     View::LetRec { .. } => aux_recursive(e, &mut work, n, revision),
                     _ => aux_shallow(e, &mut work, n, revision),
@@ -588,7 +613,8 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                 }
                 e.finish_candidate(n);
             }
-            Work::Flat(n, index) => {
+            Work::Flat(n) => {
+                let spine = spines.last_mut().expect("an open spine");
                 e.stats.entered += 1;
                 match e.bir().view(n) {
                     View::Let {
@@ -599,71 +625,66 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                         let residue = beta.get(value.index()).copied().unwrap_or(false);
                         if !residue && null_binding(e, n, &mut beta) {
                             revision += 1;
-                            work.push(Work::Flat(n, index));
+                            work.push(Work::Flat(n));
                             continue;
                         }
-                        work.push(Work::Binding(n, body, index, residue));
+                        let View::Let { var, .. } = e.bir().view(n) else { unreachable!() };
+                        let kind = e.bir().node(n).aux();
+                        e.detach(value);
+                        e.detach(body);
+                        leave(e, spine, n);
+                        work.push(Work::Binding(Binding { kind, var, body }, residue));
                         if residue {
                             flatten_residue(e, &mut work, value);
                         } else {
-                            flatten_binding(&mut work, value, index);
+                            flatten_binding(&mut work, value);
                         }
                     }
-                    View::LetRec { values, .. } => {
-                        flatten_recursive(&mut work, n, values, index);
+                    View::LetRec { first, values, body } => {
+                        let values = values.to_vec();
+                        for &value in &values {
+                            e.detach(value);
+                        }
+                        e.detach(body);
+                        leave(e, spine, n);
+                        fired(e, "recursive-group");
+                        flatten_recursive(&mut work, spine, first, values, body);
                     }
                     View::Seq { first, second } => {
-                        flatten_sequence(&mut work, first, second, index);
+                        e.detach(first);
+                        e.detach(second);
+                        leave(e, spine, n);
+                        flatten_sequence(&mut work, first, second);
                     }
                     _ => flatten_terminal(&mut work, n),
                 }
             }
-            Work::Return(n) => {
-                e.detach(n);
-                result = n;
-            }
-            Work::Binding(n, body, index, residue) => {
-                if !residue && let Some(stripped) = block_binding(e, n, result, &mut groups[index], &mut mapping)
+            Work::Return(n) => result = n,
+            Work::Binding(binding, residue) => {
+                let groups = &mut spines.last_mut().expect("an open spine").groups;
+                if !residue && let Some(stripped) = block_binding(e, &binding, result, groups, &mut mapping)
                 {
-                    work.push(Work::Flat(stripped, index));
+                    work.push(Work::Flat(stripped));
                 } else {
-                    let View::Let { var, .. } = e.bir().view(n) else {
-                        unreachable!()
-                    };
-                    groups[index].push(Group::Single(e.bir().node(n).aux(), var, result));
+                    groups.push(Group::Single(binding.kind, binding.var, result));
                     fired(e, "binding");
-                    work.push(Work::Flat(body, index));
+                    work.push(Work::Flat(binding.body));
                 }
             }
-            Work::Rec(n, index) => {
-                let View::LetRec {
-                    first,
-                    values,
-                    body,
-                } = e.bir().view(n)
-                else {
-                    unreachable!()
-                };
-                let values = values.to_vec();
-                for &v in &values {
-                    e.detach(v);
-                }
-                groups[index].push(Group::Recursive(first, values));
-                fired(e, "recursive-group");
-                work.push(Work::Flat(body, index));
-            }
-            Work::Sequence(second, index) => {
+            Work::Sequence(second) => {
                 if matches!(e.bir().node(result).op(), Op::Var | Op::Const | Op::Fun) {
                     e.release(result);
                     fired(e, "pure-sequence-head");
                 } else {
-                    groups[index].push(Group::Nop(result));
+                    spines.last_mut().expect("an open spine").groups.push(Group::Nop(result));
                     fired(e, "sequence-head");
                 }
-                work.push(Work::Flat(second, index));
+                work.push(Work::Flat(second));
             }
-            Work::Fold(n, index) => {
-                fold(e, n, std::mem::take(&mut groups[index]), result);
+            Work::Fold => {
+                let spine = spines.pop().expect("an open spine");
+                let n = spine.root;
+                fold(e, spine, result);
                 revision += 1;
                 e.finish_candidate(n);
             }
@@ -731,6 +752,17 @@ pub(crate) fn identities(
     result
 }
 
+/// The first identity of `expected` that `actual` does not have in its place,
+/// with what it has there. Two walks (`identities`); check mode only.
+pub(crate) fn identity_difference(
+    expected: (&crate::lambda::arena::LamArena, crate::lambda::arena::Lam),
+    actual: (&crate::lambda::arena::LamArena, crate::lambda::arena::Lam),
+) -> Option<String> {
+    let (expected, actual) = (identities(expected.0, expected.1), identities(actual.0, actual.1));
+    let at = (0..expected.len().max(actual.len())).find(|&at| expected.get(at) != actual.get(at))?;
+    Some(format!("expected {:?}, got {:?} at {at}", expected.get(at), actual.get(at)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +802,50 @@ mod tests {
             String::from_utf8(before).unwrap()
         );
         stats
+    }
+
+    /// The refined let changes the facts of the `if` around it. Above the
+    /// `if` are the parts of the spine that `flatten` has left, one of them
+    /// without the pure head that was dropped.
+    #[test]
+    fn an_edit_below_a_dropped_part_of_the_spine_reads_no_freed_node() {
+        for shape in 0..3 {
+            let mut a = LamArena::new();
+            let x = id("x", 1);
+            let module = a.global_module(id("M", 0));
+            let member = prim(&mut a, Primitive::Pfield(0, FieldDbgInfo::Module { name: "v".into() }), &[module]);
+            let (left, right) = (a.var(x), a.var(x));
+            let sum = prim(&mut a, Primitive::Paddint, &[left, right]);
+            let refined = a.let_(LetKind::Strict, x, member, sum);
+            let (test, other) = (a.var(id("c", 2)), a.unit());
+            let branch = a.if_raw(test, refined, other);
+            let (head, end) = (a.unit(), a.unit());
+            let root = match shape {
+                // In the rest of a sequence whose head is dropped.
+                0 => {
+                    let value = a.seq_raw(head, branch);
+                    a.let_(LetKind::Strict, id("outer", 3), value, end)
+                }
+                // In the body of a let whose value lost its head.
+                1 => {
+                    let one = crate::bir::engine::testing::call(&mut a, "f", 10);
+                    let value = a.seq_raw(head, one);
+                    a.let_(LetKind::Strict, id("outer", 3), value, branch)
+                }
+                // Below the projections of a block that is taken apart.
+                _ => {
+                    use crate::lambda::lam_tag_info::TagInfo;
+                    let (tuple, projected) = (id("match", 4), id("projected", 5));
+                    let (one, two) = (a.unit(), a.unit());
+                    let block = prim(&mut a, Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &[one, two]);
+                    let v = a.var(tuple);
+                    let field = prim(&mut a, Primitive::Pfield(0, FieldDbgInfo::Tuple), &[v]);
+                    let body = a.let_(LetKind::Alias, projected, field, branch);
+                    a.let_(LetKind::Strict, tuple, block, body)
+                }
+            };
+            assert!(compare(a, root).rules.contains_key("refine-kind"), "shape={shape}");
+        }
     }
 
     #[test]
