@@ -204,23 +204,20 @@ pub(super) fn member_form(name: &str) -> (&str, bool) {
 }
 
 /// Validate block shapes before either assigning names or building AST nodes.
-/// The float of a tag is looked at where it is written
-/// ([`block_float_tag`]): the builder writes those this emitter refuses.
+/// Keep shape-specific fallbacks here so naming cannot reject a block the
+/// builder can emit. It accepts one the builder rejects: a tag that is no
+/// decimal float (`0b1.5`), for which the file falls back later.
 pub(super) fn block_supported(
     elements: &[Expr],
     tag: &crate::lambda::TagInfo,
 ) -> Result<(), Unsupported> {
+    use crate::lambda::TagInfo;
     match tag {
-        crate::lambda::TagInfo::PolyVar(_) if elements.is_empty() => {
+        TagInfo::PolyVar(_) if elements.is_empty() => {
             Err(Unsupported("block literal: empty polymorphic variant"))
         }
         _ => Ok(()),
     }
-}
-
-pub(super) fn block_float_tag(s: &str) -> Result<f64, Unsupported> {
-    s.parse::<f64>()
-        .map_err(|_| Unsupported("block literal: float tag"))
 }
 
 /// Children in legacy print order, with their original field indices.
@@ -483,18 +480,6 @@ pub(super) fn statement_children(
         StmtKind::Throw(e) => visit(Expression(e))?,
         StmtKind::Break(_) | StmtKind::Continue(_) => {}
         _ => unreachable!("ordinary statements have their own traversal"),
-    }
-    Ok(())
-}
-
-/// Decimal bigint case keys borrow their digits. Other spellings stay on the
-/// legacy path until radix normalization has reusable scratch storage.
-pub(super) fn switch_tag_supported(tag: &crate::lambda::SwitchCaseTag) -> Result<(), Unsupported> {
-    if let crate::lambda::SwitchCaseTag::BigInt(s) = tag {
-        let digits = s.trim_start_matches(['-', '+']);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Unsupported("switch bigint radix"));
-        }
     }
     Ok(())
 }

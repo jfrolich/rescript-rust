@@ -110,9 +110,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 ));
                 into.push((cx, second));
             }
-            Resume::Fun { body, header, loop_ } => {
+            Resume::Fun { body, loop_, .. } => {
                 let mut function = Cx::returning();
-                function.return_unit = self.arena.function_attributes(header).return_unit;
                 function.cont = Cont::Effect(Tail::Return(Ret::Named { loop_, in_catch: false }));
                 into.push((function, body));
             }

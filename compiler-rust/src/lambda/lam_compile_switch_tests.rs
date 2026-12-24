@@ -444,7 +444,7 @@ fn named_variant_return_switches_keep_default_only_const_side_inside_outer_else_
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "If(NotEqEq(Typeof(action), \"object\")) {StringSwitch(action) {default: {Return(0)}}} else {StringSwitch(action.TAG) {case \"WithPayloadA\": {Return(1)} case \"WithPayloadB\": {Return(2)} case \"WithPayloadC\": {Return(3)} default: {Return(0)}}}"
+        "If(NotEqEq(Typeof(action), \"object\")) {StringSwitch(action) {default: {Return(0)}}} else {StringSwitch(CamlBlockTag[TAG](action)) {case \"WithPayloadA\": {Return(1)} case \"WithPayloadB\": {Return(2)} case \"WithPayloadC\": {Return(3)} default: {Return(0)}}}"
     );
 }
 
@@ -521,7 +521,7 @@ fn named_variant_return_switches_keep_shared_final_groups_inside_the_switch_with
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "StringSwitch(action.TAG) {case \"A\": {Return(1)} case \"B\": {} case \"C\": {Return(2)} }"
+        "StringSwitch(CamlBlockTag[TAG](action)) {case \"A\": {Return(1)} case \"B\": {} case \"C\": {Return(2)} }"
     );
 }
 

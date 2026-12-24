@@ -1134,40 +1134,37 @@ pub fn constructor_description_attrs_for_variant(
     attrs
 }
 
-/// Parse like OCaml's `int_of_string` on a 64-bit runtime.
+/// `value` in the 63 bits an OCaml integer has. O(1).
+pub(crate) fn wrap_ocaml_int(value: i64) -> i64 {
+    (value << 1) >> 1
+}
+
+/// Parse like OCaml's `int_of_string` on a 64-bit runtime, whose integers have
+/// 63 bits: a literal with a radix prefix may use all of them and wraps, a
+/// decimal one has to be in range (runtime/ints.c, `parse_intnat`). One sign
+/// and one prefix, then a digit of the base, and only after it separators.
+/// O(length).
 pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
-    let stripped: String = s.chars().filter(|c| *c != '_').collect();
-    let (negative, digits) = if let Some(rest) = stripped.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = stripped.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, stripped.as_str())
+    let (negative, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
     };
-    let (base, digits) = if let Some(rest) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0o")
-        .or_else(|| digits.strip_prefix("0O"))
-    {
-        (8, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0b")
-        .or_else(|| digits.strip_prefix("0B"))
-    {
-        (2, rest)
-    } else {
-        (10, digits)
+    let (base, digits) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &digits[2..]),
+        [b'0', b'o' | b'O', ..] => (8, &digits[2..]),
+        [b'0', b'b' | b'B', ..] => (2, &digits[2..]),
+        _ => (10, digits),
     };
-    // OCaml `parse_sign_and_base` accepts a single sign; the remaining
-    // digits must not carry another one (`from_str_radix` would accept it).
-    if digits.is_empty() || digits.starts_with(['+', '-']) {
+    if !digits.starts_with(|c: char| c.is_digit(base)) {
         return None;
     }
-    let magnitude = i128::from_str_radix(digits, base).ok()?;
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    let magnitude = i128::from_str_radix(&digits, base).ok()?;
+    if base != 10 && magnitude < 1i128 << 63 {
+        let value = magnitude as i64;
+        return Some(wrap_ocaml_int(if negative { -value } else { value }));
+    }
     let value = if negative { -magnitude } else { magnitude };
     let min = -(1i128 << 62);
     let max = (1i128 << 62) - 1;
@@ -1196,6 +1193,27 @@ mod tests {
         assert_eq!(parse_ocaml_int_literal("--5"), None);
         assert_eq!(parse_ocaml_int_literal("-+5"), None);
         assert_eq!(parse_ocaml_int_literal("0x-5"), None);
+    }
+
+    #[test]
+    fn parse_ocaml_int_literal_has_63_bits() {
+        assert_eq!(parse_ocaml_int_literal("0xFFFF_FFFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_ocaml_int_literal("4611686018427387903"), Some((1 << 62) - 1));
+        assert_eq!(parse_ocaml_int_literal("4611686018427387904"), None);
+        assert_eq!(parse_ocaml_int_literal("-4611686018427387904"), Some(-(1 << 62)));
+        assert_eq!(parse_ocaml_int_literal("0x4000000000000000"), Some(-(1 << 62)));
+        assert_eq!(parse_ocaml_int_literal("0x7FFF_FFFF_FFFF_FFFF"), Some(-1));
+        assert_eq!(parse_ocaml_int_literal("-0x7FFFFFFFFFFFFFFF"), Some(1));
+        assert_eq!(parse_ocaml_int_literal("0x8000000000000000"), None);
+    }
+
+    #[test]
+    fn parse_ocaml_int_literal_needs_a_digit_before_a_separator() {
+        for literal in ["0x_10", "-0x_10", "0b_1", "0o_7", "_1", "-_1", "0x", "0b2", "0o8", ""] {
+            assert_eq!(parse_ocaml_int_literal(literal), None, "{literal}");
+        }
+        assert_eq!(parse_ocaml_int_literal("0x1_0_"), Some(16));
+        assert_eq!(parse_ocaml_int_literal("0_7"), Some(7));
     }
 
     #[test]

@@ -28,6 +28,9 @@ then the 660 snapshot files:
 ./scripts/test_js_output_parity.sh
 ```
 
+The runner reads `cases.tsv` only, and fails when an entry of `fixtures/` is
+not listed in it.
+
 Each source listed in `cases.tsv` is compiled in these fixture modes:
 
 - ES module output
@@ -50,6 +53,8 @@ Current focused coverage:
 - `runtime_primitive_alias_patterns.res`: aliases for runtime-backed
   `compare`/`min`/`max` across primitive/object types plus checked
   string/array access and update primitives.
+- `variant_tag_reads.res`: reads of a variant's tag after a record rest, as a
+  receiver, truncated, and with a label outside ASCII.
 - `ffi_patterns.res`: `@obj`, `@send`, `@get`, `@set`, index get/set,
   ignored GADT arguments, raw JavaScript, and array/string FFI calls.
 - `js_expression_patterns.res`: reserved property names, scoped/default

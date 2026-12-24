@@ -1474,7 +1474,8 @@ impl<'r> JsPrinter<'r> {
             // js_exp_make.ml `tag_type`: `String s -> str s`.
             SwitchCaseTag::String(value) => self.print_string(value),
             SwitchCaseTag::Int(value) => self.write(&value.to_string()),
-            SwitchCaseTag::Float(value) => self.write(value),
+            // `Float f -> float f`: a constant, spelled as every other.
+            SwitchCaseTag::Float(value) => self.write(&normalize_float_literal_for_js(value)),
             // js_exp_make.ml `literal_tag`: `Bigint_utils.parse_bigint`,
             // printed as `Bigint_utils.to_string`.
             SwitchCaseTag::BigInt(value) => {
@@ -2108,8 +2109,14 @@ impl<'r> JsPrinter<'r> {
 
             ExprKind::CamlBlockTag(e, tag) => {
                 self.with_indent(1, |this| this.print_expression(e, 15));
-                self.write_char('.');
-                self.write(a.text(tag));
+                let name = a.text(tag);
+                match tag_after_dot(name) {
+                    Some(name) => {
+                        self.write_char('.');
+                        self.write(&name);
+                    }
+                    None => self.print_property_access(name),
+                }
             }
         }
     }
@@ -3010,36 +3017,88 @@ fn format_char_comment(codepoint: i32) -> String {
     format!("'{escaped}'")
 }
 
+/// The JavaScript text of the float literal `float_str` (js_number.ml,
+/// `caml_float_literal_to_js_string`): the one normalization of a float, as a
+/// constant and as the tag of a constructor. Where OCaml drops the zeros in
+/// front and leaves what is no number (`e1` of `0e1`, `-007.5`, `00.5` of
+/// `0_00.5`), it is the same number spelled as one: there OCaml's program does
+/// not run. Two passes over the literal.
 pub(crate) fn normalize_float_literal_for_js(float_str: &str) -> String {
-    if is_hex_float_literal(float_str) {
-        normalize_hex_float_literal(float_str).unwrap_or_else(|| transform_float_literal(float_str))
-    } else {
-        transform_float_literal(float_str)
+    let mut out = String::with_capacity(float_str.len());
+    normalize_float_literal_for_js_into(float_str, &mut out);
+    out
+}
+
+/// [`normalize_float_literal_for_js`], appended to `out`. No allocation when
+/// `out` has room for it, except for a hexadecimal literal:
+/// `js_number_to_string` has no buffer-writing variant.
+pub(crate) fn normalize_float_literal_for_js_into(float_str: &str, out: &mut String) {
+    if is_hex_float_literal(float_str)
+        && let Some(text) = normalize_hex_float_literal(float_str)
+    {
+        out.push_str(&text);
+        return;
+    }
+    let from = out.len();
+    transform_float_literal(float_str, out);
+    if is_js_number(&out[from..]) {
+        return;
+    }
+    out.truncate(from);
+    respell_float_literal(float_str, out);
+    if !is_js_number(&out[from..]) {
+        // No decimal literal (`0b1.5`): OCaml's text.
+        out.truncate(from);
+        transform_float_literal(float_str, out);
     }
 }
 
-/// [`normalize_float_literal_for_js`], appended to `out`. O(length of the
-/// literal), no allocation when `out` has room for it, except for a
-/// hexadecimal literal: `js_number_to_string` has no buffer-writing variant,
-/// so that case calls the allocating function and copies its text. Built
-/// with the tests only while its one caller, `emit::builder`, is.
-#[cfg(test)]
-pub(crate) fn normalize_float_literal_for_js_into(float_str: &str, out: &mut String) {
-    if is_hex_float_literal(float_str) {
-        out.push_str(&normalize_float_literal_for_js(float_str));
-        return;
+/// Whether `text` is a decimal number of JavaScript, with a sign or without
+/// (strict code: no zeros in front). O(length).
+fn is_js_number(text: &str) -> bool {
+    fn digits(text: &[u8]) -> usize {
+        text.iter().take_while(|byte| byte.is_ascii_digit()).count()
     }
-    let bytes = float_str.as_bytes();
-    let len = bytes.len();
-    let mut start = 0;
-    while start + 1 < len && bytes[start] == b'0' && bytes[start + 1] != b'.' {
-        start += 1;
+    let text = text.as_bytes();
+    let text = text.strip_prefix(b"-").unwrap_or(text);
+    let integer = digits(text);
+    if integer > 1 && text[0] == b'0' {
+        return false;
     }
-    for (idx, byte) in bytes[start..].iter().copied().enumerate() {
-        if byte == b'_' || (byte == b'.' && start + idx == len - 1) {
-            continue;
-        }
-        out.push(byte as char);
+    let (mut rest, mut mantissa) = (&text[integer..], integer);
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let length = digits(fraction);
+        (rest, mantissa) = (&fraction[length..], mantissa + length);
+    }
+    if mantissa == 0 {
+        return false;
+    }
+    if let [b'e' | b'E', exponent @ ..] = rest {
+        let exponent = match exponent {
+            [b'+' | b'-', exponent @ ..] => exponent,
+            _ => exponent,
+        };
+        let length = digits(exponent);
+        return length > 0 && length == exponent.len();
+    }
+    rest.is_empty()
+}
+
+/// Append the decimal literal `float_str` without separators, with one zero
+/// at most before its point or exponent, and without a point at its end.
+/// O(length).
+fn respell_float_literal(float_str: &str, out: &mut String) {
+    let unsigned = float_str.strip_prefix('-');
+    if unsigned.is_some() {
+        out.push('-');
+    }
+    let digits = unsigned.unwrap_or(float_str).trim_start_matches(['0', '_']);
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) {
+        out.push('0');
+    }
+    out.extend(digits.chars().filter(|c| *c != '_'));
+    if out.ends_with('.') {
+        out.pop();
     }
 }
 
@@ -3059,25 +3118,20 @@ fn normalize_hex_float_literal(float_str: &str) -> Option<String> {
     Some(crate::ocaml_float::js_number_to_string(value))
 }
 
-fn transform_float_literal(float_str: &str) -> String {
+/// js_number.ml `transform`, appended to `out`. O(length).
+fn transform_float_literal(float_str: &str, out: &mut String) {
     let bytes = float_str.as_bytes();
     let len = bytes.len();
     let mut start = 0;
     while start + 1 < len && bytes[start] == b'0' && bytes[start + 1] != b'.' {
         start += 1;
     }
-
-    let mut out = String::with_capacity(len.saturating_sub(start));
     for (idx, byte) in bytes[start..].iter().copied().enumerate() {
-        if byte == b'_' {
-            continue;
-        }
-        if byte == b'.' && start + idx == len - 1 {
+        if byte == b'_' || (byte == b'.' && start + idx == len - 1) {
             continue;
         }
         out.push(byte as char);
     }
-    out
 }
 
 pub(crate) fn unwrap_uppercase_exotic(name: &str) -> &str {
@@ -3534,6 +3588,23 @@ fn op_precedence(op: BinOp) -> (u8, u8, u8) {
         BinOp::Pow => (13, 14, 13), // Right-associative
         BinOp::Bnot => (13, 13, 13),
     }
+}
+
+/// The name a read of a block's tag prints after a dot; `None` for a label
+/// that prints in brackets, as a field's does. OCaml prints every label after
+/// a dot (js_dump.ml:952), which for a name with letters outside ASCII is
+/// another text than a field's. For a label that is no JavaScript name at all
+/// (`@tag("my-kind")`) its program does not parse or reads another property.
+/// O(length of the name); allocates only for a name outside ASCII.
+pub(crate) fn tag_after_dot(name: &str) -> Option<Cow<'_, str>> {
+    if property_access_uses_dot(name) {
+        return Some(Cow::Borrowed(unwrap_uppercase_exotic(name)));
+    }
+    if name.is_ascii() {
+        return None;
+    }
+    let name = String::from_utf8(crate::string_literal::bytes_of(name).into_owned()).ok()?;
+    oxc_syntax::identifier::is_identifier_name(&name).then_some(Cow::Owned(name))
 }
 
 pub(crate) fn property_access_uses_dot(s: &str) -> bool {
@@ -6387,6 +6458,31 @@ mod tests {
         assert_eq!(print_expr(&j, call), "f(({\n  _5: 3\n}).TAG)");
     }
 
+    /// OCaml prints `.` and the label whatever it is (js_dump.ml:952). For
+    /// the last five that is another program: one with a `-` is a
+    /// subtraction, `v.a.b` reads another property, the others do not parse.
+    #[test]
+    fn test_print_a_tag_read_quotes_only_what_is_no_name() {
+        for (label, text) in [
+            ("TAG", "v.TAG"),
+            ("class", "v.class"),
+            // The bytes of UTF-8, as the parser keeps them.
+            ("na\u{c3}\u{af}ve", "v.na\u{ef}ve"),
+            ("na\u{c3}\u{af}-ve", "v[\"na\u{ef}-ve\"]"),
+            ("my-kind", "v[\"my-kind\"]"),
+            ("a.b", "v[\"a.b\"]"),
+            ("0", "v[0]"),
+            // `@tag("\\\"Foo\"")`, as an exotic name is kept.
+            ("\\\"Foo\"", "v.Foo"),
+        ] {
+            let mut j = JsArena::new();
+            let value = JE::var(Ident::create_local("v"), &mut j);
+            let name = JE::str_id(label, &mut j);
+            let read = JE::new(ExprKind::CamlBlockTag(value, name), &mut j);
+            assert_eq!(print_expr(&j, read), text);
+        }
+    }
+
     #[test]
     fn test_print_caml_block_tag_call_argument_uses_group_indent_like_ocaml() {
         let mut j = JsArena::new();
@@ -7373,61 +7469,115 @@ mod tests {
         s.as_bytes().iter().map(|&byte| char::from(byte)).collect()
     }
 
+    /// Spelling, OCaml's text, ours, and whether OCaml's is a JavaScript number
+    /// (in strict code). The second and the last were made with the OCaml
+    /// compiler and Node from `let a = <spelling>`.
     #[test]
-    fn the_buffer_writing_float_normalization_writes_the_same_text() {
-        let literals = [
-            "0",
-            "0.",
-            "0.0",
-            "0.5",
-            "1.",
-            "1.5",
-            "12.25",
-            "3.14159",
-            "100.",
-            "007.5",
-            "00.5",
-            "000",
-            "0001.",
-            "01e3",
-            "1_000.5",
-            "1_000_000.",
-            "0_1.5",
-            "1.0_0",
-            "1e21",
-            "1e-7",
-            "1.5e10",
-            "1.5E+10",
-            "2.5e-3",
-            "1_0e1_0",
-            "5.e3",
-            "-0.",
-            "-0.0",
-            "-1.",
-            "-1.5",
-            "-007.5",
-            "-1e21",
-            "-1_000.25",
-            "0x1p0",
-            "0x1.8p3",
-            "-0x1p-1074",
-            "0X1P4",
-            "0x_1p0",
-            "0xffp0",
-            "0x1.fffffffffffffp1023",
-            "0x1p",
-            "1.7976931348623157e308",
-            "5e-324",
-            "123456789012345678901234567890.",
-            "9.",
-            "0.000001",
+    fn a_float_is_ocaml_s_text_where_that_is_a_number() {
+        let table = [
+            ("0.", "0", "0", true),
+            ("0.0", "0.0", "0.0", true),
+            ("-0.", "-0", "-0", true),
+            ("-0.0", "-0.0", "-0.0", true),
+            ("000.", "0", "0", true),
+            ("00.0", "0.0", "0.0", true),
+            ("0_0.", "0", "0", true),
+            ("1.", "1", "1", true),
+            ("5.", "5", "5", true),
+            ("5._", "5.", "5.", true),
+            ("-5._", "-5.", "-5.", true),
+            ("1_000._", "1000.", "1000.", true),
+            ("1.5", "1.5", "1.5", true),
+            ("-1.5", "-1.5", "-1.5", true),
+            ("2.50", "2.50", "2.50", true),
+            ("1_000.5", "1000.5", "1000.5", true),
+            ("-1_000.5", "-1000.5", "-1000.5", true),
+            ("1_0.5_0", "10.50", "10.50", true),
+            ("1.0_0", "1.00", "1.00", true),
+            ("0.5", "0.5", "0.5", true),
+            ("-0.5", "-0.5", "-0.5", true),
+            ("0_.5", ".5", ".5", true),
+            ("0.000001", "0.000001", "0.000001", true),
+            ("007.5", "7.5", "7.5", true),
+            ("-007.5", "-007.5", "-7.5", false),
+            ("0_07.5", "07.5", "7.5", false),
+            ("-0_07.5", "-007.5", "-7.5", false),
+            ("00.5", "0.5", "0.5", true),
+            ("-00.5", "-00.5", "-0.5", false),
+            ("0_00.5", "00.5", "0.5", false),
+            ("0_1.5", "1.5", "1.5", true),
+            ("0_0_1.5", "01.5", "1.5", false),
+            ("007.", "7", "7", true),
+            ("-007.", "-007", "-7", false),
+            ("-0_0.", "-00", "-0", false),
+            ("00_7._", "7.", "7.", true),
+            ("0e0", "e0", "0e0", false),
+            ("0e1", "e1", "0e1", false),
+            ("-0e1", "-0e1", "-0e1", true),
+            ("00e1", "e1", "0e1", false),
+            ("0_0e1", "0e1", "0e1", true),
+            ("0_e1", "e1", "0e1", false),
+            ("0E5", "E5", "0E5", false),
+            ("0e-1", "e-1", "0e-1", false),
+            ("0.e1", "0.e1", "0.e1", true),
+            ("5.e3", "5.e3", "5.e3", true),
+            ("-5.e3", "-5.e3", "-5.e3", true),
+            ("01e3", "1e3", "1e3", true),
+            ("-01e3", "-01e3", "-1e3", false),
+            ("1e3", "1e3", "1e3", true),
+            ("1E3", "1E3", "1E3", true),
+            ("1e+3", "1e+3", "1e+3", true),
+            ("1e-3", "1e-3", "1e-3", true),
+            ("1e0_3", "1e03", "1e03", true),
+            ("1_e3", "1e3", "1e3", true),
+            ("1e21", "1e21", "1e21", true),
+            ("1e400", "1e400", "1e400", true),
+            ("-1e400", "-1e400", "-1e400", true),
+            ("1.5e10", "1.5e10", "1.5e10", true),
+            ("2.5e-3", "2.5e-3", "2.5e-3", true),
+            ("5e-324", "5e-324", "5e-324", true),
+            ("1.7976931348623157e308", "1.7976931348623157e308", "1.7976931348623157e308", true),
+            ("123456789012345678901234567890.", "123456789012345678901234567890", "123456789012345678901234567890", true),
+            ("0x1.8", "1.5", "1.5", true),
+            ("-0x1.8", "-1.5", "-1.5", true),
+            ("0x1p3", "8", "8", true),
+            ("-0x1p-1", "-0.5", "-0.5", true),
+            ("0x1p70", "1.1805916207174113e+21", "1.1805916207174113e+21", true),
+            ("0X1P4", "16", "16", true),
+            ("0x_1p0", "1", "1", true),
+            ("0x1.8_0p1", "3", "3", true),
+            ("0x0p0", "0", "0", true),
+            ("-0x0p0", "0", "0", true),
+            ("0x1.fffffffffffffp1023", "1.79769313486231571e+308", "1.79769313486231571e+308", true),
+            ("0b1.5", "b1.5", "b1.5", false),
+            ("0o1.5", "o1.5", "o1.5", false),
+            ("0b1e3", "b1e3", "b1e3", false),
         ];
-        assert!(literals.len() >= 40);
-        let mut out = String::from("stale");
-        for literal in literals {
+        let mut out = String::new();
+        for (literal, ocaml, expected, runs) in table {
             out.clear();
+            out.push('=');
             normalize_float_literal_for_js_into(literal, &mut out);
-            assert_eq!(out, normalize_float_literal_for_js(literal), "{literal}");
+            let text = &out[1..];
+            assert_eq!(text, expected, "{literal}");
+            assert_eq!(text, normalize_float_literal_for_js(literal), "{literal}");
+            assert_eq!(is_js_number(ocaml), runs, "{literal}");
+            // The parser lets a point through behind a radix prefix it has no
+            // float for.
+            let radix = ["0b1.5", "0o1.5", "0b1e3"].contains(&literal);
+            assert_eq!(is_js_number(text), !radix, "{literal}");
+            if runs || radix {
+                assert_eq!(text, ocaml, "{literal}");
+            }
+            if !radix {
+                let value = crate::ocaml_float::float_of_string(literal).unwrap();
+                assert_eq!(text.parse::<f64>().unwrap(), value, "{literal}");
+            }
+            // A second pass changes nothing, except where OCaml keeps the point
+            // because a separator follows it: `5._` is `5.`, and `5.` is `5`.
+            let again = normalize_float_literal_for_js(text);
+            let point = literal.ends_with("._").then_some(text.trim_end_matches('.'));
+            assert_eq!(again, point.unwrap_or(text), "{literal}");
         }
     }
 }

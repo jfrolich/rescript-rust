@@ -152,7 +152,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }
                 self.arena.intern_text(&field)
             }
-            FieldDbgInfo::VariantTag => self.arena.intern_text("TAG"),
             FieldDbgInfo::Tuple => {
                 self.tail_name = field;
                 let index = self.js.int_literal(&mut self.arena, idx);
@@ -162,11 +161,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         field.clear();
         self.tail_name = field;
-        let position = FieldPos::new(if matches!(info, FieldDbgInfo::VariantTag) {
-            None
-        } else {
-            Some(idx)
-        });
+        let position = FieldPos::new(Some(idx));
         self.js
             .dot(&mut self.arena, target, property, position, false)
     }
@@ -251,7 +246,6 @@ mod tests {
             FieldDbgInfo::Tuple,
             FieldDbgInfo::Extension,
             FieldDbgInfo::Variant,
-            FieldDbgInfo::VariantTag,
             FieldDbgInfo::Cons,
             FieldDbgInfo::PolyVarTag,
             FieldDbgInfo::PolyVarContent,

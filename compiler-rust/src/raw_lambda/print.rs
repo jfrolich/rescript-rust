@@ -117,7 +117,6 @@ fn print_field_info<W: Write>(f: &mut Formatter<W>, field: &FieldDbgInfo) {
         FieldDbgInfo::PolyVarContent => f.string("#"),
         FieldDbgInfo::Extension => f.string("ext"),
         FieldDbgInfo::Variant => f.string("var"),
-        FieldDbgInfo::VariantTag => f.string("tag"),
         FieldDbgInfo::Cons => f.string("cons"),
     }
 }

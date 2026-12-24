@@ -232,7 +232,6 @@ impl LambdaCompiler {
             }
             FieldDbgInfo::PolyVarTag => poly_var_tag_access(target, &mut self.j),
             FieldDbgInfo::PolyVarContent => poly_var_value_access(target, &mut self.j),
-            FieldDbgInfo::VariantTag => indexed(&mut self.j, "TAG", None),
             // OCaml `variant_access` delegates to `record_access`, preserving
             // the position metadata (compiler/core/js_exp_make.ml:414-415).
             FieldDbgInfo::Variant => indexed(&mut self.j, &format!("_{}", idx), Some(idx)),

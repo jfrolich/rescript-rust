@@ -83,16 +83,30 @@ impl<'a, 'r> Build<'a, 'r> {
             &self.b,
         )
     }
+    /// `target`'s tag `name` (`printer::tag_after_dot`). O(length of the
+    /// name).
+    fn tag_read(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        match crate::js_ir::printer::tag_after_dot(name) {
+            Some(name) => self.dot_member(target, &name),
+            None => self.member(target, name),
+        }
+    }
+
+    /// `target.name`. O(length of the name).
+    fn dot_member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
+        Expression::new_static_member_expression(
+            SPAN,
+            target,
+            IdentifierName::new(SPAN, self.text(name), &self.b),
+            false,
+            &self.b,
+        )
+    }
+
     pub fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
         let (name, dot) = walk::member_form(name);
         if dot {
-            Expression::new_static_member_expression(
-                SPAN,
-                target,
-                IdentifierName::new(SPAN, self.text(name), &self.b),
-                false,
-                &self.b,
-            )
+            self.dot_member(target, name)
         } else {
             Expression::new_computed_member_expression(
                 SPAN,
@@ -156,25 +170,58 @@ impl<'a, 'r> Build<'a, 'r> {
                 self.unary(U::UnaryNegation, e)
             });
         }
-        let value = match n {
-            Number::Int { i, .. } => *i as f64,
-            Number::Float(f) => normalize_float_literal_for_js(&f.f)
-                .parse::<f64>()
-                .map_err(|_| Unsupported("float literal"))?,
+        Ok(match n {
+            Number::Int { i, .. } => self.numeric(*i as f64),
+            Number::Float(f) => self.float(&f.f)?,
             Number::BigInt(_) => unreachable!(),
-        };
+        })
+    }
+    /// The float spelled `text` in the source: a constant's, or the tag of a
+    /// constructor. O(length of the text).
+    fn float(&self, text: &str) -> Result<Expression<'a>, Unsupported> {
+        let text = normalize_float_literal_for_js(text);
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| Unsupported("float literal"))?;
+        // Digits too large for a float (`1e400`) stay a number, as written;
+        // only one spelled as the infinity is the name.
+        Ok(
+            if value.is_infinite() && !text.contains(|c: char| c.is_ascii_digit()) {
+                self.negated(value, self.id("Infinity"))
+            } else {
+                self.numeric(value)
+            },
+        )
+    }
+    /// The bigint spelled `text` in the source, of the tag of a constructor: the
+    /// parser takes decimal digits only. O(length of the text).
+    fn bigint(&self, text: &str) -> Expression<'a> {
+        let (positive, digits) = crate::types::typecore::parse_bigint_literal(text);
+        let digits = self.text(&digits);
+        let literal =
+            Expression::new_big_int_literal(SPAN, digits, None, BigintBase::Decimal, &self.b);
+        if positive {
+            literal
+        } else {
+            self.unary(U::UnaryNegation, literal)
+        }
+    }
+    /// The number `value`, a negative one under a negation. O(1).
+    fn numeric(&self, value: f64) -> Expression<'a> {
         let e = if value.is_nan() {
             self.id("NaN")
-        } else if value.is_infinite() {
-            self.id("Infinity")
         } else {
             Expression::new_numeric_literal(SPAN, value.abs(), None, NumberBase::Decimal, &self.b)
         };
-        Ok(if value.is_sign_negative() {
+        self.negated(value, e)
+    }
+    /// `e`, under a negation when `value` is negative. O(1).
+    fn negated(&self, value: f64, e: Expression<'a>) -> Expression<'a> {
+        if value.is_sign_negative() {
             self.unary(U::UnaryNegation, e)
         } else {
             e
-        })
+        }
     }
     fn argument(&self, e: Expr, level: u8) -> Result<Expression<'a>, Unsupported> {
         let extra = !self.suppress_call_indent.get()
@@ -820,36 +867,8 @@ impl<'a, 'r> Build<'a, 'r> {
         Ok(match tag {
             T::String(s) => self.string_expr(s),
             T::Int(i) => self.number(&Number::int(*i as i32))?,
-            T::Float(s) => {
-                let value = walk::block_float_tag(s)?;
-                let literal = Expression::new_numeric_literal(
-                    SPAN,
-                    value.abs(),
-                    None,
-                    NumberBase::Decimal,
-                    &self.b,
-                );
-                if value.is_sign_negative() {
-                    self.unary(U::UnaryNegation, literal)
-                } else {
-                    literal
-                }
-            }
-            T::BigInt(s) => {
-                let (positive, digits) = crate::types::typecore::parse_bigint_literal(s);
-                let literal = Expression::new_big_int_literal(
-                    SPAN,
-                    self.text(&digits),
-                    None,
-                    BigintBase::Decimal,
-                    &self.b,
-                );
-                if positive {
-                    literal
-                } else {
-                    self.unary(U::UnaryNegation, literal)
-                }
-            }
+            T::Float(s) => self.float(s)?,
+            T::BigInt(s) => self.bigint(s),
             T::Bool(b) => Expression::new_boolean_literal(SPAN, *b, &self.b),
             T::Null => Expression::new_null_literal(SPAN, &self.b),
             T::Undefined => self.id("undefined"),
@@ -984,7 +1003,7 @@ impl<'a, 'r> Build<'a, 'r> {
             ),
             ExprKind::StaticIndex(e, s, _) => self.member(self.dot_target(e)?, a.text(s)),
             ExprKind::CamlBlockTag(e, s) => {
-                self.member(self.with_indent(1, || self.expr_at(e, 15))?, a.text(s))
+                self.tag_read(self.with_indent(1, || self.expr_at(e, 15))?, a.text(s))
             }
             ExprKind::Length(e, _) => self.member(self.dot_target(e)?, "length"),
             ExprKind::ArrayIndex(e, i) => Expression::new_computed_member_expression(
@@ -1458,38 +1477,8 @@ impl<'a, 'r> Build<'a, 'r> {
             T::Bool(b) => Expression::new_boolean_literal(SPAN, *b, &self.b),
             T::Null => Expression::new_null_literal(SPAN, &self.b),
             T::Undefined => self.id("undefined"),
-            T::Float(s) => {
-                let value = walk::block_float_tag(s)?;
-                let e = Expression::new_numeric_literal(
-                    SPAN,
-                    value.abs(),
-                    None,
-                    NumberBase::Decimal,
-                    &self.b,
-                );
-                if value.is_sign_negative() {
-                    self.unary(U::UnaryNegation, e)
-                } else {
-                    e
-                }
-            }
-            T::BigInt(s) => {
-                walk::switch_tag_supported(tag)?;
-                let digits = s.trim_start_matches(['-', '+']).trim_start_matches('0');
-                let digits = if digits.is_empty() { "0" } else { digits };
-                let e = Expression::new_big_int_literal(
-                    SPAN,
-                    self.text(digits),
-                    None,
-                    BigintBase::Decimal,
-                    &self.b,
-                );
-                if s.starts_with('-') {
-                    self.unary(U::UnaryNegation, e)
-                } else {
-                    e
-                }
-            }
+            T::Float(s) => self.float(s)?,
+            T::BigInt(s) => self.bigint(s),
         })
     }
     /// Throwing a literal Extension/RecordExt appends an Error field, not an
@@ -1959,6 +1948,13 @@ mod block_tests {
             T::String("A".into()),
             T::Int(-42),
             T::Float("-1.5".into()),
+            T::Float("0x1.8".into()),
+            T::Float("-0x1p-1".into()),
+            T::Float("1_000.5".into()),
+            T::Float("007.5".into()),
+            T::Float("0e1".into()),
+            T::Float("-007.5".into()),
+            T::Float("0_00.5".into()),
             T::BigInt("-12345678901234567890".into()),
             T::Bool(true),
             T::Null,
@@ -2136,8 +2132,14 @@ mod statement_tests {
             SwitchCaseTag::String("key".into()),
             SwitchCaseTag::Int(4_294_967_296),
             SwitchCaseTag::Float("-2.5".into()),
+            SwitchCaseTag::Float("0x1.8".into()),
+            SwitchCaseTag::Float("-0x1p-1".into()),
+            SwitchCaseTag::Float("1_000.5".into()),
+            SwitchCaseTag::Float("0e1".into()),
+            SwitchCaseTag::Float("-007.5".into()),
             SwitchCaseTag::BigInt("123".into()),
             SwitchCaseTag::BigInt("-000123".into()),
+            SwitchCaseTag::BigInt("1_000".into()),
             SwitchCaseTag::BigInt("+000".into()),
             SwitchCaseTag::Bool(false),
             SwitchCaseTag::Null,

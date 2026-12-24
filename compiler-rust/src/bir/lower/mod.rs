@@ -23,6 +23,7 @@ mod konst;
 mod prim;
 mod record;
 mod rec;
+pub(crate) mod rest;
 mod tail;
 mod import;
 mod jsx;
@@ -99,21 +100,19 @@ pub struct Cx {
     pub switch_depth: u32,
     /// Visible loop-frame height.
     pub loops: LoopTop,
-    /// Enclosing function returns unit.
-    pub return_unit: bool,
     /// A conditional reads whether this output is free (1.5): a leaf stays
     /// deferred, also in the direct mode of invariant P1.
     pub probing: bool,
 }
 impl Cx {
     /// K10: C:1997 with_function_scope; no control state crosses a function.
+    /// Cost: O(1), five fields written.
     pub fn new(cont: Cont) -> Self {
         Self {
             cont,
             jumps: JumpTop(0),
             switch_depth: 0,
             loops: LoopTop(0),
-            return_unit: false,
             probing: false,
         }
     }
@@ -338,6 +337,9 @@ pub(crate) struct SwitchStats {
     /// The splice of the unit.
     #[serde(flatten)]
     pub splice: splice::Spliced,
+    /// The record rests of the unit, zero in one without.
+    #[serde(flatten)]
+    pub rested: rest::Rested,
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
@@ -537,6 +539,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// located. Set by `unit::lower` when it has a table; 0 otherwise.
     source_functions: u32,
     next_order: u32,
+    /// The lowering built a record rest (`State::record_rest`): the unit has
+    /// a walk of `rest::materialize`.
+    has_rest: bool,
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
@@ -548,8 +553,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     evaluation: args::Evaluation<B::E, B::S>,
     object_scratch: record::Scratch<B::E>,
     primitive_steps: usize,
-    /// Let/Seq nodes read by row R5 step 0 of section 3.6.
-    spine_steps: usize,
     /// Reused by the J rules that push onto a vector.
     scratch: Vec<NodeId>,
     /// 4.1: the jump table, indexed by catch header; grown where a catch is
@@ -712,6 +715,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             source_steps: 0,
             direct: false,
             source_functions: 0,
+            has_rest: false,
             next_order,
             resolver: None,
             cross_module_inline: false,
@@ -720,7 +724,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_locations: Vec::new(), location_work: Vec::new(), location_steps: 0,
             sequence_steps: 0,
             primitive_steps: 0,
-            spine_steps: 0,
             scratch: Vec::new(),
             jumps: Vec::new(),
             catch_table: Vec::new(),
@@ -881,10 +884,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         });
         self.names.reserve_seal(&self.arena);
         {
-            let names::Storage { walk, plan, sealed, scratch, .. } = &mut self.names;
+            let names::Storage { walk, plan, sealed, scratch, rest, .. } = &mut self.names;
             splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
             plan.decide(&self.arena);
-            splice::substitute(&mut self.js, &mut self.arena, plan, (walk, &mut scratch.staged));
+            splice::substitute(&mut self.js, &mut self.arena, plan, (&mut *walk, &mut scratch.staged));
+            rest.done = rest::Rested::default();
+            if self.has_rest {
+                let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
+                rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));
+            }
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
@@ -923,6 +931,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_uncompared: 0,
                 sealed,
                 splice: self.names.plan.done,
+                rested: self.names.rest.done,
             },
             printed,
             name_imports,
@@ -1291,7 +1300,6 @@ mod tests {
             assert_eq!(cx.jumps, JumpTop(0));
             assert_eq!(cx.loops, LoopTop(0));
             assert_eq!(cx.switch_depth, 0);
-            assert!(!cx.return_unit);
             assert!(!cx.probing);
         }
     }

@@ -444,7 +444,6 @@ pub struct LambdaCompiler {
     pub(crate) static_handlers: Vec<StaticHandler>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
-    pub(crate) return_unit_stack: Vec<bool>,
     pub(crate) try_body_depth: usize,
     /// Number of enclosing JS `switch` statements between the current
     /// expression and the closest enclosing loop. Mirrors OCaml
@@ -555,7 +554,6 @@ impl LambdaCompiler {
             static_handlers: Vec::new(),
             static_jump_handlers: Vec::new(),
             fallthrough_return_handlers: Vec::new(),
-            return_unit_stack: Vec::new(),
             try_body_depth: 0,
             switch_depth: 0,
             loop_stack: Vec::new(),
@@ -888,9 +886,10 @@ impl LambdaCompiler {
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
             // C:828: the flatten pass of the backend in use, then its
-            // tail-call pass. The gate's `before` is its program after
-            // both: the lowering seals and splices its lists itself
-            // (`bir/lower/seal.rs`, `bir/lower/splice.rs`).
+            // tail-call pass, then its record-rest pass. The gate's `before`
+            // is its program after the three: the lowering seals and splices
+            // its lists and writes its record rests itself
+            // (`bir/lower/seal.rs`, `splice.rs`, `rest.rs`).
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
@@ -898,6 +897,10 @@ impl LambdaCompiler {
             let deps = {
                 let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
                 apply_js_tailcall_inline_pass(deps, &self.assignable)
+            };
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_record_rest").entered();
+                apply_js_record_rest_pass(deps)
             };
             // The values of the declarations the pass marked dead go: their
             // names would count in the numbers of the others until the next
@@ -1048,10 +1051,6 @@ impl LambdaCompiler {
         possible_required_modules: &AHashSet<ModuleId>,
         external_shadow: ExternalShadow,
     ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_record_rest").entered();
-            apply_js_record_rest_pass(deps)
-        };
         deps = {
             let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
             apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
@@ -1817,9 +1816,7 @@ impl LambdaCompiler {
                         // Mirror OCaml: nested function bodies start with a
                         // fresh `switch_depth = 0; loop_stack = []`.
                         self.with_function_scope(|this| {
-                            this.with_return_unit_context(return_unit, |that| {
-                                that.compile_return_block(a, body)
-                            })
+                            this.compile_return_block(a, body)
                         })
                     });
                 // lam_compile.ml:1827-1829: `with_source_loc loc (E.ocaml_fun ...)`.
@@ -3200,12 +3197,7 @@ impl LambdaCompiler {
                 return_compiled(&mut self.j, compiled)
             }
             Node::If { cond, then_, else_ } => {
-                // Both branches are `undefined`: OCaml's `return e ? undefined
-                // : undefined` (lam_compile.ml:1533-1537), finished.
-                match self.compile_if_unit_return_tail_block(a, cond, then_, else_) {
-                    Some(block) => BlockOutput::finished(block),
-                    None => self.compile_if_return_output(a, cond, then_, else_),
-                }
+                self.compile_if_return_output(a, cond, then_, else_)
             }
             Node::Prim { args, info }
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
@@ -3725,87 +3717,11 @@ impl LambdaCompiler {
         result
     }
 
-    fn with_return_unit_context<T>(
-        &mut self,
-        return_unit: bool,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        self.return_unit_stack.push(return_unit);
-        let result = f(self);
-        self.return_unit_stack.pop();
-        result
-    }
-
     fn with_try_body_context<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.try_body_depth += 1;
         let result = f(self);
         self.try_body_depth -= 1;
         result
-    }
-
-    fn lambda_is_trivial_unit_undefined(&self, a: &LamArena, lam: Lam) -> bool {
-        match a.view(lam) {
-            View::Const(Constant::JsUndefined { is_unit: true }) => true,
-            View::Sequence(first, second) => {
-                lam_analysis::no_side_effects(a, first)
-                    && self.lambda_is_trivial_unit_undefined(a, second)
-            }
-            View::Let(_, _, value, body) => {
-                lam_analysis::no_side_effects(a, value)
-                    && self.lambda_is_trivial_unit_undefined(a, body)
-            }
-            View::LetRec(_, values, body) => {
-                values
-                    .iter()
-                    .all(|value| lam_analysis::no_side_effects(a, *value))
-                    && self.lambda_is_trivial_unit_undefined(a, body)
-            }
-            View::StaticCatch(body, _, [], handler) => {
-                self.lambda_is_trivial_unit_undefined(a, body)
-                    && self.lambda_is_trivial_unit_undefined(a, handler)
-            }
-            View::TryWith(body, _, handler) | View::TryFinally(body, handler) => {
-                self.lambda_is_trivial_unit_undefined(a, body)
-                    && self.lambda_is_trivial_unit_undefined(a, handler)
-            }
-            _ => false,
-        }
-    }
-
-    fn compile_if_unit_return_tail_block(
-        &mut self,
-        a: &mut LamArena,
-        cond: Lam,
-        then_: Lam,
-        else_: Lam,
-    ) -> Option<Block> {
-        if self.return_unit_stack.last().copied() != Some(true) {
-            return None;
-        }
-
-        let then_is_trivial_unit = self.lambda_is_trivial_unit_undefined(a, then_);
-        let else_is_trivial_unit = self.lambda_is_trivial_unit_undefined(a, else_);
-        if then_is_trivial_unit && else_is_trivial_unit {
-            let cond_compiled = self.compile_expr(a, cond);
-            let mut block = cond_compiled.prelude;
-            // OCaml's `S.if_ cond [] []` keeps only a condition with side
-            // effects (js_stmt_make.ml `if_`).
-            push_s_if_empty(&mut self.j, &mut block, cond_compiled.expr);
-            return Some(block);
-        }
-
-        // Case 2 (else is trivial unit, then is not): intentionally not
-        // short-circuited here. Falling through to `compile_if_return_block`
-        // lets `try_fold_effect_only_return_tail` produce the OCaml-aligned
-        // `Return(Cond(cond, Seq(effect, undef), undef))` shape via OCaml's
-        // `compile_ifthenelse` `EffectCall (Maybe_tail_is_return)` arm
-        // (lam_compile.ml:1422-1427). `flatten_block` later expands that to
-        // `[If(cond, [Exp effect, Return undef], [Return undef])]`, preserving
-        // the explicit `else { return; }` for nested-if shapes. The printer's
-        // `print_function_tail_statement` (printer.rs:2714-2722) drops the
-        // `else { return undefined; }` for top-level single-If bodies,
-        // matching OCaml's `function_body` rule (js_dump.ml:1612-1618).
-        None
     }
 
     pub(crate) fn active_fallthrough_return_handler(&self) -> Option<&FallthroughReturnHandler> {
@@ -3999,9 +3915,7 @@ impl LambdaCompiler {
         // like any other function body: the enclosing function's handlers
         // and loops do not reach into it.
         let body = self.with_function_scope(|this| {
-            this.with_return_unit_context(return_unit, |that| {
-                that.compile_tail_loop_return_block(a, body, &mut tail_loop)
-            })
+            this.compile_tail_loop_return_block(a, body, &mut tail_loop)
         });
 
         if !tail_loop.triggered {
@@ -7608,32 +7522,25 @@ impl StrSw {
 mod tail_conditional_oracle_tests {
     use super::*;
 
+    /// `return c ? undefined : undefined` (lam_compile.ml:1533-1537) in a
+    /// function body and in a self tail call loop: falling through would
+    /// repeat the loop, or run into the next case of a switch.
     #[test]
-    fn q3_unit_conditional_distinguishes_return_rows() {
+    fn a_conditional_of_units_returns() {
         let mut a = LamArena::new();
         let c = a.var(Ident::new("c", 1, crate::ident::IdentFlags::NONE));
         let t = a.unit();
         let e = a.unit();
         let root = a.if_raw(c, t, e);
         let mut ordinary = LambdaCompiler::new();
-        let r5 = ordinary.with_return_unit_context(true, |compiler| {
-            compiler.compile_return_output(&mut a, root)
-        });
+        let body = ordinary.compile_return_output(&mut a, root);
         let mut looping = LambdaCompiler::new();
         let mut frame = TailLoopState::new(vec![], vec![]);
-        let r6 = looping.with_return_unit_context(true, |compiler| {
-            compiler.compile_tail_loop_if_return_output(&mut a, c, t, e, &mut frame)
-        });
-        assert!(r5.block.is_empty());
-        assert_eq!(r6.block.len(), 1);
-        assert!(matches!(looping.j.sk(r6.block[0]), StmtKind::Return(_)));
-        let print = |compiler: LambdaCompiler, output: BlockOutput| {
-            let program = DepsProgram { program: Program::new_in(output.block, vec![], compiler.j), modules: vec![], side_effect: None };
-            crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false)
-        };
-        let r5 = print(ordinary, r5);
-        let r6 = print(looping, r6);
-        eprintln!("R5: {r5:?}\nR6: {r6:?}");
-        assert_ne!(r5, r6);
+        let in_loop = looping.compile_tail_loop_if_return_output(&mut a, c, t, e, &mut frame);
+        for (compiler, output) in [(ordinary, body), (looping, in_loop)] {
+            assert_eq!(output.finished, OutputFinished::True);
+            assert_eq!(output.block.len(), 1);
+            assert!(matches!(compiler.j.sk(output.block[0]), StmtKind::Return(_)));
+        }
     }
 }
