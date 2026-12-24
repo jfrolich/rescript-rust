@@ -2784,26 +2784,27 @@ fn unify1_var_link(
     Ok(())
 }
 
-/// OCaml `update_level !env` at a level update of a row that Rust makes
-/// with the plain [`update_level`]: once a type has joined an instance set
-/// in this unit and `env` has an instance scope, [`update_level_checked`],
-/// which refuses to lower a member below the level of its set
-/// (compiler/ml/ctype.ml:587-589); otherwise the plain update, as before.
-/// A unit where no type has joined a set pays one load and one branch on
-/// top of the plain update.
+/// OCaml `update_level !env` where Rust makes the plain [`update_level`]:
+/// once a type has joined an instance set in this unit and `env` has an
+/// instance scope, [`update_level_checked`], which refuses to lower a member
+/// below the level of its set (compiler/ml/ctype.ml:587-589). Inline: a unit
+/// where no type has joined a set pays one load and one branch, and the plain
+/// update as before.
+#[inline(always)]
 fn update_level_with_gadt_instances(
     ctx: &TypeContext,
     env: Option<&Env>,
     level: i32,
     ty: TypeExprRef,
 ) -> Result<(), TypeError> {
-    match env {
-        Some(env) if has_gadt_instance_scope(ctx, env) => update_level_checked(ctx, env, level, ty),
-        _ => {
-            update_level(ctx, level, ty);
-            Ok(())
-        }
+    if ctx.has_gadt_instances()
+        && let Some(env) = env
+        && !env.gadt_instance_scope().is_none()
+    {
+        return update_level_checked(ctx, env, level, ty);
     }
+    update_level(ctx, level, ty);
+    Ok(())
 }
 
 /// OCaml `update_level` (ctype.ml:615-622): first lower levels without
@@ -14686,23 +14687,32 @@ pub(crate) fn copy_type_cached(
         return cached;
     }
 
-    // `forget` (ctype.ml:753-766): with `partial` a node that is not generic
-    // becomes a variable, unless a universal variable is free in it; then it
-    // is copied as a generic one is (`else generic_level`).
-    let level = ctx.get_level(ty);
-    let mut copied_whole = level == GENERIC_LEVEL;
-    let mut forget_level = None;
-    if !copied_whole && let Some(partial) = &cache.partial {
-        copied_whole = partial.holds_univar(ty);
-        if !copied_whole {
-            forget_level = Some(if partial.keep { level } else { ctx.current_level() });
+    // A node that is not generic is itself (ctype.ml:751), unless the copy is
+    // partial. An ordinary copy pays one level read and one branch here.
+    if ctx.get_level(ty) != GENERIC_LEVEL {
+        let substituted = match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tsubst(target) => Some(*target),
+            _ => None,
+        };
+        if let Some(target) = substituted {
+            return copy_type_cached(ctx, target, cache);
+        }
+        let Some(partial) = &cache.partial else {
+            return ty;
+        };
+        // `forget` (753-766): it becomes a variable, unless a universal
+        // variable is free in it; then it is copied as a generic one is
+        // (`else generic_level`).
+        if !partial.holds_univar(ty) {
+            let level = if partial.keep { ctx.get_level(ty) } else { ctx.current_level() };
+            return ctx.alloc_type_at_level(TypeDesc::Tvar(None), level);
         }
     }
 
     // Match OCaml ctype.ml copy marker handling for recursive variants:
     // if row_more currently carries a temporary marker, reuse the
     // already-registered variant copy directly.
-    if !cache.row_more_markers.is_empty() && copied_whole {
+    if !cache.row_more_markers.is_empty() {
         if let TypeDesc::Tvariant(row0) = &*ctx.borrow_desc(ty) {
             let row_desc = ctx.row_desc(row0);
             let row = row_repr_ref(ctx, &row_desc);
@@ -14717,7 +14727,6 @@ pub(crate) fn copy_type_cached(
 
     // Enum to hold what action to take, avoiding borrow issues.
     enum CopyAction {
-        ReturnSelf,
         NewVar(Option<crate::name::Name>),
         NewUnivar(Option<crate::name::Name>),
         Arrow {
@@ -14750,91 +14759,62 @@ pub(crate) fn copy_type_cached(
             args: super::type_expr::TypeRefList,
         },
         Link(TypeExprRef),
-        Forget(i32),
     }
 
     // Determine action based on type level and descriptor.
     let action = {
         let desc = ctx.borrow_desc(ty);
-        if let TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) = &*desc {
-            CopyAction::Link(*target)
-        } else if let Some(forget_level) = forget_level {
-            CopyAction::Forget(forget_level)
-        } else if !copied_whole {
-            match &*desc {
-                // OCaml's copy returns identity for all non-generic type nodes.
-                TypeDesc::Tvar(..)
-                | TypeDesc::Tunivar(..)
-                | TypeDesc::Ttuple(_)
-                | TypeDesc::Tobject { .. }
-                | TypeDesc::Tvariant(_)
-                | TypeDesc::Tpoly { .. }
-                | TypeDesc::Tpackage { .. }
-                | TypeDesc::Tarrow { .. }
-                | TypeDesc::Tfield { .. }
-                | TypeDesc::Tnil
-                | TypeDesc::Tconstr { .. } => CopyAction::ReturnSelf,
-                TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
+        match &*desc {
+            TypeDesc::Tvar(..) => CopyAction::NewVar(None),
+            // btype.ml:508-516 `Tunivar _ as ty -> ty`: the copy keeps
+            // the descriptor.
+            TypeDesc::Tunivar(name) => {
+                CopyAction::NewUnivar(*name)
             }
-        } else {
-            match &*desc {
-                TypeDesc::Tvar(..) => CopyAction::NewVar(None),
-                // btype.ml:508-516 `Tunivar _ as ty -> ty`: the copy keeps
-                // the descriptor.
-                TypeDesc::Tunivar(name) => {
-                    CopyAction::NewUnivar(*name)
-                }
-                TypeDesc::Tarrow { args, ret } => CopyAction::Arrow {
-                    args: *args,
-                    ret: *ret,
-                },
-                TypeDesc::Ttuple(types) => CopyAction::Tuple(*types),
-                TypeDesc::Tconstr {
-                    path,
-                    args,
+            TypeDesc::Tarrow { args, ret } => CopyAction::Arrow {
+                args: *args,
+                ret: *ret,
+            },
+            TypeDesc::Ttuple(types) => CopyAction::Tuple(*types),
+            TypeDesc::Tconstr {
+                path,
+                args,
 
-                    ..
-                } => CopyAction::Constr {
-                    path: *path,
-                    args: *args,
-                },
-                TypeDesc::Tobject { fields } => CopyAction::Object { fields: *fields },
-                TypeDesc::Tfield {
-                    name,
-                    mutability,
-                    typ,
-                    rest,
-                } => CopyAction::Field {
-                    name: *name,
-                    mutability: *mutability,
-                    typ: *typ,
-                    rest: *rest,
-                },
-                TypeDesc::Tnil => CopyAction::Nil,
-                TypeDesc::Tpoly { body, vars } => CopyAction::Poly {
-                    body: *body,
-                    vars: *vars,
-                },
-                TypeDesc::Tvariant(row) => CopyAction::Variant(ctx.row_desc(row)),
-                TypeDesc::Tpackage { path, lids, args } => CopyAction::Package {
-                    path: *path,
-                    lids: *lids,
-                    args: *args,
-                },
-                TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
-            }
+                ..
+            } => CopyAction::Constr {
+                path: *path,
+                args: *args,
+            },
+            TypeDesc::Tobject { fields } => CopyAction::Object { fields: *fields },
+            TypeDesc::Tfield {
+                name,
+                mutability,
+                typ,
+                rest,
+            } => CopyAction::Field {
+                name: *name,
+                mutability: *mutability,
+                typ: *typ,
+                rest: *rest,
+            },
+            TypeDesc::Tnil => CopyAction::Nil,
+            TypeDesc::Tpoly { body, vars } => CopyAction::Poly {
+                body: *body,
+                vars: *vars,
+            },
+            TypeDesc::Tvariant(row) => CopyAction::Variant(ctx.row_desc(row)),
+            TypeDesc::Tpackage { path, lids, args } => CopyAction::Package {
+                path: *path,
+                lids: *lids,
+                args: *args,
+            },
+            TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
         }
     };
 
     // Execute the action without holding the borrow.
     match action {
-        CopyAction::ReturnSelf => ty,
         CopyAction::Link(target) => copy_type_cached(ctx, target, cache),
-        // ctype.ml:771: `newty2 forget (Tvar None)`, the static constant.
-        CopyAction::Forget(level) => ctx.alloc_type_at_level(
-            TypeDesc::Tvar(None),
-            level,
-        ),
         CopyAction::NewVar(name) => {
             if let Some(arg) = cache.param_subst.and_then(|subst| subst.arg_for(ctx, ty)) {
                 cache.nodes.insert(ty, arg);
@@ -14992,7 +14972,10 @@ pub(crate) fn copy_type_cached(
                     // the row (a binder of an enclosing `Tpoly`) keeps its
                     // copy.
                     let copied_more = cache.nodes.get(more).copied();
-                    let mut more_copy = match ctx.get_desc(more).into_desc() {
+                    let more_desc = ctx.get_desc(more).into_desc();
+                    let over_variable = copied_more.is_none()
+                        && matches!(more_desc, TypeDesc::Tvar(_) | TypeDesc::Tunivar(_));
+                    let mut more_copy = match more_desc {
                         _ if let Some(copied) = copied_more => copied,
                         TypeDesc::Tconstr { .. } | TypeDesc::Tnil => {
                             copy_type_cached(ctx, more, cache)
@@ -15017,40 +15000,14 @@ pub(crate) fn copy_type_cached(
                         _ => copy_type_cached(ctx, more, cache),
                     };
                     // PR#6163 (ctype.ml:825-830): a row over a constructor is
-                    // fixed, before the test that opens a row.
+                    // fixed, before the test that opens a row. The copy of a
+                    // variable is never one.
                     let fixed = row.row_fixed
-                        || matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. });
+                        || !over_variable
+                            && matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. });
                     let mut opened_row = None;
                     if let Some(partial) = cache.partial.as_ref().filter(|partial| !partial.keep) {
-                        // ctype.ml:836-843: EVERY row of the copy, opened or
-                        // not, ends in a variable of its own. A copy that
-                        // kept the source's would let two matches on one
-                        // value refine one row.
-                        if more == more_copy {
-                            more_copy = ctx.new_var(None);
-                            ctx.set_level(more_copy, more_level);
-                        }
-                        let is_either =
-                            |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
-                        // ctype.ml:849-863.
-                        if row.row_closed
-                            && !fixed
-                            && !partial.holds_univar(ty)
-                            && row.row_fields.iter().any(|(_, field)| is_either(field))
-                        {
-                            opened_row = Some(RowDesc {
-                                row_fields: row
-                                    .row_fields
-                                    .iter()
-                                    .filter(|(_, field)| !is_either(field))
-                                    .cloned()
-                                    .collect(),
-                                row_more: more_copy,
-                                row_closed: false,
-                                row_fixed: false,
-                                row_name: None,
-                            });
-                        }
+                        opened_row = partial_row(ctx, partial, ty, row, fixed, more, &mut more_copy);
                     }
                     let marker_tuple = ctx.new_generic_type(TypeDesc::Ttuple(
                         ctx.new_type_list(&[more_copy, placeholder]),
@@ -15082,16 +15039,48 @@ pub(crate) fn copy_type_cached(
                         args: ctx.new_type_list(&args_copy),
                     }
                 }
-                CopyAction::ReturnSelf
-                | CopyAction::NewVar(_)
-                | CopyAction::NewUnivar(..)
-                | CopyAction::Link(_)
-                | CopyAction::Forget(_) => unreachable!(),
+                CopyAction::NewVar(_) | CopyAction::NewUnivar(..) | CopyAction::Link(_) => unreachable!(),
             };
             ctx.set_desc(placeholder, copied_desc);
             placeholder
         }
     }
+}
+
+/// What `partial = Some (_, false)` does to row `row` of variant `ty`
+/// (ctype.ml:833-864), apart from the ordinary copy. `fixed` is its flag after
+/// PR#6163, `more` its row variable and `more_copy` that one's copy.
+///
+/// EVERY row of the copy, opened or not, ends in a variable of its own (836-843):
+/// a copy that kept the source's would let two matches on one value refine one
+/// row. The answer is the row opened, or `None` when it is not (849-863).
+#[cold]
+#[inline(never)]
+fn partial_row(
+    ctx: &TypeContext,
+    partial: &CopyPartial,
+    ty: TypeExprRef,
+    row: &RowDesc,
+    fixed: bool,
+    more: TypeExprRef,
+    more_copy: &mut TypeExprRef,
+) -> Option<RowDesc> {
+    if more == *more_copy {
+        *more_copy = ctx.new_var(None);
+        ctx.set_level(*more_copy, ctx.get_level(more));
+    }
+    let is_either = |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
+    let opens = row.row_closed
+        && !fixed
+        && !partial.holds_univar(ty)
+        && row.row_fields.iter().any(|(_, field)| is_either(field));
+    opens.then(|| RowDesc {
+        row_fields: row.row_fields.iter().filter(|(_, field)| !is_either(field)).cloned().collect(),
+        row_more: *more_copy,
+        row_closed: false,
+        row_fixed: false,
+        row_name: None,
+    })
 }
 
 /// Copy a row descriptor (OCaml `Btype.copy_row`, compiler/ml/btype.ml:366-379).
