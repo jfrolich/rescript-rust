@@ -11601,7 +11601,10 @@ fn type_cases(
         .inspect_err(|_| tctx.truncate_value_usage_checks(usage_checkpoint))
         .and_then(|typed| {
             if has_gadts {
-                // One shared instance links the cases' results.
+                // One shared instance links the cases' results, in the
+                // environment around the cases (typecore.ml:4906), not the
+                // last case's.
+                tctx.unify_state.set_env(env);
                 let shared = instance_in(ctx, env, ty_res);
                 for case in &typed {
                     let rhs = tctx.expr(case.c_rhs);
@@ -11634,7 +11637,8 @@ fn type_cases(
     };
     if do_init {
         ctx.end_def();
-        // Existential types must not escape.
+        // Existential types must not escape (typecore.ml:4932).
+        tctx.unify_state.set_env(env);
         unify_expression_types(tctx, loc, instance_in(ctx, env, ty_res), ctx.new_var(None), None)?;
     }
     if contains_polyvars {
