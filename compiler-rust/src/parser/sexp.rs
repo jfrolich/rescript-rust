@@ -1450,7 +1450,9 @@ fn value_description(arena: &ParseArena, vd: &ValueDescription) -> Sexp {
             Sexp::list(
                 match &vd.pval_prim {
                     None => vec![],
-                    Some(PrimitiveRepr::PrimName(s)) => vec![arena.get_string(*s).to_string()],
+                    Some(PrimitiveRepr::PrimName(s) | PrimitiveRepr::PrimRefused { name: s, .. }) => {
+                        vec![arena.get_string(*s).to_string()]
+                    }
                     Some(PrimitiveRepr::PrimFfi { name, .. }) => {
                         vec![name.clone(), "<ffi spec>".to_string()]
                     }

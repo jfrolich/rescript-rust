@@ -212,7 +212,7 @@ Added after the audit; the row is kept by the pull request that changes it.
 
 | Slice | End state in the document | Code today | Status | Pull requests |
 | --- | --- | --- | --- | --- |
-| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`); records, `Duplicate_label` and warning 30 for labels (R5a-4). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-5 to R5a-10 are not started | #430, #435, #436, #438, #444, #454 |
+| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`); records, `Duplicate_label` and warning 30 for labels (R5a-4); variants, `Duplicate_constructor`, warning 30 for constructors and the members of the predefined variants (R5a-5). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-6 to R5a-10 are not started | #430, #435, #436, #438, #444, #454, #456 |
 
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 
@@ -335,10 +335,9 @@ $ sed -n 22,26p src/bir/shadow.rs
   lines.
 - The oxc emitter (`src/emit`, 5,420 lines) is selected by
   `RESCRIPT_JS_PRINTER=oxc`, per file, with a whole-file fallback. It emits
-  1,105 of the 1,109 outputs of the four corpora of
-  `tests/printer_coverage.json`; the four fallbacks are `delete call syntax`
-  (2), `JSX sequence container` (1) and `raw literal expression statement
-  elision` (1). CI runs the output suites with it.
+  1,107 of the 1,109 outputs of the four corpora of
+  `tests/printer_coverage.json`; the two fallbacks are `JSX sequence
+  container` (1) and `raw literal expression statement elision` (1). CI runs the output suites with it.
 - It was not made the default. `PRINTER_INSTRUCTIONS.md` measured, on
   `tests/tests`: legacy 4,357.2 M instructions, oxc on the JS IR 4,422.8 M
   (+1.51%), oxc on J-level `Bir` 4,803.1 M (+10.23%). The naming pass alone

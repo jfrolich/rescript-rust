@@ -642,7 +642,7 @@ impl<'a> Builder<'a> {
     /// The print form of a function literal as an arrow function, with a body
     /// of statements or of one expression. A function that is that
     /// expression, also under a `Some` that prints as its value, is put in
-    /// parentheses (`printer::exp_needs_paren`), which `oxc_codegen`
+    /// parentheses (`printer::arrow_expr_needs_paren`), which `oxc_codegen`
     /// reads on the function. `Err` for a literal that has a span: an arrow
     /// has no token to map. One step per statement. Panics on another node, on
     /// a literal written before, and on an expression for a literal with a

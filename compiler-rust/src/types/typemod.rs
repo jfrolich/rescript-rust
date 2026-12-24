@@ -1315,10 +1315,12 @@ fn primitive_description_from_value_decl(
     use crate::types::decl::PrimKind;
     // `Primitive.parse_declaration` (primitive.ml:55-70).
     let (prim_name, prim_kind) = match val_prim {
-        PrimitiveRepr::PrimName(name) => {
+        // A refused external is an error where its declaration is typed
+        // (`check_resolved_external`); an approximation may read it before.
+        PrimitiveRepr::PrimName(name) | PrimitiveRepr::PrimRefused { name, .. } => {
             (arena.get_string(*name).to_string(), PrimKind::KindIntrinsic)
         }
-        PrimitiveRepr::PrimFfi { name, spec } => {
+        PrimitiveRepr::PrimFfi { name, spec, .. } => {
             (name.clone(), PrimKind::KindExternal(std::sync::Arc::new((**spec).clone())))
         }
         PrimitiveRepr::PrimInlineConst(c) => (String::new(), PrimKind::KindInlineConst(c.clone())),
@@ -1338,51 +1340,155 @@ fn primitive_description_from_value_decl(
     }
 }
 
-/// The kind of an external declared in a signature (typedecl.ml
-/// `transl_value_decl`): other modules call an external with a relative path
-/// through the value its module exports, so in a signature it is a regular
-/// value (`Primitive.no_cross_module_inline`). A structure exports it through
-/// the include the built-in PPX wraps it in.
-fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::types::decl::ValueKind {
-    use crate::types::decl::{PrimKind, ValueKind};
+/// `Primitive.no_cross_module_inline`: other modules call an external with a
+/// relative path through the value its module exports. O(1).
+fn no_cross_module_inline(prim: &crate::types::PrimitiveDescription) -> bool {
+    use crate::types::decl::PrimKind;
     use crate::types::external_ffi_types::{ExternalFfi, is_relative};
-    match &prim.prim_kind {
-        PrimKind::KindExternal(spec)
-            if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)) =>
-        {
-            ValueKind::ValReg
+    matches!(&prim.prim_kind, PrimKind::KindExternal(spec)
+        if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)))
+}
+
+/// The kind of an external declared in a signature (typedecl.ml
+/// `transl_value_decl`): one other modules do not inline is a regular value.
+fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::types::decl::ValueKind {
+    use crate::types::decl::ValueKind;
+    if no_cross_module_inline(&prim) {
+        ValueKind::ValReg
+    } else {
+        ValueKind::ValPrim(std::sync::Arc::new(prim))
+    }
+}
+
+/// What typing a structure item gives: the item, its signature and the
+/// environment after it.
+type TypedStructureItem = (StructureItem, Vec<crate::types::decl::SignatureItem>, Env);
+
+/// The typed `external` item of a structure, exported (typemod.ml:1476).
+/// One with a relative path must not be inlined in other modules, so the
+/// module exports it as a value, through
+/// `include (struct external x: t = ... end: {let x: t})`. The include is made
+/// here from the typed declaration, so `t` is translated once.
+/// One test of the primitive's kind for any other external.
+fn export_external<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    typed: TypedStructureItem,
+) -> TypeModResult<TypedStructureItem> {
+    use crate::types::decl::{ModuleType, SignatureItem, ValueDescription, ValueKind};
+    let (item, signature, new_env) = typed;
+    let [SignatureItem::SigValue(id, external)] = signature.as_slice() else {
+        unreachable!("an external declares one value")
+    };
+    if !matches!(&external.val_kind, ValueKind::ValPrim(prim) if no_cross_module_inline(prim)) {
+        return Ok((item, signature, new_env));
+    }
+    let loc = item.str_loc;
+    let value = ValueDescription {
+        val_kind: ValueKind::ValReg,
+        ..external.clone()
+    };
+    let value_mty = ModuleType::MtySignature(std::sync::Arc::new(vec![SignatureItem::SigValue(
+        *id,
+        value.clone(),
+    )]));
+    // Rename the identifier, as an `include` does.
+    let exported_id = tctx.type_ctx.create_ident(id.name());
+    let structure_mty = ModuleType::MtySignature(std::sync::Arc::new(signature.clone()));
+    let structure = ModuleExpr {
+        mod_desc: ModuleExprDesc::Tmod_structure(Structure {
+            str_items: tctx.typed.push_structure_items(vec![item]),
+            str_type: signature,
+            str_final_env: EnvRef(0),
+        }),
+        mod_loc: loc,
+        mod_type: structure_mty.clone(),
+        mod_env: tctx.type_ctx.store_typed_env(env),
+        mod_attributes: Attributes::new(),
+    };
+    let module = wrap_checked_constraint(
+        tctx,
+        env,
+        structure,
+        &structure_mty,
+        &value_mty,
+        ConstraintNode {
+            mty: value_mty.clone(),
+            explicit: crate::types::typedtree::ModuleTypeConstraint::Tmodtype_implicit,
+            loc,
+            attributes: Attributes::new(),
+        },
+    )?;
+    let mut new_env = env.clone();
+    new_env.add_value(exported_id, value.clone());
+    let signature = vec![SignatureItem::SigValue(exported_id, value)];
+    let include = StructureItemDesc::Tstr_include(IncludeDeclaration {
+        incl_mod: tctx.typed.push_module_expr(module),
+        incl_type: signature.clone(),
+        incl_attributes: Attributes::new(),
+        incl_loc: loc,
+    });
+    Ok((
+        StructureItem {
+            str_desc: include,
+            str_loc: loc,
+            str_env: EnvRef(0),
+        },
+        signature,
+        new_env,
+    ))
+}
+
+/// The attributes of a value declaration in the order they are written: the
+/// scope of its warnings reads them so. Resolving an FFI external reverses
+/// those it keeps (ast_external_process.ml, `parse_external_attributes`).
+fn written_attributes(
+    vd: &crate::parser::ast::ValueDescription,
+) -> std::borrow::Cow<'_, Attributes> {
+    match &vd.pval_prim {
+        Some(crate::parser::ast::PrimitiveRepr::PrimFfi { .. }) if vd.pval_attributes.len() > 1 => {
+            std::borrow::Cow::Owned(vd.pval_attributes.iter().rev().cloned().collect())
         }
-        _ => ValueKind::ValPrim(std::sync::Arc::new(prim)),
+        _ => std::borrow::Cow::Borrowed(&vd.pval_attributes),
     }
 }
 
 /// What `Ast_external.resolve` checks when the type checker reaches an
 /// external: the primitive name `@inline` constants use is not available to
-/// externals, and a resolved FFI external's warnings are reported within its
-/// warning scope (typedecl.ml `transl_value_decl` is wrapped in
-/// `Builtin_attributes.warning_scope`).
+/// externals, and an FFI external's warnings and error are reported. The caller
+/// has opened the declaration's warning scope. One call per declaration; it
+/// allocates only for warnings and errors.
 fn check_resolved_external(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
     vd: &crate::parser::ast::ValueDescription,
 ) -> TypeModResult<()> {
+    use crate::binary_ast::ppx::PpxWarning;
     use crate::parser::ast::PrimitiveRepr;
+    let report = |tctx: &mut TypeCheckContext<'_>, warnings: Vec<PpxWarning>| {
+        for warning in warnings {
+            let index = tctx.warnings.len();
+            tctx.report_warning_at(index, warning.loc, warning.warning);
+        }
+    };
     match &vd.pval_prim {
         Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
-        Some(PrimitiveRepr::PrimFfi { .. }) => {
-            let warnings = crate::binary_ast::ppx::resolved_external_warnings(vd, arena);
-            if warnings.is_empty() {
-                return Ok(());
+        Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
+            let mut warnings = warnings.as_deref().cloned().unwrap_or_default();
+            let error =
+                crate::binary_ast::ppx::check_resolved_attributes(vd, arena, &mut warnings);
+            report(tctx, warnings);
+            match error {
+                Some(error) => Err(TypeModError::RefusedExternal { error: Box::new(error) }),
+                None => Ok(()),
             }
-            with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
-                for warning in warnings {
-                    let index = tctx.warnings.len();
-                    tctx.report_warning_at(index, warning.loc, warning.warning);
-                }
-                Ok::<(), TypeModError>(())
-            })
+        }
+        Some(PrimitiveRepr::PrimRefused { error, .. }) => {
+            let mut error = error.clone();
+            report(tctx, error.take_warnings());
+            Err(TypeModError::RefusedExternal { error })
         }
         _ => Ok(()),
     }
@@ -3490,6 +3596,11 @@ pub enum TypeModError {
         loc: LocIdx,
         /// The unification trace of the failed constraint.
         trace: Vec<(TypeExprRef, TypeExprRef)>,
+    },
+    /// An FFI external the resolver refuses (ast_external.ml `resolve`).
+    RefusedExternal {
+        /// What its attributes or type do not allow.
+        error: Box<crate::binary_ast::ppx::PpxError>,
     },
     /// An external names the primitive of `@inline` constants
     /// (ast_external.ml `resolve`).
@@ -16166,7 +16277,9 @@ pub fn transl_signature<'a>(
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;
         let desc = match &item.psig_desc {
-            PSigDesc::Psig_value(vd) => {
+            // typedecl.ml:2005-2007: the whole declaration is typed in the
+            // warning scope of its attributes.
+            PSigDesc::Psig_value(vd) => with_warning_scope(tctx, arena, &written_attributes(vd), true, |tctx| {
                 let name_str = arena.get_string(vd.pval_name.txt).to_string();
                 check_resolved_external(tctx, arena, vd)?;
                 // Use transl_type_scheme pattern: begin_def/end_def/generalize
@@ -16203,23 +16316,18 @@ pub fn transl_signature<'a>(
                 // typedecl.ml:1918-1919: `Env.enter_value ~check:(fun s ->
                 // Unused_value_declaration s)`.
                 // `Types.val_loc` is the signature item loc passed by
-                // typemod.ml:755-757 (typedecl.ml:1883-1889). The check is
-                // made in the value's warning scope (typedecl.ml:2005-2007),
-                // so `@warning("-32")` on the value turns it off.
-                with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
-                    tctx.add_value_usage_check(
-                        &name_str,
-                        arena.to_location(item.psig_loc),
-                        item.psig_loc,
-                        Warning::UnusedValueDeclaration {
-                            name: name_str.clone(),
-                        },
-                    );
-                    Ok::<(), TypeModError>(())
-                })?;
+                // typemod.ml:755-757 (typedecl.ml:1883-1889).
+                tctx.add_value_usage_check(
+                    &name_str,
+                    arena.to_location(item.psig_loc),
+                    item.psig_loc,
+                    Warning::UnusedValueDeclaration {
+                        name: name_str.clone(),
+                    },
+                );
                 let val_prim = vd.pval_prim.clone();
                 let val_desc = tctx.typed.push_core_type(typed_ctype);
-                TSigDesc::Tsig_value(tctx.typed.push_value_description(
+                Ok::<_, TypeModError>(TSigDesc::Tsig_value(tctx.typed.push_value_description(
                     crate::types::typedtree::TypedValueDescription {
                         val_id: id,
                         val_name: Located {
@@ -16233,8 +16341,8 @@ pub fn transl_signature<'a>(
                         // typedecl.ml transl_value_decl: the attributes as written.
                         val_attributes: crate::ast_jsx_component::description_attributes(arena, vd),
                     },
-                ))
-            }
+                )))
+            })?,
             PSigDesc::Psig_type(inner) => {
                 let (ref rec_flag, ref decls) = **inner;
                 let typed_decls =
@@ -17638,8 +17746,9 @@ fn type_structure_item<'a>(
             ))
         }
 
-        ParsedStructureItemDesc::Pstr_primitive(vd) => {
-            // Primitive declaration: external f : t = "..."
+        // Primitive declaration: external f : t = "...", typed in the warning
+        // scope of its attributes (typedecl.ml:2005-2007).
+        ParsedStructureItemDesc::Pstr_primitive(vd) => with_warning_scope(tctx, arena, &written_attributes(vd), true, |tctx| {
             let name_str = arena.get_string(vd.pval_name.txt).to_string();
             check_resolved_external(tctx, arena, vd)?;
 
@@ -17747,7 +17856,8 @@ fn type_structure_item<'a>(
                 vec![sig_item],
                 new_env,
             ))
-        }
+        })
+        .and_then(|typed| export_external(tctx, env, typed)),
 
         ParsedStructureItemDesc::Pstr_type(inner) => {
             let (ref rec_flag, ref decls) = **inner;
