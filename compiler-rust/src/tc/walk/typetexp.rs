@@ -1417,8 +1417,23 @@ impl Annot<'_> {
     /// step a generic node copied, 1 step a parameter, and the
     /// unifications; no allocation beyond the growth of the pools.
     fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Stop> {
-        let first = self.c.g.nodes.len();
         let mark = self.st.values.len();
+        self.copy_params(start, arity);
+        for at in 0..arity as usize {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let param = self.st.values[mark + at];
+            let arg = self.st.values[args as usize + at];
+            self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
+        }
+        Ok(())
+    }
+
+    /// The `arity` declared parameters from `start` of
+    /// [`AnnotState::params`], copied in one session and pushed on
+    /// [`AnnotState::values`]. 1 step a generic node copied.
+    fn copy_params(&mut self, start: u32, arity: u32) {
+        let first = self.c.g.nodes.len();
         self.c.g.copy_begin();
         for at in start..start + arity {
             let param = self.st.params[at as usize];
@@ -1433,14 +1448,15 @@ impl Annot<'_> {
             self.c.link_memorized(first, NONE, cells);
             self.c.extras.copying = false;
         }
-        for at in 0..arity as usize {
-            #[cfg(test)]
-            super::super::steps::tick();
-            let param = self.st.values[mark + at];
-            let arg = self.st.values[args as usize + at];
-            self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
-        }
-        Ok(())
+    }
+
+    /// An instance of the declared parameters of a type without
+    /// `expand::PLAIN_PARAMS`, on [`AnnotState::values`]; how many they are.
+    /// The cost of [`Annot::copy_params`]. (R5a-8)
+    pub fn instance_params(&mut self, type_index: u32) -> u32 {
+        let arity = u32::from(self.c.types.info(type_index).arity);
+        self.copy_params(self.st.params_of[type_index as usize], arity);
+        arity
     }
 
     /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:

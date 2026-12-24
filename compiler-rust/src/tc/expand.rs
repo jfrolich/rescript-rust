@@ -90,6 +90,14 @@ pub const PLAIN_PARAMS: u8 = 2;
 /// predefined types; R5a-7, whose fixpoint reads it, writes it for a
 /// declaration of the unit.
 pub const IMMEDIATE_TYPE: u8 = 4;
+/// [`TypeInfo::reserved`]: the expansion of the type takes what it needs of
+/// the arguments by the type's [`Projected`] rows and unifies nothing
+/// ([`Checker::project`]). On an abbreviation without [`PLAIN_PARAMS`], once
+/// every use of it is known to be an instance of its declaration: an
+/// annotation makes its uses so (`Annot::unify_params`), and step 18 has
+/// checked those of its own group. Written by `Decls::install_projections`.
+/// (R5a-8)
+pub const PROJECTS: u8 = 8;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -111,7 +119,7 @@ pub struct TypeInfo {
     pub arity: u16,
     pub flags: u8,
     /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`], bit 2
-    /// [`IMMEDIATE_TYPE`]; the other bits are zero. The name is the
+    /// [`IMMEDIATE_TYPE`], bit 3 [`PROJECTS`]; the other bits are zero. The name is the
     /// one the field had while it held nothing: rows are built by it
     /// outside this module (benches/tc_kernel.rs).
     pub reserved: u8,
@@ -128,6 +136,38 @@ pub struct Manifest {
     pub params: u32,
     /// The body, as a template reference (bit 30: relative to the instance).
     pub body: Ty,
+}
+
+/// One step from the arguments of a use to what the body of its abbreviation
+/// holds of them: an argument, or a child of what an earlier row of the same
+/// type found, expanded. 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Projected {
+    /// The row it is a child of, counted from the type's first, or `NONE`
+    /// for an argument.
+    pub parent: u32,
+    /// The position of the argument or the child.
+    pub at: u32,
+    /// The node of the structure the children of this one are taken from
+    /// (`Graph::template_nodes`), or `NONE` when no row asks for one.
+    pub shape: u32,
+    /// The node of the body it stands for, counted from the first of the
+    /// template, or `NONE`.
+    pub node: u32,
+}
+
+/// An expansion under way in [`Checker::project`]: the next of its rows, and
+/// where what they found starts in [`Checker::projected`]. 16 bytes.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Projection {
+    /// The use, a constructor node.
+    ty: Ty,
+    /// The first node of the instance of its manifest.
+    base: u32,
+    row: u32,
+    found: u32,
 }
 
 /// `type_newtype_level` of a locally abstract type (compiler/ml/ctype.ml:562-569).
@@ -177,6 +217,10 @@ pub struct TypeTable {
     /// instance, but a node of the unit. Read by the occurrence test
     /// (`Checker::reaches`). (R5a-3)
     pub open_group: bool,
+    /// The rows of the types with [`PROJECTS`], and by type index the first
+    /// of a type's and how many; a type beyond the end has none. (R5a-8)
+    pub projected: Vec<Projected>,
+    pub projected_of: Vec<[u32; 2]>,
 }
 
 impl TypeTable {
@@ -444,6 +488,8 @@ impl TypeTable {
             injective_bits,
             constrained_bits,
             open_group,
+            projected,
+            projected_of,
         } = self;
         rows.truncate(prefix.rows as usize);
         manifests.truncate(prefix.manifests as usize);
@@ -453,6 +499,9 @@ impl TypeTable {
         occurs.truncate(prefix.occurs as usize);
         *scoped = 0;
         *open_group = false;
+        // No predefined type has a parameter that is no variable.
+        projected.clear();
+        projected_of.clear();
         injective_bits.truncate(prefix.injective_bits as usize);
         constrained_bits.truncate(prefix.constrained_bits as usize);
     }
@@ -1247,7 +1296,9 @@ impl Checker {
     /// variable is linked to its argument and the argument lowered to the
     /// node's level (`unify1_var`, ctype.ml:2216): O(arity) and one compare
     /// each. A parameter that is not a fresh variable (a constrained
-    /// declaration) is unified with [`Checker::unify`]; in every mode but
+    /// declaration) is unified with [`Checker::unify`], or for a type with
+    /// [`PROJECTS`] all of them are read by [`Checker::project`], which gives
+    /// a parameter linked before it the same argument; in every mode but
     /// `Unif` that runs under a speculation opened at that parameter, and a
     /// clash restores it: `Safe` then does not expand (`try_expand_safe`,
     /// ctype.ml:1251) and `Opt` returns the clash to [`Checker::expand_head`].
@@ -1459,6 +1510,12 @@ impl Checker {
             let argument = self.g.repr(self.g.lists[(node.b + 1 + index) as usize]);
             let fresh = param.0 >= base && self.g.nodes[param.0 as usize].tag() == VAR;
             if fresh {
+                // The occurrence test of `unify_var` (ctype.ml:2757) finds
+                // nothing in a new variable; but in an open group it expands
+                // a type that holds itself, which binds what that needs.
+                if self.types.open_group {
+                    self.occur(param, argument)?;
+                }
                 self.g.link(param, argument);
                 if self.g.nodes[argument.0 as usize].level > node.level {
                     result = self.lower(argument, node.level);
@@ -1466,6 +1523,12 @@ impl Checker {
             } else {
                 if mode != ExpandMode::Unif && speculation.is_none() {
                     speculation = Some((self.g.speculate(), self.trace.len()));
+                }
+                // While a group is open an argument can hold the variable
+                // of a stub, which this binds (typedecl.ml:1588-1593).
+                if info.reserved & PROJECTS != 0 && !self.types.open_group {
+                    result = self.project(ty, base);
+                    break;
                 }
                 result = self.unify(param, argument);
             }
@@ -1488,6 +1551,173 @@ impl Checker {
             (Err(Clash), None) => return Err(Clash),
         }
         Ok(self.g.repr(body))
+    }
+
+    /// The parameters of the instance at `base` of the manifest of `ty`, a use
+    /// of a type with [`PROJECTS`]: each node of the body that stands for a
+    /// part of an argument is linked to that part, lowered to the level of
+    /// `ty`, by the type's rows ([`Projected`]). The part is the type as
+    /// written, not expanded, that the first parameter with it has: what
+    /// `subst` leaves there (compiler/ml/ctype.ml:1129-1130), since
+    /// `unify_var` links a variable to its argument and unifies what comes
+    /// later with that.
+    ///
+    /// An argument that has to be expanded for a row, and is itself a use of
+    /// such a type, waits on a stack of its own: uses nested n deep need no
+    /// machine stack. No row of a declaration that is accepted needs the
+    /// expansion it belongs to (CHECKER_REWRITE 10.19), so it ends.
+    ///
+    /// A use whose argument has another structure is no instance: its
+    /// arguments are unified as `subst` does it, which binds a variable or is
+    /// a clash. That is a use written in a constraint (`type rec t<'a> = 'b
+    /// constraint 'a = (t<'c>, 'b)`), which nothing checks. 1 step a row, the expansions its arguments need, and one
+    /// [`Checker::lower`] a node linked. (R5a-8)
+    fn project(&mut self, ty: Ty, base: u32) -> Result<(), Clash> {
+        let (under, found) = (self.projections.len(), self.projected.len());
+        let level = self.g.level;
+        let row = self.types.projected_of[self.g.nodes[ty.0 as usize].a as usize][0];
+        self.projections.push(Projection {
+            ty,
+            base,
+            row,
+            found: found as u32,
+        });
+        let result = self.project_rows(under);
+        self.g.level = level;
+        self.projections.truncate(under);
+        self.projected.truncate(found);
+        result
+    }
+
+    /// The loop of [`Checker::project`], which states its cost: until the
+    /// expansions above `under` are done.
+    fn project_rows(&mut self, under: usize) -> Result<(), Clash> {
+        while let Some(&projection) = self.projections.last() {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.projections.len() == under {
+                break;
+            }
+            let Projection {
+                ty,
+                base,
+                row: at,
+                found,
+            } = projection;
+            let node = self.g.nodes[ty.0 as usize];
+            let [first, len] = self.types.projected_of[node.a as usize];
+            if at == first + len {
+                self.projections.pop();
+                self.projected.truncate(found as usize);
+                continue;
+            }
+            let row = self.types.projected[at as usize];
+            let value = if row.parent == NONE {
+                self.g.lists[(node.b + 1 + row.at) as usize]
+            } else {
+                // A child of what an earlier row found: that expanded first.
+                let from = (found + row.parent) as usize;
+                let head = self.g.repr(self.projected[from]);
+                self.projected[from] = head;
+                let source = self.g.nodes[head.0 as usize];
+                let info = match source.tag() {
+                    CONSTR => self.types.info(source.a),
+                    _ => ABSTRACT,
+                };
+                if info.flags & ABBREV != 0 && info.reserved & PROJECTS != 0 {
+                    let mut known = self.find_expansion(head, false);
+                    if known.0 == NONE && info.flags & INHERITS != 0 {
+                        known = self.inherited_expansion(source, false);
+                    }
+                    if known.0 == NONE {
+                        self.begin_projection(head, source, info, from);
+                        continue;
+                    }
+                }
+                let next = self.expand_once(head, ExpandMode::Unif)?;
+                if next.0 != NONE && self.g.repr(next) != head {
+                    self.projected[from] = next;
+                    continue;
+                }
+                let shape = self.types.projected[(first + row.parent) as usize].shape;
+                let shape = self.g.template_nodes[shape as usize];
+                let same = |left: Node, right: Node| {
+                    let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
+                    kind(left) == kind(right) && (left.tag() != CONSTR || left.a == right.a)
+                };
+                if !same(source, shape) {
+                    self.unify_arguments(node, base)?;
+                    self.projections.pop();
+                    self.projected.truncate(found as usize);
+                    continue;
+                }
+                self.child(source, row.at).ok_or(Clash)?
+            };
+            self.projections.last_mut().expect("under way").row += 1;
+            let value = self.g.repr(value);
+            self.projected.push(value);
+            if row.node == NONE {
+                continue;
+            }
+            let param = Ty(base + row.node);
+            self.g.link(param, value);
+            if self.g.nodes[value.0 as usize].level > node.level {
+                self.lower(value, node.level)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The parameters of the instance at `base` of the manifest of a
+    /// constructor `node`, each unified with its argument
+    /// (compiler/ml/ctype.ml:1130). 1 step a parameter and the unifications.
+    #[cold]
+    fn unify_arguments(&mut self, node: Node, base: u32) -> Result<(), Clash> {
+        let manifest = self.types.manifests[self.types.info(node.a).manifest as usize];
+        for index in 0..node.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = self.types.roots[(manifest.params + index) as usize];
+            let param = Ty(base + (root.0 & !RELATIVE));
+            let argument = self.g.lists[(node.b + 1 + index) as usize];
+            self.unify(param, argument)?;
+        }
+        Ok(())
+    }
+
+    /// The expansion of `ty`, whose use of a type with [`PROJECTS`] was not
+    /// expanded yet, is under way above the others, and [`Checker::projected`]
+    /// has its body at `from`. The first half of [`Checker::subst`]: the memo
+    /// written, one instance of the manifest. O(template).
+    fn begin_projection(&mut self, ty: Ty, node: Node, info: TypeInfo, from: usize) {
+        let manifest = self.types.manifests[info.manifest as usize];
+        let base = self.g.nodes.len() as u32;
+        let body = if manifest.body.0 & RELATIVE != 0 {
+            Ty(base + (manifest.body.0 & !RELATIVE))
+        } else {
+            manifest.body
+        };
+        self.memorize(ty, body, false);
+        let chain = if info.flags & INHERITS != 0 && node.arity() != 0 {
+            self.chain_entry(node.b, ty, node.a)
+        } else {
+            NONE
+        };
+        let level = std::mem::replace(&mut self.g.level, node.level);
+        let first = self.g.nodes.len();
+        self.g.instance(manifest.template);
+        let cells = info.flags & OPEN_ROW != 0;
+        if self.memo.live != 0 || chain != NONE || cells {
+            self.link_memorized(first, chain, cells);
+        }
+        self.g.level = level;
+        self.projected[from] = body;
+        self.projections.push(Projection {
+            ty,
+            base,
+            row: self.types.projected_of[node.a as usize][0],
+            found: self.projected.len() as u32,
+        });
     }
 
     /// The head of `ty` after every expansion `mode` allows: a loop of

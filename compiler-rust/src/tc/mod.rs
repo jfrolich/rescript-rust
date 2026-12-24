@@ -25,7 +25,6 @@ pub(crate) enum Declined {
     RecordSpread,
     VariantSpread,
     Reexport,
-    Constraint,
     PrivateType,
     ObjectType,
     PolyVariantType,
@@ -120,6 +119,7 @@ pub mod scope;
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
+pub(crate) mod decl_constraints;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -162,3 +162,5 @@ mod r5a2b_tests;
 mod corpus_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a6_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a8_tests;

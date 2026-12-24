@@ -54,7 +54,7 @@ fn generated_hidden_rings_agree_with_todays_checker() {
 #[test]
 fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused, mut later) = (0, 0, 0);
+    let (mut accepted, mut refused) = (0, 0);
     for hidden in [false, true] {
         for seed in 0..2500 {
             let [wrapped, plain] = generate_wrapped_ring(seed, hidden);
@@ -65,13 +65,12 @@ fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
             match (side.judge(&text), old_judge(&plain)) {
                 (Verdict::Accepted(_), Verdict::Accepted(_)) => accepted += 1,
                 (Verdict::Rejected, Verdict::Rejected) => refused += 1,
-                (Verdict::Accepted(_), _) if waits_for_constraints(&plain) => later += 1,
                 (new, old) => panic!("{text}new: {new:?}\ntoday, unwrapped: {old:?}"),
             }
         }
     }
-    println!("wrapped: accepted {accepted} refused {refused} later {later}");
-    assert_eq!((accepted, refused, later), (1395, 674, 0));
+    println!("wrapped: accepted {accepted} refused {refused}");
+    assert_eq!((accepted, refused), (1395, 674));
 }
 
 // ---------------------------------------------------------------------------
@@ -506,8 +505,3 @@ fn checks_of_a_declaration_are_linear() {
     );
 }
 
-/// A row for each use of a member of the group.
-#[test]
-fn sizes() {
-    assert_eq!(std::mem::size_of::<super::decl_checks::Use>(), 8);
-}

@@ -331,6 +331,10 @@ pub struct Checker {
     pub depth: u32,
     /// The explicit stack of [`Checker::unify`].
     pub frames: Vec<Frame>,
+    /// The expansions under way in `Checker::project`, and what their rows
+    /// found. Empty outside it. (R5a-8)
+    pub projections: Vec<super::expand::Projection>,
+    pub projected: Vec<Ty>,
     /// Descriptors to restore on failure, `Mode::Explain` only.
     pub saved: Vec<Node>,
     /// The failing pairs, outermost first, `Mode::Explain` only
@@ -495,6 +499,8 @@ impl Checker {
             unexplained_failure: false,
             depth: 0,
             frames: Vec::new(),
+            projections: Vec::new(),
+            projected: Vec::new(),
             saved: Vec::new(),
             trace: Vec::new(),
             marks: Vec::new(),
@@ -578,6 +584,8 @@ impl Checker {
             unexplained_failure,
             depth,
             frames,
+            projections,
+            projected,
             saved,
             trace,
             marks: _,
@@ -624,6 +632,8 @@ impl Checker {
         *unexplained_failure = false;
         *depth = 0;
         frames.clear();
+        projections.clear();
+        projected.clear();
         saved.clear();
         trace.clear();
         pairs.keys.clear();
@@ -2882,7 +2892,7 @@ impl Checker {
     /// that are not optional (compiler/ml/ctype.ml:2338-2342). A label is
     /// an interned name with the low bit set when optional, or `NONE`.
     #[inline]
-    fn labels_match(&self, left: u32, right: u32) -> bool {
+    pub(super) fn labels_match(&self, left: u32, right: u32) -> bool {
         let optional = |label: u32| label != NONE && label & 1 != 0;
         left == right || (self.umode == UnifyMode::Pattern && !optional(left) && !optional(right))
     }

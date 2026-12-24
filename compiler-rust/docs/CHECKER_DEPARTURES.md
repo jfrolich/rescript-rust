@@ -29866,3 +29866,24 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
   100,000 a build overflows its stack after 1.3 s, before it unifies, with or without the
   bound, and neither compiler finishes in 1,200 s on a single file. Unit
   test `two_types_three_thousand_constructors_deep_unify`.
+
+## G — found by the generated declarations of the new checker
+
+### A constraint that is an abbreviation
+
+Today's checker accepts a wrong program. Remove this section, the test
+`r5a8_tests::todays_checker_accepts_a_constraint_that_is_an_abbreviation` and
+`Tally::excluded` of the declaration oracle when it is fixed.
+
+```rescript
+type rec t1 = {x: t2<int>}
+and t2<'p0> = array<'p0> constraint 'p0 = t0
+and t0 = bool
+```
+
+OCaml: "Constraints are not satisfied in this type. Type t2<int> should be an
+instance of t2<t0>", at `t2<int>` (`check_constraints_rec`,
+compiler/ml/typedecl.ml:819). Today's checker accepts it, also when `t0` is
+declared before the group, and when an alias makes the constraint
+(`('p1, (t0 as 'p0))`). With `constraint 'p0 = bool` it refuses it. The new
+checker answers as OCaml does.

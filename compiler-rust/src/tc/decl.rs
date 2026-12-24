@@ -15,6 +15,7 @@
 use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
+use super::decl_constraints::Constraints;
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -353,6 +354,36 @@ pub struct Decls {
     /// What the checks of a generalized group know and use
     /// (`decl_checks`). (R5a-6)
     pub checks: Checks,
+    /// The two sides of each constraint of the declaration being
+    /// translated, and its location. (R5a-8)
+    pub written: Vec<(Ty, Ty, u32)>,
+    /// Scratch of step 18 (`decl_constraints`). (R5a-8)
+    pub constraints: Constraints,
+    /// Written with the `Stop::Error` of a constraint. (R5a-8)
+    pub error: Option<DeclError>,
+}
+
+/// Which error of a group [`DeclError`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeclErrorKind {
+    /// `Inconsistent_constraint` (compiler/ml/typedecl.ml:757-763): the two
+    /// sides of a constraint, at the constraint.
+    InconsistentConstraint,
+    /// `Constraint_failed` (819): a use whose arguments are no instance of
+    /// its declaration, and an instance of the declaration, at the type of
+    /// the member the use is in.
+    ConstraintFailed,
+}
+
+/// What the reporter (R8c) is told of an error of a group: 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeclError {
+    pub kind: DeclErrorKind,
+    pub loc: u32,
+    pub left: Ty,
+    pub right: Ty,
 }
 
 impl Decls {
@@ -539,6 +570,9 @@ impl Decls {
             node_marks: _,
             next_mark: _,
             checks,
+            written,
+            constraints,
+            error,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -551,6 +585,21 @@ impl Decls {
         *group_binder = 0;
         warnings.clear();
         checks.reset();
+        written.clear();
+        constraints.reset();
+        *error = None;
+    }
+
+    /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
+    #[cold]
+    pub(super) fn refuse(&mut self, kind: DeclErrorKind, loc: u32, left: Ty, right: Ty) -> Stop {
+        self.error = Some(DeclError {
+            kind,
+            loc,
+            left,
+            right,
+        });
+        Stop::Error
     }
 
     /// `transl_type_decl env rec_flag sdecl_list` (compiler/ml/typedecl.ml:
@@ -604,7 +653,16 @@ impl Decls {
         }
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
-        self.check_recursion(annot.c, &annot.st.foreign)
+        self.check_recursion(annot.c, &annot.st.foreign)?;
+        self.check_constraints(annot, group)?;
+        if self.stopped_expansions() {
+            debug_assert!(false, "a use that is no instance passed step 18");
+            return Err(Stop::Error);
+        }
+        for type_index in self.group..self.group + self.group_len {
+            self.install_projection(annot.c, type_index);
+        }
+        Ok(())
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -751,6 +809,16 @@ impl Decls {
             let param = annot.transl_type_param(param)?;
             self.params.push(param);
         }
+        // Both sides of every constraint now, unified after the manifest
+        // (424-430, 755-763).
+        self.written.clear();
+        for &(left, right, loc) in &declaration.ptype_cstrs {
+            #[cfg(test)]
+            super::steps::tick();
+            let left = annot.transl_simple_type(left, false)?;
+            let right = annot.transl_simple_type(right, false)?;
+            self.written.push((left, right, loc.0));
+        }
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => self.labels(annot, type_index, labels)?,
             TypeKind::Ptype_variant(constructors) => {
@@ -760,6 +828,14 @@ impl Decls {
         }
         if let Some(root) = declaration.ptype_manifest {
             self.rows[type_index as usize].manifest = annot.transl_simple_type(root, true)?;
+        }
+        for at in 0..self.written.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let (left, right, loc) = self.written[at];
+            if annot.c.unify(left, right).is_err() {
+                return Err(self.refuse(DeclErrorKind::InconsistentConstraint, loc, left, right));
+            }
         }
         annot.c.g.end_def();
         let manifest = self.rows[type_index as usize].manifest;
@@ -1321,6 +1397,15 @@ fn stub_manifest(c: &mut Checker, arity: u16, body: Ty) -> u32 {
     c.types.manifests.len() as u32 - 1
 }
 
+/// The template of the tuple of `types`, all generic, as a new manifest row
+/// without parameters. The cost of [`capture_manifest`]. (R5a-8)
+pub(super) fn capture_types(c: &mut Checker, types: &[Ty]) -> u32 {
+    let b = c.g.lists.len() as u32;
+    c.g.lists.extend_from_slice(types);
+    let body = tuple_from(&mut c.g, b);
+    capture_manifest(c, &[], body, NONE)
+}
+
 /// The final manifest row of a declaration: the template of the tuple
 /// `(params.., body)`, all generic, captured once, with the references of
 /// the parameters and of the body in it. Written in row `slot` of
@@ -1467,9 +1552,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     if !abstract_kind && declaration.ptype_manifest.is_some() {
         return Err(Declined::Reexport);
     }
-    if !declaration.ptype_cstrs.is_empty() {
-        return Err(Declined::Constraint);
-    }
     if u16::try_from(declaration.ptype_params.len()).is_err() {
         return Err(Declined::NotBuilt);
     }
@@ -1532,6 +1614,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<DeclRow>(), 32);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
+        assert_eq!(std::mem::size_of::<DeclError>(), 16);
     }
 
     /// The variances of [`PREDEFINED`] are those of `types/variance.rs`.
