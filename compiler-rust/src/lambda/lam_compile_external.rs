@@ -1023,10 +1023,10 @@ impl LambdaCompiler {
                             }
                             props.push((PropertyName::lit(name.clone()), value));
                         }
-                        other => {
+                        _ => {
                             optional_assignments.push(PendingOptionalAssignment {
                                 name: name.clone(),
-                                arg: JE::new(other, &mut self.j),
+                                arg,
                                 arg_type: obj_param.obj_arg_type.clone(),
                                 for_sure_no_nested_option: *for_sure_no_nested_option,
                             });

@@ -7,7 +7,8 @@ use super::js_exp_make::{
     bool_literal, both_bigint_literals, both_bool_literals, both_float_literals, both_int_literals,
     both_string_literals, compare_bigint_literals, compare_bool_literals, compare_string_literals,
     comparison_to_binop, comparison_to_float_binop, comparison_to_runtime_member,
-    compile_int_equality, compile_nullish_strict_comparison, compile_raw_comparison, int_bnot,
+    compile_int_equality, compile_nullish_strict_comparison, compile_raw_comparison,
+    direct_projection_from_pure_literal, int_bnot,
     int_expr, int_literal, int32_add, int32_band, int32_bor, int32_bxor, int32_lsl, int32_lsr,
     int32_minus, int32_mul, int32_pow, is_nullish_literal, is_optional_block, is_type_object_expr,
     is_zero_int, js_expr_no_side_effects, js_seq, ocaml_typeof_expr, runtime_compare_call_args,
@@ -246,7 +247,15 @@ impl LambdaCompiler {
                 self.runtime_call_expr("Primitive_string", "getChar", compiled_args.into_vec())
             }
             Parrayrefu => match <[Expr; 2]>::try_from(compiled_args.as_slice()) {
-                Ok([array, index]) => JE::new(ExprKind::ArrayIndex(array, index), &mut self.j),
+                // js_exp_make.ml:530: an element of a pure literal is folded
+                // here, before the read's location is given to it.
+                Ok([array, index]) => direct_projection_from_pure_literal(
+                    &self.j,
+                    array,
+                    None,
+                    int_literal(&self.j, index),
+                )
+                .unwrap_or_else(|| JE::new(ExprKind::ArrayIndex(array, index), &mut self.j)),
                 _ => JE::undefined(false, &mut self.j),
             },
             Parrayrefs => {
