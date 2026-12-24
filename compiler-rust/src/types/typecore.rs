@@ -2517,6 +2517,13 @@ pub fn convert_constant(
     use crate::parser::ast::Constant as ParsedConstant;
 
     match cst {
+        ParsedConstant::Integer(i, Some('l')) if arena.integer_suffix_kept() => {
+            Err(TypeCoreError::UnknownLiteral {
+                loc,
+                literal: arena.get_string(*i).to_string(),
+                modifier: 'l',
+            })
+        }
         ParsedConstant::Integer(_, None | Some('l')) => {
             let digits = cst.integer_digits().expect("machine integer");
             // Pattern grouping and intervals must see Lambda's int32 value

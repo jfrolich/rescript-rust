@@ -595,6 +595,9 @@ pub struct ParseArena {
     /// Whether the builtin spice mapper stands in for a configured external
     /// spice derive (see `binary_ast::derive`).
     builtin_spice_disabled: bool,
+    /// The built-in PPX, which drops the `l` of an integer such as `1l`, does
+    /// not run on this tree (bs_builtin_ppx.ml:144).
+    integer_suffix_kept: bool,
     /// Why the derive seam plans no item of this tree, or `None` when it
     /// plans. Only a tree that is compiled in the same process is planned:
     /// one that is stored, printed or handed to another program holds syntax.
@@ -1104,6 +1107,7 @@ impl Default for ParseArena {
             value_constraint_varify_errors: HashMap::new(),
             ppx_deferred_error: None,
             builtin_spice_disabled: false,
+            integer_suffix_kept: false,
             derived_plans_off: Some(crate::binary_ast::derive::GeneralReason::Switch),
             experimental_let_unwrap: false,
             used_attributes: std::sync::Mutex::new(HashSet::new()),
@@ -3428,6 +3432,17 @@ impl ParseArena {
     /// Enable or disable the builtin spice mapper for this compilation.
     pub fn set_builtin_spice(&mut self, enabled: bool) {
         self.builtin_spice_disabled = !enabled;
+    }
+
+    /// The built-in PPX does not run: an integer keeps its `l` suffix, which
+    /// the type checker does not know.
+    pub fn keep_integer_suffix(&mut self) {
+        self.integer_suffix_kept = true;
+    }
+
+    /// Whether [`Self::keep_integer_suffix`] was called. O(1).
+    pub fn integer_suffix_kept(&self) -> bool {
+        self.integer_suffix_kept
     }
 
     /// Let the derive seam plan items (`None`), or keep every item on the

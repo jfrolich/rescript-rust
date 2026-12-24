@@ -10635,13 +10635,15 @@ fn try_rewrite_structure_item(
 /// structure and signature in the arena, however deep it is nested. Nothing
 /// else is rewritten, and an error waits on its declaration, so one the type
 /// checker never reaches is not reported. O(module nodes and their items).
-pub fn resolve_externals_structure(structure: &mut [StructureItem], arena: &mut ParseArena) {
+pub fn prepare_structure_without_ppx(structure: &mut [StructureItem], arena: &mut ParseArena) {
+    arena.keep_integer_suffix();
     resolve_nested_externals(arena);
     resolve_structure_items(structure, arena);
 }
 
-/// [`resolve_externals_structure`] for a signature.
-pub fn resolve_externals_signature(signature: &mut [SignatureItem], arena: &mut ParseArena) {
+/// [`prepare_structure_without_ppx`] for a signature.
+pub fn prepare_signature_without_ppx(signature: &mut [SignatureItem], arena: &mut ParseArena) {
+    arena.keep_integer_suffix();
     resolve_nested_externals(arena);
     resolve_signature_items(signature, arena);
 }

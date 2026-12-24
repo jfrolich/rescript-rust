@@ -14,6 +14,7 @@ tests/error_output_parity/compiler/cases/bs_iast_parse_error.resi	-w +A -bs-jsx 
 tests/error_output_parity/compiler/cases/no_builtin_raw_extension.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
 tests/error_output_parity/compiler/cases/no_builtin_normal_external.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
 tests/error_output_parity/compiler/cases/no_builtin_let_unwrap.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
+tests/error_output_parity/compiler/cases/no_builtin_integer_suffix.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
 tests/error_output_parity/compiler/cases/no_builtin_js_delimiter_success.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
 tests/error_output_parity/compiler/cases/no_builtin_refused_external_in_signature.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx
 tests/error_output_parity/compiler/cases/no_builtin_refused_external_in_module.res	-w +A -bs-jsx 4 -color never -bs-no-builtin-ppx

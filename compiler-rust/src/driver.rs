@@ -1140,7 +1140,7 @@ fn preprocess_signature_for_typecheck_with_source(
 
     if file_config.no_builtin_ppx(options) {
         let mut signature = signature;
-        ppx::resolve_externals_signature(&mut signature, arena);
+        ppx::prepare_signature_without_ppx(&mut signature, arena);
         Ok(signature)
     } else {
         arena.set_builtin_spice(options.builtin_spice());
@@ -6532,7 +6532,7 @@ pub fn run_implementation_frontend(
 
     let structure = if file_config.no_builtin_ppx(options) {
         let mut structure = structure;
-        ppx::resolve_externals_structure(&mut structure, parser.arena_mut());
+        ppx::prepare_structure_without_ppx(&mut structure, parser.arena_mut());
         structure
     } else {
         // OCaml `Ast_config.process_str` marks the leading `@@config` before
