@@ -2188,6 +2188,9 @@ impl LambdaCompiler {
                 None if first.compiled.finished == OutputFinished::True => Some(first.compiled),
                 None => None,
             }
+        } else if let Some(body) = a.empty_group_body(lam) {
+            // The one binding without a statement: what follows it decides.
+            self.compile_tail_value(a, targets, body)
         } else if is_call_of(a, targets, lam) {
             self.compile_expr(a, lam);
             None

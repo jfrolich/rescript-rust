@@ -39,6 +39,26 @@ let emptied = n => {
   first.v
 }
 
+// An empty group before a self call: the function is a loop.
+let rec loops = n =>
+  if n <= 0 {
+    n
+  } else {
+    let rec unused: node = {v: 5, next: () => unused.v}
+    loops(n - 1)
+  }
+let rec loopsUnderTest = n =>
+  if n <= 0 {
+    n
+  } else {
+    let rec unused: node = {v: 5, next: () => unused.v}
+    if n > 10 {
+      loopsUnderTest(n - 2)
+    } else {
+      eff(n)
+    }
+  }
+
 let nested = n => {
   let rec outer = x => {
     let rec inner: node = {v: x, next: () => inner.v + 1}

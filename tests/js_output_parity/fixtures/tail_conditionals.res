@@ -134,3 +134,17 @@ let emptyValue = name => {
   }
   (y, 1)
 }
+
+// Both cases end, so what follows the branch needs no `else`.
+exception Ended(string)
+let throwingCases = (n, name) => {
+  if n > 1 {
+    switch name(n) {
+    | "u" => throw(Ended("u"))
+    | _ => throw(Ended("other"))
+    }
+  } else {
+    log(2)
+  }
+  log(3)
+}

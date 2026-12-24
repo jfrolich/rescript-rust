@@ -1182,6 +1182,15 @@ impl LamArena {
         self.push(Node::LetRec { ids, values, body })
     }
 
+    /// The body of a `let rec` without members, which `deep_flatten` leaves
+    /// when all of them left the group. O(1).
+    pub fn empty_group_body(&self, lam: Lam) -> Option<Lam> {
+        match self.node(lam) {
+            Node::LetRec { values, body, .. } if self.list_len(values) == 0 => Some(body),
+            _ => None,
+        }
+    }
+
     /// The binder run and the values of a `let rec`. One step per binding.
     pub fn bindings(&mut self, bindings: &[(Ident, Lam)]) -> (IdentId, LamList) {
         let ids = self.add_idents_iter(bindings.iter().map(|(id, _)| *id));
