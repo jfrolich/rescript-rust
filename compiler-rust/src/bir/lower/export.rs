@@ -14,8 +14,7 @@
 //! or `tail`) and every read of it goes from there by reference
 //! (`State::with_row`); a removed row is given up by whoever holds it and
 //! released at once (decision 13). An expression the fold names is a
-//! position (`At`: the initialiser of a row, or the export value in
-//! hand). The uses of a moved variable are replaced by a walk of each
+//! position (`At`: the initialiser of a row). The uses of a moved variable are replaced by a walk of each
 //! later row that holds one (`JsStmt::substitute`, decision 6). An id is
 //! a key only: `row_of` is a table by id, filled from the ids of the
 //! rows' statements and climbed with `Js::owner` from a site, and the
@@ -85,33 +84,17 @@ enum Kind {
 }
 
 /// Where an expression the fold names is: the initialiser of a row (the
-/// value of its statement, `JsStmt::value_of`, read at the row's place), or
-/// the export value being coerced, which the caller holds (`At::VALUE`).
-/// A position, not a node: it is read through `State::with_row` or the
-/// caller's handle. 4 bytes.
+/// value of its statement, `JsStmt::value_of`, read at the row's place). A
+/// position, not a node: it is read through `State::with_row`. 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct At(u32);
-impl At {
-    /// The export value in hand.
-    const VALUE: At = At(u32::MAX);
-    /// The initialiser of `row`. O(1).
-    fn row(row: u32) -> At {
-        debug_assert!(row != u32::MAX);
-        At(row)
-    }
-    /// The row whose initialiser this is; `None` for the export value.
-    /// O(1).
-    fn of_row(self) -> Option<u32> {
-        (self != At::VALUE).then_some(self.0)
-    }
-}
 
 /// What a declaration row binds its variable to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binds {
     /// `let x;`.
     Nothing,
-    /// `let x = value`: the initialiser is `At::row` of the row.
+    /// `let x = value`: the initialiser is `At` the row.
     Value,
     /// A rest of a record (`SRest`): no initialiser the fold reads.
     Rest,
@@ -300,9 +283,6 @@ pub(crate) enum Arm {
     DeclaredExport,
     DeclaredTarget,
     Undefined,
-    MovedReused,
-    KeptReused,
-    Reused,
     Inserted,
     Rebound,
 }
@@ -313,7 +293,6 @@ pub(crate) enum Arm {
 pub(crate) enum Resolved {
     KeptFunction,
     SelfAlias,
-    ReusableDeclared,
     /// The alias chain; true when it left the selected variable.
     Chain(bool),
 }
@@ -680,8 +659,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Classify an expression as an initialiser. Cost: O(1), the kind and
     /// the variable of a reference, read where the expression is
     /// (`kind_and_var`).
-    fn classify(&self, at: At, value: Option<&B::E>) -> Init {
-        match self.kind_and_var(at, value) {
+    fn classify(&self, at: At) -> Init {
+        match self.kind_and_var(at) {
             (row::Kind::Var, var) => Init::Var(self.origin(var.expect("a reference")), at),
             (row::Kind::Qualified, _) => Init::Qualified(at),
             (row::Kind::Fun, _) => Init::Fun,
@@ -691,45 +670,30 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// The kind of the expression at `at`, and its variable when it is a
-    /// reference: read in the row's statement (`with_row`, `value_of`) or
-    /// in the export value `value`. Cost: O(1), plus one block per level
-    /// for a nested row. Panics on `At::VALUE` without the value.
-    fn kind_and_var(&self, at: At, value: Option<&B::E>) -> (row::Kind, Option<VarId>) {
-        match at.of_row() {
-            Some(row) => self.with_row(row, |s| {
-                self.read_kind_and_var(self.js.value_of(&self.arena, s).expect("an initialiser"))
-            }),
-            None => self.read_kind_and_var(B::of(value.expect("the export value in hand"))),
-        }
-    }
-
-    /// `kind_and_var` of a reference in hand. O(1): the kind, and the
-    /// variable of a reference only.
-    fn read_kind_and_var(&self, r: B::Ref<'_>) -> (row::Kind, Option<VarId>) {
-        let kind = self.js.kind(&self.arena, r);
-        (kind, if kind == row::Kind::Var { self.js.var_of(&self.arena, r) } else { None })
+    /// reference: read in the row's statement (`with_row`, `value_of`).
+    /// Cost: O(1), plus one block per level for a nested row.
+    fn kind_and_var(&self, at: At) -> (row::Kind, Option<VarId>) {
+        self.with_row(at.0, |s| {
+            let value = self.js.value_of(&self.arena, s).expect("an initialiser");
+            let kind = self.js.kind(&self.arena, value);
+            (kind, if kind == row::Kind::Var { self.js.var_of(&self.arena, value) } else { None })
+        })
     }
 
     /// The variable of the expression at `at` when it is a reference, read
     /// where it is. Cost: as `kind_and_var`.
-    fn var_at(&self, at: At, value: Option<&B::E>) -> Option<VarId> {
-        match at.of_row() {
-            Some(row) => self.with_row(row, |s| {
-                self.js.var_of(&self.arena, self.js.value_of(&self.arena, s).expect("an initialiser"))
-            }),
-            None => self.js.var_of(&self.arena, B::of(value.expect("the export value in hand"))),
-        }
+    fn var_at(&self, at: At) -> Option<VarId> {
+        self.with_row(at.0, |s| {
+            self.js.var_of(&self.arena, self.js.value_of(&self.arena, s).expect("an initialiser"))
+        })
     }
 
     /// The module and member of the expression at `at` when it is a module
     /// reference, read where it is. Cost: as `kind_and_var`.
-    fn qualified_at(&self, at: At, value: Option<&B::E>) -> Option<(crate::bir::ImportId, Option<crate::bir::StrId>)> {
-        match at.of_row() {
-            Some(row) => self.with_row(row, |s| {
-                self.js.qualified_of(&self.arena, self.js.value_of(&self.arena, s).expect("an initialiser"))
-            }),
-            None => self.js.qualified_of(&self.arena, B::of(value.expect("the export value in hand"))),
-        }
+    fn qualified_at(&self, at: At) -> Option<(crate::bir::ImportId, Option<crate::bir::StrId>)> {
+        self.with_row(at.0, |s| {
+            self.js.qualified_of(&self.arena, self.js.value_of(&self.arena, s).expect("an initialiser"))
+        })
     }
 
     /// The initialiser of a declaration row. Cost: O(1), two reads of the
@@ -738,8 +702,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn initialiser(&self, row: u32) -> Init {
         match self.declared_by(row) {
             (_, Binds::Nothing, _) => Init::Absent,
-            (_, Binds::Rest, _) => Init::Other(At::row(row)),
-            (_, Binds::Value, _) => self.classify(At::row(row), None),
+            (_, Binds::Rest, _) => Init::Other(At(row)),
+            (_, Binds::Value, _) => self.classify(At(row)),
         }
     }
 
@@ -821,9 +785,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// S:282 resolve_tail_move_replacement_expression. `start` is the
-    /// expression the walk starts from: an existing expression (a row's
-    /// initialiser, or the export value `value`), or a reference to a
-    /// variable the legacy code builds for the walk. One step per
+    /// expression the walk starts from: a row's initialiser, or a reference to
+    /// a variable the legacy code builds for the walk. One step per
     /// declaration on the same-name alias chain.
     fn replacement(
         &mut self,
@@ -831,14 +794,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         rebound: VarId,
         prefer_materialized_root: bool,
         flat: bool,
-        value: Option<&B::E>,
     ) -> Replacement {
         let unresolved = match start {
             Ok(at) => Replacement::Node(at),
             Err(var) => Replacement::Var(var),
         };
         let mut current = match start {
-            Ok(at) => match self.var_at(at, value) {
+            Ok(at) => match self.var_at(at) {
                 Some(var) => self.origin(var),
                 None => return unresolved,
             },
@@ -887,35 +849,22 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// The module member a replacement reads, if it is one. Cost: O(1), one
     /// read.
-    fn member_of(&self, replacement: Replacement, value: Option<&B::E>) -> Option<(crate::bir::ImportId, Option<crate::bir::StrId>)> {
+    fn member_of(&self, replacement: Replacement) -> Option<(crate::bir::ImportId, Option<crate::bir::StrId>)> {
         let (Replacement::Node(at) | Replacement::Member(at)) = replacement else {
             return None;
         };
-        self.qualified_at(at, value)
+        self.qualified_at(at)
     }
 
     /// S:428 ml_module_field_tail_move_replacement and S:414 its same-name
     /// form. Cost: O(1), two reads where the replacement is (`member_of`).
-    fn is_ml_member(&self, replacement: Replacement, name: Option<Name>, value: Option<&B::E>) -> bool {
-        self.member_of(replacement, value).is_some_and(|(module, member)| {
+    fn is_ml_member(&self, replacement: Replacement, name: Option<Name>) -> bool {
+        self.member_of(replacement).is_some_and(|(module, member)| {
             self.arena.pools.j_modules[module.index()].kind == crate::js_ir::op::Kind::Ml
                 && name.is_none_or(|name| {
                     member.is_some_and(|member| self.arena.text(member) == name.as_str())
                 })
         })
-    }
-
-    /// The kind of a replacement as an initialiser (S:256 on the replacement).
-    /// Cost: that of `chain_kind` for a variable, O(1) otherwise.
-    fn replacement_kind(&mut self, replacement: Replacement, flat: bool, value: Option<&B::E>) -> Kind {
-        match replacement {
-            Replacement::Var(var) => self.chain_kind(var, flat).unwrap_or(Kind::Other),
-            Replacement::Member(_) => Kind::Qualified,
-            Replacement::Node(at) => {
-                let init = self.classify(at, value);
-                self.initialiser_kind(init, flat)
-            }
-        }
     }
 
     /// O:112 collect_declared_idents, for one variable: a declaration at the
@@ -1153,7 +1102,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// leaf, each with the cold data of the original. One step per node;
     /// no allocation once the implementation's work stack has the chain's
     /// depth.
-    fn copy_replacement(&mut self, replacement: Replacement, value: Option<&B::E>) -> B::E {
+    fn copy_replacement(&mut self, replacement: Replacement) -> B::E {
         match replacement {
             Replacement::Var(var) => {
                 let copy = self.js.var(&mut self.arena, var);
@@ -1161,19 +1110,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 copy
             }
             Replacement::Member(at) => {
-                let row = at.of_row().expect("a member is a row's initialiser");
-                let mut copy = self.copy_row_value(row, false);
+                let mut copy = self.copy_row_value(at.0, false);
                 self.js.assume_strict(&mut self.arena, &mut copy);
                 copy
             }
-            Replacement::Node(at) => match at.of_row() {
-                Some(row) => self.copy_row_value(row, true),
-                None => {
-                    let row_of = &mut self.coercion.row_of;
-                    let value = B::of(value.expect("the export value in hand"));
-                    self.js.copy_members(&mut self.arena, value, |id| Self::forget(row_of, id))
-                }
-            },
+            Replacement::Node(at) => self.copy_row_value(at.0, true),
         }
     }
 
@@ -1212,8 +1153,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// statement up to its last reference: decision 6), and one copy per
     /// reference; no site is read again. The block is flattened from here
     /// on.
-    fn substitute_after(&mut self, index: u32, var: VarId, replacement: Replacement, value: &B::E) -> B::E {
-        let first = self.copy_replacement(replacement, Some(value));
+    fn substitute_after(&mut self, index: u32, var: VarId, replacement: Replacement) -> B::E {
+        let first = self.copy_replacement(replacement);
         let mut later = std::mem::take(&mut self.coercion.later);
         let mut row_of = std::mem::take(&mut self.coercion.row_of);
         for row in later.drain(..) {
@@ -1405,16 +1346,16 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => false,
         };
-        let replacement = self.replacement(Ok(At::row(index)), target, prefer_materialized_root, true, Some(value));
+        let replacement = self.replacement(Ok(At(index)), target, prefer_materialized_root, true);
         let qualified = kind == Kind::Qualified;
-        let qualified_safe = self.is_ml_member(replacement, Some(self.arena.vars.name(target)), Some(value))
+        let qualified_safe = self.is_ml_member(replacement, Some(self.arena.vars.name(target)))
             || !uses.has(Mentions::LATER_UNSAFE);
         let recursive = self.is_recursive_function(replacement);
         let blocked = uses.has(Mentions::LATER_FUNCTION)
             || (qualified && self.coercion.last_function > index + 1)
             || replacement == Replacement::Var(target)
             || matches!(replacement, Replacement::Node(at)
-                if self.var_at(at, Some(value)).is_some_and(|var| self.origin(var) == target))
+                if self.var_at(at).is_some_and(|var| self.origin(var) == target))
             || uses.has(Mentions::PRIOR)
             || (qualified && !qualified_safe)
             || later_initialiser
@@ -1422,133 +1363,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if blocked {
             return None;
         }
-        Some((self.substitute_after(index, target, replacement, value), property))
-    }
-
-    /// S:582 direct_reused_same_name_export_alias_binding: the first
-    /// declaration carrying the export's name whose initialiser is the
-    /// export's value. One step per declaration of that name.
-    fn reused_binding(&mut self, export: u32, value: &B::E) -> Option<u32> {
-        let mut at = self.coercion.name_head[export as usize];
-        while at != 0 {
-            self.coercion.steps += 1;
-            let row = at - 1;
-            at = self.coercion.name_next[row as usize];
-            if !self.visible(row, true) {
-                continue;
-            }
-            if self.declared_by(row).1 != Binds::Nothing && self.same_reusable_value(row, At::VALUE, Some(value)) {
-                return Some(row);
-            }
-        }
-        None
-    }
-
-    /// O:308 same_reusable_export_value, of the initialiser of `left` and
-    /// the expression at `right` (another row's initialiser, or the export
-    /// value `value`). Both are read where they are: the references are
-    /// taken inside the innermost read, where one lifetime serves both, and
-    /// the steps are counted in a local, so that the walk borrows nothing
-    /// mutably. A rest row has no initialiser here: one step, and unequal.
-    /// One step per static read of
-    /// the shorter chain.
-    fn same_reusable_value(&mut self, left: u32, right: At, value: Option<&B::E>) -> bool {
-        let mut steps = 0;
-        let same = match right.of_row() {
-            Some(right) => self.with_row(left, |ls| {
-                self.with_row(right, |rs| {
-                    let (l, r) = (self.js.value_of(&self.arena, ls), self.js.value_of(&self.arena, rs));
-                    self.same_values(l, r, &mut steps)
-                })
-            }),
-            None => {
-                let value = value.expect("the export value in hand");
-                self.with_row(left, |ls| {
-                    let (l, r) = (self.js.value_of(&self.arena, ls), Some(B::of(value)));
-                    self.same_values(l, r, &mut steps)
-                })
-            }
-        };
-        self.coercion.steps += steps;
-        same
-    }
-
-    /// The walk of `same_reusable_value` over two references in hand. Cost:
-    /// one step per pair read, added to `steps`, at most one per static
-    /// read of the shorter chain and one more.
-    fn same_values<'a>(&'a self, mut left: Option<B::Ref<'a>>, mut right: Option<B::Ref<'a>>, steps: &mut usize) -> bool {
-        loop {
-            *steps += 1;
-            let (Some(l), Some(r)) = (left, right) else {
-                return false;
-            };
-            match (self.js.kind(&self.arena, l), self.js.kind(&self.arena, r)) {
-                (row::Kind::Var, row::Kind::Var) => {
-                    let (lv, rv) = (self.js.var_of(&self.arena, l), self.js.var_of(&self.arena, r));
-                    return self.ident(lv.expect("a reference")) == self.ident(rv.expect("a reference"));
-                }
-                (row::Kind::Qualified, row::Kind::Qualified) => {
-                    let (lm, lf) = self.js.qualified_of(&self.arena, l).expect("a module reference");
-                    let (rm, rf) = self.js.qualified_of(&self.arena, r).expect("a module reference");
-                    return self.arena.pools.j_modules[lm.index()]
-                        == self.arena.pools.j_modules[rm.index()]
-                        && lf.map(|f| self.arena.text(f)) == rf.map(|f| self.arena.text(f));
-                }
-                (row::Kind::Dot, row::Kind::Dot)
-                    if self.js.aux(&self.arena, l) == 0 && self.js.aux(&self.arena, r) == 0 =>
-                {
-                    let (lp, lpos) = self.js.member_of(&self.arena, l).expect("a member read");
-                    let (rp, rpos) = self.js.member_of(&self.arena, r).expect("a member read");
-                    if self.arena.text(lp) != self.arena.text(rp) || lpos != rpos {
-                        return false;
-                    }
-                    left = Some(self.js.operand(&self.arena, l, 0));
-                    right = Some(self.js.operand(&self.arena, r, 0));
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    /// C:172 reusable_export_value_candidate. One step per static read.
-    fn reusable_candidate(&self, value: &B::E) -> bool {
-        let mut value = B::of(value);
-        loop {
-            match self.js.kind(&self.arena, value) {
-                row::Kind::Var | row::Kind::Qualified => return true,
-                row::Kind::Dot if self.js.aux(&self.arena, value) == 0 => {
-                    value = self.js.operand(&self.arena, value, 0);
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    /// S:183 move_reused_same_name_export_binding_to_export_tail. Cost: the
-    /// declarations of the export's name, the alias chains of the value,
-    /// one `mentions` pass for the reused variable and `substitute_after`
-    /// when the binding moves.
-    fn move_reused_to_tail(&mut self, export: u32, value: &B::E) -> Option<(B::E, LetKind)> {
-        let index = self.reused_binding(export, value)?;
-        let (reused, _, property) = self.declared_by(index);
-        let replacement = self.replacement(Ok(At::VALUE), reused, false, true, Some(value));
-        let kind = self.replacement_kind(replacement, true, Some(value));
-        let uses = self.mentions(reused, index, true);
-        let qualified_safe = self.is_ml_member(replacement, Some(self.arena.vars.name(reused)), Some(value))
-            || !uses.has(Mentions::LATER_UNSAFE);
-        let recursive = self.is_recursive_function(replacement);
-        let blocked = property == LetKind::Variable
-            || (kind == Kind::Literal
-                && (property != LetKind::Alias || self.coercion.last_function <= index + 1))
-            || kind == Kind::Other
-            || uses.has(Mentions::PRIOR)
-            || (kind == Kind::Qualified && !qualified_safe)
-            || uses.has(Mentions::LATER_INITIALISER)
-            || !self.later_effect_allows(index, uses, kind, qualified_safe, recursive);
-        if blocked {
-            return None;
-        }
-        Some((self.substitute_after(index, reused, replacement, value), property))
+        Some((self.substitute_after(index, target, replacement), property))
     }
 
     /// O:63 count_materialized_same_name_binding_roots. One step per
@@ -1585,7 +1400,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// O:84 resolve_declared_same_name_self_alias_target. Cost: the
     /// same-name alias chain of the export.
     fn self_alias_target(&mut self, var: VarId) -> Option<VarId> {
-        match self.replacement(Err(var), var, false, false, None) {
+        match self.replacement(Err(var), var, false, false) {
             Replacement::Var(target) => {
                 (target != var && self.declaration(target, false).is_some()).then_some(target)
             }
@@ -1748,7 +1563,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     if self.declared(target) {
                         let flat = false;
-                        let chosen = match self.replacement(Err(target), target, false, flat, None) {
+                        let chosen = match self.replacement(Err(target), target, false, flat) {
                             Replacement::Var(resolved) => resolved,
                             _ => target,
                         };
@@ -1772,38 +1587,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 #[cfg(test)]
                 self.coercion.arms.push(Arm::Undefined);
                 continue;
-            }
-            if self.reusable_candidate(&value) {
-                if let Some((late, property)) = self.move_reused_to_tail(index, &value) {
-                    let row = self.reused_row_removed(index);
-                    self.release_row(row);
-                    self.js.release(&mut self.arena, value);
-                    let stmt = self.define(index, Row::TAIL, export, Some(late), property);
-                    self.coercion.tail.push(stmt);
-                    selected.push(export);
-                    #[cfg(test)]
-                    self.coercion.arms.push(Arm::MovedReused);
-                    continue;
-                }
-                if let Some(row) = self.reused_binding(index, &value) {
-                    let (reused, _, property) = self.declared_by(row);
-                    // S:599 keeps_declared_same_name_reusable_export_binding.
-                    if reused == export && property != LetKind::Variable {
-                        selected.push(export);
-                        self.js.release(&mut self.arena, value);
-                        #[cfg(test)]
-                        self.coercion.arms.push(Arm::KeptReused);
-                        continue;
-                    }
-                }
-                // O:295 reusable_same_name_export_binding.
-                if let Some(reused) = self.reusable_binding(index, export, At::VALUE, Some(&value)) {
-                    selected.push(reused);
-                    self.js.release(&mut self.arena, value);
-                    #[cfg(test)]
-                    self.coercion.arms.push(Arm::Reused);
-                    continue;
-                }
             }
             let value = match self.insert_before_equivalent(index, export, value, &exports) {
                 Ok(()) => {
@@ -1878,8 +1661,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// declarations after the top level are statements now. A finished top
     /// level gets `let export;` for every export no top-level statement
     /// declares. Each export then resolves in the order of O:42-47: a kept
-    /// function alias, the self-alias target, a reusable same-name binding,
-    /// the alias chain. Cost: one step per export, per declaration carrying
+    /// function alias, the self-alias target, the
+    /// alias chain. Cost: one step per export, per declaration carrying
     /// its name and per declaration on its alias chains.
     fn resolve_exports(&mut self, finished: Finished) -> Vec<Ident> {
         self.coercion.folding = false;
@@ -1920,12 +1703,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     arm = Resolved::SelfAlias;
                 }
                 target
-            } else if let Some(reused) = self.reusable_declared(index, var) {
-                #[cfg(test)]
-                {
-                    arm = Resolved::ReusableDeclared;
-                }
-                reused
             } else {
                 let end = self.alias_chain(var);
                 #[cfg(test)]
@@ -1948,17 +1725,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         self.coercion.selected = selected;
         exports
-    }
-
-    /// O:101 reusable_declared_same_name_export_alias: another declaration
-    /// of the export's name with the export's own initialiser. One step per
-    /// declaration of that name.
-    fn reusable_declared(&mut self, export: u32, var: VarId) -> Option<VarId> {
-        let row = self.declaration(var, true)?;
-        if self.declared_by(row).1 != Binds::Value {
-            return None;
-        }
-        self.reusable_binding(export, var, At::row(row), None)
     }
 
     /// O:150 collect_export_aliases, for one variable: the variable its
@@ -2020,46 +1786,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let row = self.coercion.decl[target.index()] - 1;
         debug_assert!(self.coercion.rows[row as usize].has(Row::REMOVED));
         row
-    }
-
-    /// The row `substitute_after` just removed among the declarations that
-    /// carry the export's name: the only removed one, since names of
-    /// exports are distinct. One step per declaration of that name.
-    fn reused_row_removed(&mut self, export: u32) -> u32 {
-        let mut at = self.coercion.name_head[export as usize];
-        loop {
-            self.coercion.steps += 1;
-            let row = at - 1;
-            if self.coercion.rows[row as usize].has(Row::REMOVED) {
-                return row;
-            }
-            at = self.coercion.name_next[row as usize];
-        }
-    }
-
-    /// O:295 reusable_same_name_export_binding: the first declaration that
-    /// carries the export's name, is not the export and is no `Variable`,
-    /// with the export's value as initialiser. One step per declaration of
-    /// that name.
-    fn reusable_binding(&mut self, export: u32, var: VarId, initialiser: At, value: Option<&B::E>) -> Option<VarId> {
-        let mut at = self.coercion.name_head[export as usize];
-        while at != 0 {
-            self.coercion.steps += 1;
-            let row = at - 1;
-            at = self.coercion.name_next[row as usize];
-            if !self.visible(row, true) {
-                continue;
-            }
-            let (reused, binds, property) = self.declared_by(row);
-            if reused != var
-                && property != LetKind::Variable
-                && binds != Binds::Nothing
-                && self.same_reusable_value(row, initialiser, value)
-            {
-                return Some(reused);
-            }
-        }
-        None
     }
 
     /// The statements of the coerced top level, written over the run `run`
@@ -2700,88 +2426,32 @@ mod tests {
         assert_eq!(arms, [(Arm::Undefined, Resolved::Chain(false))]);
     }
 
+    /// coercion.ml:113-156 compares no initialiser: a value that is no
+    /// variable gets a binding of its own, also beside a binding of the same
+    /// name and initialiser, whose value may be of another time.
     #[test]
-    fn an_export_of_a_member_reuses_a_same_name_binding() {
-        // `let x = Other.f`, read by a later initialiser, so it cannot move.
+    fn an_export_of_a_member_has_its_own_binding() {
         for own in [false, true] {
-            let mut a = LamArena::new();
-            let (local, export) = (id("x", 10), id("x", 20));
-            let value = member(&mut a, "Other", "f");
-            let block = exports(&mut a, &[if own { local } else { export }], &[value]);
-            let read = a.var(local);
-            let tail = a.let_(LetKind::Strict, id("y", 30), read, block);
-            let bound = member(&mut a, "Other", "f");
-            let root = a.let_(LetKind::Strict, local, bound, tail);
-            let (arms, _) = rule(a, root);
-            assert_eq!(arms[0].0, if own { Arm::KeptReused } else { Arm::Reused });
-        }
-    }
-
-    #[test]
-    fn an_export_of_a_member_moves_the_reused_binding() {
-        let mut a = LamArena::new();
-        let (local, export) = (id("x", 10), id("x", 20));
-        let value = member(&mut a, "Other", "f");
-        let block = exports(&mut a, &[export], &[value]);
-        let bound = member(&mut a, "Other", "f");
-        let root = a.let_(LetKind::Strict, local, bound, block);
-        let (arms, _) = rule(a, root);
-        assert_eq!(arms[0].0, Arm::MovedReused);
-    }
-
-    /// THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where its rows
-    /// are", decision 13: the reused binding that moves is the export's
-    /// OWN variable (`let x = Other.f` with `x` exported as `Other.f`:
-    /// `move_reused_to_tail` with `reused == export`). The declaration of
-    /// the export tail then binds that variable itself: the removed
-    /// declaration was unbound before `define` reads the binder, so no
-    /// copy of the variable is made. `uses` later uses of the variable are
-    /// replaced by the member, each in a statement of its own.
-    fn own_reused_binding(uses: usize) -> (super::super::Lowered, Vec<(Arm, Resolved)>, String) {
-        let mut a = LamArena::new();
-        let x = id("x", 10);
-        let value = member(&mut a, "Other", "f");
-        let mut rest = exports(&mut a, &[x], &[value]);
-        for _ in 0..uses {
-            let callee = a.var(x);
-            let unit = a.const_(C::JsUndefined { is_unit: true });
-            let effect = a.apply_raw(callee, &[unit], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
-            rest = a.seq_raw(effect, rest);
-        }
-        let bound = member(&mut a, "Other", "f");
-        let root = a.let_(LetKind::Strict, x, bound, rest);
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-        let lowered = super::super::lower(input, None, false).unwrap();
-        lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
-        let (arms, text) = rule(a, root);
-        (lowered, arms, text)
-    }
-
-    #[test]
-    fn a_reused_binding_of_the_exports_own_variable_moves_and_is_bound_again() {
-        for uses in [0, 1, 3] {
-            let (lowered, arms, text) = own_reused_binding(uses);
-            assert_eq!(arms, [(Arm::MovedReused, Resolved::Chain(false))], "{uses} uses");
-            // One declaration, after every use, and every use reads the member.
-            assert_eq!(text.matches("let x = ").count(), 1, "{text}");
-            assert_eq!(text.matches("Other.f()").count(), uses, "{text}");
-            assert!(!text.contains("x()"), "{text}");
-            // The tail declaration binds the export's variable itself: the
-            // fold made no variable, and the one variable of the unit that
-            // is named `x` is bound by a declaration of the final block.
-            let vars = &lowered.program.arena.vars;
-            let named: Vec<_> = (0..vars.len() as u32)
-                .map(crate::bir::VarId)
-                .filter(|&var| vars.name(var).as_str() == "x")
-                .collect();
-            assert_eq!(named.len(), 1, "{uses} uses: a copy of the export's variable was declared");
-            let binder = vars.binder(named[0]).expect("the export's variable is bound");
-            assert!(lowered.program.arena.parents[binder.index()].is_some(), "bound by a statement of the block");
+            for read_later in [false, true] {
+                let mut a = LamArena::new();
+                let (local, export) = (id("x", 10), id("x", 20));
+                let value = member(&mut a, "Other", "f");
+                let mut rest = exports(&mut a, &[if own { local } else { export }], &[value]);
+                if read_later {
+                    let read = a.var(local);
+                    rest = a.let_(LetKind::Strict, id("y", 30), read, rest);
+                }
+                let bound = member(&mut a, "Other", "f");
+                let root = a.let_(LetKind::Strict, local, bound, rest);
+                let (arms, text) = rule(a, root);
+                assert_eq!(arms, [(Arm::Rebound, Resolved::Chain(false))]);
+                assert_eq!(text.matches("= Other.f;").count(), 2, "{text}");
+            }
         }
     }
 
     /// THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where its rows
-    /// are", decision 13: the reused binding that moves stands
+    /// are", decision 13: the alias that moves stands
     /// inside a block of the top level (a `let` in the arm of an untagged
     /// match). It is taken out of its block and released, and the block
     /// is dissolved around the place it left.
@@ -2789,7 +2459,7 @@ mod tests {
     fn a_removed_row_inside_a_block_is_taken_out_of_the_block() {
         let mut a = LamArena::new();
         let (local, export) = (id("x", 10), id("x", 20));
-        let value = member(&mut a, "Other", "f");
+        let value = a.var(local);
         let block = exports(&mut a, &[export], &[value]);
         let effect = call(&mut a, "x", 10);
         let bound = member(&mut a, "Other", "f");
@@ -2797,7 +2467,7 @@ mod tests {
         let body = guarded(&mut a, arm);
         let root = a.seq_raw(body, block);
         let (blocks, arms) = block_rows(&a, root);
-        assert_eq!(arms[0].0, Arm::MovedReused);
+        assert_eq!(arms[0].0, Arm::MovedAlias);
         assert_eq!(blocks[3], 1, "the block is flattened");
         assert!(blocks[0] >= 1 && blocks[1] >= 2, "{blocks:?}");
         let (_, text) = rule(a, root);
@@ -2805,7 +2475,7 @@ mod tests {
         assert!(text.contains("Other.f();") && !text.contains("x();"), "{text}");
     }
 
-    /// Decision 13: the reused binding that moves is a held statement of
+    /// Decision 13: the alias that moves is a held statement of
     /// the stack (the run of an argument of a static exit with two
     /// arguments is held in the argument's slot). The statements after it
     /// in the hold are written where they stood.
@@ -2813,7 +2483,7 @@ mod tests {
     fn a_removed_row_that_is_held_is_released_and_the_hold_is_written() {
         let mut a = LamArena::new();
         let (local, export) = (id("x", 10), id("x", 20));
-        let value = member(&mut a, "Other", "f");
+        let value = a.var(local);
         let block = exports(&mut a, &[export], &[value]);
         let bound = member(&mut a, "Other", "f");
         let read = call(&mut a, "x", 10);
@@ -2826,7 +2496,7 @@ mod tests {
         let caught = a.static_catch(raise, 1, &[p, q], handler);
         let root = a.seq_raw(caught, block);
         let (_, arms) = block_rows(&a, root);
-        assert_eq!(arms[0].0, Arm::MovedReused);
+        assert_eq!(arms[0].0, Arm::MovedAlias);
         let (_, text) = rule(a, root);
         assert_eq!(text.matches("let x = ").count(), 1, "{text}");
         assert!(text.contains("Other.f();") && !text.contains("x();"), "{text}");
@@ -2883,13 +2553,13 @@ mod tests {
     }
 
     #[test]
-    fn resolution_reuses_a_same_name_binding_with_the_same_initialiser() {
+    fn resolution_compares_no_initialiser() {
         let arms = resolved(
             LetKind::Strict,
             |a| member(a, "Other", "f"),
             |a, _| member(a, "Other", "f"),
         );
-        assert_eq!(arms, [(Arm::Undefined, Resolved::ReusableDeclared)]);
+        assert_eq!(arms, [(Arm::Undefined, Resolved::Chain(false))]);
     }
 
     #[test]
