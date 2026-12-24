@@ -292,31 +292,8 @@ impl<'r> JsPrinter<'r> {
         self.last_new_line = false;
     }
 
-    fn expression_string_in_current_scope(&self, expr: Expr, level: u8) -> String {
-        let mut printer = Self {
-            a: self.a,
-            output: String::new(),
-            indent: 0,
-            last_new_line: false,
-            indent_str: self.indent_str,
-            name_scopes: self.name_scopes.clone(),
-            reserved_js_names: self.reserved_js_names.clone(),
-            next_fresh_stamp: self.next_fresh_stamp,
-            spare_name_scopes: Vec::new(),
-            module_path_resolver: self.module_path_resolver,
-            debug: self.debug,
-            jsx_preserve: self.jsx_preserve,
-            suppress_member_target_call_arg_group_indent: self
-                .suppress_member_target_call_arg_group_indent,
-            source_map: None,
-            generated_line: 0,
-            generated_column: 0,
-            free_vars: FreeVarScratch::default(),
-        };
-        printer.print_expression(expr, level);
-        printer.output
-    }
-
+    /// The `x` of `x === null || x === undefined`, in either order, which
+    /// prints as one test (js_dump.ml:811-820).
     fn nullish_or_target(&self, left: Expr, right: Expr) -> Option<Expr> {
         let a = self.a;
         let strict_nullish_target = |expr: Expr| -> Option<(Expr, bool)> {
@@ -336,13 +313,7 @@ impl<'r> JsPrinter<'r> {
             return None;
         }
 
-        let left_rendered = self.expression_string_in_current_scope(left_target, 0);
-        let right_rendered = self.expression_string_in_current_scope(right_target, 0);
-        if left_rendered == right_rendered {
-            Some(left_target)
-        } else {
-            None
-        }
+        super::equal::same_expression(a, left_target, right_target).then_some(left_target)
     }
 
     /// Write a character
@@ -861,8 +832,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -888,8 +861,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -4171,6 +4146,40 @@ mod tests {
     use crate::js_ir::test_util::{test_fun, test_props};
     use crate::js_ir::{CallInfo, JsRawInfo, ModuleId};
     use crate::lambda::TagInfo;
+
+    /// `P.brace_vgroup` (ext_pp.ml:178) closes on a line of its own.
+    #[test]
+    fn an_empty_default_leaves_the_closing_brace_on_its_own_line() {
+        let mut j = JsArena::new();
+        let clause = Clause {
+            body: j.stmt_list(&[]),
+            should_break: true,
+            comment: None,
+            source_loc: None,
+        };
+        let empty = Some(j.stmt_list(&[]));
+        let int = j.int_switch_id(IntSwitchInfo {
+            clauses: vec![(1, clause)],
+            default: empty,
+        });
+        let string = j.string_switch_id(StringSwitchInfo {
+            clauses: vec![StringClauseInfo {
+                tag_type: SwitchCaseTag::Int(1),
+                clause,
+            }],
+            default: empty,
+        });
+        let x = JE::var(Ident::create_local("x"), &mut j);
+        for kind in [StmtKind::IntSwitch(x, int), StmtKind::StringSwitch(x, string)] {
+            let stmt = j.stmt(kind);
+            let mut printer = JsPrinter::new(&j);
+            printer.print_statements(&[stmt], false);
+            assert_eq!(
+                printer.into_output(),
+                "switch (x) {\n  case 1 :\n    break;\n  default:\n    \n}"
+            );
+        }
+    }
 
     /// Prints `body` as a function body.
     fn print_function_body_of(j: &JsArena, body: &[Stmt], return_unit: bool) -> String {

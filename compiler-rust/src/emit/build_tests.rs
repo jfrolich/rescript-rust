@@ -26,11 +26,12 @@ impl Fresh for Copies<'_, '_> {
         self.facts.label(self.facts.labels[source as usize])
     }
     fn this(&self, source: u32) -> Option<u32> {
-        self.facts.this[source as usize]
+        self.facts.functions[source as usize].this
     }
     fn function(&mut self, source: u32, this: Option<u32>) -> u32 {
         assert_eq!(this.is_some(), self.this(source).is_some());
-        self.facts.function(this)
+        let source = self.facts.functions[source as usize].source;
+        self.facts.function(Header { source, this })
     }
 }
 
@@ -764,14 +765,33 @@ fn a_unit_after_a_large_one_costs_what_it_costs() {
 /// Nothing of a unit is in the facts of the next.
 #[test]
 fn emptied_facts_are_empty() {
+    let mut a = JsArena::new();
+    let (items, tag) = (a.empty_exprs(), a.tag_id(TagInfo::Tuple));
+    let (info, keys, text) = (a.call_id(crate::js_ir::CallInfo::default()), a.prop_list(&[]), a.str("1"));
+    let params = a.ident_list(&[]);
+    let body = a.empty_block();
+    let source = a.fun_id(crate::js_ir::arena::FunInfo {
+        is_method: false,
+        params,
+        loop_params: None,
+        body,
+        return_unit: false,
+        async_: false,
+        directive: None,
+    });
+    let rest = a.rest_id(Vec::new());
     let mut facts = Facts::default();
     facts.label("outer");
-    facts.call(&CallInfo::default());
-    facts.block(&TagInfo::Tuple, 2);
-    facts.function(Some(1));
+    facts.call(info);
+    facts.block(&a, items, MutableFlag::Immutable, tag);
+    facts.function(Header { source, this: Some(1) });
+    facts.keys(keys);
+    facts.fields(rest);
+    facts.json(text);
     let facts = facts.emptied();
-    assert_eq!([facts.labels.len(), facts.full_calls.len(), facts.list_cells.len(), facts.this.len()], [0; 4]);
-    assert!(facts.full_calls.capacity() > 0, "the storage stays");
+    let lens = [facts.labels.len(), facts.calls.len(), facts.blocks.len(), facts.functions.len(), facts.keys.len(), facts.fields.len(), facts.json.len()];
+    assert_eq!(lens, [0; 7]);
+    assert!(facts.calls.capacity() > 0, "the storage stays");
 }
 
 /// What is handed down the walk or kept in its stacks for a node.
@@ -781,4 +801,323 @@ fn sizes() {
     assert_eq!(size_of::<(Expr, bool)>(), 8);
     assert_eq!(size_of::<Option<u32>>(), 8);
     assert_eq!(size_of::<super::super::builder::J<'_>>(), 24);
+}
+
+/// `x === null || y === undefined` is one test when OCaml's `=` holds
+/// (js_dump.ml:819). Both sides that decide it, `js_ir/equal.rs` for the naming
+/// pass and `emit/builder_equal.rs` for the seal, are asked about each tree: it
+/// is one with another of its make, and with none that differs in one thing.
+mod one_tree {
+    use super::*;
+    use crate::ident::{Ident, IdentFlags};
+    use crate::js_ir::arena::*;
+    use oxc_span::GetSpanMut;
+    use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag, Property, UsedStats};
+    use crate::js_ir::{CallInfo, CallKind, ForDirection, JsRawInfo, RecordRestField};
+    use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
+
+    /// The tree without a difference for 0, else with the difference of that
+    /// number.
+    type Make = fn(&mut JsArena, u32) -> Expr;
+
+    fn id(a: &mut JsArena, stamp: i32) -> IdentId {
+        a.ident_id(Ident::new(format!("v{stamp}").as_str(), stamp, IdentFlags::NONE))
+    }
+    fn var(a: &mut JsArena, stamp: i32) -> Expr {
+        let id = id(a, stamp);
+        a.expr(ExprKind::Var(id))
+    }
+    fn number(a: &mut JsArena, n: Number) -> Expr {
+        let n = a.number_id(n);
+        a.expr(ExprKind::Number(n))
+    }
+    fn int(a: &mut JsArena, n: u32) -> Expr {
+        number(a, Number::int(n as i32))
+    }
+    /// `v1(n)`.
+    fn call(a: &mut JsArena, n: u32) -> Expr {
+        let (callee, argument) = (var(a, 1), int(a, n));
+        let (arguments, info) = (a.expr_list(&[argument]), a.call_id(CallInfo::default()));
+        a.expr(ExprKind::Call(callee, arguments, info))
+    }
+    fn does(a: &mut JsArena, n: u32) -> StmtList {
+        let call = call(a, n);
+        let statement = a.stmt(StmtKind::Exp(call));
+        a.stmt_list(&[statement])
+    }
+    fn header(a: &mut JsArena, params: &[i32], body: StmtList) -> FunInfo {
+        let params: Vec<_> = params.iter().map(|stamp| Ident::new(format!("v{stamp}").as_str(), *stamp, IdentFlags::NONE)).collect();
+        let params = a.ident_list(&params);
+        FunInfo { is_method: false, params, loop_params: None, body, return_unit: false, async_: false, directive: None }
+    }
+    fn literal(a: &mut JsArena, info: FunInfo) -> Expr {
+        let f = a.fun_id(info);
+        a.expr(ExprKind::Fun(f))
+    }
+    /// `() => { kind }`.
+    fn doing(a: &mut JsArena, kind: StmtKind) -> Expr {
+        let statement = a.stmt(kind);
+        let body = a.stmt_list(&[statement]);
+        let info = header(a, &[], body);
+        literal(a, info)
+    }
+    fn label(a: &mut JsArena, name: &str) -> Option<StrId> {
+        Some(a.str(name))
+    }
+    fn case(body: StmtList, should_break: bool) -> Clause {
+        Clause { body, should_break, comment: None, source_loc: None }
+    }
+
+    const TREES: &[(&str, u32, Make)] = &[
+        ("a name", 1, |a, n| var(a, 2 + n as i32)),
+        ("a float", 2, |a, n| number(a, Number::Float(FloatLit { f: ["1.5", "1.50", "0."][n as usize].into() }))),
+        ("a zero", 1, |a, n| number(a, Number::Float(FloatLit { f: ["0.", "0.0"][n as usize].into() }))),
+        ("an integer", 2, |a, n| number(a, Number::Int { i: if n == 1 { 98 } else { 97 }, c: (n == 2).then_some(97) })),
+        ("a bigint", 2, |a, n| {
+            number(a, Number::BigInt(BigIntLit { positive: n != 1, value: if n == 2 { "3" } else { "2" }.into() }))
+        }),
+        ("a call", 4, |a, n| {
+            let (callee, x, unit) = (var(a, if n == 1 { 2 } else { 1 }), int(a, u32::from(n == 2)), a.expr(ExprKind::Undefined { is_unit: true }));
+            let arguments = if n == 3 { a.expr_list(&[unit]) } else { a.expr_list(&[x]) };
+            let info = a.call_id(CallInfo { kind: if n == 4 { CallKind::BuiltinRuntime } else { CallKind::Na }, ..CallInfo::default() });
+            a.expr(ExprKind::Call(callee, arguments, info))
+        }),
+        ("a member", 3, |a, n| {
+            let (object, name) = (var(a, 1), a.str(if n == 1 { "b" } else { "a" }));
+            if n == 3 {
+                return a.expr(ExprKind::CamlBlockTag(object, name));
+            }
+            a.expr(ExprKind::StaticIndex(object, name, FieldPos::new((n != 2).then_some(0))))
+        }),
+        ("an assignment", 3, |a, n| {
+            let (object, name, value) = (var(a, 1), a.str(if n == 1 { "b" } else { "a" }), int(a, u32::from(n == 2)));
+            let member = a.expr(ExprKind::StaticIndex(object, name, FieldPos::new((n != 3).then_some(0))));
+            a.expr(ExprKind::Bin(BinOp::Eq, member, value))
+        }),
+        ("an assigned name", 1, |a, n| {
+            let (name, value) = (var(a, 2 + n as i32), int(a, 0));
+            a.expr(ExprKind::Bin(BinOp::Eq, name, value))
+        }),
+        ("a block", 3, |a, n| {
+            let items = [int(a, 0), int(a, u32::from(n == 1))];
+            let (items, tag) = (a.expr_list(&items), a.tag_id(if n == 2 { TagInfo::Extension } else { TagInfo::Tuple }));
+            a.expr(ExprKind::CamlBlock(items, if n == 3 { MutableFlag::Mutable } else { MutableFlag::Immutable }, tag))
+        }),
+        ("an object", 3, |a, n| {
+            let (x, y) = (var(a, 1), int(a, 0));
+            let name = a.str(if n == 1 { "b" } else { "a" });
+            let mut props = vec![(PropName::Lit(name), y), (if n == 2 { PropName::RecordSpread } else { PropName::Spread }, x)];
+            if n == 3 {
+                props.reverse();
+            }
+            let props = a.prop_list(&props);
+            a.expr(ExprKind::Object(props))
+        }),
+        ("raw", 1, |a, n| {
+            let raw = a.raw_id(JsRawInfo { code: ["g()", "h()"][n as usize].into(), is_stmt: false });
+            a.expr(ExprKind::RawJsCode(raw))
+        }),
+        ("a tagged template", 2, |a, n| {
+            let strings = a.tagged_id(vec!["x".into(), if n == 1 { "z" } else { "y" }.into()]);
+            let (tag, value) = (var(a, 1), int(a, u32::from(n == 2)));
+            let values = a.expr_list(&[value]);
+            a.expr(ExprKind::TaggedTemplate(tag, strings, values))
+        }),
+        ("json", 1, |a, n| {
+            let text = a.str(["{\"a\": [1, 2]}", "{\"a\": [1, 3]}"][n as usize]);
+            a.expr(ExprKind::JsonLiteral(text))
+        }),
+        ("a record rest", 1, |a, n| {
+            let fields = a.rest_id(vec![RecordRestField { label: ["a", "b"][n as usize].into(), ident: None }]);
+            let source = var(a, 1);
+            a.expr(ExprKind::RecordRest(fields, source))
+        }),
+        ("an element", 5, |a, n| {
+            let (callee, tag, x) = (var(a, 1), var(a, 2), int(a, u32::from(n == 1)));
+            let name = a.str(if n == 2 { "b" } else { "a" });
+            let (props, children) = (a.prop_list(&[(PropName::Lit(name), x)]), (n != 3).then(|| a.expr_list(&[tag])));
+            let info = JsxInfo { callee, tag, spread: None, props, children, key: (n == 4).then_some(x), multi: n == 5, fragment: false };
+            let info = a.jsx_id(info);
+            a.expr(ExprKind::Jsx(info))
+        }),
+        ("a function", 4, |a, n| {
+            let body = does(a, u32::from(n == 1));
+            let directive = (n == 2).then(|| a.str("\"use strict\""));
+            let info = FunInfo { directive, async_: n == 3, ..header(a, if n == 4 { &[8] } else { &[7] }, body) };
+            literal(a, info)
+        }),
+        ("a method", 1, |a, n| {
+            let body = does(a, 0);
+            let info = FunInfo { is_method: true, ..header(a, if n == 1 { &[8] } else { &[7] }, body) };
+            literal(a, info)
+        }),
+        ("a declaration", 3, |a, n| {
+            let value = call(a, u32::from(n == 1));
+            let ident = Ident::new("v7", if n == 2 { 8 } else { 7 }, IdentFlags::NONE);
+            let used_stats = if n == 3 { UsedStats::Exported } else { UsedStats::Used };
+            let decl = a.var_id(VarDecl { ident, value: Some(value), property: Property::Strict, ident_info: crate::js_ir::IdentInfo { used_stats } });
+            doing(a, StmtKind::Variable(decl))
+        }),
+        ("an if", 3, |a, n| {
+            let (test, one, two) = (var(a, if n == 1 { 2 } else { 1 }), does(a, 0), does(a, u32::from(n == 2)));
+            let empty = a.empty_block();
+            // The same statements, split elsewhere.
+            doing(a, if n == 3 { StmtKind::If(test, empty, one) } else { StmtKind::If(test, one, if n == 2 { two } else { empty }) })
+        }),
+        ("a while", 3, |a, n| {
+            let (test, outer) = (call(a, u32::from(n == 1)), label(a, if n == 2 { "inner" } else { "outer" }));
+            let leave = a.stmt(if n == 3 { StmtKind::Break(outer) } else { StmtKind::Continue(outer) });
+            let body = a.stmt_list(&[leave]);
+            doing(a, StmtKind::While(outer, test, body))
+        }),
+        ("a range", 5, |a, n| {
+            let (init, end) = (int(a, u32::from(n == 1)), int(a, 7 + u32::from(n == 2)));
+            let ident = id(a, if n == 3 { 8 } else { 7 });
+            let direction = if n == 4 { ForDirection::Downto } else { ForDirection::Upto };
+            let body = does(a, u32::from(n == 5));
+            let range = a.for_range_id(ForRangeInfo { label: None, init: Some(init), end, ident, direction, body });
+            doing(a, StmtKind::ForRange(range))
+        }),
+        ("an iteration", 3, |a, n| {
+            let (iterable, ident, body) = (var(a, if n == 1 { 2 } else { 1 }), id(a, if n == 2 { 8 } else { 7 }), does(a, u32::from(n == 3)));
+            let of = a.for_of_id(ForOfInfo { label: None, ident, iterable, body });
+            doing(a, StmtKind::ForOf(of))
+        }),
+        ("a switch", 4, |a, n| {
+            let (value, one, two, default) = (var(a, 1), does(a, 0), does(a, u32::from(n == 1)), a.empty_block());
+            let clauses = vec![(0, case(one, n != 2)), (if n == 3 { 5 } else { 4 }, case(two, true))];
+            let info = a.int_switch_id(IntSwitchInfo { clauses, default: (n == 4).then_some(default) });
+            doing(a, StmtKind::IntSwitch(value, info))
+        }),
+        ("a switch over tags", 2, |a, n| {
+            let (value, one) = (var(a, 1), does(a, 0));
+            let tag_type = [SwitchCaseTag::String("a".into()), SwitchCaseTag::String("b".into()), SwitchCaseTag::Null][n as usize].clone();
+            let info = a.string_switch_id(StringSwitchInfo { clauses: vec![StringClauseInfo { tag_type, clause: case(one, true) }], default: None });
+            doing(a, StmtKind::StringSwitch(value, info))
+        }),
+        ("a rest", 2, |a, n| {
+            let fields = [("a", 5), (if n == 1 { "c" } else { "b" }, if n == 2 { 8 } else { 6 })];
+            let fields = fields.map(|(label, stamp)| RecordRestField {
+                label: label.into(),
+                ident: Some(Ident::new(format!("v{stamp}").as_str(), stamp, IdentFlags::NONE)),
+            });
+            let (fields, source) = (a.rest_id(fields.to_vec()), var(a, 1));
+            let rest = a.expr(ExprKind::RecordRest(fields, source));
+            let ident_info = crate::js_ir::IdentInfo { used_stats: UsedStats::Used };
+            let ident = Ident::new("v7", 7, IdentFlags::NONE);
+            let decl = a.var_id(VarDecl { ident, value: Some(rest), property: Property::Strict, ident_info });
+            doing(a, StmtKind::Variable(decl))
+        }),
+        ("a try", 4, |a, n| {
+            let (body, handler) = (does(a, u32::from(n == 1)), does(a, u32::from(n == 2)));
+            let exception = id(a, if n == 3 { 8 } else { 7 });
+            let info = a.try_id(TryInfo { body, catch: Some((exception, handler)), finally: (n == 4).then_some(handler) });
+            doing(a, StmtKind::Try(info))
+        }),
+    ];
+
+    /// `v9 = x === null || y === undefined`: whether it prints as one test.
+    fn is_one(name: &str, make: Make, n: u32) -> [bool; 2] {
+        let mut a = JsArena::new();
+        let (x, y) = (make(&mut a, 0), make(&mut a, n));
+        let same = crate::js_ir::equal::same_expression(&a, x, y);
+        assert_eq!(same, crate::js_ir::equal::same_expression(&a, y, x));
+        let (null, undefined) = (a.expr(ExprKind::Null), a.expr(ExprKind::Undefined { is_unit: false }));
+        let left = a.expr(ExprKind::Bin(BinOp::EqEqEq, x, null));
+        let right = a.expr(ExprKind::Bin(BinOp::EqEqEq, y, undefined));
+        let (target, test) = (var(&mut a, 9), a.expr(ExprKind::Bin(BinOp::Or, left, right)));
+        let assignment = a.expr(ExprKind::Bin(BinOp::Eq, target, test));
+        let statement = a.stmt(StmtKind::Exp(assignment));
+        // The new printer's text is the legacy printer's; it keeps the
+        // parentheses of raw JavaScript, which `reformat` does not.
+        use super::super::super::builder_file::tests::reformatted;
+        let (legacy, text) = written(a, vec![statement], false).unwrap();
+        let read = |text: &str| reformatted(text).unwrap_or_else(|error| panic!("{name}, difference {n}: {error:?} in {text}"));
+        assert_eq!(read(&legacy), read(&text), "{name}, difference {n}");
+        assert!(text.contains(" == null") != text.contains("=== undefined"), "{name}: {text}");
+        [same, text.contains(" == null")]
+    }
+
+    #[test]
+    fn a_tree_is_one_with_its_like_only() {
+        for (name, changes, make) in TREES {
+            assert_eq!(is_one(name, *make, 0), [true; 2], "{name}");
+            for n in 1..=*changes {
+                assert_eq!(is_one(name, *make, n), [false; 2], "{name}, difference {n}");
+            }
+        }
+    }
+
+    /// With source maps two located nodes are two; `Location.none` is no
+    /// location. A comment is compared too.
+    #[test]
+    fn a_location_and_a_comment_count() {
+        let mut a = JsArena::new();
+        let locs = [None, Some(LamLoc::NONE), Some(LamLoc::for_test(1)), Some(LamLoc::for_test(2))];
+        let calls = locs.map(|loc| {
+            let e = call(&mut a, 0);
+            // On the node, and below it.
+            let outer = a.expr(ExprKind::JsNot(e));
+            [a.with_expr_loc(outer, loc), {
+                let e = a.with_expr_loc(e, loc);
+                a.expr(ExprKind::JsNot(e))
+            }]
+        });
+        for at in [0, 1] {
+            let same = |x: usize, y: usize| crate::js_ir::equal::same_expression(&a, calls[x][at], calls[y][at]);
+            assert!(same(0, 1) && !same(1, 2) && !same(2, 3) && same(2, 2));
+        }
+        let (plain, one, two) = (call(&mut a, 0), call(&mut a, 0), call(&mut a, 0));
+        let (one, two) = (a.with_expr_comment(one, Some("x")), a.with_expr_comment(two, Some("x")));
+        assert!(crate::js_ir::equal::same_expression(&a, one, two) && !crate::js_ir::equal::same_expression(&a, plain, one));
+    }
+
+    /// The same on the builder, whose nodes have a span.
+    #[test]
+    fn a_span_counts() {
+        let allocator = oxc_allocator::Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (names, facts, a) = (Names::default(), Facts::default(), JsArena::new());
+        let mut test = |span: Option<u32>, below: bool| {
+            let mut value = b.reference(1, 0);
+            for level in [true, false] {
+                if let Some(at) = span.filter(|_| level == below) {
+                    *value.expr.span_mut() = oxc_span::Span::new(at, at);
+                }
+                if level {
+                    value = b.not(value);
+                }
+            }
+            value
+        };
+        let values = [false, true].map(|below| [None, Some(1), Some(1), Some(2)].map(|span| test(span, below)));
+        for [none, one, other, two] in &values {
+            for (x, y, same) in [(one, other, true), (none, one, false), (one, two, false)] {
+                assert_eq!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &a, facts: &facts, names: &names }), same);
+            }
+        }
+    }
+
+    /// A pair of nodes is one step, and nothing recurses.
+    #[test]
+    fn a_chain_costs_its_length() {
+        let steps = |n: usize| {
+            let allocator = oxc_allocator::Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let mut chains = [b.reference(1, 0), b.reference(1, 0)].map(Some);
+            for chain in &mut chains {
+                for _ in 0..n {
+                    let value = chain.take().unwrap();
+                    *chain = Some(b.not(value));
+                }
+            }
+            let [x, y] = chains.map(Option::unwrap);
+            let (names, facts) = (Names::default(), Facts::default());
+            let from = b.steps;
+            assert!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &JsArena::new(), facts: &facts, names: &names }));
+            b.steps - from
+        };
+        let run = move || assert_eq!([steps(1_000), steps(10_000)], [1_001, 10_001]);
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(run).unwrap().join().unwrap();
+    }
 }

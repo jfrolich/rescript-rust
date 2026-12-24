@@ -6789,9 +6789,10 @@ seconds). They are section 8.13 in short; the tables are there.
      printer's, as it is for a unification: the item of the ninth
      turn's list, still open).
 
-121. **`TypeTable::occurs` holds `Variance.get_upper`.** Two bits a
-     parameter (`MAY_POS`, `MAY_NEG`) where it held one; still one byte
-     a parameter; `TypeTable::upper` reads them and answers `None` for
+121. **`TypeTable::occurs` holds `Variance.t`.** The whole variance of a
+     parameter, one byte (10.17); when this was built it held
+     `Variance.get_upper`, the two bits `MAY_POS` and `MAY_NEG`, which are
+     what is read here; `TypeTable::upper` reads them and answers `None` for
      a type whose declaration the table does not have, which
      `subtype_constr` turns into the constraint of the two
      constructors (`with Not_found`, 3703-3704) and `enlarge_visit`
@@ -7454,8 +7455,8 @@ today.
 read that decides whether a walk for universal variables can find
 anything: 0 means no node of the worker is a universal variable.
 `TypeTable::variances` and `TypeTable::occurs` hold, per type and
-parameter, whether the parameter may occur in the type's definition
-(`May_pos` or `May_neg`); `TypeTable::may_occur` reads them and answers
+parameter, its variance (10.17); the parameter may occur in the type's
+definition when `May_pos` or `May_neg` is in it; `TypeTable::may_occur` reads them and answers
 true for a type without a declaration row.
 
 **What is wired** (built in the skeleton, not to be changed by the
@@ -12102,7 +12103,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
 | R5a-7 | Variance and immediacy to their end, the final checks | `decl.rs` | R5a-6 | generated groups at `Properties` | a group of 10,000 that needs 2 rounds | 600 |
 | R5a-8 | Constraints: `Inconsistent_constraint` inside `transl_declaration`, `check_constraints` (which has to refuse also what OCaml refuses at step 14 because an argument is no instance of a parameter, with the text of `Parameters_differ`: 10.16, decision 46), and a declaration without `PLAIN_PARAMS` from source (decision 5). It takes the decline `TiedRecursion` away: which verdict does a group get that gives a member to an earlier abbreviation with tied parameters, when OCaml's depends on the order of the arguments (10.16, decision 49)? | `decl.rs`, `walk/typetexp.rs` | R5a-7 | generated groups at `Properties`, with constraints | 10,000 constraints | 400 |
 | R5a-10 (built, 10.19; before R5a-9) | The pre-scan, `check_unit` on a parse tree, called by the driver, the verdicts compared under `both`, the ratchet's real reasons | `unit.rs`, `bridge/units.rs`, `driver.rs`, `scripts/tc_coverage.py` | R5a-7 | the corpora under `both`; generated files that mix items of every kind | items, groups, members, a decline at the end, 1,000 units on one worker | not planned |
-| R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the canonical texts compared under `both`. Its steps are in 10.19 | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-10; R5a-8 for what a refused unit must not publish | generated units, and the corpora under `both` | 10,000 externals | 500 |
+| R5a-9 | Intrinsic externals (decision 11: the type as written, the arity, `Null_arity_external`, the binder and its unused warning; every other external declines); a declaration-only unit published; the canonical texts compared under `both`. Its steps are in 10.20 | `decl.rs`, `publish.rs` callers, `driver.rs` | R5a-10; R5a-8 for what a refused unit must not publish | generated units, and the corpora under `both` | 10,000 externals | 500 |
 
 R5a-3 needs R5a-2a only: a declaration's annotations name types of
 its own unit until R5a-2b. R5a-4 and R5a-5 can be built side by side after R5a-3 (different
@@ -13892,9 +13893,16 @@ translation, the same at both:
 The shapes of 10.16 with a parameter cost 6 to 24 steps more than in its
 table, which is without these steps.
 
-**Evidence.** Against today's checker, on the whole text, no difference; the
-tests assert these numbers, and those of 10.16 did not change. `not_built` is
-0.
+**Evidence.** Against today's checker, on the whole text, no difference in
+the units of these generators; the tests assert these numbers, and those of
+10.16 did not change. `not_built` is 0. Today's checker is wrong for two kinds
+of programs that the generators do not write. It accepts
+`type a<+'p, -'q> = {x: ('p as 'q)}`, where two parameters are one variable:
+OCaml refuses it ("The 2nd type parameter was expected to be contravariant,
+but it is injective covariant"). And it refuses `type \"#foo"<+'p> = 'p => int`:
+OCaml does not check the signs of a type whose name starts with `#`
+(typedecl.ml:1360, 1425). The new checker answers as OCaml does; both are in
+`r5a7_tests::PROGRAMS` and CHECKER_DEPARTURES, H.
 
 | Class | Seeds | Accepted by both | Refused by both | Refused later | Declined |
 |---|---:|---:|---:|---:|---:|
@@ -14315,7 +14323,7 @@ call. The numbers follow 10.17's.
     |---|---:|---:|
     | declined for an attribute or an optional field, before | 127 | 99 |
     | after | 83 | 72 |
-    | judged, before | 369 | 573 |
+    | judged, before | 369 | 565 |
     | judged, after | 393 | 575 |
 
     What is left is `RuntimeAnnotation` (58 and 28), an optional field (19 and
@@ -14323,7 +14331,7 @@ call. The numbers follow 10.17's.
     attribute.
 
 **Cost.** Steps an element, the same at 1,000 and 10,000: an attribute 1; a
-group `type t = int` 30, 3 more in one recursive group, a field of type `int` 15; an
+group `type t = int` 31, 3 more in one recursive group, a field of type `int` 15; an
 item or member of a unit that declines at its last 1.
 
 **Evidence.** Every file of the runtime library (Belt is in it) and of
@@ -14336,3 +14344,45 @@ the end.
 
 **Owed.** R5b: opens, structures, the warning scope. R5a-8: what decision 67
 says of constraints. R5c: the digest, and reading the answer.
+
+### 10.20 R5a-9 as designed after R5a-10
+
+It starts from `Checked`: `Worker::groups` has the item and the first type
+index of each group, and the worker's tables have its declarations until
+`Checked` is dropped. Publication reads them there, under `both` and `new` only.
+
+1. **Intrinsic externals** (decision 11). `IntrinsicExternal` leaves the scan
+   for a primitive the resolver leaves as written: the type through
+   `transl_type_scheme`, the arity, `Null_arity_external`, the binder and its
+   unused warning. The attributes of an external are read as decision 70 reads
+   those of a type: the warning attributes and `@deprecated` decline.
+   `ValueDeclaration` leaves it too, for a `let x: t` of an interface.
+2. **A graph of its own.** `publish()` takes a graph by value and empties its
+   template pools; a worker keeps one graph. So the declarations are first
+   translated into a new graph, as `from_old` does, 1 step a node: type indices
+   become `paths` rows, `Name`s segment strings, and the `descriptor_extras`
+   index of a polymorphic field moves. The graph is kept between units and
+   emptied.
+3. **The path of a type from its index**, in production code: of the unit's own
+   types, of another unit's, and of a spelling through an alias (10.18, F2, F3).
+   Only the oracle prints one today.
+4. **What the rows do not hold** is read from the parse tree by the member's
+   index: locations, names, attributes (all of them, decision 70). The plain
+   layout of a variant follows from names and arities.
+5. **One template a declaration**, each parameter, label type and constructor
+   argument with its root (decision 32, corrected). The bytes of
+   `TypeTable::occurs` are copied; the injective bits are not published.
+6. **The digest** has a value nobody may read, and a debug assertion in the
+   reader says so, until R5c.
+7. **A type that names itself** (10.12): first a test that capture and the
+   canonical text hold it. If they do not, that is the slice's first obstacle.
+8. **The comparison.** Under `both`, the canonical text of a unit that is
+   checked to its end is compared with that of today's checker, attributes
+   included; a difference fails the unit. The two corpora have few such units
+   (10.19), so generated files are the main judge: published, compared, and read
+   back by a second unit through R5a-2b.
+9. **Steps** at 1,000 and 10,000: externals, members, types of other units, a
+   path of n components, 1,000 units on one worker.
+
+Open: `both` refuses to publish a unit that R5a-8 would refuse only once R5a-8
+is built; until then the verdict comparison (decision 67) fails such a unit.

@@ -321,7 +321,7 @@ against it.
 | K3 | Effect, not tail, as a block | `compile_effect_block_output` (C:2554), `compile_if_effect_output` (C:4761), `compile_switch_effect_block` (C:5800), `compile_effect_if` (V:1123) | `BlockOutput` | `Cont::Effect(Tail::No)` followed by `output_as_block` |
 | K4 | Declare | `compile_let_binding_output` (C:2411), `compile_if_binding_block` (C:2699), `compile_switch_binding_block` (C:2750), `compile_string_switch_binding_block` (C:2775), `compile_short_circuit_binding_block` (C:2859) | `BlockOutput` ending in the declaration of `id` | `Cont::Declare(kind, id)` |
 | K5 | Assign | `compile_assign_to_target_output` (C:5331), `compile_if_assignment_block` (C:4873), `compile_test_assignment_block` (C:4895), `compile_switch_assignment_block` (C:5485), `compile_switch_value_block` (C:5306) | `BlockOutput` assigning `id` on every path that falls through | `Cont::Assign(id)` |
-| K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block_with_fallback` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
+| K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
 | K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special cases `compile_eta_wrapped_runtime_alias` (X:443), `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
@@ -395,7 +395,7 @@ Every function name of the files below, by row.
 | H7 | `compile_for_loop` 2074, `compile_for_of` 2154, `lower_ocaml_for_range_direction` 6717 |
 | H6 | `compile_recursive_bindings_output` 2215, `compile_recursive_binding` 2244, `compile_recursive_self_binding_makeblock` 2293, `recursive_dummy_object_expr` 2345, `recursive_self_binding_field_info` 2371, `letrec_bindings` 6625, `recursive_function_binding_value` 6692, `binding_is_ocaml_scc_function` 6696, `recursive_binding_group_is_function_only` 6700, `sort_recursive_binding_group` 6710 |
 | K4 | `compile_let_binding` 2400, `compile_let_binding_output` 2411, `compile_if_binding_block` 2699, `compile_switch_binding_block` 2750, `compile_string_switch_binding_block` 2775, `compile_short_circuit_binding_block` 2859, `compile_declared_if_block` 4926, `prepend_declaration_or_fold_final_assignment` 5070, `declare_compiled` 6648 |
-| K6 | `compile_return_block` 2917, `compile_return_output_inner` 2924, `compile_return_output` 3067, `compile_short_circuit_return_output` 3075, `reorder_fallthrough_return_clauses` 3835, `grouped_return_string_clauses` 3847, `lambda_contains_statement_value_form` 5016, `try_fold_effect_only_return_tail` 5118, `compile_if_return_output` 5144, `compile_test_return_block` 5216, `compile_test_return_block_with_fallback` 5231, `compile_switch_return_block` 5652, `compile_switch_return_block_inner` 5666, `compile_string_switch_return_block` 5749, `compile_string_switch_return_block_inner` 5758, `return_case_needs_break` 6643, `return_compiled` 6658 |
+| K6 | `compile_return_block` 2917, `compile_return_output_inner` 2924, `compile_return_output` 3067, `compile_short_circuit_return_output` 3075, `reorder_fallthrough_return_clauses` 3835, `grouped_return_string_clauses` 3847, `compile_if_return_output` 5144, `compile_test_return_block` 5216, `compile_test_return_block_with_fallback` 5231, `compile_switch_return_block` 5652, `compile_switch_return_block_inner` 5666, `compile_string_switch_return_block` 5749, `compile_string_switch_return_block_inner` 5758, `return_case_needs_break` 6643, `return_compiled` 6658 |
 | K14 | `compile_staticcatch_in_return` 3091, `staticcatch_takes_pseudo_jump`, `any_child` 6614, `handler_has_static_raise_like_ocaml` 7509, `no_static_raise_in_handler_like_ocaml` 7520, `lambda_has_exit` 7524, `lambda_contains_static_raise_to_label` 7542. Deleted by S3.5 (4.6): `handler_returns_unit_undefined`, `staticcatch_handler_is_identity_binding`, `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump`, `handler_is_pure_outward_static_raise_forwarder`, `active_static_raise_target_exists`, `return_handler_requires_explicit_staticcatch_jump`, `handler_is_inlineable_pure_return_static_raise_dispatch`, `pure_return_static_raise_dispatch_has_terminal_value`, `lambda_requires_explicit_staticcatch_jump`, `lambda_contains_static_raise`, `lambda_contains_staticcatch`, `switch_cases_contain_static_raise_to_label`, `string_switch_cases_contain_static_raise_to_label`, `lambda_is_direct_static_raise_to_label`, `switch_cases_contain_nontrivial_static_raise_to_label`, `string_switch_cases_contain_nontrivial_static_raise_to_label`, `lambda_has_multiple_static_raises_to_label`, `lambda_static_raise_count_to_label`, `lambda_contains_static_raise_to_other_label` |
 | K13 | `compile_fallthrough_staticcatch_tail_loop_return_output` 3439, `compile_fallthrough_staticcatch_return_output` 3463, `compile_fallthrough_static_raise_return_output` 3485, `with_fallthrough_return_handler` 3516, `active_fallthrough_return_handler` 3831 |
 | K8 | `with_try_body_context` 3543 |
@@ -874,6 +874,15 @@ result. An eligible body containing an unsupported construct returns that
 construct's reason. This function is in C, not X; X's similarly named
 `external_module_id` (X:581) handles JavaScript imports, not `.cmj` inlining.
 
+A module that was asked for is imported also when no reference to it is left, if
+it has an effect. `registered_modules` holds the modules in the order in which
+they were first asked for: by a pass that reads its exports, by the lowering of a
+member, by the first reference to an external module, or by `import`. The first
+entry decides whether the import is static (lam_compile_env.ml:51-160): `A.x`
+before `import(A.y)` keeps the static import, `A.x` after it does not. Such an
+import shadows no global, since only a module the program reads does
+(js_pass_external_shadow.ml:60-75).
+
 **Cost obligations.** One source visit per argument, one linear spec assembly,
 one reverse summary for X11 and one generic sequencing pass. Count holds and
 argument steps at 10,000 call arguments and 10,000 labelled object fields.
@@ -946,17 +955,17 @@ Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
 Row R5, in order:
 
-1. if neither branch contains a form that needs statements
-   (`lambda_contains_statement_value_form` (C:5016)) and both `R(t)` and `R(e)` are
-   expression statements followed by one `return`
-   (`try_fold_effect_only_return_tail` (C:5118)): `return cond(c, seq_t, seq_e)`,
-   finished, where `seq` joins the statements and the returned value with
-   `js_seq` (J-M1);
-2. else if both are free: `return cond(c, t, e)`, finished;
-3. else `compile_test_return_block_with_fallback` (C:5231) on `R(t)`, `R(e)`: both
-   exactly one `return`: `if_` (which folds them, J-S3 rule 4); `R(e)` exactly
-   one `return`: **one block statement** holding `if (!c) R(e)` followed by
-   `R(t)`; else `if_(c, R(t), R(e))`. Not finished.
+1. if both are free: `return cond(c, t, e)`, finished
+   (`compile_return_conditional`). Legacy asks the values first, as OCaml does
+   (`lam_compile.ml:1637-1643`), and lowers to returns only when one branch
+   needs statements;
+2. else `if_(c, R(t), R(e))` (`compile_test_return_block`), whose rules fold two
+   single returns and put a kept branch behind its guard. A guard and the branch
+   behind it are one block after statements of the test. Not finished.
+
+At first legacy built the value from the statements of the two returns. That
+lost the nesting of a sequence, and took the statement `c();` of a conditional
+with pure arms for a value, so branches were merged that OCaml keeps apart.
 
 Row R6: both free (when tried): `return cond(c, t, e)`, finished. Else
 `T = R(t)`, `E = R(e)`: if the test is a conjunction, `T` ends in `continue`
@@ -968,8 +977,7 @@ and `E` ends in `return`, `throw` or `break`: a plain `if (!c) E'` followed by
 (`lam_compile.ml:1636-1712`): the branches are lowered in **VR**; both free
 gives `return cond(c, t, e)`; otherwise the branches lowered in **R** are
 given to `S.if_`. In **VR** a short circuit is a conditional
-(`lam_compile.ml:1258-1259`), which is what stage 1 of row R5 reconstructs
-from statements, and a self tail call is the loop jump, which is what the
+(`lam_compile.ml:1258-1259`; `compile_tail_value` in legacy), and a self tail call is the loop jump, which is what the
 test in row R6 approximates. The new lowering therefore implements:
 
 | Continuation | `probe` target for `t`, `e` | Both free | Otherwise |
@@ -978,9 +986,9 @@ test in row R6 approximates. The new lowering therefore implements:
 | **D** | `A(id)` | `Free::Cond`, realized as `let id = cond(...)` | row R2 |
 | **A** | `A(id)` | `Free::Cond`; realized by row R3 on the two branches realized in **A** | row R3 |
 | **E** | `E` | row R4 step 1 on the two `Free`s | row R4 steps 2 to 4, where a `Free` branch that is needed as statements is realized in **E** |
-| **R** | `R` | `return cond(c, t, e)`, finished | `S.if_` on the two outputs, with the block wrapper of row R5 step 3 |
+| **R** | `R` | `return cond(c, t, e)`, finished | `S.if_` on the two outputs, with the block wrapper of row R5 step 2 |
 
-Row R5 step 3's wrapper and row R6's guard merge are legacy forms
+Row R5 step 2's wrapper and row R6's guard merge are legacy forms
 that OCaml reaches through `S.if_` and block wrappers. They are ported as
 written and are the first place to look when `Check` reports a difference in
 a conditional. Row R5 had a step 0 without a counterpart in OCaml: in a
@@ -991,9 +999,7 @@ at the end of a function only (js_dump.ml `function_body`).
 
 S3.6 also found a separate legacy discrepancy: R6's value probe changed a
 short circuit under a conditional to `&&`/`||`, unlike OCaml's
-`NeedValue should_return`. The legacy path now folds return blocks for
-expression-only branches, preserving conditional returns, and reuses the
-blocks when folding fails. `tests/tests/src/lowering_tail_short_circuit.res`
+`NeedValue should_return`; `compile_tail_value` keeps the conditional. `tests/tests/src/lowering_tail_short_circuit.res`
 is the reference-compiler fixture. R6 retains the block produced by `S.if_`
 when it follows statements of the test; the explicit conjunction/continue
 guard remains unwrapped.
@@ -1019,7 +1025,7 @@ Incidental, all three stay in the lowering:
 
 - which branch is negated or swapped depends on the order in which the rules
   of `if_` and of rows R2 to R4 are tried; the rule lists are normative;
-- row R5 step 3 constructs one block, but `compile_return_output`
+- row R5 step 2 constructs one block, but `compile_return_output`
   (`compiler-rust/src/lambda/lam_compile.rs:3179`) then calls `unnest_block`
   on the whole output. When the test has no statements the block is the only
   statement and is removed; after statements of the test it stays one of
@@ -1042,12 +1048,6 @@ How the rows are carried out (`bir/lower/cond.rs`):
 - in **R**, `if_` is applied in place (rules 0 to 6 of J-S3 on runs): rule 5
   and rule 6 leave the kept branch where it is. The result is wrapped in one
   block only after statements of the test;
-- row R5 step 1 reads the statements the branches produced in **R**. Its
-  legacy gate, `lambda_contains_statement_value_form` (C:5139), is the L flag
-  `HAS_STATEMENT` of the two branches (7.1), read when the conditional is
-  entered. S3.5 added it: the gate decides for a branch that is a string
-  switch of one complete case, or a static catch in the cheap form, whose
-  statements are effects followed by one return;
 - in **E** a branch that needs statements has the effect of its value pushed
   when the branch is complete (`compiled_to_effect_block` (C:4875)); the
   output of the row is a statement, also when it is one expression.
@@ -1247,7 +1247,12 @@ Source locations (only with source maps on; `source_map_enabled`):
   flatten pass splits the comma and drops its location. An effect conditional
   is a value only when both branches are values with an effect; with a pure
   branch, or two, it is a statement (`compiler/core/lam_compile.ml:1645-1662`)
-  and ends the comma. A branch that is one block is opened before it is located
+  and ends the comma, also when it is the empty block of a pure test, until
+  `append_output` opens a part that is one block. A constant, a variable, a
+  function or the member of another module in effect position is `dummy` and
+  leaves the part before it as it is (`compiler/core/js_output.ml:46` and
+  `:121`); the member of a local module is a property read and stays
+  (`compiler/core/lam_compile.ml:1840-1842`). A branch that is one block is opened before it is located
   (`output_as_block`);
 - V and the lowering both keep every comma, with and without source maps, so
   the text does not depend on source maps;
@@ -1781,7 +1786,6 @@ the 952 shapes agree.
 
 Three more places where the code needed what this document did not say:
 
-- row R5 step 1 needs the fact `HAS_STATEMENT` (3.6, 7.1);
 - a variable the lowering assigns is not `ASSIGNED` for sequencing (7.1);
 - the jump table is indexed by catch header, not by label (4.1).
 
@@ -1830,7 +1834,7 @@ Design (`compile_recursive_let`, `lam_compile.ml:507-575`; `compile_apply`,
 
 The L arena records whether a recursive function has a self tail call during
 construction/import, not lowering. Tail candidates are concatenated in the
-same `control_facts` immediate-child fold as `HAS_EXIT` and `HAS_STATEMENT`. Tail-position children concatenate bounded
+same `control_facts` immediate-child fold as `HAS_EXIT`. Tail-position children concatenate bounded
 segments of pooled callee candidates; a `LetRec` matches the candidates of
 each function against its binding. Candidate cells survive node relocation,
 and the independent validator rebuilds the answer. The lowering reads this
@@ -2287,7 +2291,7 @@ limit: the bound is the smaller tree's node count plus compared literal bytes.
 | | | 4: each branch is exactly one `return` | `return cond(test, a, b)` |  |
 | | | 5: else is exactly one `return` | one block: `if (!test) return b;` followed by then |  |
 | | | 6: then ends in `return`, `throw`, `continue` or `break` | one block: `if (test) then` followed by else |  |
-| | | 7: each branch is exactly one assignment, to the same target (`same_assignment_target` (B:1522)) | `target = cond(test, a, b)` |  |
+| | | 7: each branch is exactly one assignment, to the same local variable (`same_assigned_variable`; `js_stmt_make.ml:277-306`) | `target = cond(test, a, b)` |  |
 | | | 8: each branch is exactly one expression statement | the statement `cond(test, a, b)` |  |
 | | | 9: then is exactly `if (c2) t2 else e2`, and `e2` equals else, or `t2` (not empty) equals else | `if_(test && c2, t2, e2)`; `if_(test && !c2, e2, t2)` |  |
 | | | 10: else is exactly `if (c2) t2 else e2`, and then (not empty) equals `t2`, or equals `e2` | `if_(test \|\| c2, then, e2)`; `if_(test \|\| !c2, then, t2)` |  |
@@ -2317,7 +2321,7 @@ of 1.3.
 | J-M8 | `int32_lsr` (E:596), `int32_bxor` (E:614), `int32_band` (E:631) | two integer literals for lsr/xor only (band does not fold literals); `(x >>> n) >>> 0`; `(x \| 0) >>> 0`; `x ^ (y >>> 0)`; `(x \| 0) & y` | the result; the redundant operation dropped | `jm8_int32_lsr`, `jm8_int32_bxor`, `jm8_int32_band` |
 | J-M9 | `ocaml_typeof_expr` (E:640) | a number or length; a string; an array; a boolean | `"number"`, `"string"`, `"object"`, `"boolean"` | `jm9_typeof` |
 | J-M10 | `int_bnot` (E:835) | an integer literal | the result | `jm10_int_bnot` |
-| J-M11 | `pure_indexed_block_item` (E:664), `pure_record_field_item` (E:695), `direct_projection_from_pure_literal` (E:711), `poly_var_tag_access` (E:740), `poly_var_value_access` (E:750) (called from `compile_field_access` (K:186)) | a field of a strictly pure array or block literal | the element | `jm11_projection`, `jm11_poly_var_access` |
+| J-M11 | `pure_indexed_block_item` (E:664), `pure_record_field_item` (E:695), `array_index` (E:711), `poly_var_tag_access` (E:740), `poly_var_value_access` (E:750) (called from `compile_field_access` (K:186)) | a field of a strictly pure array or block literal | the element | `jm11_projection`, `jm11_poly_var_access` |
 | J-M12 | `interpolated_template` (E:844) | a value that is a string or template literal without a comment | merged into the neighbouring segments; with no value left, a template literal | `jm12_interpolated_template` |
 | J-M13 | `int32_div_expr` (C:6174, formerly C:6033), `int32_mod_expr` (C:6190, formerly C:6049) | `len / 2`; nonzero integer divisor; two integer literals | Division: `len >> 1`; plain division with `\| 0`; wrapped quotient. Modulo stays a plain `%`, without coercion or literal folding. A divisor that may be zero: `Primitive_int.div`/`mod_` when checks are on | `jm13_int32_div`, `jm13_int32_mod` |
 | J-M14 | `push_effect_expression` (O:339), `push_s_exp` (O:368) | a value used as a statement | nothing for a strictly pure value (`push_effect_expression`), else J-S1 of the whole value: a pure part of a sequence stays, and the seal splits it (js_output.ml:64) | `jm14_push_effect_expression`, `jm14_push_s_exp` |
@@ -2328,8 +2332,7 @@ Not rewriting: the comparison helpers of E (`comparison_to_binop` (E:161),
 the comparison arms of `compile_primitive_js` (P:188) fold; `iife` (E:780),
 `fun_expr` (E:786), `string_switch_iife` (E:807), `raw_typeof_comparison` (E:653) and
 `is_type_object_expr` (E:831) build nodes; `js_stmt_make.rs` holds predicates only
-(`block_terminates` (S:9), `strict_single_return_expr` (S:18),
-`block_finishes_output` (S:29)).
+(`block_terminates` (S:9), `block_finishes_output` (S:29)).
 
 The lowering also builds nodes without a constructor, on purpose: a plain
 `If` at C:4147 so that rule 2 of J-S3 does not swap it back, a plain `===` in
@@ -2445,15 +2448,14 @@ maintained fact that answers it in `Bir`. The flags are computed when a node
 is built, from the children's flags, as `PURE` is (B.4). `NodeFlags` has no
 free bit: J expression nodes do not use `VALUE_UNUSED`, `DEAD` or `NO_ALLOC`,
 so the J flags below reuse those positions, and L nodes do not use
-`JS_CHAR_PRESENT` or `JS_LOC_PRESENT`, which `HAS_EXIT` and `HAS_STATEMENT`
-reuse. `Var` is an operation of both levels and carries neither L flag.
+`JS_CHAR_PRESENT`, which `HAS_EXIT` reuses. `Var` is an operation of both
+levels and does not carry the L flag.
 
 | Legacy walk | Asked by | Fact |
 | --- | --- | --- |
 | `lam_analysis::no_side_effects` | the predicates of K14 | `PURE` (B.4) |
 | `has_exit_code(handler, in table)`, `has_exit_code(handler, any)`, `lambda_has_exit` (C:7524) | flattening (4.1 step 1), the cheap form's test, `break` in a return continuation (3.9 step 4, 4.1) | L flag `HAS_EXIT`: the subtree contains an `Exit` that is not under a `Fun`. Clear answers at once. Set: for "any" it is the answer; for "in table" the handler is walked, pruned by the flag |
 | `function_has_self_tailcall` (C:6772) | 5.1 | none needed: `triggered` |
-| `lambda_contains_statement_value_form` (C:5016) | 3.6 row R5 step 1 | L flag `HAS_STATEMENT`: the subtree contains, not under a `Fun`, a switch, catch, exit, try, loop, assignment, `Break` or `Continue`. `probe` does not answer it: a branch that is not free can still lower to effects followed by one return |
 | every `lambda_contains_*`, `*_requires_explicit_*`, `uses_*fallthrough*` of row K14 (deleted by S3.5) | 4.1 | none needed: `in_catch` and `HAS_EXIT` |
 | `free_variables(body)` | `compile_for_of` (C:2154) | `uses[v] == 0` |
 | `arena_assigned_variables` (whole unit, and per inlined body in `extend_assignable` (A:280)) | `delay_safe` (A:28) | `ASSIGNED` |
@@ -2495,7 +2497,6 @@ reuse. `Var` is an operation of both levels and carries neither L flag.
 | label numbers (4.5) | five integers per output that has labels; one prefix sum per group | linear in the labels and conditionals of a group that has labels |
 | `realize` | each node of a `Free` once | a `Free` is realized once |
 | a conditional (3.6) | constant, plus the statements of a branch that becomes a list (copied once) or is discarded; a branch kept as the statements after a guard is not read | each statement is written once and copied to a list once. Measured at 10,000 nested conditionals whose innermost branch needs a statement: 20,001 copies in **V** and **A**, 10,000 in **R** |
-| row R5 step 1 | the expression statements that lead each branch, stopping at the first other statement | a statement leads the branch of one conditional: an enclosing branch starts with a guard or with other statements, unless a test in between is a boolean literal (rule 0 keeps its branch without a guard) |
 | `S.if_` | `norm::js3_simplify_if` takes two list-pool handles; shared rules 0 to 6 also accept statement-stack run handles so retained tails stay in place | consumed statements and shells, plus structural comparisons and J expression rules; no per-branch vectors |
 
 S3.9 primitive costs: the resume is two `u32` handles (8 bytes), retaining
@@ -3559,6 +3560,14 @@ lowering is never made to differ from its oracle.
 
 ### 8.2 Exports
 
+`lam_compile_main::handle_exports` prepares the Lambda term both lowerings read.
+It splits the program into its toplevel groups, drops the functions, aliases and
+pure bindings that nothing reaches (`remove_unreachable`, lam_dce.ml:41), binds
+the exports, and makes one group of the expressions that end the program
+(`join_last_expressions`, js_output.ml:140): a pure expression there is a use of
+what it reads. A flat `make` alias is a group after them, so with one there is no
+such end.
+
 Export extraction and coercion are not lowering of a construct: they run
 after `compile_expr`, on the JS IR
 (`extract_toplevel_exports` (O:209), `coerce_toplevel_exports_with_name_reservations` (C:987),
@@ -3731,6 +3740,45 @@ Each with the experiment that settles it; resolved rows retain their measured re
 | Q9 | The exact order and holding rules of external arguments (S3.8) | the table S3.8 writes first, from X |
 | Q10 | Termination measures for J-E7 and J-S3 (section 6) | S3.2 |
 | Q11 | Whether invariant P1 (1.5) holds for every construct: `probe` then `realize` equals a direct lowering | the debug assertion, on from S3.3 |
+
+### 10.1 Programs that OCaml writes differently
+
+Found by programs of two and three files, generated at random. Both lowerings
+write the same text. Each program does what OCaml's does, but for the first,
+where an import of `a` or `f` fails. None is accepted: each is open.
+
+1. *A `throw` that ends the program.* The declarations before it that only an
+   export reads and the export list are gone; OCaml keeps them.
+
+   ```rescript
+   let a = eff(1)
+   let f = () => a
+   throw(Not_found)
+   ```
+2. *A pair in a pair.* `let l14 = eff(3); log(l14)`, where OCaml writes
+   `log(eff(3))`; the same for an element of an array. In a branch of a
+   conditional, the declaration also takes the `else` away: the branch is
+   written after the `if`.
+
+   ```rescript
+   let _ = log({let (l12, _) = {let (l14, _) = (eff(3), 2); (l14, l14)}; l12})
+   ```
+3. *A test of two switches.* The temporary of `&&`, `let tmp = false`, is
+   declared after the first test and not before it. Nothing reads or writes it
+   before its declaration: the first test uses a temporary of its own.
+
+   ```rescript
+   type v = V0 | V1(int) | V3(int)
+   let test = (x: v) =>
+     if (switch x { | V0 | V3(_) => true | _ => false }) &&
+        (switch x { | V1(_) | V3(_) => true | _ => flag }) { log(2) }
+   ```
+4. *One name in a module and at the toplevel.* With `module Q = {let al = M.x}`
+   before `let al = M.x`, OCaml declares and exports `al$1`, and this compiler
+   exports the first `al`, which has the same value. In larger programs only.
+5. *A function that calls a member of another module with its parameters.*
+   `function f(n) { return A.r2(n); }`, where OCaml writes `let f = A.r2`. In
+   larger programs only, where the function is the argument of a functor.
 
 ### S3.6 measured lowering work
 

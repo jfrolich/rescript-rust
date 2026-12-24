@@ -6,9 +6,7 @@
 //! declaration has a row, a change goes only where it is read, and each of
 //! the seven bits of a row or a parameter is set once.
 
-use super::decl::{
-    ABSTRACT, DeclRow, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
-};
+use super::decl::{ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT};
 use super::expand::{IMMEDIATE_TYPE, MAY_NEG, MAY_POS};
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
@@ -305,18 +303,21 @@ impl Decls {
     /// about a variable that is in a parameter and is none
     /// (typedecl.ml:1187-1234): a declaration with one declines
     /// ([`Declined::Constraint`], R5a-8). `Varying_anonymous` needs a stated
-    /// result (R6c).
+    /// result (R6c). The signs of a type whose name starts with `#` are not
+    /// checked (`is_hash`, 1360-1362 and 1427-1431); `@immediate` is.
     ///
     /// OCaml's rounds only add bits, and every rule keeps the order of the
     /// variances, so they end in the least solution, which does not depend on
     /// the order of the reads (CHECKER_REWRITE 10.17).
     ///
     /// Ends: a type and a parameter are read again only when they got a bit
-    /// they had not, and there are seven. Cost: 2 steps a parameter, 1 a
-    /// type, and 1 a part for each time its type or its parameter grew.
+    /// they had not, and there are seven. Cost: 3 steps a parameter and 1 more
+    /// each time it grew, 1 a type, and 1 a part, once made and once for each
+    /// time its type or its parameter grew; [`Decls::immediacies`] besides.
     pub(super) fn properties(
         &mut self,
         c: &mut Checker,
+        arena: &ParseArena,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
         self.properties.clear();
@@ -364,18 +365,19 @@ impl Decls {
                 param = properties.params[param as usize].same;
             }
         }
-        for at in self.group..self.group + self.group_len {
+        for (at, declaration) in (self.group..).zip(group) {
             let row = self.rows[at as usize];
+            let signs = !arena
+                .get_string(declaration.ptype_name.txt)
+                .starts_with('#');
             let mut injective = 0;
             for position in 0..u32::from(row.arity) {
                 #[cfg(test)]
                 super::steps::tick();
                 let at = row.params - base + position;
                 let param = self.properties.params[at as usize];
-                if param
-                    .stated
-                    .refuses(self.properties.flows[param.flow as usize].variance)
-                {
+                let variance = self.properties.flows[param.flow as usize].variance;
+                if signs && param.stated.refuses(variance) {
                     return Err(Stop::Error);
                 }
                 if position < 32 && c.types.occurs[(first + at) as usize] & INJECTIVE != 0 {
@@ -393,7 +395,8 @@ impl Decls {
     /// A variant is when every constructor is a constant; an abstract type
     /// when it says so; an abbreviation when the type its manifest names is,
     /// and that one is done before it ([`super::decl_checks::Checks::order`]).
-    /// 2 steps a declaration.
+    /// `type t = |` is no syntax, so no variant without constructors gets here;
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -419,13 +422,12 @@ impl Decls {
                 self.set_immediate(c, type_index);
             }
         }
-        let refused =
-            |row: &DeclRow| row.flags & (IMMEDIATE | MARKED_IMMEDIATE) == MARKED_IMMEDIATE;
-        if self.rows[group.start as usize..group.end as usize]
-            .iter()
-            .any(refused)
-        {
-            return Err(Stop::Error);
+        for row in &self.rows[group.start as usize..group.end as usize] {
+            #[cfg(test)]
+            super::steps::tick();
+            if row.flags & (IMMEDIATE | MARKED_IMMEDIATE) == MARKED_IMMEDIATE {
+                return Err(Stop::Error);
+            }
         }
         Ok(())
     }

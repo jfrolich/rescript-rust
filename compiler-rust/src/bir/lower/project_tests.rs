@@ -230,6 +230,34 @@ function run(a) {
 }
 
 #[test]
+fn a_read_in_a_recursive_module_that_stands_before_its_block_stays() {
+    // `module rec X = { let h = () => ext(w[0]); .. } and W = { let k = () =>
+    // ext(x[0]); .. }`: a member is its declarations and then its block. `h`
+    // stands before `w`, `k` after `x` and before `w`
+    // (tests/tests/src/rec_module_test.res).
+    let [x, w, h, k] = [id("x", 20), id("w", 21), id("h", 22), id("k", 23)];
+    let (text, done) = projected(|a| {
+        let member = |a: &mut LamArena, name: Ident, reads: &[Ident]| {
+            let args: Vec<Lam> = reads.iter().map(|read| item(a, *read, 0)).collect();
+            let body = ext_call(a, &args);
+            let function = lambda(a, &[], body);
+            let elements = [a.var(name), int(a, 1)];
+            let block = Shape::Tuple.make(a, &elements);
+            a.let_(LetKind::Strict, name, function, block)
+        };
+        let (first_member, second_member) = (member(a, h, &[w]), member(a, k, &[x, w]));
+        let args = [item(a, x, 0), item(a, w, 0), a.var(x), a.var(w)];
+        let body = ext_call(a, &args);
+        let body = a.letrec(&[(x, first_member), (w, second_member)], body);
+        lambda(a, &[first()], body)
+    });
+    assert!(text.contains("let h = () => ext(w[0]);"), "{text}");
+    assert!(text.contains("let k = () => ext(h, w[0]);"), "{text}");
+    assert!(text.contains("return ext(h, k, x, w);"), "{text}");
+    assert_eq!(done.projected_reads, 3);
+}
+
+#[test]
 fn a_read_that_the_splice_moves_behind_its_block_is_replaced() {
     // `f` is used once, by the tail call of the body: its statements stand
     // after `x` then.

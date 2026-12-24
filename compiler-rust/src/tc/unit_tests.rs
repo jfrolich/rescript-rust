@@ -713,13 +713,13 @@ fn a_unit_is_linear() {
         "groups",
         |n| lines(n, |at| format!("type t{at} = int")),
         Ok(()),
-        30,
+        31,
     );
     linear(
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        33,
+        34,
     );
     linear(
         "members of one type",

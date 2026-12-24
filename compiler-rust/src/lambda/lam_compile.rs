@@ -458,11 +458,15 @@ pub struct LambdaCompiler {
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
     pub(crate) external_module_ids: AHashMap<ExternalModuleCacheKey, Ident>,
-    /// The modules of `Lam_compile_env.cached_tbl` that the compilation
-    /// registers: each external module where its first reference is compiled
-    /// (`add_js_module`, lam_compile_env.ml:65-95), and the modules of dynamic
-    /// imports. `populate_required_modules` imports them also when the program
-    /// no longer reads them.
+    /// The modules of `Lam_compile_env.cached_tbl`, in the order in which they
+    /// were first asked for: another module where a table of its exports is
+    /// first read, by a pass of the optimizer too (`cached_cmj_table`), an
+    /// external module where its first reference is compiled (`add_js_module`,
+    /// lam_compile_env.ml:65-95), and the modules of dynamic imports.
+    /// `populate_required_modules` imports them also when the program no longer
+    /// reads them. The first entry of a module decides whether that import is
+    /// static, as it does in OCaml: `Lam_module_ident.Cmp` does not compare
+    /// `dynamic_import`, and a key of the table is not replaced.
     pub(crate) registered_modules: Vec<ModuleId>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
@@ -776,45 +780,41 @@ impl LambdaCompiler {
         .entered();
         self.external_module_ids.clear();
         self.registered_modules.clear();
+        self.cmj_constant_cache.clear();
+        self.cmj_arity_cache.clear();
+        self.cmj_lambda_cache.clear();
         self.if_return_finished.clear();
         self.j = JsArena::new();
-        let mut simplified =
+        let simplified =
             crate::timing::measure(crate::timing::Phase::LambdaOptimization, || {
                 let _phase = info_span!("compiler.lambda_simplify").entered();
                 let jsx_preserve = self.jsx_preserve;
                 let module_path_resolver = self.module_path_resolver.as_ref();
                 let cross_module_inline = self.cross_module_inline;
-                let mut cmj_lambda_cache: AHashMap<
-                    String,
-                    Option<Arc<crate::lambda::CmjExportLambdas>>,
-                > = AHashMap::new();
                 let lam_locs = &mut self.lam_locs;
-                let mut cmj_arity_cache: AHashMap<
-                    String,
-                    Option<Arc<AHashMap<String, CmjExportArity>>>,
-                > = AHashMap::new();
-                let mut external_arity = |module_id: &Ident, field_name: &str| {
-                    cached_cmj_table(&mut cmj_arity_cache, module_id.name(), || {
-                        module_path_resolver.as_ref().and_then(|resolver| {
-                            resolver.module_cmj_export_arities(module_id.name())
-                        })
-                    })?
-                    .get(field_name)
-                    .cloned()
-                    .map(cmj_export_arity_to_external)
-                };
+                let registered = std::cell::RefCell::new(&mut self.registered_modules);
                 if let Some(unit) = &self.shadow_unit {
                     // The same resolvers the passes below get. Inlined
                     // bodies bring locations: the shadow run keeps its own.
+                    // So it does its tables: a module it asks for is not
+                    // registered.
                     let mut shadow_locs = lam_locs.clone();
+                    let mut cmj_lambda_cache = AHashMap::new();
+                    let mut cmj_arity_cache = AHashMap::new();
+                    let mut shadow_arity = |module_id: &Ident, field_name: &str| {
+                        cached_cmj_table(&mut cmj_arity_cache, module_id, &mut vec![], || {
+                            module_path_resolver?.module_cmj_export_arities(module_id.name())
+                        })?
+                        .get(field_name)
+                        .cloned()
+                        .map(cmj_export_arity_to_external)
+                    };
                     let mut shadow_inline = |module_id: &Ident, field_name: &str| {
                         if !cross_module_inline {
                             return None;
                         }
-                        cached_cmj_table(&mut cmj_lambda_cache, module_id.name(), || {
-                            module_path_resolver.as_ref().and_then(|resolver| {
-                                resolver.module_cmj_export_lambdas(module_id.name())
-                            })
+                        cached_cmj_table(&mut cmj_lambda_cache, module_id, &mut vec![], || {
+                            module_path_resolver?.module_cmj_export_lambdas(module_id.name())
                         })?
                         .import(field_name, &mut shadow_locs)
                     };
@@ -824,18 +824,27 @@ impl LambdaCompiler {
                         unit,
                         jsx_preserve,
                         &mut shadow_inline,
-                        &mut external_arity,
+                        &mut shadow_arity,
                     )
                     .err();
                 }
+                let mut external_arity = |module_id: &Ident, field_name: &str| {
+                    let registered = &mut registered.borrow_mut();
+                    cached_cmj_table(&mut self.cmj_arity_cache, module_id, registered, || {
+                        module_path_resolver?.module_cmj_export_arities(module_id.name())
+                    })?
+                    .get(field_name)
+                    .cloned()
+                    .map(cmj_export_arity_to_external)
+                };
+                // OCaml asks for the module also when it inlines nothing of it
+                // (lam_pass_remove_alias.ml:151).
                 let mut external_inline = |module_id: &Ident, field_name: &str| {
-                    if !cross_module_inline {
-                        return None;
-                    }
-                    cached_cmj_table(&mut cmj_lambda_cache, module_id.name(), || {
-                        module_path_resolver.as_ref().and_then(|resolver| {
-                            resolver.module_cmj_export_lambdas(module_id.name())
-                        })
+                    let registered = &mut registered.borrow_mut();
+                    cached_cmj_table(&mut self.cmj_lambda_cache, module_id, registered, || {
+                        module_path_resolver
+                            .filter(|_| cross_module_inline)?
+                            .module_cmj_export_lambdas(module_id.name())
                     })?
                     .import(field_name, lam_locs)
                 };
@@ -845,12 +854,9 @@ impl LambdaCompiler {
                     jsx_preserve,
                     &mut external_inline,
                     &mut external_arity,
+                    &self.flat_make_paths,
                 )
             });
-        crate::lambda::lam_compile_main::add_flat_make_aliases(
-            &mut simplified,
-            &self.flat_make_paths,
-        );
         self.awaited_units =
             crate::lambda::lam_compile_main::awaited_units(&simplified.arena, simplified.lam);
         self.assignable = crate::lambda::lambda_traverse::arena_assigned_variables(
@@ -891,6 +897,7 @@ impl LambdaCompiler {
                 cross_module_inline: self.cross_module_inline,
                 check_div_by_zero: self.check_div_by_zero,
                 jsx_preserve: self.jsx_preserve,
+                registered: &self.registered_modules,
                 ..Default::default()
             }))
         } else { None };
@@ -1089,14 +1096,7 @@ impl LambdaCompiler {
                 &mut required_modules,
             );
             for module in std::mem::take(&mut self.registered_modules) {
-                if required_module_side_effect_reason(
-                    self.module_path_resolver.as_ref(),
-                    std::slice::from_ref(&module),
-                )
-                .is_some()
-                {
-                    required_modules.insert(module);
-                }
+                add_if_impure(self.module_path_resolver.as_ref(), &module, &mut required_modules);
             }
             populate_required_modules(
                 self.module_path_resolver.as_ref(),
@@ -1415,7 +1415,7 @@ impl LambdaCompiler {
         }
 
         let resolver = &self.module_path_resolver;
-        cached_cmj_table(&mut self.cmj_lambda_cache, module.id.name(), || {
+        cached_cmj_table(&mut self.cmj_lambda_cache, &module.id, &mut self.registered_modules, || {
             resolver
                 .as_ref()
                 .and_then(|resolver| resolver.module_cmj_export_lambdas(module.id.name()))
@@ -1444,7 +1444,7 @@ impl LambdaCompiler {
         }
 
         let resolver = &self.module_path_resolver;
-        let arities = cached_cmj_table(&mut self.cmj_arity_cache, module.id.name(), || {
+        let arities = cached_cmj_table(&mut self.cmj_arity_cache, &module.id, &mut self.registered_modules, || {
             resolver
                 .as_ref()
                 .and_then(|resolver| resolver.module_cmj_export_arities(module.id.name()))
@@ -2013,46 +2013,7 @@ impl LambdaCompiler {
                 }
             }
             Node::If { cond, then_, else_ } => {
-                let cond_compiled = self.compile_expr(a, cond);
-                let mut prelude = cond_compiled.prelude;
-                let then_compiled = self.compile_expr(a, then_);
-                let else_compiled = self.compile_expr(a, else_);
-                if then_compiled.prelude.is_empty() && else_compiled.prelude.is_empty() {
-                    Compiled {
-                        prelude,
-                        expr: JE::cond(
-                            cond_compiled.expr,
-                            then_compiled.expr,
-                            else_compiled.expr,
-                            &mut self.j,
-                        ),
-                        finished: OutputFinished::False,
-                    }
-                } else {
-                    let tmp = self.fresh_tmp_ident();
-                    let then_block = self.compile_assign_to_target_block(a, &tmp, then_);
-                    let else_block = self.compile_assign_to_target_block(a, &tmp, else_);
-                    prelude.push(JS::variable(
-                        VarDecl {
-                            ident: tmp,
-                            value: None,
-                            property: LetKind::Strict,
-                            ident_info: IdentInfo::default(),
-                        },
-                        &mut self.j,
-                    ));
-                    prelude.push(JS::if_(
-                        cond_compiled.expr,
-                        &then_block,
-                        &else_block,
-                        &mut self.j,
-                    ));
-                    Compiled {
-                        prelude,
-                        expr: JE::var(tmp, &mut self.j),
-                        finished: OutputFinished::False,
-                    }
-                }
+                self.compile_if_value(a, cond, then_, else_, Self::compile_expr)
             }
             Node::Sequence(first, second) => {
                 // Mirror OCaml's per-Nop counter reset: a top-level
@@ -2180,6 +2141,91 @@ impl LambdaCompiler {
                 }
             }
         }
+    }
+
+    /// `compile_ifthenelse` (lam_compile.ml:1579-1611) in a `NeedValue`
+    /// continuation; `value` compiles a branch in it. Cost: both branches as
+    /// values, and again as assignments when one of them needs statements.
+    fn compile_if_value(
+        &mut self,
+        a: &mut LamArena,
+        cond: Lam,
+        then_: Lam,
+        else_: Lam,
+        value: fn(&mut Self, &mut LamArena, Lam) -> Compiled,
+    ) -> Compiled {
+        let cond = self.compile_expr(a, cond);
+        let mut prelude = cond.prelude;
+        let then_value = value(self, a, then_);
+        let else_value = value(self, a, else_);
+        if then_value.prelude.is_empty() && else_value.prelude.is_empty() {
+            return Compiled {
+                prelude,
+                expr: JE::cond(cond.expr, then_value.expr, else_value.expr, &mut self.j),
+                finished: OutputFinished::False,
+            };
+        }
+        let tmp = self.fresh_tmp_ident();
+        let then_block = self.compile_assign_to_target_block(a, &tmp, then_);
+        let else_block = self.compile_assign_to_target_block(a, &tmp, else_);
+        prelude.push(JS::define(tmp, None, LetKind::Strict, &mut self.j));
+        prelude.push(JS::if_(cond.expr, &then_block, &else_block, &mut self.j));
+        Compiled {
+            prelude,
+            expr: JE::var(tmp, &mut self.j),
+            finished: OutputFinished::False,
+        }
+    }
+
+    /// `compile_lambda {cxt with continuation = NeedValue should_return} lam`,
+    /// where `should_return` is a tail. It differs from [`Self::compile_expr`]
+    /// in one rule: a short circuit is a conditional
+    /// (lam_compile.ml:1257-1260 and 1296-1299), also at the end of a sequence
+    /// and in the branches of a conditional. Cost: that of `compile_expr`.
+    fn compile_tail_value(&mut self, a: &mut LamArena, lam: Lam) -> Compiled {
+        match a.node(lam) {
+            Node::If { cond, then_, else_ } => {
+                self.compile_if_value(a, cond, then_, else_, Self::compile_tail_value)
+            }
+            Node::Sequence(first, second) => {
+                let first = self.compile_effect_output(a, first);
+                let second = self.compile_tail_value(a, second);
+                self.append_effect_output(first, EffectOutput::new(second)).compiled
+            }
+            Node::Prim { args, info } => {
+                match short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args)) {
+                    Some((op, lhs, rhs)) => {
+                        let default = op.default_lambda(a);
+                        let (then_, else_) = match op {
+                            ShortCircuitOp::And => (rhs, default),
+                            ShortCircuitOp::Or => (default, rhs),
+                        };
+                        self.compile_if_value(a, lhs, then_, else_, Self::compile_tail_value)
+                    }
+                    None => self.compile_expr(a, lam),
+                }
+            }
+            _ => self.compile_expr(a, lam),
+        }
+    }
+
+    /// The branches of a conditional in a return continuation, or
+    /// `return test ? then_ : else_` when neither needs statements
+    /// (lam_compile.ml:1637-1643 and 1701-1707). Cost: both branches as values.
+    fn compile_return_conditional(
+        &mut self,
+        a: &mut LamArena,
+        test: Expr,
+        then_: Lam,
+        else_: Lam,
+    ) -> Option<Stmt> {
+        let then_ = self.compile_tail_value(a, then_);
+        let else_ = self.compile_tail_value(a, else_);
+        if !then_.prelude.is_empty() || !else_.prelude.is_empty() {
+            return None;
+        }
+        let value = JE::cond(test, then_.expr, else_.expr, &mut self.j);
+        Some(JS::return_(value, &mut self.j))
     }
 
     /// Run `f` with `switch_depth` temporarily incremented. Mirrors
@@ -3750,59 +3796,29 @@ impl LambdaCompiler {
         tail_loop: &mut TailLoopState,
     ) -> BlockOutput {
         let cond_compiled = self.compile_expr(a, cond);
-        // lam_compile.ml:1514-1518: compile both branches in
-        // `NeedValue should_return` first and emit `return e ? a : b` when
-        // neither needs statements. A branch with a self tail call compiles
-        // to the loop jump there, so it always has a block.
-        let no_self_calls = !function_has_self_tailcall(a, &tail_loop.tail_targets, then_)
-            && !function_has_self_tailcall(a, &tail_loop.tail_targets, else_);
-        let label_start = self.loop_label_counter;
-        let (mut then_block, mut else_block) = if no_self_calls
-            && !Self::lambda_contains_statement_value_form(a, then_)
-            && !Self::lambda_contains_statement_value_form(a, else_)
+        let mut block = cond_compiled.prelude;
+        // A branch with a self tail call is the loop jump in `NeedValue
+        // should_return` too, so it always has a block.
+        let self_calls = function_has_self_tailcall(a, &tail_loop.tail_targets, then_)
+            || function_has_self_tailcall(a, &tail_loop.tail_targets, else_);
+        if !self_calls
+            && let Some(statement) =
+                self.compile_return_conditional(a, cond_compiled.expr, then_, else_)
         {
-            // compiler/core/lam_compile.ml:1258-1259,1636-1712 probes in
-            // NeedValue should_return: short circuits stay conditionals in
-            // that context, not the &&/|| produced by compile_expr. Reuse the
-            // return blocks when they cannot fold rather than compiling again.
-            let then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
-            let else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
-            if let (Some(then_value), Some(else_value)) = (
-                self.try_fold_effect_only_return_tail(&then_block),
-                self.try_fold_effect_only_return_tail(&else_block),
-            ) {
-                let mut block = cond_compiled.prelude;
-                let expr = JE::cond(cond_compiled.expr, then_value, else_value, &mut self.j);
-                block.push(JS::return_(expr, &mut self.j));
-                return BlockOutput::finished(block);
-            }
-            (then_block, else_block)
-        } else {
-            if no_self_calls {
-                let then_value = self.compile_expr(a, then_);
-                let else_value = self.compile_expr(a, else_);
-                if then_value.prelude.is_empty() && else_value.prelude.is_empty() {
-                    let mut block = cond_compiled.prelude;
-                    let expr = JE::cond(cond_compiled.expr, then_value.expr, else_value.expr, &mut self.j);
-                    block.push(JS::return_(expr, &mut self.j));
-                    return BlockOutput::finished(block);
-                }
-            }
-            (
-                self.compile_tail_loop_return_block(a, then_, tail_loop),
-                self.compile_tail_loop_return_block(a, else_, tail_loop),
-            )
-        };
-
-        // compiler/core/lam_compile.ml:1514-1518 first probes with the tail
-        // return context, even when a self call prevents folding. Preserve the
-        // label allocations of that discarded pass. O(branches) only when the
-        // first pass allocated a label; the ordinary self-tail-call path is O(1).
-        if !no_self_calls && self.loop_label_counter != label_start {
+            block.push(statement);
+            return BlockOutput::finished(block);
+        }
+        let label_start = self.loop_label_counter;
+        let mut then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
+        let mut else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
+        // The values of a branch with a self tail call are not compiled above.
+        // Preserve the label allocations of that discarded pass. O(branches)
+        // only when the first pass allocated a label; the ordinary
+        // self-tail-call path is O(1).
+        if self_calls && self.loop_label_counter != label_start {
             then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
             else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
         }
-        let mut block = cond_compiled.prelude;
 
         // Mirror OCaml's Lifthenelse compile (lam_compile.ml:1428-1436), which
         // calls `Js_output.output_as_block` on each compiled branch — that
@@ -4648,56 +4664,6 @@ impl LambdaCompiler {
         )
     }
 
-    /// Stmt-valued forms make OCaml's preliminary `NeedValue` pass return
-    /// a non-empty block before the `S.if_` fallback
-    /// (compiler/core/lam_compile.ml:1495-1524), so Rust must not rebuild them
-    /// from later `Return` blocks as if they were pure expressions.
-    fn lambda_contains_statement_value_form(a: &LamArena, lam: Lam) -> bool {
-        let any = |xs: &[Lam]| {
-            xs.iter()
-                .any(|x| Self::lambda_contains_statement_value_form(a, *x))
-        };
-        match a.view(lam) {
-            View::Switch(..)
-            | View::StringSwitch(..)
-            | View::StaticCatch(..)
-            | View::TryWith(..)
-            | View::TryFinally(..)
-            | View::While(..)
-            | View::For(..)
-            | View::ForOf(..)
-            | View::ForAwaitOf(..)
-            | View::StaticRaise(..)
-            | View::Break
-            | View::Continue
-            // OCaml `compile_assign` (lam_compile.ml) always emits the
-            // assignment as a statement, whatever the continuation.
-            | View::Assign(..) => true,
-            View::Let(_, _, value, body) => {
-                Self::lambda_contains_statement_value_form(a, value)
-                    || Self::lambda_contains_statement_value_form(a, body)
-            }
-            View::LetRec(_, values, body) => {
-                any(values) || Self::lambda_contains_statement_value_form(a, body)
-            }
-            View::Sequence(first, second) => {
-                Self::lambda_contains_statement_value_form(a, first)
-                    || Self::lambda_contains_statement_value_form(a, second)
-            }
-            View::If(cond, then_, else_) => {
-                Self::lambda_contains_statement_value_form(a, cond)
-                    || Self::lambda_contains_statement_value_form(a, then_)
-                    || Self::lambda_contains_statement_value_form(a, else_)
-            }
-            View::Prim(_, args, _) => any(args),
-            View::Apply { func, args, .. } => {
-                Self::lambda_contains_statement_value_form(a, func) || any(args)
-            }
-            View::Function { .. } => false,
-            _ => false,
-        }
-    }
-
     /// Mirrors OCaml's `Js_stmt_make.if_ ~declaration` promotion
     /// (js_stmt_make.ml:304-312): when the final statement of `body` is
     /// `id = expr;`, collapse the pending `let id;` and the assignment into a
@@ -4734,49 +4700,6 @@ impl LambdaCompiler {
         result
     }
 
-    /// Mirrors OCaml's Lifthenelse `EffectCall (Maybe_tail_is_return)` arm
-    /// (compiler/core/lam_compile.ml:1495-1524). When both branches compile to
-    /// `{block=[]; value=Some e}` via `NeedValue`, OCaml emits
-    /// `Return(Cond(cond, out1, out2))` where each `out` is the branch's
-    /// tail expression (e.g. `Seq(log, undef)` for `Lsequence(log, Lconst undef)`).
-    /// `E.econd` then folds `Cond(Seq(a,undef), Seq(b,undef))` to
-    /// `Seq(Cond(a,b), undef)`, which `js_pass_flatten`'s Return(Seq) +
-    /// Exp(Cond) rules later flatten into the clean `[If(cond, [Exp a], [Exp b]);
-    /// Return undef]` shape printed as `if (cond) { a; } else { b; }`.
-    ///
-    /// Rust's `compile_return_block` for `Lsequence(effect, Lconst undef)`
-    /// pre-flattens to `[Exp effect; Return Undefined]` - losing the `Seq`
-    /// shape that `take_return_tail_expr`'s undefined-rejection guard then
-    /// refuses to reconstruct. Fold here explicitly so the caller can match
-    /// OCaml's `Return(Cond(Seq, Seq))` construction.
-    ///
-    /// Returns `Some(Seq(e1, Seq(e2, ..., Return-expr)))` iff the block is
-    /// exactly `[Exp e1, Exp e2, ..., Return last]`. Accept a single
-    /// `[Return tail]` block as well because inner `Lifthenelse` cases can
-    /// already have folded to `Return(Seq(Cond, undef))`.
-    fn try_fold_effect_only_return_tail(&mut self, block: &Block) -> Option<Expr> {
-        let (last, prefix) = block.split_last()?;
-        let StmtKind::Return(tail_expr) = self.j.sk(*last) else {
-            return None;
-        };
-        // Check the shape before building any node.
-        if !prefix
-            .iter()
-            .all(|stmt| matches!(self.j.sk(*stmt), StmtKind::Exp(_)))
-        {
-            return None;
-        }
-
-        let mut result = tail_expr;
-        for stmt in prefix.iter().rev() {
-            let StmtKind::Exp(effect) = self.j.sk(*stmt) else {
-                unreachable!("checked above")
-            };
-            result = js_seq(effect, result, &mut self.j);
-        }
-        Some(result)
-    }
-
     /// lam_compile.ml:1400-1545 `compile_ifthenelse` in a return
     /// continuation: `return e ? a : b` is finished (lines 1533-1537); the
     /// `S.if_` fallback is a plain `Js_output.make`.
@@ -4788,66 +4711,15 @@ impl LambdaCompiler {
         else_: Lam,
     ) -> BlockOutput {
         let cond_compiled = self.compile_expr(a, cond);
-        let labels_before = self.loop_label_counter;
-        let mut then_block_raw = self.compile_return_block(a, then_);
-        let mut else_block_raw = self.compile_return_block(a, else_);
-
-        // OCaml's preliminary `NeedValue should_return` pass is the reference
-        // shape (compiler/core/lam_compile.ml:1495-1524). Rust's
-        // `compile_expr` currently flattens short-circuit primitives to JS
-        // `&&`/`||` earlier than OCaml's `compile_sequand`/`compile_sequor`
-        // path (compiler/core/lam_compile.ml:1663-1664), so preserve the
-        // nested conditional by folding return blocks when the original
-        // branches contain no statement-valued forms. Switches/static catches
-        // stay excluded because OCaml's NeedValue pass keeps their prelude,
-        // which must fall through to `S.if_` below.
-        if !Self::lambda_contains_statement_value_form(a, then_)
-            && !Self::lambda_contains_statement_value_form(a, else_)
+        let mut block = cond_compiled.prelude;
+        if let Some(statement) =
+            self.compile_return_conditional(a, cond_compiled.expr, then_, else_)
         {
-            if let (Some(then_seq), Some(else_seq)) = (
-                self.try_fold_effect_only_return_tail(&then_block_raw),
-                self.try_fold_effect_only_return_tail(&else_block_raw),
-            ) {
-                let mut block = cond_compiled.prelude;
-                let expr = JE::cond(cond_compiled.expr, then_seq, else_seq, &mut self.j);
-                block.push(JS::return_(expr, &mut self.j));
-                return BlockOutput::finished(block);
-            }
-        }
-
-        // OCaml first compiles both branches in `NeedValue should_return` and
-        // only emits `Return(E.econd ...)` when both results are exactly
-        // `{block = []; value = Some _}` (compiler/core/lam_compile.ml:
-        // 1495-1524). Do the same preliminary value pass instead of
-        // reconstructing a value from later return blocks: switches and other
-        // statement-producing forms must keep their prelude, which makes OCaml
-        // fall through to `S.if_` below.
-        // compiler/core/lam_compile.ml:1636-1644 probes values before
-        // lowering return branches. Only label allocation makes that order
-        // observable here (lam_compile_context.ml:92-102). The counter already
-        // records that event: do not probe every foldable conditional or scan
-        // its Lambda body looking for a possible label.
-        let allocated_labels = self.loop_label_counter != labels_before;
-        if allocated_labels {
-            self.loop_label_counter = labels_before;
-        }
-        let then_value = self.compile_expr(a, then_);
-        let else_value = self.compile_expr(a, else_);
-        if allocated_labels {
-            then_block_raw = self.compile_return_block(a, then_);
-            else_block_raw = self.compile_return_block(a, else_);
-        }
-        if then_value.prelude.is_empty() && else_value.prelude.is_empty() {
-            let mut block = cond_compiled.prelude;
-            let expr = JE::cond(
-                cond_compiled.expr,
-                then_value.expr,
-                else_value.expr,
-                &mut self.j,
-            );
-            block.push(JS::return_(expr, &mut self.j));
+            block.push(statement);
             return BlockOutput::finished(block);
         }
+        let then_block_raw = self.compile_return_block(a, then_);
+        let else_block_raw = self.compile_return_block(a, else_);
 
         // Keep the raw `[Return(Seq(...))]` shape so OCaml's `S.if_` rules
         // (js_stmt_make.ml:244-250) see the same input they would in OCaml.
@@ -4857,7 +4729,6 @@ impl LambdaCompiler {
         // then → drop else) fire on `Return Seq(Cond, undef)`-style ELSEs
         // produced by `compile_if_return_block` for inner `Lifthenelse`
         // branches whose tails fold via `E.econd`'s Seq+Undefined rule.
-        let mut block = cond_compiled.prelude;
         block.extend(self.compile_test_return_block(
             cond_compiled.expr,
             then_block_raw,
@@ -5971,12 +5842,22 @@ fn assign_compiled(j: &mut JsArena, result: &Ident, compiled: Compiled) -> Block
 
 /// Per-module `.cmj` export table lookup through a memo table that also
 /// caches misses, so each module is read from the resolver at most once.
+/// The first time, `module` joins the modules `registered` as asked for
+/// (`cmj_table_of_module_id`, lam_compile_env.ml:91-100). Cost: one search of
+/// the table, and the first time one insertion, a push and `load`.
 pub(crate) fn cached_cmj_table<'a, T>(
     cache: &'a mut AHashMap<String, Option<Arc<T>>>,
-    module_name: &str,
+    module: &Ident,
+    registered: &mut Vec<ModuleId>,
     load: impl FnOnce() -> Option<Arc<T>>,
 ) -> Option<&'a T> {
+    let module_name = module.name();
     if !cache.contains_key(module_name) {
+        registered.push(ModuleId {
+            id: *module,
+            kind: Kind::Ml,
+            dynamic_import: false,
+        });
         let table = load();
         cache.insert(module_name.to_string(), table);
     }
@@ -6234,8 +6115,22 @@ impl OcamlModuleSet {
         }
     }
 
+    /// The bucket of `module`. Cost: hashing its name.
+    fn bucket(&self, module: &ModuleId) -> usize {
+        (ocaml_module_hash(module) as usize) & (self.buckets.len() - 1)
+    }
+
+    /// Whether the set has `module`, imported statically or not. Cost:
+    /// `bucket`'s, plus one comparison per module of the bucket, at most two
+    /// on average.
+    fn contains(&self, module: &ModuleId) -> bool {
+        self.buckets[self.bucket(module)]
+            .iter()
+            .any(|existing| ocaml_module_equal(existing, module))
+    }
+
     fn insert(&mut self, module: ModuleId) {
-        let bucket_idx = (ocaml_module_hash(&module) as usize) & (self.buckets.len() - 1);
+        let bucket_idx = self.bucket(&module);
         if self.buckets[bucket_idx]
             .iter()
             .any(|existing| ocaml_module_equal(existing, &module))
@@ -6611,11 +6506,23 @@ fn populate_required_modules(
     modules: &mut OcamlModuleSet,
 ) {
     for module in extras {
-        if required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(module))
+        add_if_impure(module_path_resolver, module, modules);
+    }
+}
+
+/// `if not (is_pure_module id) then add hard_dependencies id`
+/// (lam_compile_env.ml:149). Cost: one search of the set, and for a module
+/// that is not in it one question to the resolver.
+fn add_if_impure(
+    module_path_resolver: Option<&ModulePathResolver>,
+    module: &ModuleId,
+    modules: &mut OcamlModuleSet,
+) {
+    if !modules.contains(module)
+        && required_module_side_effect_reason(module_path_resolver, std::slice::from_ref(module))
             .is_some()
-        {
-            modules.insert(module.clone());
-        }
+    {
+        modules.insert(module.clone());
     }
 }
 

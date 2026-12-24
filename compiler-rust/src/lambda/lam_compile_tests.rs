@@ -6870,6 +6870,7 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
             false,
             &mut |_, _| None,
             &mut |_, _| None,
+            &[],
         );
         assert_eq!(
             module_side_effect_reason(&result.arena, result.lam).as_deref(),

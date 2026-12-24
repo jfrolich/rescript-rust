@@ -311,9 +311,6 @@ pub struct Decls {
     pub types: Vec<Ty>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
-    /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
-    /// (R5a-7)
-    pub variance: Vec<u8>,
     /// Per declaration of the group being translated, from `group` on:
     /// the variable `enter_type` gave a declaration with a manifest, or
     /// `Ty(NONE)`. Empty for a group that is not recursive.
@@ -520,7 +517,6 @@ impl Decls {
             members,
             types,
             params,
-            variance,
             stubs,
             group,
             group_len,
@@ -539,7 +535,6 @@ impl Decls {
         members.truncate(kept.members as usize);
         types.truncate(kept.types as usize);
         params.clear();
-        variance.clear();
         stubs.clear();
         *group = 0;
         *group_len = 0;
@@ -608,7 +603,7 @@ impl Decls {
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
         self.check_recursion(annot.c, &annot.st.foreign)?;
-        self.properties(annot.c, group)
+        self.properties(annot.c, annot.arena, group)
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:

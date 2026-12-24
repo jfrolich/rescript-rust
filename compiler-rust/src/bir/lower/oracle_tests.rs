@@ -771,7 +771,7 @@ fn block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining() {
 
 #[test]
 fn a_return_conditional_does_not_fold_over_a_statement_form() {
-    // C:5139 lambda_contains_statement_value_form: the branch is a string
+    // compiler/core/lam_compile.ml:1708-1716: the branch is a string
     // switch of one complete case, lowered to its body `e; return 5`. The
     // conditional stays a statement instead of `return x ? (e, 5) : 2`.
     use crate::lambda::LamLoc;
@@ -2555,6 +2555,39 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
     let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
     assert_eq!(names, ["Ext$1"]);
     names_agree(a, root, None, false);
+}
+
+#[test]
+fn an_import_without_a_reference_shadows_no_global() {
+    // `ignore(ev); log(Ext)`, with `ev` from the module `ext` and `Ext` a
+    // global: only a module that the program reads shadows a global
+    // (compiler/core/js_pass_external_shadow.ml:60-75). With `log(ev)` before
+    // it the module is read, and the global is written `globalThis.Ext`.
+    use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, ModuleBindName, ModuleSource, Primitive as P};
+    use crate::lambda::LamLoc;
+    for read in [false, true] {
+        let mut a = LamArena::new();
+        let value = |a: &mut LamArena, name: &str, module: Option<&str>| {
+            let module_ = module.map(|bundle| ModuleSource::ModuleNamed(ExternalModuleName { bundle: bundle.into(), module_bind_name: ModuleBindName::PhintNothing, import_attributes: None }));
+            let decl = ExternalDecl { kind: DeclKind::DeclVal { name: name.into() }, module_, scopes: vec![], variadic: false, effective_arity: 0 };
+            let call = crate::lambda::lam_primitive::JsCall { prim_name: name.into(), arg_types: vec![], ffi: decl };
+            a.prim_raw(P::PjsCall(Box::new(call)), &[], LamLoc::NONE)
+        };
+        let log = |a: &mut LamArena, x| {
+            let f = value(a, "log", None);
+            a.apply_raw(f, &[x], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Uncurry })
+        };
+        let of_module = value(&mut a, "ev", Some("ext"));
+        let first = if read { log(&mut a, of_module) } else { of_module };
+        let global = value(&mut a, "Ext", None);
+        let (second, end) = (log(&mut a, global), a.unit());
+        let rest = a.seq_raw(second, end);
+        let root = a.seq_raw(first, rest);
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        let lowered = lower_for_names(&a, root, &resolver, false, false);
+        assert_eq!(lowered.name_imports.len(), 1);
+        assert_eq!(lowered.switch_stats.globals_qualified, usize::from(read), "read={read}");
+    }
 }
 
 #[test]

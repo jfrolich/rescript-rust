@@ -70,7 +70,7 @@ impl Bir {
         let child = self.node(child);
         let mut flags = child.flags();
         if child.op() == Op::Var || child.op() as u8 > Op::Continue as u8 {
-            flags.0 &= !NodeFlags::CONTROL;
+            flags.0 &= !NodeFlags::HAS_EXIT;
         }
         flags
     }

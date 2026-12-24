@@ -1,0 +1,1 @@
+- Print the closing brace of a `switch` with an empty `default:` on a line of its own, as the OCaml compiler does. Such a switch comes from an untagged variant whose last case does nothing.
