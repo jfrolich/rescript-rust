@@ -542,9 +542,10 @@ impl Worker {
 
     /// The modules a unit starts with, opened in the current scope.
     /// `Pervasives` and `Stdlib` are passed over when there is no such unit,
-    /// a module of an `-open` is an error then (`type_open_`,
-    /// compiler/core/res_compmisc.ml:42-46). One name interned a component and
-    /// [`Worker::open`] each.
+    /// a module of an `-open` is an error then. It is looked up as any path is
+    /// (`type_open_`, compiler/core/res_compmisc.ml:42-46): a module of an
+    /// earlier open comes before a unit of its name. One name interned a
+    /// component and [`Worker::open`] each.
     fn open_initial(&mut self, unit: &Unit<'_>, source: &mut dyn UnitSource) -> Result<(), Stop> {
         if !unit.opens.nopervasives {
             for name in ["Pervasives", "Stdlib"] {
@@ -552,11 +553,9 @@ impl Worker {
             }
         }
         for module in unit.opens.modules {
-            // A unit comes before a module of an opened one.
-            if module == unit.name || (!module.contains('.') && self.open_unit(module, source)?) {
-                continue;
+            if module != unit.name {
+                self.open_path(module, source)?;
             }
-            self.open_path(module, source)?;
         }
         Ok(())
     }
