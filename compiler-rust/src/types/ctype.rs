@@ -5579,16 +5579,6 @@ fn can_coerce_polyvariant_to_variant(
     })
 }
 
-fn is_valid_hash_number_label(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    match bytes {
-        [] => false,
-        [b'0'..=b'9'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
-}
-
 /// OCaml `Typeopt.is_base_type env ty base` (compiler/ml/typeopt.ml:170-173):
 /// `scrape env ty`, which expands the head (private abbreviations included)
 /// and takes the representation of an unboxed type, is a constructor of
@@ -5628,7 +5618,7 @@ fn variant_row_is_subtype_of_primitive(
         if !matches!(field, RowField::Rabsent | RowField::Rpresent(None)) {
             return false;
         }
-        let numeric = is_valid_hash_number_label(label);
+        let numeric = crate::types::typecore::is_valid_hash_number(label);
         match numeric_row {
             Some(expected) if expected != numeric => return false,
             Some(_) => {}

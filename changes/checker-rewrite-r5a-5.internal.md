@@ -1,0 +1,1 @@
+- Checker rewrite R5a-5: the new checker translates, generalizes and installs variant declarations (constructors, `Duplicate_constructor`, warning 30 for constructors), and has the members of the predefined variants. It checks no unit of a build yet.

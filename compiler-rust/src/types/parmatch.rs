@@ -3525,7 +3525,7 @@ fn pattern_literal(ctx: &TypeContext, ta: &TypedArena, p: &Pattern) -> Option<Li
         PatternDesc::Tpat_variant(label, None, _) => {
             // A polymorphic variant is its name, or the number its name
             // spells, as in `Lambda.const_polyvar`.
-            if is_valid_hash_number(label) {
+            if crate::types::typecore::is_valid_hash_number(label) {
                 // `Ext_string.hash_number_as_i32_exn` is `Int32.of_string`.
                 label
                     .parse::<i32>()
@@ -3564,16 +3564,6 @@ fn pattern_literal(ctx: &TypeContext, ta: &TypedArena, p: &Pattern) -> Option<Li
             ConstructorKind::Extension(_) => None,
         },
         _ => None,
-    }
-}
-
-/// `Ext_string.is_valid_hash_number`.
-fn is_valid_hash_number(value: &str) -> bool {
-    match value.as_bytes() {
-        [] => false,
-        [b'0'..=b'9'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
     }
 }
 

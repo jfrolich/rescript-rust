@@ -1315,6 +1315,16 @@ pub enum PrimitiveRepr {
     PrimFfi {
         name: String,
         spec: Box<crate::types::external_ffi_types::ExternalFfi>,
+        /// The digestion's warnings, which the type checker reports; `None`
+        /// for nearly every external.
+        warnings: Option<Box<Vec<crate::binary_ast::ppx::PpxWarning>>>,
+    },
+    /// An FFI external whose digestion failed. OCaml digests an external when
+    /// the type checker reaches its declaration (typedecl.ml:1939), so the
+    /// error waits there: an earlier type error comes first.
+    PrimRefused {
+        name: StrIdx,
+        error: Box<crate::binary_ast::ppx::PpxError>,
     },
     /// An `@inline(<literal>)` value declaration: a compile-time constant.
     PrimInlineConst(Box<crate::types::external_ffi_types::InlineConst>),
@@ -1326,8 +1336,10 @@ impl PrimitiveRepr {
     pub fn debug_strings(&self, arena: &crate::parse_arena::ParseArena) -> Vec<String> {
         use crate::types::external_ffi_types::debug;
         match self {
-            PrimitiveRepr::PrimName(s) => vec![arena.get_string(*s).to_string()],
-            PrimitiveRepr::PrimFfi { name, spec } => vec![name.clone(), debug::spec(spec)],
+            PrimitiveRepr::PrimName(s) | PrimitiveRepr::PrimRefused { name: s, .. } => {
+                vec![arena.get_string(*s).to_string()]
+            }
+            PrimitiveRepr::PrimFfi { name, spec, .. } => vec![name.clone(), debug::spec(spec)],
             PrimitiveRepr::PrimInlineConst(c) => vec![debug::inline_const(c)],
         }
     }
@@ -1614,6 +1626,15 @@ mod tests {
     }
 
     const EXPRESSION_DESC_SIZE: usize = 24;
+
+    /// A digested external is its name, its specification and one word for
+    /// warnings it rarely has.
+    #[test]
+    fn primitive_layout() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<PrimitiveRepr>(), 40);
+        assert_eq!(size_of::<Option<PrimitiveRepr>>(), 40);
+    }
 
     #[test]
     #[ignore]
