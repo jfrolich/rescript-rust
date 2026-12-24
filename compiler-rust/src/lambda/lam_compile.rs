@@ -50,7 +50,6 @@ use tracing::info_span;
 use super::js_exp_make::{
     int_expr, int_literal, js_expr_no_side_effects, js_seq, remove_pure_subexpression, to_int32,
 };
-use super::js_stmt_make::strict_single_return_expr;
 #[cfg(test)]
 use super::js_stmt_make::{block_finishes_output, block_terminates};
 use super::lam_coercion::{
@@ -4272,6 +4271,7 @@ impl LambdaCompiler {
                 return self.append_effect_output(binding, body);
             }
             Node::LetRec { ids, values, body } => {
+                // lam_compile.ml:2057-2059.
                 let bindings = letrec_bindings(a, ids, values);
                 let bindings = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_effect_output(a, body);
@@ -4717,7 +4717,7 @@ impl LambdaCompiler {
         // then → drop else) fire on `Return Seq(Cond, undef)`-style ELSEs
         // produced by `compile_if_return_block` for inner `Lifthenelse`
         // branches whose tails fold via `E.econd`'s Seq+Undefined rule.
-        block.extend(self.compile_test_return_block_with_fallback(
+        block.extend(self.compile_test_return_block(
             cond_compiled.expr,
             then_block_raw,
             else_block_raw,
@@ -4725,94 +4725,16 @@ impl LambdaCompiler {
         BlockOutput::make(block)
     }
 
+    /// `[S.if_ cond then_block ~else_:else_block]` (lam_compile.ml
+    /// `compile_ifthenelse`). The one statement hides a trailing return of
+    /// its branches from an outer `S.if_`.
     pub(crate) fn compile_test_return_block(
         &mut self,
         cond: Expr,
         then_block: Block,
         else_block: Block,
     ) -> Block {
-        self.compile_test_return_block_with_fallback(cond, then_block, else_block)
-    }
-
-    /// Separate the raw blocks used for rule-4 folding
-    /// (js_stmt_make.ml:244-246 — both branches single-return) from the
-    /// pre-normalized blocks used as the `Statement::if_` fallback when
-    /// rule 4 can't fire. OCaml runs `js_pass_flatten` AFTER `S.if_`, so
-    /// the raw `[Return(Seq(...))]` shape survives until rule 4's chance
-    /// to collapse has passed.
-    fn compile_test_return_block_with_fallback(
-        &mut self,
-        cond: Expr,
-        then_fallback: Block,
-        else_fallback: Block,
-    ) -> Block {
-        // OCaml's `S.if_` rule 4 (js_stmt_make.ml:244-246) folds to
-        // `return_stmt (E.econd e ret_ifso ret_ifnot)` ONLY when both
-        // branches are `[Return _]` — a strictly-single-Return statement each.
-        // Multi-statement effect-plus-Return shapes like
-        // `[Exp e1, ..., Exp eN, Return X]` do NOT match rule 4; they take
-        // rule 249-250 (`block_last_is_return_throw_or_continue ifso` → flip
-        // to sequence) via the `Statement::if_` fallback, which wraps the
-        // flipped sequence in `S.block` (js_stmt_make.ml:37-42) → a single
-        // `Block` statement that hides the trailing Return from the OUTER
-        // `S.if_`'s rule-249 check. Without this gate, `take_return_tail_expr`
-        // would fold any effect-prefix via `Seq` → `Return(Cond(Seq,Seq))` →
-        // after `js_pass_flatten`, a top-level `Return` that the outer
-        // `Statement::if_` happily flips, collapsing OCaml's outer if/else.
-        // (js_json_test's JSONNull switch callback: OCaml preserves the outer
-        // `if (typeof ty !== "object") { ... } else { ... }` because the inner
-        // flip produces a Block-wrapped 3-statement sequence; Rust's aggressive
-        // fold lost that shape.)
-        // The fold inspects the same raw blocks that are used as the
-        // fallback; move the single return expressions out instead of
-        // cloning both branches.
-        if strict_single_return_expr(&self.j, &then_fallback).is_some()
-            && strict_single_return_expr(&self.j, &else_fallback).is_some()
-        {
-            let take_return = |block: Block| match block.first().map(|stmt| self.j.sk(*stmt)) {
-                Some(StmtKind::Return(expr)) => expr,
-                _ => unreachable!("strict single return block"),
-            };
-            let then_expr = take_return(then_fallback);
-            let else_expr = take_return(else_fallback);
-            // Go through `S.if_` instead of calling `E.econd` directly:
-            // OCaml applies the `Js_not` branch swap before the
-            // single-Return fold (compiler/core/js_stmt_make.ml:237-246).
-            return vec![JS::if_(
-                cond,
-                &[JS::return_(then_expr, &mut self.j)],
-                &[JS::return_(else_expr, &mut self.j)],
-                &mut self.j,
-            )];
-        }
-        // OCaml S.if_ rule 5 (js_stmt_make.ml:247-248): when the
-        // else branch is *exactly* `[Return _]`, flip to
-        // `if (!cond) { return _; }` and emit the then branch as
-        // sibling statements. This matches the `if (cond) { return; }
-        // body;` early-return shape OCaml produces for function
-        // bodies like `if cond then body else ()` in return context.
-        if matches!(
-            else_fallback.as_slice(),
-            [stmt] if matches!(self.j.sk(*stmt), StmtKind::Return(_))
-        ) {
-            let mut out = vec![JS::if_(
-                JE::not(cond, &mut self.j),
-                &else_fallback,
-                &[],
-                &mut self.j,
-            )];
-            out.extend(then_fallback);
-            // OCaml wraps the rule-5 result with `block
-            // ({If ...} :: ifso)` (compiler/core/js_stmt_make.ml:
-            // 247-248, with `block` at lines 37-42). That block
-            // boundary is observable by an outer `S.if_`: it hides the
-            // trailing return until `js_pass_flatten` runs later.
-            return vec![JS::block(&out, &mut self.j)];
-        }
-        // Use the normalized fallback blocks when we can't collapse
-        // to `Return(Cond)`, matching the previous behavior for
-        // non-both-single-return cases.
-        vec![JS::if_(cond, &then_fallback, &else_fallback, &mut self.j)]
+        vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
     pub(crate) fn compile_assign_to_target_block(

@@ -341,16 +341,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.statements.kill(run);
     }
 
-    /// `[return value]`: whether the run is one `return` with a value, read
-    /// in place. O(1) on a trimmed run.
-    fn single_return(&mut self, run: Span) -> bool {
-        let Some((_, statement)) = self.statements.only(run) else {
-            return false;
-        };
-        self.js.stmt_kind(&self.arena, statement) == row::Kind::Return
-            && self.js.value_of(&self.arena, statement).is_some()
-    }
-
     /// C:5187 take_single_result_assignment: `[target = value]`, the slot of
     /// the statement, read in place. O(1) on a trimmed run.
     pub(super) fn single_assignment(&mut self, run: Span, target: VarId) -> Option<u32> {
@@ -408,6 +398,23 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else {
             let statement = self.if_statement(condition, yes, no);
             self.place(head, statement);
+        }
+    }
+
+    /// The output `[S.if_ test yes ~else_:no]` after the statements of the
+    /// test: a kept tail and its guard are one block when statements precede
+    /// them, else they are the output. Cost: `if_in_place`'s, plus
+    /// `block_statement`'s or `unnest`'s.
+    fn if_output(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) {
+        self.if_in_place(parts.head, test, yes, no);
+        let prelude = Span {
+            start: parts.start,
+            len: parts.head - parts.start,
+        };
+        if self.statements.first(prelude).is_some() {
+            self.block_statement(parts.head);
+        } else {
+            self.unnest(parts.start);
         }
     }
 
@@ -569,24 +576,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // Step 3: a free else branch without effects.
             (Some(yes), None) => self.if_statement(test, yes, EMPTY),
             (Some(yes), Some(no)) => {
-                // js_stmt_make.ml:186 block_last_is_return_throw_or_continue,
-                // on the literal last statement.
-                let terminal = self.statements.last(yes).is_some_and(|last| {
-                    matches!(
-                        self.js.stmt_kind(&self.arena, last),
-                        row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue
-                    )
-                });
-                if self.single_return(no) {
-                    // Step 4, first form: the then branch follows in place.
-                    let test = self.js.not(&mut self.arena, test);
-                    self.if_statement(test, no, EMPTY)
-                } else if terminal {
-                    // Step 4, second form: the else branch follows in place.
-                    self.if_statement(test, yes, EMPTY)
-                } else {
-                    self.if_statement(test, yes, no)
-                }
+                self.if_output(parts, test, yes, no);
+                return self.effect_output(parts.start, None);
             }
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
@@ -670,25 +661,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. }))) {
             return self.tail_return_conditional(parts, test, yes, no);
         }
-        // Step 3, C:5368 compile_test_return_block_with_fallback.
-        if !self.single_return(yes) && self.single_return(no) {
-            // One block of `if (!c) E` and `T`; `T` stays in place.
-            let test = self.js.not(&mut self.arena, test);
-            let statement = self.if_statement(test, no, EMPTY);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-        }
-        let prelude = Span {
-            start: parts.start,
-            len: parts.head - parts.start,
-        };
-        if self.statements.first(prelude).is_some() {
-            // The block is one of several statements and stays a block.
-            self.block_statement(parts.head);
-        } else {
-            self.unnest(parts.start);
-        }
+        self.if_output(parts, test, yes, no);
         Probed::Out(self.output(parts.start, None, Finished::False))
     }
 

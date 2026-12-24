@@ -947,10 +947,9 @@ Row R5, in order:
    (`compile_return_conditional`). Legacy asks the values first, as OCaml does
    (`lam_compile.ml:1637-1643`), and lowers to returns only when one branch
    needs statements;
-2. else `compile_test_return_block_with_fallback` (C:5231) on `R(t)`, `R(e)`: both
-   exactly one `return`: `if_` (which folds them, J-S3 rule 4); `R(e)` exactly
-   one `return`: **one block statement** holding `if (!c) R(e)` followed by
-   `R(t)`; else `if_(c, R(t), R(e))`. Not finished.
+2. else `if_(c, R(t), R(e))` (`compile_test_return_block`), whose rules fold two
+   single returns and put a kept branch behind its guard. A guard and the branch
+   behind it are one block after statements of the test. Not finished.
 
 At first legacy built the value from the statements of the two returns. That
 lost the nesting of a sequence, and took the statement `c();` of a conditional

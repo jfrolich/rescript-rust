@@ -57,11 +57,10 @@ enum Fate {
     /// Dead with an effect: its value as a statement
     /// (`DeadNonPure`, js_pass_tailcall_inline.ml:190-192).
     Effect,
-    /// The pass marked it dead and visits its list no more: the printer
-    /// writes nothing for it, between two line breaks. An empty block.
+    /// Dead: an empty block. The printer writes nothing for it, but a
+    /// function body that holds one keeps its braces
+    /// (js_pass_flatten_and_mark_dead.ml:183-189, js_dump.ml:473).
     Hole,
-    /// The pass dropped it.
-    Removed,
 }
 
 /// A function literal that is no method, not `async` and without a
@@ -144,12 +143,11 @@ impl<E> Substitution<E> {
 }
 
 /// What waits for the next visit of the body it stands in: the entries of
-/// the arguments of a spliced call, a declaration that visit removes, or a
-/// callee that is not spliced and has something waiting. 12 bytes.
+/// the arguments of a spliced call, or a callee that is not spliced and has
+/// something waiting. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
     Entries(u32, u32),
-    Removed(u32),
     Inside(u32),
 }
 
@@ -164,13 +162,9 @@ enum Task {
     Close { callee: u32, body: u32 },
 }
 
-/// The state of a callee in [`Plan::decide`]. 20 bytes.
+/// The state of a callee in [`Plan::decide`]. 12 bytes.
 #[derive(Clone, Copy, Debug)]
 struct Visit {
-    /// The body it was spliced into; itself while it was not.
-    into: u32,
-    /// The body its declaration stands in.
-    home: u32,
     /// What waits in it, first and last link of `Plan::waiting`.
     first: u32,
     last: u32,
@@ -586,14 +580,13 @@ impl<B: JsStmt> Plan<B> {
     /// The pass maps a spliced body again at the call and binds the
     /// arguments as they are (js_pass_tailcall_inline.ml:261-266): a tail
     /// call inside a function that is an argument waits until a body around
-    /// it is mapped again, and so does the removal of a declaration spliced
-    /// after it was mapped. A declaration spliced before it was mapped (the
+    /// it is mapped again. A declaration spliced before it was mapped (the
     /// call stands above it) is not mapped again here; the pass maps its
     /// old statements once more before it drops them.
     ///
     /// Cost: one step per entry and one per link of `waiting`; a link is
     /// read once, and each is made by an entry or by a visit that left
-    /// something waiting. `find` compresses its paths. Nothing recurses and
+    /// something waiting. Nothing recurses and
     /// nothing is allocated once the tables have their capacity.
     pub(crate) fn decide(&mut self, a: &Pools) {
         self.visit_all(a);
@@ -603,17 +596,11 @@ impl<B: JsStmt> Plan<B> {
     /// The visit of [`Plan::decide`]. Cost: stated there.
     fn visit_all(&mut self, a: &Pools) {
         if !self.calls.iter().any(|call| call.arguments != NONE) {
-            // Every list is visited once.
-            for declaration in &mut self.declarations {
-                if declaration.fate == Fate::Hole {
-                    declaration.fate = Fate::Removed;
-                }
-            }
             return;
         }
         self.waiting.clear();
         self.visits.clear();
-        self.visits.extend((0..self.callees.len() as u32).map(|callee| Visit { into: callee, home: NONE, first: NONE, last: NONE, visited: false, open: false }));
+        self.visits.extend(self.callees.iter().map(|_| Visit { first: NONE, last: NONE, visited: false, open: false }));
         self.tasks.clear();
         self.tasks.push(Task::Visit { at: 0, end: index(self.entries.len()), body: NONE });
         while let Some(task) = self.tasks.pop() {
@@ -633,7 +620,6 @@ impl<B: JsStmt> Plan<B> {
                         self.tasks.push(Task::Waiting { first: next, body });
                         match wait {
                             Wait::Entries(at, end) => self.tasks.push(Task::Visit { at, end, body }),
-                            Wait::Removed(declaration) => self.declarations[declaration as usize].fate = Fate::Removed,
                             Wait::Inside(callee) => {
                                 if self.callees[callee as usize].call == NONE {
                                     self.again(callee, body, true);
@@ -654,25 +640,22 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// The first visit of the entry `at`, in the body of `body`. Cost: O(1),
-    /// three pushes at most, and one `find`.
+    /// three pushes at most.
     fn visit(&mut self, a: &Pools, at: u32, body: u32) {
         let Entry { row, end } = self.entries[at as usize];
         if row & CALL == 0 {
             let Declaration { callee, fate, .. } = self.declarations[row as usize];
-            if fate == Fate::Hole {
-                self.declarations[row as usize].fate = Fate::Removed;
-                // A callee spliced at a call above it: its entries were
-                // visited there.
-                if callee != NONE && self.callees[callee as usize].call != NONE {
-                    return;
-                }
+            // A callee spliced at a call above it: its entries were visited
+            // there.
+            if fate == Fate::Hole && callee != NONE && self.callees[callee as usize].call != NONE {
+                return;
             }
             if callee == NONE {
                 self.tasks.push(Task::Visit { at: at + 1, end, body });
                 return;
             }
             let visit = &mut self.visits[callee as usize];
-            (visit.home, visit.visited, visit.open) = (body, true, true);
+            (visit.visited, visit.open) = (true, true);
             self.tasks.push(Task::Close { callee, body });
             self.tasks.push(Task::Visit { at: at + 1, end, body: callee });
             return;
@@ -707,19 +690,15 @@ impl<B: JsStmt> Plan<B> {
             self.wait(body, Wait::Entries(arguments, end));
         }
         if declaration == NONE {
-            self.visits[callee as usize].into = body;
             self.tasks.push(Task::Visit { at: first, end: last, body });
             return;
         }
         self.declarations[declaration as usize].fate = Fate::Hole;
         if self.visits[callee as usize].visited {
-            let home = self.find(self.visits[callee as usize].home);
-            self.wait(home, Wait::Removed(declaration));
             self.again(callee, body, false);
         } else {
             self.tasks.push(Task::Visit { at: first, end: last, body });
         }
-        self.visits[callee as usize].into = body;
     }
 
     /// Visit what waits in `callee` again: in its own body, closed after it,
@@ -749,21 +728,6 @@ impl<B: JsStmt> Plan<B> {
             last => self.waiting[last as usize].1 = link,
         }
         self.visits[body as usize].last = link;
-    }
-
-    /// The body the statements of `body` are in now. Cost: one step per link,
-    /// which it shortens: all calls together cost one per callee besides O(1)
-    /// each.
-    fn find(&mut self, body: u32) -> u32 {
-        let mut root = body;
-        while root != NONE && self.visits[root as usize].into != root {
-            root = self.visits[root as usize].into;
-        }
-        let mut at = body;
-        while at != root {
-            at = std::mem::replace(&mut self.visits[at as usize].into, root);
-        }
-        root
     }
 }
 
@@ -1164,7 +1128,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Callee>(), 32);
         assert_eq!(std::mem::size_of::<Call>(), 24);
         assert_eq!(std::mem::size_of::<Argument<E>>(), 12);
-        assert_eq!(std::mem::size_of::<Visit>(), 20);
+        assert_eq!(std::mem::size_of::<Visit>(), 12);
         assert_eq!(std::mem::size_of::<Wait>(), 12);
         assert_eq!(std::mem::size_of::<Task>(), 16);
     }
