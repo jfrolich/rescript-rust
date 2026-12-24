@@ -6476,11 +6476,14 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      old side does (`ctype::record_trace_expansions`); the new side
      expands no trace yet (item 5 of "Corrections after the review of
      the ninth turn", at the end of 8.11);
-     one (4,000,069) is the chain of `try_expand_head`, which makes
+     one (4,000,069, corrected since: today's checker expands both heads
+     before it lowers) is the chain of `try_expand_head`, which makes
      the unexpanded abbreviation a member before unify2 lowers it
      (ctype.ml:1271-1276 then 587-589): the new side refuses the
      abbreviation itself, the old side lowers it and reports a node
-     below it. The lists of the pattern plan: `UNTIL_R3S` becomes
+     below it (since corrected on the old side, which expands both
+     heads before it lowers where instances are traced: the seed
+     agrees, and four are listed). The lists of the pattern plan: `UNTIL_R3S` becomes
      empty (all seven agree); of `EXPLAINED_UNTIL_R3S` four agree and
      20,000,132 does NOT: decision 79 took it for the memo of R3s,
      and it is the trace expansion above, as is 4,000,045, which
@@ -13894,11 +13897,11 @@ table, which is without these steps.
 
 **Evidence.** Against today's checker, on the whole text, no difference in
 the units of these generators; the tests assert these numbers, and those of
-10.16 did not change. `not_built` is 0. Today's checker is wrong for two kinds
-of programs that the generators do not write. It accepts
+10.16 did not change. `not_built` is 0. Today's checker was wrong for two kinds
+of programs that the generators do not write (corrected since). It accepted
 `type a<+'p, -'q> = {x: ('p as 'q)}`, where two parameters are one variable:
 OCaml refuses it ("The 2nd type parameter was expected to be contravariant,
-but it is injective covariant"). And it refuses `type \"#foo"<+'p> = 'p => int`:
+but it is injective covariant"). And it refused `type \"#foo"<+'p> = 'p => int`:
 OCaml does not check the signs of a type whose name starts with `#`
 (typedecl.ml:1360, 1425). The new checker answers as OCaml does; both are in
 `r5a7_tests::PROGRAMS` and CHECKER_DEPARTURES, H.
