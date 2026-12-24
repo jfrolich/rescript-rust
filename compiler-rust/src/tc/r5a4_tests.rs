@@ -425,6 +425,9 @@ fn what_is_not_built_declines_under_its_name() {
     }
     for (text, reason) in [
         ("@unboxed type t = {x: int}", Unboxed),
+        ("@foo @unboxed type t = {x: int}", Unboxed),
+        ("@foo @tag(\"x\") type t = {x: int}", VariantRuntime),
+        ("@foo type t = {x: int}", RecordAttribute),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
         ("type t = {x: int} and u = B", NotBuilt),

@@ -1206,13 +1206,21 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
 /// asks the same of a whole unit). `NotBuilt` is a variant (R5a-5) and a
 /// declaration of more than 65,535 parameters, which no row holds. What an
 /// annotation of the declaration has is the walk's to decline. O(1) plus
-/// the members and the aliases around a private manifest; 1 step a label.
+/// the attributes, the members and the aliases around a private manifest; 1 step a label.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    if let Some(attribute) = declaration.ptype_attributes.first() {
-        return Err(match arena.get_string(attribute.0.txt) {
-            "unboxed" => Declined::Unboxed,
-            "tag" => Declined::VariantRuntime,
-            _ => Declined::RecordAttribute,
+    if !declaration.ptype_attributes.is_empty() {
+        let has = |name: &str| {
+            let attributes = &declaration.ptype_attributes;
+            attributes
+                .iter()
+                .any(|attribute| arena.get_string(attribute.0.txt) == name)
+        };
+        return Err(if has("unboxed") {
+            Declined::Unboxed
+        } else if has("tag") {
+            Declined::VariantRuntime
+        } else {
+            Declined::RecordAttribute
         });
     }
     if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
