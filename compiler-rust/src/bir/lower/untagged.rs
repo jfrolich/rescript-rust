@@ -642,7 +642,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut out = self.realize(cx, child);
         if index == 0 {
             let mut value = out.value.unwrap();
-            if !p.payload_only && self.js.kind(&self.arena, B::of(&value)) != row::Kind::Var {
+            if !p.payload_only && !matches!(self.js.kind(&self.arena, B::of(&value)), row::Kind::Var | row::Kind::Qualified) {
                 let var = self.fresh_variable("tmp");
                 let declaration = self.js.declare(&mut self.arena, LetKind::Strict, var, Some(value));
                 self.statements.push(declaration);
