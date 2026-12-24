@@ -3277,7 +3277,7 @@ fired. "After the flip" is the file of phase B.
 | J-M9 | `typeof_` | `jm9_typeof` | `rules_m.rs` |
 | J-M11 | `project(a, e, field, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
 | J-M12 | `template` | `jm12_interpolated_template` | `rules_m.rs` |
-| J-M14 | `effect(a, e)`: stages the statements of a value used for its effect; `effect_if_impure` | `jm14_push_effect_expression`, `jm14_push_s_if_empty`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
+| J-M14 | `effect(a, e)`: stages the one statement of a value used for its effect; the seal splits a comma | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
 
 What stays a decision of the lowering, in the file it is in today: the
 literal folds of the primitives (`prim_cmp.rs`: `comparison_constant`,
@@ -3661,7 +3661,7 @@ reason:
 | `declare` takes `Option<E>` | `declare_empty` (`exit.rs`) is the same statement without a value |
 | `for_range` takes its bounds as `Range { init, end, direction }` | Eight parameters is over clippy's limit and the crate builds without `allow`. `Range<E>` is 16 bytes on rows |
 | `try_(a, body, handler: Option<(VarId, L)>, finaliser: Option<L>)` | A handler always has its exception variable and a `try` without a handler has a finaliser (`Bir::check_shape`). `try_.rs` stores the lists in the order its children return; the function takes them by what they are |
-| `effect` and `effect_if_impure` give their statements to a closure | J-M14 pushes to a vector. On rows the vector is the operand stack above its length on entry, cut back afterwards, so the rule gets a warm vector and `Rows` gets no second one |
+| `effect` gives its statement to a closure | J-M14 pushes to a vector. On rows the vector is the operand stack above its length on entry, cut back afterwards, so the rule gets a warm vector and `Rows` gets no second one |
 | `explicit_block` is added | `Bir::explicit_block_from_list` (`cond.rs`, `untagged.rs`) is a different statement: it keeps its braces |
 | `switch` is plain | No function of `bir/lower` calls J-S4 (`rg 'js4_normalize\|plain::statement' src/bir/lower` is empty); (c) said every statement constructor applies it |
 | `rest` and `for_range_existing` are not in the trait | No function of `bir/lower` built an `SRest` or an `SForRangeExisting` outside the tests of `globals.rs` then (T4d builds the first with `JsStmt::rest_pattern`); the replay (T6r) reads them and adds what it needs |
@@ -4003,7 +4003,7 @@ T6p, T6w, T6o; each has a test that fails without it):
    linear relation. No code changed. (A guard that ends in a `return`
    of a value does not reach the merge: J-S3 folds it into a
    conditional expression first.)
-4. `unblock`, `effect` and `effect_if_impure` passed their statements
+4. `unblock` and `effect` (and `effect_if_impure`, removed since) passed their statements
    through the operand stack of `Rows`, reserved by the unit's source
    operands. A statement comes from a source node that need not own an
    operand: a loop body of 10,000 `let` declarations in a unit with four
@@ -4015,8 +4015,8 @@ T6p, T6w, T6o; each has a test that fails without it):
    is buffered. `unblock` reads each statement by its index, takes it
    out and gives it on, as the lowering did before the conversion; the
    J-M14 rules take a sink (`norm::jm14_effect_expression`,
-   `jm14_s_exp`, `jm14_s_if_empty`; the `push` forms call them) and
-   `effect` gives each statement on as the rule makes it. The operand
+   `jm14_s_exp`; the `push` forms call them) and
+   `effect` gives its statement on. The operand
    stack holds operands of list constructors only, and the tests assert
    that a `Rows` that reserved nothing keeps capacity 0 through both.
    This also takes back the one more move a statement that the reviews
@@ -10053,10 +10053,9 @@ Do exactly this, one commit each, in this order, each pushed when made:
      `self.js.unblock(.., block, |s| statements.push(B::stmt_node(s)))`
      with `let statements = &mut self.statements;` taken before the
      call.
-   - `effect_output`: a lone `Exp` statement gives
-     `self.js.take_value`.
-   - `push_s_if_empty`: `self.js.effect_if_impure(.., test, sink)` with
-     the same sink; `self.scratch` is not used.
+   - `push_s_if_empty`: removed since. An unused
+     conditional has a value only when both branches have an effect
+     (lam_compile.ml:1455-1465); any other is a statement.
    - A declaration without a value: `self.js.declare(.., kind, target,
      None)` (`LetKind::Strict` in R1).
    - `merge_assignments`: for each of the two assignment statements,

@@ -146,6 +146,9 @@ impl Cx {
 pub trait Realizer<B: js::Js> {
     /// K1/K6: C:6658 return_compiled; convert one lowered value.
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
+    /// `leaf` for a [`Free::Bare`]: no value where the value is used for its
+    /// effect.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B>;
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
     /// A slot before the statements of a tail in effect position.
@@ -384,7 +387,9 @@ pub(crate) struct Lowered {
     pub finished: Finished,
     /// The exports after coercion and the names they reserve (`export.rs`).
     pub coerced: export::Coerced,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    /// The modules that are imported also without a reference
+    /// (`State::registered_modules`).
+    pub registered_modules: Vec<crate::js_ir::ModuleId>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -528,7 +533,10 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    dynamic_imports: Vec<crate::bir::ImportId>,
+    /// The external modules, each where its first reference was lowered, and
+    /// the modules of dynamic imports (compiler/core/lam_compile_env.ml:65-95,
+    /// 146-153): imported also when no reference is left.
+    registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -694,7 +702,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            dynamic_imports: Vec::new(), import_storage: Default::default(),
+            registered_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -764,6 +772,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Out(self.leaf(cx, value))
         } else {
             Probed::Free(self.free.push(Free::Leaf(value)))
+        }
+    }
+    /// [`Self::probe_leaf`] of a function, a variable, a constant or a member
+    /// of another module (`Free::Bare`). Cost: O(1).
+    fn probe_bare(&mut self, cx: Cx, value: B::E) -> Probed<B> {
+        if self.direct && !cx.probing {
+            Probed::Out(self.bare(cx, value))
+        } else {
+            Probed::Free(self.free.push(Free::Bare(value)))
         }
     }
     /// H13: A:28 delay_safe; K1: C:1529 compile_expr. The supported literal,
@@ -879,7 +896,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         self.arena.finish_bulk(root);
         // Materialize legacy-owned dependency records only at the output boundary.
-        let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
+        let registered_modules = self.registered_modules.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -903,7 +920,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
-        globals::decide(&mut self.arena, &self.idents);
+        globals::decide(&mut self.arena, &self.idents, &self.registered_modules);
         let mut printed = crate::emit::Printed::default();
         let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
         let sealed = self.names.sealed();
@@ -917,7 +934,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             #[cfg(test)]
             finished: _finished,
             coerced,
-            dynamic_imports,
+            registered_modules,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
@@ -952,7 +969,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// `printed`; what the replay did and the imports it named in the
     /// program. The
     /// program's imports are those with a live reference that are neither
-    /// dynamic nor unresolved, in the order of the module list
+    /// dynamic nor unresolved, and the registered external modules, in the
+    /// order of the module list
     /// (`ModuleId::sort_cmp`). The replay's storage is the
     /// state's (`names::Storage`), sized by `State::finish` once per
     /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
@@ -970,6 +988,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
             })
             .map(|index| crate::bir::ImportId(index as u32)));
+        // A registered external module that no longer has a reference.
+        storage.imports.extend(self.registered_modules.iter().copied().filter(|import| {
+            !modules[import.index()].dynamic_import
+                && scope.import_uses.get(import.index()).is_none_or(|&uses| uses == 0)
+        }));
         storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
@@ -1013,7 +1036,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             View::Global { module } => {
                 let mut value = self.js.qualified(&mut self.arena, module, None);
                 self.js.assume_strict(&mut self.arena, &mut value);
-                value
+                return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
             }
             View::Const { value } => self.constant(value),
             View::Apply { callee, info, .. } => {
@@ -1076,7 +1099,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(self.arena.primitive(primitive).primitive,
                     Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { name }) if name.as_str() == "make") {
                     if let Some(value) = self.flat_make_field(node) {
-                        return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                        return Ok(ProbePlan::Ready(self.probe_bare(cx, value)));
                     }
                 }
                 return Ok(ProbePlan::Children(expr::Resume::Prim(prim::Prim {
@@ -1166,7 +1189,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             | View::SDebugger
             | View::SRest { .. } => unreachable!("expected level-L source"),
         };
-        Ok(ProbePlan::Ready(self.probe_leaf(cx, value)))
+        Ok(ProbePlan::Ready(self.probe_bare(cx, value)))
     }
     /// K4/K2/K10: C:2411 compile_let_binding_output / C:4603 compile_effect_output / C:1997 with_function_scope.
     fn children(&self, cx: Cx, resume: &Self::Resume, into: &mut Vec<(Cx, NodeId)>) {
@@ -1244,11 +1267,25 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
             finished,
         }
     }
-    /// K2: C:4715 append_effect_output, where the value is kept: a comma, or
-    /// the tail alone when the head has no effect. Cost: O(1), plus one step
-    /// per node released.
+    /// js_output.ml:42 `output_of_expression ~no_effects:no_effects_const`:
+    /// `dummy` where the value is used for its effect, else [`Self::leaf`].
+    /// Cost: that of `leaf`, or the release of the value.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B> {
+        if !matches!(cx.cont, Cont::Effect(Tail::No)) {
+            return self.leaf(cx, value);
+        }
+        self.js.release(&mut self.arena, value);
+        Out { stmts: self.statements.mark(), value: None, finished: Finished::Dummy }
+    }
+    /// K2: C:4715 append_effect_output, where the value is kept and neither
+    /// part has statements: a comma, the tail alone when the head has no
+    /// effect, or the head alone when the tail has no value
+    /// (compiler/core/js_output.ml:122). Cost: O(1), plus one step per node
+    /// released.
     fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
-        let value = second.value.take().expect("the tail of a kept sequence has a value");
+        let Some(value) = second.value.take() else {
+            return Out { value: Some(first), finished: Finished::False, ..second };
+        };
         second.value = Some(if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
             value
@@ -1262,12 +1299,13 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     fn hold(&mut self) -> u32 {
         self.statements.reserve()
     }
-    /// The head is a statement in `slot` when the tail pushed statements
-    /// (compiler/core/js_output.ml:131-137), else a comma with the tail's
+    /// The head is a statement in `slot` when the tail is one, also one that
+    /// prints nothing (compiler/core/js_output.ml:131-137), else a comma with the tail's
     /// value. O(1), plus the scan of a tail without statements.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
         let run = self.statements.since(Span { start: slot, len: 0 });
-        if self.statements.has_statements(run) {
+        let is_statement = second.value.is_none() && second.finished != Finished::Dummy;
+        if is_statement || self.statements.has_statements(run) {
             self.hold_effect(slot, first);
             return Out { stmts: run, ..second };
         }

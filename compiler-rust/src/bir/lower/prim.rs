@@ -699,31 +699,33 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
         };
         // Only `compile_primitive_default` locates its result
-        // (lam_compile.ml:1819). A `debugger` and the object primitives
-        // have cases of their own without a location, and a method keeps that
-        // of its function. A child a normalizer returns keeps its own.
-        let located = match primitive {
-            Primitive::Pdebugger
-            | Primitive::PjsObjectGet(_)
-            | Primitive::PjsObjectSet(_)
-            | Primitive::PjsObjectCreate(_)
-            | Primitive::PjsFnMethod => false,
-            Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
-                !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
-            _ => true,
-        };
+        // (lam_compile.ml:1819). A `debugger`, the field of a module of
+        // another unit and the object primitives have cases of their own
+        // without a location, and a method keeps that of its function. A child
+        // a normalizer returns keeps its own.
+        let of_module = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
+        let located = !of_module
+            && !matches!(
+                primitive,
+                Primitive::Pdebugger
+                    | Primitive::PjsObjectGet(_)
+                    | Primitive::PjsObjectSet(_)
+                    | Primitive::PjsObjectCreate(_)
+                    | Primitive::PjsFnMethod
+            );
         if located && !self.js.located(&self.arena, B::of(&value))
             && self.is_located(payload.loc) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
-        Ok(self.primitive_result(
-            cx,
-            self.statements.since(Span {
-                start: statements.start,
-                len: 0,
-            }),
-            value,
-        ))
+        let run = self.statements.since(Span { start: statements.start, len: 0 });
+        if of_module && !self.statements.has_statements(run) {
+            // compiler/core/lam_compile.ml:424-430 compile_external_field; the
+            // member of a local module keeps its value (1840-1842).
+            self.statements.remove_empty(run);
+            return Ok(self.probe_bare(cx, value));
+        }
+        Ok(self.primitive_result(cx, run, value))
     }
 
     /// C: declare_compiled, assign_compiled, return_compiled: conv after sequencing.

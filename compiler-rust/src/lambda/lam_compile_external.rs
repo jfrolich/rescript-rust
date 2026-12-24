@@ -565,12 +565,9 @@ impl LambdaCompiler {
             bundle: module_name.bundle.clone(),
             default,
         };
-        let id = *self
-            .external_module_ids
-            .entry(key)
-            .or_insert_with(|| self.id_gen.create(external_module_ident_name(module_name)));
-
-        ModuleId {
+        let known = self.external_module_ids.get(&key).copied();
+        let id = known.unwrap_or_else(|| self.id_gen.create(external_module_ident_name(module_name)));
+        let module = ModuleId {
             id,
             kind: Kind::External {
                 name: module_name.bundle.clone(),
@@ -578,7 +575,12 @@ impl LambdaCompiler {
                 import_attributes: external_module_import_attributes(module_name),
             },
             dynamic_import,
+        };
+        if known.is_none() {
+            self.external_module_ids.insert(key, id);
+            self.registered_modules.push(module.clone());
         }
+        module
     }
 
     pub(crate) fn external_module_binding(
@@ -1351,7 +1353,7 @@ impl LambdaCompiler {
                     kind: Kind::Ml,
                     dynamic_import: true,
                 };
-                self.dynamic_import_modules.push(oid.clone());
+                self.registered_modules.push(oid.clone());
                 let Some(import_path) = self
                     .module_path_resolver
                     .as_ref()
@@ -1378,8 +1380,7 @@ impl LambdaCompiler {
             }
             ImportSource::ImportExternal { module_, path } => {
                 let default = path.len() == 1 && path[0] == "default";
-                let oid = self.external_module_id(module_, default, true);
-                self.dynamic_import_modules.push(oid.clone());
+                self.external_module_id(module_, default, true);
                 let import = Self::import_of_path(module_.bundle.clone(), &mut self.j);
                 if path.is_empty() {
                     import

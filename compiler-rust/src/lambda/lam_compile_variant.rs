@@ -510,7 +510,7 @@ impl LambdaCompiler {
         cont: BranchCont<'_>,
         lam: Lam,
     ) -> BlockOutput {
-        let output = self.with_comma_sequences(true, |this| this.compile_in(a, cont, lam));
+        let output = self.compile_in(a, cont, lam);
         BlockOutput {
             block: self.with_block_source_loc(a, lam, output.block),
             finished: output.finished,
@@ -537,21 +537,6 @@ impl LambdaCompiler {
         }
     }
 
-    /// [`Self::compile_switch_branch_output`] for a clause of a `switch`
-    /// statement. Nothing compares a clause, so without source maps its
-    /// sequences are split at once and no comma node is built.
-    fn compile_clause_output(
-        &mut self,
-        a: &mut LamArena,
-        cont: BranchCont<'_>,
-        lam: Lam,
-    ) -> BlockOutput {
-        if self.source_map_enabled {
-            return self.compile_switch_branch_output(a, cont, lam);
-        }
-        self.with_comma_sequences(false, |this| this.compile_in(a, cont, lam))
-    }
-
     /// [`Self::compile_switch_branch_output`] for a place that does not read
     /// whether the branch is finished. Same cost.
     pub(crate) fn compile_switch_branch(
@@ -567,7 +552,7 @@ impl LambdaCompiler {
     /// location of its lambda on the clause itself, and `should_break` as
     /// `Js_output.to_break_block` (js_output.ml:88-100) gives it.
     ///
-    /// Cost: that of [`Self::compile_clause_output`], a second descent for the
+    /// Cost: that of [`Self::compile_switch_branch_output`], a second descent for the
     /// clause with source maps on, and in a return continuation the search for
     /// an exit in `lam`.
     pub(crate) fn compile_switch_clause(
@@ -577,7 +562,7 @@ impl LambdaCompiler {
         lam: Lam,
     ) -> Clause {
         let returns = matches!(cont, BranchCont::Return | BranchCont::TailLoopReturn(_));
-        let output = self.compile_clause_output(a, cont, lam);
+        let output = self.compile_switch_branch_output(a, cont, lam);
         Clause {
             source_loc: self.source_loc_of_lam(a, lam),
             body: JS::list(&output.block, &mut self.j),
@@ -599,7 +584,7 @@ impl LambdaCompiler {
         result: &Ident,
         lam: Lam,
     ) -> Clause {
-        let output = self.compile_clause_output(a, BranchCont::Assign(result), lam);
+        let output = self.compile_switch_branch_output(a, BranchCont::Assign(result), lam);
         let mut block = output.block;
         if output.finished != OutputFinished::True {
             block.push(JS::break_(None, &mut self.j));

@@ -469,7 +469,7 @@ fn binder_of(found: Option<Found>) -> Binder {
 
 /// O(the unit): a published unit of the old checker as a segment, converted
 /// as `bridge::from_old::published_segment` converts a dependency.
-fn segment_of(name: &str, unit: &Arc<PortablePersStruct>) -> Arc<Segment> {
+pub(crate) fn segment_of(name: &str, unit: &Arc<PortablePersStruct>) -> Arc<Segment> {
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let segment = unit
         .with_published_graph(&ctx, |published| {
