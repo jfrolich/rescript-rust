@@ -2894,6 +2894,9 @@ impl LambdaCompiler {
         self.compile_short_circuit_js(op, lhs_compiled, rhs_compiled)
     }
 
+    /// `compile_sequand` and `compile_sequor` as a value (lam_compile.ml:
+    /// 1262-1337). Cost: O(1), and for an `&&` whose right operand has
+    /// statements a move of the statements of the left one.
     fn compile_short_circuit_js(
         &mut self,
         op: ShortCircuitOp,
@@ -2922,7 +2925,7 @@ impl LambdaCompiler {
         }
 
         let tmp = self.fresh_tmp_ident();
-        prelude.push(JS::variable(
+        let declaration = JS::variable(
             VarDecl {
                 ident: tmp,
                 value: Some(op.default_expr(&mut self.j)),
@@ -2930,7 +2933,13 @@ impl LambdaCompiler {
                 ident_info: IdentInfo::default(),
             },
             &mut self.j,
-        ));
+        );
+        match op {
+            // lam_compile.ml:1293: before the statements of the left operand.
+            ShortCircuitOp::And => prelude.insert(0, declaration),
+            // lam_compile.ml:1331-1336: after them.
+            ShortCircuitOp::Or => prelude.push(declaration),
+        }
 
         let mut then_block = rhs_compiled.prelude;
         let tmp_var = JE::var(tmp, &mut self.j);

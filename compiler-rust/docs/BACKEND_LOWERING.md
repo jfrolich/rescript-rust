@@ -1070,7 +1070,7 @@ branch.
 
 | Continuation | Order | Result | Legacy |
 | --- | --- | --- | --- |
-| **V** | `V(l)`, `V(r)`, then `tmp` if needed | `r` free: `bin(op, l, r)` (J-E5, J-E6). Else: `let tmp = default` (kind `Strict`), `if_(test, [r's statements; tmp = r], [])`, value `tmp` | `compile_short_circuit_expr` (C:2794), `compile_short_circuit_js` (C:2806) |
+| **V** | `V(l)`, `V(r)`, then `tmp` if needed | `r` free: `bin(op, l, r)` (J-E5, J-E6). Else: `let tmp = default` (kind `Strict`), `if_(test, [r's statements; tmp = r], [])`, value `tmp`. The declaration stands before `l`'s statements for `&&` (lam_compile.ml:1293) and after them for `\|\|` (1331) | `compile_short_circuit_expr` (C:2794), `compile_short_circuit_js` (C:2806) |
 | **D** | `V(l)`, `V(r)` | `r` free: `let id = bin(op, l, r)`. Else: `let id = default` with kind **`Variable`** whatever `kind` is, then the same `if_` | `compile_short_circuit_binding_block` (C:2859) |
 | **A** | `V(l)`, `V(r)` | `r` free: `id = bin(op, l, r)`. Else: `if_(test, [r's statements; id = r], [id = default])` | C:5415-5444 |
 | **E** | as **V**, then the value for its effect | | default arm of `compile_effect_output` (C:4603) |

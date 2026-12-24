@@ -23,12 +23,17 @@ pub(super) enum Kind {
 /// The variable the branches of a conditional assign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    /// Rows R4 and R5, and a short circuit that is not declared or assigned.
+    /// Rows R4 and R5, and an `||` that is not declared or assigned.
     None,
     /// Row R1: the result the conditional creates.
     Result(VarId),
     /// Rows R2 and R3: the variable of the continuation.
     Given(VarId),
+    /// The result of an `&&`, created after the operands. This slot holds its
+    /// declaration, before the statements of the left operand
+    /// (compiler/core/lam_compile.ml:1293). The result of an `||` is declared
+    /// after them (1331-1336).
+    First(u32),
 }
 
 /// The operands of a conditional or short circuit, saved while its children
@@ -46,7 +51,8 @@ pub(super) struct Conditional {
 }
 
 /// Where the output of a conditional starts and where its head slot is. The
-/// declaration slot, when there is one, is the slot before the head.
+/// declaration slot, when there is one, is the slot before the head, or that of
+/// `Target::First`.
 #[derive(Clone, Copy)]
 struct Parts {
     start: u32,
@@ -74,6 +80,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (_, Cont::Assign(target)) => (Target::Given(target), false),
             (Kind::If, Cont::Effect(_)) => (Target::None, false),
             // 3.7: the result of a short circuit is created after its operands.
+            (Kind::And, Cont::Value(_) | Cont::Effect(_)) if !returns => {
+                (Target::First(self.statements.reserve()), false)
+            }
             (Kind::And | Kind::Or, Cont::Value(_) | Cont::Effect(_)) => (Target::None, !returns),
         };
         Ok(Conditional {
@@ -92,7 +101,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let cont = match (conditional.kind, conditional.target, cx.cont) {
             (_, _, Cont::Effect(Tail::Return(_))) => cx.cont,
             (Kind::If, Target::Result(target) | Target::Given(target), _) => Cont::Assign(target),
-            (Kind::If, Target::None, _) => Cont::Effect(Tail::No),
+            (Kind::If, Target::None | Target::First(_), _) => Cont::Effect(Tail::No),
             (Kind::And | Kind::Or, _, _) => Cont::Value(Tail::No),
         };
         Cx {
@@ -147,10 +156,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.reserve();
             }
             self.statements.reserve();
-            out.stmts = self.statements.since(Span {
-                start: out.stmts.start,
-                len: 0,
-            });
+            let start = match conditional.target {
+                Target::First(slot) => slot,
+                _ => out.stmts.start,
+            };
+            out.stmts = self.statements.since(Self::from(start));
             return Probed::Out(out);
         }
         let Probed::Out(mut out) = child else {
@@ -207,7 +217,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let and = conditional.kind == Kind::And;
         if !matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
-            return self.short_circuit(cx, and, parts, test, yes);
+            return self.short_circuit(cx, conditional.target, and, parts, test, yes);
         }
         // 3.7, C:3187 compile_short_circuit_return_output: the If rule with
         // a constant branch; no L node is built.
@@ -265,7 +275,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let no = self.run(assign, no);
                 self.assigning_conditional(cx.cont, parts, test, target, yes, no)
             }
-            (_, Target::None) => {
+            (_, Target::None | Target::First(_)) => {
                 unreachable!("a value, declared or assigned conditional has a target")
             }
         }
@@ -731,6 +741,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn short_circuit(
         &mut self,
         cx: Cx,
+        declared: Target,
         and: bool,
         parts: Parts,
         left: B::E,
@@ -782,7 +793,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     LetKind::Strict
                 };
                 let statement = self.js.declare(&mut self.arena, kind, target, Some(default));
-                self.statements.fill(parts.head - 1, statement);
+                let slot = match declared {
+                    Target::First(slot) => slot,
+                    _ => parts.head - 1,
+                };
+                self.statements.fill(slot, statement);
                 EMPTY
             }
         };
