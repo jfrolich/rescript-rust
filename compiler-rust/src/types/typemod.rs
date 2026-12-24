@@ -1358,6 +1358,20 @@ fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::type
     }
 }
 
+/// The attributes of a value declaration in the order they are written: the
+/// scope of its warnings reads them so. Resolving an FFI external reverses
+/// those it keeps (ast_external_process.ml, `parse_external_attributes`).
+fn written_attributes(
+    vd: &crate::parser::ast::ValueDescription,
+) -> std::borrow::Cow<'_, Attributes> {
+    match &vd.pval_prim {
+        Some(crate::parser::ast::PrimitiveRepr::PrimFfi { .. }) if vd.pval_attributes.len() > 1 => {
+            std::borrow::Cow::Owned(vd.pval_attributes.iter().rev().cloned().collect())
+        }
+        _ => std::borrow::Cow::Borrowed(&vd.pval_attributes),
+    }
+}
+
 /// What `Ast_external.resolve` checks when the type checker reaches an
 /// external: the primitive name `@inline` constants use is not available to
 /// externals, and an FFI external's warnings and error are reported within its
@@ -1375,7 +1389,7 @@ fn check_resolved_external(
         if warnings.is_empty() {
             return Ok(());
         }
-        with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
+        with_warning_scope(tctx, arena, &written_attributes(vd), false, |tctx| {
             for warning in warnings {
                 let index = tctx.warnings.len();
                 tctx.report_warning_at(index, warning.loc, warning.warning);
@@ -16224,7 +16238,7 @@ pub fn transl_signature<'a>(
                 // typemod.ml:755-757 (typedecl.ml:1883-1889). The check is
                 // made in the value's warning scope (typedecl.ml:2005-2007),
                 // so `@warning("-32")` on the value turns it off.
-                with_warning_scope(tctx, arena, &vd.pval_attributes, false, |tctx| {
+                with_warning_scope(tctx, arena, &written_attributes(vd), false, |tctx| {
                     tctx.add_value_usage_check(
                         &name_str,
                         arena.to_location(item.psig_loc),
