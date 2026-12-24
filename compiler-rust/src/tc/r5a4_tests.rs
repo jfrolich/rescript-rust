@@ -332,6 +332,13 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
                 ""
             };
             *last.unwrap() += &format!("; {mutable}{name}: {ty}");
+        } else if line.starts_with("variant ") {
+            *last.unwrap() += " variant";
+        } else if let Some(constructor) = line.strip_prefix("constructor ") {
+            let name = constructor.strip_suffix(" tag=None").unwrap();
+            *last.unwrap() += &format!("; {name}");
+        } else if let Some(args) = line.strip_prefix("args ") {
+            *last.unwrap() += args;
         }
     }
     out
@@ -406,7 +413,6 @@ fn what_is_not_built_declines_under_its_name() {
         ("@unboxed type t = {x: int}", Unboxed),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
-        ("type t = {x: int} and u = B", NotBuilt),
     ] {
         assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
     }
@@ -431,7 +437,7 @@ fn span(arena: &ParseArena, loc: u32) -> String {
 /// The warnings of the unit the worker has checked, in the order raised:
 /// the rows of `Scopes::warnings` with those of `Decls::warnings` put in at
 /// their places, as OCaml prints them.
-pub(super) fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
+fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
     let member = |row: &DeclWarning| {
         let name = |name: Name| side.scopes.names.text(name);
         let owner = |index: u32| name(side.decls.row_of(index).name);
@@ -543,8 +549,14 @@ const WARNINGS: &[(&str, &[&str])] = &[
 /// places among the warnings the translation raised are what OCaml prints.
 #[test]
 fn a_label_of_two_types_is_reported_as_ocaml_does() {
+    reports_are_ocamls(WARNINGS);
+}
+
+/// Both checkers report for every unit what OCaml does, in its order, and
+/// the new one leaves the first-name tables empty.
+pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
     let mut side = NewSide::new();
-    for (unit, expected) in WARNINGS {
+    for (unit, expected) in units {
         // The new checker declines the attribute: the type gets the bit.
         side.check("type old = int").unwrap();
         let old = side.scopes.binders.len() as usize - 1;

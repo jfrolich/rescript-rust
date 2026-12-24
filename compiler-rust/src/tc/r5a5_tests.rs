@@ -1,0 +1,577 @@
+//! Tests of slice R5a-5 (CHECKER_REWRITE 10.15): variants. The judge of
+//! generated units is today's checker (`decl_oracle`); the fixed programs
+//! and warning 30 carry the answers of the released OCaml-built compiler,
+//! each file alone.
+
+use super::Declined;
+use super::decl::{
+    MEMBER_RESULT, PREDEFINED,
+    PredefinedArg::{self, Existential, Itself, Param},
+    VARIANT,
+};
+use super::decl_oracle::*;
+use super::graph::{CONSTR, VAR};
+use super::r5a3_tests::{linear, run};
+use super::r5a4_tests::{
+    Ocaml::{self, Accepts, Refuses, RefusesLater},
+    answers, list, reports_are_ocamls,
+};
+use crate::types::TypeDesc;
+use crate::types::decl::{ConstructorArguments, TypeKind};
+
+// ---------------------------------------------------------------------------
+// Generated units.
+// ---------------------------------------------------------------------------
+
+/// Units of abbreviations, records and variants (labelled arrows, a
+/// constructor twice in a variant and across a group). What declines is an
+/// alias of a variable of a field's binder and nothing else. `refused_later`
+/// is as in `r5a4_tests::generated_records_agree_with_todays_checker`.
+#[test]
+fn generated_variants_agree_with_todays_checker() {
+    let tally = run(0..800, &generate_variants, Refusals::OfAnySlice);
+    println!("variants: {tally:?} judged {}", tally.judged());
+    assert_eq!(tally.not_built, 0);
+    assert!(tally.declined <= 40, "{tally:?}");
+    assert!(tally.accepted >= 380 && tally.refused >= 200, "{tally:?}");
+    let mut side = NewSide::new();
+    for seed in 0..800 {
+        let text = source(&generate_variants(seed));
+        if let Verdict::Declined(reason) = side.judge(&text) {
+            assert_eq!(reason, Declined::PolyType, "{text}");
+        }
+    }
+}
+
+/// An abbreviation and a variant that name each other.
+#[test]
+fn an_abbreviation_and_a_variant_that_name_each_other() {
+    let tally = run(0..500, &generate_mutual_variants, Refusals::OfAnySlice);
+    println!("mutual variants: {tally:?} judged {}", tally.judged());
+    assert_eq!(tally.not_built, 0);
+    assert_eq!(tally.mutual, tally.judged());
+    assert!(tally.mutual >= 400, "{tally:?}");
+    assert!(tally.mutual_accepted >= 120, "{tally:?}");
+}
+
+/// Of the first 800 units of `generate_variants`, how many have a
+/// constructor twice in one variant (and are refused), and how many are
+/// accepted with a constructor of two variants of a group.
+#[test]
+fn the_generator_draws_constructors_met_twice() {
+    let mut counts = [0; 2];
+    let mut side = NewSide::new();
+    for seed in 0..800 {
+        let group = generate_variants(seed);
+        let inside = group.0.iter().any(|decl| match &decl.body {
+            Body::Variant(constructors) => constructors.iter().enumerate().any(|(at, row)| {
+                row.name.is_some()
+                    && constructors[..at]
+                        .iter()
+                        .any(|other| other.name == row.name)
+            }),
+            _ => false,
+        });
+        let text = source(&group);
+        let warned = side.check(&text).is_ok()
+            && side
+                .decls
+                .warnings
+                .iter()
+                .any(|row| row.second & super::decl::LABEL_WARNING == 0);
+        side.decls
+            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        if inside {
+            assert_ne!(
+                std::mem::discriminant(&side.judge(&text)),
+                std::mem::discriminant(&Verdict::Accepted(String::new())),
+                "{text}"
+            );
+        }
+        counts[0] += u32::from(inside);
+        counts[1] += u32::from(warned);
+    }
+    println!("a constructor twice in a variant, across a group: {counts:?}");
+    assert!(counts.iter().all(|&count| count >= 10), "{counts:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Fixed programs with OCaml's answers.
+// ---------------------------------------------------------------------------
+
+const PROGRAMS: &[(&str, Ocaml)] = &[
+    ("type t = A", Accepts(&[" | variant; A"])),
+    (
+        "type t = A | B(int) | C(int, string)",
+        Accepts(&[" | variant; A; B(&0(int)); C(&1(int), &2(string))"]),
+    ),
+    (
+        "type t = A(int) | B | C(string) | D",
+        Accepts(&[" | variant; A(&0(int)); B; C(&1(string)); D"]),
+    ),
+    ("type t = A | A", Refuses),
+    ("type t = A | B(missing) | A(int)", Refuses),
+    ("type t = A(missing)", Refuses),
+    (
+        "type rec a = B(int) and b = B | C and c = C(b, a)",
+        Accepts(&[
+            " | variant; B(&0(int))",
+            " | variant; B; C",
+            " | variant; C(&0(b), &1(a))",
+        ]),
+    ),
+    (
+        "type t = A((int, string))",
+        Accepts(&[" | variant; A(&0(tuple(&1(int), &2(string))))"]),
+    ),
+    ("type t = A(unit)", Accepts(&[" | variant; A(&0(unit))"])),
+    ("type t = A(_)", Refuses),
+    ("type t = A('q)", Refuses),
+    (
+        "type t<'a, 'b> = A('b) | B('a, ('a, 'b)) | C",
+        Accepts(&["'0:a, '1:b | variant; A('1:b); B('0:a, &0(tuple('0:a, '1:b))); C"]),
+    ),
+    ("type t<'a, 'a> = A('a)", Refuses),
+    (
+        "type t = A(int, string as 'x, 'x)",
+        Accepts(&[" | variant; A(&0(int), &1(string), @1)"]),
+    ),
+    (
+        "type t = A(int as 'x) | B('x)",
+        Accepts(&[" | variant; A(&0(int)); B(@0)"]),
+    ),
+    ("type t = A('x) | B(int as 'x)", Refuses),
+    ("type t = A(int as 'x) | B(string as 'x)", Refuses),
+    (
+        "type t<'a> = A(int as 'a) | B('a)",
+        Accepts(&["&0(int) | variant; A(@0); B(@0)"]),
+    ),
+    (
+        "type t<'a, 'b> = A('a as 'b) | B('a, 'b)",
+        Accepts(&["'0:a, '0:a | variant; A('0:a); B('0:a, '0:a)"]),
+    ),
+    (
+        "type t = A((~a: int, ~b: string=?, int) => int)",
+        Accepts(&[
+            " | variant; A(&0((~a:&1(int), ?b:&2(option<&3(string)>), &4(int)) => &5(int)))",
+        ]),
+    ),
+    (
+        "type rec list2<'a> = Nil | Cons('a, list2<'a>)",
+        Accepts(&["'0:a | variant; Nil; Cons('0:a, &0(list2<'0:a>))"]),
+    ),
+    ("type t = A(t)", Refuses),
+    ("type rec t<'a> = A(t)", Refuses),
+    (
+        "type rec t<'a> = A | B(t<array<'a>>)",
+        Accepts(&["'0:a | variant; A; B(&0(t<&1(array<'0:a>)>))"]),
+    ),
+    (
+        "type rec a = array<v> and v = A(a) | B",
+        Accepts(&[" | &0(array<&1(v)>)", " | variant; A(&0(a)); B"]),
+    ),
+    (
+        "type rec a<'p> = (v<'p>, int) and v<'q> = A(a<'q>, 'q) | B | C('q)",
+        Accepts(&[
+            "'0:p | &0(tuple(&1(v<'0:p>), &2(int)))",
+            "'0:q | variant; A(&0(a<'0:q>), '0:q); B; C('0:q)",
+        ]),
+    ),
+    (
+        "type rec a = v and v = A(a)",
+        Accepts(&[" | &0(v)", " | variant; A(&0(a))"]),
+    ),
+    (
+        "type rec v = A((int as 'x, b as 'x)) and b = int",
+        Accepts(&[" | variant; A(&0(tuple(&1(b), &2(b))))", " | &0(int)"]),
+    ),
+    (
+        "type rec v = A((int as 'x, b as 'x)) and b = string",
+        Refuses,
+    ),
+    (
+        "type rec v<'p> = A(list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q>",
+        Accepts(&[
+            "'0:q | variant; A(&0(b<'0:q>), &1(b<'0:q>))",
+            "'0:q | &0(list<'0:q>)",
+        ]),
+    ),
+    (
+        "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x) | B(array<int> as 'x)",
+        Accepts(&[
+            "&0(int) | &1(array<@0>)",
+            "'0:p | variant; A(&0(b<&1(int)>)); B(&2(b<&3(int)>))",
+        ]),
+    ),
+    (
+        "type rec v<'q> = A('q) and a = (v<int> as 'x, int as 'x)",
+        Refuses,
+    ),
+    (
+        "type rec v = A(r) | N and r = {x: v, mutable y: option<v>}",
+        Accepts(&[
+            " | variant; A(&0(r)); N",
+            " | record; x: &0(v); mutable y: &1(option<&2(v)>)",
+        ]),
+    ),
+    (
+        "type a = A | B and b = {b: int} and c = array<int>",
+        Accepts(&[
+            " | variant; A; B",
+            " | record; b: &0(int)",
+            " | &0(array<&1(int)>)",
+        ]),
+    ),
+    (
+        "type v<'a> = A('a) | B\ntype u<'b> = v<list<'b>>\ntype w = W(u<int>)",
+        Accepts(&[
+            "'0:a | variant; A('0:a); B",
+            "'0:b | &0(v<&1(list<'0:b>)>)",
+            " | variant; W(&0(u<&1(int)>))",
+        ]),
+    ),
+    (
+        "type t = None | Some(int)",
+        Accepts(&[" | variant; None; Some(&0(int))"]),
+    ),
+    (
+        "type t = Ok(int) | Error(string)",
+        Accepts(&[" | variant; Ok(&0(int)); Error(&1(string))"]),
+    ),
+    (
+        "type t = A | B\ntype u = B | A(t)",
+        Accepts(&[" | variant; A; B", " | variant; B; A(&0(t))"]),
+    ),
+    ("type rec a = array<a> and v = A(a)", RefusesLater),
+    (
+        "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x, array<int> as 'x) | B(b<string>)",
+        RefusesLater,
+    ),
+    (
+        "type rec v = A(v => int)",
+        Accepts(&[" | variant; A(&0((&1(v)) => &2(int)))"]),
+    ),
+];
+
+/// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
+/// refuses: it unifies no stub (`r5a3_tests::old_differs_from_ocaml`).
+const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
+    "type rec v = A((int as 'x, b as 'x)) and b = int",
+    "type rec v<'p> = A(list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q>",
+    "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x) | B(array<int> as 'x)",
+];
+
+#[test]
+fn fixed_programs_have_ocamls_answers() {
+    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+}
+
+/// What declines, each with its own reason (CHECKER_REWRITE 10.5), in a
+/// variant that is otherwise fine and in the second declaration of a group.
+#[test]
+fn what_is_not_built_declines_under_its_name() {
+    use Declined::*;
+    let mut side = NewSide::new();
+    for (body, reason) in [
+        ("A | B: t", GadtConstructor),
+        ("A | B(int): t", GadtConstructor),
+        ("A | @as(\"b\") B", VariantRuntime),
+        ("A | @as(1) B(int)", VariantRuntime),
+        ("A | @tag(\"b\") B(int)", VariantRuntime),
+        ("A | @deprecated B", VariantRuntime),
+        ("A | @unboxed B(int)", Unboxed),
+        ("A | B({x: int})", InlineRecord),
+        ("A | ...k", VariantSpread),
+        ("private A | B", PrivateType),
+        ("k = K | L", Reexport),
+        ("A | B(int, {\"x\": int})", ObjectType),
+        ("A | B([#a])", PolyVariantType),
+    ] {
+        for text in [
+            format!("type k = K | L\ntype t = {body}\n"),
+            format!("type k = K | L\ntype rec s = S(t) and t = {body}\n"),
+        ] {
+            assert_eq!(side.judge(&text), Verdict::Declined(reason), "{text}");
+        }
+    }
+    for (text, reason) in [
+        ("@unboxed type t = A(int)", Unboxed),
+        ("@tag(\"kind\") type t = A | B(int)", VariantRuntime),
+    ] {
+        assert_eq!(side.judge(text), Verdict::Declined(reason), "{text}");
+    }
+}
+
+/// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
+/// declaration and of a constructor.
+#[test]
+fn an_arity_of_more_than_sixteen_bits_is_not_built() {
+    let constructor = |n: usize| format!("type t = A({})\n", list(n, ", ", |_| "int".to_string()));
+    let mut side = NewSide::new();
+    assert!(side.check(&constructor(65_535)).is_ok());
+    side.decls
+        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
+    for text in [constructor(65_536), declaration] {
+        assert!(side.judge(&text) == Verdict::Declined(Declined::NotBuilt));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Warning 30.
+// ---------------------------------------------------------------------------
+
+/// As `r5a4_tests::WARNINGS`, for constructors, and with labels beside them.
+const WARNINGS: &[(&str, &[&str])] = &[
+    (
+        "type rec a = A(int) | B and b = A | C",
+        &["2:33 the constructor A is defined in both types a and b."],
+    ),
+    (
+        "type a = X(old) | Y and b = Y(old) | X | Z(int) and c = Z(old, old) | X",
+        &[
+            "2:12-14 deprecated: old",
+            "2:31-33 deprecated: old",
+            "2:59-61 deprecated: old",
+            "2:64-66 deprecated: old",
+            "2:29-34 the constructor Y is defined in both types a and b.",
+            "2:36-38 the constructor X is defined in both types a and b.",
+            "2:57-67 the constructor Z is defined in both types b and c.",
+            "2:69-71 the constructor X is defined in both types a and c.",
+        ],
+    ),
+    (
+        "type rec a = X(old) and b = {x: b} and c = {x: a, z: old} and d = X(old) | Z\ntype rec e = Z(old) and f = X(old)\ntype rec g = X(old) and h = X(g) | Z",
+        &[
+            "2:16-18 deprecated: old",
+            "2:54-56 deprecated: old",
+            "2:69-71 deprecated: old",
+            "2:45-48 the label x is defined in both types b and c.",
+            "2:67-72 the constructor X is defined in both types a and d.",
+            "3:16-18 deprecated: old",
+            "3:31-33 deprecated: old",
+            "4:16-18 deprecated: old",
+            "4:29-32 the constructor X is defined in both types g and h.",
+        ],
+    ),
+    ("type a = X\ntype b = X", &[]),
+    (
+        "type a = A | B(old) and b = {\\\"A\": old, y: int} and c = {y: old} and d = B",
+        &[
+            "2:16-18 deprecated: old",
+            "2:36-38 deprecated: old",
+            "2:61-63 deprecated: old",
+            "2:58-63 the label y is defined in both types b and c.",
+            "2:74 the constructor B is defined in both types a and d.",
+        ],
+    ),
+    (
+        "type a = Some(int) | None and b = None(old)",
+        &[
+            "2:40-42 deprecated: old",
+            "2:35-43 the constructor None is defined in both types a and b.",
+        ],
+    ),
+];
+
+#[test]
+fn a_constructor_of_two_types_is_reported_as_ocaml_does() {
+    reports_are_ocamls(WARNINGS);
+}
+
+// ---------------------------------------------------------------------------
+// The predefined variants.
+// ---------------------------------------------------------------------------
+
+/// A constructor: its name, its arguments, whether it states its result.
+type Constructor = (String, Vec<PredefinedArg>, bool);
+
+/// The constructors of every predefined type as today's initial environment
+/// has them.
+fn todays_constructors() -> Vec<Vec<Constructor>> {
+    let ctx = crate::types::context::TypeContext::new(std::sync::Arc::new(
+        crate::context::IdGenerator::new(),
+    ));
+    let env = crate::types::initial_env(&ctx);
+    let of = |name: &str| {
+        let old = env.find_type(name).expect(name);
+        let TypeKind::TypeVariant(constructors, _) = &old.type_kind else {
+            return Vec::new();
+        };
+        let params: Vec<_> = old.type_params.iter().map(|&ty| ctx.repr(ty)).collect();
+        let constructors = constructors.iter().map(|row| {
+            let ConstructorArguments::CstrTuple(args) = &row.cd_args else {
+                panic!("{name}: a tuple")
+            };
+            let args = args.iter().map(|&arg| {
+                let arg = ctx.repr(arg);
+                if let Some(at) = params.iter().position(|&param| param == arg) {
+                    return Param(at as u8);
+                }
+                match ctx.get_desc(arg).into_desc() {
+                    TypeDesc::Tvar(_) => Existential,
+                    TypeDesc::Tconstr { path, args, .. } => {
+                        assert_eq!(path.last(), name);
+                        let args = ctx.type_list(args);
+                        assert!(
+                            args.iter()
+                                .map(|arg| ctx.repr(arg))
+                                .eq(params.iter().copied())
+                        );
+                        Itself
+                    }
+                    other => panic!("{name}: {other:?}"),
+                }
+            });
+            (
+                row.cd_id.name().to_string(),
+                args.collect(),
+                row.cd_res.is_some(),
+            )
+        });
+        constructors.collect()
+    };
+    PREDEFINED
+        .iter()
+        .map(|declared| of(declared.name))
+        .collect()
+}
+
+/// The same read from a worker's rows and an instance of each scheme.
+fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
+    let mut out = Vec::new();
+    for index in 0..PREDEFINED.len() as u32 {
+        let row = side.decls.row_of(index);
+        let members = row.members as usize..(row.members + row.member_len) as usize;
+        let Some(&first) = side
+            .decls
+            .members
+            .get(members.start)
+            .filter(|_| row.kind == VARIANT)
+        else {
+            assert_eq!(row, super::decl::NO_DECL);
+            out.push(Vec::new());
+            continue;
+        };
+        assert_eq!(
+            side.scopes.names.text(row.name),
+            PREDEFINED[index as usize].name
+        );
+        let root = side.c.g.instance(side.decls.schemes[first.scheme as usize]);
+        let root = side.c.g.nodes[root.0 as usize];
+        let slots = side.c.g.lists[root.b as usize..][..root.arity() as usize].to_vec();
+        let (params, result) = (&slots[..usize::from(row.arity)], slots[slots.len() - 1]);
+        let is_itself = |ty: super::graph::Ty| {
+            let node = side.c.g.nodes[ty.0 as usize];
+            let args = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+            (node.tag(), node.a) == (CONSTR, index) && args == params
+        };
+        assert!(is_itself(result));
+        let members = side.decls.members[members].iter().map(|member| {
+            assert_eq!(member.scheme, first.scheme);
+            let args = member.types().map(|at| {
+                let ty = slots[params.len() + at - first.types as usize];
+                if let Some(at) = params.iter().position(|&param| param == ty) {
+                    Param(at as u8)
+                } else if is_itself(ty) {
+                    Itself
+                } else {
+                    assert_eq!(side.c.g.nodes[ty.0 as usize].tag(), VAR);
+                    Existential
+                }
+            });
+            (
+                side.scopes.names.text(member.name).to_string(),
+                args.collect(),
+                member.flags & MEMBER_RESULT != 0,
+            )
+        });
+        out.push(members.collect());
+    }
+    out
+}
+
+/// The members of the predefined variants are those of today's initial
+/// environment (compiler/ml/predef.ml:239-345), on a new worker and after a
+/// unit with members of its own.
+#[test]
+fn predefined_constructors_agree_with_todays_checker() {
+    let today = todays_constructors();
+    assert_eq!(
+        today.iter().filter(|members| !members.is_empty()).count(),
+        6
+    );
+    let mut side = NewSide::new();
+    assert_eq!(new_constructors(&mut side), today);
+    side.decls
+        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    let unit = "type rec t<'a> = None | Some('a, t<'a>) and r = {x: t<int>, y: r}";
+    assert!(matches!(side.judge(unit), Verdict::Accepted(_)));
+    assert_eq!(new_constructors(&mut side), today);
+}
+
+// ---------------------------------------------------------------------------
+// Cost.
+// ---------------------------------------------------------------------------
+
+/// Constant constructors, constructors with an argument, parameters, and the
+/// arguments of one constructor: a fixed number of steps each.
+#[test]
+fn variants_are_linear() {
+    let variant = |n: usize, args: &str| {
+        format!("type t = {}\n", list(n, " | ", |at| format!("C{at}{args}")))
+    };
+    linear("constant constructors", |n| variant(n, ""), true, 10);
+    linear("constructors", |n| variant(n, "(int)"), true, 20);
+    linear(
+        "the arguments of a constructor",
+        |n| format!("type t = A({})\n", list(n, ", ", |_| "int".to_string())),
+        true,
+        20,
+    );
+    linear(
+        "a variant with parameters",
+        |n| {
+            format!(
+                "type t<{}> = {}\n",
+                list(n, ", ", |at| format!("'p{at}")),
+                list(n, " | ", |at| format!("C{at}('p{at})"))
+            )
+        },
+        true,
+        30,
+    );
+}
+
+/// A group of n variants with one constructor of one name, and of n names.
+#[test]
+fn groups_of_variants_are_linear() {
+    let group = |n: usize, name: &dyn Fn(usize) -> String| {
+        list(n, "", |at| {
+            let word = if at == 0 { "type rec" } else { "and" };
+            format!("{word} t{at} = {}(t{})\n", name(at), (at + 1) % n)
+        })
+    };
+    linear(
+        "variants with one constructor",
+        |n| group(n, &|_| "X".to_string()),
+        true,
+        30,
+    );
+    linear(
+        "variants with a constructor each",
+        |n| group(n, &|at| format!("X{at}")),
+        true,
+        30,
+    );
+    let mut side = NewSide::new();
+    side.check(&group(1_000, &|_| "X".to_string())).unwrap();
+    let first = side.decls.group;
+    assert!(
+        side.decls
+            .warnings
+            .iter()
+            .map(|row| (row.first, row.second))
+            .eq((first + 1..first + 1_000).map(|second| (first, second)))
+    );
+}

@@ -62,17 +62,21 @@ fn generated_abbreviations_agree_with_todays_checker() {
     assert!(tally.refused_later <= 300, "{tally:?}");
 }
 
-/// The uniform seeds, most of which have a record or a variant: no
-/// difference among those the new side does not decline, the declines are
-/// `NotBuilt` and no other, and their number is bounded, so that a body
-/// which declines more fails here.
+/// The uniform seeds, most of which have a record or a variant: every one
+/// is judged, and none differs (CHECKER_REWRITE 10.7: `not_built` is 0, and
+/// at least 110 units have an abbreviation and a record or a variant that
+/// name each other, 75 of them accepted by both).
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let tally = run(0..2000, &generate, Refusals::OfAnySlice);
     println!("uniform: {tally:?} judged {}", tally.judged());
-    assert!(tally.not_built <= 1410, "{tally:?}");
-    assert_eq!(tally.declined, 0);
-    assert!(tally.accepted >= 200 && tally.refused >= 40, "{tally:?}");
+    assert_eq!((tally.not_built, tally.declined), (0, 0));
+    assert_eq!(tally.judged(), 2000);
+    assert!(tally.accepted >= 1000 && tally.refused >= 100, "{tally:?}");
+    assert!(
+        tally.mutual >= 110 && tally.mutual_accepted >= 75,
+        "{tally:?}"
+    );
 }
 
 /// The classes built to be refused in the steps of this slice: every seed
@@ -1042,16 +1046,16 @@ fn state(side: &NewSide) -> Vec<String> {
 /// `Scopes::mark_type`.
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
-    use Declined::{Expression, NotBuilt, ObjectType, PolyType, RecordAttribute};
-    let first: [(&str, Option<Stop>); 21] = [
+    use Declined::{Expression, ObjectType, PolyType, RecordAttribute, VariantRuntime};
+    let first: [(&str, Option<Stop>); 26] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
             None,
         ),
         // `enter`, before a row is made, in a second group.
         (
-            "type rec k<'a> = array<k2<'a>> and k2<'a>\ntype rec a = int and b = B",
-            Some(Stop::Declined(NotBuilt)),
+            "type rec k<'a> = array<k2<'a>> and k2<'a>\ntype rec a = int and b = @as(\"b\") B",
+            Some(Stop::Declined(VariantRuntime)),
         ),
         // Parameters of the second declaration.
         (
@@ -1118,6 +1122,29 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             "type rec k = {x: int} and l = {y: k, x: k}\ntype rec a = {x: int} and b = {x: int, @as(\"k\") y: a}",
             Some(Stop::Declined(RecordAttribute)),
         ),
+        // Constructors: a name met twice, in the second variant of a group
+        // whose first has it too; an error and two declines, of an argument
+        // after others were translated; a clash of two arguments.
+        (
+            "type rec a = X(int) | Y(b) and b = Y(a) | X | Y",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = X('p) | Y(b<'p>) and b<'p> = X(a<'p>, int) | Z(int, missing)",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = X('p, b, {\"o\": 'p}) | Z and b = X(int)",
+            Some(Stop::Declined(ObjectType)),
+        ),
+        (
+            "type rec k = X(int) and l = Y(k) | X\ntype rec a = X(int) and b = X | W(a, {\"o\": a})",
+            Some(Stop::Declined(ObjectType)),
+        ),
+        (
+            "type rec a = X(b as 'x) | Y(string as 'x, 'x) and b = int",
+            Some(Stop::Error),
+        ),
         // After its labels: the manifest of a later declaration.
         (
             "type rec a = {x: int, y: b} and b = (int as 'x, string as 'x)",
@@ -1136,7 +1163,8 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     let second = "type rec a<'p> = (list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q> and u = a<int>\n\
                   type s<'a, 'b> = ('b as 'a, u, char)\ntype v<'q> = s<'q, 'q> and w<_, 'z> = array<'z>\n\
                   type rec g<'p> = array<h<'p>> and h<'p> = (g<int>) => 'p\ntype y = h<string>\n\
-                  type rec i<'p> = {x: 'p, y: j<int>, mutable z: 'q. 'q => 'p} and j<'p> = {y: i<'p>, w: (int as 'p)}\n";
+                  type rec i<'p> = {x: 'p, y: j<int>, mutable z: 'q. 'q => 'p} and j<'p> = {y: i<'p>, w: (int as 'p)}\n\
+                  type rec k<'p> = A('p, l) | B | C(array<l> as 'x, 'x) and l = B(k<int>) | D\n";
     for mode in [Mode::Success, Mode::Explain] {
         let fresh = |side: &mut NewSide| {
             let signature = side.check(second).unwrap();
