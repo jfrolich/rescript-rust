@@ -79,13 +79,11 @@ pub(super) fn function_form(a: &JsArena, f: FunId, top: bool) -> Result<Function
     if f.is_method {
         return Ok(FunctionForm::Method);
     }
-    if f.directive.is_some() {
-        return Ok(FunctionForm::ArrowBlock);
-    }
     if let [stmt] = a.stmts(f.body) {
         match a.sk(*stmt) {
+            // Without its directive, if it has one (js_dump.ml:468).
             StmtKind::Return(e) if undefined(a, e) => return Ok(FunctionForm::ArrowEmpty),
-            StmtKind::Return(e) | StmtKind::Exp(e) => {
+            StmtKind::Return(e) | StmtKind::Exp(e) if f.directive.is_none() => {
                 return Ok(FunctionForm::ArrowExpression(e));
             }
             _ => {}

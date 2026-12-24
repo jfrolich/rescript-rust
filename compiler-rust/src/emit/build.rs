@@ -2,7 +2,7 @@
 use super::{Unsupported, literal, naming::Names, walk};
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, PropName, Stmt, StmtKind};
 use crate::js_ir::op::{BinOp, Kind, Number};
-use crate::js_ir::printer::{js_export_name, normalize_float_literal_for_js};
+use crate::js_ir::printer::{is_one, js_export_name, normalize_float_literal_for_js};
 use oxc_allocator::{Allocator, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::{SPAN, GetSpanMut};
@@ -1581,7 +1581,7 @@ impl<'a, 'r> Build<'a, 'r> {
             return Err(Unsupported("statement comment"));
         }
         match a.sk(s) {
-            StmtKind::Block(b) => out.extend(self.block(a.stmts(b), false)?),
+            StmtKind::Block(b) => out.extend(self.block(a.stmts(b), top)?),
             StmtKind::Variable(v) => {
                 let decl = a.var(v);
                 match walk::prints_declaration(decl) {
@@ -1695,11 +1695,16 @@ impl<'a, 'r> Build<'a, 'r> {
             }
             StmtKind::Debugger => out.push(Statement::new_debugger_statement(SPAN, &self.b)),
             StmtKind::While(label, cond, body) => {
+                let test = if is_one(a, cond) {
+                    Expression::new_boolean_literal(SPAN, true, &self.b)
+                } else {
+                    self.indented_expr(cond, 1)?
+                };
                 out.push(self.label(
                     label,
                     Statement::new_while_statement(
                         SPAN,
-                        self.indented_expr(cond, 1)?,
+                        test,
                         Statement::BlockStatement(self.brace(body)?),
                         &self.b,
                     ),

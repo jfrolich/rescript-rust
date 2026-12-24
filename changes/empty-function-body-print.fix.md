@@ -1,0 +1,2 @@
+- Print functions with an empty body, and `while` loops on the integer `1`, as the OCaml compiler does: an arrow function that only returns `undefined` is `{}` without its directive.
+- Keep the source map right after a function with an empty body: what followed was mapped two lines too early.
