@@ -236,3 +236,58 @@ module LocalMember = (X: Value) => {
       a(1)
     }
 }
+
+// A conditional whose branches are pure is a statement also when it prints
+// nothing, and then the branches of the outer one are not values.
+let emptyThenStatement = (y, n) =>
+  if c() {
+    {
+      ignore(y ? 1 : 2)
+    }
+    {
+      ignore(c() ? 1 : 2)
+    }
+    n
+  } else {
+    {
+      ignore(y ? 1 : 2)
+    }
+    {
+      ignore(c() ? 1 : 2)
+    }
+    3
+  }
+let statementThenEmpty = (y, n) =>
+  if c() {
+    {
+      ignore(c() ? 1 : 2)
+    }
+    {
+      ignore(y ? 1 : 2)
+    }
+    n
+  } else {
+    {
+      ignore(c() ? 1 : 2)
+    }
+    {
+      ignore(y ? 1 : 2)
+    }
+    3
+  }
+let emptyAtTheEnd = (y, n) =>
+  if c() {
+    ignore(y ? 1 : 2)
+  } else {
+    ignore(y ? 1 : 2)
+    a(n)
+  }
+
+// The test of a discarded conditional is a call of the runtime.
+let discardedTest = (test, u, v, x, y) =>
+  if test {
+    ignore(u > v ? x : y)
+  } else {
+    a(3)
+    a(4)
+  }

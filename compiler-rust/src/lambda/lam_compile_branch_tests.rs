@@ -1,5 +1,6 @@
 //! The one rule for the branches of a switch
 //! (`LambdaCompiler::compile_switch_branch_output`).
+use super::super::js_exp_make::PURITY_STEPS;
 use super::*;
 use super::super::lam_compile::first_location;
 use crate::ident::IdentFlags;
@@ -129,10 +130,8 @@ fn a_conditional_with_pure_branches_is_a_statement() {
     };
     let (pure, pure2, value) = (branch(false), branch(false), branch(true));
     assert!(keeps_both(&mut compiler, &mut a, pure, pure2));
-    compiler.with_comma_sequences(true, |c| {
-        assert_eq!(c.compile_effect_block(&mut a, pure).len(), 2);
-        assert_eq!(c.compile_effect_block(&mut a, value).len(), 1);
-    });
+    assert_eq!(compiler.compile_effect_block(&mut a, pure).len(), 2);
+    assert_eq!(compiler.compile_effect_block(&mut a, value).len(), 1);
 }
 
 /// lam_compile.ml:1701-1716: a conditional in return position is one returned
@@ -192,10 +191,12 @@ fn leading_expressions_are_one_statement_in_every_continuation() {
     }
 }
 
-/// A clause of a `switch` statement builds no comma node without source maps;
-/// a branch that is compared, or located, builds one per joined pair.
+/// The parts of a sequence are one comma expression in every branch and
+/// clause, with source maps or without, at one node per joined pair
+/// (js_output.ml:127-137). The value of a part is read once and not again
+/// with what is joined to it, whichever way the sequence is nested.
 #[test]
-fn commas_are_built_only_where_they_are_read() {
+fn a_sequence_costs_one_comma_per_joined_pair() {
     std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
         .spawn(|| {
@@ -206,17 +207,20 @@ fn commas_are_built_only_where_they_are_read() {
                         let root = sequence(&mut a, n, right);
                         let mut compiler = LambdaCompiler::new();
                         compiler.set_source_map_enabled(maps);
+                        PURITY_STEPS.set(0);
                         if clause {
                             compiler.compile_switch_clause(&mut a, BranchCont::Effect, root);
                         } else {
                             compiler.compile_switch_branch(&mut a, BranchCont::Effect, root);
                         }
+                        assert!(PURITY_STEPS.get() <= 8 * n, "{} nodes read", PURITY_STEPS.get());
                         compiler.j.node_counts().0
                     };
-                    let split = nodes(false, true);
-                    assert!(split <= 8 * n, "{split} expressions for {n} calls");
-                    assert_eq!(nodes(false, false), split + n - 1);
-                    assert_eq!(nodes(true, true), split + n - 1);
+                    let one = nodes(false, true);
+                    assert!(one < 9 * n, "{one} expressions for {n} calls");
+                    for (maps, clause) in [(false, false), (true, false), (true, true)] {
+                        assert_eq!(nodes(maps, clause), one);
+                    }
                 }
             }
         })

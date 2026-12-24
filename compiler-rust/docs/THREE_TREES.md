@@ -2864,7 +2864,7 @@ interface, revisited".)
 | T6c (done, see "T6c: the shaped literals") | Shaped literals: array, object, block with `Shape`, optional, spread, `await`, template, tagged template, JSON, flat call, record rest; `throw` of an exception block | `emit/builder_shape.rs` | T6a | T6b, T6k | 600 |
 | T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
-| T6f | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
+| T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
@@ -3277,7 +3277,7 @@ fired. "After the flip" is the file of phase B.
 | J-M9 | `typeof_` | `jm9_typeof` | `rules_m.rs` |
 | J-M11 | `project(a, e, field, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
 | J-M12 | `template` | `jm12_interpolated_template` | `rules_m.rs` |
-| J-M14 | `effect(a, e)`: stages the statements of a value used for its effect | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
+| J-M14 | `effect(a, e)`: stages the one statement of a value used for its effect; the seal splits a comma | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
 
 What stays a decision of the lowering, in the file it is in today: the
 literal folds of the primitives (`prim_cmp.rs`: `comparison_constant`,
@@ -3627,7 +3627,7 @@ reason:
 | `declare` takes `Option<E>` | `declare_empty` (`exit.rs`) is the same statement without a value |
 | `for_range` takes its bounds as `Range { init, end, direction }` | Eight parameters is over clippy's limit and the crate builds without `allow`. `Range<E>` is 16 bytes on rows |
 | `try_(a, body, handler: Option<(VarId, L)>, finaliser: Option<L>)` | A handler always has its exception variable and a `try` without a handler has a finaliser (`Bir::check_shape`). `try_.rs` stores the lists in the order its children return; the function takes them by what they are |
-| `effect` and `effect_if_impure` give their statements to a closure | J-M14 pushes to a vector. On rows the vector is the operand stack above its length on entry, cut back afterwards, so the rule gets a warm vector and `Rows` gets no second one |
+| `effect` gives its statement to a closure | J-M14 pushes to a vector. On rows the vector is the operand stack above its length on entry, cut back afterwards, so the rule gets a warm vector and `Rows` gets no second one |
 | `explicit_block` is added | `Bir::explicit_block_from_list` (`cond.rs`, `untagged.rs`) is a different statement: it keeps its braces |
 | `switch` is plain | No function of `bir/lower` calls J-S4 (`rg 'js4_normalize\|plain::statement' src/bir/lower` is empty); (c) said every statement constructor applies it |
 | `rest` and `for_range_existing` are not in the trait | No function of `bir/lower` built an `SRest` or an `SForRangeExisting` outside the tests of `globals.rs` then (T4d builds the first with `JsStmt::rest_pattern`); the replay (T6r) reads them and adds what it needs |
@@ -3969,7 +3969,7 @@ T6p, T6w, T6o; each has a test that fails without it):
    linear relation. No code changed. (A guard that ends in a `return`
    of a value does not reach the merge: J-S3 folds it into a
    conditional expression first.)
-4. `unblock`, `effect` and `effect_if_impure` passed their statements
+4. `unblock` and `effect` (and `effect_if_impure`, removed since) passed their statements
    through the operand stack of `Rows`, reserved by the unit's source
    operands. A statement comes from a source node that need not own an
    operand: a loop body of 10,000 `let` declarations in a unit with four
@@ -3981,8 +3981,8 @@ T6p, T6w, T6o; each has a test that fails without it):
    is buffered. `unblock` reads each statement by its index, takes it
    out and gives it on, as the lowering did before the conversion; the
    J-M14 rules take a sink (`norm::jm14_effect_expression`,
-   `jm14_s_exp`, `jm14_s_if_empty`; the `push` forms call them) and
-   `effect` gives each statement on as the rule makes it. The operand
+   `jm14_s_exp`; the `push` forms call them) and
+   `effect` gives its statement on. The operand
    stack holds operands of list constructors only, and the tests assert
    that a `Rows` that reserved nothing keeps capacity 0 through both.
    This also takes back the one more move a statement that the reviews
@@ -8302,7 +8302,7 @@ the backend in use has to read a variable of a field there that nothing declares
 #### T6c: the shaped literals
 
 Status: built, for tests only: `emit/builder_shape.rs` and
-`emit/builder_shape_tests.rs`. Until T6f nothing in the build calls it.
+`emit/builder_shape_tests.rs`. `emit/build.rs` calls it (T6f).
 
 **The functions.** All are of `Builder`; each writes one node and one row
 and counts one step, and a list constructor one more per operand since the
@@ -8365,8 +8365,9 @@ dropped or left on the stack, and only `Builder::clear` may follow.
    the walks stop at its kind. An exception to "no recursion in input
    depth": `oxc_parser` recurses on the nesting of the text (1,000 nested
    arrays overflow the stack of a test thread in a debug build), and so do
-   the copy of the tree and `oxc_codegen`. Today's printer makes the same
-   call (`Build::json`). T6f owns it, when the builder takes that path.
+   the copy of the tree and `oxc_codegen`. The check of the external parses
+   the same text first, for every printer, and is what overflows: "The
+   opt-in printer on the builder", decision 5.
 8. *The debug name* (`[Symbol.for("name")]`) is asked for by
    `Builder::debug`, a fact of the unit, not a parameter.
 9. *A substitution gives the form a direct build gives.* OCaml decides
@@ -8397,16 +8398,11 @@ the rest is taken of `a`. The tree has one argument, as today's oxc
 printer. The one program tried has its comma moved out before (`g(),
 (({a: __unused0, ...__rest}) => __rest)(h)`).
 
-**What moved out of `walk.rs`, and what stays there until T6f.** Decided by
-the constructors now: `optional_argument`, `template_supported`,
-`block_supported`, `block_elements`, and of
+**What moved out of `walk.rs`** to the constructors: `optional_argument`,
+`template_supported`, `block_supported`, `block_elements`, and of the first
 `build.rs` `caml_block`, `block_property`, `block_tag`, `throw_value`,
-`record_rest`, `template`, `json`. All of them stay as they are while
-`emit/build.rs` and the naming pass call them; T6f deletes them from
-`build.rs`, and from `walk.rs` what the naming pass does not read (it
-reads the order of a block's operands and the refusals). `member_form`,
-`numeric_member`, `literal::module_field` and `literal::arena_string` are
-shared, not copied.
+`record_rest`, `template`, `json`. What the naming pass reads is still in
+`walk.rs` ("The opt-in printer on the builder").
 
 **Taking a literal apart (T6g).** `Js::unpack_rev` moves the operands out
 of the arena vector of the node, last first: the elements as they are
@@ -8430,12 +8426,8 @@ node kept, and `Js::refill` is the constructor again with that id.
 - *T6e (done).* A function that is an arrow's body under an identity `Some` needs
   its `pife` bit, which codegen reads on the function node only.
   `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
-- *T6f.* A `Spread` that is no element or argument has no form. Every
-  constructor that returns `Result` refuses it (`object`, `block_literal`,
-  `template`, `tagged`, `bin`); the others assert it in a debug build
-  (`attach`, `attach_statement`), so the walk of the JS IR refuses it
-  before it calls one, as `Build::expr` does. The recursion of `json`
-  (decision 7).
+- *T6f (done).* A `Spread` that is no element or argument has no form, and
+  the lowering makes none: every constructor asserts it.
 - *T6g.* The row of a string literal has no id of its text
   (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
   J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
@@ -8449,8 +8441,9 @@ node kept, and `Js::refill` is the constructor again with that id.
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
-source. The new side writes the program that
-was meant, so the comparison at the flip differs in them. A difference that is
+source. The new side writes the program that was meant, so the comparison at the
+flip differs in 1 and 2; the printer in use writes the others as the new side
+does. A difference that is
 not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
@@ -8478,10 +8471,10 @@ compiler from the source shown; `ext` and `later` are externals.
    ```
 3. *A range loop whose first value is a sequence, before a bound that is not
    computed* (T6d). OCaml writes `for (let i = g(), 1; i <= n; ++i)`, which does
-   not parse; the builder writes `let i = (g(), 1)`: `g` runs once, before the
-   loop (`where_ocaml_writes_no_javascript_the_builder_does`). When the sequence
-   ends in a name, as in `{g(); n}`, OCaml's text does parse, and declares `n`
-   again: another program.
+   not parse. When the sequence ends in a name, as in `{g(); n}`, it does parse,
+   and declares `n` again: another program. Every printer writes `let i = (g(),
+   1)`: `g` runs once, before the loop
+   (`where_ocaml_writes_no_javascript_every_printer_does`).
 
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
@@ -8512,53 +8505,40 @@ compiler from the source shown; `ext` and `later` are externals.
    let b = -007.5
    let c = 0_00.5
    ```
-6. *An object of two or more fields, or a `@this` function, that is not used,
-   under a `Some`* (T6e). OCaml writes `{ a: num(), b: num() };`, a block that
-   does not parse, and `function () {...};`, a declaration without a name. The
-   builder and today's emitter write both in parentheses, as OCaml does without
-   the `Some` (`exp_need_paren` looks through one only for the body of an
-   arrow). Records, inline records, constructors and polymorphic variants with
-   a payload and record updates that have as many fields are the same. For one
-   field see below.
+6. *Parentheses OCaml leaves out.* js_dump.ml decides them from the kind of the
+   node or from a level that is not the one JavaScript has. Its text does not
+   parse, or parses as another program (marked †). Every printer writes the
+   parentheses (`parentheses_ocaml_leaves_out`,
+   `where_the_builder_departs_from_ocaml_s_text`,
+   `a_call_of_an_operator_is_the_operator_everywhere`), and
+   `tests/build_tests/js_operand_parentheses` runs the programs.
+
+   | Form | OCaml | Written |
+   | --- | --- | --- |
+   | A sequence under a `Some` that is all of an arrow's body, or of the source of a record rest † | `f(x => g(x), x)` | `f(x => (g(x), x))` |
+   | An object of two or more fields under a `Some` that is not used; also one whose field is no label (`class`, `"a-b"`), or holds such an object. Records, inline records, constructors, polymorphic variants and exceptions are objects | `{ a: f(), b: g() };` | `({ a: f(), b: g() });` |
+   | A statement that begins with such an object, or with a `@this` function: as the first part of a sequence, under a `Some`, or where a member is read of it or it is called | `function (x) {...}.toString();` | `(function (x) {...}.toString());` |
+   | A power below `-`, `~`, `!`, `typeof`, `await`, and `0. -. x ** y`: their operand is printed at the level of `**` (`js_op_util.ml:31`) | `- x ** y` | `- (x ** y)` |
+   | A minus below a minus, and a negative number there † | `-- x` | `- - x` |
+   | `typeof` on the left of a power, or where a member is read of it † | `typeof x ** y`, `typeof x.length` | `(typeof x) ** y`, `(typeof x).length` |
+   | A call of an external named `delete`, `void`, `typeof` or `await`, which is a prefix operator, on the left of a power, where a member is read of it, or called † | `void(x).length` | `(void(x)).length` |
+   | A test for a key, whose operands are printed as if they were alone and which is itself one of a tighter operator † | `"k" in c ? a : b`, `x < "k" in d` | `"k" in (c ? a : b)`, `x < ("k" in d)` |
+   | A test for a key in the head of a `for`, outside brackets, also as the body of an arrow | `for (let i = "k" in d ? 1 : 2; ...)` | `for (let i = ("k" in d) ? 1 : 2; ...)` |
+   | An arrow function as an operand, a condition, or the object of a member read, and a callee or the operand of `typeof` under a `Some` | `f === x => x` | `f === (x => x)` |
+   | A tag of a template that is an operator, an arrow function or a sequence | `` x => x`a` `` | `` (x => x)`a` `` |
+   | A sequence a `for ... of` runs over | `for (let x of f(), xs)` | `for (let x of (f(), xs))` |
 
    ```rescript
-   let f = () => { ignore(Some({"a": num(), "b": num()})); num() }
-   let g = () => { ignore((Some(@this (self: int) => use(self)), num())); num() }
+   let f = xs => xs->Array.filterMap(x => Some({log(x); x + 1}))
+   let g = (a, b, first) => Dict.has(first ? a : b, "k")
    ```
-7. *A sequence under a `Some` that is all of an arrow function's body* (T6e).
-   OCaml writes `use(() => g(), num())`. That parses, and passes two arguments:
-   its program runs and is another one. In an array it is two items, and a
-   parameter the second part reads is declared nowhere. The builder and today's
-   emitter write `use(() => (g(), num()))`.
-
-   ```rescript
-   let f = () => use(() => Some({g(); num()}))
-   ```
-   A function or an object that `%identity` makes the object of a member read, an
-   operand or a condition is similar: OCaml has parentheses for neither, and its
-   text mostly does not parse. `oxc_codegen` writes them.
-8. *A power below a prefix operator, or a prefix operator without parentheses of
-   its own on the left of one* (T6e). OCaml prints the operand of `!`, `~`,
-   `await`, `typeof` and of `0 - x` at level 13, which is the level of `**`
-   (`js_op_util.ml:31`): `- x ** y`, `!x ** y`, `~x ** y`, `typeof x ** y`,
-   `await x ** y`, and JavaScript refuses each. `typeof x` and a call of
-   `delete` or `void` have no level at all, so `typeof x ** y` is also what it
-   writes for the power of a `typeof`. The builder and today's emitter write
-   `-(x ** y)` and `(typeof x) ** y`. OCaml is right about `(- x) ** y`, `(!x) **
-   y`, `(-2) ** y`, `(await x) ** y`, and about the integers, whose power is
-   `x ** y | 0`.
-
-   ```rescript
-   let f = (x: float, y: float) => -(x ** y)
-   let g = (x: bigint, y: bigint) => ~~~(x ** y)
-   ```
-
-9. *An imported component below a `@scope` that is no JavaScript name, with JSX
+   An external named `await` that is called outside an async function does not
+   parse in any printer: the source has no function to wait in.
+7. *An imported component below a `@scope` that is no JavaScript name, with JSX
    kept* (T6e). OCaml takes every import for a name (`js_dump.ml:144`) and writes
    `<X["a-b"].c />`, which does not parse. For `@scope(("d", "a-b"))` it asks for
-   each name and writes `JsxRuntime.jsx(X.d["a-b"].c, {})`. The builder writes
-   the call for both (`a_component_below_a_scope_that_is_no_name_is_a_call`); the
-   legacy printer has OCaml's text.
+   each name and writes `JsxRuntime.jsx(X.d["a-b"].c, {})`. Every printer
+   writes the call for both (`a_component_below_a_scope_that_is_no_name_is_a_call`).
 
    ```rescript
    module C = {
@@ -8568,8 +8548,34 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = <C />
    ```
 
-`where_the_builder_departs_from_ocaml_s_text` holds 6, 7 and 8 from source, but
-for the `@this` function and `await`, which `builder_seal_tests.rs` has.
+8. *An assignment to an item of a literal.* OCaml builds the target with the
+   rule for reads, "an item of an array literal is that item"
+   (js_exp_make.ml:530, #3084), and does the same for an immutable literal of
+   two or more items that is bound to a variable
+   (js_pass_flatten_and_mark_dead.ml:270-289). It writes `x = 2` for the first
+   line, which assigns another variable, and `1 = 2` for the second, which does
+   not parse. The compiler in use and the new side write `[x][0] = 2`,
+   `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
+   somewhere from `t`. The rule is in the pass both sides run
+   (`Substitute::assignment_target`); T4e has to take it over.
+   `tests/build_tests/js_set_of_literal` runs the programs.
+
+   ```rescript
+   let f = x => { Array.set([x], 0, 2); x }
+   let g = () => Array.setUnsafe([1], 0, 2)
+   let h = x => { let t = (x, 1); setItem(t, 0, 5); (x, t) }
+   ```
+9. *A point or an exponent behind the prefix `0b` or `0o`* (T6f). The parser
+   lets it through, in a constant and in `@as`. OCaml drops the `0` in front and
+   writes a name with a point, `b1.5`; behind a minus it keeps the spelling,
+   `-0b1.5`. Neither parses. Every printer and both lowerings write OCaml's text:
+   the source has no meaning another text could keep, and refusing it is for the
+   parser, whose errors are OCaml's
+   (`a_float_behind_a_radix_prefix_is_ocaml_s_text`).
+
+   ```rescript
+   type t = | @as(0b1.5) A(int) | B(int)
+   ```
 
 #### T6: accepted departures where OCaml's program runs
 
@@ -8579,8 +8585,8 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 1. *An object of one field that is not used, under a `Some`* (T6e). OCaml writes
    `{ a: num() };`: a block with a label, which evaluates `num()` as the object
-   would. The builder and today's emitter write `({ a: num() });`. To write
-   OCaml's form takes a labelled statement, which is valid only for some values
+   would. The builder and today's emitter write `({ a: num() });`; the
+   printer in use has OCaml's text. To write that takes a labelled statement, which is valid only for some values
    of the field; the two programs do the same
    (`where_the_builder_departs_from_ocaml_s_text`).
 
@@ -8598,10 +8604,45 @@ without a decision of its own; a difference that is in neither list is a defect.
    ```rescript
    let f = () => { ignore((Some("use strict"), num())); num() }
    ```
+3. *An object as the key of a test for a key.* OCaml writes `{ a: f() } in d`
+   and every printer here `({ a: f() }) in d`. The parentheses are always right;
+   without them the text is right only where the object does not begin a
+   statement or an arrow's body, which the operand does not know. An object is a
+   key only through a cast (`parentheses_ocaml_leaves_out`).
+4. *A number or an object as the tag of a template.* OCaml writes ``1`a` ``, every
+   printer here ``(1)`a` ``. A tag is printed at the level of a callee, where a
+   number has parentheses because of its point; the program throws in either
+   text, and needs a cast (`parentheses_ocaml_leaves_out`).
+5. *An unused object under a `Some` whose one field is `await`, in CommonJS.*
+   OCaml writes `{ await: f() };`, a label in a script outside an async function
+   and no JavaScript in a module or in one. The printer in use writes `({ await:
+   f() });` everywhere: it does not know the module format or the function there
+   (`parentheses_ocaml_leaves_out`).
+6. *An assignment to an item of a literal whose program runs in OCaml.* Some
+   programs of 8 above do what was meant: `y = y` for `[y][0] = y`, and
+   `t_0 = 5` for an item with a variable of its own when `t` is only read item
+   by item. Whether OCaml's text is right there depends on what is read later,
+   so a rule that kept it would need the liveness of the variable. The compiler
+   in use and the new side write the literal, or `t[0] = 5`, always. A write to
+   anything but an item or a field of a literal, or of a variable bound to one,
+   has OCaml's text.
+
+   ```rescript
+   let f = y => { Array.setUnsafe([y], 0, y); y }
+   ```
+7. *A sequence inside a tagged template at the start of the head of a `for`.*
+   OCaml writes ``for (let i = sql`p${use(1), num()}q`; ...)``, the printer in use
+   ``${(use(1), num())}``: it prints that start at the level of an operand,
+   because of `in`. The builder writes OCaml's text. Both are the same program
+   (`parentheses_ocaml_leaves_out`, `where_the_builder_departs_from_ocaml_s_text`).
+
+   ```rescript
+   let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }
+   ```
 
 #### T6d: statements, functions, JSX and the program
 
-Status: built, compiled for tests only until T6f:
+Status: built, and called by `emit/build.rs` (T6f):
 `emit/builder_program.rs` (statements, functions, raw JavaScript, imported
 values), `emit/builder_jsx.rs` (JSX) and `emit/builder_file.rs` (the program
 and its text). Where the build differs from the design as first written, this
@@ -8703,28 +8744,18 @@ statement has none. `JSX` is inherited as `HAS_FUN` is.
 9. *A nullish test of an imported value* compares module and member
    (`is_same_import`), not the import's id: two ids can name one value.
 
-**What moves out of `walk.rs`, `build.rs` and `program.rs`** to the
-constructors: `finish_binding`, `range_supported`,
-`rest_declaration`, the static half of `jsx_form`, `raw_wrapping` (split into
-the classification and the wrapping, shared), `Build::{params, range, case,
-switch_tag, raw, jsx_call, jsx_element, jsx_children, jsx_tag, label}`, and the
-assembly of the program. They stay where they are, called by `emit/build.rs`
-and the naming pass, until T6f. The text around the tree (header, trailer,
-source map tokens, raw text) is shared, not copied. The seal's (T6e):
-`prints_declaration`, `eta_target`, `function_form`, `function_body`,
-`return_undefined`, `omitted_expression`, `else_omitted`, `else_if`,
-`tail_effect`, `arrow_function_body`'s caller, `chain_children`, and the levels
-of `Build::with_indent`.
+**What moved out of `walk.rs`, `build.rs` and `program.rs`** to the
+constructors: `finish_binding`, `range_supported`, `rest_declaration`, the
+static half of `jsx_form`, `raw_wrapping` (split into the classification and
+the wrapping), the parameters, bounds, cases, tags, labels, raw text and JSX of
+the first `build.rs`, and the assembly of the program. The text around the tree
+(header, trailer, source map tokens, raw text) is `emit/program.rs`.
 
-**How it is tested.** Every file given to `emit::program::emit` in a unit
-test is built by the builder too. What today's emitter writes is compared as
-text and source map; what it refuses is compared with the legacy printer's
-text, after `reformat`. The corpus test makes 1,953 outputs of the sources of
-`tests/tests` and the runtime: 1,165 against today's emitter, 788 against the
-legacy printer, the two with a sequence in JSX among them since T6e. It
-asserts the reasons, so a new one is seen. Not compared: the source map of an
-output today's emitter refuses to map, and CommonJS for `tests/tests`, whose
-reference build has none. `builder_program_tests.rs` builds each form directly
+**How it is tested.** The text of every file of a unit test and of the corpora
+is compared with the legacy printer's after `reformat`
+(`the_outputs_of_the_corpora_are_those_of_the_legacy_printer`), and printed a
+second time from a copy of its unit.
+`builder_program_tests.rs` builds each form directly
 and through `substitute` and compares text, row and readers;
 `bir/j/rows_stmt_tests.rs` (`both`) compares rows and readers with those of
 rows.
@@ -8736,22 +8767,18 @@ not proved.
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
 | nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
-| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print` | most outputs with a source map | T6y |
-| float literal | `scalar`, `number` | `@as(0b1.5) A(int)`, `let a = 0o1.5`, `0b1e3`: the parser lets a point or an exponent through behind the prefixes `0b` and `0o`, and OCaml writes `b1.5`. Check mode panics on them (`bir/lower/konst.rs`, `untagged.rs`, `variant.rs`: "valid ... float") | T6f, which decides what they are: no other printer is left after the flip |
-| standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
-| assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
-| non-decimal bigint | `number` | none: the parser refuses the literal, in a constant and in a tag | T6f asserts it |
-| block literal: size of a polymorphic variant | `block_literal` | none: `#a(1, 2)` holds one tuple | T6f asserts it |
-| template segment count; invalid JSON expression | `template`, `tagged`, `json` | none: the parser and the external's check | T6f asserts it |
+| source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
 | method without this parameter | `function` | `let f = @this (_: unit) => { use(1); num() }`: `@this` on `()` is an error, on a parameter of type `unit` it is not. OCaml writes a function without parameters; the legacy printer panics | T6v, or the lowering before it, which should keep the parameter |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
-| raw placeholder collision | `raw::fill` | none since decision 6 | T6f, with the prefix of `Build` |
 
-The refusals of `emit/build.rs` and the naming pass go with those files (T6f,
-T6s). T6e removed three: a sequence in a container of JSX and a directive that is
-no string are written, and an element whose tag JSX cannot name is its call.
+The refusals of the naming pass go with it (T6s). T6e removed three: a sequence
+in a container of JSX and a directive that is no string are written, and an
+element whose tag JSX cannot name is its call. T6f removed seven: a float behind
+a radix prefix is written as OCaml writes it, a hole of raw JavaScript cannot
+collide, and five that no source reached with either compiler are assertions
+(`what_has_no_form_is_a_defect`).
 
 **Found for later slices.**
 
@@ -8761,12 +8788,6 @@ no string are written, and an element whose tag JSX cannot name is its call.
   prints as `delete(x)`, which `reformat` writes `delete x`: the seal writes the
   operator. The flat sequence is the seal's too (finding 5). A function under an identity
   `Some` that is an arrow's body gets its parentheses from `write_arrow`.
-- *T6f.* `print` allocates its table of seen raw pieces and the name table,
-  once a unit. A directive and a raw text are parsed, and the parser
-  recurses on the nesting of the text, as for JSON (T6c, decision 7).
-  `oxc_codegen` recurses on the nesting of the tree: 10,000 nested `try`
-  overflow a stack of 2 MB, as with today's emitter.
-  The comparison in `emit::program::emit` goes when the builder is the path.
 - *T6g.* A string literal's payload is the id of its text.
 - *T6v.* `for_range` takes a variable for the bound, always; the replay names
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
@@ -8778,7 +8799,7 @@ no string are written, and an element whose tag JSX cannot name is its call.
 
 #### T6e: the print forms
 
-`emit/builder_seal.rs`, compiled for tests only until T6f.
+`emit/builder_seal.rs`, called by `emit/program.rs` (T6f).
 `Builder::seal(list, unit) -> list` is one pass down a finished unit. It runs
 after the naming, which it reads through `Unit`: the printed name of a
 variable, the text of a label, whether a call is full, the `this` of a method,
@@ -8841,8 +8862,7 @@ expression, are read for JSX only.
 2. The last `return undefined` before nothing else: the statement before it is
    *not* at the end of the function. OCaml prints `[s; return undefined]` by
    printing `s` as any statement, so an `else` of `s` that only returns stays.
-   Today's emitter (`walk::function_body`) takes `s` for the last. No unit of
-   the corpora has the shape.
+   No unit of the corpora has the shape.
 3. The body is read for `{}`, an expression or a block after eta reduction and
    before its own statements are sealed: `() => { dead; }` is a block with
    nothing in it, not `{}`.
@@ -8920,15 +8940,15 @@ The row "no function" is what the flags pay: an expression without a flag costs
 one read, whatever is below it.
 
 **How it is tested.** Every file of a unit test and of the corpora goes
-through a copy whose original was released, then the seal; none is compared with
-nothing. The rest:
+through the seal, and once more through a copy whose original was released, with
+the same text. The rest:
 
 - `builder_seal_tests.rs`, `random_units_print_as_the_legacy_printer_writes_them`:
   10,000 random units of JS IR. The generator leaves out what the passes before
   the printer remove (a sequence as the value of a `return`), a function or an
-  object as an operand, 6, 7 and 8 of the forms where OCaml's program does not
-  run, a `<` after an element, which is no JavaScript, and `0 - (0 - x)`, which
-  no source gives without a `| 0` between the two. The strings that begin a body
+  object as an operand, an unused object of at most one field under a `Some`
+  ("accepted departures", 1), and a `<` after an element, which is no
+  JavaScript. The strings that begin a body
   are compared without their parentheses, and counted.
 - One test per decision there: with the operand it reads in the constructor,
   and put there by `substitute`.
@@ -8939,20 +8959,10 @@ nothing. The rest:
 all of the seal's forms. It had three wrong, which
 `a_loop_a_directive_and_a_block_as_both_printers_write_them` holds: the directive
 of a function that only returns `undefined` (`js_dump.ml:468`), a function in a
-block at the top (1262) and `while (1)` (1299). Today's emitter (`walk::function_body`) differs in the statement before a last
-`return undefined` ("Order", 2).
-
-**What stays in `build.rs` and `walk.rs` until T6f**: the functions listed as
-the seal's in "What moves out of `walk.rs`, `build.rs` and `program.rs`" (T6d).
-Nothing of them is called by the seal.
+block at the top (1262) and `while (1)` (1299).
 
 **Found for later slices.**
 
-- *T6f.* `Unit` is five answers; `Build` has each of them. `is_full_call` and
-  `is_cons` are read by the ids the constructors are given (`info`), so the walk
-  of the JS IR must give each call and block its own. `Builder::seal` runs once
-  a unit, after the names. It refuses one thing: a position of the source map
-  on a node whose print form has no token for it (T6y).
 - *T6v.* `Js::release` maps `Released` to the counts of `Bir`, `Js::copy`
   implements `Fresh`; `Fresh::variable` is asked for the hole of a raw piece
   too. `Fresh::this` is there because the node of a method does not hold its
@@ -8966,6 +8976,100 @@ Nothing of them is called by the seal.
 - *T6s.* `walk::{prints_declaration, eta_target, function_form,
   function_body, omitted_expression, else_omitted, else_if}` have no reader
   after T6f but the naming pass.
+
+#### The opt-in printer on the builder
+
+T6f. `RESCRIPT_JS_PRINTER=oxc` writes through the builder. `emit/build.rs` is a
+walk of the JS IR that calls one constructor per node, from the leaves up, as the
+node is given; it decides nothing about the text. The order of a unit is: names,
+walk, seal, print (`emit/program.rs`, `Worker::emit`).
+
+**What the walk hands over.**
+
+| Of the unit | Given to the constructor | Read back by |
+| --- | --- | --- |
+| call, block, function, label | an id of its own, its place in one of the four vectors of `Facts` | the seal, through `Unit`: `is_full_call`, `is_cons`, `this`, `label` |
+| variable | its index in the name table (`Names::variable`) | the seal (`Unit::name`) and `oxc_codegen` (`Scoping`) |
+| cached bound of a range loop | a variable no identifier is, with the name the pass gave the bound (`Names::finish`) | the same |
+| raw JavaScript | a variable without a name; `print` gives it the name of its hole | `raw::fill` |
+| import, export | the variable of the module or value | `Builder::program` |
+| position of the source map | `locate`, `locate_statement` after the constructor | `oxc_codegen` |
+
+**Decisions.**
+
+1. *One hash lookup per occurrence, in the naming pass's table.* The JS IR holds
+   an `Ident` per occurrence and gives a variable no index. The pass keeps one map
+   from `Ident` to an index, and names by index; the walk asks it once per
+   occurrence and every reader after it has the index. A variable the pass did not
+   meet is not printed: it gets an index without a name, since eta reduction
+   compares parameters by index. The lowering has indexes and needs no map (T6v).
+2. *A thread keeps a `Worker`*: the arena and the vectors of the builder and of
+   the walk. It is taken for a unit and put back after it, one thread-local read
+   and one write a unit. The builder borrows the arena, so it cannot be kept
+   itself: `into_storage` takes the empty vectors out and `reusing` puts them in,
+   both O(1). After a larger unit, a unit allocates in the arena, for its names
+   and in `oxc_codegen`, and the large unit costs it nothing
+   (`a_unit_after_a_large_one_costs_what_it_costs`).
+3. *A switch with a position on a clause is refused with a source map*, as
+   before: no token of the tree stands for the clause (T6y).
+4. *The audit of raw JavaScript* (tests of the raw text) covers what a programmer
+   wrote. The parentheses a sequence in JSX gets are pieces too, but no raw text.
+5. *JSON is parsed by `oxc_parser`, and not by a walk of its own with an explicit
+   stack.* The check of the external (`classify_js_exp`, OCaml's
+   `Classify_function`) parses the same text before any printer runs. Greatest
+   nesting that compiles, debug build, stack of 16 MB (a worker's is 256 MB):
+
+   | Program | Legacy printer | Opt-in printer | What overflows |
+   | --- | ---: | ---: | --- |
+   | `` json`[[...]]` `` | 6,737 | 6,737 | the check, alone 6,737; `Builder::json` alone reaches the same |
+   | `` %raw(`[[...]]`) `` | 6,737 | 6,737 | the check |
+   | nested arrays | 474 | 474 | the front end |
+   | nested calls, nested functions | 316 | 316 | the front end |
+
+   So in these shapes neither the walk of the JS IR, which recurses as the naming pass and the
+   legacy printer do, nor `oxc_codegen` is what limits a program, and a parser of
+   JSON without recursion would admit none more.
+
+**What is left of `walk.rs`** is read by the naming pass, which has to meet the
+names in the order they are printed: `prints_declaration`, `function_form` (with
+`eta_target`), `undefined`, `return_undefined`, `omitted_expression`,
+`else_omitted`, `else_if`, `nullish_target`, `block_elements`,
+`expression_comment` (with `pure_call`), `tail_effect`, `statement_children` (with
+`finish_binding`), `optional_argument`, `string_children`, `string_leaves`,
+`jsx_form`, `rest_declaration`. The walk itself reads `nullish_target` (its refusal,
+until T6g), `expression_comment`, `pure_call`, `string_children` and
+`rest_declaration`. The classification of raw JavaScript is in `raw.rs`, the form of
+a member's name in `literal.rs`.
+
+**The first emitter against this one**, before it was deleted. On the corpora:
+the same text and the same source map for every output it wrote. On 10,000 random
+units: 9,723 the same; 88 it refused (a sequence in a container of JSX); 189 with
+other blanks in front of the children of an element inside a statement in
+parentheses, where this one has the legacy printer's after `reformat`.
+
+**What it costs.** Steps at 1,000 and 10,000 parts are one per node, operand and
+listed statement (`the_walk_costs_its_nodes_however_they_nest`). The descent of
+the seal (open question 1 of "T6 design"), over the 2,094 units of the corpus
+test: 35,614 steps for 22,539 expressions that are above a function literal, a
+chain or an element, 1.6 each, where at most 3 were allowed.
+Instructions of a clean build of `tests/tests` on one thread, debug build, by the
+processor's counter, the smallest of three: printing with this printer costs
+5,960 M more than with the legacy one, with the first emitter 5,741 M. A debug
+build reads the operands of every node a second time (`Builder::attach`), so this
+does not say whether the budget of "T6 design" (no more than before) holds. An
+optimized build has to: `scripts/compare_build_instructions.py` with
+`RESCRIPT_JS_PRINTER=oxc` set. The default path is not concerned.
+
+**Found for later slices.**
+
+- *T6v.* `Builder::reusing` and `into_storage` are for the lowering too. What only
+  the lowering calls (`release`, `copy`, `substitute`, the readers of a statement)
+  is marked `expect(dead_code)` outside tests, so the mark has to go with the first
+  caller.
+- *T6y.* `Build` refuses two positions itself: a string concatenation in a unit with
+  a source map, and a clause with a position. The other refusals are the builder's.
+- *T6s.* With the naming pass go `walk.rs`, `build.rs` and the map of decision 1. No
+  output of the corpora without a source map is refused any more.
 
 ### 11.5 Worker prompt for T4b
 
@@ -9916,8 +10020,9 @@ Do exactly this, one commit each, in this order, each pushed when made:
      `self.js.unblock(.., block, |s| statements.push(B::stmt_node(s)))`
      with `let statements = &mut self.statements;` taken before the
      call.
-   - `effect_output`: a lone `Exp` statement gives
-     `self.js.take_value`.
+   - `push_s_if_empty`: removed since. An unused
+     conditional has a value only when both branches have an effect
+     (lam_compile.ml:1455-1465); any other is a statement.
    - A declaration without a value: `self.js.declare(.., kind, target,
      None)` (`LetKind::Strict` in R1).
    - `merge_assignments`: for each of the two assignment statements,

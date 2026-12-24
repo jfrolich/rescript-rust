@@ -34,8 +34,8 @@ fn generated_records_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 428,
-            refused: 239,
-            refused_later: 82,
+            refused: 288,
+            refused_later: 33,
             not_built: 0,
             declined: 51,
             mutual: 18,
@@ -62,8 +62,8 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
         tally,
         Tally {
             accepted: 170,
-            refused: 225,
-            refused_later: 72,
+            refused: 261,
+            refused_later: 36,
             not_built: 0,
             declined: 33,
             mutual: 467,
@@ -299,7 +299,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:q | &0(array<&1(a<'0:q>)>)",
         ]),
     ),
-    ("type rec a = array<a> and r = {x: a}", RefusesLater),
+    ("type rec a = array<a> and r = {x: a}", Refuses),
     (
         "type rec b<'q> = array<'q> and a<'p> = {x: (b<int> as 'x, array<int> as 'x), y: b<string>}",
         RefusesLater,

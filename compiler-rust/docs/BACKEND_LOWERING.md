@@ -317,8 +317,8 @@ against it.
 | --- | --- | --- | --- | --- |
 | K0 | The output algebra | `BlockOutput::{make, finished, dummy, append}` (C:89-135), `Compiled` (C:139), `OutputFinished` (C:73); `fresh_ident` (X:1445), `fresh_tmp_ident` (X:1449) | | `Out`, `append`, the statement stack (1.3); `Bir::new_var_id` |
 | K1 | Value, not tail | `compile_expr` (C:1529), `compile_switch` (V:468), `compile_string_switch` (V:728), `compile_short_circuit_expr` (C:2794) | `Compiled`: statements, an expression, `finished` | `Cont::Value(Tail::No)` |
-| K2 | Effect, not tail, value kept | `compile_effect_output` (C:4603), `append_effect_output` (C:4715), `compiled_from_effect_block` (C:7465) | `Compiled` whose expression is still to be emitted for its effect | `Cont::Effect(Tail::No)`, the caller reads `Out::value` (1.4) |
-| K3 | Effect, not tail, as a block | `compile_effect_block_output` (C:2554), `compile_effect_block_inner` (C:2593), `compile_if_effect_block` (C:4761), `compile_switch_effect_block` (C:5800), `compile_effect_if` (V:1123) | `BlockOutput` | `Cont::Effect(Tail::No)` followed by `output_as_block` |
+| K2 | Effect, not tail, value kept | `compile_effect_output` (C:4603), `append_effect_output` (C:4715) | `Compiled` whose expression is still to be emitted for its effect | `Cont::Effect(Tail::No)`, the caller reads `Out::value` (1.4) |
+| K3 | Effect, not tail, as a block | `compile_effect_block_output` (C:2554), `compile_if_effect_output` (C:4761), `compile_switch_effect_block` (C:5800), `compile_effect_if` (V:1123) | `BlockOutput` | `Cont::Effect(Tail::No)` followed by `output_as_block` |
 | K4 | Declare | `compile_let_binding_output` (C:2411), `compile_if_binding_block` (C:2699), `compile_switch_binding_block` (C:2750), `compile_string_switch_binding_block` (C:2775), `compile_short_circuit_binding_block` (C:2859) | `BlockOutput` ending in the declaration of `id` | `Cont::Declare(kind, id)` |
 | K5 | Assign | `compile_assign_to_target_output` (C:5331), `compile_if_assignment_block` (C:4873), `compile_test_assignment_block` (C:4895), `compile_switch_assignment_block` (C:5485), `compile_switch_value_block` (C:5306) | `BlockOutput` assigning `id` on every path that falls through | `Cont::Assign(id)` |
 | K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block_with_fallback` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
@@ -391,7 +391,7 @@ Every function name of the files below, by row.
 | H9 | `collect_record_spread_overrides` 1424, `try_compile_record_spread` 1450 |
 | K11 | `continues_toplevel_spine` 1513, `with_switch_depth` 1988, `with_fresh_loop_label_counter` 2034, `push_loop` 2044, `pop_loop` 2050, `ensure_current_loop_label` 2059 |
 | K1 | `compile_expr` 1529, `compile_short_circuit_expr` 2794, `compile_short_circuit_js` 2806 |
-| K3 | `compile_block` 1982, `compile_effect_block` 2541, `compile_effect_block_output` 2554, `compile_effect_block_inner` 2593, `compile_if_effect_block` 4761, `compile_switch_effect_block` 5800, `compile_switch_effect_block_inner` 5814, `compile_string_switch_effect_block` 5886, `compile_string_switch_effect_block_inner` 5895 |
+| K3 | `compile_effect_block` 2541, `compile_effect_block_output` 2554, `compile_if_effect_output` 4761, `compile_switch_effect_block` 5800, `compile_switch_effect_block_inner` 5814, `compile_string_switch_effect_block` 5886, `compile_string_switch_effect_block_inner` 5895 |
 | H7 | `compile_for_loop` 2074, `compile_for_of` 2154, `lower_ocaml_for_range_direction` 6717 |
 | H6 | `compile_recursive_bindings_output` 2215, `compile_recursive_binding` 2244, `compile_recursive_self_binding_makeblock` 2293, `recursive_dummy_object_expr` 2345, `recursive_self_binding_field_info` 2371, `letrec_bindings` 6625, `recursive_function_binding_value` 6692, `binding_is_ocaml_scc_function` 6696, `recursive_binding_group_is_function_only` 6700, `sort_recursive_binding_group` 6710 |
 | K4 | `compile_let_binding` 2400, `compile_let_binding_output` 2411, `compile_if_binding_block` 2699, `compile_switch_binding_block` 2750, `compile_string_switch_binding_block` 2775, `compile_short_circuit_binding_block` 2859, `compile_declared_if_block` 4926, `prepend_declaration_or_fold_final_assignment` 5070, `declare_compiled` 6648 |
@@ -401,7 +401,7 @@ Every function name of the files below, by row.
 | K8 | `with_try_body_context` 3543 |
 | K15 | `should_hoist_grouped_named_string_return_tail` 3905, `compile_hoisted_named_string_return_tail` 3918, `compile_hoisted_static_raise_chain_return_tail` 3932, `with_static_handler` 6075, `resolve_static_raise` 6113 |
 | K7 | `compile_recursive_function_expr` 3989, `compile_tail_loop_return_block` 4073, `compile_tail_loop_if_return_output` 4086, `compile_short_circuit_tail_loop_return_output` 4155, `compile_tail_loop_return_output_inner` 4174, `compile_tail_loop_return_output` 4362, `compile_tail_loop_switch_return_block` 4375, `compile_tail_loop_switch_return_block_inner` 4399, `compile_tail_loop_string_switch_return_block` 4491, `compile_tail_loop_string_switch_return_block_inner` 4503, `try_compile_self_tailcall_block` 4558, `block_last_is_continue` 6735, `block_last_is_non_continue_terminal` 6741, `merge_terminal_guard_fallthrough_else` 6750, `function_has_self_tailcall` 6772, `ext_ident_cmp` 6854 |
-| K2 | `compile_effect_output` 4603, `append_effect_output` 4715, `compiled_to_effect_block` 4752, `compiled_from_effect_block` 7465 |
+| K2 | `compile_effect_output` 4603, `append_effect_output` 4715, `compiled_to_effect_block` 4752 |
 | K5 | `compile_if_assignment_block` 4873, `compile_test_assignment_block` 4895, `assignment_parts` 4978, `take_single_result_assignment` 4991, `result_assignment` 5005, `compile_switch_value_block` 5306, `compile_assign_to_target_block` 5320, `compile_assign_to_target_output` 5331, `compile_switch_assignment_block` 5485, `compile_switch_assignment_block_inner` 5509, `compile_string_switch_assignment_block` 5573, `compile_string_switch_assignment_block_inner` 5585, `normalize_if_assignment_merge_order` 6595, `assign_compiled` 6667 |
 | H14 | `compile_external_arg_const` 5975 |
 | N6 | `collect_required_modules` 6586 |
@@ -639,15 +639,18 @@ declares `let id;` (rule J-S1 of section 6 drops the `undefined`).
 with the value kept, `a`'s value stays an expression: when both outputs have
 no statements the result is `a, b` built by `js_seq` (E:399); when `a` has no
 effect it is dropped (`append_effect_output` (C:4715)). In the other continuations
-`a`'s value becomes a statement (`push_effect_expression` (O:339), which splits a
-comma expression into statements and drops parts without effect).
+`a`'s value becomes one statement (`push_effect_expression` (O:339)), a comma
+expression too, or none when no part of it has an effect.
 
 The head is in **E** in every legacy pass, so it is lowered once and never
-probed. Reading its value back is `compiled_from_effect_block` (C:7465): a
-structural head (a conditional, a switch, a catch, a `try`) is lowered to
-statements first, and if the result is exactly one expression statement, that
-expression is the value again. A `Seq` is free (1.5) when the head, read back
-this way, has no statements and the second part is free.
+probed. A structural head (a switch, a catch, a `try`, and a conditional
+unless both branches have an effect) is statements, also when that is one
+expression. An empty block, which J-S3 makes of a pure conditional, is none.
+Used for its effect it still is a statement, so it drops a pure head before it,
+also when only a unit follows (`Free::BareAfterBlock`).
+
+A `Seq` is free (1.5) when the head has no statements and the second part is
+free.
 
 **Top-level groups.** The legacy code lowers the whole unit as one expression
 and recognises the top-level spine while doing so: a `Let`, `LetRec` or `Seq`
@@ -661,13 +664,12 @@ or function are dropped before lowering
 (`drop_toplevel_pure_sequence_heads` (C:7803)); in the new design `handle_exports`
 of round 7 does not build them.
 
-Legacy irregularity (read): `LetRec` has an arm in K1, K3 and K6 only. In K2,
-K4, K5 and K7 it falls to the default arm, so its body is lowered in **V** and
+Legacy irregularity (read): `LetRec` has an arm in every group but K4,
+where it falls to the default arm, so its body is lowered in **V** and
 converted. OCaml lowers the body in the continuation of the `LetRec`
-(`lam_compile.ml:2046-2056`). The new lowering follows OCaml. Open (Q4):
-whether the difference is reachable (a `LetRec` in **D** is removed by
-`deep_flatten`; in **A** it needs a `let rec` at the end of a branch whose
-value is assigned).
+(`lam_compile.ml:2048-2061`), and so does the new lowering. In **A** the
+difference was an extra `tmp` (fixture `recursive_in_a_branch.res`). In **D** a
+`LetRec` is removed by `deep_flatten`.
 
 ### 3.5 `Prim`
 
@@ -922,16 +924,16 @@ value, it has no statements".
 | R1 | **V** (C:1812) | `V(t)`, `V(e)`. If not both free: a fresh `tmp`, then `A(tmp)(t)`, `A(tmp)(e)` | both free: value `cond(c, t, e)` (J-E7). Else: `let tmp` (kind `Strict`), `if_(c, T, E)` (J-S3), value `tmp` |
 | R2 | **D** (`compile_if_binding_block` (C:2699)) | `V(t)`, `V(e)`. If not both free: `A(id)(t)`, `A(id)(e)` | both free: `let id = cond(c, t, e)`. Else `compile_declared_if_block` (C:4926): after the swap of row R3, if each branch is the single statement `id = x`: `let id = cond(c, x_t, x_e)`; else `let id;` and `if_(c, T, E)` |
 | R3 | **A** (`compile_if_assignment_block` (C:4873)) | `A(id)(t)`, `A(id)(e)`, once | `compile_test_assignment_block` (C:4895): if `c` is `!c'` and `E` is not empty, the branches are swapped and `c'` is the test (`normalize_if_assignment_merge_order` (C:6595)); if each branch is the single statement `id = x`: `id = cond(c, x_t, x_e)`; else `if_(c, T, E)` |
-| R4 | **E** (`compile_if_effect_block` (C:4761)) | `V(t)`, `V(e)`. Then, depending on the result, `E(e)`, or `E(t)`, or both | below |
-| R5 | **R** (`compile_if_return_output` (C:5144)) | `V(t)`, `V(e)`; then, unless both are free, `R(t)`, `R(e)` | below |
+| R4 | **E** (`compile_if_effect_output` (C:4761)) | `V(t)`, `V(e)`. Then, depending on the result, `E(e)`, or `E(t)`, or both | below |
+| R5 | **R** (`compile_if_return_output` (C:5144)) | `R(t)`, `R(e)`; then, unless the fold of the first stage applies, `V(t)`, `V(e)` | below |
 | R6 | **R** in a tail loop (`compile_tail_loop_if_return_output` (C:4086)) | if neither branch contains a self tail call: `V(t)`, `V(e)`. Then `R(t)`, `R(e)` | below |
 
 Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
 1. both free: let `t'`, `e'` be the values with their pure parts removed.
-   Neither left: the statement `if_(c, [], [])`, which is the test, or an
-   empty block when that has no effects. Both left: the expression
-   `cond(c, t', e')` for its effect. Only `t'`: `if_(c, [t'], [])`. Only `e'`: `if_(!c, [e'], [])`;
+   Neither left: `if_(c, [], [])`, which keeps the test alone if it has
+   effects. Both left: the expression `cond(c, t', e')` for
+   its effect. Only `t'`: `if_(c, [t'], [])`. Only `e'`: `if_(!c, [e'], [])`;
 2. `t` free and without effects: `if_(!c, E(e), [])`;
 3. `e` free and without effects: `if_(c, E(t), [])`;
 4. otherwise `T = E(t)`, `E = E(e)`: if `E` is exactly one `return`,
@@ -1037,8 +1039,7 @@ How the rows are carried out (`bir/lower/cond.rs`):
   block only after statements of the test;
 - in **E** a branch that needs statements has the effect of its value pushed
   when the branch is complete (`compiled_to_effect_block` (C:4875)); the
-  output of the row is then read by `compiled_from_effect_block` (C:7612): a
-  lone expression statement becomes the value.
+  output of the row is a statement, also when it is one expression.
 
 Every rule above has a test against the legacy lowering in the five
 continuations. Two inputs are not reachable from L yet and are tested on
@@ -1060,7 +1061,7 @@ branch.
 | **V** | `V(l)`, `V(r)`, then `tmp` if needed | `r` free: `bin(op, l, r)` (J-E5, J-E6). Else: `let tmp = default` (kind `Strict`), `if_(test, [r's statements; tmp = r], [])`, value `tmp` | `compile_short_circuit_expr` (C:2794), `compile_short_circuit_js` (C:2806) |
 | **D** | `V(l)`, `V(r)` | `r` free: `let id = bin(op, l, r)`. Else: `let id = default` with kind **`Variable`** whatever `kind` is, then the same `if_` | `compile_short_circuit_binding_block` (C:2859) |
 | **A** | `V(l)`, `V(r)` | `r` free: `id = bin(op, l, r)`. Else: `if_(test, [r's statements; id = r], [id = default])` | C:5415-5444 |
-| **E** | as **V**, then the value for its effect | | default arm of `compile_effect_block_inner` (C:2593) |
+| **E** | as **V**, then the value for its effect | | default arm of `compile_effect_output` (C:4603) |
 | **R**, **VR** | as `If(l, r, false)` or `If(l, true, r)` in the same continuation | | `compile_short_circuit_return_output` (C:3075), `compile_short_circuit_tail_loop_return_output` (C:4155) |
 
 `r` is lowered once in every row, as a value in **V**, **D**, **A** and **E**
@@ -1242,11 +1243,8 @@ Source locations (only with source maps on; `source_map_enabled`):
   `:121`); the member of a local module is a property read and stays
   (`compiler/core/lam_compile.ml:1840-1842`). A branch that is one block is opened before it is located
   (`output_as_block`);
-- V keeps commas (`comma_sequences`) where they are read: in the branches of an
-  `if`, and with source maps on in every branch. A clause of a `switch`
-  statement is not compared, so without source maps it is split at once and no
-  comma node is built; the default is compiled as a branch. The lowering always keeps them. The nesting does not
-  depend on source maps where it is compared, so the text does not either;
+- V and the lowering both keep every comma, with and without source maps, so
+  the text does not depend on source maps;
 - a rule that puts an existing statement in a guard moves the statement
   (J-S3 rule 5, `compiler/core/js_stmt_make.ml:255-261`), and an assignment
   that loses its `undefined` to J-M1 takes the location of the pair;
@@ -2315,7 +2313,7 @@ of 1.3.
 | J-M11 | `pure_indexed_block_item` (E:664), `pure_record_field_item` (E:695), `direct_projection_from_pure_literal` (E:711), `poly_var_tag_access` (E:740), `poly_var_value_access` (E:750) (called from `compile_field_access` (K:186)) | a field of a strictly pure array or block literal | the element | `jm11_projection`, `jm11_poly_var_access` |
 | J-M12 | `interpolated_template` (E:844) | a value that is a string or template literal without a comment | merged into the neighbouring segments; with no value left, a template literal | `jm12_interpolated_template` |
 | J-M13 | `int32_div_expr` (C:6174, formerly C:6033), `int32_mod_expr` (C:6190, formerly C:6049) | `len / 2`; nonzero integer divisor; two integer literals | Division: `len >> 1`; plain division with `\| 0`; wrapped quotient. Modulo stays a plain `%`, without coercion or literal folding. A divisor that may be zero: `Primitive_int.div`/`mod_` when checks are on | `jm13_int32_div`, `jm13_int32_mod` |
-| J-M14 | `push_effect_expression` (O:339), `push_s_exp` (O:368) | a value used as a statement | a sequence split into statements; strictly pure parts dropped (`push_effect_expression`), or only numbers and `undefined` dropped (`push_s_exp`) | `jm14_push_effect_expression`, `jm14_push_s_exp` |
+| J-M14 | `push_effect_expression` (O:339), `push_s_exp` (O:368) | a value used as a statement | nothing for a strictly pure value (`push_effect_expression`), else J-S1 of the whole value: a pure part of a sequence stays, and the seal splits it (js_output.ml:64) | `jm14_push_effect_expression`, `jm14_push_s_exp` |
 
 Not rewriting: the comparison helpers of E (`comparison_to_binop` (E:161),
 `compare_bool_literals` (E:296), `compare_string_literals` (E:364),

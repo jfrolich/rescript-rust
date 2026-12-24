@@ -238,39 +238,28 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     return Probed::Out(self.append_outputs(first, second, None));
                 }
-                // compiler/core/js_output.ml:121: `dummy` leaves the other part
-                // as it is.
-                let dummy = match &tail {
-                    Probed::Out(out) => out.stmts.len == 0 && out.finished == Finished::Dummy,
-                    Probed::Free(tail) => matches!(cx.cont, Cont::Effect(Tail::No)) && self.free.is_bare(tail),
-                };
-                if self.statements.has_statements(first.stmts) {
-                    if dummy {
-                        self.realize(cx, tail);
-                        return Probed::Out(first);
-                    }
-                    // js_output.ml:135: append_output opens a part that is
-                    // one block, so the empty one of a pure conditional goes.
-                    self.statements.drop_empty_blocks(&mut self.js, &mut self.arena, first.stmts);
-                }
                 let head = first.value.take();
                 let tail = match tail {
-                    Probed::Free(tail) if first.finished == Finished::Dummy => {
-                        self.statements.remove_empty(first.stmts);
-                        return Probed::Free(tail);
-                    }
                     // 1.5: a free tail after a head without statements is free
                     // in the continuations that convert a value (1.4), and in
                     // effect position, where an enclosing conditional still
                     // decides whether it is a value or an effect.
                     Probed::Free(tail)
-                        if head.is_some()
-                            && !matches!(cx.cont, Cont::Value(_))
+                        if !matches!(cx.cont, Cont::Value(_))
                             && !self.statements.has_statements(first.stmts) =>
                     {
-                        let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);
-                        if self.js.has(&self.arena, B::of(&head), flag::STRICT) {
+                        let Some(head) = head else {
+                            // The empty block of a pure conditional is a
+                            // statement (compiler/core/lam_compile.ml:1656).
+                            if first.finished != Finished::Dummy {
+                                self.free.after_empty_block(&tail);
+                            }
+                            return Probed::Free(tail);
+                        };
+                        // Kept for its effect until the tail is known to have
+                        // a value (`State::seq`).
+                        if !keeps_value && self.js.has(&self.arena, B::of(&head), flag::STRICT) {
                             self.js.release(&mut self.arena, head);
                             return Probed::Free(tail);
                         }
@@ -279,20 +268,16 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
-                if dummy && let Some(value) = head {
-                    // Direct mode: the tail is not deferred.
-                    self.statements.remove_empty(first.stmts);
-                    if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-                        self.js.release(&mut self.arena, value);
-                        return Probed::Out(second);
-                    }
-                    return self.probe_leaf(cx, value);
-                }
-                if let Some(value) = head {
+                if second.finished == Finished::Dummy {
+                    // compiler/core/js_output.ml:122 append_output: `dummy`
+                    // after an output leaves that output.
+                    first.value = head;
+                } else if let Some(value) = head {
                     // compiler/core/js_output.ml:127-137: a comma only when
                     // neither part has statements. A head after a statement is
                     // one too, or `{s; b}; d` would equal `s; {b; d}`.
                     if keeps_value
+                        && second.value.is_some()
                         && !self.statements.has_statements(first.stmts)
                         && !self.statements.has_statements(second.stmts)
                     {
@@ -301,13 +286,25 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         self.hold_effect(slot, value);
                     }
                 }
-                self.statements.drop_empty_blocks(&mut self.js, &mut self.arena, second.stmts);
                 let value = second.value.take();
-                let out = self.append_outputs(first, second, value);
-                if !self.statements.has_statements(out.stmts) && let Some(value) = out.value {
-                    self.statements.remove_empty(out.stmts);
-                    self.probe_leaf(cx, value)
-                } else { Probed::Out(out) }
+                let mut out = self.append_outputs(first, second, value);
+                if self.statements.has_statements(out.stmts) {
+                    return Probed::Out(out);
+                }
+                match out.value {
+                    Some(value) => {
+                        self.statements.remove_empty(out.stmts);
+                        self.probe_leaf(cx, value)
+                    }
+                    None => {
+                        // `dummy` has no slots either (`StatementStack::append`).
+                        if out.finished == Finished::Dummy {
+                            self.statements.remove_empty(out.stmts);
+                            out.stmts.len = 0;
+                        }
+                        Probed::Out(out)
+                    }
+                }
             }
             Resume::Fun { header, loop_, .. } => {
                 let Probed::Out(body) = children.next().expect("function body") else {
@@ -349,17 +346,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// included, or nothing for a value without effect
     /// (compiler/core/js_output.ml:63-67 block_with_opt_expr). Splitting it is
     /// left to the flatten pass, after `if_statement` compared the branches.
-    /// One step per part of the comma, plus the nodes released.
+    /// J-M14's cost: O(1), plus the nodes released.
     fn effect_statement(&mut self, value: B::E) -> Option<B::S> {
-        if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-            self.js.release(&mut self.arena, value);
-            return None;
-        }
-        let value = self.js.effect_parts(&mut self.arena, value)?;
-        Some(self.js.exp_rule(&mut self.arena, value))
+        let mut statement = None;
+        self.js.effect(&mut self.arena, value, |s| statement = Some(s));
+        statement
     }
-    /// `effect_statement` at the top of the stack. One step per part of the
-    /// comma, plus the nodes released.
+    /// `effect_statement` at the top of the stack. Cost: O(1), plus the nodes
+    /// released.
     pub(super) fn push_effect_value(&mut self, value: B::E) {
         if let Some(statement) = self.effect_statement(value) {
             self.statements.push(statement);

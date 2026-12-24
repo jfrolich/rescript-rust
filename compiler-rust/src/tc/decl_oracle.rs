@@ -877,6 +877,21 @@ pub(crate) enum Verdict {
 
 /// Today's checker on a source text.
 pub(crate) fn old_judge(text: &str) -> Verdict {
+    match todays_answer(text) {
+        Ok(signature) => Verdict::Accepted(signature),
+        Err(_) => Verdict::Rejected,
+    }
+}
+
+/// Whether today's checker refuses the text because an argument does not
+/// satisfy a constraint (`Constraint_failed`, compiler/ml/typedecl.ml:819),
+/// which is R5a-8's to find.
+pub(crate) fn waits_for_constraints(text: &str) -> bool {
+    todays_answer(text).is_err_and(|error| error.contains("Constraints are not satisfied"))
+}
+
+/// The canonical signature today's checker gives a text, or its error.
+fn todays_answer(text: &str) -> Result<String, String> {
     let options = CompilerOptions {
         check_only: true,
         nopervasives: true,
@@ -885,7 +900,7 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
     };
     let registry = ModuleRegistry::new();
     match compile_source_in_process(text, "Case.res", "Case", &options, &registry, false, None) {
-        Err(_) => Verdict::Rejected,
+        Err(error) => Err(error.to_string()),
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
             // Read into a context of its own. A shareable unit takes a page
@@ -896,8 +911,12 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
                 .shareable = false;
             let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
             let old = internalize_pers_struct(unit, &ctx);
-            Verdict::Accepted(crate::types::canonical_sig::canonical_signature(
-                &ctx, "Case", &old.ps_sig, None, None,
+            Ok(crate::types::canonical_sig::canonical_signature(
+                &ctx,
+                "Case",
+                &old.ps_sig,
+                None,
+                None,
             ))
         }
     }
@@ -1208,6 +1227,175 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
     Group(decls)
 }
 
+/// The abbreviations and the record that every unit of [`ring`] starts with,
+/// each a group of its own: `t0` drops its argument, `t1` is its second, `t2`
+/// swaps, `t3` repeats, `t4` drops through two others, `t5` is a record that
+/// does not use its parameter, `t6` is its argument, and `t7` drops both by
+/// giving one to `t1` and one to `t0`.
+fn finished() -> Vec<Decl> {
+    let var = T::Var;
+    let bodies = [
+        (1, Body::Abbreviation(T::Int)),
+        (2, Body::Abbreviation(var(1))),
+        (2, Body::Abbreviation(T::Tuple(vec![var(1), var(0)]))),
+        (1, Body::Abbreviation(T::Tuple(vec![var(0), var(0)]))),
+        (
+            1,
+            Body::Abbreviation(T::Ref(0, vec![T::Ref(3, vec![var(0)])])),
+        ),
+        (1, Body::Record(vec![Field::plain(T::Int)])),
+        (1, Body::Abbreviation(var(0))),
+        (
+            2,
+            Body::Abbreviation(T::Ref(1, vec![var(1), T::Ref(0, vec![var(0)])])),
+        ),
+    ];
+    let decls = bodies.into_iter().map(|(arity, body)| Decl {
+        arity,
+        body,
+        starts: Starts::Type,
+    });
+    decls.collect()
+}
+
+/// A recursive group of 1 to 40 declarations (one in eight units more than
+/// 4), each naming the next and the last the first, after the types of
+/// [`finished`]. A link stands below up to 3 types: a tuple, an arrow, an
+/// array or a use of a finished type in any of its arguments; with `hidden`,
+/// one of them is an argument that the abbreviation drops, so that the ring
+/// is no cycle and only the arguments are judged. One declaration in seven
+/// is a record or a variant, through which a ring is no cycle. A link passes
+/// the parameters on, turned round where the two declarations have them the
+/// other way round; one in 30 (12 with `hidden`) passes something else,
+/// and one unit in six has declarations of any arity. One in four has a
+/// second use of any declaration of the group beside its link, one in
+/// a unit of more than 4: OCaml and today's checker visit every way through the group, and
+/// with 10 of them OCaml can need more than 10 seconds.
+///
+/// With `wrapped`, one parameter in five is passed on through `t6`: the same
+/// unit otherwise, and the same answer. Today's checker is not asked about
+/// those: it compares the arguments of a recursive use without expanding
+/// them, where OCaml does (`Ctype.equal`, compiler/ml/typedecl.ml:1020), and
+/// refuses `type rec t<'p> = t0<t<t6<'p>>>`.
+fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
+    let salt = if hidden {
+        0x510E527FADE682D1
+    } else {
+        0x9B05688C2B3E6C1F
+    };
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ salt);
+    let mut decls = finished();
+    let first = decls.len();
+    let count = match rng.below(8) {
+        0 => 5 + rng.below(36),
+        _ => 1 + rng.below(4),
+    } as usize;
+    let arity = rng.below(3) as u8;
+    let mixed = rng.below(6) == 0;
+    // Its arity, and whether it has its parameters the other way round.
+    let shapes: Vec<(u8, bool)> = (0..count)
+        .map(|_| {
+            let arity = if mixed { rng.below(3) as u8 } else { arity };
+            (arity, rng.below(2) == 0)
+        })
+        .collect();
+    let link = |rng: &mut Rng, from: usize, to: usize| {
+        let ((own, turned), (arity, other)) = (shapes[from], shapes[to]);
+        let args = (0..arity).map(|at| {
+            if own == 0 || rng.below(if hidden { 12 } else { 30 }) == 0 {
+                return if rng.below(2) == 0 || own == 0 {
+                    T::Int
+                } else {
+                    T::Var(0)
+                };
+            }
+            let var = if turned == other { at } else { arity - 1 - at };
+            let var = T::Var(var.min(own - 1));
+            match rng.below(5) {
+                0 if wrapped => T::Ref(6, vec![var]),
+                _ => var,
+            }
+        });
+        T::Ref(first + to, args.collect())
+    };
+    let mut second = 0;
+    for (index, &(arity, _)) in shapes.iter().enumerate() {
+        let mut ty = link(&mut rng, index, (index + 1) % count);
+        if rng.below(4) == 0 && (second == 0 || count <= 4) {
+            second += 1;
+            let to = rng.below(count as u64) as usize;
+            let other = link(&mut rng, index, to);
+            let other = if hidden || rng.below(2) == 0 {
+                T::Ref(0, vec![other])
+            } else {
+                other
+            };
+            ty = T::Tuple(vec![ty, other]);
+        }
+        let layers = rng.below(3);
+        let drops = if hidden {
+            rng.below(layers + 1)
+        } else {
+            layers + 1
+        };
+        for layer in 0..=layers {
+            if layer == drops {
+                ty = match rng.below(4) {
+                    0 => T::Ref(1, vec![ty, T::Str]),
+                    1 => T::Ref(4, vec![ty]),
+                    2 => T::Ref(7, vec![T::Int, ty]),
+                    _ => T::Ref(0, vec![ty]),
+                };
+            } else if layer != layers {
+                ty = match rng.below(12) {
+                    0 => T::Tuple(vec![T::Int, ty]),
+                    1 => T::Arrow(Box::new(ty), Box::new(T::Int)),
+                    2 => T::Arrow(Box::new(T::Int), Box::new(ty)),
+                    3 => T::Array(Box::new(ty)),
+                    4 => T::Ref(1, vec![T::Int, ty]),
+                    5 => T::Ref(2, vec![T::Int, ty]),
+                    6 => T::Ref(3, vec![ty]),
+                    7 => T::Ref(5, vec![ty]),
+                    8 => T::Ref(6, vec![ty]),
+                    9 => T::Ref(1, vec![ty, T::Int]),
+                    10 => T::Ref(0, vec![ty]),
+                    _ => T::Tuple(vec![ty, T::Str]),
+                };
+            }
+        }
+        let body = match rng.below(14) {
+            0 => Body::Record(vec![Field::plain(ty)]),
+            1 => Body::Variant(vec![Constructor {
+                name: None,
+                args: vec![ty],
+            }]),
+            _ => Body::Abbreviation(ty),
+        };
+        decls.push(Decl {
+            arity,
+            body,
+            starts: if index == 0 { Starts::Rec } else { Starts::And },
+        });
+    }
+    Group(decls)
+}
+
+/// [`ring`]: cycles of 1 to 40 members, and rings that are none.
+pub(crate) fn generate_ring(seed: u64) -> Group {
+    ring(seed, false, false)
+}
+
+/// [`ring`] with `hidden`: recursion that no expansion follows, with its own
+/// arguments and with others.
+pub(crate) fn generate_hidden_ring(seed: u64) -> Group {
+    ring(seed, true, false)
+}
+
+/// A unit of either class with wrapped parameters, and the same without.
+pub(crate) fn generate_wrapped_ring(seed: u64, hidden: bool) -> [Group; 2] {
+    [ring(seed, hidden, true), ring(seed, hidden, false)]
+}
+
 /// The slice whose bodies are being judged: what of a verdict is
 /// compared (CHECKER_REWRITE 10.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1217,7 +1405,8 @@ pub(crate) enum Stage {
     /// class of seeds whose fault these slices find
     /// ([`Refusals::OfTheSlice`]).
     Shapes,
-    /// R5a-6: the same text, and every rejection.
+    /// R5a-6: the same text, and every rejection but those of
+    /// [`waits_for_constraints`].
     WellFounded,
     /// R5a-7 on: the whole canonical text (variance, immediacy and the
     /// representation word included), and every rejection.
@@ -1259,8 +1448,9 @@ pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
 pub(crate) enum Agreement {
     Same,
     Differ,
-    /// Today's checker refuses the group for a check the slice under
-    /// test does not build: nothing is compared.
+    /// Today's checker refuses the group for a check that is not built:
+    /// before [`Stage::WellFounded`] any, from there on
+    /// [`waits_for_constraints`] only. Nothing is compared.
     RefusedLater,
     /// The new side declined: nothing is compared, and nothing agrees.
     Declined(Declined),
@@ -1349,7 +1539,13 @@ pub(crate) fn first_difference(
         if let Verdict::Declined(reason) = new {
             return (Agreement::Declined(reason), false);
         }
-        let agreement = agree(stage, refusals, &old_judge(&text), &new);
+        let old = old_judge(&text);
+        let mut agreement = agree(stage, refusals, &old, &new);
+        if (agreement, &old) == (Agreement::Differ, &Verdict::Rejected)
+            && waits_for_constraints(&text)
+        {
+            agreement = Agreement::RefusedLater;
+        }
         (agreement, new == Verdict::Rejected)
     };
     let mut tally = Tally::default();

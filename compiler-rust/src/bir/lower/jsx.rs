@@ -59,7 +59,7 @@ pub(super) fn jsx_tag<'r, B: super::js::Js>(
     spelling: &mut String,
     steps: &mut usize,
 ) -> bool {
-    use crate::js_ir::printer::{convert_ident_into, is_jsx_name_char, is_jsx_value_name, property_access_uses_dot};
+    use crate::js_ir::printer::{convert_ident_into, is_dotted_import, is_jsx_name_char, is_jsx_value_name, property_access_uses_dot};
     // `printed_ident_name`: a JavaScript binding prints as it is spelled.
     let mut value_name = |ident: &Ident| {
         if ident.is_js() {
@@ -84,10 +84,7 @@ pub(super) fn jsx_tag<'r, B: super::js::Js>(
             match member {
                 None => value_name(&module.id),
                 Some(_) if matches!(module.kind, crate::js_ir::Kind::External { default: true, .. }) => value_name(&module.id),
-                Some(name) => match module.kind {
-                    crate::js_ir::Kind::Ml | crate::js_ir::Kind::Runtime => true,
-                    crate::js_ir::Kind::External { .. } => property_access_uses_dot(bir.text(name)),
-                },
+                Some(name) => is_dotted_import(&module.kind, bir.text(name)),
             }
         }
         Kind::Dot => {
@@ -97,7 +94,12 @@ pub(super) fn jsx_tag<'r, B: super::js::Js>(
             loop {
                 *steps += 1;
                 match js.kind(bir, at) {
-                    Kind::Var | Kind::Qualified => return true,
+                    Kind::Var => return true,
+                    Kind::Qualified => {
+                        let (module, member) = js.qualified_of(bir, at).expect("the module of a reference");
+                        let kind = &bir.pools.j_modules[module.index()].kind;
+                        return member.is_none_or(|member| is_dotted_import(kind, bir.text(member)));
+                    }
                     Kind::Dot
                         if js.aux(bir, at) == 0
                             && js.member_of(bir, at).is_some_and(|(property, _)| property_access_uses_dot(bir.text(property))) =>

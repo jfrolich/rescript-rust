@@ -55,12 +55,11 @@ pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
 use super::builder_copy::Scratch;
 use super::builder_program::{Raw, ends_case};
-use super::builder_seal::is_operator_name;
 use super::builder_shape::{self as shape, Omitted, Shape};
-use super::walk::RawContext;
-use super::{Unsupported, literal, walk};
+use super::raw::RawContext;
+use super::literal;
 use crate::js_ir::op::{BinOp, Number};
-use crate::js_ir::printer::normalize_float_literal_for_js_into;
+use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
 use oxc_allocator::{Allocator, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
@@ -76,7 +75,7 @@ const LITERAL: u16 =
     flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
 
 /// [`Row::payload`] of a float literal whose text is `0.`: the one float
-/// `0 - x` prints as `-x` for (`walk::negation_form`, OCaml
+/// `0 - x` prints as `-x` for (OCaml
 /// `compiler/core/js_dump.ml`, `Bin (Minus, Number (Float {f = "0."}), e)`).
 /// The text is not in the row otherwise; every other float has payload 0.
 const FLOAT_ZERO_TEXT: u32 = 1;
@@ -112,7 +111,7 @@ pub(super) fn chains(row: Row) -> bool {
 }
 
 /// Whether `row` is the zero that `0 - x` prints as `-x` for: `0` or a float
-/// written `0.` (`walk::negation_form`). O(1).
+/// written `0.`. O(1).
 pub(super) fn is_zero(row: Row) -> bool {
     row.int() == Some(0) || row.kind == Kind::Number && row.aux & num::CLASS == num::FLOAT && row.payload == FLOAT_ZERO_TEXT
 }
@@ -276,6 +275,7 @@ impl List {
         self.len as usize
     }
     /// O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -307,15 +307,18 @@ pub(crate) struct Builder<'a> {
     /// ([`Shape`]). 4 bytes an operand omitted.
     pub(super) omitted: Vec<Omitted>,
     /// Constructors of variants print the name of the constructor under
-    /// `[Symbol.for("name")]` (`Build::debug`, the `-bs-g` flag): a fact of
+    /// `[Symbol.for("name")]` (the `-bs-g` flag): a fact of
     /// the unit, set where the builder is made and kept by
     /// [`Builder::clear`].
     pub debug: bool,
-    /// The unit prints JSX as JSX (`Build::jsx_preserve`), set as
+    /// The unit prints JSX as JSX, set as
     /// [`Builder::debug`] is.
     pub preserve: bool,
     /// The raw JavaScript of the unit, by the payload of its row.
     pub(super) raws: Vec<Raw<'a>>,
+    /// Whether the hole of each piece was printed. Written by the text pass and
+    /// kept.
+    pub(super) seen: Vec<bool>,
     /// The longest run of the bell in the text the unit keeps as it was
     /// written ([`Builder::keep_verbatim`]).
     pub(super) bells: u32,
@@ -366,6 +369,31 @@ pub(crate) struct Builder<'a> {
     pub(super) scratch: Scratch<'a>,
 }
 
+/// What a builder keeps between units: the allocations of its vectors, empty.
+/// The builder of a unit borrows its arena and cannot outlive it.
+#[derive(Default)]
+pub(crate) struct Storage {
+    rows: Vec<Row>,
+    text: String,
+    shapes: Vec<Shape>,
+    omitted: Vec<Omitted>,
+    seen: Vec<bool>,
+    aliases: Vec<(u32, u32)>,
+    path: Vec<u32>,
+    depths: Vec<u32>,
+    literals: Vec<List>,
+    spare: Vec<usize>,
+    tasks: Vec<[usize; 2]>,
+    operands: Vec<J<'static>>,
+    staged: Vec<S<'static>>,
+    pool: Vec<Option<S<'static>>>,
+    raws: Vec<Raw<'static>>,
+    members: Vec<(Property<'static>, u8, u32)>,
+    spliced: Vec<Statement<'static>>,
+    parts: Vec<Expression<'static>>,
+    scratch: Scratch<'static>,
+}
+
 /// An empty vector of `U` over the allocation of `from`, which is cleared:
 /// how a walk keeps the storage of a stack of references whose lifetime
 /// ends with it. No allocation when `T` and `U` have one size and one
@@ -402,7 +430,7 @@ const NO_ALIAS: u32 = u32::MAX;
 
 /// What a debug build says of a [`Kind::Spread`] that is no element or
 /// argument.
-const MISPLACED_SPREAD: &str = "a spread that is no element or argument";
+pub(super) const MISPLACED_SPREAD: &str = "a spread that is no element or argument";
 
 /// The property of a member read, taken from the read it is copied from.
 enum Property<'a> {
@@ -419,40 +447,76 @@ enum Pending<'s, 'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// One allocation for the table and one for the operand stack, both
-    /// empty until [`Builder::reserve`].
+    /// The first builder of a test.
+    #[cfg(test)]
     pub fn new(allocator: &'a Allocator) -> Self {
-        Self {
+        Self::reusing(allocator, Storage::default())
+    }
+
+    /// A builder with the storage of the last one, for a unit in the arena of
+    /// `allocator`. O(1); no allocation but for the first unit.
+    pub fn reusing(allocator: &'a Allocator, storage: Storage) -> Self {
+        let mut b = Self {
             ast: AstBuilder::new(allocator),
-            rows: vec![Row { flags: 0, kind: Kind::Null, aux: 0, payload: 0 }],
-            operands: Vec::new(),
-            staged: Vec::new(),
-            pool: Vec::new(),
             steps: 0,
-            text: String::new(),
-            shapes: Vec::new(),
-            omitted: Vec::new(),
             debug: false,
             preserve: false,
-            raws: Vec::new(),
             bells: 0,
-            members: Vec::new(),
-            aliases: Vec::new(),
-            path: Vec::new(),
-            depths: Vec::new(),
-            literals: Vec::new(),
-            spare: Vec::new(),
-            tasks: Vec::new(),
             qualified: false,
-            spliced: Vec::new(),
-            parts: Vec::new(),
             indentation: "",
-            scratch: Scratch::default(),
+            rows: storage.rows,
+            text: storage.text,
+            shapes: storage.shapes,
+            omitted: storage.omitted,
+            seen: storage.seen,
+            aliases: storage.aliases,
+            path: storage.path,
+            depths: storage.depths,
+            literals: storage.literals,
+            spare: storage.spare,
+            tasks: storage.tasks,
+            operands: recycle(storage.operands),
+            staged: recycle(storage.staged),
+            pool: recycle(storage.pool),
+            raws: recycle(storage.raws),
+            members: recycle(storage.members),
+            spliced: recycle(storage.spliced),
+            parts: recycle(storage.parts),
+            scratch: storage.scratch.emptied(),
+        };
+        b.clear();
+        b
+    }
+
+    /// The storage of this builder, for the next. O(1), however large the unit
+    /// was; no allocation.
+    pub fn into_storage(self) -> Storage {
+        Storage {
+            rows: self.rows,
+            text: self.text,
+            shapes: self.shapes,
+            omitted: self.omitted,
+            seen: self.seen,
+            aliases: self.aliases,
+            path: self.path,
+            depths: self.depths,
+            literals: self.literals,
+            spare: self.spare,
+            tasks: self.tasks,
+            operands: recycle(self.operands),
+            staged: recycle(self.staged),
+            pool: recycle(self.pool),
+            raws: recycle(self.raws),
+            members: recycle(self.members),
+            spliced: recycle(self.spliced),
+            parts: recycle(self.parts),
+            scratch: self.scratch.emptied(),
         }
     }
 
     /// Room for `nodes` nodes and `operands` pending operands: at most two
     /// allocations, none when the capacity is there.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve(&mut self, nodes: usize, operands: usize) {
         self.rows.reserve(nodes);
         self.operands.reserve(operands);
@@ -460,7 +524,8 @@ impl<'a> Builder<'a> {
 
     /// Start a unit with the capacity of the last one. O(1); no allocation.
     pub fn clear(&mut self) {
-        self.rows.truncate(1);
+        self.rows.clear();
+        self.rows.push(Row { flags: 0, kind: Kind::Null, aux: 0, payload: 0 });
         self.operands.clear();
         self.staged.clear();
         self.pool.clear();
@@ -477,6 +542,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Nodes built in this unit. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn nodes(&self) -> usize {
         self.rows.len() - 1
     }
@@ -533,14 +599,14 @@ impl<'a> Builder<'a> {
     }
 
     /// `target.name`, or `target[name]` with a numeric or string key when
-    /// the name is no identifier (`Build::member`). O(length of the name):
+    /// the name is no identifier. O(length of the name):
     /// the name is copied into the arena.
     pub(super) fn member(&self, target: Expression<'a>, name: &str) -> Expression<'a> {
-        let (name, dot) = walk::member_form(name);
+        let (name, dot) = literal::member_form(name);
         if dot {
             return self.dot_member(target, name);
         }
-        let key = match walk::numeric_member(name) {
+        let key = match literal::numeric_member(name) {
             Some(index) => {
                 let value = self.numeric(index.unsigned_abs() as f64);
                 if index < 0 { self.negation(value) } else { value }
@@ -605,7 +671,7 @@ impl<'a> Builder<'a> {
     /// stamp zero): B:164 reads it. O(length of the name): the name is
     /// copied into the arena.
     pub fn named(&mut self, name: &str, js: bool) -> J<'a> {
-        let operator = if is_operator_name(name) { flag::SEAL } else { 0 };
+        let operator = if is_prefix_operator(name) { flag::SEAL } else { 0 };
         let name = self.ast.allocator().alloc_str(name);
         let expr = Expression::new_identifier(SPAN, name, &self.ast);
         let flags = flag::PURE | flag::STRICT | flag::SUBEXPR | operator;
@@ -653,16 +719,13 @@ impl<'a> Builder<'a> {
     /// A number literal as the printer spells it (A.7, number spelling):
     /// `NaN`, `Infinity`, a leading `-` as a negation. O(length of the
     /// literal's text).
-    pub fn number(&mut self, n: &Number) -> Result<J<'a>, Unsupported> {
+    pub fn number(&mut self, n: &Number) -> J<'a> {
         let row = |aux, payload| Row { flags: LITERAL, kind: Kind::Number, aux, payload };
         match n {
-            Number::Int { i, .. } => Ok(self.int(*i)),
+            Number::Int { i, .. } => self.int(*i),
             Number::BigInt(n) => {
-                // Keep lexical radix normalization explicit rather than
-                // guessing from digits (`Build::number`).
-                if !n.value.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(Unsupported("non-decimal bigint"));
-                }
+                // The parser gives the digits of any other spelling.
+                assert!(n.value.chars().all(|c| c.is_ascii_digit()), "a bigint that is not decimal");
                 let mut aux = num::BIGINT;
                 if n.value != "0" {
                     aux |= num::NONZERO;
@@ -671,12 +734,12 @@ impl<'a> Builder<'a> {
                     aux |= num::POSITIVE;
                 }
                 let expr = self.bigint_literal(n.positive, &n.value);
-                Ok(self.attach(expr, row(aux, 0)))
+                self.attach(expr, row(aux, 0))
             }
             Number::Float(f) => {
-                let expr = self.float_literal(&f.f)?;
+                let expr = self.float_literal(&f.f);
                 let payload = if f.f == "0." { FLOAT_ZERO_TEXT } else { 0 };
-                Ok(self.attach(expr, row(num::FLOAT, payload)))
+                self.attach(expr, row(num::FLOAT, payload))
             }
         }
     }
@@ -693,11 +756,17 @@ impl<'a> Builder<'a> {
     /// The float spelled `text` in the source, as [`Builder::number`] prints
     /// it: the printed form, without a row. A literal of digits that is too
     /// large for a float (`1e400`) stays a number, as it is written; only one
-    /// spelled as the infinity is the name. O(length of the text).
-    pub(super) fn float_literal(&mut self, text: &str) -> Result<Expression<'a>, Unsupported> {
+    /// spelled as the infinity is the name. A point or an exponent behind the
+    /// prefix `0b` or `0o`, which the parser lets through, leaves text that is
+    /// no number (`0b1.5` is `b1.5`): it is written as OCaml writes it
+    /// (THREE_TREES 11.4, "forms where OCaml's program does not run").
+    /// O(length of the text).
+    pub(super) fn float_literal(&mut self, text: &str) -> Expression<'a> {
         self.text.clear();
         normalize_float_literal_for_js_into(text, &mut self.text);
-        let value = self.text.parse::<f64>().map_err(|_| Unsupported("float literal"))?;
+        let Ok(value) = self.text.parse::<f64>() else {
+            return Expression::new_identifier(SPAN, self.ast.allocator().alloc_str(&self.text), &self.ast);
+        };
         let literal = if value.is_nan() {
             Expression::new_identifier(SPAN, "NaN", &self.ast)
         } else if value.is_infinite() && !self.text.contains(|c: char| c.is_ascii_digit()) {
@@ -705,7 +774,7 @@ impl<'a> Builder<'a> {
         } else {
             self.numeric(value.abs())
         };
-        Ok(if value.is_sign_negative() { self.negation(literal) } else { literal })
+        if value.is_sign_negative() { self.negation(literal) } else { literal }
     }
 
     /// `!value`, as given (J-E8 is a rule, not this constructor). O(1).
@@ -807,11 +876,11 @@ impl<'a> Builder<'a> {
     /// `=` is an assignment. What prints in another form is marked for the
     /// seal, which writes it, since a substitution can still complete it: a
     /// chain whose right operand is a chain of the same operator, `0 - x` and
-    /// `x === null || x === undefined`. O(1).
-    pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> Result<J<'a>, Unsupported> {
-        if left.row.kind == Kind::Spread || right.row.kind == Kind::Spread {
-            return Err(Unsupported("standalone spread"));
-        }
+    /// `x === null || x === undefined`. Panics on an assignment to what is
+    /// neither a name nor a member, and on the binary bitwise-not: the lowering
+    /// makes neither. O(1).
+    pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> J<'a> {
+        debug_assert!(left.row.kind != Kind::Spread && right.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
         let mut flags = bin_flags(op, left.row, right.row);
         let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
         if nests(row(0), right.row) || op == BinOp::Minus && is_zero(left.row) {
@@ -832,7 +901,7 @@ impl<'a> Builder<'a> {
                         AssignmentTarget::ComputedMemberExpression(m)
                     }
                     Expression::Identifier(id) => AssignmentTarget::AssignmentTargetIdentifier(id),
-                    _ => return Err(Unsupported("assignment target")),
+                    _ => panic!("an assignment to what is neither a name nor a member"),
                 };
                 Expression::new_assignment_expression(
                     SPAN,
@@ -842,13 +911,12 @@ impl<'a> Builder<'a> {
                     &self.ast,
                 )
             }
-            BinOp::Bnot => return Err(Unsupported("binary bitwise-not")),
             _ => {
-                let operator = binary_operator(op).expect("a binary operator");
+                let operator = binary_operator(op).expect("an operator of two operands");
                 Expression::new_binary_expression(SPAN, left.expr, operator, right.expr, &self.ast)
             }
         };
-        Ok(self.attach(expr, row(flags)))
+        self.attach(expr, row(flags))
     }
 
     /// `test ? then : otherwise`, as given (J-E7 is a rule). O(1).
@@ -919,6 +987,7 @@ impl<'a> Builder<'a> {
     /// [`Builder::json`] parses it.
     /// Panics when `leaf` is not a `Var`, `Named`, `Qualified`, `Number`, `Str`, `Bool`,
     /// `Null`, `Undefined`, `Json` or a `Template` without interpolation.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn copy_leaf(&mut self, leaf: &Expression<'a>) -> J<'a> {
         let row = self.row(leaf);
         assert!(
@@ -949,6 +1018,7 @@ impl<'a> Builder<'a> {
     /// down, which counts nothing. A property is copied into the arena
     /// (O(length of its name)). Allocates outside the arena only when the
     /// chain is deeper than any copied before (`Builder::members`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn copy_members(&mut self, chain: &Expression<'a>, mut made: impl FnMut(u32)) -> J<'a> {
         let base = self.members.len();
         let mut at = chain;
@@ -1036,8 +1106,7 @@ impl<'a> Builder<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
         let is_array = self.is_array_is_array(&callee);
-        // A call whose only argument is the unit value prints `f()`
-        // (`walk::arguments`).
+        // A call whose only argument is the unit value prints `f()`.
         let unit = count == 1 && {
             let row = self.operands[start].row;
             row.kind == Kind::Undefined && row.aux == 1
@@ -1083,6 +1152,7 @@ impl<'a> Builder<'a> {
     /// Room for `statements` statements in lists in flight and `staged`
     /// staged ones: at most two allocations, none when the capacity is
     /// there.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve_statements(&mut self, statements: usize, staged: usize) {
         self.pool.reserve(statements);
         self.staged.reserve(staged);
@@ -1171,12 +1241,14 @@ impl<'a> Builder<'a> {
 
     /// The row of statement `index` of `list`. O(1). Panics when the
     /// statement was taken.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn row_at(&self, list: List, index: usize) -> Row {
         self.statement_at(list, index).row
     }
 
     /// The row of the last statement of `list`: what "ends in `return`"
     /// reads (J-S3, rule 6). O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn last_row(&self, list: List) -> Option<Row> {
         (!list.is_empty()).then(|| self.row_at(list, list.len() - 1))
     }
@@ -1315,6 +1387,7 @@ impl<'a> Builder<'a> {
 /// ([`Builder::statement_row`]). So the read by reference gives the node,
 /// and the lowering's `JsStmt::with_block_stmt`, which lends a statement
 /// handle, needs a handle that is the node (T6v, decision 3 there).
+#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 impl<'a> Builder<'a> {
     /// The statements of the block statement `block`. O(1). Panics on a
     /// statement that is not a block.
@@ -1972,6 +2045,7 @@ impl<'a> Builder<'a> {
 /// The readers of a statement in hand answer from its row alone
 /// ([`S::row`]): a constructor writes the row as [`Kind`] says for its
 /// kind.
+#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 impl<'a> Builder<'a> {
     /// The variable the statement binds (the lowering's `JsStmt::binder`):
     /// the payload of a `Declare`, a `Rest`, a `ForRange`, a `ForOf` and a
