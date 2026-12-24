@@ -8345,8 +8345,17 @@ table once, at the first read of a field.
   are those of `x` and of what stands before it: two numbers per block. The
   outermost function between a read and the declaration is asked, through the
   rows of the naming log as the splice merged them: when `f` is spliced behind
-  `x`, its read is replaced, as in OCaml. A copied function asks for its source
-  (`Log::source`).
+  `x`, its read is replaced, as in OCaml, and so is one in a function made in
+  `f`, whose parent is another than the function that declares `x`. A copied
+  function asks for its source (`Log::source`).
+- *An item that an assignment writes stays an item.* `t[0] = 5` is no read, and
+  every read of `t[0]` stays, before the assignment too ("forms where OCaml's
+  program does not run", 9). `Projections::replace` goes over the references to
+  `t` twice, first for the positions that are written.
+- *A replaced read can leave `undefined` as the value of a declaration*, which is
+  written, `let q = undefined;`. The splice declares its parameters in the
+  replay, after the rule, where the pass has declared them before
+  (`JsStmt::declare_replaced`).
 
 **(c) The elements that are declared.** Those a read cannot repeat: anything but
 a variable nothing assigns, a module or its member, a number, a string, a
@@ -8384,9 +8393,12 @@ by then, and a read that was replaced has repaired the flags above it.
 the exports in `VarFacts::EXPORTED`, the counts are exact, and the free lists are
 those of the final program, references in dead declarations included: the pass
 leaves these in the tree, and so does the replay. The replay names nothing in a
-declaration that is dead without an effect, and does not walk it, so a
-declaration inside it has no status. One that is dead with an effect is named as
-its value. A dead rest is the function that makes it, whose names are its own.
+declaration that is dead without an effect, but walks its functions as the
+others the names do not enter (`Replay::unnamed_literal`): their lists get their
+declarations, each with a status, so the tree is whole, and the references to
+globals in them are decided. The pass for these rewrites them too, and one that
+is left keeps its name from every variable of the unit. A declaration that is
+dead with an effect is named as its value. A dead rest is the function that makes it, whose names are its own.
 
 **The external-shadow decision** no longer spells the names the pass would make:
 the variables exist when it is taken. An element of a block in a block
@@ -8413,6 +8425,18 @@ is emptied first any more. `after` is both sides through P6, and P2 on the legac
 side. `random_units_with_blocks_print_as_the_backend_in_use_prints_them` makes the
 units: blocks of every type, elements of every class, reads and writes of them
 everywhere, blocks of recursive groups, exported blocks, copies.
+
+**Differences found in the backend in use.**
+
+- The pass counted the uses in a test, a bound and an iterable, but wrote no
+  status to the declarations of a function there, so one that nothing uses was
+  printed. OCaml writes them (js_pass_flatten_and_mark_dead.ml:151-160); it does
+  now (`dead_declarations_in_tests.res`).
+- A repeated pure function is one shared literal in the backend in use, as in
+  OCaml, and its second visit knows the blocks of the first. In a recursive group
+  `let f = () => x[0]` then reads the `x_0` of the other copy, which is not in
+  scope. The new side copies the literal and keeps the read
+  (`a_copy_of_a_function_reads_its_own_blocks`). No source is known that gives it.
 
 **Taken over as it is.** The pass leaves an `Alias` whose elements are constants
 all the way down alone, which OCaml does not (`deep_constant`).
