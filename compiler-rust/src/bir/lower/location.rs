@@ -198,6 +198,24 @@ mod oracle_tests {
         root
     }
 
+    /// `await` stands where its operand does, which keeps its own mapping; its
+    /// own location is not used (lam_compile_primitive.ml:615).
+    #[test]
+    fn an_await_is_mapped_to_its_operand() {
+        for operand_located in [false, true] {
+            let mut a = LamArena::new();
+            let mut locations = crate::lambda::LamLocTable::located(Default::default());
+            let operand = if operand_located {
+                located_sequence(&mut a, &mut locations, 1, 1, true)
+            } else {
+                a.var(Ident::new("promise", 10, crate::ident::IdentFlags::NONE))
+            };
+            let own = crate::location::Location::new(Default::default(), 50, 60);
+            let root = a.prim_raw(P::Pawait, &[operand], locations.intern(own));
+            super::super::oracle_tests::compare_mapped(a, root, &locations);
+        }
+    }
+
     /// Branches of one, two and three expressions: the sequences are joined,
     /// so an `if` folds the same branches and keeps the same locations.
     #[test]

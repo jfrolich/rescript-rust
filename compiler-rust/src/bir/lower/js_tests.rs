@@ -772,6 +772,28 @@ fn a_copy_is_a_second_node_and_cold_data_is_given_separately() {
     assert!(r.has(a, Rows::of(&array), flag::STRICT), "was {strict}");
 }
 
+#[test]
+fn await_and_spread_have_the_cold_data_of_their_operand() {
+    for build in [Rows::await_, Rows::spread] {
+        for located in [false, true] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let a = &mut u.b;
+            let mut operand = r.var(a, u.x);
+            if located {
+                r.locate(a, &mut operand, crate::lambda::LamLoc::NONE);
+                r.comment(a, &mut operand, u.name);
+            }
+            let node = build(&mut r, a, operand);
+            let inner = r.operand(a, Rows::of(&node), 0);
+            for part in [Rows::of(&node), inner] {
+                assert_eq!(r.located(a, part), located);
+                assert_eq!(a.cold(part).and_then(|cold| cold.comment), located.then_some(u.name));
+            }
+        }
+    }
+}
+
 /// `f(x.name, 1)` built `calls` times, each the argument of the next.
 fn nest(r: &mut Rows, u: &mut Unit, calls: usize) -> E {
     let a = &mut u.b;
