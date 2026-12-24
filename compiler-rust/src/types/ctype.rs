@@ -351,6 +351,10 @@ pub struct UnifyState {
     /// Current recursive call depth in `unify`.
     recursion_depth: usize,
 
+    /// Whether this unifies for the expansion of an abbreviation: the
+    /// unification that asked for the expansion expands the whole trace.
+    in_expansion: bool,
+
     /// Current newtype level for GADT equation reification.
     pub newtype_level: Option<i32>,
 
@@ -481,6 +485,7 @@ impl UnifyState {
             assume_injective: false,
             env: None,
             recursion_depth: 0,
+            in_expansion: false,
             newtype_level: None,
             univar_pairs: Vec::new(),
             univar_slots: Vec::new(),
@@ -497,10 +502,24 @@ impl UnifyState {
             assume_injective: false,
             env: None,
             recursion_depth: 0,
+            in_expansion: false,
             newtype_level: None,
             univar_pairs: Vec::new(),
             univar_slots: Vec::new(),
             univar_floor: 0,
+        }
+    }
+
+    /// The state for the expansion of an abbreviation in `env`. A trace is not
+    /// expanded here: OCaml does (ctype.ml:2728-2733), and expands it again in
+    /// every unification around it. To expand it here would forget the
+    /// expansions that are still running (`backtrack`), and each would start
+    /// again, without end when the group is cyclic.
+    fn for_expansion(env: &Env) -> Self {
+        UnifyState {
+            in_expansion: true,
+            env: Some(env.clone()),
+            ..Self::new()
         }
     }
 
@@ -8298,8 +8317,7 @@ fn subst_with_memo(
     // `unify_var` (ctype.ml:2609-2628), which links a variable without the
     // top-level `unify` snapshot (ctype.ml:2589-2594); a snapshot here would
     // trail links of the fresh instance that an outer backtrack must keep.
-    let mut unify_state = UnifyState::new();
-    unify_state.set_env(env);
+    let mut unify_state = UnifyState::for_expansion(env);
     let unified = unify_var(ctx, &mut unify_state, body0, fresh_body)
         // 7. Unify params with args (OCaml: List.iter2 (!unify' env) params' args)
         .and_then(|()| unify_params(ctx, &mut unify_state, &fresh_params, args, clash));
@@ -8776,7 +8794,9 @@ pub fn unify(
         if let Some(snapshot) = &top_snapshot {
             ctx.undo_compress(snapshot);
         }
-        if let Some(env) = state.env() {
+        if let Some(env) = state.env()
+            && !state.in_expansion
+        {
             record_trace_expansions(ctx, env, trace);
         }
     }
@@ -8988,7 +9008,9 @@ pub fn unify_var(
                 let mut full = vec![(t1, t2)];
                 full.extend(trace);
                 // ctype.ml:2622-2625: `unify_var` expands its trace.
-                if let Some(env) = state.env() {
+                if let Some(env) = state.env()
+                    && !state.in_expansion
+                {
                     record_trace_expansions(ctx, env, &full);
                 }
                 return Err(TypeError::Unify(full));
