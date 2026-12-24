@@ -528,6 +528,43 @@ mod tests {
         }
     }
 
+    /// lam_compile.ml:113 `change_tail_type_in_try`: a static catch in the
+    /// body of a `try` takes the form with an `exit` variable, in a function
+    /// that is compiled as a loop too.
+    #[test]
+    fn a_static_catch_in_the_try_of_a_loop_takes_the_exit_form() {
+        use crate::lambda::arena::LamArena;
+        use crate::lambda::lam_constant::Constant;
+        for finally in [false, true] {
+            let mut a = LamArena::new();
+            let (f, x) = (ident("f", 1), ident("x", 2));
+            let (test, raise) = (a.var(x), a.static_raise(1, &[]));
+            let argument = a.var(x);
+            let kept = call(&mut a, x, &[argument]);
+            let caught = a.if_raw(test, raise, kept);
+            let handler = a.const_(Constant::int(1));
+            let protected = a.static_catch(caught, 1, &[], handler);
+            let argument = a.const_(Constant::int(0));
+            let jump = call(&mut a, f, &[argument]);
+            let guarded = if finally {
+                let last = a.var(x);
+                let last = call(&mut a, x, &[last]);
+                a.try_finally(protected, last)
+            } else {
+                a.try_(protected, ident("exn", 3), jump)
+            };
+            // With `finally` the jump is the other branch.
+            let body = if finally {
+                let test = a.var(x);
+                a.if_raw(test, guarded, jump)
+            } else {
+                guarded
+            };
+            let root = wrap(&mut a, f, &[x], body);
+            super::super::oracle_tests::compare(a, root);
+        }
+    }
+
 
     #[test]
     fn value_return_self_call_matches_legacy_jump() {

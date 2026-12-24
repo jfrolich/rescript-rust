@@ -1,0 +1,1 @@
+- Map the first statement of every `switch` branch, the default included, to its source position in source maps, as the OCaml compiler does. Two branches that only call functions are now merged when, and only when, their calls are nested alike, for `switch` and for `if`.
