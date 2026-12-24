@@ -3504,6 +3504,31 @@ The driver `Walk` refuses the last three causes of the table as today's emitter
 does; the builder has no check of its own for them. T6v's owed item (the brace
 of an object literal, "T4g") is a mapping too.
 
+*The rule*, read from `js_dump.ml` and `js_source_map.ml`. A mark is made at:
+
+| Where | OCaml |
+| --- | --- |
+| The start of a statement, after its comment | `js_dump.ml:1227` |
+| The start of an expression, after its comment. A parenthesis its own precedence asks for comes after the mark, one its context adds comes before | `js_dump.ml:566` |
+| A clause of a `switch`, after `case ` and its comment, at the value | `js_dump.ml:521` |
+| A declaration whose value is a function, before `let` or `function`; also when it prints as the function it calls | `js_dump.ml:1183` |
+| Not a function that is returned: it is printed without `expression` | `js_dump.ml:1481` |
+
+Of several marks at one generated column the first stays, so the outermost node
+wins; a ghost position and one below zero are no mark
+(`js_source_map.ml`, `add_mapping`). `await`, `...` and a spread in an object
+have the position of their operand, which is marked again after the keyword. A
+module path has no position.
+
+The printer in use follows it: 26,490 mappings of the 1,150 outputs that
+`tests/tests/src` and the fixtures of the JavaScript parity test give without
+their dependencies, equal to OCaml's in both module formats. The fixture
+`source_map_positions` has one form per row that differed before.
+
+*Accepted difference.* With an output directory of `.` OCaml counts the dot as a
+directory and writes `../A.res` for a source beside its output, a file that does
+not exist. Ours writes `A.res`.
+
 #### T6k: the skeleton
 
 Status: skeleton and acceptance tests committed; bodies are T6k's
