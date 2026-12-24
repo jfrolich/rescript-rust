@@ -275,6 +275,24 @@ pub const PREDEFINED: [Predefined; 18] = [
     predefined("taggedTemplate", false, false, &[CONTRAVARIANT, COVARIANT]),
 ];
 
+/// The type index of the predefined type `name`: its place in
+/// [`PREDEFINED`]. For constants: a name that is not there does not compile.
+pub const fn predefined_index(name: &str) -> u32 {
+    let name = name.as_bytes();
+    let mut index = 0;
+    loop {
+        let other = PREDEFINED[index].name.as_bytes();
+        let mut at = 0;
+        while at < name.len() && at < other.len() && name[at] == other[at] {
+            at += 1;
+        }
+        if at == name.len() && at == other.len() {
+            return index as u32;
+        }
+        index += 1;
+    }
+}
+
 /// The lengths of [`Decls::members`] and [`Decls::types`] when the
 /// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -5,6 +5,7 @@ use crate::bir::engine::{Changed, Engine, Facts, OpMask, Order, Round};
 use crate::bir::*;
 use crate::lambda::LamLoc;
 use crate::lambda::lam_compat::FieldDbgInfo;
+use crate::lambda::rec_groups::{Groups, RecGroups};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
 use crate::bir::dense::DenseTable;
 
@@ -329,6 +330,11 @@ enum Group {
 enum Work {
     Aux(NodeId),
     Finish(NodeId, u64, bool),
+    /// The values of a `let rec` are rewritten.
+    Extract(NodeId),
+    /// Its body is too: the leading members that leave the group, and the
+    /// enclosing groups that its values mention.
+    Regroup(NodeId, usize, Groups),
     // These belong to the innermost spine.
     Flat(NodeId),
     Return(NodeId),
@@ -534,9 +540,52 @@ fn aux_regroup(work: &mut Vec<Work>, spines: &mut Vec<Spine>, n: NodeId) {
     work.push(Work::Flat(n));
 }
 
-/// aux's let-rec arm, legacy:240-249; OCaml:96-266.
-fn aux_recursive(e: &Engine<'_>, work: &mut Vec<Work>, n: NodeId, revision: u64) {
-    aux_shallow(e, work, n, revision);
+/// The variables of a `let rec`: one run. O(1).
+fn members(first: VarId, count: usize) -> impl Iterator<Item = VarId> {
+    (first.0..first.0 + count as u32).map(VarId)
+}
+
+/// aux's let-rec arm, OCaml:228-262: the values in order, `extract`, then the
+/// body. One step per member.
+fn aux_recursive(e: &Engine<'_>, work: &mut Vec<Work>, groups: &mut RecGroups<VarId, NodeId>, n: NodeId) {
+    let View::LetRec { first, values, .. } = e.bir().view(n) else { unreachable!() };
+    groups.open(members(first, values.len()));
+    work.push(Work::Extract(n));
+    work.extend(values.iter().rev().copied().map(Work::Aux));
+}
+
+/// The variable that `n` reads or assigns (`Lam_hit.hit_variables`), with the
+/// children of `n` pushed. One step per child.
+fn read(b: &Bir, n: NodeId, work: &mut Vec<NodeId>) -> Option<VarId> {
+    let view = b.view(n);
+    work.extend((0..view.child_count()).map(|at| view.child_at(at)));
+    match view {
+        View::Var { var } | View::Assign { var, .. } => Some(var),
+        _ => None,
+    }
+}
+
+/// `extract` found `leading` members that leave the group of `n`: strict lets
+/// in front of what is left of it (OCaml:249-262). One step per member, and
+/// the cost of `fold`.
+fn extract(e: &mut Engine<'_>, n: NodeId, leading: usize) {
+    let View::LetRec { first, values, body } = e.bir().view(n) else { unreachable!() };
+    let mut values = values.to_vec();
+    for &value in &values {
+        e.detach(value);
+    }
+    e.detach(body);
+    let recursive = values.split_off(leading);
+    let mut groups: Vec<Group> = values
+        .into_iter()
+        .zip(members(first, leading))
+        .map(|(value, var)| Group::Single(0, var, value))
+        .collect();
+    // An empty group stays, as in the legacy pass.
+    let rest = if recursive.is_empty() { first } else { VarId(first.0 + leading as u32) };
+    groups.push(Group::Recursive(rest, recursive));
+    fired(e, "extracted-group");
+    fold(e, Spine { root: n, groups }, body);
 }
 
 /// aux's shallow_map arm, legacy:250; OCaml:96-266.
@@ -589,6 +638,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
     let mut mapping = DenseTable::new(e.bir().nodes.len());
     let mut work = vec![Work::Aux(root)];
     let mut spines: Vec<Spine> = Vec::new();
+    let mut groups = RecGroups::new();
     let mut result = root;
     let mut revision = 0;
     while let Some(task) = work.pop() {
@@ -608,7 +658,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                     View::Let { .. } => {
                         aux_regroup(&mut work, &mut spines, n);
                     }
-                    View::LetRec { .. } => aux_recursive(e, &mut work, n, revision),
+                    View::LetRec { .. } => aux_recursive(e, &mut work, &mut groups, n),
                     _ => aux_shallow(e, &mut work, n, revision),
                 }
             }
@@ -624,6 +674,27 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                     revision += 1;
                 }
                 e.finish_candidate(n);
+            }
+            Work::Extract(n) => {
+                let (bir, finished) = e.finished_groups();
+                let View::LetRec { first, values, body } = bir.view(n) else { unreachable!() };
+                let (leading, outer) =
+                    groups.close(members(first, values.len()), values, finished, |n, work| read(bir, n, work));
+                work.push(Work::Regroup(n, leading, outer));
+                work.push(Work::Aux(body));
+            }
+            Work::Regroup(n, leading, outer) => {
+                let (bir, finished) = e.finished_groups();
+                let View::LetRec { body, .. } = bir.view(n) else { unreachable!() };
+                let outer = groups.finish(outer, body, finished, |n, work| read(bir, n, work));
+                if leading > 0 {
+                    extract(e, n, leading);
+                    revision += 1;
+                }
+                e.finish_candidate(n);
+                if let Some(outer) = outer {
+                    e.finished_groups().1.insert(n, outer);
+                }
             }
             Work::Flat(n) => {
                 let spine = spines.last_mut().expect("an open spine");
@@ -989,6 +1060,37 @@ mod tests {
             assert!(steps <= 90 * nodes, "wide={wide}, steps={steps}");
             imported.arena.validate(Some(imported.root)).unwrap();
             eprintln!("flatten wide={wide}: {steps} steps");
+        }
+    }
+
+    use crate::lambda::lam_pass_deep_flatten::shapes;
+
+    /// Every group of up to three members, and one nested in its values,
+    /// becomes what the legacy pass makes of it, identities included.
+    #[test]
+    fn the_leading_members_of_a_group_leave_it_as_in_legacy() {
+        let mut extracted = 0;
+        for shape in 0..shapes::COUNT {
+            let (a, root) = shapes::nested(shape);
+            extracted += compare(a, root).rules.get("extracted-group").copied().unwrap_or(0);
+        }
+        assert!(extracted > 100, "{extracted}");
+    }
+
+    #[test]
+    fn linear_steps_on_ten_thousand_members_and_levels() {
+        for shape in shapes::GROWING {
+            let steps = |size: usize| {
+                let (a, root) = shapes::growing(shape, size);
+                let mut imported = crate::bir::engine::testing::import(&a, root);
+                let mut e = Engine::new(&mut imported.arena);
+                e.run(&FLATTEN, imported.root);
+                assert!(e.stats.rules.contains_key("extracted-group"), "{shape:?}");
+                e.steps()
+            };
+            let (one, ten) = (steps(1_000), steps(10_000));
+            eprintln!("{shape:?}: {one} {ten}");
+            assert!(ten <= 11 * one, "{shape:?}: {one} {ten}");
         }
     }
 

@@ -4,13 +4,12 @@
 //! `sequence_arguments` and `compile_arguments` from
 //! `compiler/core/lam_compile.ml`.
 
-use super::js_exp_make::js_expr_no_side_effects;
 use super::js_pass_external_shadow::{is_js_global, var_may_change};
 use super::lam_compile::LambdaCompiler;
 use crate::ident::Ident;
 use crate::js_ir::BinOp;
 use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, PropName, Stmt, StmtKind};
-use crate::js_ir::build::{exp as JE, stmt as JS};
+use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
 use crate::lambda::arena::{Lam, LamArena};
 use crate::lambda::lam_compat::LetKind;
 use ahash::AHashSet;
@@ -39,7 +38,7 @@ pub(crate) fn delay_safe(j: &JsArena, assignable: &AHashSet<Ident>, e: Expr) -> 
         | ExprKind::Qualified(_) => true,
         ExprKind::Var(id) => !var_may_change(assignable, &j.ident(id)),
         ExprKind::Bin(BinOp::Eq, _, _) => false,
-        ExprKind::Bin(_, a, b) => js_expr_no_side_effects(j, e) && safe(a) && safe(b),
+        ExprKind::Bin(_, a, b) => expression_has_no_side_effects(j, e) && safe(a) && safe(b),
         ExprKind::StringAppend(a, b) => safe(a) && safe(b),
         ExprKind::JsNot(a)
         | ExprKind::JsBnot(a)
@@ -118,7 +117,7 @@ impl LambdaCompiler {
         match self.j.ek(e) {
             ExprKind::Seq(a, b) => {
                 let (mut rest, b) = self.evaluate_now(b);
-                if !js_expr_no_side_effects(&self.j, a) {
+                if !expression_has_no_side_effects(&self.j, a) {
                     rest.insert(0, self.j.stmt(StmtKind::Exp(a)));
                 }
                 (rest, b)

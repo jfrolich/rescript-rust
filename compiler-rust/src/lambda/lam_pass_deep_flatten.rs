@@ -12,7 +12,22 @@ use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
 use crate::lambda::lam_compat::LetKind;
 use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_primitive::{Mutable, Primitive};
+use crate::lambda::rec_groups::{Finished, RecGroups};
 use crate::lambda::lam_util::{refine_let, refine_let_original};
+
+/// What the pass carries along.
+struct Pass<'a> {
+    id_gen: &'a IdGenerator,
+    groups: RecGroups<Ident, Lam>,
+    finished: Finished<Lam>,
+}
+
+impl<'a> Pass<'a> {
+    /// Allocates nothing. O(1).
+    fn new(id_gen: &'a IdGenerator) -> Self {
+        Self { id_gen, groups: RecGroups::new(), finished: Finished::new() }
+    }
+}
 
 enum Group {
     Single(LetKind, Ident, Lam),
@@ -24,7 +39,7 @@ enum Group {
 /// (compiler/core/lam_pass_deep_flatten.ml:96-266), with the caller's
 /// `Ident.currentstamp`.
 pub fn deep_flatten(a: &mut LamArena, lam: Lam, id_gen: &IdGenerator) -> Lam {
-    aux(a, lam, id_gen)
+    aux(a, lam, &mut Pass::new(id_gen))
 }
 
 /// lam_pass_deep_flatten.ml:108: fold the groups back through
@@ -120,7 +135,7 @@ fn regroups_binding(a: &LamArena, kind: LetKind, id: &Ident, arg: Lam) -> bool {
     }
 }
 
-fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGenerator) -> Lam {
+fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass<'_>) -> Lam {
     loop {
         match a.node(lam) {
             Node::Let {
@@ -131,7 +146,7 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
             } if rhs_is_beta_residue(a, value) => {
                 // Keep beta-reduction residue local so `Lam_pass_lets_dce`
                 // can substitute its single-use arguments back into the call.
-                let value = aux(a, value, id_gen);
+                let value = aux(a, value, pass);
                 acc.push(Group::Single(kind, a.ident(id), value));
                 lam = body;
             }
@@ -151,14 +166,14 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
                 {
                     let arg = *arg;
                     if matches!(a.node(arg), Node::Var(_)) {
-                        let res = aux(a, value, id_gen);
+                        let res = aux(a, value, pass);
                         acc.push(Group::Single(kind, id, res));
                         lam = body;
                         continue;
                     }
                     // lam_pass_deep_flatten.ml:126-141 uses `Ident.rename id`
                     // from the shared stamp source.
-                    let new_id = id.rename(id_gen);
+                    let new_id = id.rename(pass.id_gen);
                     let primitive = a.prim_payload(info).primitive.clone();
                     let v = a.var(new_id);
                     let wrapped = a.prim(primitive, &[v], LamLoc::NONE);
@@ -166,7 +181,7 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
                     lam = a.let_(kind, new_id, arg, inner);
                     continue;
                 }
-                let res = flatten(a, acc, value, id_gen);
+                let res = flatten(a, acc, value, pass);
                 let named_module_block = matches!(id.name(), "match" | "include" | "param")
                     && matches!(kind, LetKind::Alias | LetKind::Strict | LetKind::StrictOpt)
                     && matches!(
@@ -192,23 +207,54 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, id_gen: &IdGene
                 lam = body;
             }
             Node::LetRec { ids, values, body } => {
-                let (values, _) = a.map_list(values, &mut |a, x| aux(a, x, id_gen));
+                let (values, _) = a.map_list(values, &mut |a, x| aux(a, x, pass));
                 acc.push(Group::Recursive(ids, values));
                 lam = body;
             }
             Node::Sequence(first, second) => {
-                let res = flatten(a, acc, first, id_gen);
+                let res = flatten(a, acc, first, pass);
                 nop_cons(a, acc, res);
                 lam = second;
             }
-            _ => return aux(a, lam, id_gen),
+            _ => return aux(a, lam, pass),
         }
     }
 }
 
+/// The variable that `lam` reads or assigns (`Lam_hit.hit_variables`), with
+/// the children of `lam` pushed. One step per child.
+fn read(a: &LamArena, lam: Lam, work: &mut Vec<Lam>) -> Option<Ident> {
+    a.iter_children(lam, |child| work.push(child));
+    match a.node(lam) {
+        Node::Var(id) | Node::Assign { id, .. } => Some(a.ident(id)),
+        _ => None,
+    }
+}
+
+/// The `leading` members of a group as strict lets in front of the others
+/// (lam_pass_deep_flatten.ml:249-262). Without others an empty group is left,
+/// as in OCaml: it keeps `refine_let` from folding the last binding into the
+/// body in a later pass, which shows in the JavaScript.
+/// Cost: one step per member, and that of `refine_let` for each let.
+fn extract(a: &mut LamArena, ids: IdentId, values: LamList, leading: usize, body: Lam) -> Lam {
+    let members: Vec<(Ident, Lam)> = a
+        .ident_run(ids, a.list_len(values))
+        .iter()
+        .copied()
+        .zip(a.list(values).iter().copied())
+        .collect();
+    let (leading, recursive) = members.split_at(leading);
+    let result = a.letrec(recursive, body);
+    let groups = leading
+        .iter()
+        .map(|&(id, value)| Group::Single(LetKind::Strict, id, value))
+        .collect();
+    lambda_of_groups(a, groups, result)
+}
+
 /// lam_pass_deep_flatten.ml `aux`: `let`/`let rec` are regrouped, every other
 /// node goes through `shallow_map_sharing`.
-fn aux(a: &mut LamArena, lam: Lam, id_gen: &IdGenerator) -> Lam {
+fn aux(a: &mut LamArena, lam: Lam, pass: &mut Pass<'_>) -> Lam {
     match a.node(lam) {
         // `Lam_util.refine_let ~original:lam ~kind:str id (aux arg) (aux body)`;
         // OCaml evaluates the arguments right to left.
@@ -218,25 +264,212 @@ fn aux(a: &mut LamArena, lam: Lam, id_gen: &IdGenerator) -> Lam {
             value,
             body,
         } if !regroups_binding(a, kind, &a.ident(id), value) => {
-            let body = aux(a, body, id_gen);
-            let value = aux(a, value, id_gen);
+            let body = aux(a, body, pass);
+            let value = aux(a, value, pass);
             let id = a.ident(id);
             refine_let_original(a, lam, kind, id, value, body)
         }
         Node::Let { .. } => {
             let mut groups = Vec::new();
-            let result = flatten(a, &mut groups, lam, id_gen);
+            let result = flatten(a, &mut groups, lam, pass);
             lambda_of_groups(a, groups, result)
         }
         Node::LetRec { ids, values, body } => {
-            let (nvalues, changed) = a.map_list(values, &mut |a, x| aux(a, x, id_gen));
-            let nbody = aux(a, body, id_gen);
-            if !changed && nbody == body {
+            let members = a.list_len(values);
+            pass.groups.open(a.ident_run(ids, members).iter().copied());
+            let (nvalues, changed) = a.map_list(values, &mut |a, x| aux(a, x, pass));
+            let (leading, outer) = pass.groups.close(
+                a.ident_run(ids, members).iter().copied(),
+                a.list(nvalues),
+                &mut pass.finished,
+                |lam, work| read(a, lam, work),
+            );
+            let nbody = aux(a, body, pass);
+            let outer = pass.groups.finish(outer, nbody, &mut pass.finished, |lam, work| {
+                read(a, lam, work)
+            });
+            let result = if leading > 0 {
+                extract(a, ids, nvalues, leading, nbody)
+            } else if !changed && nbody == body {
                 lam
             } else {
                 a.letrec_with(ids, nvalues, nbody)
+            };
+            if let Some(outer) = outer {
+                pass.finished.insert(result, outer);
+            }
+            result
+        }
+        _ => a.shallow_map(lam, &mut |a, x| aux(a, x, pass)),
+    }
+}
+
+/// Groups for the tests of this pass and of `bir::l::flatten`.
+#[cfg(test)]
+pub(crate) mod shapes {
+    use super::*;
+    use crate::lambda::lam_constant::Constant;
+    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute};
+
+    /// What a value of a group may mention: nothing, itself, a sibling, the
+    /// member of the enclosing group, or that member as the head of a
+    /// sequence, which the pass drops in a `let`.
+    const MENTIONS: usize = 6;
+    pub(crate) const COUNT: usize = MENTIONS * MENTIONS * MENTIONS * 2;
+
+    fn id(name: &str, stamp: i32) -> Ident {
+        Ident::new(name, stamp, crate::ident::IdentFlags::NONE)
+    }
+
+    fn call(a: &mut LamArena, function: Ident) -> Lam {
+        let function = a.var(function);
+        let info = ApInfo { status: ApplyStatus::Uncurry, loc: LamLoc::NONE };
+        a.apply_raw(function, &[], info)
+    }
+
+    fn function(a: &mut LamArena, body: Lam) -> Lam {
+        a.function_(0, &[], body, FunctionAttribute::default(), LamLoc::NONE)
+    }
+
+    fn value(a: &mut LamArena, kind: usize, own: Ident, sibling: Ident, outer: Ident) -> Lam {
+        let body = match kind {
+            0 => return a.const_(Constant::int(7)),
+            1 => call(a, id("free", 90)),
+            2 => call(a, own),
+            3 => call(a, sibling),
+            4 => call(a, outer),
+            _ => {
+                let (head, end) = (a.var(outer), a.const_(Constant::int(1)));
+                let rest = a.seq_raw(head, end);
+                let (first, used) = (call(a, id("free", 90)), id("used", own.stamp() + 40));
+                let last = a.var(used);
+                let last = a.seq_raw(rest, last);
+                a.let_(LetKind::Strict, used, first, last)
+            }
+        };
+        function(a, body)
+    }
+
+    /// `let rec outer = () => { let rec one = .. and two = .. and three = ..;
+    /// one() } and last = ..; outer()`, or the inner group alone.
+    pub(crate) fn nested(shape: usize) -> (LamArena, Lam) {
+        let mut a = LamArena::new();
+        let digit = |place: u32| shape / MENTIONS.pow(place) % MENTIONS;
+        let (outer, last) = (id("outer", 1), id("last", 2));
+        let inner = [id("one", 3), id("two", 4), id("three", 5)];
+        let mut bindings = Vec::new();
+        for at in 0..3 {
+            let value = value(&mut a, digit(at as u32), inner[at], inner[(at + 1) % 3], outer);
+            bindings.push((inner[at], value));
+        }
+        let body = call(&mut a, inner[0]);
+        let group = a.letrec(&bindings, body);
+        if shape >= COUNT / 2 {
+            return (a, group);
+        }
+        let first = function(&mut a, group);
+        let second = call(&mut a, last);
+        let second = function(&mut a, second);
+        let body = call(&mut a, outer);
+        let root = a.letrec(&[(outer, first), (last, second)], body);
+        (a, root)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Growing {
+        /// One group; only its last member mentions one.
+        Members,
+        /// Groups in the values of groups, none of which mentions a member.
+        Levels,
+        /// The innermost value mentions the member of every tenth level.
+        LevelsMentioned,
+    }
+    pub(crate) const GROWING: [Growing; 3] =
+        [Growing::Members, Growing::Levels, Growing::LevelsMentioned];
+
+    pub(crate) fn growing(shape: Growing, size: usize) -> (LamArena, Lam) {
+        let mut a = LamArena::new();
+        let member = |at: usize| id("member", at as i32 + 1);
+        if matches!(shape, Growing::Members) {
+            let mut bindings = Vec::new();
+            for at in 0..size {
+                let callee = if at + 1 == size { member(at) } else { id("free", size as i32 + 9) };
+                let body = call(&mut a, callee);
+                bindings.push((member(at), function(&mut a, body)));
+            }
+            let body = call(&mut a, member(0));
+            let root = a.letrec(&bindings, body);
+            return (a, root);
+        }
+        let mut inner = call(&mut a, id("free", size as i32 + 9));
+        if matches!(shape, Growing::LevelsMentioned) {
+            for at in (0..size).step_by(10) {
+                let mention = call(&mut a, member(at));
+                inner = a.seq_raw(mention, inner);
             }
         }
-        _ => a.shallow_map(lam, &mut |a, x| aux(a, x, id_gen)),
+        for at in 0..size {
+            let value = function(&mut a, inner);
+            let body = a.var(member(at));
+            inner = a.letrec(&[(member(at), value)], body);
+        }
+        (a, inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `f` with room for the native recursion of this pass.
+    fn deep<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(1 << 30).spawn(f).unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn a_node_is_read_once_for_all_groups_around_it() {
+        for shape in shapes::GROWING {
+            let visits = |size: usize| {
+                deep(move || {
+                    let (mut a, root) = shapes::growing(shape, size);
+                    let id_gen = IdGenerator::with_start_stamp(1 << 20);
+                    let mut pass = Pass::new(&id_gen);
+                    aux(&mut a, root, &mut pass);
+                    pass.groups.visits
+                })
+            };
+            let (one, ten) = (visits(1_000), visits(10_000));
+            println!("{shape:?}: {one} {ten}");
+            assert!(one >= 1_000 && ten <= 11 * one, "{shape:?}: {one} {ten}");
+        }
+    }
+
+    /// The mention is dropped with the head of the sequence, so the member
+    /// leaves the group: `extract` looks at the rewritten values.
+    #[test]
+    fn a_group_is_judged_by_its_rewritten_values() {
+        let mut a = LamArena::new();
+        let own = Ident::new("own", 1, crate::ident::IdentFlags::NONE);
+        let used = Ident::new("used", 2, crate::ident::IdentFlags::NONE);
+        let (head, end) = (a.var(own), a.unit());
+        let rest = a.seq_raw(head, end);
+        let source = a.global_module(Ident::create_persistent("M"));
+        let body = a.let_(LetKind::Strict, used, source, rest);
+        let value = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+        let result = a.var(own);
+        let pair = a.seq_raw(result, result);
+        let root = a.letrec(&[(own, value)], pair);
+        // An ordinary let is not regrouped: the head stays, and so does the group.
+        let id_gen = IdGenerator::with_start_stamp(100);
+        let kept = deep_flatten(&mut a, root, &id_gen);
+        assert!(matches!(a.node(kept), Node::LetRec { .. }));
+        // The value of a let is: its head is dropped.
+        let outer = Ident::new("outer", 3, crate::ident::IdentFlags::NONE);
+        let after = a.var(outer);
+        let body = a.let_(LetKind::Strict, outer, body, after);
+        let value = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+        let root = a.letrec(&[(own, value)], pair);
+        let left = deep_flatten(&mut a, root, &id_gen);
+        assert!(matches!(a.node(left), Node::Let { .. }), "{:?}", a.node(left));
     }
 }

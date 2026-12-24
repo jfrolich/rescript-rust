@@ -12947,6 +12947,46 @@ mod tests {
         assert!(warnings.contains("Warning number 21"), "{warnings}");
     }
 
+    /// CHECKER_DEPARTURES M: the example of a missing case holds a dict
+    /// pattern and a case has a guard. The warning gives no example, as
+    /// OCaml's does (parmatch.ml:2135), which prints a ">> Fatal error" line
+    /// first, so no fixture can hold these.
+    #[test]
+    fn a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example() {
+        let none = "You forgot to handle a possible case here, though we don't have more information on the value.";
+        let warnings = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                source,
+                "Dict.res",
+                "Dict",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles")
+            .warnings
+        };
+        for source in [
+            // Below a tuple, beside a private row and beside a variant.
+            "module M: {type t = private [> #A]} = {type t = [#A]}\nlet f = (d: dict<int>, p: M.t, n) => switch (d, p) {\n| (dict{\"k\": ?Some(x)}, #A) if n => x\n| (dict{\"k\": ?_}, #A) => 0\n}\n",
+            "type t = A | B\nlet f = (d: dict<int>, p: t, n) => switch (d, p) {\n| (dict{\"k\": ?Some(x)}, A) if n => x\n| (dict{\"k\": ?_}, A) => 0\n}\n",
+            // Alone, below a constructor, below a tag, in an array.
+            "let f = (x: dict<int>, n) => switch x {\n| dict{\"b\": _} if n => 0\n| dict{\"b\": _} => 1\n}\n",
+            "let f = (x: option<dict<int>>, n) => switch x {\n| None if n => 0\n| Some(dict{\"b\": 1}) => 1\n| None => 2\n}\n",
+            "let f = (x: [#A(dict<int>) | #B], n) => switch x {\n| #A(dict{\"b\": 1}) => 1\n| #B if n => 0\n| #B => 2\n}\n",
+            "let f = (x: array<dict<int>>, n) => switch x {\n| [dict{\"b\": 1}] => 1\n| [] if n => 0\n| _ if n => 0\n| [] => 2\n}\n",
+        ] {
+            let warnings = warnings(source);
+            assert_eq!(warnings.matches("Warning number 8").count(), 1, "{source}{warnings}");
+            assert!(warnings.contains(none), "{source}{warnings}");
+        }
+    }
+
     /// typecore.ml's `labels_missing`: a literal of a record whose labels
     /// are all optional misses none, and one with required labels still
     /// lists every required label it leaves out, in declaration order.

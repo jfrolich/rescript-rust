@@ -471,7 +471,7 @@ pub trait Js {
 
     // ---- Facts the caller knows, and cold data (O(1)) ----
 
-    /// The caller knows `e` is strictly pure (E:15) by how it was built:
+    /// The caller knows `e` is strictly pure (B:102) by how it was built:
     /// what `bir::j::pure_expression` asserts today.
     fn assume_strict(&mut self, a: &mut Pools, e: &mut Self::E);
     /// Give `e` the source location `loc`.
