@@ -6941,7 +6941,9 @@ a `Bin` row with `||` whose node is a binary expression, which only
 that form is), and rows are unchanged. `Js::references` is left alone:
 its trait says the order is the implementation's and the caller builds
 a set, so one or two visits of a variable are the same answer; the
-comparison of the two sides is of sets there.
+comparison of the two sides is of sets there. *Since T6e* the builder too
+has two nodes until the seal writes the one test: `nullish_pair` is gone, and
+`below` reads seven rows of the statement below, not four.
 
 Tests: `emit::builder`,
 `a_global_tested_for_null_and_undefined_is_two_references_of_the_descent`;
@@ -7274,6 +7276,10 @@ or decided.
    `State:` owed: a test on both sides first, then the count made
    alike.
    `State:` after design turn 13: owed to T6v, unchanged.
+   `State:` after T6e: done. The pair is two tests with two references until
+   the seal, so `nullish_pair` is gone and every walk, `substitute` and
+   `release` give the variable twice
+   (`two_strict_tests_of_a_name_are_one_loose_test`).
 5. *Owed, one line: `Builder::assigned`.* It gives the target's id
    without reading that the target's row is a `Var`; `references`
    would report a named target as variable 0. Every identifier target
@@ -8437,17 +8443,15 @@ node kept, and `Js::refill` is the constructor again with that id.
   block with fields left out the builder's is O(log of those): the doc
   comment of the interface says so, or the callers that read every operand
   walk the block once. `Js` returns `E` and not `Result`: the implementation keeps the
-  first `Unsupported` and gives the unit up at its end. Two forms of `bin`
-  also depend on an operand and are not decided again by `substitute`: `x
-  === null || x === undefined`, and `0 - x`, when the replacement is what
-  completes them.
+  first `Unsupported` and gives the unit up at its end.
 
 #### T6: forms where OCaml's program does not run
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
-reads a variable that is declared nowhere. The new side writes the program that
+reads a variable that is declared nowhere, or it is another program than the
+source. The new side writes the program that
 was meant, so the comparison at the flip differs in them. A difference that is
-not in this list is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the
@@ -8475,7 +8479,9 @@ compiler from the source shown; `ext` and `later` are externals.
 3. *A range loop whose first value is a sequence, before a bound that is not
    computed* (T6d). OCaml writes `for (let i = g(), 1; i <= n; ++i)`, which does
    not parse; the builder writes `let i = (g(), 1)`: `g` runs once, before the
-   loop (`where_ocaml_writes_no_javascript_the_builder_does`).
+   loop (`where_ocaml_writes_no_javascript_the_builder_does`). When the sequence
+   ends in a name, as in `{g(); n}`, OCaml's text does parse, and declares `n`
+   again: another program.
 
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
@@ -8506,14 +8512,76 @@ compiler from the source shown; `ext` and `later` are externals.
    let b = -007.5
    let c = 0_00.5
    ```
-6. *An object of two fields that is not used, under a `Some`* (T6e). OCaml writes
-   `{ a: num(), b: num() };`, a block that does not parse. The builder and
-   today's emitter write it in parentheses. With one field OCaml's text is a
-   block with a label, which runs and does the same
-   (`an_object_that_is_not_used_is_no_block`).
+6. *An object of two or more fields, or a `@this` function, that is not used,
+   under a `Some`* (T6e). OCaml writes `{ a: num(), b: num() };`, a block that
+   does not parse, and `function () {...};`, a declaration without a name. The
+   builder and today's emitter write both in parentheses, as OCaml does without
+   the `Some` (`exp_need_paren` looks through one only for the body of an
+   arrow). Records, inline records, constructors and polymorphic variants with
+   a payload and record updates that have as many fields are the same. For one
+   field see below.
 
    ```rescript
    let f = () => { ignore(Some({"a": num(), "b": num()})); num() }
+   let g = () => { ignore((Some(@this (self: int) => use(self)), num())); num() }
+   ```
+7. *A sequence under a `Some` that is all of an arrow function's body* (T6e).
+   OCaml writes `use(() => g(), num())`. That parses, and passes two arguments:
+   its program runs and is another one. In an array it is two items, and a
+   parameter the second part reads is declared nowhere. The builder and today's
+   emitter write `use(() => (g(), num()))`.
+
+   ```rescript
+   let f = () => use(() => Some({g(); num()}))
+   ```
+   A function or an object that `%identity` makes the object of a member read, an
+   operand or a condition is similar: OCaml has parentheses for neither, and its
+   text mostly does not parse. `oxc_codegen` writes them.
+8. *A power below a prefix operator, or a prefix operator without parentheses of
+   its own on the left of one* (T6e). OCaml prints the operand of `!`, `~`,
+   `await`, `typeof` and of `0 - x` at level 13, which is the level of `**`
+   (`js_op_util.ml:31`): `- x ** y`, `!x ** y`, `~x ** y`, `typeof x ** y`,
+   `await x ** y`, and JavaScript refuses each. `typeof x` and a call of
+   `delete` or `void` have no level at all, so `typeof x ** y` is also what it
+   writes for the power of a `typeof`. The builder and today's emitter write
+   `-(x ** y)` and `(typeof x) ** y`. OCaml is right about `(- x) ** y`, `(!x) **
+   y`, `(-2) ** y`, `(await x) ** y`, and about the integers, whose power is
+   `x ** y | 0`.
+
+   ```rescript
+   let f = (x: float, y: float) => -(x ** y)
+   let g = (x: bigint, y: bigint) => ~~~(x ** y)
+   ```
+
+`where_the_builder_departs_from_ocaml_s_text` holds 6, 7 and 8 from source, but
+for the `@this` function and `await`, which `builder_seal_tests.rs` has.
+
+#### T6: accepted departures where OCaml's program runs
+
+Here OCaml's text is JavaScript and its program does what the source says, or
+nearly. The new side writes another text on purpose. Nothing enters this list
+without a decision of its own; a difference that is in neither list is a defect.
+
+1. *An object of one field that is not used, under a `Some`* (T6e). OCaml writes
+   `{ a: num() };`: a block with a label, which evaluates `num()` as the object
+   would. The builder and today's emitter write `({ a: num() });`. To write
+   OCaml's form takes a labelled statement, which is valid only for some values
+   of the field; the two programs do the same
+   (`where_the_builder_departs_from_ocaml_s_text`).
+
+   ```rescript
+   let f = () => { ignore(Some({"a": num()})); num() }
+   ```
+2. *A string that is not used, under a `Some`, at the start of a body* (T6e).
+   OCaml writes `"use strict";`, which makes a directive of a value nobody uses.
+   The source has no directive, so the parentheses `oxc_codegen` writes are the
+   program that was meant. Every string there has them; `"use strict"` is the
+   one with which OCaml's program behaves differently
+   (`where_the_builder_departs_from_ocaml_s_text`, and the generator of random
+   units counts the units that have one).
+
+   ```rescript
+   let f = () => { ignore((Some("use strict"), num())); num() }
    ```
 
 #### T6d: statements, functions, JSX and the program
@@ -8652,7 +8720,7 @@ not proved.
 
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
-| nullish comparison target equality | `bin` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
+| nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print` | most outputs with a source map | T6y |
 | float literal | `scalar`, `number` | `@as(0b1.5) A(int)`, `let a = 0o1.5`, `0b1e3`: the parser lets a point or an exponent through behind the prefixes `0b` and `0o`, and OCaml writes `b1.5`. Check mode panics on them (`bir/lower/konst.rs`, `untagged.rs`, `variant.rs`: "valid ... float") | T6f, which decides what they are: no other printer is left after the flip |
 | standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
@@ -8713,7 +8781,7 @@ otherwise:
 | Flag | Why it is entered | Why the rest is passed over |
 | --- | --- | --- |
 | `HAS_FUN` | a function literal is below; its body is a list by header, so it is visited where the literal is found, once | no body, so no statement, is below |
-| `SEAL` | a chain or a sequence nests, or a call is of a global that is an operator | every chain is left-nested and every sequence flat |
+| `SEAL` | a chain or a sequence nests, two operations may be one (`x == null`, `-x`), or a call is of a global that is an operator | every chain is left-nested, every sequence flat, and no zero is subtracted from |
 | `JSX` | an element of a unit that keeps JSX is below | nothing is indented |
 | `HAS_GLOBAL` | only when the naming marked a reference of the unit (`Builder::qualified`) | no reference prints as `globalThis.name` |
 
@@ -8743,10 +8811,13 @@ expression, are read for JSX only.
 | Eta reduction | 378 | the body's one statement, the rows of the callee and the arguments, the parameters, `Unit::is_full_call` | the callee |
 | `function`, arrow, `{}`, expression or block | 468 | `aux` of the literal, the body's one statement | `write_method`, `write_arrow` |
 | `let self = this` | 455 | `Unit::this` | `write_method`, `write_declaration` |
-| Chain of `&&`, `\|\|`, `\|` | `js_op_util.ml:31` | the kind and operator of the right operand | the chain nested left. Only `\|` needs it for its text; for the others `oxc_codegen` recurses on a chain that nests right and loops over one that nests left |
-| Flat sequence | 598 | the kinds of the parts | one list |
+| Chain of `&&`, `\|\|`, `\|`, `^`, `&` | `js_op_util.ml:31` | the kind and operator of the right operand | the chain nested left. `\|`, `^` and `&` need it for their text; for the others `oxc_codegen` recurses on a chain that nests right and loops over one that nests left |
+| `x == null` for `x === null \|\| x === undefined` | 811 | the kinds of the four operands and the two targets; not of a `\|\|` a turned chain made | one test |
+| `-x` for `0 - x` | 779 | the zero in the row of the left operand | the negation |
+| Function as a statement | 1254 | the kind of the value | its parentheses (`pife`) |
+| Flat sequence | 598 | the kinds of the parts | one list. The text needs it not: `oxc_codegen` recurses on each sequence in another, and overflowed 256 kB with 10,000 (`a_long_chain_is_printed_without_recursion`) |
 | Operator `delete`, `void`, `typeof`, `await` | 631 | the name of the callee | the operator |
-| `globalThis.name` | `js_pass_external_shadow.ml:29` | `var::QUALIFIED` | a member read, also as a target and in the tag of an element |
+| `globalThis.name` | `js_pass_external_shadow.ml:29` | `var::QUALIFIED` | a member read, also in the tag of an element; that no assignment writes to a global is asserted |
 | JSX or a call | 192, 1084 | `aux` of the element, its tag | `write_element`; an element among children stands without braces |
 
 **Order.** Where one form decides another:
@@ -8778,8 +8849,11 @@ expression, are read for JSX only.
 3. *A reference that prints as `globalThis.name` is a member read to every
    decision*, since OCaml rewrites it before it prints: it is printed as a
    statement, and a function that calls it is not reduced.
-4. *An assigned callee is not reduced.* OCaml does not ask; a call of a
-   variable that is assigned has no known arity there, so it is never full.
+4. *Eta reduction does not ask whether the callee is assigned*, as OCaml does
+   not. A call of a variable the source assigns to is never full there, but `let
+   top = try {...; two} catch {...}` declares `top` and assigns it after, and a
+   call of it can be full: `(x, y) => top(x, y)` is `top`. `eta_shape` of
+   `bir/lower/names.rs` has the same rule, so the names agree.
 5. *The indentation of JSX is one string of the unit*, and each line break a
    slice of its start. With a string for each element, elements nested 10,000
    deep took 200 MB of the arena.
@@ -8789,9 +8863,7 @@ seal, and neither recurses.
 
 - `release`, `release_statement` and `release_list` give the caller every
   reference, binder and header at or below the tree, because the counts live in
-  the lowering's tables: once per reference *the lowering built*, so the one
-  test of `x === null || x === undefined` gives `x` twice, as `Bir::release`
-  counts two `Var` nodes. An imported value is not given: its row holds the
+  the lowering's tables, once per reference the lowering built. An imported value is not given: its row holds the
   import, and `Bir` counts none. The bodies of the literals go with them, a
   released declaration has no alias any more, the hole of a block and the
   `break` of a case are passed over, and a released piece of raw JavaScript
@@ -8825,6 +8897,8 @@ without an allocation in a warm builder
 | functions side by side | 9,000 | 90,000 |
 | no function: ten statements of the parts | 50 | 50 |
 | elements nested | 2,005 | 20,005 |
+| elements with a sequence each | 7,000 | 70,000 |
+| functions with a directive that is a statement | 10,000 | 100,000 |
 | release of the nested functions | 5,997 | 59,997 |
 | copy of them | 6,996 | 69,996 |
 
@@ -8836,10 +8910,12 @@ through a copy whose original was released, then the seal; none is compared with
 nothing. The rest:
 
 - `builder_seal_tests.rs`, `random_units_print_as_the_legacy_printer_writes_them`:
-  10,000 random units of JS IR. The generator makes no shape the passes before the
-  printer remove and the legacy printer has no parentheses for: a sequence as
-  the value of a `return`, a function or an object as the operand of an
-  operator.
+  10,000 random units of JS IR. The generator leaves out what the passes before
+  the printer remove (a sequence as the value of a `return`), a function or an
+  object as an operand, 6, 7 and 8 of the forms where OCaml's program does not
+  run, a `<` after an element, which is no JavaScript, and `0 - (0 - x)`, which
+  no source gives without a `| 0` between the two. The strings that begin a body
+  are compared without their parentheses, and counted.
 - One test per decision there: with the operand it reads in the constructor,
   and put there by `substitute`.
 - `the_seal_decides_as_the_ocaml_compiler_does`: two sources against the text of
@@ -8873,9 +8949,7 @@ Nothing of them is called by the seal.
 - *T6v.* `Js::release` maps `Released` to the counts of `Bir`, `Js::copy`
   implements `Fresh`; `Fresh::variable` is asked for the hole of a raw piece
   too. `Fresh::this` is there because the node of a method does not hold its
-  first parameter. `bir/lower/names.rs`, `eta_shape`, does not ask whether the
-  callee is assigned: when such a call is ever full, the names and the text
-  would not agree. `HAS_GLOBAL` is followed only when `below` marked a
+  first parameter. `HAS_GLOBAL` is followed only when `below` marked a
   reference of this unit; a copy keeps the mark.
 - *T6v.* A global that prints as `globalThis.name` as the bound of a range loop
   stays a name to `for_range`, so the bound is read on each turn; OCaml
