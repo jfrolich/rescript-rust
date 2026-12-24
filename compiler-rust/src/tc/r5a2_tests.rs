@@ -16,6 +16,7 @@
 //! `type r = {m: <annotation>}` is parsed and the field's annotation
 //! node is translated ([`parse_field`]).
 
+use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::decl_oracle::{Verdict, old_judge};
 use super::expand::{ABBREV, LOCAL, Manifest, PLAIN_PARAMS, TypeInfo, TypeTable};
@@ -310,6 +311,7 @@ struct World {
     scopes: Scopes,
     decls: Decls,
     st: AnnotState,
+    units: Published,
     /// The type indices of `sh` and `cl`.
     sh: u32,
     cl: u32,
@@ -369,7 +371,7 @@ fn world() -> World {
         c: Checker::new(Graph::default(), TypeTable::default()),
         scopes: Scopes::new(),
         decls: Decls::default(),
-        st: AnnotState::default(),
+        st: AnnotState::default(), units: Published::default(),
         sh: NONE,
         cl: NONE,
     };
@@ -440,7 +442,7 @@ fn parse_field(annotation: &str) -> (ParseArena, CoreTypeIdx) {
 }
 
 fn annot<'a>(w: &'a mut World, arena: &'a ParseArena) -> Annot<'a> {
-    Annot { c: &mut w.c, scopes: &mut w.scopes, arena, st: &mut w.st }
+    Annot { c: &mut w.c, scopes: &mut w.scopes, arena, st: &mut w.st, units: &mut w.units }
 }
 
 fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
