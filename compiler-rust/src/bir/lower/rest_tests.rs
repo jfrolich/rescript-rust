@@ -523,7 +523,7 @@ fn a_field_named_as_a_global_does_not_shadow_it() {
         let body = a.let_(LetKind::Strict, rest, value, body);
         lambda(a, &[s], body)
     };
-    let (text, marked) = new_text(build, None, &[2, 5, 6]);
+    let (text, marked) = new_text(build, None, &[2, 6]);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     assert!(marked == 1 && text.contains("ext(globalThis.location)"), "{text}");
 }

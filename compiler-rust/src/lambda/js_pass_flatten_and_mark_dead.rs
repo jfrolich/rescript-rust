@@ -188,10 +188,10 @@ impl Mapper for Substitute<'_> {
 
     fn expression(&mut self, j: &mut JsArena, expr: Expr) -> Expr {
         let kind = j.ek(expr);
-        if let Some(item) = self.try_substitute_caml_block_projection(j, kind) {
-            return item;
-        }
         match kind {
+            ExprKind::ArrayIndex(..) | ExprKind::StaticIndex(..) => self
+                .try_substitute_caml_block_projection(j, kind)
+                .unwrap_or_else(|| map_expression_children(self, j, expr)),
             ExprKind::Bin(BinOp::Eq, target, value) => {
                 let target = self.assignment_target(j, target);
                 let value = self.expression(j, value);
@@ -745,6 +745,11 @@ fn apply_mark_dead_states_list(
     }
 }
 
+/// Write the status of every declaration in `stmt`, those of the functions in
+/// its expressions included: a test, a bound, an iterable
+/// (`mark_dead_code` writes the shared `ident_info` of each declaration,
+/// js_pass_flatten_and_mark_dead.ml:151-160). Cost: one step per statement and
+/// per expression node, one lookup per declaration.
 fn apply_mark_dead_states_statement(
     j: &mut JsArena,
     stmt: Stmt,
@@ -761,20 +766,36 @@ fn apply_mark_dead_states_statement(
         StmtKind::Exp(expr) | StmtKind::Return(expr) | StmtKind::Throw(expr) => {
             apply_mark_dead_states_expression(j, expr, states);
         }
-        StmtKind::If(_, then_block, else_block) => {
+        StmtKind::If(test, then_block, else_block) => {
+            apply_mark_dead_states_expression(j, test, states);
             apply_mark_dead_states_list(j, then_block, states);
             apply_mark_dead_states_list(j, else_block, states);
         }
-        StmtKind::While(_, _, body) => apply_mark_dead_states_list(j, body, states),
+        StmtKind::While(_, test, body) => {
+            apply_mark_dead_states_expression(j, test, states);
+            apply_mark_dead_states_list(j, body, states)
+        }
         StmtKind::ForRange(info) => {
-            let body = j.for_range(info).body;
+            let (init, end, body) = {
+                let info = j.for_range(info);
+                (info.init, info.end, info.body)
+            };
+            if let Some(init) = init {
+                apply_mark_dead_states_expression(j, init, states);
+            }
+            apply_mark_dead_states_expression(j, end, states);
             apply_mark_dead_states_list(j, body, states)
         }
         StmtKind::ForOf(info) | StmtKind::ForAwaitOf(info) => {
-            let body = j.for_of(info).body;
+            let (iterable, body) = {
+                let info = j.for_of(info);
+                (info.iterable, info.body)
+            };
+            apply_mark_dead_states_expression(j, iterable, states);
             apply_mark_dead_states_list(j, body, states)
         }
-        StmtKind::IntSwitch(_, info) => {
+        StmtKind::IntSwitch(test, info) => {
+            apply_mark_dead_states_expression(j, test, states);
             let info = j.int_switch(info).clone();
             for (_, clause) in &info.clauses {
                 apply_mark_dead_states_list(j, clause.body, states);
@@ -783,7 +804,8 @@ fn apply_mark_dead_states_statement(
                 apply_mark_dead_states_list(j, default, states);
             }
         }
-        StmtKind::StringSwitch(_, info) => {
+        StmtKind::StringSwitch(test, info) => {
+            apply_mark_dead_states_expression(j, test, states);
             let bodies: Vec<StmtList> = j
                 .string_switch(info)
                 .clauses

@@ -238,7 +238,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     return Probed::Out(self.append_outputs(first, second, None));
                 }
-                let head = first.value.take();
+                let mut head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
                     // in the continuations that convert a value (1.4), and in
@@ -252,8 +252,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         let Some(head) = head else {
                             // The empty block of a pure conditional is a
                             // statement (compiler/core/lam_compile.ml:1656).
-                            if first.finished != Finished::Dummy {
-                                self.free.after_empty_block(&tail);
+                            if first.finished == Finished::False
+                                && matches!(cx.cont, Cont::Effect(Tail::No))
+                            {
+                                return Probed::Free(self.free.push(Free::AfterBlock(tail)));
                             }
                             return Probed::Free(tail);
                         };
@@ -268,6 +270,30 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
+                if matches!(cx.cont, Cont::Effect(Tail::No))
+                    && second.value.is_none()
+                    && !self.statements.has_statements(first.stmts)
+                    && !self.statements.has_statements(second.stmts)
+                {
+                    // compiler/core/js_output.ml:117-138 on two outputs that
+                    // print nothing, as `effect_seq` and `after_block`.
+                    match (second.finished, head.take()) {
+                        (Finished::Empty, Some(value)) => {
+                            head = Some(value);
+                            second.finished = Finished::Dummy;
+                        }
+                        (Finished::False, Some(value))
+                            if self.js.has(&self.arena, B::of(&value), flag::STRICT) =>
+                        {
+                            self.js.release(&mut self.arena, value);
+                            second.finished = Finished::Empty;
+                        }
+                        (Finished::False | Finished::Empty, None) if first.finished == Finished::False => {
+                            second.finished = Finished::Empty;
+                        }
+                        (_, value) => head = value,
+                    }
+                }
                 if second.finished == Finished::Dummy {
                     // compiler/core/js_output.ml:122 append_output: `dummy`
                     // after an output leaves that output.
@@ -298,7 +324,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     None => {
                         // `dummy` has no slots either (`StatementStack::append`).
-                        if out.finished == Finished::Dummy {
+                        if matches!(out.finished, Finished::Dummy | Finished::Empty) {
                             self.statements.remove_empty(out.stmts);
                             out.stmts.len = 0;
                         }

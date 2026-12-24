@@ -1666,8 +1666,9 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let threads: Vec<_> = (0..16)
             .map(|_| {
-                let (unit, barrier) = (unit.clone(), barrier.clone());
+                let (unit, barrier, world) = (unit.clone(), barrier.clone(), World::current());
                 std::thread::spawn(move || {
+                    world.enter();
                     barrier.wait();
                     view_of(&unit)
                 })
@@ -2209,8 +2210,9 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let threads: Vec<_> = (0..16)
             .map(|_| {
-                let (parent, barrier) = (parent.clone(), barrier.clone());
+                let (parent, barrier, world) = (parent.clone(), barrier.clone(), World::current());
                 std::thread::spawn(move || {
+                    world.enter();
                     barrier.wait();
                     child_view_of(&parent, "M0")
                 })
@@ -2616,9 +2618,10 @@ mod tests {
         let threads: Vec<_> = (0..16)
             .map(|_| {
                 let (parent, target, barrier) = (parent.clone(), target.clone(), barrier.clone());
+                let world = World::current();
                 std::thread::spawn(move || {
+                    world.clone().enter();
                     barrier.wait();
-                    let world = World::current();
                     world
                         .views()
                         .get_or_build(
