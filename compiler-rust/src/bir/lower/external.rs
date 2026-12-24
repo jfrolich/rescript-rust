@@ -947,21 +947,7 @@ mod tests {
             };
             let read = a.prim_raw(read, &[value], LamLoc::NONE);
             let receiver = a.seq_raw(head, read);
-            let root = a.prim_raw(
-                Primitive::PjsCall(Box::new(JsCall {
-                    prim_name: "length".into(),
-                    arg_types: vec![Param::dummy()],
-                    ffi: ExternalDecl {
-                        kind: DeclKind::DeclGet { name: "length".into() },
-                        module_: None,
-                        scopes: vec![],
-                        variadic: false,
-                        effective_arity: 1,
-                    },
-                })),
-                &[receiver],
-                LamLoc::NONE,
-            );
+            let root = a.prim_raw(Primitive::PjsObjectGet("len".into()), &[receiver], LamLoc::NONE);
             oracle_tests::compare(a, root);
         }
     }
