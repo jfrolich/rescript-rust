@@ -11956,7 +11956,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `Exception` | `exception E` | R6e |
 | `ExtensionItem` | `%%ext` that no ppx took: today's checker refuses it | R8c |
 | `WarningAttribute` | `warning`, `warnerror`, `ppwarning`, wherever it stands (10.19, decision 70) | R5b |
-| `IntrinsicExternal`, `ValueDeclaration` | an external the resolver leaves as written; `let x: t` in an interface | R5a-9 |
 | `Interface` | an implementation with an interface, of which every item is built | R6f |
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
@@ -14228,7 +14227,7 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
     | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
@@ -15243,3 +15242,51 @@ without the children; to be contradicted by measuring.
 and or-patterns, left and right, in both drivers; one use, and n uses, of a type of n members of another unit and of
 this one, in scope and not; n types with one label, the label used n times with a known type: linear for the type declared last, n
 steps a use for the one declared first, as in OCaml, since the candidates are a list by age.
+
+### 10.23 R5a-9 as built: publication
+
+`src/tc/publication.rs` turns a unit checked to its end into a `Segment`
+(`Checked::publish`). It runs under `new` and `both`, in the worker that checked
+the unit, before the worker forgets it.
+
+| Part | Where | What it reads |
+|---|---|---|
+| the types | `Publisher::{node, fill}`, a queue | the worker's graph, from the roots of the declarations only |
+| the rows | `segment_writer::Writer`, shared with `bridge/from_old.rs` | text, rows, nodes; neither checker |
+| the payload of an attribute | `crate::attribute_payload::read`, shared with `src/types` | the parse tree |
+| locations and attributes | `Out::{loc, attributes}` | the parse tree, by the member's index |
+| the path of a type index | `Publisher::path` | the declaration's binder, the predefined table, or `ForeignTypes` |
+
+Decisions:
+
+102. **One writer, one reader.** The string table, the export tables, the roots
+    of a declaration and the row of a payload are written by one piece of code
+    for both producers, and a payload is read from the tree by one function for
+    both checkers. `Writer` keeps its own bytes: a payload's text lives no
+    longer than the attribute it is read from.
+103. **The graph of a publication is new for each unit**, not kept and emptied as
+    10.20 said: `publish` takes it by value and its pools become the segment's.
+    It holds what the exported declarations reach. `Publisher` keeps the
+    scratch.
+104. **Where another unit declares a type** (`Places`) is made once a worker and
+    unit, 1 step an item of its signatures, when a published type first names a
+    type of it. The export tables lead from a module to its types and not back.
+    A path is written without the positions of its modules (`prefix_idents`,
+    compiler/ml/env.ml:1506-1547): two paths are the same without them
+    (`Path.same`), and only the lowering of a value's path reads one.
+105. **A stamp says that two identifiers are the same or not**, and nothing more.
+    The items and members of a unit count from 1,000; the predefined types have
+    the stamps of `Predef`, by which `option` is known. The canonical text
+    prints no stamp.
+106. **Of the values of one name the last is published** (`simplify_signature`,
+    compiler/ml/typemod.ml:684-697), in an interface as in an implementation.
+107. **`@deprecated` on an external or on a value of an interface is no reason to
+    decline**, against 10.20: it is read where the value is used, and nothing
+    uses one in a unit that is checked to its end before R5b.
+108. **The canonical text of the new segment is compared whole** under `both`:
+    with the printed signature, attributes and layouts, but for the positions in
+    paths (`without_positions`): today's checker has one when a path came by a
+    signature and none when it came by a lookup. The locations of rows are in no
+    canonical text and are not compared.
+
+`IntrinsicExternal` and `ValueDeclaration` are no reasons any more.

@@ -41,15 +41,22 @@ const BOTH: &[(&str, Says)] = &[
     ("@@ppwarning(\"x\")", Scan(Declined::WarningAttribute)),
     (
         "external fNN: int => int = \"%identity\"",
-        Scan(Declined::IntrinsicExternal),
+        Checked,
     ),
     (
         "external fNN: int => int = \"#raw\"",
-        Scan(Declined::IntrinsicExternal),
+        Checked,
     ),
     (
         "external fNN: int => int = \"?raw\"",
-        Scan(Declined::IntrinsicExternal),
+        Checked,
+    ),
+    ("external fNN: int = \"%raw\"", Checked),
+    ("external fNN: int = \"?raw\"", Walk(Stop::Error)),
+    ("external fNN: nothing => int = \"%raw\"", Walk(Stop::Error)),
+    (
+        "@warning(\"-3\") external fNN: int => int = \"%raw\"",
+        Scan(Declined::WarningAttribute),
     ),
     (
         "@val external fNN: int => int = \"f\"",
@@ -136,7 +143,8 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
 ];
 
 const INTERFACE: &[(&str, Says)] = &[
-    ("let xNN: int", Scan(Declined::ValueDeclaration)),
+    ("let xNN: int", Checked),
+    ("let twice: int", Checked),
     ("module MNN: {}", Scan(Declined::Module)),
     ("module MNN = N", Scan(Declined::Module)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),

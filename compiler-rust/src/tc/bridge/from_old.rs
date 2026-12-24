@@ -173,9 +173,12 @@ pub(crate) fn published_segment(
 
 /// O(conversion + both canonical printers). Check mode explicitly requests
 /// this unit's new representation, even when it has no dependent. The normal
-/// old-checker path never calls this function.
+/// old-checker path never calls this function. `checked` is what the new
+/// checker published of the same source, when it judged the unit: its text is
+/// the same, attributes and paths included.
 pub(crate) fn check_published(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
+    checked: Option<&Segment>,
 ) -> Result<(), String> {
     // Reference printing must not fill caches or overlays in the compiling
     // worker's context. This reader borrows the same immutable world.
@@ -196,8 +199,38 @@ pub(crate) fn check_published(
     let rebuilt = ctx.world().converted_old(unit, || super::to_old::to_old(&segment));
     let restored = rebuilt.canonical_text()?;
     compare_text(&unit.ps_name, "round-trip", &expected, &restored)?;
+    if let Some(checked) = checked {
+        let text = crate::tc::canonical::canonical_signature(checked);
+        compare_text(
+            &unit.ps_name,
+            "new checker",
+            &without_positions(&expected),
+            &without_positions(&text),
+        )?;
+        log::debug!(target: "rescript_checker", "tc-published {}", unit.ps_name);
+    }
     log::debug!(target: "rescript_checker", "tc-segment-canonical {}", unit.ps_name);
     Ok(())
+}
+
+/// A canonical text without the positions in its paths: `Dep.Sub@0.t` is
+/// `Dep.Sub.t`. Today's checker has a module's position in a type's path when it
+/// came by the unit's own signature and none when it came by a lookup, and
+/// `Path::same` ignores it. A reference to a shared type, `@1`, follows no
+/// name and stays. O(the text).
+pub(crate) fn without_positions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut named = false;
+    while let Some(c) = chars.next() {
+        if c == '@' && named && chars.peek().is_some_and(char::is_ascii_digit) {
+            while chars.next_if(char::is_ascii_digit).is_some() {}
+            continue;
+        }
+        named = c.is_alphanumeric() || c == '_' || c == '\'';
+        out.push(c);
+    }
+    out
 }
 
 /// O(the matching prefix in bytes); reports the unit and first differing line.
@@ -1892,8 +1925,8 @@ external \"==": ('a, 'a) => bool = "%equal"
             assert!(Arc::ptr_eq(segment, &results[0].0));
             assert!(Arc::ptr_eq(restored, &results[0].1));
         }
-        check_published(&used).expect("cached conversions match the old text");
-        check_published(&used).expect("repeated requests reuse both conversions");
+        check_published(&used, None).expect("cached conversions match the old text");
+        check_published(&used, None).expect("repeated requests reuse both conversions");
         assert_eq!(world.conversion_counts(&used), [1, 1]);
         assert_eq!(world.conversion_counts(&unused), [0, 0]);
     }
@@ -2101,7 +2134,7 @@ module Nested = {
             None,
         )
         .expect("compiles");
-        check_published(&result.pers_struct.expect("published signature"))
+        check_published(&result.pers_struct.expect("published signature"), None)
             .expect("constraint parameter names match");
     }
 
@@ -2131,7 +2164,7 @@ module Nested = {
                 None,
             )
             .expect("compiles");
-            if let Err(error) = check_published(&result.pers_struct.expect("published signature")) {
+            if let Err(error) = check_published(&result.pers_struct.expect("published signature"), None) {
                 mismatches.push(format!("{source}: {error}"));
             }
         }
@@ -2165,7 +2198,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("published signature");
-        check_published(&unit).expect("both printers agree");
+        check_published(&unit, None).expect("both printers agree");
         let ctx = crate::types::context::TypeContext::new(std::sync::Arc::new(
             crate::context::IdGenerator::new(),
         ));
@@ -2195,7 +2228,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("the published signature");
-        check_published(&unit).expect("independent canonical parity");
+        check_published(&unit, None).expect("independent canonical parity");
         unit.with_shared_graph(|published| {
             let segment = from_old(Input {
                 graph: &published.graph,

@@ -45,8 +45,6 @@ REASONS = [
     "Exception",
     "ExtensionItem",
     "WarningAttribute",
-    "IntrinsicExternal",
-    "ValueDeclaration",
     "Interface",
     "GadtConstructor",
     "PrivateRow",

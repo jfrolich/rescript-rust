@@ -12,6 +12,8 @@ use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{Graph, NONE};
 use super::names::{ModuleShape, PathError, PathErrorKind};
+use super::publication::{Publisher, publish_unit};
+use super::segment::Segment;
 use super::scope::{Found, Namespace, Resolved, Scopes, UnitSource};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -45,6 +47,8 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
 /// What an item is to the checker.
 enum Item<'a> {
     Types(&'a [TypeDeclaration]),
+    /// An external the resolver leaves as written, or a value of an interface.
+    Value,
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -75,6 +79,27 @@ impl<'a> Items<'a> {
         Some((types.0 == RecFlag::Recursive, &types.1))
     }
 
+    /// O(1): the external or the value of an interface at `item` and the
+    /// location of the item (`val_loc`); `None` for an item of another kind.
+    pub fn value(self, item: u32) -> Option<(&'a ValueDescription, u32)> {
+        match self {
+            Items::Implementation(items) => match &items[item as usize] {
+                StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_primitive(value),
+                    pstr_loc,
+                } => Some((value, pstr_loc.0)),
+                _ => None,
+            },
+            Items::Interface(items) => match &items[item as usize] {
+                SignatureItem {
+                    psig_desc: SignatureItemDesc::Psig_value(value),
+                    psig_loc,
+                } => Some((value, psig_loc.0)),
+                _ => None,
+            },
+        }
+    }
+
     /// O(1) plus one comparison of an attribute's name: the one place that
     /// says what each kind of item is. No arm is a rest: a kind added to the
     /// tree does not compile until it is decided here.
@@ -86,7 +111,7 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_eval(_) | StructureItemDesc::Pstr_value(_) => {
                     Declined::Expression
                 }
-                StructureItemDesc::Pstr_primitive(value) => value_reason(arena, value),
+                StructureItemDesc::Pstr_primitive(value) => return value_item(arena, value),
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
                 StructureItemDesc::Pstr_exception(_) => Declined::Exception,
                 StructureItemDesc::Pstr_module(_) => Declined::Module,
@@ -102,7 +127,7 @@ impl<'a> Items<'a> {
             Items::Interface(items) => match &items[at].psig_desc {
                 SignatureItemDesc::Psig_type(types) => return Item::Types(&types.1),
                 SignatureItemDesc::Psig_attribute(attribute) => return floating(arena, attribute),
-                SignatureItemDesc::Psig_value(value) => value_reason(arena, value),
+                SignatureItemDesc::Psig_value(value) => return value_item(arena, value),
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
                 SignatureItemDesc::Psig_exception(_) => Declined::Exception,
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
@@ -129,42 +154,53 @@ fn floating<'a>(arena: &ParseArena, attribute: &Attribute) -> Item<'a> {
     }
 }
 
-/// What declines an external, or a value of an interface: the resolver leaves
-/// a primitive as written when its name starts with `%`, `#` or `?`
-/// (CHECKER_REWRITE 10.2, decision 11). O(1).
-fn value_reason(arena: &ParseArena, value: &ValueDescription) -> Declined {
-    match &value.pval_prim {
-        None => Declined::ValueDeclaration,
+/// An external, or a value of an interface. The resolver leaves a primitive as
+/// written when its name starts with `%`, `#` or `?` (CHECKER_REWRITE 10.2,
+/// decision 11); the frontend has made any other a `PrimFfi`, and one with an
+/// attribute of the FFI too, whatever its name. `@deprecated` is read where a
+/// value is used, and nothing uses one here: it is carried along. O(1) plus one
+/// comparison an attribute.
+fn value_item<'a>(arena: &ParseArena, value: &ValueDescription) -> Item<'a> {
+    let reason = match &value.pval_prim {
         Some(PrimitiveRepr::PrimName(name))
-            if matches!(
+            if !matches!(
                 arena.get_string(*name).as_bytes().first(),
                 Some(b'%' | b'#' | b'?')
             ) =>
         {
-            Declined::IntrinsicExternal
+            Declined::FfiExternal
+        }
+        None | Some(PrimitiveRepr::PrimName(_)) => {
+            if changes_warnings_any(arena, &value.pval_attributes) {
+                Declined::WarningAttribute
+            } else {
+                return Item::Value;
+            }
         }
         Some(
-            PrimitiveRepr::PrimName(_)
-            | PrimitiveRepr::PrimFfi { .. }
+            PrimitiveRepr::PrimFfi { .. }
             | PrimitiveRepr::PrimRefused { .. }
             | PrimitiveRepr::PrimInlineConst(_),
         ) => Declined::FfiExternal,
-    }
+    };
+    Item::Declined(reason)
 }
 
-/// A group of type declarations of the unit: 8 bytes.
+/// An item of the unit that declares something: a group of type declarations,
+/// or one value ([`Items::group`] and [`Items::value`] tell). 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Group {
     /// Its item.
     pub item: u32,
     /// The type index of its first declaration, written when the group is
-    /// checked. The others follow it.
+    /// checked. The others follow it. Of a value, its row of
+    /// `Decls::values`.
     pub first: u32,
 }
 
 /// The first feature of the unit, in the order of its items, that no slice
-/// builds; or its groups of type declarations, in order, pushed on `groups`.
+/// builds; or the items that declare something, in order, pushed on `groups`.
 /// A unit with an interface declines when nothing else does: its inclusion in
 /// the interface is a part of its check and is not built.
 ///
@@ -182,6 +218,10 @@ pub fn scan_unit(unit: &Unit<'_>, groups: &mut Vec<Group>) -> Result<(), Decline
                     first: NONE,
                 });
             }
+            Item::Value => groups.push(Group {
+                item: at as u32,
+                first: NONE,
+            }),
             Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
@@ -386,6 +426,9 @@ pub struct Worker {
     /// last declared a type of that name; `generation` is one a unit.
     named: Vec<u32>,
     generation: u32,
+    /// Scratch of [`Checked::publish`], and where the items of the units it
+    /// named are declared.
+    pub(super) publisher: Publisher,
 }
 
 /// The declarations of a unit checked to its end, in the worker that checked
@@ -398,6 +441,15 @@ impl Checked<'_> {
     /// Leave the unit in the worker.
     pub(super) fn keep(self) {
         std::mem::forget(self);
+    }
+}
+
+impl Checked<'_> {
+    /// The unit as other units read it: `publication::publish_unit` with its
+    /// cost. `unit` is what was checked, `deprecated` the text of its
+    /// `@@deprecated`.
+    pub fn publish(&mut self, unit: &Unit<'_>, deprecated: Option<&str>) -> Segment {
+        publish_unit(self.0, unit, deprecated)
     }
 }
 
@@ -433,6 +485,7 @@ impl Worker {
             groups: Vec::new(),
             named: Vec::new(),
             generation: 0,
+            publisher: Publisher::default(),
         };
         worker.scopes.enter();
         let Worker {
@@ -453,12 +506,13 @@ impl Worker {
     ///
     /// Nothing is printed, published or kept: a warning is a row that goes
     /// with the unit. An implementation with an interface, and any unit with
-    /// an item that is not a type declaration or an attribute, is
+    /// an item that is none of [`Item`]'s first three, is
     /// `Stop::Declined`, so `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then
-    /// `Decls::check_group` of each group and 1 step a declaration. A unit
+    /// `Decls::check_group` of each group and 1 step a declaration, and
+    /// `Decls::value` of each value. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -496,10 +550,6 @@ impl Worker {
             }
         };
         for at in 0..self.groups.len() {
-            let (recursive, group) = unit
-                .items
-                .group(self.groups[at].item)
-                .expect("the scan found a group");
             let Worker {
                 c,
                 scopes,
@@ -514,9 +564,16 @@ impl Worker {
                 st,
                 units: source,
             };
-            decls.check_group(&mut annot, recursive, group)?;
-            self.groups[at].first = self.decls.group;
-            self.unique_names()?;
+            let item = self.groups[at].item;
+            if let Some((recursive, group)) = unit.items.group(item) {
+                decls.check_group(&mut annot, recursive, group)?;
+                self.groups[at].first = self.decls.group;
+                self.unique_names()?;
+            } else {
+                let (value, loc) = unit.items.value(item).expect("the scan found an item");
+                self.groups[at].first = decls.values.len() as u32;
+                decls.value(&mut annot, value, loc)?;
+            }
         }
         Ok(())
     }
@@ -629,6 +686,7 @@ impl Worker {
             groups,
             named: _,
             generation: _,
+            publisher: _,
         } = self;
         decls.reset(c, scopes, st);
         groups.clear();
