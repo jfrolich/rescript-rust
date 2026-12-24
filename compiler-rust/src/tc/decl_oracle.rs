@@ -11,7 +11,9 @@
 //! Today's checker is driven as a build drives it for `rescript build
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
-use super::decl::{ABSTRACT, Decls, MEMBER_MUTABLE, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT};
+use super::decl::{
+    ABSTRACT, Decls, MEMBER_MUTABLE, MemberRow, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
+};
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -1423,6 +1425,41 @@ impl NewSide {
         (self.check_items(&arena, &structure), arena)
     }
 
+    /// Check a unit that is accepted and print nothing: the step tests' way
+    /// to an installed declaration.
+    pub fn check_only(&mut self, text: &str) {
+        let mut parser = Parser::new("Case.res", text);
+        let structure = module::parse_structure(&mut parser);
+        let arena = parser.into_arena();
+        self.scopes.enter();
+        for item in &structure {
+            self.check_item(&arena, item).expect("accepted");
+        }
+    }
+
+    /// The group of one item of a unit; whether it is recursive.
+    fn check_item(&mut self, arena: &ParseArena, item: &StructureItem) -> Result<bool, Stop> {
+        let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
+            return Err(Stop::Declined(Declined::Expression));
+        };
+        let (rec, group) = &**types;
+        let recursive = *rec == RecFlag::Recursive;
+        let NewSide {
+            c,
+            scopes,
+            decls,
+            st,
+        } = self;
+        let mut annot = Annot {
+            c,
+            scopes,
+            arena,
+            st,
+        };
+        decls.check_group(&mut annot, recursive, group)?;
+        Ok(recursive)
+    }
+
     fn check_items(
         &mut self,
         arena: &ParseArena,
@@ -1431,24 +1468,7 @@ impl NewSide {
         self.scopes.enter();
         let mut out = String::new();
         for item in structure {
-            let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
-                return Err(Stop::Declined(Declined::Expression));
-            };
-            let (rec, group) = &**types;
-            let recursive = *rec == RecFlag::Recursive;
-            let NewSide {
-                c,
-                scopes,
-                decls,
-                st,
-            } = self;
-            let mut annot = Annot {
-                c,
-                scopes,
-                arena,
-                st,
-            };
-            decls.check_group(&mut annot, recursive, group)?;
+            let recursive = self.check_item(arena, item)?;
             for at in 0..self.decls.group_len {
                 let word = match (at, recursive) {
                     (0, true) => "TrecFirst",
@@ -1477,8 +1497,10 @@ impl NewSide {
     /// canonical signature (`types/canonical_sig.rs`), for what the slices
     /// up to R5a-5 fill: its nodes are printed, and what an expansion
     /// ([`super::expand::Manifest`]) or a member's use
-    /// ([`Decls::schemes`]) will instantiate is instantiated and
-    /// must be the same types.
+    /// ([`NewSide::used_member`]) instantiates is instantiated and must be
+    /// the same types. That two members, or a member and a parameter, share a
+    /// node is read off the declaration's own nodes, which are printed with
+    /// one numbering.
     fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
         let row = self.decls.row_of(type_index);
         let info = self.c.types.info(type_index);
@@ -1514,28 +1536,8 @@ impl NewSide {
             instance.push(node(manifest.body));
             assert_eq!(self.print(&instance, false), self.print(&roots, false));
         }
-        if let Some(member) = members.first() {
-            let scheme = self.decls.schemes[member.scheme as usize];
-            let base = self.c.g.nodes.len() as u32;
-            let root = self.c.g.instance(scheme);
-            let root = self.c.g.nodes[root.0 as usize];
-            assert_eq!(
-                (root.tag(), root.arity() as usize),
-                (TUPLE, roots.len() + 1)
-            );
-            let instance = self.c.g.lists[root.b as usize..][..roots.len() + 1].to_vec();
-            assert_eq!(
-                self.print(&instance[..roots.len()], false),
-                self.print(&roots, false)
-            );
-            // Every node is the instance's own, the parameters too.
-            assert!(instance.iter().all(|ty| ty.0 >= base));
-            // Its type, over the instance's parameters.
-            let result = self.c.g.nodes[instance[roots.len()].0 as usize];
-            assert_eq!((result.tag(), result.a), (CONSTR, type_index));
-            let args = &self.c.g.lists[result.b as usize + 1..][..result.arity() as usize];
-            assert_eq!(args, &instance[..arity]);
-            assert!(members.iter().all(|other| other.scheme == member.scheme));
+        for member in &members {
+            self.used_member(type_index, row.kind, &roots[..arity], member);
         }
         let name = self.scopes.names.text(row.name);
         let params: Vec<String> = printed.by_ref().take(arity).collect();
@@ -1587,6 +1589,58 @@ impl NewSide {
             }
             kind => panic!("no slice of R5a makes the kind {kind}"),
         }
+    }
+
+    /// One use of a member of declaration `type_index`, of kind `kind`, as
+    /// `Checker::instance_label` or `Checker::instance_constructor` gives
+    /// it: a type of the declaration over parameters of its own, which the
+    /// arguments share with it, and with each other, as the member's nodes
+    /// share `params`; and for a polymorphic field, its body with a new
+    /// variable for each bound one.
+    fn used_member(&mut self, type_index: u32, kind: u8, params: &[Ty], member: &MemberRow) {
+        let result = self.c.g.nodes[member.result.0 as usize];
+        assert_eq!(
+            (result.head, result.a),
+            (CONSTR | (params.len() as u32) << 8, type_index)
+        );
+        let base = self.c.g.nodes.len() as u32;
+        let types = &self.decls.types[member.types()];
+        let mut own = params.to_vec();
+        let mut copies = Vec::new();
+        let result = if kind == VARIANT {
+            own.extend_from_slice(types);
+            self.c
+                .instance_constructor(types, member.result, &mut copies)
+        } else {
+            let ty = self.c.g.repr(types[0]);
+            let node = self.c.g.nodes[ty.0 as usize];
+            let poly = node.head & EXTENDED != 0
+                && self.c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
+            if poly {
+                // The body, then the bound variables.
+                own.extend_from_slice(&self.c.g.lists[node.b as usize..][..node.arity() as usize]);
+            } else {
+                own.push(ty);
+            }
+            let (argument, result) = self.c.instance_label(false, ty, member.result, &mut copies);
+            copies.insert(0, argument);
+            result
+        };
+        let node = self.c.g.nodes[result.0 as usize];
+        assert_eq!((node.tag(), node.a), (CONSTR, type_index));
+        let args = &self.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+        let mut instance = args.to_vec();
+        instance.extend(copies);
+        assert!(
+            instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
+            "every node is the instance's own"
+        );
+        let own: Vec<String> = self
+            .print(&own, false)
+            .iter()
+            .map(|text| text.replace('!', "'"))
+            .collect();
+        assert_eq!(self.print(&instance, false), own);
     }
 
     /// The types of a declaration as text, nodes and variables numbered in
@@ -1642,7 +1696,7 @@ impl NewSide {
         }
         if let Some(name) = univar {
             let _ = write!(out, "!{number}");
-            if name != NONE {
+            if scheme && name != NONE {
                 let _ = write!(out, ":{}", self.scopes.names.text(Name(name)));
             }
             return;

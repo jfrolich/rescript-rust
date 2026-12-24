@@ -64,11 +64,11 @@ pub const RECORD_ARRAY: u8 = 32;
 /// [`MemberRow::flags`]: a mutable label. (An optional label declines in
 /// R5a, `Declined::RecordAttribute`: there is no bit for it yet.)
 pub const MEMBER_MUTABLE: u32 = 1;
-/// The scheme holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
+/// A type of the member holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
 /// slice of R5a sets it: rows decline.
 pub const MEMBER_OPEN_ROW: u32 = 2;
-/// The constructor states its result (`cd_res`, a GADT's): the scheme's
-/// last slot is that type and not the declaration's over its parameters,
+/// The constructor states its result (`cd_res`, a GADT's):
+/// [`MemberRow::result`] is that type and not the declaration's over its parameters,
 /// and a variable of its arguments can be an existential. The predefined
 /// `Unknown` only: one of the unit declines, `Declined::GadtConstructor`.
 /// (R5a-5)
@@ -125,8 +125,14 @@ pub const NO_DECL: DeclRow = DeclRow {
 #[repr(C)]
 pub struct MemberRow {
     pub name: Name,
-    /// The row of [`Decls::schemes`] of its declaration.
-    pub scheme: u32,
+    /// The type a use of it belongs to (`lbl_res`, `cstr_res`,
+    /// compiler/ml/datarepr.ml:269, 178): the generic node of the
+    /// declaration's type over its own parameters, one node a declaration,
+    /// written by [`Decls::install`]. With the member's nodes in
+    /// [`Decls::types`], generic too, it is the member's scheme:
+    /// `Checker::instance_label` and `Checker::instance_constructor` copy
+    /// them in one session (CHECKER_REWRITE 10.14, decision 32).
+    pub result: Ty,
     /// The first of its types in [`Decls::types`]; `flags` has their number.
     pub types: u32,
     pub flags: u32,
@@ -275,14 +281,12 @@ pub const PREDEFINED: [Predefined; 18] = [
     predefined("taggedTemplate", false, false, &[CONTRAVARIANT, COVARIANT]),
 ];
 
-/// The lengths of [`Decls::members`], [`Decls::types`] and
-/// [`Decls::schemes`] when the predefined types were made. One a worker.
-/// (R5a-5)
+/// The lengths of [`Decls::members`] and [`Decls::types`] when the
+/// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptMembers {
     pub members: u32,
     pub types: u32,
-    pub schemes: u32,
 }
 
 /// The declarations of the unit being checked: parallel pools, cut back
@@ -310,21 +314,8 @@ pub struct Decls {
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
-    /// The nodes of the types of every member, in order; `Ty(NONE)` for a
-    /// predefined constructor's, which are in its scheme only. (R5a-4)
+    /// The nodes of the types of every member, in order. (R5a-4)
     pub types: Vec<Ty>,
-    /// The scheme of the members of one declaration, all of them together,
-    /// written by [`Decls::install`] (CHECKER_REWRITE 10.14, decision 32):
-    /// the template of the tuple `(parameters.., the types of every member
-    /// in order.., result)`, the result being the declaration's type over
-    /// its own parameters (`lbl_res`, `cstr_res` of compiler/ml/
-    /// datarepr.ml). The root is the template's first node, so slot `i` of
-    /// the tuple is slot `i` of the template (`template::slots`), and the
-    /// type at `t` of [`Decls::types`] is slot `arity + t - the
-    /// declaration's first`. One row a record or a variant; that of one
-    /// without members (`{}`) is never filled, and no member names it.
-    /// (R5a-4)
-    pub schemes: Vec<Template>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
@@ -371,8 +362,10 @@ impl Decls {
     /// with the type index as payload, bound in the current scope (scope 0,
     /// entered by the caller, frozen by the caller afterwards).
     /// [`AnnotState::option`], [`AnnotState::underscore`],
-    /// [`Decls::first`] and [`Decls::prefix`] are written, and the nodes it
-    /// used are cleared: the worker is then as [`Decls::reset`] leaves it.
+    /// [`Decls::first`], [`Decls::prefix`] and [`Decls::kept`] are written;
+    /// the worker is then as [`Decls::reset`] leaves it. The nodes made
+    /// here stay ([`Prefix::nodes`]): all are generic, so a unit copies
+    /// them and writes none.
     /// `c.types.rows` must be empty. O(18): 2 steps a type (`Binders::push`,
     /// `Scopes::bind`), one `NameTable::intern`, the capture of one
     /// manifest, and [`Decls::predefined_members`] of the six variants.
@@ -437,17 +430,14 @@ impl Decls {
         self.kept = KeptMembers {
             members: self.members.len() as u32,
             types: self.types.len() as u32,
-            schemes: self.schemes.len() as u32,
         };
         self.reset_checker(c);
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
-    /// its members and their scheme, as [`Decls::install`] leaves those of
-    /// a declaration of the unit: one reader serves both. The nodes the
-    /// scheme is captured from are forgotten with
-    /// [`Decls::predefine`]'s, so [`Decls::types`] has none. O(1): at most
-    /// 2 constructors and 2 parameters. (R5a-5)
+    /// its members with their nodes, as [`Decls::install`] leaves those of
+    /// a declaration of the unit: one reader serves both. O(1): at most 2
+    /// constructors and 2 parameters. (R5a-5)
     fn predefined_members(
         &mut self,
         c: &mut Checker,
@@ -468,12 +458,11 @@ impl Decls {
         row.member_len = declared.constructors.len() as u32;
         let params: Vec<Ty> = (0..arity).map(|_| generic_variable(&mut c.g)).collect();
         let itself = own_type(&mut c.g, type_index, &params);
-        let mut types = Vec::new();
         for &(name, args) in declared.constructors {
             let mut flags = (args.len() as u32) << MEMBER_ARGS_SHIFT;
-            let first = (self.types.len() + types.len()) as u32;
+            let types = self.types.len() as u32;
             for arg in args {
-                types.push(match *arg {
+                self.types.push(match *arg {
                     Param(at) => params[usize::from(at)],
                     Itself => itself,
                     Existential => {
@@ -484,14 +473,11 @@ impl Decls {
             }
             self.members.push(MemberRow {
                 name: scopes.names.intern(name),
-                scheme: self.schemes.len() as u32 - 1,
-                types: first,
+                result: itself,
+                types,
                 flags,
             });
         }
-        let scheme = capture_members(c, &params, &types, itself);
-        *self.schemes.last_mut().unwrap() = scheme;
-        self.types.resize(self.types.len() + types.len(), Ty(NONE));
     }
 
     /// O(1): the row of a type index ([`Decls::rows`]); [`NO_DECL`] for a
@@ -533,7 +519,6 @@ impl Decls {
             rows,
             members,
             types,
-            schemes,
             params,
             variance,
             stubs,
@@ -551,7 +536,6 @@ impl Decls {
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
         types.truncate(kept.types as usize);
-        schemes.truncate(kept.schemes as usize);
         params.clear();
         variance.clear();
         stubs.clear();
@@ -868,13 +852,11 @@ impl Decls {
     }
 
     /// The members of declaration `type_index`, of kind `kind`, start here:
-    /// its row, the row of its scheme (filled by [`Decls::install`]), and a
-    /// new generation of [`Decls::member_marks`]. O(1). (R5a-4)
+    /// its row, and a new generation of [`Decls::member_marks`]. O(1). (R5a-4)
     fn start_members(&mut self, type_index: u32, kind: u8) {
         let row = &mut self.rows[type_index as usize];
         row.kind = kind;
         row.members = self.members.len() as u32;
-        self.schemes.push(held(Ty(NONE)));
         self.member_generation = match self.member_generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -912,7 +894,7 @@ impl Decls {
         self.member_marks[at] = self.member_generation;
         self.members.push(MemberRow {
             name,
-            scheme: self.schemes.len() as u32 - 1,
+            result: Ty(NONE),
             types,
             flags,
         });
@@ -1119,12 +1101,13 @@ impl Decls {
     /// with the rows they were made from.
     ///
     /// The members of a declaration are generalized after its parameters
-    /// and before its manifest, and captured ONCE, all of them with the
-    /// parameters ([`Decls::schemes`]), so that a node two fields share is
-    /// one node of the scheme and no field pays for the parameters again.
+    /// and before its manifest. Nothing is captured of them: their own nodes
+    /// are their schemes, and what two fields share, or a field and a
+    /// parameter, is one node. They get their [`MemberRow::result`] here.
     ///
-    /// Cost: 2 steps a declaration, 1 a node generalized, 1 a node and 1 a
-    /// slot captured, 1 a parameter, 1 a member's type. (R5a-3, R5a-4)
+    /// Cost: 2 steps a declaration, 1 a node generalized, 1 a parameter,
+    /// 1 a member and 1 a member's type; of a manifest, 1 a node and 1 a
+    /// slot captured. (R5a-3, R5a-4)
     pub fn install(&mut self, c: &mut Checker, st: &mut AnnotState) {
         c.cleanup_abbrev();
         let group = self.group..self.group + self.group_len;
@@ -1167,11 +1150,13 @@ impl Decls {
                 c.types.rows[type_index as usize].flags |= DATATYPE;
             }
             if row.member_len != 0 {
-                let own = &self.params[params.clone()];
-                let result = own_type(&mut c.g, type_index, own);
-                let types = &self.types[self.types_of(row)];
-                let scheme = self.members[row.members as usize].scheme;
-                self.schemes[scheme as usize] = capture_members(c, own, types, result);
+                let result = own_type(&mut c.g, type_index, &self.params[params.clone()]);
+                let members = row.members as usize..(row.members + row.member_len) as usize;
+                for member in &mut self.members[members] {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    member.result = result;
+                }
             }
             if row.manifest.0 != NONE {
                 let slot = c.types.info(type_index).manifest;
@@ -1246,21 +1231,6 @@ fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
         a: type_index,
         b,
     })
-}
-
-/// The scheme of the members of a generalized declaration: one capture of
-/// the tuple of its parameters, its members' types and `result`.
-///
-/// Cost: `Graph::capture`'s, 1 step a node and 1 a slot: a record of n
-/// fields of `int` and p parameters is n + p + 2 nodes and 2 n + 2 p + 2
-/// slots. (R5a-4)
-fn capture_members(c: &mut Checker, params: &[Ty], types: &[Ty], result: Ty) -> Template {
-    let b = c.g.lists.len() as u32;
-    c.g.lists.extend_from_slice(params);
-    c.g.lists.extend_from_slice(types);
-    c.g.lists.push(result);
-    let root = tuple_from(&mut c.g, b);
-    c.g.capture(root)
 }
 
 /// O(1): the arguments of a constructor that is no inline record, which
@@ -1433,14 +1403,22 @@ fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
 /// asks the same of a whole unit). `NotBuilt` is a declaration of more than
 /// 65,535 parameters or a constructor of more arguments than that: an arity
 /// is 16 bits. What an annotation of the declaration has is the walk's to
-/// decline. O(1) plus the members and the aliases around a private
-/// manifest; 1 step a member.
+/// decline. O(1) plus the attributes, the members and the aliases around a
+/// private manifest; 1 step a member.
 fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Declined> {
-    if let Some(attribute) = declaration.ptype_attributes.first() {
-        return Err(match arena.get_string(attribute.0.txt) {
-            "unboxed" => Declined::Unboxed,
-            "tag" => Declined::VariantRuntime,
-            _ => Declined::RecordAttribute,
+    if !declaration.ptype_attributes.is_empty() {
+        let has = |name: &str| {
+            let attributes = &declaration.ptype_attributes;
+            attributes
+                .iter()
+                .any(|attribute| arena.get_string(attribute.0.txt) == name)
+        };
+        return Err(if has("unboxed") {
+            Declined::Unboxed
+        } else if has("tag") {
+            Declined::VariantRuntime
+        } else {
+            Declined::RecordAttribute
         });
     }
     if declaration.ptype_origin == TypeDeclarationOrigin::Inline_record_definition {
@@ -1510,13 +1488,11 @@ fn unbuilt_constructor(
     if constructor.pcd_res.is_some() {
         return Err(Declined::GadtConstructor);
     }
-    if let Some(attribute) = constructor.pcd_attributes.first() {
-        return Err(match arena.get_string(attribute.0.txt) {
-            "unboxed" => Declined::Unboxed,
-            _ => Declined::VariantRuntime,
-        });
+    let mut attributes = constructor.pcd_attributes.iter();
+    if attributes.any(|attribute| arena.get_string(attribute.0.txt) == "unboxed") {
+        return Err(Declined::Unboxed);
     }
-    if constructor.pcd_runtime_tag.is_some() {
+    if constructor.pcd_runtime_tag.is_some() || !constructor.pcd_attributes.is_empty() {
         return Err(Declined::VariantRuntime);
     }
     match &constructor.pcd_args {

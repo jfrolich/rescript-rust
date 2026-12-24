@@ -11231,8 +11231,8 @@ Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
 | Row | Bytes | One per | Layout |
 |---|---:|---|---|
 | `DeclRow` | 32 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`, `variance: u32` (first of `arity` bytes in `Decls::variance`) |
-| `MemberRow` | 16 | constructor, label | `name: Name`, `scheme: u32` (a row of `Decls::schemes`), `types: u32` (the first of its types in `Decls::types`), `flags: u32` (as `decl.rs` has it: `MEMBER_MUTABLE` bit 0, `MEMBER_OPEN_ROW` bit 1, `MEMBER_RESULT` bit 2 (a stated result, the predefined `Unknown` only), the number of types from bit 8, `MEMBER_ARGS_SHIFT`, which is 1 for a label and the arity of a constructor; no optional bit: an optional field declines in R5a). Its position is its index less `DeclRow::members` (10.14, decision 33) |
-| `Template` | 16 | scheme of the members of a declaration, of a manifest | the kernel's; the members' is ONE template of the tuple `(parameters.., the types of every member.., result)` (10.14, decision 32), a manifest's of `(parameters.., body)` (the form `expand::Manifest` already reads) |
+| `MemberRow` | 16 | constructor, label | `name: Name`, `result: Ty` (the type a use of it belongs to, one generic node a declaration), `types: u32` (the first of its types in `Decls::types`), `flags: u32` (as `decl.rs` has it: `MEMBER_MUTABLE` bit 0, `MEMBER_OPEN_ROW` bit 1, `MEMBER_RESULT` bit 2 (a stated result, the predefined `Unknown` only), the number of types from bit 8, `MEMBER_ARGS_SHIFT`, which is 1 for a label and the arity of a constructor; no optional bit: an optional field declines in R5a). Its position is its index less `DeclRow::members` (10.14, decision 33) |
+| `Template` | 16 | scheme of a manifest | the kernel's; of `(parameters.., body)` (the form `expand::Manifest` already reads) |
 | `CoreTypeRow` | 8 | type annotation node | `ty: Ty`, `resolved: u32` (the `Resolved` of a constructor's path; none for every other node) |
 | `UsedVar` | 12 | type variable an item names | `name: Name`, `ty: Ty`, `loc: u32` |
 | `DeclWarning` | 20 | warning 30 raised | `at` (its place among `Scopes::warnings`), `loc`, `name`, `first`, `second` (the two declarations; bit 31 a label) |
@@ -11345,14 +11345,14 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
 
    | Written by R5a's code | Emptied by | Cost |
    |---|---|---|
-   | nodes, list slots, arrow parameters of `c.g` | `Graph::clear_instances`, in `Decls::reset` | O(1) |
+   | nodes, list slots, arrow parameters of `c.g` | `Graph::reset`, to the lengths `predefine` left, in `Decls::reset` | O(1) |
    | templates of `c.g` (from R5a-3: `install`) | truncated to the lengths `predefine` left, in `Decls::reset` | O(1) |
    | rows of `c.types` and its pools | truncated to `Decls::first` and to the lengths `predefine` left, in `Decls::reset` | O(1) a pool |
    | the memos and scratch tables of `Checker` an expansion or a unification wrote | the kernel's per-unit reset; R5a-3's design turn names it (no expansion runs before R5a-3) | the kernel's |
    | binders, `USED` bits, rows of `Scopes::warnings`, read logs | `Scopes::reset`, in `Decls::reset` | O(bindings above the frozen prefix + reads of the unit) |
    | names of `NameTable` | nobody: a `Name` is the worker's, kept across units by R4's design; a name only a declined unit used costs its bytes once | 0 |
    | `AnnotState`: `rows`, `frames`, `values`, `params`, `params_of`, `StrNames`, `TypeVars` | cleared in `Decls::reset` (`StrNames::reset`, `TypeVars::reset`) | O(1) a pool, O(variables of the last item) |
-   | `Decls`: rows, members, schemes, parameters, variance, stubs, `DeclWarning`s | truncated in `Decls::reset` | O(1) a pool |
+   | `Decls`: rows, members and their types, parameters, variance, stubs, `DeclWarning`s | truncated in `Decls::reset` | O(1) a pool |
    | the graph's level, `Checker::unexplained_failure`, the memos, the pair sets, the use rows of a recursive group | as built: `Checker::reset` and `Scopes::reset`, both in `Decls::reset` (10.13, decision 25) | O(1) a pool |
 2. **One declaration feature, one `Declined` variant**, found by a
    pre-scan of the parse tree (`decl::scan_unit`, R5a-10) before the
@@ -11898,13 +11898,16 @@ replaced before R5c.
 | translate a member | 2 plus its annotation's nodes | nothing |
 | duplicates inside a declaration, and warning 30 across a group | 1 a member, and 2 a member (dense tables by `Name`; the second step empties the table) | nothing |
 | `cyclic_abbrev` | 1 a link of the chain of expansions from the manifest's head | nothing |
-| `install` | 1 a node generalized, 1 a member's type, 1 a node and 1 a slot captured, once a declaration | nothing |
+| `install` | 1 a node generalized, 1 a member, 1 a member's type; of a manifest, 1 a node and 1 a slot captured | nothing |
+| use a member (`Checker::instance_label`, `Checker::instance_constructor`) | the nodes of its types and of the declaration's parameters | nothing |
 | each check of 10.3, steps 10 to 15 | 1 a node visited; the fixpoint 1 a node a round | nothing |
 | publish | R5a-9 | nothing |
 
-At 10,000 members: at most 6 steps a member for a variant, a record and
-a group, as the task text has it (enter or member row 2 to 3,
-translation 1 a node, duplicates 1, install 1 to 2). No hashing where an
+Measured at 1,000 and 10,000 fields, the same a field: 12 steps for a
+field of type `int` (4 of them its annotation, 1 `unbuilt`), 18 with a
+parameter for each field, 35 for `mutable f: 'a. ('a, 'p) => 'a`; 20 for a
+group of records of one field. (The design said at most 6; it left out
+the annotation, `unbuilt` and the table that is emptied.) No hashing where an
 index exists: the one hash is `NameTable::intern` per distinct string
 (decision 9), and `ParseArena::nary_arrow_args_slice`, a hash map of the
 parse arena keyed by the first parameter's node, read once per arrow
@@ -13150,25 +13153,35 @@ declaration of more than 65,535 parameters declines (`NotBuilt`:
 The numbers follow 10.13's. "OCaml" is the released OCaml-built
 compiler, each program a file of its own.
 
-32. **One scheme a declaration, not one a member.** `Decls::install`
-    captures the tuple (parameters.., the type of every member in
-    order.., result) once, after every node of it is generalized. A node
-    that two fields share, or a field and a parameter, is one node of
-    the scheme. For n fields of `int` and p parameters the capture is
-    n + p + 2 nodes and 2n + 2p + 2 slots. One capture a field, as 10.1
-    had it, would hold the parameters n times: n * (p + 1) slots before
-    the field's own. No n * p capture is made.
-    What it asks of the reader: to instantiate one label is to
-    instantiate the tuple. R5b, which reads labels, decides whether an
-    access takes the slots of one member only; every slot's place is
-    known without a search (`Decls::schemes`).
+32. **The declaration's own nodes are the schemes of its members.**
+    Nothing is captured. After `install` generalized them, the
+    parameters (`Decls::params`), the members' types (`Decls::types`) and
+    one node for the declaration's type over its parameters
+    (`MemberRow::result`, made once and shared by the members) are generic
+    nodes that stay in the unit's graph. What two fields share, or a field
+    and a parameter, is one node. A use of a label is
+    `Checker::instance_label(fixed, type, result, vars)`, which copies the
+    two in one session, as OCaml does (ctype.ml:1097-1105).
+    *Cost.* A record of n fields and p parameters adds one node and p + 1
+    slots. A use costs its field and the parameters: for
+    `type t<'p> = {f0: 'p, ..}` 3 steps a label, and 12 for a field `'a.
+    ('a, 'p) => 'a`, at 1,000 labels and at 10,000
+    (`a_use_of_each_label_is_linear`). The first version captured one
+    template of the whole declaration; a use then copied all of it, 1,007
+    steps a label at 1,000 labels.
+    *The frozen form.* Another unit cannot read this graph. The slice that
+    publishes a unit (R5a-9) makes the members' templates for the segment,
+    and with them decides what a use from another unit copies: it must
+    not be the whole declaration.
 33. **A member's position is not stored.** It is its index less
     `DeclRow::members`, and is all OCaml keeps of it (`lbl_pos`,
     datarepr.ml:273). The four bytes hold the first of the member's
     types.
 34. **The order inside a record is OCaml's.** The names first
     (`Record_runtime.check_duplicated_labels`, typedecl.ml:173-176), then
-    the types: `{x: int, y: missing, x: int}` is refused for `x`.
+    the types: `{x: int, y: missing, x: int}` is refused for `x`. An
+    error has no text here, so what shows the order is a type that
+    declines: `{x: {"o": int}, x: int}` is refused, not declined.
     `Duplicate_label` has two raise sites. The first is at the second
     label's name; the other (683), at the declaration, follows the
     expansion of spreads and cannot be reached without one, because the
@@ -13194,9 +13207,11 @@ compiler, each program a file of its own.
     in a record `InlineRecord`; `@unboxed` `Unboxed`; a manifest beside
     the definition `Reexport`. An alias of a variable of a binder
     declines as `PolyType` (10.12, decision 16), and is the only reason
-    the generated records decline.
+    the generated records decline. Every attribute of a declaration is
+    read: `@foo @unboxed` is `Unboxed`.
 
-**Evidence.** Generated units against today's checker, no difference:
+**Evidence.** Generated units against today's checker, no difference; the
+tests assert these numbers:
 
 | Class | Seeds | Judged | Accepted by both | Refused by both | Refused later | Declined |
 |---|---:|---:|---:|---:|---:|---:|
@@ -13211,16 +13226,19 @@ OCaml, asked once about 2,500 other units of each of the last two:
 | `generate_records` | 1,308 | 1,127 | 181 | 802 | 197 | 193 |
 | `generate_mutual` | 875 | 775 | 100 | 1,099 | 287 | 239 |
 
-It accepts none that the new checker refuses. The units not compared in
-print have a parameter that is not a variable, which OCaml prints as a
+It accepts none that the new checker refuses. Asked again of an OCaml built
+from the current `compiler/`, it gave the same answer for each of the 5,000
+units, the fixed programs and the reports of warning 30. The units not
+compared in print have a parameter that is not a variable, which OCaml prints as a
 constraint; today's checker judges those.
 
 **Today's checker refuses three programs of `r5a4_tests::PROGRAMS` that
 OCaml accepts**, for the cause of 10.13, decision 23 (it unifies no stub);
 the smallest is `type rec a = {x: (int as 'x, b as 'x)} and b = int`.
 
-**Owed.** Binding labels in scope, their unused warnings and the
-instance of one label: R5b. Optional fields, `@as`, spreads, inline and
+**Owed.** Binding labels in scope, their unused warnings and the call of
+`instance_label` at a use: R5b. The members' templates for other units:
+R5a-9 (decision 32). Optional fields, `@as`, spreads, inline and
 unboxed records: R6e. Records with a manifest: R6f.
 
 ### 10.15 R5a-5 as built
@@ -13228,7 +13246,10 @@ unboxed records: R6e. Records with a manifest: R6f.
 The numbers follow 10.14's. Constructors go through what 10.14 built for
 labels: `Decls::start_members` and `Decls::member` (rows and the duplicate
 mark), `Decls::duplicates` (warning 30, a table of its own for
-constructors) and `capture_members` (one scheme a declaration).
+constructors) and the type of the declaration each member's row names
+(`MemberRow::result`, decision 32). A use of a constructor is
+`Checker::instance_constructor(arguments, result, copies)`: the result and
+every argument in one copy session, as OCaml does (ctype.ml:980-981).
 
 38. **The order inside a variant is OCaml's.** Every name first
     (typedecl.ml:484-490): `Duplicate_constructor` is raised before any
@@ -13249,15 +13270,17 @@ constructors) and `capture_members` (one scheme a declaration).
     without `@as` the literals are the names, which differ.
 40. **The predefined variants have members.** `Predefined::constructors`
     declares those of `bool`, `unit`, `list`, `option`, `result` and
-    `unknown`; `Decls::predefine` makes their rows and schemes in the
+    `unknown`; `Decls::predefine` makes their rows and nodes in the
     pools a declaration's are in, so one reader serves both, and
-    `Decls::reset` cuts the pools back to them (`Decls::kept`).
-    `Decls::row_of` answers a row of kind `VARIANT` for them; its nodes
-    are gone, its scheme is not. `Unknown` states its result
+    `Decls::reset` cuts the pools back to them (`Decls::kept`, and
+    `Prefix::nodes` and `Prefix::lists` for the graph). The nodes are all
+    generic: a unit copies them and writes none, and the reset test
+    compares them after each unit. `Decls::row_of` answers a row of kind
+    `VARIANT` for them. `Unknown` states its result
     (predef.ml:345-365), so its argument is no parameter:
     `MEMBER_RESULT` marks it. It is the only GADT constructor before R6c.
     `predefined_constructors_agree_with_todays_checker` compares all of
-    them through an instance of each scheme.
+    them through a use of each.
 41. **The `shape` line needs nothing.** 10.6 took a declaration's shape
     to be read from its manifest's type. It is not: `declaration_shape`
     looks at the declaration's own `@notUndefined`, `@instanceOf` or
@@ -13270,7 +13293,14 @@ constructors) and `capture_members` (one scheme a declaration).
     `VariantSpread`; an inline record `InlineRecord`. `NotBuilt` is left
     for more than 65,535 parameters or arguments of one constructor.
 
-**Evidence.** Generated units against today's checker, no difference:
+**Cost.** The same a constructor at 1,000 and at 10,000: 5 steps for a
+constant, 12 for one with an argument `int`, 17 with a parameter for
+each, 7 an argument of one constructor. A use costs the constructor's own
+types and the variant's parameters: for `type t<'p> = ..`, 2 steps for a
+constant and 4 for `C('p, int)` (`a_use_of_each_constructor_is_linear`).
+
+**Evidence.** Generated units against today's checker, no difference; the
+tests assert these numbers:
 
 | Class | Seeds | Judged | Accepted by both | Refused by both | Refused later | Declined |
 |---|---:|---:|---:|---:|---:|---:|
@@ -13291,15 +13321,16 @@ OCaml, asked once about 2,500 other units of each of the last two:
 | `generate_variants` | 1,287 | 1,098 | 189 | 979 | 191 | 43 |
 | `generate_mutual_variants` | 799 | 726 | 73 | 1,367 | 291 | 43 |
 
-It accepts none that the new checker refuses. What is not compared in
-print is as in 10.14.
+It accepts none that the new checker refuses, and an OCaml built from the
+current `compiler/` gave the same answers (10.14). What is not compared
+in print is as in 10.14.
 
 **Today's checker refuses three programs of `r5a5_tests::PROGRAMS` that
 OCaml accepts**, for the cause of 10.13, decision 23; the smallest is
 `type rec v = A((int as 'x, b as 'x)) and b = int`.
 
-**Owed.** Binding constructors in scope, their unused warnings, the
-instance of one constructor and the attribute OCaml adds to a variant
+**Owed.** Binding constructors in scope, their unused warnings, the call
+of `instance_constructor` at a use and the attribute OCaml adds to a variant
 shaped like `option` (datarepr.ml:194-215): R5b. GADT constructors: R6c.
 Runtime attributes, spreads and inline records: R6e. The checks of a
 generalized group: R5a-6 to R5a-8.

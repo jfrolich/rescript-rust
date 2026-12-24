@@ -10,11 +10,12 @@ use super::decl::{
     VARIANT,
 };
 use super::decl_oracle::*;
+use super::expand::DATATYPE;
 use super::graph::{CONSTR, VAR};
 use super::r5a3_tests::{linear, run};
 use super::r5a4_tests::{
     Ocaml::{self, Accepts, Refuses, RefusesLater},
-    answers, list, reports_are_ocamls,
+    answers, list, reports_are_ocamls, uses_are_linear,
 };
 use crate::types::TypeDesc;
 use crate::types::decl::{ConstructorArguments, TypeKind};
@@ -31,9 +32,19 @@ use crate::types::decl::{ConstructorArguments, TypeKind};
 fn generated_variants_agree_with_todays_checker() {
     let tally = run(0..800, &generate_variants, Refusals::OfAnySlice);
     println!("variants: {tally:?} judged {}", tally.judged());
-    assert_eq!(tally.not_built, 0);
-    assert!(tally.declined <= 40, "{tally:?}");
-    assert!(tally.accepted >= 380 && tally.refused >= 200, "{tally:?}");
+    // The seeds are fixed, as in `r5a4_tests`.
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 422,
+            refused: 298,
+            refused_later: 60,
+            not_built: 0,
+            declined: 20,
+            mutual: 23,
+            mutual_accepted: 6,
+        }
+    );
     let mut side = NewSide::new();
     for seed in 0..800 {
         let text = source(&generate_variants(seed));
@@ -48,10 +59,20 @@ fn generated_variants_agree_with_todays_checker() {
 fn an_abbreviation_and_a_variant_that_name_each_other() {
     let tally = run(0..500, &generate_mutual_variants, Refusals::OfAnySlice);
     println!("mutual variants: {tally:?} judged {}", tally.judged());
-    assert_eq!(tally.not_built, 0);
     assert_eq!(tally.mutual, tally.judged());
-    assert!(tally.mutual >= 400, "{tally:?}");
-    assert!(tally.mutual_accepted >= 120, "{tally:?}");
+    // The seeds are fixed, as in `r5a4_tests`.
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 160,
+            refused: 270,
+            refused_later: 59,
+            not_built: 0,
+            declined: 11,
+            mutual: 489,
+            mutual_accepted: 160,
+        }
+    );
 }
 
 /// Of the first 800 units of `generate_variants`, how many have a
@@ -280,6 +301,8 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @tag(\"b\") B(int)", VariantRuntime),
         ("A | @deprecated B", VariantRuntime),
         ("A | @unboxed B(int)", Unboxed),
+        ("A | @foo @unboxed B(int)", Unboxed),
+        ("A | @foo B(int)", VariantRuntime),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
         ("private A | B", PrivateType),
@@ -302,13 +325,39 @@ fn what_is_not_built_declines_under_its_name() {
     }
 }
 
+/// Every name is read before any argument (compiler/ml/typedecl.ml:484-490):
+/// a constructor met twice is refused where the first argument declines.
+#[test]
+fn a_constructor_met_twice_is_refused_before_any_argument_is_read() {
+    let mut side = NewSide::new();
+    assert_eq!(
+        side.judge("type t = A({\"o\": int}) | A"),
+        Verdict::Rejected
+    );
+    assert_eq!(
+        side.judge("type t = A({\"o\": int}) | B"),
+        Verdict::Declined(Declined::ObjectType)
+    );
+}
+
+/// `install` marks a variant as a type with a definition.
+#[test]
+fn an_installed_variant_is_a_datatype() {
+    let mut side = NewSide::new();
+    side.check("type rec v = A and w<'a> = B('a, a) and a and b = array<v>")
+        .unwrap();
+    let first = side.decls.group;
+    let marked = [0, 1, 2, 3].map(|at| side.c.types.info(first + at).flags & DATATYPE != 0);
+    assert_eq!(marked, [true, true, false, false]);
+}
+
 /// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
 /// declaration and of a constructor.
 #[test]
 fn an_arity_of_more_than_sixteen_bits_is_not_built() {
     let constructor = |n: usize| format!("type t = A({})\n", list(n, ", ", |_| "int".to_string()));
     let mut side = NewSide::new();
-    assert!(side.check(&constructor(65_535)).is_ok());
+    side.check_only(&constructor(65_535));
     side.decls
         .reset(&mut side.c, &mut side.scopes, &mut side.st);
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
@@ -437,43 +486,36 @@ fn todays_constructors() -> Vec<Vec<Constructor>> {
         .collect()
 }
 
-/// The same read from a worker's rows and an instance of each scheme.
+/// The same read from a worker's rows and a use of each constructor.
 fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
     let mut out = Vec::new();
     for index in 0..PREDEFINED.len() as u32 {
         let row = side.decls.row_of(index);
         let members = row.members as usize..(row.members + row.member_len) as usize;
-        let Some(&first) = side
-            .decls
-            .members
-            .get(members.start)
-            .filter(|_| row.kind == VARIANT)
-        else {
+        if row.kind != VARIANT {
             assert_eq!(row, super::decl::NO_DECL);
             out.push(Vec::new());
             continue;
-        };
+        }
         assert_eq!(
             side.scopes.names.text(row.name),
             PREDEFINED[index as usize].name
         );
-        let root = side.c.g.instance(side.decls.schemes[first.scheme as usize]);
-        let root = side.c.g.nodes[root.0 as usize];
-        let slots = side.c.g.lists[root.b as usize..][..root.arity() as usize].to_vec();
-        let (params, result) = (&slots[..usize::from(row.arity)], slots[slots.len() - 1]);
-        let is_itself = |ty: super::graph::Ty| {
-            let node = side.c.g.nodes[ty.0 as usize];
-            let args = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
-            (node.tag(), node.a) == (CONSTR, index) && args == params
-        };
-        assert!(is_itself(result));
-        let members = side.decls.members[members].iter().map(|member| {
-            assert_eq!(member.scheme, first.scheme);
-            let args = member.types().map(|at| {
-                let ty = slots[params.len() + at - first.types as usize];
+        let members = members.map(|at| {
+            let member = side.decls.members[at];
+            let mut copies = Vec::new();
+            let types = &side.decls.types[member.types()];
+            let result = side
+                .c
+                .instance_constructor(types, member.result, &mut copies);
+            let node = side.c.g.nodes[result.0 as usize];
+            assert_eq!((node.tag(), node.a), (CONSTR, index));
+            assert_eq!(node.arity(), u32::from(row.arity));
+            let params = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+            let args = copies.iter().map(|&ty| {
                 if let Some(at) = params.iter().position(|&param| param == ty) {
                     Param(at as u8)
-                } else if is_itself(ty) {
+                } else if ty == result {
                     Itself
                 } else {
                     assert_eq!(side.c.g.nodes[ty.0 as usize].tag(), VAR);
@@ -541,6 +583,18 @@ fn variants_are_linear() {
         true,
         30,
     );
+}
+
+/// A use of a constructor costs its arguments and the variant's parameters,
+/// whatever the number of constructors.
+#[test]
+fn a_use_of_each_constructor_is_linear() {
+    let variant = |n: usize, args: &str| {
+        let constructors = list(n, " | ", |at| format!("C{at}{args}"));
+        format!("type t<'p> = {constructors}\n")
+    };
+    uses_are_linear("a use of each constant", |n| variant(n, ""), 5);
+    uses_are_linear("a use of each constructor", |n| variant(n, "('p, int)"), 10);
 }
 
 /// A group of n variants with one constructor of one name, and of n names.

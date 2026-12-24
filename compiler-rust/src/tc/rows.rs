@@ -4944,6 +4944,27 @@ impl Checker {
         (argument, result)
     }
 
+    /// `instance_constructor cstr` without `in_pattern`
+    /// (compiler/ml/ctype.ml:951-985): the instance of a constructor's
+    /// result, returned, and those of its arguments, pushed on `copies` in
+    /// order, all made in ONE copy session, the result first (980-981).
+    /// An argument is no polymorphic type: the grammar has no binder there.
+    ///
+    /// Cost: one copy of the constructor's own types, whatever the number
+    /// of constructors of its variant. No allocation beyond the pools.
+    /// (R5a-5)
+    pub fn instance_constructor(&mut self, arguments: &[Ty], result: Ty, copies: &mut Vec<Ty>) -> Ty {
+        let first = self.g.nodes.len();
+        self.g.copy_begin();
+        let result = self.g.copy_ref(result);
+        for &argument in arguments {
+            copies.push(self.g.copy_ref(argument));
+        }
+        self.g.copy_drain();
+        self.poly_pass(first);
+        result
+    }
+
     /// Start a call: [`PolyCopy::slots`] grown to the graph (new rows
     /// have no stamp and no copy), a new [`PolyCopy::call`], the pools
     /// and the depth emptied. When the call counter would overflow the

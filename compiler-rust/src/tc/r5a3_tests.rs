@@ -65,17 +65,26 @@ fn generated_abbreviations_agree_with_todays_checker() {
 /// The uniform seeds, most of which have a record or a variant: every one
 /// is judged, and none differs (CHECKER_REWRITE 10.7: `not_built` is 0, and
 /// at least 110 units have an abbreviation and a record or a variant that
-/// name each other, 75 of them accepted by both).
+/// name each other, 75 of them accepted by both). The tally is pinned, so
+/// that a body which declines more, or accepts what it should refuse, fails
+/// here.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let tally = run(0..2000, &generate, Refusals::OfAnySlice);
     println!("uniform: {tally:?} judged {}", tally.judged());
-    assert_eq!((tally.not_built, tally.declined), (0, 0));
-    assert_eq!(tally.judged(), 2000);
-    assert!(tally.accepted >= 1000 && tally.refused >= 100, "{tally:?}");
-    assert!(
-        tally.mutual >= 110 && tally.mutual_accepted >= 75,
-        "{tally:?}"
+    // The seeds are fixed: a fault accepted for a later slice's moves a
+    // unit from `refused` to `refused_later`.
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 1642,
+            refused: 150,
+            refused_later: 208,
+            not_built: 0,
+            declined: 0,
+            mutual: 129,
+            mutual_accepted: 87,
+        }
     );
 }
 
@@ -891,10 +900,27 @@ const USAGE: [(&str, &[&str]); 12] = [
     ("type rec a = (b, b) and b\ntype _u = a\ntype _v = a", &[]),
 ];
 
+/// The cycles of [`USAGE`] made of abbreviations only. OCaml refuses them in
+/// a step that is not built (`check_well_founded`, R5a-6), so its answer is
+/// that of the records of [`USAGE`]; the new checker reads these.
+const USAGE_OF_CYCLES: [(&str, &[&str]); 3] = [
+    ("type rec a = array<a>", &["a"]),
+    ("type rec a = array<b> and b = array<a>", &["a", "b"]),
+    (
+        "type rec a = array<c> and b = array<a> and c = array<b>\ntype _u = b",
+        &[],
+    ),
+];
+
 #[test]
 fn unused_types_are_reported_as_ocaml_does() {
     let mut side = NewSide::new();
-    for (text, expected) in USAGE {
+    let judged = USAGE
+        .into_iter()
+        .map(|(text, expected)| (text, expected, true));
+    let cycles = USAGE_OF_CYCLES.into_iter();
+    let cycles = cycles.map(|(text, expected)| (text, expected, false));
+    for (text, expected, both) in judged.chain(cycles) {
         side.check(text).expect(text);
         side.scopes.finish();
         let reported: Vec<&str> = side
@@ -911,6 +937,9 @@ fn unused_types_are_reported_as_ocaml_does() {
         assert_eq!(reported, expected, "{text}");
         side.decls
             .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        if !both {
+            continue;
+        }
         // Today's checker, in a module whose types nothing exports.
         let source = format!(
             "module M: {{\n  let x: int\n}} = {{\n{}\nlet x = 1\n}}\n",
@@ -991,13 +1020,13 @@ fn state(side: &NewSide) -> Vec<String> {
                 .collect::<Vec<_>>()
         ),
         format!("{:?} {:?}", side.decls.params, side.decls.prefix),
-        format!("{:?} {:?}", side.decls.types, side.decls.schemes),
+        format!("{:?}", side.decls.types),
         side.decls
             .members
             .iter()
             .map(|row| {
                 let name = side.scopes.names.text(row.name);
-                format!("{name} {} {} {}", row.scheme, row.types, row.flags)
+                format!("{name} {:?} {} {}", row.result, row.types, row.flags)
             })
             .collect(),
         side.decls
@@ -1623,7 +1652,7 @@ fn uses_of_a_group_are_linear() {
 /// The structs a walk hands down or a pool holds a row of.
 #[test]
 fn sizes() {
-    assert_eq!(std::mem::size_of::<super::unify::Prefix>(), 52);
+    assert_eq!(std::mem::size_of::<super::unify::Prefix>(), 60);
     assert_eq!(std::mem::size_of::<super::scope::GroupUse>(), 8);
     assert_eq!(std::mem::size_of::<super::expand::Manifest>(), 24);
     assert_eq!(std::mem::size_of::<super::expand::TypeInfo>(), 16);
