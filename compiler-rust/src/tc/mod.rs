@@ -1,4 +1,4 @@
-//! The new checker (CHECKER_REWRITE.md). [`unit::Worker::check_unit`] checks a
+//! The new checker (CHECKER_REWRITE.md). `unit::Worker::check_unit` checks a
 //! unit or says why today's checker takes it.
 
 #[cfg(test)]
