@@ -2385,30 +2385,6 @@ pub fn type_constant(ctx: &TypeContext, env: &Env, cst: &Constant) -> TypeExprRe
     }
 }
 
-/// Parse an integer literal string, handling underscores and 0x/0o/0b prefixes.
-/// Returns the value as i64, or None if it can't be parsed.
-fn parse_int_literal(s: &str) -> Option<i64> {
-    let stripped: String = s.chars().filter(|c| *c != '_').collect();
-    let (negative, digits) = match stripped.strip_prefix('-') {
-        Some(digits) => (true, digits),
-        None => (false, &stripped[..]),
-    };
-    let abs_val = if digits.starts_with("0x") || digits.starts_with("0X") {
-        i64::from_str_radix(&digits[2..], 16).ok()?
-    } else if digits.starts_with("0o") || digits.starts_with("0O") {
-        i64::from_str_radix(&digits[2..], 8).ok()?
-    } else if digits.starts_with("0b") || digits.starts_with("0B") {
-        i64::from_str_radix(&digits[2..], 2).ok()?
-    } else {
-        digits.parse::<i64>().ok()?
-    };
-    if negative {
-        Some(-abs_val)
-    } else {
-        Some(abs_val)
-    }
-}
-
 /// Parse a bigint literal string following OCaml Bigint_utils.parse_bigint:
 /// - keep sign separately as a bool (true for positive, false for negative)
 /// - remove `_` separators
@@ -2486,19 +2462,6 @@ pub(crate) fn parse_bigint_literal_into(s: &str, out: &mut String) -> bool {
     positive
 }
 
-/// Wrap an i64 value to simulate OCaml's native int (63-bit on 64-bit systems).
-/// OCaml's int wraps around at 2^62, so values outside [-2^62, 2^62-1] are wrapped.
-/// This matches OCaml's int_of_string behavior for large integer literals.
-fn wrap_to_ocaml_int(n: i64) -> i64 {
-    // OCaml's native int on 64-bit is 63 bits: range is [-2^62, 2^62-1]
-    // The wrapping is equivalent to: ((n + 2^62) mod 2^63) - 2^62
-    let half = 1i64 << 62; // 2^62 = 4611686018427387904
-    let modulus = 1i128 << 63; // 2^63 as i128 to avoid overflow
-    let shifted = (n as i128) + (half as i128);
-    let wrapped = shifted.rem_euclid(modulus);
-    (wrapped - half as i128) as i64
-}
-
 /// OCaml `Ext_string.is_valid_hash_number`.
 fn is_valid_hash_number(value: &str) -> bool {
     match value.as_bytes() {
@@ -2526,45 +2489,15 @@ pub(crate) fn int32_literal_fits_ocaml(s: &str) -> bool {
 /// OCaml `Int32.of_string_opt`: a decimal literal in the int32 range, or a
 /// hexadecimal, octal or binary one up to `0xFFFF_FFFF`, which wraps.
 pub(crate) fn int32_of_string_ocaml(s: &str) -> Option<i32> {
-    let stripped: String = s.chars().filter(|c| *c != '_').collect();
-    let digits = stripped.as_str();
-    let (negative, digits) = if let Some(rest) = digits.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = digits.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, digits)
-    };
-    let (base, digits) = if let Some(rest) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0o")
-        .or_else(|| digits.strip_prefix("0O"))
-    {
-        (8, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0b")
-        .or_else(|| digits.strip_prefix("0B"))
-    {
-        (2, rest)
-    } else {
-        (10, digits)
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let value = u128::from_str_radix(digits, base).ok()?;
+    let (negative, base, value) = crate::types::decl::read_ocaml_int(s)?;
     let max = if base == 10 {
         if negative {
-            2_147_483_648u128
+            2_147_483_648
         } else {
-            2_147_483_647u128
+            2_147_483_647
         }
     } else {
-        u32::MAX as u128
+        u64::from(u32::MAX)
     };
     if value > max {
         return None;
@@ -2586,15 +2519,11 @@ pub fn convert_constant(
     match cst {
         ParsedConstant::Integer(_, None | Some('l')) => {
             let digits = cst.integer_digits().expect("machine integer");
-            // Parse integer literal, handling underscores and 0x/0o/0b prefixes.
-            // OCaml's native int is 63-bit on 64-bit systems. We parse as i64
-            // and simulate 63-bit wrapping to match OCaml's int_of_string
-            // behavior. After that host-dependent parsing, pattern grouping and
-            // intervals must see Lambda's int32 value (`Int32.to_int
-            // (Int32.of_int value)`), so -0xFFFF_FFFF and 1 are the same key.
-            // This does not change overflow diagnostics.
-            match parse_int_literal(arena.get_string(digits)) {
-                Some(n) => Ok(Constant::Int(i64::from(wrap_to_ocaml_int(n) as i32))),
+            // Pattern grouping and intervals must see Lambda's int32 value
+            // (`Int32.to_int (Int32.of_int value)`), so -0xFFFF_FFFF and 1 are
+            // the same key.
+            match crate::types::decl::parse_ocaml_int_constant(arena.get_string(digits)) {
+                Some(n) => Ok(Constant::Int(i64::from(n as i32))),
                 None => Err(TypeCoreError::LiteralOverflow {
                     loc,
                     ty: "int".to_string(),
