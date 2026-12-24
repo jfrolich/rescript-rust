@@ -470,10 +470,10 @@ impl<'r> JsPrinter<'r> {
 
     /// The name of a fresh identifier (`Ext_ident.create`), whose stamp no
     /// other identifier has.
-    fn fresh_scoped_name(&mut self, base: String) -> Name {
+    fn fresh_scoped_name(&mut self, base: Name) -> Name {
         let stamp = self.next_fresh_stamp;
         self.next_fresh_stamp -= 1;
-        self.add_ident(Name::new(&base), stamp)
+        self.add_ident(base, stamp)
     }
 
     /// Reserve raw JavaScript names so renamed locals cannot capture them.
@@ -679,10 +679,7 @@ impl<'r> JsPrinter<'r> {
                 // cardinal-based counter).
                 let id_name = self.ident_name(&id);
                 let finish_binding = for_range_finish_needs_binding(a, end).then(|| {
-                    self.fresh_scoped_name(format!(
-                        "{}_finish",
-                        convert_ident_atom(id.name_atom())
-                    ))
+                    self.fresh_scoped_name(finish_name(id.name_atom().as_str(), &mut String::new()))
                 });
 
                 self.write("for ");
@@ -3408,6 +3405,18 @@ pub(crate) fn convert_ident_cow(name: &str) -> Cow<'_, str> {
     } else {
         mangle_ident_name(name)
     }
+}
+
+/// The name, before its suffix, of the variable that holds the bound of the
+/// range loop over `name`: `_finish` goes behind the name as written, which is
+/// converted after that (js_dump.ml:1361), so the loop over `default` has
+/// `default_finish` beside `$$default`. `spelling` is scratch.
+/// Cost: O(name bytes) and one interning.
+pub(crate) fn finish_name(name: &str, spelling: &mut String) -> Name {
+    spelling.clear();
+    spelling.push_str(name);
+    spelling.push_str("_finish");
+    Name::new(&convert_ident_cow(spelling))
 }
 
 /// Write identifier conversion into retained storage. O(spelling bytes).
