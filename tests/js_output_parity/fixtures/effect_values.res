@@ -9,14 +9,6 @@ type r = {a: int, b: int}
 type copied = {x: int, y: int, z?: int}
 @val external base: copied = "base"
 
-module Parentheses = {
-  let record = n => {
-    let p = {a: f(n), b: 1}
-    ignore(p)
-    1
-  }
-}
-
 module PureOperands = {
   let after = (n, w) => {
     let l = (f(0), n + n)
@@ -201,6 +193,47 @@ include (
     let used: int => int
   }
 )
+
+// What stays: a function that is reached only through an alias, a recursive
+// group or an assignment, or by a binding whose value has an effect.
+include (
+  {
+    let aliased = n => f(n) + f(n + 1)
+    let alias = aliased
+    let rec even = n => n == 0 ? g(1) : odd(n - 1)
+    and odd = n => n == 0 ? helper(n) : even(n - 1)
+    and helper = n => g(f(n))
+    let assigned = n => f(n) * f(n + 2)
+    let cell = ref(n => n + 1)
+    if c {
+      cell := assigned
+    }
+    let forEffect = n => f(n) - f(n + 3)
+    let unusedResult = g(forEffect)
+    let shown = [alias, cell.contents]
+    let start = n => even(n + 1)
+  }: {
+    let shown: array<int => int>
+    let start: int => unit
+  }
+)
+
+// An external of a module that is never used still imports the module, as does
+// one in a module that is dropped; a function of a module does not.
+%%private(@module("./private") external value: int = "w")
+%%private(@module("./privateDefault") external default: int = "default")
+%%private(@module("./privateCall") external call: int => int = "h")
+module Empty: {} = {
+  @module("./dropped") external value: int = "w"
+  let unused = () => value
+}
+let inFunction = () => {
+  module Local = {
+    @module("./local") external value: int = "w"
+    let unused = value
+  }
+  1
+}
 
 // A pure expression that ends the program is a use of what it reads.
 type whole = {first: int, second: int}

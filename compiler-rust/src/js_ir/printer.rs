@@ -1447,16 +1447,25 @@ impl<'r> JsPrinter<'r> {
         self.print_case_body(&clause.clause);
     }
 
-    /// js_dump.ml:219 `exp_need_paren`: whether an expression that starts a
-    /// statement or an arrow body needs parentheses. O(1).
+    /// Check if an expression needs parentheses when used as a statement
     fn expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
         match a.ek(expr) {
             ExprKind::Call(func, _, _) => matches!(a.ek(func), ExprKind::RawJsCode(_)),
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
+            _ => false,
+        }
+    }
+
+    fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
+        let a = self.a;
+        match a.ek(expr) {
+            ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
+            ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
+            // An array record prints as an array literal, which needs no
+            // parentheses (compiler/core/js_dump.ml `exp_need_paren`).
             ExprKind::CamlBlock(_, _, tag_info) => match a.tag(tag_info) {
-                // An array record prints as an array literal.
                 crate::lambda::TagInfo::Record(record) => !record.array,
                 crate::lambda::TagInfo::Module(_)
                 | crate::lambda::TagInfo::PolyVar(_)
@@ -1469,16 +1478,8 @@ impl<'r> JsPrinter<'r> {
                 | crate::lambda::TagInfo::Some
                 | crate::lambda::TagInfo::SomeNotNested => false,
             },
-            _ => false,
-        }
-    }
-
-    /// [`Self::expr_needs_paren`] with `~arrow:true`, which looks through an
-    /// option that prints as its value. One step per such option.
-    fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
-        match self.a.ek(expr) {
             ExprKind::OptionalBlock(inner, true) => self.arrow_expr_needs_paren(inner),
-            _ => self.expr_needs_paren(expr),
+            _ => false,
         }
     }
 
