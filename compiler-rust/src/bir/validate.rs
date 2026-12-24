@@ -237,10 +237,11 @@ impl Bir {
                 return fail("stale loop-label fact");
             }
             control[id.index()] = facts;
-            if node.op() != Op::Var && node.op() as u8 <= Op::Continue as u8 {
-                if node.flags().contains(NodeFlags::HAS_EXIT) != facts.contains(NodeFlags::HAS_EXIT) {
-                    return fail("stale exit flag");
-                }
+            if node.op() != Op::Var
+                && node.op() as u8 <= Op::Continue as u8
+                && node.flags().contains(NodeFlags::HAS_EXIT) != facts.contains(NodeFlags::HAS_EXIT)
+            {
+                return fail("stale exit flag");
             }
             let actual = self.effects(id, |c| effects[c.index()]);
             effects[id.index()] = actual;
