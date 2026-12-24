@@ -17,6 +17,7 @@ pub(crate) use naming::pass_tables;
 mod program;
 pub mod row;
 mod raw;
+pub(crate) mod rules_e;
 pub use raw::RawSegment;
 pub mod sourcemap;
 mod walk;
