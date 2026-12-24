@@ -3719,8 +3719,7 @@ the test: do not take it out and do not change the test.
 The hand-built tests are the judge, each with the OCaml lines it
 follows. If a test fails where your code does what the cited lines
 say, stop and report the test with the lines: do not change the test.
-A seed listed in ROWS_OLD_EQUAL_DIFFERS, ROWS_OLD_NIL_DIFFERS,
-UNIVARS_OLD_EQUAL_DIFFERS, UNIVARS_OLD_NIL_DIFFERS or
+A seed listed in ROWS_OLD_NIL_DIFFERS, UNIVARS_OLD_NIL_DIFFERS or
 UNIVARS_OLD_FREE_UNIVAR_DIFFERS differs for the reason its doc
 comment gives. You act on none of them; a
 seed that is not listed and differs is read against the lines of 8.12
@@ -6640,8 +6639,8 @@ tables).
      forgotten the memo of constructors without arguments where OCaml
      keeps it; after one that expanded only constructors without
      arguments both keep it (`equal_renames_bijectively_and_restores`
-     shows that case). Today's checker takes no snapshot in `equal` at
-     all and never cleans. The difference is the identity of a later
+     shows that case). Today's checker took no snapshot in `equal`
+     when this was decided and never cleaned (corrected: 8.12, item 5). The difference is the identity of a later
      copy of a nullary abbreviation (O11), which is in no contract.
      The harness therefore forgets the memos on both sides after
      `Op::Equal` and `Op::Matches`. Open (question 2 of the pull
@@ -6697,7 +6696,8 @@ tables).
        one was extended by a unification: it expands the FIELD
        `right.row_more` where OCaml expands `row_more row2`, the
        function that follows the chain (ctype.ml:3323). 68 seeds
-       (`ROWS_OLD_EQUAL_DIFFERS`, `UNIVARS_OLD_EQUAL_DIFFERS`).
+       (`ROWS_OLD_EQUAL_DIFFERS`, `UNIVARS_OLD_EQUAL_DIFFERS`;
+       corrected since, both lists are gone).
      - Today's copy keeps `Tnil` as it keeps a variable, where
        `Subst.typexp` copies it: 7 seeds (`ROWS_OLD_NIL_DIFFERS`,
        `UNIVARS_OLD_NIL_DIFFERS`); the answers agree.
@@ -9614,6 +9614,11 @@ beside its OCaml function, then the final review).
    does not come from a program); `equal` takes no snapshot
    (3357-3365). When one is corrected its list is emptied in the same
    pull request, and the test says so by failing.
+   Made: `equal` on an extended row and its snapshot, with the
+   replacement of the signature check's own type equality by `equal`.
+   The source program: `type t = [#A(bool) | #B]` against `type t =
+   private [> #A(bool)]` in its interface. All 68 seeds agree; the two
+   `EQUAL` lists and the class `Equal` are gone.
 6. OWED by the eleventh turn, tests: step shapes that run the walk of
    `moregen_occur` (a variable below the generic level), the common
    tags of `moregen_row` with `moregen_row_field`, and `equal` with

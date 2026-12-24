@@ -1,0 +1,20 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/inclusion_private_row_other_tag.res[0m:[2m4:5-6:1[0m
+
+  2 [2m│[0m module M: {
+  3 [2m│[0m   type t<'p> = private [> #a('b)] constraint 'p = ('b, 'c)
+  [1;31m4[0m [2m│[0m } = [1;31m{[0m
+  [1;31m5[0m [2m│[0m [1;31m  type t<'q> = [#a('b) | #b] constraint 'q = ('c, 'b)[0m
+  [1;31m6[0m [2m│[0m [1;31m}[0m
+  7 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/inclusion_private_row_other_tag.res[0m:[2m5:3-53[0m):
+    type t<'a> = [#a('b) | #b]
+      constraint 'a = ('c, 'b)
+  
+  Expected declaration ([36m/.../fixtures/inclusion_private_row_other_tag.res[0m:[2m3:3-58[0m):
+    type t<'a> = private [> #a('b)]
+      constraint 'a = ('b, 'c)
