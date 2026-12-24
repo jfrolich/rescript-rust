@@ -593,9 +593,9 @@ fn describe_view(world: &World, scratch: &ViewScratch, key: &ViewKey<'_>) -> Opt
             };
             // The declared signature, or the one the declared module type
             // name expands to (env.ml:1437-1439).
-            let raw = match &md.md_type {
-                ModuleType::MtySignature(raw) => raw,
-                _ => parent.expansions.get(*ordinal as usize)?.as_ref()?,
+            let (raw, expanded) = match &md.md_type {
+                ModuleType::MtySignature(raw) => (raw, false),
+                _ => (parent.expansions.get(*ordinal as usize)?.as_ref()?, true),
             };
             // env.ml:1573-1578: the child's component thunk holds its
             // declared signature and the parent's substitution;
@@ -620,14 +620,25 @@ fn describe_view(world: &World, scratch: &ViewScratch, key: &ViewKey<'_>) -> Opt
                 &parent.access_path,
                 ctx,
             );
+            if expanded {
+                // The body of a module type has no path of its own, so
+                // loading the unit left the names it holds as they are.
+                crate::cmi::enclosing_names::qualify_enclosing_names_of_body(
+                    &mut signature,
+                    &access_path,
+                    Some(&parent.enclosing()),
+                    ctx,
+                );
+            }
             let signature = Arc::new(signature);
             let index = Arc::new(SignatureIndex::build(&signature));
+            let raw = if expanded { signature.clone() } else { raw.clone() };
             Some(describe_tables(
                 access_path,
                 access_path,
                 signature,
                 index,
-                raw.clone(),
+                raw,
                 Some((Arc::downgrade(parent), *ordinal)),
                 None,
                 ctx,
@@ -1006,6 +1017,26 @@ impl ModuleView {
     #[inline]
     pub(crate) fn built_child(&self, ordinal: u32) -> Option<&Arc<ModuleView>> {
         self.children[ordinal as usize].view.get()?.as_ref()
+    }
+
+    /// This module and the ones around it, for a child whose signature is
+    /// the body of a module type. One step a module out to the unit.
+    fn enclosing(&self) -> crate::cmi::enclosing_names::EnclosingModule {
+        let mut around = vec![(self.access_path, self.signature.clone())];
+        let mut parent = self.parent_view();
+        while let Some(view) = parent {
+            around.push((view.access_path, view.signature.clone()));
+            parent = view.parent_view();
+        }
+        let (unit, outward) = around.split_last().expect("this module");
+        let module = |around: &(Path, Arc<Signature>), outer| {
+            let (path, signature) = around;
+            let signature = signature.clone();
+            crate::cmi::enclosing_names::EnclosingModule::new(*path, signature, outer)
+        };
+        outward.iter().rev().fold(module(unit, None), |outer, inner| {
+            module(inner, Some(std::rc::Rc::new(outer)))
+        })
     }
 
     /// The component substitution of this view (`prefix_idents`,

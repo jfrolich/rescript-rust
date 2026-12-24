@@ -2004,6 +2004,7 @@ fn rewrite_included_module_type_paths_to_local(
                 crate::types::decl::signature_mut(sig),
                 localization,
                 visited,
+                true,
             );
         }
         crate::types::decl::ModuleType::MtyFunctor {
@@ -2022,6 +2023,7 @@ fn rewrite_included_signature_paths_to_local(
     sig: &mut [crate::types::decl::SignatureItem],
     localization: &IncludeLocalization<'_>,
     visited: &mut HashSet<TypeExprRef>,
+    nested: bool,
 ) {
     for item in sig {
         match item {
@@ -2084,7 +2086,9 @@ fn rewrite_included_signature_paths_to_local(
                         // `Subst.signature` (compiler/ml/typemod.ml:1569-1590).
                         // Rewriting `Included.Child` to the fresh local `Child`
                         // would create a self-alias that cannot be expanded.
-                        included_path_is_direct_child(
+                        // An item of a nested signature is another module
+                        // than the included one of its name.
+                        !nested && included_path_is_direct_child(
                             path,
                             localization.root_path,
                             localization.alias_heads,
@@ -2990,7 +2994,7 @@ pub(crate) fn find_type_decl_for_path(
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
             if let Ok(module_desc) = env
-                .lookup_module(parent)
+                .find_module_same(parent_id)
                 .or_else(|_| env.find_module(parent_id.name_atom()))
             {
                 use crate::types::decl::ModuleType;
@@ -9332,7 +9336,7 @@ fn find_module_declaration_for_lid<'a>(
     };
     let decl = match &path.view() {
         PathView::Pident(id) => match env.lookup_module(&path) {
-            Ok(md) => Some(md.clone()),
+            Ok(md) => Some(md.into_owned()),
             Err(_) => tctx
                 .persistent_env
                 .as_mut()
@@ -11684,6 +11688,7 @@ fn localize_scraped_signature_vec(
             modtypes: &modtypes,
         },
         &mut visited,
+        false,
     );
     // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
     // every level: a nested module's items refer to each other by their own
@@ -20113,6 +20118,7 @@ fn type_structure_item<'a>(
                         modtypes: &local_include_modtypes,
                     },
                     &mut visited,
+                    false,
                 );
                 sig
             });

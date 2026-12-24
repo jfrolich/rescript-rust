@@ -1204,10 +1204,19 @@ fn serialize_pers_struct_inner(
 
 /// Apply the publication's deterministic store-binder mapping before
 /// either shared nodes or bytes are produced. Graph indices are untouched.
+///
+/// A stamp of the unit being compiled leaves that unit's range
+/// ([`crate::ident::UNIT_STAMP_OFFSET`]).
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    if id.stamp() >= crate::ident::STORE_STAMP_BASE
-        && let Some(stamp) = stamps(id.stamp())
-    {
+    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET};
+    let mut stamp = id.stamp();
+    if stamp >= STORE_STAMP_BASE {
+        stamp = stamps(stamp).unwrap_or(stamp);
+    }
+    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
+        stamp -= UNIT_STAMP_OFFSET;
+    }
+    if stamp != id.stamp() {
         *id = id.with_stamp(stamp);
     }
 }

@@ -13,7 +13,7 @@
 
 pub mod cmi_format;
 pub mod digest_ser;
-mod enclosing_names;
+pub(crate) mod enclosing_names;
 pub mod ffi_decode;
 pub mod graph_hash;
 pub mod item_deps;

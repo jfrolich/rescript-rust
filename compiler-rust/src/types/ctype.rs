@@ -4073,7 +4073,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.lookup_module(module_path)
+                env.find_module_same(id)
                     .or_else(|_| env.find_module(id.name_atom()))
                     .ok()
             };
@@ -4603,7 +4603,7 @@ fn normalize_path_full_inner(
         }
     } else {
         let md = match path.view() {
-            PathView::Pident(id) => env.find_module_same(id),
+            PathView::Pident(id) => env.find_module_same(id).map(std::borrow::Cow::Borrowed),
             _ => env.lookup_module(&path),
         };
         if let Ok(md) = md

@@ -1,23 +1,30 @@
-//! Names of enclosing signatures in the nested signatures of a loaded unit.
+//! Names of enclosing signatures in nested signatures.
 //!
-//! `module W = { module X = { module Al = Al } }` saves the alias as the
-//! identifier of the unit's own `Al`. OCaml keeps a loaded signature so and
-//! applies `prefix_idents` of the unit when a component of it is forced
+//! In `module W = { module X = { module Al = Al } }` the alias is the
+//! identifier of an item two signatures further out. OCaml applies the
+//! `prefix_idents` of a module when a component of it is forced
 //! (compiler/ml/env.ml:1506-1555); the substitution goes through the whole
 //! module type (`Subst.modtype`, compiler/ml/subst.ml:345-372), and `X` is
-//! then forced from the result, so its alias is `A.Al` however deep it is.
-//! Here a component is made from the unit's signature and the names of the
-//! one signature around it, which cannot place a name bound further out. So
-//! loading a unit gives such a name its full path, as it gives the type
-//! expressions of nested signatures theirs (`substitute_submodule_paths`).
+//! then forced from the result, so its alias has the path of the unit's `Al`
+//! however deep it is. Here a component is made from the signature its module
+//! is declared with and the names of the one signature around it, which
+//! cannot place a name bound further out.
 //!
-//! What a signature takes elsewhere (`include`, `module type of`) makes these
-//! paths local again. That loses nothing: a unit cannot write its own name,
-//! so a path of a unit inside itself comes from here.
+//! [`qualify_enclosing_names`] is that rule for every nested module. Loading a
+//! unit applies it to the unit's signature, which has nothing around it. The
+//! components of a nested module of the unit being checked apply it to that
+//! module's signature, with the modules around it ([`EnclosingModule`]).
+//!
+//! What takes a signature of another unit elsewhere (`include`, `module type
+//! of`) makes these paths local again. That loses nothing: a unit cannot write
+//! its own name, so a path of a unit inside itself comes from here.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::persistent_env::for_each_item_type;
+use crate::fast_hash::{AHashMap, AHashSet};
 use crate::ident::Ident;
 use crate::name::Name;
 use crate::types::context::TypeContext;
@@ -26,34 +33,87 @@ use crate::types::path::{Path, PathView};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typemod::{TypePathRewriteSites, rewrite_type_paths_in_place};
 
-/// Give every name in a nested signature of the unit `unit` that an
-/// enclosing signature binds its path from the unit. Names a signature's own
-/// items bind stay identifiers, which the readers of that signature place.
-/// In a module type and a functor the enclosing signatures are those of the
-/// module that declares it, for they have no path of their own.
+/// Give every name in `sig`, the signature of the module `path`, that a
+/// signature around the name binds its path. A signature is around the names
+/// of the modules it holds; `around` are the modules around `sig` itself,
+/// none for a unit. Names the items of the same signature bind stay
+/// identifiers, which the readers of that signature place. In a module type
+/// and a functor the signatures around a name are those around the module
+/// that declares it, for they have no path of their own.
+///
+/// The type expressions outside module types and functors name the items of
+/// `sig` and of the module around it by path already
+/// (`substitute_submodule_paths`, `substitute_type_paths_in_child_sig`).
 ///
 /// Cost: one step an item, and one a type node in the module types and
-/// functors of nested modules. A binder is hashed once, and only in a unit
-/// with a name to look up. A unit without a nested signature costs one pass
-/// over its items. No recursion in the module depth.
-pub(super) fn qualify_enclosing_names(sig: &mut Signature, unit: &Path, ctx: &TypeContext) {
-    let mut names = Enclosing::default();
-    let mut types = crate::fast_hash::AHashSet::default();
-    let mut work = vec![Work::Module(sig, *unit)];
+/// functors it places names in, or in all of `sig` below a second module
+/// around it. A binder is hashed once, and only if there is a name to look
+/// up; a name bound around `sig` costs [`EnclosingModule::module_of`]. A unit
+/// without a nested signature costs one pass over its items. No recursion in
+/// the module depth.
+pub(crate) fn qualify_enclosing_names(
+    sig: &mut Signature,
+    path: &Path,
+    around: Option<&EnclosingModule>,
+    ctx: &TypeContext,
+) {
+    let types_too = around.is_some_and(|around| around.outer.is_some());
+    qualify_from(Work::Module(sig, *path), around, types_too, ctx);
+}
+
+/// [`qualify_enclosing_names`] of a module declared with a module type by
+/// name, whose body `sig` is. No path was in the names of the body before, in
+/// its types neither.
+pub(crate) fn qualify_enclosing_names_of_body(
+    sig: &mut Signature,
+    path: &Path,
+    around: Option<&EnclosingModule>,
+    ctx: &TypeContext,
+) {
+    qualify_from(Work::Module(sig, *path), around, true, ctx);
+}
+
+/// [`qualify_enclosing_names`] of the result of a functor declared in
+/// `around`.
+pub(crate) fn qualify_enclosing_names_of_result(
+    result: &mut ModuleType,
+    around: &EnclosingModule,
+    ctx: &TypeContext,
+) {
+    qualify_from(Work::Body(result, 0), Some(around), true, ctx);
+}
+
+fn qualify_from(
+    work: Work<'_>,
+    around: Option<&EnclosingModule>,
+    types_too: bool,
+    ctx: &TypeContext,
+) {
+    let mut names = Enclosing {
+        around,
+        ..Enclosing::default()
+    };
+    let mut types = AHashSet::default();
+    let mut work = vec![work];
     while let Some(next) = work.pop() {
         #[cfg(test)]
         STEPS.with(|steps| steps.set(steps.get() + 1));
         match next {
             Work::Module(sig, path) => {
                 let visible = names.bound.len();
-                if visible == 0 && !sig.iter().any(has_nested_signature) {
+                let placed = visible > 0 || around.is_some();
+                if !placed && !sig.iter().any(has_nested_signature) {
                     continue;
                 }
                 names.bind(sig, Some(path));
                 work.push(Work::Leave(visible));
                 for item in sig {
-                    if visible > 0 {
-                        names.qualify_declared(item, visible);
+                    if placed {
+                        let module_of = &mut |id: &Ident| names.module_of(id, visible);
+                        qualify_declared(item, module_of);
+                        if types_too {
+                            qualify_types(item, ctx, &mut types, module_of);
+                        }
                     }
                     match item {
                         SignatureItem::SigModule(id, module, _) => match &mut module.md_type {
@@ -61,12 +121,12 @@ pub(super) fn qualify_enclosing_names(sig: &mut Signature, unit: &Path, ctx: &Ty
                                 signature_mut(nested),
                                 Path::pdot(path, id.name_atom()),
                             )),
-                            module_type if visible > 0 => {
+                            module_type if placed => {
                                 work.push(Work::Body(module_type, visible));
                             }
                             _ => {}
                         },
-                        SignatureItem::SigModtype(_, declaration) if visible > 0 => {
+                        SignatureItem::SigModtype(_, declaration) if placed => {
                             let body = declaration.mtd_type.as_mut();
                             work.extend(body.map(|body| Work::Body(body, visible)));
                         }
@@ -76,10 +136,10 @@ pub(super) fn qualify_enclosing_names(sig: &mut Signature, unit: &Path, ctx: &Ty
             }
             Work::Body(module_type, visible) => match module_type {
                 ModuleType::MtyIdent(path) => {
-                    *path = names.qualify(path, visible).unwrap_or(*path);
+                    qualify_in_place(path, &mut |id| names.module_of(id, visible));
                 }
                 ModuleType::MtyAlias(_, path) => {
-                    if let Some(qualified) = names.qualify(path, visible) {
+                    if let Some(qualified) = qualify(path, &mut |id| names.module_of(id, visible)) {
                         *path = Arc::new(qualified);
                     }
                 }
@@ -88,19 +148,9 @@ pub(super) fn qualify_enclosing_names(sig: &mut Signature, unit: &Path, ctx: &Ty
                     work.push(Work::Leave(names.bound.len()));
                     names.bind(sig, None);
                     for item in sig {
-                        names.qualify_declared(item, visible);
-                        for_each_item_type(item, &mut |ty: TypeExprRef| {
-                            rewrite_type_paths_in_place(
-                                ctx,
-                                ty,
-                                TypePathRewriteSites {
-                                    package_path: true,
-                                    row_name: true,
-                                },
-                                &mut types,
-                                &mut |path| names.qualify(path, visible),
-                            );
-                        });
+                        let module_of = &mut |id: &Ident| names.module_of(id, visible);
+                        qualify_declared(item, module_of);
+                        qualify_types(item, ctx, &mut types, module_of);
                         let body = match item {
                             SignatureItem::SigModule(_, module, _) => Some(&mut module.md_type),
                             SignatureItem::SigModtype(_, declaration) => {
@@ -159,14 +209,16 @@ struct Binder {
 
 /// The binders of the signatures around the walk, outermost first.
 #[derive(Default)]
-struct Enclosing {
+struct Enclosing<'a> {
+    /// The modules around the signature the walk began at.
+    around: Option<&'a EnclosingModule>,
     bound: Vec<Binder>,
     /// The last binder of each stamp among the first `indexed` binders.
-    index: crate::fast_hash::AHashMap<i32, u32>,
+    index: AHashMap<i32, u32>,
     indexed: usize,
 }
 
-impl Enclosing {
+impl Enclosing<'_> {
     fn bind_one(&mut self, id: &Ident, module: Option<Path>) {
         self.bound.push(Binder {
             stamp: id.stamp(),
@@ -188,7 +240,12 @@ impl Enclosing {
     }
 
     fn leave(&mut self, bound: usize) {
-        for binder in self.bound.drain(bound..).take(self.indexed.saturating_sub(bound)).rev() {
+        for binder in self
+            .bound
+            .drain(bound..)
+            .take(self.indexed.saturating_sub(bound))
+            .rev()
+        {
             match binder.shadowed {
                 Some(shadowed) => self.index.insert(binder.stamp, shadowed),
                 None => self.index.remove(&binder.stamp),
@@ -207,67 +264,152 @@ impl Enclosing {
             binder.shadowed = self.index.insert(binder.stamp, position as u32);
         }
         self.indexed = self.bound.len();
-        let position = *self.index.get(&id.stamp())? as usize;
-        let binder = &self.bound[position];
-        if position < visible && binder.name == id.name_atom() {
+        let Some(&position) = self.index.get(&id.stamp()) else {
+            return self.around?.module_of(id);
+        };
+        let binder = &self.bound[position as usize];
+        if (position as usize) < visible && binder.name == id.name_atom() {
             binder.module
         } else {
             None
         }
     }
+}
 
-    /// `path` from the unit, if an enclosing signature binds its root.
-    fn qualify(&mut self, path: &Path, visible: usize) -> Option<Path> {
-        match path.view() {
-            PathView::Pident(id) => {
-                let module = self.module_of(id, visible)?;
-                Some(Path::pdot(module, id.name_atom()))
+/// `path` with its root placed in the module `module_of` gives for it.
+pub(crate) fn qualify(path: &Path, module_of: &mut impl FnMut(&Ident) -> Option<Path>) -> Option<Path> {
+    match path.view() {
+        PathView::Pident(id) => Some(Path::pdot(module_of(id)?, id.name_atom())),
+        PathView::Pdot(parent, name, pos) => {
+            Some(Path::pdot_pos(qualify(parent, module_of)?, *name, *pos))
+        }
+        PathView::Papply(function, argument) => {
+            let qualified_function = qualify(function, module_of);
+            let qualified_argument = qualify(argument, module_of);
+            if qualified_function.is_none() && qualified_argument.is_none() {
+                return None;
             }
-            PathView::Pdot(parent, name, pos) => {
-                let parent = self.qualify(parent, visible)?;
-                Some(Path::pdot_pos(parent, *name, *pos))
+            Some(Path::papply(
+                qualified_function.unwrap_or(*function),
+                qualified_argument.unwrap_or(*argument),
+            ))
+        }
+    }
+}
+
+fn qualify_in_place(path: &mut Path, module_of: &mut impl FnMut(&Ident) -> Option<Path>) {
+    if let Some(qualified) = qualify(path, module_of) {
+        *path = qualified;
+    }
+}
+
+/// [`qualify`] the path a declaration itself holds.
+fn qualify_declared(item: &mut SignatureItem, module_of: &mut impl FnMut(&Ident) -> Option<Path>) {
+    match item {
+        SignatureItem::SigValue(_, value) => {
+            if let Some(path) = &mut value.val_path {
+                qualify_in_place(path, module_of);
             }
-            PathView::Papply(function, argument) => {
-                let qualified_function = self.qualify(function, visible);
-                let qualified_argument = self.qualify(argument, visible);
-                if qualified_function.is_none() && qualified_argument.is_none() {
-                    return None;
-                }
-                Some(Path::papply(
-                    qualified_function.unwrap_or(*function),
-                    qualified_argument.unwrap_or(*argument),
-                ))
+        }
+        SignatureItem::SigType(_, declaration, _) => {
+            if let Some(path) = &declaration.type_path
+                && let Some(qualified) = qualify(path, module_of)
+            {
+                Arc::make_mut(declaration).type_path = Some(qualified);
             }
+        }
+        SignatureItem::SigTypext(_, constructor, _) => {
+            qualify_in_place(&mut constructor.ext_type_path, module_of);
+        }
+        SignatureItem::SigModule(_, module, _) => {
+            if let Some(path) = &mut module.md_path {
+                qualify_in_place(path, module_of);
+            }
+        }
+        SignatureItem::SigModtype(..) | SignatureItem::SigClass | SignatureItem::SigClassType => {}
+    }
+}
+
+/// [`qualify`] the paths in the type expressions `item` itself holds, each
+/// node not in `visited` once.
+fn qualify_types(
+    item: &SignatureItem,
+    ctx: &TypeContext,
+    visited: &mut AHashSet<TypeExprRef>,
+    module_of: &mut impl FnMut(&Ident) -> Option<Path>,
+) {
+    let sites = TypePathRewriteSites {
+        package_path: true,
+        row_name: true,
+    };
+    for_each_item_type(item, &mut |ty| {
+        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut |path| {
+            qualify(path, module_of)
+        });
+    });
+}
+
+/// The name of each type, module and module type `sig` binds, by stamp. One
+/// pass over its items; a persistent or predefined identifier is none of
+/// them.
+pub(crate) fn binders(sig: &[SignatureItem]) -> AHashMap<i32, Name> {
+    let bound = sig.iter().filter_map(|item| match item {
+        SignatureItem::SigType(id, ..)
+        | SignatureItem::SigModule(id, ..)
+        | SignatureItem::SigModtype(id, _) => Some((id.stamp(), id.name_atom())),
+        _ => None,
+    });
+    bound.collect()
+}
+
+/// A module around a nested one, with the modules around it. Shared by the
+/// components of the modules it holds.
+#[derive(Debug)]
+pub(crate) struct EnclosingModule {
+    path: Path,
+    /// The module's items, which name each other and outer ones by path.
+    signature: Arc<Signature>,
+    outer: Option<Rc<EnclosingModule>>,
+    /// The name of each binder of `signature` by stamp, made on first use.
+    binders: OnceCell<AHashMap<i32, Name>>,
+}
+
+impl EnclosingModule {
+    /// O(1).
+    pub(crate) fn new(
+        path: Path,
+        signature: Arc<Signature>,
+        outer: Option<Rc<EnclosingModule>>,
+    ) -> Self {
+        EnclosingModule {
+            path,
+            signature,
+            outer,
+            binders: OnceCell::new(),
         }
     }
 
-    /// The path a declaration itself holds.
-    fn qualify_declared(&mut self, item: &mut SignatureItem, visible: usize) {
-        match item {
-            SignatureItem::SigValue(_, value) => {
-                if let Some(path) = &mut value.val_path {
-                    *path = self.qualify(path, visible).unwrap_or(*path);
-                }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    /// The module that binds `id`. One probe a module out to it; the first
+    /// probe of a module is one pass over its items.
+    fn module_of(&self, id: &Ident) -> Option<Path> {
+        if id.stamp() <= crate::types::predef::PREDEF_STAMP_BARRIER {
+            return None;
+        }
+        let mut module = self;
+        loop {
+            let binders = module.binders.get_or_init(|| binders(&module.signature));
+            if binders.get(&id.stamp()) == Some(&id.name_atom()) {
+                return Some(module.path);
             }
-            SignatureItem::SigType(_, declaration, _) => {
-                if let Some(path) = &declaration.type_path
-                    && let Some(qualified) = self.qualify(path, visible)
-                {
-                    Arc::make_mut(declaration).type_path = Some(qualified);
-                }
-            }
-            SignatureItem::SigTypext(_, constructor, _) => {
-                let path = &mut constructor.ext_type_path;
-                *path = self.qualify(path, visible).unwrap_or(*path);
-            }
-            SignatureItem::SigModule(_, module, _) => {
-                if let Some(path) = &mut module.md_path {
-                    *path = self.qualify(path, visible).unwrap_or(*path);
-                }
-            }
-            SignatureItem::SigModtype(..)
-            | SignatureItem::SigClass
-            | SignatureItem::SigClassType => {}
+            module = module.outer.as_deref()?;
         }
     }
 }
@@ -280,7 +422,9 @@ mod tests {
     fn context() -> TypeContext {
         // A unit's identifiers come after the predefined ones.
         let start = crate::types::predef::PREDEF_STAMP_BARRIER + 1;
-        TypeContext::new(Arc::new(crate::context::IdGenerator::with_start_stamp(start)))
+        TypeContext::new(Arc::new(crate::context::IdGenerator::with_start_stamp(
+            start,
+        )))
     }
 
     fn module(id: Ident, md_type: ModuleType) -> SignatureItem {
@@ -319,7 +463,7 @@ mod tests {
     fn qualified(mut sig: Signature, ctx: &TypeContext) -> (Signature, u64) {
         STEPS.with(|steps| steps.set(0));
         let unit = Path::pident(Ident::create_persistent("A"));
-        qualify_enclosing_names(&mut sig, &unit, ctx);
+        qualify_enclosing_names(&mut sig, &unit, None, ctx);
         (sig, STEPS.with(std::cell::Cell::get))
     }
 
@@ -328,7 +472,8 @@ mod tests {
     #[test]
     fn a_name_is_placed_by_the_signature_that_binds_it() {
         let ctx = context();
-        let [al, w, x, y, sibling] = ["Al", "W", "X", "Y", "Sibling"].map(|name| ctx.create_ident(name));
+        let [al, w, x, y, sibling] =
+            ["Al", "W", "X", "Y", "Sibling"].map(|name| ctx.create_ident(name));
         let inner = ctx.create_ident("Al");
         let y_items = vec![module(ctx.create_ident("Far"), alias(al))];
         let x_items = vec![
@@ -342,16 +487,27 @@ mod tests {
             module(ctx.create_ident("Top"), alias(al)),
             module(
                 w,
-                structure(vec![module(x, structure(x_items)), module(sibling, structure(vec![]))]),
+                structure(vec![
+                    module(x, structure(x_items)),
+                    module(sibling, structure(vec![])),
+                ]),
             ),
         ];
         let (sig, _) = qualified(sig, &ctx);
         assert_eq!(target(&sig, 1, 0), "Al");
         assert_eq!(target(&sig, 2, 2), "A.Al");
-        let SignatureItem::SigModule(_, w, _) = &sig[2] else { panic!() };
-        let ModuleType::MtySignature(w) = &w.md_type else { panic!() };
-        let SignatureItem::SigModule(_, x, _) = &w[0] else { panic!() };
-        let ModuleType::MtySignature(x) = &x.md_type else { panic!() };
+        let SignatureItem::SigModule(_, w, _) = &sig[2] else {
+            panic!()
+        };
+        let ModuleType::MtySignature(w) = &w.md_type else {
+            panic!()
+        };
+        let SignatureItem::SigModule(_, x, _) = &w[0] else {
+            panic!()
+        };
+        let ModuleType::MtySignature(x) = &x.md_type else {
+            panic!()
+        };
         assert_eq!(target(x, 1, 0), "A.W.Sibling");
         assert_eq!(target(x, 2, 0), "Al");
         assert_eq!(target(x, 3, 1), "A.Al");
@@ -363,7 +519,8 @@ mod tests {
     #[test]
     fn a_module_type_keeps_the_names_its_module_binds() {
         let ctx = context();
-        let [al, w, sibling, s, own] = ["Al", "W", "Sibling", "S", "Own"].map(|name| ctx.create_ident(name));
+        let [al, w, sibling, s, own] =
+            ["Al", "W", "Sibling", "S", "Own"].map(|name| ctx.create_ident(name));
         let body = |items: Vec<SignatureItem>| {
             SignatureItem::SigModtype(
                 s,
@@ -377,14 +534,27 @@ mod tests {
         let targets = |items: Vec<SignatureItem>| {
             let sig = vec![
                 module(al, structure(vec![])),
-                module(w, structure(vec![module(sibling, structure(vec![])), body(items)])),
+                module(
+                    w,
+                    structure(vec![module(sibling, structure(vec![])), body(items)]),
+                ),
             ];
             let (sig, _) = qualified(sig, &ctx);
-            let SignatureItem::SigModule(_, w, _) = &sig[1] else { panic!() };
-            let ModuleType::MtySignature(w) = &w.md_type else { panic!() };
-            let SignatureItem::SigModtype(_, s) = &w[1] else { panic!() };
-            let Some(ModuleType::MtySignature(s)) = &s.mtd_type else { panic!() };
-            (1..s.len()).map(|item| target(s, item, 0)).collect::<Vec<_>>()
+            let SignatureItem::SigModule(_, w, _) = &sig[1] else {
+                panic!()
+            };
+            let ModuleType::MtySignature(w) = &w.md_type else {
+                panic!()
+            };
+            let SignatureItem::SigModtype(_, s) = &w[1] else {
+                panic!()
+            };
+            let Some(ModuleType::MtySignature(s)) = &s.mtd_type else {
+                panic!()
+            };
+            (1..s.len())
+                .map(|item| target(s, item, 0))
+                .collect::<Vec<_>>()
         };
         let aliases = |first: Ident| {
             let mut items = vec![module(first, structure(vec![]))];
@@ -420,7 +590,10 @@ mod tests {
             for _ in 1..depth {
                 nest = structure(vec![module(ctx.create_ident("N"), nest)]);
             }
-            let sig = vec![module(al, structure(vec![])), module(ctx.create_ident("N"), nest)];
+            let sig = vec![
+                module(al, structure(vec![])),
+                module(ctx.create_ident("N"), nest),
+            ];
             let (mut sig, steps) = qualified(sig, &ctx);
             // Taken apart from the outside: dropping a nest recurses.
             while let Some(SignatureItem::SigModule(_, module, _)) = sig.pop() {
@@ -440,6 +613,34 @@ mod tests {
         for count in [1_000, 10_000] {
             assert!(wide(count) <= 3 * count as u64 + 8, "{}", wide(count));
             assert!(deep(count) <= 3 * count as u64 + 8, "{}", deep(count));
+        }
+    }
+
+    /// The chain of modules around a module places a name of each of them;
+    /// one probe a module, and one pass over a module's items.
+    #[test]
+    fn a_nested_module_knows_every_module_around_it() {
+        for depth in [1_000, 10_000] {
+            let ctx = context();
+            let al = ctx.create_ident("Al");
+            let own = ctx.create_ident("Own");
+            let items = |id: Ident| Arc::new(vec![module(id, structure(vec![]))]);
+            let mut chain = Rc::new(EnclosingModule::new(Path::pident(own), items(al), None));
+            for _ in 1..depth {
+                let path = Path::pident(own);
+                let inner = items(ctx.create_ident("N"));
+                chain = Rc::new(EnclosingModule::new(path, inner, Some(chain)));
+            }
+            let mut sig = vec![module(ctx.create_ident("M"), alias(al))];
+            STEPS.with(|steps| steps.set(0));
+            qualify_enclosing_names(&mut sig, &Path::pident(own), Some(&chain), &ctx);
+            assert_eq!(target(&sig, 0, 0), "Own.Al");
+            assert!(STEPS.with(std::cell::Cell::get) <= 3);
+            // Taken apart from the inside: dropping the chain recurses.
+            let mut next = Some(chain);
+            while let Some(module) = next {
+                next = Rc::into_inner(module).expect("one owner").outer;
+            }
         }
     }
 }

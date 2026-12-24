@@ -7878,7 +7878,7 @@ pub(crate) fn qualify_loaded_signature(sig: &mut Signature, unit: &Path, ctx: &T
     substitute_type_paths_in_sig(sig, unit, ctx);
     qualify_unit_sig_decl_paths_in_place(sig, unit, ctx);
     substitute_submodule_paths(sig, unit, ctx);
-    super::enclosing_names::qualify_enclosing_names(sig, unit, ctx);
+    super::enclosing_names::qualify_enclosing_names(sig, unit, None, ctx);
 }
 
 /// Recursively substitute type paths in sub-module signatures.
@@ -8119,6 +8119,7 @@ fn add_signature_to_env_with_options_inner(
     // `substitute_sig_path` rebuilds the component substitution for the whole
     // signature on every call; build it once for this open instead of once per
     // alias/extension item.
+    let mut module_binders = None;
     let mut sig_subst_maps: Option<SubstMaps> = None;
     let mut substitute_path = |path: &Path| {
         let maps = sig_subst_maps
@@ -8327,62 +8328,30 @@ fn add_signature_to_env_with_options_inner(
                 let access_path = slot_path(id.name(), module_pos);
                 pos += 1;
                 md.md_path = Some(access_path);
-                // Rewrite module-type paths against the opened signature.
-                // Persistent identifiers in debug output carry `!` (e.g.
-                // `ArrayExt!`). Keep those top-level alias targets distinct so
-                // they resolve through the persistent registry rather than the
-                // opened binding currently being installed.
-                let normalize_hidden_alias_path = |path: Path| -> Path {
-                    fn go(
-                        path: Path,
-                        module_path: &Path,
-                        module_name: &str,
-                        access_path: &Path,
-                    ) -> Path {
-                        match path.view() {
-                            PathView::Pident(alias_id) => {
-                                if alias_id.is_persistent() {
-                                    return path;
-                                }
-                                let clean = alias_id.name();
-                                if clean == module_name {
-                                    *access_path
-                                } else if clean == module_path.last() {
-                                    *module_path
-                                } else {
-                                    path
-                                }
-                            }
-                            PathView::Pdot(prefix, name, pos) => Path::pdot_pos(
-                                go(*prefix, module_path, module_name, access_path),
-                                *name,
-                                *pos,
-                            ),
-                            PathView::Papply(functor, arg) => Path::papply(
-                                go(*functor, module_path, module_name, access_path),
-                                go(*arg, module_path, module_name, access_path),
-                            ),
+                // The path the declaration holds, under the substitution of
+                // the component table (`prefix_idents`, env.ml:1506-1555): a
+                // module or module type of the opened signature by its
+                // identifier is that item of `module_path`.
+                let mut place = |path: &Path| {
+                    super::enclosing_names::qualify(path, &mut |id| {
+                        let binders = module_binders
+                            .get_or_insert_with(|| super::enclosing_names::binders(sig_items));
+                        (binders.get(&id.stamp()) == Some(&id.name_atom())).then_some(*module_path)
+                    })
+                };
+                match &mut md.md_type {
+                    ModuleType::MtyAlias(_, target) => {
+                        if let Some(placed) = place(target) {
+                            *target = Arc::new(placed);
                         }
                     }
-                    go(path, module_path, id.name(), &access_path)
-                };
-                md.md_type = match md.md_type {
-                    ModuleType::MtyAlias(alias_presence, alias_path) => {
-                        let rewritten = normalize_hidden_alias_path(substitute_path(&alias_path));
-                        // An unrewritten target keeps its block.
-                        let target = if rewritten.same(&alias_path) {
-                            alias_path
-                        } else {
-                            Arc::new(rewritten)
-                        };
-                        ModuleType::MtyAlias(alias_presence, target)
+                    ModuleType::MtyIdent(name) => {
+                        if let Some(placed) = place(name) {
+                            *name = placed;
+                        }
                     }
-                    ModuleType::MtyIdent(path) => {
-                        let rewritten = substitute_path(&path);
-                        ModuleType::MtyIdent(normalize_hidden_alias_path(rewritten))
-                    }
-                    other => other,
-                };
+                    ModuleType::MtySignature(_) | ModuleType::MtyFunctor { .. } => {}
+                }
                 if as_opened {
                     let direct_persistent_alias = matches!(
                         md.md_type.ident_or_alias_path().map(|p| p.view()),
