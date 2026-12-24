@@ -231,18 +231,20 @@ impl Bir {
     /// Intern a float with one hash lookup of its spelling (text interning).
     /// A dense string-indexed cache avoids a second constant hash lookup and
     /// parses each spelling once. Reading its value is one constant-array read.
-    pub fn intern_float(&mut self, spelling: &str) -> Result<ConstId, bridge::Unsupported> {
+    /// A point or an exponent behind the prefix `0b` or `0o` (`0b1.5`) passes
+    /// the parser and is no number: it prints as OCaml prints it, from its
+    /// spelling, and its value is not a number.
+    pub fn intern_float(&mut self, spelling: &str) -> ConstId {
         let text = self.intern_text(spelling);
         self.pools.floats.resize(self.pools.strings.len(), None);
         if let Some(id) = self.pools.floats[text.index()] {
-            return Ok(id);
+            return id;
         }
-        let value = crate::ocaml_float::float_of_string(spelling)
-            .ok_or(bridge::Unsupported("invalid float constant spelling"))?;
-        Ok(self.intern_const(Constant::Float(FloatConstant {
+        let value = crate::ocaml_float::float_of_string(spelling).unwrap_or(f64::NAN);
+        self.intern_const(Constant::Float(FloatConstant {
             spelling: text,
             bits: value.to_bits(),
-        })))
+        }))
     }
     /// Intern a constant in O(encoded payload bytes), using retained encoding
     /// scratch and a flat key-byte pool. Compound fields must already exist.

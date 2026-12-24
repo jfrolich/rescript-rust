@@ -544,7 +544,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.js.int_add(&mut self.arena, true, zero, take(&mut values))
             }
             Primitive::Pnegfloat => {
-                let value = self.arena.intern_float("0.").unwrap();
+                let value = self.arena.intern_float("0.");
                 let zero = self.js.number(&mut self.arena, value);
                 self.js.bin(&mut self.arena, BinOp::Minus, zero, take(&mut values))
             }
