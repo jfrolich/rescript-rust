@@ -745,7 +745,7 @@ impl<'r> JsPrinter<'r> {
                             this.write("let ");
                             this.write(finish_name);
                             this.write(" = ");
-                            this.print_expression(end, 15 | place::HEAD);
+                            this.print_expression(end, this.free_level(end, 15) | place::HEAD);
                         }
                         (None, None) => {}
                     }
@@ -1584,6 +1584,20 @@ impl<'r> JsPrinter<'r> {
         self.print_expression(expr, if function { 1 } else { 13 });
     }
 
+    /// The level of an expression that needs no parentheses where it stands,
+    /// for which OCaml has `level`: what JavaScript has at another level than
+    /// OCaml keeps OCaml's text, which is right there. O(1).
+    fn free_level(&self, expr: Expr, level: u8) -> u8 {
+        let a = self.a;
+        match a.ek(strip_some(a, expr)) {
+            ExprKind::Fun(_) => level.min(1),
+            ExprKind::In(..) if level <= 12 => level.min(1),
+            ExprKind::Typeof(_) => level.min(13),
+            ExprKind::Call(callee, ..) if is_operator_name(a, callee) => level.min(13),
+            _ => level,
+        }
+    }
+
     /// `print_jsx`: an element that `jsx_printable` accepts.
     fn print_jsx(&mut self, jsx: &JsxInfo) {
         let a = self.a;
@@ -2163,7 +2177,9 @@ impl<'r> JsPrinter<'r> {
                     self.write_decoded_internal_string(source);
                     if i < values.len() {
                         self.write("${");
-                        self.print_expression(values[i], 0);
+                        // OCaml has the level around the template
+                        // (js_dump.ml:680).
+                        self.print_expression(values[i], self.free_level(values[i], level));
                         self.write_char('}');
                     }
                 }
@@ -3044,10 +3060,9 @@ fn is_object(a: &JsArena, expr: Expr) -> bool {
             | TagInfo::RecordExt { .. }
             | TagInfo::RecordInlined(_)
             | TagInfo::Constructor(_) => true,
-            TagInfo::Tuple
-            | TagInfo::ModuleExport(_)
-            | TagInfo::Some
-            | TagInfo::SomeNotNested => false,
+            TagInfo::Tuple | TagInfo::ModuleExport(_) | TagInfo::Some | TagInfo::SomeNotNested => {
+                false
+            }
         },
         _ => false,
     }
@@ -4753,6 +4768,19 @@ exception Failed(int)
                 "let f = x => length(isType(x))",
                 "return (typeof(x)).length;",
             ),
+            (
+                "let f = x => length(sql`a${any(x)}`)",
+                "return sql`a${x}`.length;",
+            ),
+            // `<` binds as `in` does.
+            (
+                r#"let f = (x, y) => has(any(less(x, y)), "k")"#,
+                r#"return "k" in (x < y);"#,
+            ),
+            (
+                "let f = x => { let t: tag = any(1); t`a${x}` }",
+                "return (1)`a${x}`;",
+            ),
         ];
         let kept = [
             (
@@ -4788,6 +4816,15 @@ exception Failed(int)
             (
                 r#"let f = d => for i in any([has(d, "k")]) to 2 { use(i) }"#,
                 r#"for (let i = ["k" in d]; i <= 2; ++i) {"#,
+            ),
+            // OCaml has a value in a tagged template at the level around it.
+            (
+                "let f = (x, y) => length(sql`a${any(bool() ? x : y)}`)",
+                "return sql`a${( bool() ? x : y )}`.length;",
+            ),
+            (
+                "let f = () => length(sql`a${any(x => pow(x, x))}`)",
+                "return sql`a${x => x ** x}`.length;",
             ),
             (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
         ];
