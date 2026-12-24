@@ -103,6 +103,9 @@ impl Decls {
             let row = self.rows[type_index as usize];
             let params = row.params as usize..row.params as usize + usize::from(row.arity);
             let met = self.marks(1);
+            // Two types can name each other in their constraints: what a use
+            // was unified with is not entered.
+            let made = annot.c.g.nodes.len() as u32;
             let mut settled = false;
             self.constraints.work.clear();
             self.constraints.work.extend(self.params[params.clone()].iter().rev());
@@ -110,7 +113,7 @@ impl Decls {
                 #[cfg(test)]
                 super::steps::tick();
                 let ty = annot.c.g.repr(ty);
-                if std::mem::replace(self.mark(annot.c, ty), met) == met {
+                if ty.0 >= made || std::mem::replace(self.mark(annot.c, ty), met) == met {
                     continue;
                 }
                 let node = annot.c.g.nodes[ty.0 as usize];
@@ -306,7 +309,7 @@ impl Decls {
             super::steps::tick();
             let argument = c.g.lists[(node.b + 1 + at) as usize];
             let argument = c.g.repr(argument);
-            c.g.nodes[argument.0 as usize].tag() == VAR && c.types.constrained(node.a, at)
+            c.types.constrained(node.a, at) && c.g.nodes[argument.0 as usize].tag() == VAR
         })
     }
 
@@ -454,7 +457,7 @@ pub(super) fn declared_instance(annot: &mut Annot<'_>, type_index: u32) -> Ty {
 }
 
 /// O(1): the node is a polymorphic type (`Tpoly`).
-fn is_polymorphic(c: &Checker, node: Node) -> bool {
+pub(super) fn is_polymorphic(c: &Checker, node: Node) -> bool {
     node.head & EXTENDED != 0 && c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly
 }
 

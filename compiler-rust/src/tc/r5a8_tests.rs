@@ -19,12 +19,15 @@ enum Answer {
     /// "Type _ should be an instance of _" (`Constraint_failed`): the text at
     /// the location and the two types.
     Fails(&'static str, &'static str, &'static str),
+    /// "In the definition of _, type _ should be _" (`Parameters_differ`):
+    /// the text at the location and the three names.
+    Differs(&'static str, &'static str, &'static str, &'static str),
     /// "The type constraints are not consistent": the text at the location.
     Inconsistent(&'static str),
     /// Any other error, which the new checker does not describe.
     Refuses,
 }
-use Answer::{Accepts, Fails, Inconsistent, Refuses};
+use Answer::{Accepts, Differs, Fails, Inconsistent, Refuses};
 
 /// Types as OCaml prints them: a named variable by its name, the others by
 /// the letters it has left.
@@ -93,7 +96,7 @@ fn answers(programs: &[(&str, Answer)]) {
                 assert_eq!(old, Verdict::Rejected, "{text}");
                 assert_eq!(side.decls.error, None, "{text}");
             }
-            Fails(at, ..) | Inconsistent(at) => {
+            Fails(at, ..) | Differs(at, ..) | Inconsistent(at) => {
                 assert_eq!(result, Err(Stop::Error), "{text}");
                 assert_eq!(old, Verdict::Rejected, "{text}");
                 let error = side.decls.error.expect(text);
@@ -102,6 +105,15 @@ fn answers(programs: &[(&str, Answer)]) {
                 assert_eq!(&text[range], at, "{text}");
                 if let Fails(_, left, right) = answer {
                     assert_eq!(error.kind, DeclErrorKind::ConstraintFailed, "{text}");
+                    assert_eq!(
+                        printed(&mut side, [error.left, error.right]),
+                        [left, right],
+                        "{text}"
+                    );
+                } else if let Differs(_, definition, left, right) = answer {
+                    assert_eq!(error.kind, DeclErrorKind::ParametersDiffer, "{text}");
+                    let name = side.decls.rows[error.definition as usize].name;
+                    assert_eq!(side.scopes.names.text(name), definition, "{text}");
                     assert_eq!(
                         printed(&mut side, [error.left, error.right]),
                         [left, right],
@@ -246,6 +258,30 @@ const PROGRAMS: &[(&str, Answer)] = &[
         "type rec t<'a> = {x: 'a} constraint 'a = u\nand u = array<int>\nand s = {f: t<array<int>>, g: t<array<string>>}",
         Fails("t<array<string>>", "t<array<string>>", "t<u>"),
     ),
+    (
+        "type rec t1 = {x: t2<int>}\nand t2<'p0> = array<'p0> constraint 'p0 = t0\nand t0 = bool",
+        Fails("t2<int>", "t2<int>", "t2<t0>"),
+    ),
+    (
+        "type rec t0 = bool\nand t1 = t2<int, unit>\nand t2<'p0, 'p1> = ('p1, (t0 as 'p0))",
+        Fails("t2<int, unit>", "t2<int, unit>", "t2<t0, 'a>"),
+    ),
+    (
+        "type rec t0 = {x: t1<string>} and t1<'p0> = int constraint 'p0 = int",
+        Fails("t1<string>", "t1<string>", "t1<int>"),
+    ),
+    (
+        "type rec t0 = C(t1<string>) and t1<'p0> = int constraint 'p0 = int",
+        Fails("t1<string>", "t1<string>", "t1<int>"),
+    ),
+    (
+        "type rec t0 = array<t1<string>> and t1<'p0> = int constraint 'p0 = int",
+        Fails("array<t1<string>>", "t1<string>", "t1<int>"),
+    ),
+    (
+        "type rec t1<'p0> = int constraint 'p0 = int and t0 = {x: t1<string>}",
+        Fails("t1<string>", "t1<string>", "t1<int>"),
+    ),
 ];
 
 /// A constraint over a use of a constrained abbreviation: of the type itself,
@@ -253,6 +289,49 @@ const PROGRAMS: &[(&str, Answer)] = &[
 /// whose own constraint then holds for the variables of this one
 /// (`Decls::settle_parameters`).
 const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
+    (
+        "type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>\ntype u = t0<int, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>\ntype u = t0<int, int>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a, 'b> = array<'b> constraint 'a = t0<'b, 'x>\ntype u = t0<array<string>, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a, 'b> = array<'b> constraint 'a = t0<'x, 'b>\ntype u = t0<array<string>, string>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'a, 'b> = int constraint 'a = t0<array<'b>, 'x>\ntype u = t0<int, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a> = array<'x> constraint 'a = t0<'x>",
+        Refuses,
+    ),
+    // The body names a variable that no parameter gives; today's checker
+    // accepts the first (CHECKER_DEPARTURES, G-7).
+    (
+        "type rec t0<'a> = option<'x> constraint 'a = t0<'x>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a> = array<'x> constraint 'a = array<t0<'x>>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'a> = {x: 'x} constraint 'a = t0<'x>",
+        Accepts,
+    ),
+    // Today's checker overflows its stack (CHECKER_DEPARTURES, G-5).
+    (
+        "type rec t1<'a> = int constraint 'a = ('x, 'y) and t2 = t1<t2>",
+        Refuses,
+    ),
     // Expansions while a group is open.
     (
         "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = (un<'a, int> as 'a)",
@@ -442,63 +521,6 @@ fn constraints_and_uses_have_ocamls_answers() {
     answers(PROGRAMS);
 }
 
-/// OCaml refuses each at `t2<int..>`; today's checker accepts all of them
-/// (docs/CHECKER_DEPARTURES.md, G-3).
-/// When it is fixed, this list goes to [`PROGRAMS`] and `Tally::excluded`
-/// goes away.
-const OLD_ACCEPTS: &[(&str, &str, &str, &str)] = &[
-    (
-        "type rec t1 = {x: t2<int>}\nand t2<'p0> = array<'p0> constraint 'p0 = t0\nand t0 = bool",
-        "t2<int>",
-        "t2<int>",
-        "t2<t0>",
-    ),
-    (
-        "type rec t0 = bool\nand t1 = t2<int, unit>\nand t2<'p0, 'p1> = ('p1, (t0 as 'p0))",
-        "t2<int, unit>",
-        "t2<int, unit>",
-        "t2<t0, 'a>",
-    ),
-];
-
-#[test]
-fn todays_checker_accepts_a_constraint_that_is_an_abbreviation() {
-    for &(text, at, left, right) in OLD_ACCEPTS {
-        let mut side = NewSide::new();
-        fails(&mut side, text, at, left, right);
-        assert!(matches!(old_judge(text), Verdict::Accepted(_)), "{text}");
-    }
-}
-
-/// OCaml refuses each at the use of `t1`; today's checker accepts all of them
-/// (docs/CHECKER_DEPARTURES.md, G-3). When it is fixed this list goes to
-/// [`PROGRAMS`].
-#[test]
-fn todays_checker_accepts_a_violated_constraint_on_a_dropped_parameter() {
-    for (text, at) in [
-        (
-            "type rec t0 = {x: t1<string>} and t1<'p0> = int constraint 'p0 = int",
-            "t1<string>",
-        ),
-        (
-            "type rec t0 = C(t1<string>) and t1<'p0> = int constraint 'p0 = int",
-            "t1<string>",
-        ),
-        (
-            "type rec t0 = array<t1<string>> and t1<'p0> = int constraint 'p0 = int",
-            "array<t1<string>>",
-        ),
-        (
-            "type rec t1<'p0> = int constraint 'p0 = int and t0 = {x: t1<string>}",
-            "t1<string>",
-        ),
-    ] {
-        let mut side = NewSide::new();
-        fails(&mut side, text, at, "t1<string>", "t1<int>");
-        assert!(matches!(old_judge(text), Verdict::Accepted(_)), "{text}");
-    }
-}
-
 /// "The type abbreviation t2 is cyclic", at its declaration
 /// (docs/CHECKER_DEPARTURES.md, G-5). The first is OCaml's answer. On the
 /// second OCaml overflows its stack, and the text is chosen: that of the
@@ -529,34 +551,19 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1969,
-            refused: 2857,
+            accepted: 1966,
+            refused: 1944,
             refused_later: 0,
-            excluded: 10,
-            tied: 3,
+            tied: 2,
             shared: 6,
             spelled: 8,
-            unasked: 147,
+            unasked: 1074,
             not_built: 0,
             declined: 0,
-            mutual: 49,
+            mutual: 44,
             mutual_accepted: 18
         }
     );
-}
-
-/// The new checker refuses `text` with `Constraint_failed` at `at` and with
-/// these two types.
-fn fails(side: &mut NewSide, text: &str, at: &str, left: &str, right: &str) {
-    let (result, arena) = side.check_with_arena(text);
-    assert_eq!(result, Err(Stop::Error), "{text}");
-    let error = side.decls.error.expect(text);
-    let loc = LocIdx(error.loc);
-    let range = arena.loc_start(loc).cnum as usize..arena.loc_end(loc).cnum as usize;
-    assert_eq!(&text[range], at, "{text}");
-    assert_eq!(error.kind, DeclErrorKind::ConstraintFailed, "{text}");
-    let types = printed(side, [error.left, error.right]);
-    assert_eq!(types, [left, right], "{text}");
 }
 
 /// n parameters each with a constraint; n uses, in one member and in n;
@@ -667,6 +674,31 @@ fn constraints_are_linear() {
         },
         true,
         150,
+    );
+    // The walk for the error of a refused group.
+    linear(
+        "an irregular chain of n",
+        |n| {
+            let each = |at: usize| match at + 1 == n {
+                true => format!("t{at}<'a> = g<t0<array<'a>>>"),
+                false => format!("t{at}<'a> = g<t{}<'a>>", at + 1),
+            };
+            format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
+        },
+        false,
+        400,
+    );
+    linear(
+        "an irregular group whose expansions double",
+        |n| {
+            let each = |at: usize| match at + 1 == n {
+                true => format!("t{at}<'a> = g<t0<array<'a>>>"),
+                false => format!("t{at}<'a> = g<(t{next}<'a>, t{next}<'a>)>", next = at + 1),
+            };
+            format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
+        },
+        false,
+        400,
     );
     const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
     linear(
@@ -905,6 +937,74 @@ fn the_properties_of_a_constrained_parameter() {
     assert!(types.injective(group + 2, 1));
 }
 
+/// The kind of the error of a group whose recursion is not regular: OCaml
+/// finds it before step 18, which refuses the same groups.
+const IRREGULAR: &[(&str, Answer)] = &[
+    (
+        "type g<'a> = int\ntype rec t<'a> = (int as 'a, g<t<string>>)",
+        Differs("type rec t<'a> = (int as 'a, g<t<string>>)", "t", "t<string>", "t<int>"),
+    ),
+    (
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = {f: m<g<u<'a>>, u<'a>>} and u<'a> = 'a",
+        Differs("and u<'a> = 'a", "u", "u<'a>", "u<g<u<'a>>>"),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a> = g<u<t<int>>> and u<'b> = g<'b>",
+        Differs("type rec t<'a> = g<u<t<int>>>", "u", "t<int>", "t<'a>"),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a> = g<u<'a>> and u<'b> = g<t<array<'b>>>",
+        Differs("type rec t<'a> = g<u<'a>>", "u", "t<array<'a>>", "t<'a>"),
+    ),
+    (
+        "type g<'a> = int\ntype c<'a> = int constraint 'a = array<'b>\ntype rec t<'a> = g<t<string>> constraint 'a = int",
+        Differs("type rec t<'a> = g<t<string>> constraint 'a = int", "t", "t<string>", "t<int>"),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a, 'b> = g<t<'b, 'a>>",
+        Differs("type rec t<'a, 'b> = g<t<'b, 'a>>", "t", "t<'b, 'a>", "t<'a, 'b>"),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a> = g<u<int>> and u<'b> = int constraint 'b = array<'c>",
+        Fails("type rec t<'a> = g<u<int>>", "u<int>", "u<array<'c>>"),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'a> = {x: t<string>} constraint 'a = int",
+        Fails("t<string>", "t<string>", "t<int>"),
+    ),
+    // The use closes no cycle: its expansion has a clash.
+    (
+        "type rec t0<'p> = int and t2<'p> = t0<t2<int>> constraint 'p = array<'x>",
+        Differs(
+            "and t2<'p> = t0<t2<int>> constraint 'p = array<'x>",
+            "t2",
+            "t2<int>",
+            "t2<array<'x>>",
+        ),
+    ),
+];
+
+#[test]
+fn irregular_groups_have_ocamls_errors() {
+    answers(IRREGULAR);
+}
+
+/// OCaml accepts the first text of each pair and refuses the second, the same
+/// use one declaration later. The new checker refuses both
+/// (docs/CHECKER_DEPARTURES.md, "Accepted here").
+#[test]
+fn a_use_ocaml_refuses_one_declaration_later() {
+    for (group, use_) in [
+        ("type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>", "{x: t0<int, string>}"),
+        ("type rec t0<'a, 'b> = int constraint 'a = t0<'b, 'x>", "t0<int, string>"),
+    ] {
+        for text in [format!("{group} and r = {use_}"), format!("{group}\ntype r = {use_}")] {
+            let answer = NewSide::new().judge(&text);
+            assert!(matches!(answer, Verdict::Rejected), "{text}: {answer:?}");
+        }
+    }
+}
+
 /// OCaml refuses these ("contains a cycle", "is cyclic", the last with the
 /// text at it) and the new checker
 /// accepts them: the expansion of each is finite, and what OCaml meets is the
@@ -935,4 +1035,3 @@ fn finite_expansions_ocaml_calls_a_cycle() {
         }
     }
 }
-

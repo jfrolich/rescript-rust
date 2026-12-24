@@ -121,6 +121,7 @@ pub(crate) mod decl;
 pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
 pub(crate) mod decl_properties;
+pub(crate) mod decl_regular;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]

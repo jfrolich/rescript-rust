@@ -7146,9 +7146,18 @@ mod tests {
                     }
                     made
                 }
-                (TypeDesc::Tconstr { .. }, _) if ctype::expand_abbrev_opt_once(ctx, self.env, t1).is_some() => {
+                (TypeDesc::Tconstr { .. }, _)
+                    if matches!(
+                        ctype::expand_abbrev_opt_once(ctx, self.env, t1, ctype::Clash::Undo),
+                        Ok(Some(_))
+                    ) =>
+                {
                     self.hit[13] = true;
-                    let expanded = ctype::expand_abbrev_opt_once(ctx, self.env, t1).unwrap();
+                    let Ok(Some(expanded)) =
+                        ctype::expand_abbrev_opt_once(ctx, self.env, t1, ctype::Clash::Undo)
+                    else {
+                        unreachable!("the guard has expanded it")
+                    };
                     self.pair(expanded, t2, depth + 1)
                 }
                 (TypeDesc::Tconstr { path: p1, args: a1, .. }, TypeDesc::Tconstr { path: p2, args: a2, .. })

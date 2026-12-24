@@ -1522,7 +1522,13 @@ impl Annot<'_> {
             self.st.values.push(copy);
         }
         self.c.g.copy_drain();
-        // `Checker::copy` after `Graph::copy` (expand.rs).
+        self.copied(first);
+    }
+
+    /// The pass `Checker::copy` runs after `Graph::copy` (expand.rs), over the
+    /// nodes a copy session made from `first` on. O(1) when no name is
+    /// memorized and no type has a descriptor, else 1 step a node made.
+    pub(crate) fn copied(&mut self, first: usize) {
         let cells = !self.c.extras.descriptors.is_empty();
         if self.c.memo.live != 0 || cells {
             self.c.extras.copying = true;

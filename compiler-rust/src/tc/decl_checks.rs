@@ -192,6 +192,13 @@ pub struct Checks {
     /// Written with the `Stop::Error` of [`Decls::build_parts`]: the type
     /// that is cyclic. Read by [`Decls::check_group`].
     pub cyclic: u32,
+    /// A type of the group has a variable that no parameter holds
+    /// (`Unbound_type_var`): refused after the walks, which have errors of
+    /// their own (compiler/ml/typedecl.ml:1595-1625).
+    pub unbound: bool,
+    /// A walk met a use that would have closed a cycle but is no instance of
+    /// its declaration ([`Decls::clashes`]).
+    pub clashed: bool,
     /// The uses whose expansions were entered.
     entered: Vec<Entered>,
     /// The parts an evaluation has to go to, the next one last.
@@ -293,6 +300,8 @@ impl Checks {
             fuel: _,
             direct,
             cyclic,
+            unbound,
+            clashed,
             entered,
             demands,
             passed,
@@ -328,6 +337,8 @@ impl Checks {
         *own = 0;
         *direct = false;
         *cyclic = NONE;
+        *unbound = false;
+        *clashed = false;
         entered.clear();
         demands.clear();
         passed.clear();
@@ -1074,6 +1085,7 @@ impl Decls {
         checks.entered.clear();
         checks.demands.clear();
         checks.cyclic = NONE;
+        checks.unbound = false;
         let others = checks.others as usize..foreign.rows.len();
         checks.others = others.end as u32;
         self.new_parts(c)?;
@@ -1097,14 +1109,7 @@ impl Decls {
         if self.checks.member_parts {
             self.walk_members(c)?;
         }
-        self.walk_parameters(c)?;
-        if self.checks.any_dropped {
-            self.same_parameters(c)?;
-        }
-        if !self.checks.stuck.is_empty() {
-            self.stop_expansions(c);
-        }
-        Ok(())
+        self.walk_parameters(c)
     }
 
     /// O(1): [`Decls::stop_expansions`] ran for this group.
@@ -1119,7 +1124,10 @@ impl Decls {
     /// drops its argument, so no type is below itself). 1 step a declaration
     /// and a search among the uses. Runs for a unit that is refused.
     #[cold]
-    fn stop_expansions(&mut self, c: &mut Checker) {
+    pub(super) fn stop_expansions(&mut self, c: &mut Checker) {
+        if self.checks.stuck.is_empty() {
+            return;
+        }
         self.checks.stuck.sort_unstable();
         for type_index in self.group..self.group + self.group_len {
             #[cfg(test)]
@@ -1159,8 +1167,13 @@ impl Decls {
             return Ok(());
         }
         let stuck = self.checks.stuck.len();
+        self.checks.clashed = false;
         self.walk(c, NONE, NONE, NONE)?;
         self.checks.stuck.truncate(stuck);
+        // Nothing after this refuses such a use.
+        if self.checks.clashed {
+            return Err(Stop::Error);
+        }
         Ok(())
     }
 
@@ -1452,6 +1465,27 @@ impl Decls {
                 }
             };
             match state {
+                OPEN if self.clashes(c, at, used) => {
+                    // OCaml's expansion of the use has a clash too, and its
+                    // walk ends there (984-986). Step 18 refuses the use.
+                    self.checks.clashed = true;
+                    self.checks.stuck.push(at.manifest);
+                    self.checks.marks[index] = walk.marks + ENTERED;
+                    self.checks.items.push(Item {
+                        at,
+                        flags: flags | LEAVE,
+                    });
+                    for index in 0..node.arity() {
+                        #[cfg(test)]
+                        super::steps::tick();
+                        let child = child_of(c, at.manifest, node, index).expect("an argument");
+                        self.checks.items.push(Item {
+                            at: At { node: child, ..at },
+                            flags: SILENT,
+                        });
+                    }
+                    return Ok(());
+                }
                 OPEN => return Err(Stop::Error),
                 UNKNOWN => {
                     self.checks.items.push(item);
@@ -1522,6 +1556,56 @@ impl Decls {
             }
         }
         Ok(())
+    }
+
+    /// Whether an argument of the use `site` of `used` has another structure
+    /// than its parameter: what would be a cycle through the use is none.
+    /// Asked once for a use of a type whose walk is under way, which a
+    /// refused group has. 1 step a part, [`Decls::bound`] and
+    /// [`Decls::evaluate`].
+    #[cold]
+    fn clashes(&mut self, c: &Checker, site: At, used: u32) -> bool {
+        let info = c.types.info(used);
+        if info.reserved & PLAIN_PARAMS != 0 {
+            return false;
+        }
+        let (base, entered) = (self.checks.demands.len(), self.checks.entered.len());
+        let clash = self.parts_of(used).any(|part| {
+            #[cfg(test)]
+            super::steps::tick();
+            let Part { parent, at, shape, .. } = self.checks.parts[part as usize];
+            let shape = match shape {
+                VARIABLE => return false,
+                SAME if parent != NONE => return false,
+                // An earlier parameter has its parts.
+                SAME => {
+                    let node = parameter(c, info.manifest, at);
+                    let own = At {
+                        node,
+                        manifest: info.manifest,
+                        env: NONE,
+                    };
+                    self.checks.fuel = LIMIT;
+                    match self.evaluate(c, own, base, false, false) {
+                        Head::Structure(shape) => shape.node,
+                        _ => return false,
+                    }
+                }
+                shape => shape,
+            };
+            self.checks.fuel = LIMIT;
+            let found = match self.bound(c, site, part) {
+                Head::Reached(at) => self.evaluate(c, at, base, false, false),
+                other => other,
+            };
+            match found {
+                Head::Stuck => true,
+                Head::Structure(at) => !same_structure(node_of(c, at.node), node_of(c, shape)),
+                _ => false,
+            }
+        });
+        self.checks.entered.truncate(entered);
+        clash
     }
 
     /// `part` is kept by the type `walk` is of. O(1).
@@ -1623,7 +1707,7 @@ impl Decls {
                     if walk == parameters {
                         *mark = parameters + PARAMETER;
                     } else if *mark != parameters + PARAMETER {
-                        return Err(Stop::Error);
+                        self.checks.unbound = true;
                     }
                     continue;
                 }
@@ -1662,7 +1746,8 @@ impl Decls {
     /// argument `t<'x>` with a new `'x`, since both are `int`. No expansion
     /// reads it, and OCaml leaves a type that holds itself there, without a
     /// variable (CHECKER_REWRITE 10.19, decision 62): such an argument is not
-    /// asked for a parameter. O(arguments).
+    /// asked for a parameter. One where the parameter is a variable is.
+    /// O(arguments).
     fn push_arguments(&mut self, c: &mut Checker, node: Node, index: u32, member: bool) {
         let plain = c.types.info(index).reserved & PLAIN_PARAMS != 0;
         self.checks.member_parts |= member && !plain;
@@ -1670,7 +1755,7 @@ impl Decls {
         let own = !plain && self.names_itself(index);
         for at in 0..node.arity() {
             let argument = c.g.lists[(node.b + 1 + at) as usize];
-            if own {
+            if own && c.types.constrained(index, at) {
                 let argument = c.g.repr(argument);
                 if c.g.nodes[argument.0 as usize].tag() == VAR {
                     continue;
@@ -1696,12 +1781,15 @@ impl Decls {
     /// are its parameters, in order; else `Parameters_differ`.
     ///
     /// No abbreviation reaches itself through kept uses any more, so a way
-    /// back leads through a dropped one, and a group without those never
-    /// comes here. The abbreviations that reach each other are taken
+    /// back leads through a dropped one, and a group without those is done
+    /// with one load. The abbreviations that reach each other are taken
     /// together (the strongly connected sets of the uses, by Tarjan's walk)
     /// and each set is given to [`Decls::same_labels`]. 1 step a use and 2 a
     /// declaration, and that function's.
-    fn same_parameters(&mut self, c: &Checker) -> Result<(), Stop> {
+    pub(super) fn same_parameters(&mut self, c: &Checker) -> Result<(), Stop> {
+        if !self.checks.any_dropped {
+            return Ok(());
+        }
         // A state is 0, the number of a declaration on `order` (the first
         // met is 1), or `SET` for one whose set was done.
         self.uses_of_group(c);

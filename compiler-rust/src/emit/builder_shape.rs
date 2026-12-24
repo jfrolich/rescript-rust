@@ -70,11 +70,35 @@ pub(crate) struct Shape {
     exception: bool,
 }
 
+impl Shape {
+    /// Where the operands are among the `count` properties written. O(1).
+    pub(super) fn written(&self, count: usize) -> std::ops::Range<usize> {
+        usize::from(self.leading)..count - usize::from(self.trailing)
+    }
+
+    /// The run of `Builder::omitted`. O(1).
+    pub(super) fn run(&self) -> std::ops::Range<usize> {
+        self.omitted_at as usize..(self.omitted_at + self.omitted) as usize
+    }
+}
+
 /// An operand of a block that is not written: an optional field whose value
 /// is `undefined`. The operand's index, and in the low bit whether the
 /// `undefined` stands for the unit value. 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Omitted(u32);
+
+impl Omitted {
+    /// The operand's index. O(1).
+    pub(super) fn index(self) -> usize {
+        self.0 as usize >> 1
+    }
+
+    /// Whether it is the unit value. O(1).
+    pub(super) fn is_unit(self) -> bool {
+        self.0 & 1 == 1
+    }
+}
 
 /// A literal a constructor or a clause of a `switch` is told by, borrowed
 /// from the tag information. 24 bytes: a slice and a tag.
@@ -150,6 +174,9 @@ pub(crate) enum Operand<'r, 'a> {
     /// `undefined`, which the print form leaves out; `unit` as
     /// [`Builder::undefined`] takes it.
     Undefined { unit: bool },
+    /// What an assignment writes: a name or a member read, by the row of its
+    /// node.
+    Written(&'r AssignmentTarget<'a>),
 }
 
 /// The property a block writes each operand under. 24 bytes, one per
@@ -1083,9 +1110,9 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// The number of operands of a node this file builds, the omitted ones
-    /// counted: as many as its constructor was given. O(1). Panics on any
-    /// other node (T6g adds the kinds of `emit/builder.rs`).
+    /// The number of operands of a node, the omitted ones counted: as many as
+    /// its constructor was given. O(1). Panics on a function literal and on a
+    /// JSX element.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn arity(&self, expr: &Expression<'a>) -> usize {
         let row = self.row(expr);
@@ -1104,13 +1131,30 @@ impl<'a> Builder<'a> {
                 1 + node.quasi.expressions.len()
             }
             (Kind::Optional | Kind::Spread | Kind::Await | Kind::RecordRest, _) => 1,
-            (Kind::FlatCall, _) => 2,
-            (Kind::Json, _) => 0,
+            (Kind::FlatCall | Kind::Bin | Kind::In | Kind::StrAppend | Kind::Seq | Kind::Index, _) => 2,
+            (Kind::Cond, _) => 3,
+            (Kind::Not | Kind::Bnot | Kind::Typeof | Kind::IsNullish | Kind::Dot | Kind::Length, _) => 1,
+            // The unit value, the one argument, is not written.
+            (Kind::Call, Expression::CallExpression(node)) => 1 + node.arguments.len() + usize::from(row.aux),
+            (Kind::New, Expression::NewExpression(node)) => 1 + node.arguments.len(),
+            (
+                Kind::Var
+                | Kind::Named
+                | Kind::Qualified
+                | Kind::Number
+                | Kind::Str
+                | Kind::Bool
+                | Kind::Null
+                | Kind::Undefined
+                | Kind::Raw
+                | Kind::Json,
+                _,
+            ) => 0,
             (kind, _) => panic!("the operands of a {kind:?}"),
         }
     }
 
-    /// Operand `index` of a node this file builds, where it is, in the order
+    /// Operand `index` of a node, where it is, in the order
     /// its constructor was given them. O(1), and for a block O(log of the
     /// operands it leaves out). Panics as [`Builder::arity`] does and on an
     /// index that is not below it.
@@ -1152,6 +1196,28 @@ impl<'a> Builder<'a> {
                     None => return Operand::Undefined { unit: true },
                 }
             }
+            (Kind::Call, Expression::CallExpression(node)) => match index.checked_sub(1) {
+                None => &node.callee,
+                Some(at) => match node.arguments.get(at) {
+                    Some(value) => argument_value(value),
+                    None => return Operand::Undefined { unit: true },
+                },
+            },
+            (_, Expression::NewExpression(node)) => match index.checked_sub(1) {
+                None => &node.callee,
+                Some(at) => argument_value(&node.arguments[at]),
+            },
+            (_, Expression::UnaryExpression(node)) => &node.argument,
+            (_, Expression::BinaryExpression(node)) => [&node.left, &node.right][index],
+            (_, Expression::LogicalExpression(node)) => [&node.left, &node.right][index],
+            (_, Expression::ConditionalExpression(node)) => [&node.test, &node.consequent, &node.alternate][index],
+            (_, Expression::SequenceExpression(node)) => &node.expressions[index],
+            (_, Expression::StaticMemberExpression(node)) => &node.object,
+            (_, Expression::ComputedMemberExpression(node)) => [&node.object, &node.expression][index],
+            (_, Expression::AssignmentExpression(node)) => match index {
+                0 => return Operand::Written(&node.left),
+                _ => &node.right,
+            },
             // `callee.apply(null, args)`.
             (_, Expression::CallExpression(node)) => match index {
                 0 => callee(&node.callee).expect("the callee of a flat call"),

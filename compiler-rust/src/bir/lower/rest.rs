@@ -107,6 +107,10 @@ pub(crate) struct Fresh<'a> {
     pub(crate) next_order: &'a mut u32,
 }
 impl Fresh<'_> {
+    /// The name `var` prints from: that of its origin. O(1).
+    pub(crate) fn name(&self, a: &Pools, var: VarId) -> Name {
+        self.idents[a.vars.j_origin[var.index()].index()].name_atom()
+    }
     /// A new variable. A variable of a copied function literal has no
     /// identifier of its own until now: it prints as its origin. Amortized
     /// O(1).

@@ -1966,7 +1966,26 @@ fn spells(stage: Stage, group: &Group, old: &Verdict, new: &Verdict) -> bool {
         .filter(|&at| constrained(&group.0[at]))
         .map(|at| format!("t{at}"))
         .collect();
-    let text = |text: &str| Some(without_arguments(&unshared(&stage_text(text, stage))?, &names));
+    let text = |text: &str| {
+        let text = without_arguments(&unshared(&stage_text(text, stage))?, &names);
+        // The number of a variable counts those before it, of the arguments
+        // too.
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = String::new();
+        for (at, piece) in text.split('\'').enumerate() {
+            let digits = piece.len() - piece.trim_start_matches(|at: char| at.is_ascii_digit()).len();
+            let (number, rest) = piece.split_at(digits);
+            if at != 0 && digits != 0 {
+                let number = seen.iter().position(|&other| other == number).unwrap_or_else(|| {
+                    seen.push(number);
+                    seen.len() - 1
+                });
+                let _ = write!(out, "'{number}");
+            }
+            out.push_str(rest);
+        }
+        Some(out)
+    };
     match (old, new) {
         (Verdict::Accepted(old), Verdict::Accepted(new)) => {
             let old = text(old);
@@ -1997,7 +2016,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first ten
+/// What the seeds of a run without a difference said; the first nine
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -2007,10 +2026,6 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Today's checker accepts what it refuses with the abbreviations
-    /// without parameters written out, or with a constrained one made a
-    /// record ([`first_difference_from`]).
-    pub excluded: u32,
     /// Today's checker refuses a unit with [`tied_member`], which the new one
     /// accepts (CHECKER_DEPARTURES, G-1, G-4 and G-6): OCaml judges these, once.
     pub tied: u32,
@@ -2073,26 +2088,6 @@ pub(crate) fn first_difference_from(
         let old = old_judge(&text);
         (agree(stage, refusals, &old, &new), new == Verdict::Rejected)
     };
-    // Today's checker takes any argument for a parameter that a constraint
-    // makes an abbreviation without parameters (docs/CHECKER_DEPARTURES.md,
-    // G-3): with the abbreviation written
-    // out it refuses the unit, as the new one does. It does not look at a
-    // constraint on a parameter the manifest drops either: with a
-    // record in place of the manifest it does.
-    let excluded = |group: &Group| {
-        let text = source(group);
-        judge(&text) == Verdict::Rejected
-            && matches!(old_judge(&text), Verdict::Accepted(_))
-            && {
-                let plain = without_plain_names(group);
-                let records = with_ties_as_records(group);
-                let both = plain.as_ref().and_then(with_ties_as_records);
-                [plain, records, both]
-                    .iter()
-                    .flatten()
-                    .any(|group| old_judge(&source(group)) == Verdict::Rejected)
-            }
-    };
     let refuses_tied = |group: &Group| {
         let text = source(group);
         tied_member(group)
@@ -2125,14 +2120,12 @@ pub(crate) fn first_difference_from(
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
             (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
-            (Agreement::Differ, _) if excluded(&group) => tally.excluded += 1,
             (Agreement::Differ, _) if refuses_tied(&group) => tally.tied += 1,
             (Agreement::Differ, _) if shares(&group) => tally.shared += 1,
             (Agreement::Differ, _) if spells(&group) => tally.spelled += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| {
                     judged(group).0 == Agreement::Differ
-                        && !excluded(group)
                         && !refuses_tied(group)
                         && !shares(group)
                         && !spells(group)
@@ -2209,76 +2202,10 @@ pub(crate) fn tied_member(group: &Group) -> bool {
     })
 }
 
-/// The group with every use of an abbreviation without parameters replaced by
-/// its body, or `None` when it has none or one names itself.
-fn without_plain_names(group: &Group) -> Option<Group> {
-    fn replace(ty: &mut T, bodies: &[Option<T>], fuel: &mut u32) -> bool {
-        let mut changed = false;
-        while let T::Ref(target, _) = ty
-            && let Some(body) = &bodies[*target]
-        {
-            if *fuel == 0 {
-                return false;
-            }
-            *fuel -= 1;
-            *ty = body.clone();
-            changed = true;
-        }
-        for part in parts(ty) {
-            changed |= replace(part, bodies, fuel);
-        }
-        changed
-    }
-    let bodies: Vec<Option<T>> = group
-        .0
-        .iter()
-        .map(|decl| match (&decl.body, decl.arity) {
-            (Body::Abbreviation(ty), 0) => Some(ty.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut plain = group.clone();
-    let mut fuel = 1000;
-    let mut changed = false;
-    for decl in &mut plain.0 {
-        for ty in types_of(&mut decl.body) {
-            changed |= replace(ty, &bodies, &mut fuel);
-        }
-    }
-    (changed && fuel != 0).then_some(plain)
-}
-
-/// The group with every abbreviation that ties its parameters made a record
-/// of its body, or `None` when it has none.
-fn with_ties_as_records(group: &Group) -> Option<Group> {
-    fn ties(ty: &mut T) -> bool {
-        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
-    }
-    let mut records = group.clone();
-    let mut changed = false;
-    for decl in &mut records.0 {
-        let (body, constrained) = match &mut decl.body {
-            Body::Constrained(body, _) => (&mut **body, true),
-            body => (body, false),
-        };
-        if let Body::Abbreviation(ty) = body
-            && (constrained || ties(ty))
-        {
-            *body = Body::Record(vec![Field {
-                name: None,
-                mutable: false,
-                binders: 0,
-                ty: ty.clone(),
-            }]);
-            changed = true;
-        }
-    }
-    changed.then_some(records)
-}
-
-/// Whether a constrained abbreviation leads back to itself through another
-/// abbreviation of its group: today's checker can overflow its stack on such
-/// a unit (docs/CHECKER_DEPARTURES.md, G-5).
+/// Whether an abbreviation that leads back to itself has a constraint or
+/// names an abbreviation of its group that has one: today's checker can
+/// overflow its stack on such a unit (docs/CHECKER_DEPARTURES.md, G-5).
+/// A constraint that is a use of its own type is no such way back.
 pub(crate) fn constraint_leads_back(group: &Group) -> bool {
     fn names(ty: &mut T, out: &mut Vec<usize>) {
         if let T::Ref(target, _) = ty {
@@ -2289,33 +2216,34 @@ pub(crate) fn constraint_leads_back(group: &Group) -> bool {
         }
     }
     let mut group = group.clone();
-    // By declaration: what an abbreviation and its constraints name.
+    // By declaration: what an abbreviation and its constraints name, and
+    // whether it has some.
     let mut named = vec![Vec::new(); group.0.len()];
-    let mut constrained = Vec::new();
+    let mut constrained = vec![false; group.0.len()];
     for (at, decl) in group.0.iter_mut().enumerate() {
-        let abbreviation = match &decl.body {
-            Body::Constrained(body, _) => matches!(**body, Body::Abbreviation(_)),
-            body => matches!(body, Body::Abbreviation(_)),
+        let (body, constraints) = match &mut decl.body {
+            Body::Constrained(body, constraints) => (&mut **body, constraints.as_mut_slice()),
+            body => (body, &mut [][..]),
         };
-        if !abbreviation {
+        let Body::Abbreviation(ty) = body else {
             continue;
-        }
-        if matches!(decl.body, Body::Constrained(..)) {
-            constrained.push(at);
-        }
-        for ty in types_of(&mut decl.body) {
+        };
+        constrained[at] = !constraints.is_empty();
+        for (_, ty) in constraints {
             names(ty, &mut named[at]);
         }
+        named[at].retain(|&to| to != at);
+        names(ty, &mut named[at]);
     }
-    constrained.into_iter().any(|at| {
+    (0..named.len()).any(|at| {
         let mut met = vec![false; named.len()];
-        let mut work: Vec<usize> = named[at].iter().copied().filter(|&to| to != at).collect();
+        let mut work = named[at].clone();
         while let Some(next) = work.pop() {
             if !std::mem::replace(&mut met[next], true) {
                 work.extend(&named[next]);
             }
         }
-        met[at]
+        met[at] && (constrained[at] || named[at].iter().any(|&to| constrained[to]))
     })
 }
 

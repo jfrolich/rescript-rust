@@ -29894,33 +29894,6 @@ fixed: the new checker replaces it (R5c).
 
   OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
   expands them, and accepts it; today's checker compares them as written.
-- **G-3, open: wrong programs accepted.** A violated constraint of a type of
-  the group is not found when its manifest drops the parameter, nor when the
-  constraint is an abbreviation:
-
-  ```rescript
-  type rec t0 = {x: t1<string>}
-  and t1<'p0> = int constraint 'p0 = int
-  ```
-
-  ```rescript
-  type rec t1 = {x: t2<int>}
-  and t2<'p0> = array<'p0> constraint 'p0 = t0
-  and t0 = bool
-  ```
-
-  OCaml: "Constraints are not satisfied in this type. Type t1<string> should
-  be an instance of t1<int>", at `t1<string>`, and "Type t2<int> should be an
-  instance of t2<t0>", at `t2<int>` (`check_constraints_rec`,
-  typedecl.ml:819). Today's checker accepts both: the first in a field, a
-  constructor or a manifest, whichever declaration comes first; the second
-  also when `t0` is declared before the group, and when an alias makes the
-  constraint (`('p1, (t0 as 'p0))`). The new checker answers as OCaml does.
-  When this is fixed, remove this row, the tests
-  `todays_checker_accepts_a_constraint_that_is_an_abbreviation` and
-  `todays_checker_accepts_a_violated_constraint_on_a_dropped_parameter`, and
-  `Tally::excluded` with `without_plain_names` and `with_ties_as_records` of
-  the declaration oracle.
 - **G-4, open.** A member of the group as the argument of an earlier
   constrained type:
 
@@ -29947,7 +29920,10 @@ fixed: the new checker replaces it (R5c).
   (`a_constraint_that_leads_back_is_cyclic`). Today's checker overflows its
   stack too when the constraint does not lead back but the manifest does:
   `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which
-  OCaml crashes as well; the new checker refuses it. Until today's checker is fixed
+  OCaml crashes as well; the new checker refuses it. And on `type rec t1<'a> =
+  int constraint 'a = ('x, 'y) and t2 = t1<t2>`, where OCaml says "The
+  definition of t2 contains a cycle: t1<t2>"; the new checker refuses it.
+  Until today's checker is fixed
   the oracle does not run it on such a unit (`constraint_leads_back`,
   `Tally::unasked`).
 - **G-6, open.** A constraint that is a use of its own type, after another:
@@ -29958,6 +29934,13 @@ fixed: the new checker replaces it (R5c).
 
   OCaml accepts it, as does the new checker; today's checker refuses it. The
   oracle counts such units with those of G-1 (`Tally::tied`).
+
+- **G-7, open: wrong programs accepted.** A variable of the body that only a
+  constraint on the declaration's own type names:
+  `type rec t0<'a> = array<'x> constraint 'a = t0<'x>`, and the same with
+  `option<'x>`. OCaml: "In this definition, a type variable cannot be deduced
+  from the type parameters", at the declaration. The new checker refuses them
+  (`USES_IN_CONSTRAINTS` in `r5a8_tests.rs`).
 
 ### Accepted here and not by OCaml, and the other way round
 
@@ -29981,7 +29964,11 @@ type c<'a> = 'a constraint 'a = int
 | `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
 | `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+| `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
 
 Each of the first six has an expansion that ends, which
-`finite_expansions_ocaml_calls_a_cycle` reads. The last has none; OCaml
-refuses it with one member, `type rec t = c<t>`.
+`finite_expansions_ocaml_calls_a_cycle` reads. The seventh has none;
+OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
+is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
+the same use in the next declaration, and in the same group when the body is
+`array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).

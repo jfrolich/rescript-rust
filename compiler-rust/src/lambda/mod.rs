@@ -640,6 +640,15 @@ impl Lambda {
                         Constant::JsFalse
                     })
                 }
+                // compiler/ml/lambda.ml:1042-1053: by their runtime values.
+                (
+                    Primitive::Pintcomp(op @ (Comparison::Eq | Comparison::Neq)),
+                    Constant::Constructor(x),
+                    Constant::Constructor(y),
+                ) => {
+                    let same = crate::types::variant_runtime::same_literal_value(&x.literal, &y.literal);
+                    if same == (*op == Comparison::Eq) { Lambda::true_() } else { Lambda::false_() }
+                }
                 // lam.ml:514-532 — int arithmetic (skip Pdivint/Pmodint when bb=0).
                 (
                     Primitive::Paddint

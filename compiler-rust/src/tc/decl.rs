@@ -366,15 +366,20 @@ pub enum DeclErrorKind {
     InconsistentConstraint,
     /// `Constraint_failed` (819): a use whose arguments are no instance of
     /// its declaration, and an instance of the declaration, at the type of
-    /// the member the use is in.
+    /// the member the use is in; or the same found by `check_recursion`
+    /// (1046), at the declaration.
     ConstraintFailed,
+    /// `Parameters_differ` (1020-1026): a use of the declaration at the
+    /// location in the expansion of its manifest, and that type with its own
+    /// parameters.
+    ParametersDiffer,
     /// `Recursive_abbrev` (938-944) of a type that a constraint names: that
     /// type, twice, at its declaration. The other cycles have no
     /// [`DeclError`] yet.
     RecursiveAbbrev,
 }
 
-/// What the reporter (R8c) is told of an error of a group: 16 bytes.
+/// What the reporter (R8c) is told of an error of a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DeclError {
@@ -382,6 +387,9 @@ pub struct DeclError {
     pub loc: u32,
     pub left: Ty,
     pub right: Ty,
+    /// The type "in the definition of" which `left` stands
+    /// ([`DeclErrorKind::ParametersDiffer`]), else `NONE`.
+    pub definition: u32,
 }
 
 impl Decls {
@@ -598,6 +606,7 @@ impl Decls {
             loc,
             left,
             right,
+            definition: NONE,
         });
         Stop::Error
     }
@@ -664,7 +673,18 @@ impl Decls {
             let kind = DeclErrorKind::RecursiveAbbrev;
             return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
         }
-        self.check_constraints(annot, group)?;
+        // Steps 14, 15 and 18. Which of them refuses decides nothing but the
+        // error, so that is asked when one does.
+        let regular = self.same_parameters(annot.c);
+        self.stop_expansions(annot.c);
+        let checked = match self.checks.unbound {
+            true => Err(Stop::Error),
+            false => self.check_constraints(annot, group),
+        };
+        if let Err(stop) = regular.and(checked) {
+            self.irregular(annot, group);
+            return Err(stop);
+        }
         self.settle_parameters(annot);
         if self.stopped_expansions() {
             debug_assert!(false, "a use that is no instance passed step 18");
@@ -1309,7 +1329,7 @@ fn generic_variable(g: &mut Graph) -> Ty {
 
 /// The generic node of a declaration's type over its own parameters. O(1)
 /// plus the copy of the list. (R5a-4)
-fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
+pub(super) fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
     let b = g.lists.len() as u32;
     g.lists.push(Ty(NONE));
     g.lists.extend_from_slice(params);
@@ -1624,7 +1644,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
-        assert_eq!(std::mem::size_of::<DeclError>(), 16);
+        assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
 
     /// The variances of [`PREDEFINED`] are those of `types/variance.rs`.

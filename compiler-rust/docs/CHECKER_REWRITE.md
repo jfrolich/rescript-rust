@@ -11663,9 +11663,8 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    hand-written table: `t<int, string>` is an error, `t<'x, k<'v>>`
    has its two arguments one node) and
    `a_type_without_plain_parameters_is_declined` (R5a-1). The same
-   from source is first reachable in R5a-8, which builds constraints;
-   its design turn adds the six programs above as generated-group
-   classes.
+   from source is in `r5a8_tests.rs`, a test for each reader of
+   `PLAIN_PARAMS`, and in the generated groups with constraints.
 6. **A stub of a recursive group is an abbreviation whose body is a
    node, not a template.** `enter_type` gives a declaration with a
    manifest the manifest `newvar ()`, which is NOT generic, so
@@ -12743,7 +12742,8 @@ decided or owed; each has a `State:` line.
    `State:` the test of R5a-1 and the prototype follow OCaml and are
    right. Today's checker is corrected by a pull request of its own.
 7. *Items that had no owner.* `check_manifest_annotation` (typedecl.ml
-   1650-1653): R5a-8's design turn, with the constraints. The two
+   1650-1653): it does nothing without a runtime attribute on the
+   declaration (355-360), and such a declaration declines until R6c. The two
    hashes the parse tree imposes (open question 3): a parser task on
    the project's queue, measured when R5a-10 runs units. The
    application's count of declaration-only units (open question 5):
@@ -13622,7 +13622,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     it was made, so those parts are read as the argument of `'q`. The first
     draft walked the parameter beside the argument; nothing it found was
     new, and it is gone. A constraint that is written can hold a variable
-    that is no parameter: R5a-8 has to look at this again.
+    that is no parameter: 10.19, decision 62, has those.
 46. **`Parameters_differ` is a labelling.** OCaml starts at each abbreviation
     with parameters, follows the expansions inside the group, each
     constructor once on a way (`prev_exp`) and each type once at all
@@ -13637,7 +13637,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     argument of every use, expanded, the variable with the position of the
     parameter it stands for. That an argument is an instance of its
     parameter, and that the arguments of two parameters that are one variable
-    are one, is step 18's to refuse (R5a-8): it is not asked here, though such
+    are one, is step 18's to refuse (10.19, decisions 61 and 65): it is not asked here, though such
     a unit can be refused here already. OCaml refuses it at step 14, with that
     step's text: with `type g<'a> = int`, `type rec t<'a> = (int as 'a, g<t<string>>)`
     is "In the definition of t, type t<string> should be t<int>".
@@ -13655,7 +13655,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     `type rec t = g<u<int>> and u<'b> = g<t>` is refused from `u`.
     An error stops the check, as in OCaml, at whichever use is met first.
     OCaml's other error here, `Constraint_failed` (1046), is
-    `check_constraints`' too: R5a-8.
+    `check_constraints`' too: 10.19, decision 65.
 47. **Marks.** `Decls::marks` hands out numbers that no walk has used, and a
     table by node holds the last one a node got. `cyclic_abbrev` uses them
     too. Nothing is cleared between declarations or on the way out of an error.
@@ -13730,7 +13730,7 @@ abbreviation with tied parameters, some of them with a member in it.
 | `generate_ring`, cycles of 1 to 40 | 2,500 | 1,152 | 1,254 | 0 | 94 |
 | `generate_hidden_ring`, recursion below a dropped argument | 2,500 | 2,030 | 377 | 0 | 93 |
 | `generate` | 2,000 | 1,642 | 358 | 0 | 0 |
-| `generate_abbreviations` | 2,000 | 881 | 1,113 | 6 | 0 |
+| `generate_abbreviations` | 2,000 | 880 | 1,113 | 7 | 0 |
 | `generate_records` | 800 | 428 | 288 | 33 | 51 |
 | `generate_mutual` | 500 | 170 | 261 | 36 | 33 |
 | `generate_variants` | 800 | 422 | 330 | 27 | 21 |
@@ -13773,10 +13773,7 @@ accepts and it refuses. Four such programs are in
 `r5a6_tests::OLD_DIFFERS_FROM_OCAML`. R5c removes it. It also refuses
 `un<s, t>` of decision 49. Both are in CHECKER_DEPARTURES, G.
 
-**Owed.** A constraint that is written, and with it a variable of a
-parameter that is no parameter (decision 45): R5a-8, as the verdict for
-decision 49 and the refusals of decision 46 whose text is
-`Parameters_differ`'s. A cycle through an object type or a polymorphic
+**Owed.** What R5a-8 owed here is in 10.19: decisions 62, 63 and 65. A cycle through an object type or a polymorphic
 variant, which starts with nothing above it
 (`rec_ok`, 953-957): the slice that builds rows, R6b. `check_recursion` with
 a private abbreviation: R6f.
@@ -14264,4 +14261,47 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     annotation compares the arguments with the declared parameters
     (`Annot::fits`), and unifies only when they do not have that structure. A
     unification has an occurrence test for each variable, which made n uses
-    one in the other n * n steps.
+    one in the other n * n steps. The expansion of a use while its group is
+    open does the same (`Checker::bind_fitting`), and what it binds without a
+    unification cannot make a cycle (`TypeTable::acyclic`).
+65. **The error of an irregular group** (decision 46). OCaml walks the
+    expansions of each manifest before step 18 (1006-1063), so a group that
+    only step 18 refuses here has `Parameters_differ` there when the walk
+    finds a use of the declaration with other arguments, and
+    `Constraint_failed` at the declaration, not at the use, when a use it
+    expands is no instance (1046). `Decls::irregular` makes that walk, for a
+    group that is refused already: 1 << 16 steps at most, then the error is
+    that of the check that refused. The types named are those of a unit that
+    is dropped, so the walk may bind them. For the same reason a variable that
+    no parameter holds is refused after the walks (1595-1625), and a use that
+    is no instance closes no cycle (`Decls::clashes`): OCaml's expansion of it
+    has a clash, which ends its walk (984-986).
+    Of 1,992 generated units that OCaml refuses for a constraint, 1,958 have
+    its error at its place. All 34 others are refused too: 23 without a
+    [`DeclError`] and 11 with another one. They have several errors at once,
+    or a use that OCaml's own unification has changed before it is compared.
+
+**Evidence.** The oracle on the whole item text: 5,000 seeds of
+`generate_constrained` against today's checker, 1,966 accepted by both and
+1,944 refused by both. The others are counted by shape: 1,074 on which today's
+checker can overflow its stack and is not asked (CHECKER_DEPARTURES, G-5), 2
+where it is wrong (G-4, G-6), 6 and 8 that differ in which nodes are shared and
+in how the argument of a constrained abbreviation is spelled.
+
+OCaml, asked once, on units with their verdicts:
+
+| Units | Asked | Accepted by both | Refused by both | Accepted here only | Refused here only |
+|---|---:|---:|---:|---:|---:|
+| written constraints | 25,000 | 9,965 | 14,977 | 6 | 0 |
+| tied parameters, a ring that meets one | 416 | 31 | 385 | 0 | 0 |
+| tied parameters, two classes of the review of R5a-6 | 21,000 | 8,752 | 12,147 | 52 | 0 |
+| structured parameters, the same review | 5,000 | 940 | 4,056 | 0 | 1 |
+
+What is left of each row overflowed OCaml's stack or did not end in time: 52,
+0, 49 and 3 units. The one refused here is the mutual loop of decision 62; most of
+those accepted here are its cycles that OCaml's own links make.
+
+The tests assert steps in proportion to n at 1,000 and 10,000
+(`constraints_are_linear`): constraints on n parameters and n on one, n uses of
+a constrained type in one member and in n, uses nested n deep, a group in which
+each uses the next, n later declarations, and expansions of all these.

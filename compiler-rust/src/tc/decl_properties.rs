@@ -850,7 +850,10 @@ impl Decls {
             while let Some(child) = c.child(node, at) {
                 #[cfg(test)]
                 super::steps::tick();
-                if node.tag() == CONSTR && self.is_new_variable(c, node.a, child, marks) {
+                if node.tag() == CONSTR
+                    && c.types.constrained(node.a, at)
+                    && self.is_new_variable(c, node.a, child, marks)
+                {
                     at += 1;
                     continue;
                 }

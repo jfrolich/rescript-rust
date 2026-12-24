@@ -59,9 +59,7 @@ fn generated_abbreviations_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 880,
-            refused: 1119,
-            // Seed 642 (CHECKER_DEPARTURES, G).
-            excluded: 1,
+            refused: 1120,
             ..Tally::default()
         }
     );
@@ -83,7 +81,6 @@ fn generated_groups_agree_with_todays_checker() {
             accepted: 1642,
             refused: 358,
             refused_later: 0,
-            excluded: 0,
             tied: 0,
             shared: 0,
             spelled: 0,

@@ -282,10 +282,8 @@ pub fn check_flatten(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<
     generator.set_current_stamp(stamp);
     let mut legacy = arena.clone();
     let expected = crate::lambda::lam_pass_deep_flatten::deep_flatten(&mut legacy, root, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -356,10 +354,8 @@ pub fn check_exits(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()
         anyhow::bail!("{unit}: lambda-exits ordered count mismatch");
     }
     let expected = crate::lambda::lam_pass_exits::simplify_exits(&mut legacy, expected, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -857,10 +853,8 @@ pub fn check_alias(
         Ok(exported) => exported,
         Err(reason) => return report(unit, STAGE, Some(reason.0), None),
     };
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -931,6 +925,38 @@ mod tests {
                 crate::driver::compile_source_to_js_with_options(source, "Guard.res", &options)
                     .unwrap();
             assert!(output.contains("\n  g(3);\n  g(4);\n") && !output.contains("else"), "{output}");
+        }
+    }
+
+    /// A switch of which nothing is left is the empty block of `S.if_`
+    /// (compiler/core/js_stmt_make.ml:256-260), and joins what stands before
+    /// it as that does (js_output.ml:117-138).
+    #[test]
+    fn an_unused_value_before_an_empty_switch_follows_append_output() {
+        const SWITCH: &str = "switch k {| A(_) => a | B(_) => c | C => a | D => c}";
+        for (unused, in_comma) in [
+            ("{let _ = g(); SWITCH}", false),
+            ("{let _ = g(); let _ = -a; SWITCH}", true),
+            ("{let _ = g(); let _ = q ? a : c; SWITCH}", true),
+            ("{let _ = g(); let _ = {let _ = -a; SWITCH}; c}", true),
+            ("{let _ = {let _ = SWITCH; c}; g()}", true),
+        ] {
+            let source = format!(
+                "type k = A(int) | B(int) | C | D\n\
+                 external neg: int => int = \"%negint\"\n\
+                 @val external g: unit => int = \"g\"\n\
+                 @val external h: int => unit = \"h\"\n\
+                 let f = (a: int, c: int, q, k) => h({{let _ = {}; 1}})",
+                unused.replace("SWITCH", SWITCH).replace("-a", "neg(a)")
+            );
+            let expected = if in_comma { "  h((g(), 1));\n" } else { "  g();\n  h(1);\n" };
+            for backend in [BackendMode::Legacy, BackendMode::Check] {
+                let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+                let output =
+                    crate::driver::compile_source_to_js_with_options(&source, "Switch.res", &options)
+                        .unwrap();
+                assert!(output.contains(expected), "{unused}\n{output}");
+            }
         }
     }
 

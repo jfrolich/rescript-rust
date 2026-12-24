@@ -99,7 +99,7 @@ pub const IMMEDIATE_TYPE: u8 = 4;
 pub const ROW_TYPE: u8 = 8;
 /// [`TypeInfo::reserved`]: the expansion of the type takes what it needs of
 /// the arguments by the type's [`Projected`] rows and unifies nothing
-/// ([`Checker::project`]). On an abbreviation without [`PLAIN_PARAMS`], once
+/// (`Checker::project`). On an abbreviation without [`PLAIN_PARAMS`], once
 /// every use of it is known to be an instance of its declaration: an
 /// annotation makes its uses so (`Annot::unify_params`), and step 18 has
 /// checked those of its own group. Written by `Decls::install_projection`.
@@ -165,7 +165,7 @@ pub struct Projected {
     pub node: u32,
 }
 
-/// An expansion under way in [`Checker::project`]: the next of its rows, and
+/// An expansion under way in `Checker::project`: the next of its rows, and
 /// where what they found starts in [`Checker::projected`]. 16 bytes.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -1345,7 +1345,7 @@ impl Checker {
     /// node's level (`unify1_var`, ctype.ml:2216): O(arity) and one compare
     /// each. A parameter that is not a fresh variable (a constrained
     /// declaration) is unified with [`Checker::unify`], or for a type with
-    /// [`PROJECTS`] all of them are read by [`Checker::project`], which gives
+    /// [`PROJECTS`] all of them are read by `Checker::project`, which gives
     /// a parameter linked before it the same argument; in every mode but
     /// `Unif` that runs under a speculation opened at that parameter, and a
     /// clash restores it: `Safe` then does not expand (`try_expand_safe`,
@@ -1669,7 +1669,7 @@ impl Checker {
         result
     }
 
-    /// The loop of [`Checker::project`], which states its cost: until the
+    /// The loop of `Checker::project`, which states its cost: until the
     /// expansions above `under` are done.
     fn project_rows(&mut self, under: usize) -> Result<(), Clash> {
         while let Some(&projection) = self.projections.last() {
