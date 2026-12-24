@@ -13684,7 +13684,8 @@ tests assert these numbers, and those of 10.16 did not change. `not_built` is
 | the units over a library of 10.18 | 2,600 | 1,551 | 1,049 | 0 | 0 |
 
 The groups of the real sources (10.18) are compared on the whole text too,
-no difference: 369 of the runtime library and 562 of `tests/tests` judged.
+no difference: 369 of the runtime library and 565 of `tests/tests` judged
+(8 of these in verdict only).
 
 OCaml, asked once, prints no variance. So each unit accepted here was asked
 twice more: with an alias of every type that has the strongest signs its

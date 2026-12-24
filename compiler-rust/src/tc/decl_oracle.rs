@@ -2425,6 +2425,19 @@ pub(crate) fn plain_layout(constructors: &[(&str, bool)]) -> String {
     format!("unboxed=false tag_name=None [{}]", cases.join(", "))
 }
 
+/// `text` with the universal variable `variable` (`!3`) as a variable (`'3`).
+fn with_variable(text: &str, variable: &str) -> String {
+    let mut parts = text.split(variable);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let longer = part.starts_with(|next: char| next.is_ascii_digit());
+        out.push(if longer { '!' } else { '\'' });
+        out.push_str(&variable[1..]);
+        out.push_str(part);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2584,17 +2597,4 @@ mod tests {
         );
         assert!(stage_text(&signature, Stage::Properties).contains("  variance ["));
     }
-}
-
-/// `text` with the universal variable `variable` (`!3`) as a variable (`'3`).
-fn with_variable(text: &str, variable: &str) -> String {
-    let mut parts = text.split(variable);
-    let mut out = parts.next().unwrap_or_default().to_string();
-    for part in parts {
-        let longer = part.starts_with(|next: char| next.is_ascii_digit());
-        out.push(if longer { '!' } else { '\'' });
-        out.push_str(&variable[1..]);
-        out.push_str(part);
-    }
-    out
 }
