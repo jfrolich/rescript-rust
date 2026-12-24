@@ -8267,8 +8267,10 @@ fn subst_with_memo(
     };
 
     // 2. Memorize BEFORE instantiation (OCaml: memorize_abbrev abbrev priv path ty body0)
-    if let TypeDesc::Tconstr { path, .. } = &*ctx.get_desc(ctx.repr(ty)) {
+    let mut own_abbrev = memo_ref;
+    if let TypeDesc::Tconstr { path, abbrev, .. } = &*ctx.get_desc(ctx.repr(ty)) {
         let path = *path;
+        own_abbrev = *abbrev;
         ctx.memorize_abbrev_expansion(
             memo_ref,
             private_flag,
@@ -8281,12 +8283,13 @@ fn subst_with_memo(
     // 3. Set global abbreviations context so copy_type_cached can use find_repr.
     // A nullary constructor memorizes in the shared table, but its body is
     // copied with the constructor's own memo (`abbreviations := abbrev`,
-    // ctype.ml:1127, not the `proper_abbrevs` of 1124). With the shared table
-    // every constructor of the copy would seem to have a memorized expansion
-    // (`has_cached_expansion`), and two of the same name would be expanded
-    // where OCaml links them.
+    // ctype.ml:1126, not the `proper_abbrevs` of 1124): a link to the memo of
+    // the expansion that made the constructor (ctype.ml:797-799), or empty.
+    // With the shared table every constructor of the copy would seem to have
+    // a memorized expansion (`has_cached_expansion`), and two of the same name
+    // would be expanded where OCaml links them.
     let body_memo = if memo_ref == ctx.simple_abbrevs_memo() {
-        AbbrevMemoRef::nil()
+        own_abbrev
     } else {
         memo_ref
     };
