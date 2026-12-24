@@ -47,6 +47,8 @@ enum T {
     Call(Box<T>, Vec<T>),
     Array(Vec<T>),
     Tuple(Vec<T>),
+    /// A tuple that is a constant: its mutability is `NA`.
+    Constant(Vec<T>),
     /// A record whose fields `f0`, `f1`, ... are optional.
     Record(Vec<T>),
     /// `Some(value)` that prints as its value.
@@ -190,6 +192,10 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             ExprKind::Call(f, args, a.call_id(CallInfo::default()))
         }
         Array(items) => ExprKind::Array(list(items, a), MutableFlag::Mutable),
+        Constant(items) => {
+            let items = list(items, a);
+            ExprKind::CamlBlock(items, MutableFlag::NA, a.tag_id(TagInfo::Tuple))
+        }
         Tuple(items) => {
             let items = list(items, a);
             ExprKind::CamlBlock(items, MutableFlag::Immutable, a.tag_id(TagInfo::Tuple))
@@ -292,11 +298,11 @@ fn built<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             let mark = pushed(items, b, pool);
             b.array(mark, 1)
         }
-        Tuple(items) | Record(items) => {
-            let tag = if matches!(t, Tuple(_)) { TagInfo::Tuple } else { record(items.len()) };
+        Tuple(items) | Constant(items) | Record(items) => {
+            let tag = if matches!(t, Record(_)) { record(items.len()) } else { TagInfo::Tuple };
             let mark = pushed(items, b, pool);
             pool.tags.push(tag.clone());
-            b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, 0)
+            b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, if matches!(t, Constant(_)) { 2 } else { 0 })
         }
         Some(x) => {
             let x = built(x, b, pool);
@@ -362,6 +368,7 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Call(f, args) => Call(each(f), args.iter().map(|x| *each(x)).collect()),
         Array(items) => Array(items.iter().map(|x| *each(x)).collect()),
         Tuple(items) => Tuple(items.iter().map(|x| *each(x)).collect()),
+        Constant(items) => Constant(items.iter().map(|x| *each(x)).collect()),
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
@@ -508,6 +515,8 @@ fn values() -> Vec<T> {
         Array(vec![v(1), Int(2)]),
         Array(vec![effect()]),
         Tuple(vec![v(1), v(2)]),
+        Tuple(vec![Int(1)]),
+        Constant(vec![Int(1)]),
         Tuple(vec![v(1), effect()]),
         Record(vec![v(1), Undefined(false), Undefined(true), v(2)]),
         Record(vec![v(1), Undefined(true), Undefined(true), v(2)]),

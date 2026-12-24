@@ -45,6 +45,14 @@ function float() {
   return f(f(1.5) == null);
 }
 
+function unit() {
+  return f(f(undefined) === null || f() === undefined);
+}
+
+function comment() {
+  return f(f(/* [] */0) === null || f(0) === undefined);
+}
+
 function char() {
   return f(f(/* 'a' */97) === null || f(97) === undefined);
 }
@@ -218,6 +226,44 @@ function clauses(y) {
   }) === undefined);
 }
 
+function shadowed(r) {
+  let name_ = r.name;
+  f(name_);
+  return f(f(() => f(name)) == null);
+}
+
+function shadows() {
+  let name = f(1);
+  f([
+    name,
+    name
+  ]);
+  return f(f(() => f([
+    globalThis.name,
+    name
+  ])) == null);
+}
+
+let hidden = f(2);
+
+function only() {
+  return f(f(() => f(hidden)) == null);
+}
+
+function nested(x) {
+  let y = f(x);
+  f(f(() => f(() => f([
+    x,
+    y
+  ]))) == null);
+  let after = f(y);
+  return y => f([
+    after,
+    y,
+    x
+  ]);
+}
+
 export {
   M$1 as M,
   isNull,
@@ -230,6 +276,8 @@ export {
   imported,
   floats,
   float,
+  unit,
+  comment,
   char,
   bigints,
   strings,
@@ -254,5 +302,9 @@ export {
   statements,
   branches,
   clauses,
+  shadowed,
+  shadows,
+  only,
+  nested,
 }
-/* m Not a pure module */
+/* hidden Not a pure module */

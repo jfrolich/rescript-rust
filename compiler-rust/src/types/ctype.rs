@@ -9338,9 +9338,15 @@ fn unify_types(
         // them. It shows only where instances are traced: the expansion puts
         // an abbreviation in its instance set, so the lowering refuses the
         // type itself, which the error then names, and not its expansion.
-        // A variable does not get to `unify2`.
-        let is_var = |ty| matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..));
-        let (head1, head2) = if expands_gadt_instances(ctx, env) && !is_var(t1) && !is_var(t2) {
+        // A variable gets to `unify2` only against a constructor it occurs in
+        // (2239-2240).
+        let reaches_unify2 = |ty, other| match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                matches!(&*ctx.borrow_desc(other), TypeDesc::Tconstr { .. }) && deep_occur(ctx, ty, other)
+            }
+            _ => true,
+        };
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
             expand_heads_unif(ctx, env, t1, t2)?
         } else {
             (t1, t2)
@@ -12010,22 +12016,6 @@ pub fn compute_variance_decl(
     if let Some(manifest) = decl.type_manifest {
         mn.push((false, manifest));
     }
-    let for_constr = |args: &super::decl::ConstructorArguments| -> Vec<(bool, TypeExprRef)> {
-        match args {
-            super::decl::ConstructorArguments::CstrTuple(tys) => {
-                tys.iter().map(|ty| (false, *ty)).collect()
-            }
-            super::decl::ConstructorArguments::CstrRecord(labels) => labels
-                .iter()
-                .map(|label| {
-                    (
-                        label.ld_mutable == super::asttypes::MutableFlag::Mutable,
-                        label.ld_type,
-                    )
-                })
-                .collect(),
-        }
-    };
     let is_abstract = matches!(decl.type_kind, super::TypeKind::TypeAbstract);
     match &decl.type_kind {
         super::TypeKind::TypeAbstract | super::TypeKind::TypeOpen => compute_variance_type(
@@ -12042,7 +12032,7 @@ pub fn compute_variance_decl(
         {
             let mut tyl = mn;
             for cstr in constructors {
-                tyl.extend(for_constr(&cstr.cd_args));
+                tyl.extend(constructor_fields(&cstr.cd_args));
             }
             compute_variance_type(
                 ctx,
@@ -12062,7 +12052,7 @@ pub fn compute_variance_decl(
             let mut tll: Vec<VariancePart> =
                 mn.into_iter().map(|field| (vec![field], None)).collect();
             for cstr in constructors {
-                tll.push((for_constr(&cstr.cd_args), cstr.cd_res));
+                tll.push((constructor_fields(&cstr.cd_args), cstr.cd_res));
             }
             let mut varl: Option<Vec<Variance>> = None;
             for (tl, ret_type) in &tll {
@@ -12241,35 +12231,313 @@ fn compute_variance_type(
         .collect()
 }
 
-pub(crate) fn compute_variance_map_for_fields(
-    ctx: &TypeContext,
-    env: &Env,
-    fields: &[(bool, TypeExprRef)],
-) -> crate::fast_hash::AHashMap<TypeExprRef, Variance> {
-    let roots: Vec<_> = fields
-        .iter()
-        .map(|(is_mutable, ty)| {
-            let initial_variance = if *is_mutable {
-                Variance::FULL
-            } else {
-                Variance::covariant()
-            };
-            (initial_variance, *ty)
-        })
-        .collect();
-    compute_variance_map_with_initial(ctx, env, &roots)
+/// Why `compute_variance_type` or `compute_variance_gadt` refuses a
+/// declaration.
+pub(crate) enum VarianceError {
+    /// `Varying_anonymous`.
+    Anonymous,
+    /// `Bad_variance`: the parameter, counted from 1, or the code of a type
+    /// variable that is no parameter.
+    Bad {
+        param_index: i32,
+        actual: (bool, bool, bool),
+        expected: (bool, bool, bool),
+    },
 }
 
-pub(crate) fn compute_variance_map_with_initial(
+/// The arguments of the result of a GADT constructor, `None` without one
+/// (typedecl.ml:1290-1295).
+fn gadt_result_params(
+    ctx: &TypeContext,
+    ret_type: Option<TypeExprRef>,
+) -> Option<Vec<TypeExprRef>> {
+    let ret_type = ctx.repr(ret_type?);
+    match &*ctx.get_desc(ret_type) {
+        TypeDesc::Tconstr { args, .. } => {
+            Some(ctx.type_list(args).iter().map(|ty| ctx.repr(ty)).collect())
+        }
+        _ => None,
+    }
+}
+
+/// The fields of a constructor, each with whether it is mutable
+/// (`for_constr`, typedecl.ml:1277-1282).
+fn constructor_fields(args: &super::decl::ConstructorArguments) -> Vec<(bool, TypeExprRef)> {
+    match args {
+        super::decl::ConstructorArguments::CstrTuple(types) => {
+            types.iter().map(|ty| (false, *ty)).collect()
+        }
+        super::decl::ConstructorArguments::CstrRecord(labels) => label_fields(labels).collect(),
+    }
+}
+
+fn label_fields(labels: &[LabelDeclaration]) -> impl Iterator<Item = (bool, TypeExprRef)> + '_ {
+    labels.iter().map(|label| {
+        (
+            label.ld_mutable == super::asttypes::MutableFlag::Mutable,
+            label.ld_type,
+        )
+    })
+}
+
+/// The test of `compute_variance_gadt` (typedecl.ml:1294-1307): an argument
+/// of the result `params` with a sign must be a variable that occurs in no
+/// other argument. Cost: nothing without a sign, else the free variables of
+/// every argument.
+fn check_gadt_result(
+    ctx: &TypeContext,
+    params: &[TypeExprRef],
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    if required.iter().all(|&(c, n, _)| !c && !n) {
+        return Ok(());
+    }
+    let free: Vec<HashSet<TypeExprRef>> = (params.iter())
+        .map(|&param| free_type_variables(ctx, &[param]))
+        .collect();
+    for (at, (&param, &(c, n, _))) in params.iter().zip(required).enumerate() {
+        let constrained = !btype::is_tvar(ctx, param)
+            || (free.iter().enumerate()).any(|(other, free)| other != at && free.contains(&param));
+        if (c || n) && constrained {
+            return Err(VarianceError::Anonymous);
+        }
+    }
+    Ok(())
+}
+
+/// [`check_gadt_result`] of every constructor of `decl` that has a result.
+pub(crate) fn check_gadt_results(
+    ctx: &TypeContext,
+    decl: &super::decl::TypeDeclaration,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let super::TypeKind::TypeVariant(constructors, _) = &decl.type_kind else {
+        return Ok(());
+    };
+    for constructor in constructors {
+        if let Some(params) = gadt_result_params(ctx, constructor.cd_res) {
+            check_gadt_result(ctx, &params, required)?;
+        }
+    }
+    Ok(())
+}
+
+/// `compute_variance_decl env true` (typedecl.ml:1319-1358) without its
+/// result: whether the variances of `decl` in `env` are what `required`
+/// asks, a (positive, negative, injective) a parameter. The caller has
+/// asked [`check_gadt_results`]. Cost: for a declaration whose parameters
+/// are variables without a sign, and that has no GADT result, one test a
+/// parameter, since nothing can fail; else a variance walk of its body and
+/// [`check_variance_type`].
+pub(crate) fn check_variance_decl(
     ctx: &TypeContext,
     env: &Env,
-    roots: &[(Variance, TypeExprRef)],
-) -> crate::fast_hash::AHashMap<TypeExprRef, Variance> {
-    let mut visited: HashMap<TypeExprRef, Variance> = HashMap::new();
-    for (initial_variance, ty) in roots {
-        compute_variance_rec(ctx, env, &mut visited, *initial_variance, *ty);
+    decl: &super::decl::TypeDeclaration,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let params: Vec<TypeExprRef> = decl.type_params.iter().map(|ty| ctx.repr(*ty)).collect();
+    let gadt = match &decl.type_kind {
+        super::TypeKind::TypeVariant(constructors, _) => constructors
+            .iter()
+            .any(|constructor| constructor.cd_res.is_some()),
+        _ => false,
+    };
+    if !gadt
+        && required.iter().all(|&(c, n, i)| !c && !n && !i)
+        && params.iter().all(|&param| btype::is_tvar(ctx, param))
+    {
+        return Ok(());
     }
-    visited
+    let mut fields: Vec<(bool, TypeExprRef)> = Vec::new();
+    fields.extend(decl.type_manifest.map(|manifest| (false, manifest)));
+    match &decl.type_kind {
+        super::TypeKind::TypeAbstract | super::TypeKind::TypeOpen => {
+            if fields.is_empty() {
+                return Ok(());
+            }
+        }
+        super::TypeKind::TypeRecord(labels, _) => fields.extend(label_fields(labels)),
+        super::TypeKind::TypeVariant(constructors, _) if gadt => {
+            if !fields.is_empty() {
+                check_variance_type(ctx, env, &params, required, &fields)?;
+            }
+            for constructor in constructors {
+                let fields = constructor_fields(&constructor.cd_args);
+                let result = gadt_result_params(ctx, constructor.cd_res);
+                check_variance_type(
+                    ctx,
+                    env,
+                    result.as_deref().unwrap_or(&params),
+                    required,
+                    &fields,
+                )?;
+            }
+            return Ok(());
+        }
+        super::TypeKind::TypeVariant(constructors, _) => {
+            for constructor in constructors {
+                fields.extend(constructor_fields(&constructor.cd_args));
+            }
+        }
+    }
+    check_variance_type(ctx, env, &params, required, &fields)
+}
+
+/// `compute_variance_extension env true` (typedecl.ml:1314-1317) without its
+/// result. Cost: [`check_gadt_result`] and [`check_variance_type`].
+pub(crate) fn check_variance_extension(
+    ctx: &TypeContext,
+    env: &Env,
+    ext: &super::ExtensionConstructor,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let params = match gadt_result_params(ctx, ext.ext_ret_type) {
+        Some(params) => {
+            check_gadt_result(ctx, &params, required)?;
+            params
+        }
+        None => ext.ext_type_params.iter().map(|ty| ctx.repr(*ty)).collect(),
+    };
+    check_variance_type(
+        ctx,
+        env,
+        &params,
+        required,
+        &constructor_fields(&ext.ext_args),
+    )
+}
+
+/// The part of `compute_variance_type` under `if check`
+/// (typedecl.ml:1184-1240): the variance of every parameter that is a
+/// variable, then what the constrained parameters allow the other variables.
+/// `params` are representatives; two of them can be one variable. Cost: a
+/// variance walk of `fields`; with a variable that is no parameter also one
+/// of the constrained parameters, and for each node of `fields` one
+/// [`equal`] with each of theirs.
+fn check_variance_type(
+    ctx: &TypeContext,
+    env: &Env,
+    params: &[TypeExprRef],
+    required: &[(bool, bool, bool)],
+    fields: &[(bool, TypeExprRef)],
+) -> Result<(), VarianceError> {
+    // typedecl.ml:1167-1171: no sign asks for nothing.
+    let required = |at: usize| match required[at] {
+        (false, false, i) => (true, true, i),
+        required => required,
+    };
+    let mut occurrences: HashMap<TypeExprRef, Variance> = HashMap::new();
+    for &(mutable, ty) in fields {
+        let variance = if mutable {
+            Variance::FULL
+        } else {
+            Variance::covariant()
+        };
+        compute_variance_rec(ctx, env, &mut occurrences, variance, ty);
+    }
+    let occurrence = |ty: &TypeExprRef| occurrences.get(ty).copied().unwrap_or(Variance::NULL);
+    for (at, param) in params.iter().enumerate() {
+        if !btype::is_tvar(ctx, *param) {
+            continue;
+        }
+        let (c, n, i) = required(at);
+        let variance = occurrence(param);
+        let ((co, cn), ij) = (variance.get_upper(), variance.is_injective());
+        if (co && !c) || (cn && !n) || (!ij && i) {
+            return Err(VarianceError::Bad {
+                param_index: at as i32 + 1,
+                actual: (co, cn, ij),
+                expected: (c, n, i),
+            });
+        }
+    }
+
+    let mut free = free_type_variables(ctx, params);
+    for param in params {
+        free.remove(param);
+    }
+    if free.is_empty() {
+        return Ok(());
+    }
+    let mut allowed: HashMap<TypeExprRef, Variance> = HashMap::new();
+    for (at, param) in params.iter().enumerate() {
+        if btype::is_tvar(ctx, *param) {
+            continue;
+        }
+        let variance = match required(at) {
+            (true, true, _) => Variance::full(),
+            (true, false, _) => Variance::covariant(),
+            (false, ..) => Variance::covariant().conjugate(),
+        };
+        compute_variance_rec(ctx, env, &mut allowed, variance, *param);
+    }
+    let mut visited = TypeExprRefSet::new();
+    let mut children = Vec::new();
+    // The nodes still to check, the next one last.
+    let mut pending: Vec<TypeExprRef> = fields.iter().rev().map(|(_, ty)| *ty).collect();
+    while let Some(ty) = pending.pop() {
+        let ty = ctx.repr(ty);
+        if !visited.insert(ty) {
+            continue;
+        }
+        let (c1, n1) = occurrence(&ty).get_upper();
+        if !c1 && !n1 {
+            continue;
+        }
+        let (c2, n2, _, i2) = (allowed.iter())
+            .filter(|(other, _)| equal(ctx, env, false, &[ty], &[**other]))
+            .fold(Variance::NULL, |joined, (_, variance)| {
+                joined.union(variance)
+            })
+            .get_lower();
+        if (c2 || !c1) && (n2 || !n1) {
+            continue;
+        }
+        if free.contains(&ty) {
+            return Err(VarianceError::Bad {
+                param_index: match (i2, c2 || n2) {
+                    (false, _) => -2,
+                    (true, true) => -1,
+                    (true, false) => -3,
+                },
+                actual: (c1, n1, false),
+                expected: (c2, n2, false),
+            });
+        }
+        iter_type_expr(ctx, ty, |child| children.push(child));
+        pending.extend(children.drain(..).rev());
+    }
+    Ok(())
+}
+
+/// `Ctype.free_variables` (ctype.ml:370-404) of `types` without an
+/// environment. Cost: one visit of each node.
+fn free_type_variables(ctx: &TypeContext, types: &[TypeExprRef]) -> HashSet<TypeExprRef> {
+    let mut free = HashSet::new();
+    let mut visited = TypeExprRefSet::new();
+    let mut pending = types.to_vec();
+    while let Some(ty) = pending.pop() {
+        let ty = ctx.repr(ty);
+        if !visited.insert(ty) {
+            continue;
+        }
+        match &*ctx.get_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                free.insert(ty);
+            }
+            TypeDesc::Tobject { fields, .. } => pending.push(*fields),
+            TypeDesc::Tfield { typ, rest, .. } => pending.extend([*typ, *rest]),
+            TypeDesc::Tvariant(row) => {
+                let row = btype::row_repr(ctx, &ctx.row_desc(row));
+                btype::iter_row(ctx, &row, |child| pending.push(child));
+                if !btype::static_row(ctx, &row) {
+                    pending.push(row.row_more);
+                }
+            }
+            _ => iter_type_expr(ctx, ty, |child| pending.push(child)),
+        }
+    }
+    free
 }
 
 pub(crate) fn equal_type_exprs_without_renaming(

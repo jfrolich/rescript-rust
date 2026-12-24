@@ -23,11 +23,18 @@ struct Work<'j> {
 /// One step per pair of nodes read; it stops at the first that differs.
 /// Equal handles are one step. Does not recurse.
 pub(crate) fn same_expression(a: &JsArena, left: Expr, right: Expr) -> bool {
+    same_expression_steps(a, left, right).0
+}
+
+/// [`same_expression`], and its steps.
+pub(crate) fn same_expression_steps(a: &JsArena, left: Expr, right: Expr) -> (bool, usize) {
+    let mut steps = 0;
     let mut work = Work {
         a,
         pairs: vec![Pair::Expression(left, right)],
     };
     while let Some(pair) = work.pairs.pop() {
+        steps += 1;
         let same = match pair {
             Pair::Expression(l, r) => {
                 l == r
@@ -41,10 +48,10 @@ pub(crate) fn same_expression(a: &JsArena, left: Expr, right: Expr) -> bool {
             }
         };
         if !same {
-            return false;
+            return (false, steps);
         }
     }
-    true
+    (true, steps)
 }
 
 fn same_cold(a: &JsArena, l: Cold, r: Cold) -> bool {

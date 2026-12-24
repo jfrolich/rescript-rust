@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_not_deduced_gadt_result.res[0m:[2m2:1-33[0m
+
+  1 [2m│[0m type ph<'a>
+  [1;31m2[0m [2m│[0m [1;31mtype rec t<'p> = G('g): t<ph<'g>>[0m
+  3 [2m│[0m 
+
+  In this definition, a type variable cannot be deduced
+  from the type parameters.
