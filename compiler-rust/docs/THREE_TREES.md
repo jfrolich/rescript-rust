@@ -8921,18 +8921,11 @@ nothing. The rest:
 - `the_seal_decides_as_the_ocaml_compiler_does`: two sources against the text of
   the OCaml compiler, in `tests/fixtures/seal`.
 
-**Where the legacy printer of this repository differs from OCaml.** The seal
-follows OCaml; the corpora have none of these, and
-`where_the_legacy_printer_is_not_ocaml` holds each. They are defects of the default
-path, not of the builder:
-
-1. The directive of a function that only returns `undefined` is kept
-   (`js_dump.ml:468`).
-2. A function in a block at the top is `let f = () => ...`
-   (`js_dump.ml:1262`).
-3. `while (1)` stays as it is (`js_dump.ml:1299` writes `while (true)`).
-
-Today's emitter (`walk::function_body`) differs in the statement before a last
+**Where the other printers differ.** The legacy printer writes OCaml's text for
+all of the seal's forms. It had three wrong, which
+`a_loop_a_directive_and_a_block_as_both_printers_write_them` holds: the directive
+of a function that only returns `undefined` (`js_dump.ml:468`), a function in a
+block at the top (1262) and `while (1)` (1299). Today's emitter (`walk::function_body`) differs in the statement before a last
 `return undefined` ("Order", 2).
 
 **What stays in `build.rs` and `walk.rs` until T6f**: the functions listed as
