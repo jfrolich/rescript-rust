@@ -2300,7 +2300,7 @@ fn function_return_blocks_lower_ifs_without_a_result_temp() {
 }
 
 #[test]
-fn unit_return_function_with_trivial_if_branches_keeps_condition_effect_only() {
+fn unit_return_function_with_trivial_if_branches_returns_after_the_condition() {
     let mut compiler = LambdaCompiler::new();
     let effect = Ident::create_local("effect");
     let body = Lambda::LifThenElse(
@@ -2328,9 +2328,11 @@ fn unit_return_function_with_trivial_if_branches_keeps_condition_effect_only() {
             },
         })));
 
+    // lam_compile.ml:1533-1537. The printer leaves the return out: it is the
+    // last statement of the function.
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Fun[unit](effect){Exp(Call(effect; ))}"
+        "Fun[unit](effect){Return(Seq(Call(effect; ), unit))}"
     );
 }
 

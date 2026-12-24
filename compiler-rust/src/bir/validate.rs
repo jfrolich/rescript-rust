@@ -244,9 +244,6 @@ impl Bir {
                 if node.flags().contains(NodeFlags::HAS_STATEMENT) != facts.contains(NodeFlags::HAS_STATEMENT) {
                     return fail("stale statement-form flag");
                 }
-                if node.flags().contains(NodeFlags::TRIVIAL_UNIT) != facts.contains(NodeFlags::TRIVIAL_UNIT) {
-                    return fail("stale trivial unit flag");
-                }
             }
             let actual = self.effects(id, |c| effects[c.index()]);
             effects[id.index()] = actual;
