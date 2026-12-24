@@ -476,17 +476,20 @@ pub(crate) fn generate_mutual_variants(seed: u64) -> Group {
     )
 }
 
+/// [`DrawBody`] of a declaration with members, one of which is, or has, the
+/// type given last.
+type DrawMembers<'a> = dyn Fn(&mut Rng, &[u8], &std::ops::Range<usize>, u8, T) -> Body + 'a;
+
 /// `group` and a group more, of an abbreviation and a declaration with
 /// members that name each other ([`names_each_other`]): the abbreviation in
 /// a member, the declaration in the abbreviation, each at the head or below
-/// a type, with arguments drawn like any other. `members` gives the
-/// declaration, from the arities of the unit, the declarations it can name,
-/// its own arity and the type that names the abbreviation. The uniform seeds
+/// a type, with arguments drawn like any other. `members` draws the
+/// declaration, from the type that names the abbreviation. The uniform seeds
 /// almost never draw one.
 fn mutual(
     seed: u64,
     mut group: Group,
-    members: &dyn Fn(&mut Rng, &[u8], &std::ops::Range<usize>, u8, T) -> Body,
+    members: &DrawMembers<'_>,
 ) -> Group {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x6A09E667F3BCC909);
     let first = group.0.len();
