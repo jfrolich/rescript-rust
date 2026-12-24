@@ -13309,10 +13309,12 @@ tests assert these numbers:
 | `generate_mutual_variants` | 500 | 489 | 160 | 270 | 59 | 11 |
 
 Of the 2,000 uniform units 129 have an abbreviation and a record or a
-variant that name each other, themselves or through other declarations,
-and 87 of those are accepted by both. In 108 (71 accepted) the two name
-each other directly. (10.7 had 114 and 78; how those were counted is not
-recorded.)
+variant that name each other, and 87 of those are accepted by both. This
+counts a name reached through other declarations too
+(`decl_oracle::names_each_other`), and is what the test asserts. Counted
+directly, each written in the other, they are 108 and 71, under the 110
+and 75 of 10.7, whose own 114 and 78 do not say how they were counted. The
+shape is judged by `generate_mutual_variants`, 489 units.
 
 OCaml, asked once about 2,500 other units of each of the last two:
 
