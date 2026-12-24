@@ -30165,3 +30165,32 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   compiler here never had it.
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
+
+## L — a line OCaml prints for an error it catches
+
+A missing case, a guard on some case, and a dict pattern in the example of the
+missing case:
+
+```rescript
+let f = (x: dict<int>, n: int) =>
+  switch x {
+  | dict{"k": _} if n == 1 => 0
+  | dict{"k": _} => 1
+  }
+```
+
+To say whether a guarded case matches the example, OCaml's `do_match`
+normalizes it, and `normalize_pat` refuses a dict pattern (parmatch.ml:660-661).
+The text of warning 8 is built under `try .. with _ -> ""`
+(parmatch.ml:2109-2136), so the warning reads "though we don't have more
+information on the value". Ours gives the same warning. OCaml's compiler prints
+a line before it, which ours does not:
+
+```
+>> Fatal error: Parmatch.normalize_pat: dict pattern
+```
+
+A library test in `src/driver.rs`, since the harnesses compare that line too:
+`a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example`. Where OCaml
+does not come to the dict pattern, both give the example:
+`super_errors/fixtures/dict_missing_case_example.res`.
