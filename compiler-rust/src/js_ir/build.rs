@@ -486,13 +486,8 @@ pub mod exp {
         if let Some(expr) = rewrite_length_bin_comparison(op, left, right, j) {
             return expr;
         }
-        if let Some(value) = fold_int_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
-        if let Some(value) = fold_strict_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
         match op {
+            BinOp::EqEqEq => triple_equal(left, right, j),
             BinOp::And => js_and(left, right, j),
             BinOp::Or => js_or(left, right, j),
             _ => raw_bin(op, left, right, j),
@@ -645,31 +640,6 @@ pub mod exp {
         }
     }
 
-    fn fold_int_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        let (Some(left_int), Some(right_int)) = (int_of(j, left), int_of(j, right)) else {
-            return None;
-        };
-        // OCaml reads the left literal as unsigned (js_exp_make.ml:1524), so
-        // that `-1 < 1` is `false` (THREE_TREES 11.4, "forms where OCaml's
-        // program does not run").
-        Some(match op {
-            BinOp::Lt => left_int < right_int,
-            BinOp::Le => left_int <= right_int,
-            BinOp::Gt => left_int > right_int,
-            BinOp::Ge => left_int >= right_int,
-            _ => return None,
-        })
-    }
-
-    fn fold_strict_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        // OCaml's `Js_exp_make.bin` (js_exp_make.ml:623-631) routes only
-        // `EqEqEq` through `triple_equal`; `NotEqEq` has no symmetric fold.
-        if !matches!(op, BinOp::EqEqEq) {
-            return None;
-        }
-        fold_strict_equality(j, left, right)
-    }
-
     fn rewrite_length_bin_comparison(
         op: BinOp,
         left: Expr,
@@ -689,49 +659,48 @@ pub mod exp {
         }
     }
 
-    pub(crate) fn fold_strict_equality(j: &JsArena, left: Expr, right: Expr) -> Option<bool> {
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) => {
-                return fold_strict_equality(j, l, r);
+    /// js_exp_make.ml:764-783 `triple_equal`. Two options are compared by what
+    /// is in them, also when that decides nothing: `Some(x) === Some(y)` is
+    /// `x === y`. One step per `Some`.
+    fn triple_equal(mut left: Expr, mut right: Expr, j: &mut JsArena) -> Expr {
+        while let (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) = (j.ek(left), j.ek(right)) {
+            (left, right) = (l, r);
+        }
+        let folded = match (j.ek(left), j.ek(right)) {
+            _ if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right)
+                || is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) =>
+            {
+                Some(false)
             }
             (ExprKind::Number(_), ExprKind::Number(_)) => {
-                if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
-                    return Some(l == r);
-                }
+                int_of(j, left).zip(int_of(j, right)).map(|(l, r)| l == r)
             }
-            _ => {}
-        }
-
-        // js_exp_make.ml `string_comp`: literal strings compare by semantic value.
-        if let (Some(l), Some(r)) = (
-            string_literal_semantic(j, left),
-            string_literal_semantic(j, right),
-        ) {
-            return Some(l == r);
-        }
-
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::Null, ExprKind::Null)
-            | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => return Some(true),
-            (ExprKind::Null, ExprKind::Undefined { .. })
-            | (ExprKind::Undefined { .. }, ExprKind::Null) => return Some(false),
-            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(_, _))
-            | (ExprKind::OptionalBlock(_, _), ExprKind::Undefined { .. })
-                if expression_has_no_side_effects(j, left)
-                    && expression_has_no_side_effects(j, right) =>
+            (ExprKind::Null, ExprKind::Null) | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => Some(true),
+            (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null) => Some(false),
+            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(..))
+            | (ExprKind::OptionalBlock(..), ExprKind::Undefined { .. })
+                if expression_has_no_side_effects(j, left) && expression_has_no_side_effects(j, right) =>
             {
-                return Some(false);
+                Some(false)
             }
-            _ => {}
+            _ => None,
+        };
+        match folded {
+            Some(value) => bool(value, j),
+            None => raw_bin(BinOp::EqEqEq, left, right, j),
         }
+    }
 
-        if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right) {
-            return Some(false);
+    /// js_exp_make.ml:1505 `string_equal`: two string literals compare by
+    /// value, which `bin` does not do.
+    pub fn string_equal(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
+        match (string_literal_semantic(j, left), string_literal_semantic(j, right)) {
+            (Some(l), Some(r)) => {
+                let same = l == r;
+                bool(same, j)
+            }
+            _ => bin(BinOp::EqEqEq, left, right, j),
         }
-        if is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) {
-            return Some(false);
-        }
-        None
     }
 
     fn is_nullish_literal(j: &JsArena, expr: Expr) -> bool {
@@ -1254,6 +1223,17 @@ pub mod stmt {
     }
 
     fn normalize(kind: StmtKind, comment: Option<&str>, j: &mut JsArena) -> Stmt {
+        // The body without the `break` that leaves the switch: a clause that
+        // assigns ends in one (`compile_switch_value_clause`), where OCaml says
+        // `should_break` beside the body. A `break` of the source inside a
+        // switch has a label (lam_compile.ml, `Lbreak`).
+        let taken = |body: StmtList, j: &JsArena| {
+            let mut body = j.block_vec(body);
+            if body.last().is_some_and(|last| matches!(j.sk(*last), StmtKind::Break(None))) {
+                body.pop();
+            }
+            body
+        };
         match kind {
             StmtKind::IntSwitch(e, info) if int_of(j, e).is_some() => {
                 let i = int_of(j, e).unwrap();
@@ -1264,7 +1244,7 @@ pub mod stmt {
                     .find_map(|(case, clause)| (*case == i).then_some(clause.body))
                     .or(info.default)
                     .expect("literal int switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             StmtKind::StringSwitch(e, info) if matches!(j.ek(e), ExprKind::Str(_)) => {
@@ -1282,7 +1262,7 @@ pub mod stmt {
                     })
                     .or(info.default)
                     .expect("literal string switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             _ => {

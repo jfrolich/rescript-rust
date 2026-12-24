@@ -13263,7 +13263,7 @@ fn type_function_nary(
         ctx.begin_def();
     }
     let inst = crate::types::ctype::instance_in(ctx, env, fun_ty);
-    let expanded = crate::types::ctype::expand_head_unif(ctx, env, inst);
+    let expanded = crate::types::ctype::expand_head_unif(ctx, env, inst).unwrap_or(inst);
     let (mut parameter_types, result_type) = {
         let desc = ctx.get_desc(expanded);
         match &*desc {
