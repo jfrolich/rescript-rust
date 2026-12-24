@@ -324,7 +324,7 @@ against it.
 | K6 | Return | `compile_return_output` (C:3067), `compile_return_output_inner` (C:2924), `compile_if_return_output` (C:5144), `compile_switch_return_block` (C:5652), `compile_test_return_block` (C:5231) | `BlockOutput` in which every path returns, throws or jumps | `Cont::Effect(Tail::Return(Ret::Named { loop_: None, in_catch }))` |
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
-| K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special cases `compile_eta_wrapped_runtime_alias` (X:443), `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
+| K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special case `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
 | K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `continues_toplevel_spine` (C:1513) | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
 | K12 | Exits, explicit form | `flatten_nested_caches` (C:190), `compile_staticcatch_effect_output` (C:3378) and its three siblings, the four `compile_multi_staticcatch_effect_output` (C:3267) siblings, `emit_multi_staticcatch_prelude` (C:6441), `compile_exit_dispatch` (C:6528), `compile_static_raise_jump_output` (C:3173), `next_static_jump_exit_code` (C:6334) | `let exit = 0`, the handler parameters, the body, a dispatch on `exit` | a jump-stack entry with `order > 0`; one function for all continuations (4.1) |
 | K13 | Exits, cheap form (the handler follows the body) | `compile_fallthrough_staticcatch_return_output` (C:3463), `compile_fallthrough_static_raise_return_output` (C:3485), `with_fallthrough_return_handler` (C:3516) | the handler parameters, the body, the handler | a jump-stack entry with `order = -1` (`add_pseudo_jmp`) |
@@ -435,7 +435,7 @@ Every function name of the files below, by row.
 | --- | --- |
 | H14 | `literal_polyvar_block` 30/370, `polyvar_dispatch_in_place` 50, `polyvar_event_in_place` 59, `duplicable` 60, `external_module_import_attributes` 79, `external_module_ident_name` 86, `capitalize_ascii_first` 93, `good_hint_name` 106, `collect_start` 115, `collect_next` 133, `js_id_name_of_hint_name` 149, `presence_unknown` 173, `external_optional_to_undefined_expr` 181, `external_option_unwrap_expr` 197, `hold_external_arg` 213, `hold_external_args` 254, `hold_external_obj_args` 278, `external_polyvar_string_expr` 344, `external_polyvar_event_exprs` 374, `external_polyvar_int_expr` 400, `external_polyvar_unwrap_expr` 421, `external_module_id` 581, `external_module_binding` 609, `translate_scoped_module_value` 621, `external_arg_effect` 741, `fuse_external_effects` 749, `add_external_effect` 755, `lower_object_external_arg_value_and_effect` 762, `lower_external_arg_values_and_effect` 782, `assemble_external_args_no_splice` 834, `keep_non_undefined_external_args` 872, `assemble_external_args_with_splice` 894, `assemble_external_args` 959, `compile_js_object_create` 972, `compile_js_call` 1202, `translate_scoped_global_value` 1417, `apply_scoped_access` 1434 |
 | H10 | `pure_runtime_call_expr` 431, `optional_block` 657, `can_inline_null_to_opt` 661, `null_to_opt_expr` 668, `null_undefined_to_opt_expr` 679, `is_null_expr` 692, `is_undefined_expr` 696, `is_null_or_undefined_expr` 705, `some_expr` 709, `val_from_option_expr` 723, `is_not_none_expr` 730 |
-| K10 | `compile_eta_wrapped_runtime_alias` 443, `try_compile_identity_module_return_expr` 468 |
+| K10 | `try_compile_identity_module_return_expr` 468 |
 | H15 | `jsx_callee` 1143, `compile_jsx` 1158 |
 | H16 | `wrap_then_path` 1341, `import_of_path` 1360, `compile_import` 1369 |
 | H12 | `static_index` 1441 |
@@ -595,11 +595,9 @@ Legacy: `compile_apply_call` (C:1129), arms `Apply` of `compile_expr` (C:1529),
 
 ### 3.4 `Fun`, `Let`, `Seq`
 
-**`Fun`.** Two special cases are tried first, in this order, on the function
-node: `compile_eta_wrapped_runtime_alias` (X:443) (a function that only forwards
-its parameters to a primitive that has a runtime function becomes that
-runtime member) and `try_compile_identity_module_return_expr` (X:468) for the
-body. Otherwise the body is lowered in a fresh context (row K10) in **R**, and
+**`Fun`.** `try_compile_identity_module_return_expr` (X:468) is tried first for
+the body. (A function that only forwards its parameters to a runtime function
+is lowered like any other; the printer writes it as that function.) Otherwise the body is lowered in a fresh context (row K10) in **R**, and
 the node is `JFun` with the header's attributes (`return_unit`, `async`,
 directive) and no parameters when the function has `one_unit_arg`. The
 function's free variables are not computed (naming does, E.3). A `Fun` bound
@@ -765,7 +763,7 @@ Only object creation and the special object-get path add their own statements.
 | X3 | `PjsObjectCreate` | Object literal, possibly a variable object followed by conditional optional-field assignments; result is the object variable | `compile_js_object_create` (X:972) |
 | X4 | `PjsObjectGet(name)` | Static member read. With exactly one receiver, lower it first; if its prelude is nonempty and it cannot be duplicated (with record fields allowed), append a strict `tmp` binding and read its member. Otherwise read directly | P:84; `static_index` (X:1441) |
 | X5 | `PjsObjectSet(name)` | Exactly receiver and value: plain sequence `(receiver.name = value, unit undefined)`. Other arities give non-unit undefined | P:827; member construction `static_index` (X:1441) |
-| X6 | `PjsFnMethod` | First value, marking an actual function `is_method = true` without changing its location; non-function unchanged, missing value non-unit undefined | P:813; ordinary function aliases are separate (`compile_eta_wrapped_runtime_alias`, X:443) |
+| X6 | `PjsFnMethod` | First value, marking an actual function `is_method = true` without changing its location; non-function unchanged, missing value non-unit undefined | P:813 |
 
 **Holding precedes sequencing.** A hold goes after that argument's own
 statements, before the generic right-to-left sequencing pass. Thus an argument
@@ -879,7 +877,8 @@ it has an effect. `registered_modules` holds the modules in the order in which
 they were first asked for: by a pass that reads its exports, by the lowering of a
 member, by the first reference to an external module, or by `import`. The first
 entry decides whether the import is static (lam_compile_env.ml:51-160): `A.x`
-before `import(A.y)` keeps the static import, `A.x` after it does not. Such an
+before `import(A.y)` keeps the static import, `A.x` after it does not. The
+modules that only the source names come last (`Options::mentioned`). Such an
 import shadows no global, since only a module the program reads does
 (js_pass_external_shadow.ml:60-75).
 
@@ -1117,23 +1116,29 @@ variable's `order` (B.4) is a creation sequence number and gaps are harmless.
 **Continuations** (`lam_compile.ml:936-952`): **V**: a fresh `tmp`, `let tmp`
 (kind `Strict` in the legacy code), the switch in `A(tmp)`, value `tmp`.
 **D**: `let id;` with the binding's kind, the switch in `A(id)`
-(`compile_switch_binding_block` (C:2750)); for a string switch the last statement
-`id = x` is folded into the declaration when it is last
-(`prepend_declaration_or_fold_final_assignment` (C:5070)). **A**, **E**, **R**:
-the switch in that continuation. A switch never probes.
+(`compile_switch_binding_block` (C:2750)). A string switch in **V** or **D**
+passes the declaration to the statement of its dispatch, after the statements
+of the scrutinee (`lam_compile.ml:1100-1111`). The declaration takes the value
+when an `if` merges its two branches (`js_stmt_make.ml:283-312`), and when a
+`switch` on a constant leaves one assignment (`js_stmt_make.ml:166-183`). It
+does not when the test of an `if` is constant: `S.if_` takes the branch before
+it looks at the declaration (`js_stmt_make.ml:255`), which is row R2's rule
+too. **A**, **E**, **R**: the switch in that continuation. A switch never probes.
 
-**Order.** Integer, string and named dispatch lower the scrutinee in **V**,
-then each grouped body once, then the default. Integer/named/untagged **V**
+**Order.** Integer, string and named dispatch lower the scrutinee in **V**.
+A printed `switch` then lowers the default before the grouped bodies
+(`lam_compile.ml:792-799`), which shows in the numbers of loop labels; a small
+form lowers its default last. Integer/named/untagged **V**
 allocate the result temporary before the scrutinee; string **V** allocates it
 afterward. Untagged emission follows the existing planner: actual switches
 lower the default before their clauses, while a single-typeof conditional
 lowers its clause before the default. A reused action is lowered once per
 in-switch state and its J output is copied for additional emitted occurrences.
 
-Direct integer and string wrappers enter switch context for the scrutinee and
-bodies, including small string forms. Named dispatch enters it only for the
-bodies of a general side switch; untagged dispatch only for actual switches
-in its plan. The explicit traversal carries these contexts without recursion.
+Only the bodies of a printed `switch` are in switch context
+(`lam_compile.ml:792`): not the scrutinee, and not the branches of a small form
+or of an untagged test. Several handlers of one catch table are the cases of a
+`switch` too (4.5). The explicit traversal carries these contexts without recursion.
 
 **Forms.** The header selects the representation. Small string/named forms
 also depend on completeness: direct string **E** treats cases as incomplete,
@@ -1182,12 +1187,6 @@ string switches (`compile_named_string_switch_assignment` (V:1248),
 `compile_named_string_switch_return_with_strategy` (V:1274),
 `compile_named_string_switch_effect_with_strategy` (V:1584)). In the new lowering
 each is one function taking `Cx`.
-
-Incidental, stays in the lowering: labels use `switch_depth > 0`. Direct
-integer/string wrappers include small forms, but named and untagged dispatch
-only enter the scopes described above. Loop/exit lowering remains the later
-slices' responsibility; this slice tests the dispatcher and nested unsupported
-reasons rather than claiming support for those bodies.
 
 Incidental, legacy only: `compile_hoisted_named_string_return_tail` (C:3918) and
 `should_hoist_grouped_named_string_return_tail` (C:3905) act only when a
@@ -1759,6 +1758,12 @@ label allocation in legacy general string switches. Both lowerers now visit
 the default first, as `compiler/core/lam_compile.ml:794-799` does, while
 emitting grouped cases before the default. The temporary conditional-label
 Unsupported arm has been removed.
+
+The handlers of a catch table with two or more entries are compiled by
+`compile_cases` (`lam_compile.ml:1224-1256`), so they are in switch context; one
+handler is an `if` and is not. `loop_needs_label` is a construction-time bound,
+"may need a label": it counts the handler of every catch and the branches of
+every string switch. `switch_loop_labels.res` holds the rules.
 
 ### 4.6 What S3.5 found in the legacy choice
 

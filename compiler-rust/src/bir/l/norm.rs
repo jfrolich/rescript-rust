@@ -281,21 +281,17 @@ fn prim(e: &mut Engine<'_>, node: NodeId) -> Changed {
     }
 }
 
-/// `Constant::eval_as_bool` of the legacy arena.
-pub(crate) fn eval_as_bool<'a>(b: &'a Bir, mut c: &'a Constant) -> bool {
-    use crate::types::VariantLiteralTag as L;
+/// `Constant::eval_as_bool` of the legacy arena: `None` where OCaml keeps the
+/// `if`.
+///
+/// Cost: one step for each `Some` around the constant.
+pub(crate) fn eval_as_bool<'a>(b: &'a Bir, mut c: &'a Constant) -> Option<bool> {
     loop {
-        return match c {
+        return Some(match c {
             Constant::Int(i) | Constant::NativeInt(i) | Constant::DecoratedInt { value: i, .. } => {
                 *i != 0
             }
-            Constant::Constructor(tag) => match &tag.literal {
-                L::String(value) => !value.is_empty(),
-                L::Int(value) => *value != 0,
-                L::Bool(value) => *value,
-                L::Null | L::Undefined => false,
-                L::Float(_) | L::BigInt(_) => true,
-            },
+            Constant::Constructor(tag) => return tag.literal.truth(),
             Constant::Char(c) => *c != 0,
             Constant::Bool(v) => *v,
             Constant::Null | Constant::ModuleAlias | Constant::Undefined(_) => false,
@@ -309,7 +305,7 @@ pub(crate) fn eval_as_bool<'a>(b: &'a Bir, mut c: &'a Constant) -> bool {
                 c = b.constant(*inner);
                 continue;
             }
-        };
+        });
     }
 }
 
@@ -364,7 +360,11 @@ fn if_(e: &mut Engine<'_>, node: NodeId) -> Changed {
         unreachable!()
     };
     if let Some(c) = const_of(b, condition) {
-        let kept = if eval_as_bool(b, c) { then_ } else { else_ };
+        // The `if` on a constant without a known truth stays as it is.
+        let Some(truth) = eval_as_bool(b, c) else {
+            return Changed::No;
+        };
+        let kept = if truth { then_ } else { else_ };
         e.promote(node, kept);
         return fired(e, N4);
     }

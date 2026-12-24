@@ -1,0 +1,1 @@
+- Keep the `if` on a constructor represented by a float or bigint literal, such as `@as(0.0)` or `@as(0n)`: the wrong branch was taken. Loop labels and declarations of a `switch` on a constant are printed as the OCaml compiler prints them.

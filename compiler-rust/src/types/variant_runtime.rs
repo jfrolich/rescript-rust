@@ -663,6 +663,21 @@ impl LiteralKeyScratch {
 }
 
 impl LiteralTag {
+    /// The truth of this literal as a condition. `None` for a float or a
+    /// bigint: `0.0` and `0n` are false in JavaScript, and OCaml does not look
+    /// at the digits (`eval_const_as_bool`, compiler/ml/lambda.ml:1205-1212).
+    ///
+    /// Cost: O(1).
+    pub fn truth(&self) -> Option<bool> {
+        match self {
+            LiteralTag::String(value) => Some(!value.is_empty()),
+            LiteralTag::Int(value) => Some(*value != 0),
+            LiteralTag::Bool(value) => Some(*value),
+            LiteralTag::Null | LiteralTag::Undefined => Some(false),
+            LiteralTag::Float(_) | LiteralTag::BigInt(_) => None,
+        }
+    }
+
     /// variant_runtime.ml `literal_value_key`: a key that two literals share
     /// exactly when they are the same JavaScript value, as `===` compares
     /// them. Ints are emitted as 32-bit numbers, so `1`, `1.0` and
