@@ -157,3 +157,5 @@ mod r5a4_tests;
 mod r5a5_tests;
 #[cfg(test)]
 mod r5a2b_tests;
+#[cfg(test)]
+mod corpus_tests;

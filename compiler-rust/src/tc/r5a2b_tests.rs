@@ -62,7 +62,8 @@ pub(super) const LIBRARY: [(&str, &str); 7] = [
     ),
     (
         "Row",
-        "type o = {\"a\": int}\ntype v = [#a | #b]\ntype k<'a> = int constraint 'a = array<'b>\ntype uo = array<o>\n",
+        "type o = {\"a\": int}\ntype v = [#a | #b]\ntype k<'a> = int constraint 'a = array<'b>\ntype uo = array<o>\n\
+         type same<'a, 'b> = ('a as 'b)\n",
     ),
 ];
 
@@ -277,24 +278,6 @@ const NAMED: [Named; 37] = [
         Some(|| T::Named("Base.fn", vec![var(1), T::Named("Mid.both", vec![var(0)])])),
     ),
 ];
-
-/// The canonical text of today's checker without the positions `@n` it
-/// writes after the components of a path. The paths are compared as they are.
-fn without_positions(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(next) = chars.next() {
-        let in_a_path = out.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
-        if next != '@' || !in_a_path {
-            out.push(next);
-            continue;
-        }
-        while chars.peek().is_some_and(char::is_ascii_digit) {
-            chars.next();
-        }
-    }
-    out
-}
 
 fn old_side(library: &Library, text: &str) -> Verdict {
     match old_judge_in(&library.registry, text) {
@@ -662,6 +645,8 @@ fn what_declines_has_its_name() {
         // `module A: S`: the members are the module type's.
         ("Fun.A.t", Declined::AbstractModule),
         ("Row.k<array<int>>", Declined::ForeignConstraint),
+        // Two parameters that are one variable (`'a as 'b`).
+        ("Row.same<int, int>", Declined::ForeignConstraint),
         ("Row.o", Declined::ObjectType),
         ("Row.v", Declined::PolyVariantType),
         // In the closure of the type named.

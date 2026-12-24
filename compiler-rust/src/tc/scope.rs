@@ -801,6 +801,13 @@ impl Scopes {
         }
     }
 
+    /// The keys of a table and what they name, in the table's order.
+    #[cfg(test)]
+    pub fn members_of(&self, table: TableId) -> Vec<(Key, u32)> {
+        let (pool, first) = self.rows(table);
+        pool[first..].iter().map(|row| (Key(row.key), row.target)).collect()
+    }
+
     /// The lookup of `key` among the binder `head` (or [`NONE`]) and the
     /// layers from `layer` through `older`: one [`Scopes::search`] per
     /// layer whose mark is above `head` (every layer when `head` is

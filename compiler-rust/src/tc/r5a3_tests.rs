@@ -784,6 +784,7 @@ fn a_stub_expands_to_its_variable() {
                 decls,
                 st,
                 units,
+                own_paths: _,
             } = &mut side;
             let mut annot = Annot {
                 c,
@@ -844,6 +845,7 @@ fn a_stub_expands_to_its_variable() {
             decls,
             st,
             units,
+            own_paths: _,
         } = &mut side;
         let mut annot = Annot {
             c,
@@ -1505,6 +1507,7 @@ pub(super) fn linear(
                     decls,
                     st,
                     units,
+                    own_paths: _,
                 } = &mut side;
                 let mut annot = Annot {
                     c,

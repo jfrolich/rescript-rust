@@ -1278,6 +1278,24 @@ pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     out
 }
 
+/// The canonical text of today's checker without the positions `@n` it
+/// writes after the components of a path. The paths are compared as they are.
+pub(crate) fn without_positions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(next) = chars.next() {
+        let in_a_path = out.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
+        if next != '@' || !in_a_path {
+            out.push(next);
+            continue;
+        }
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+        }
+    }
+    out
+}
+
 /// What a comparison of two verdicts says at a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agreement {
@@ -1428,6 +1446,9 @@ pub(crate) struct NewSide {
     pub st: AnnotState,
     /// The units its units can name.
     pub units: Published,
+    /// By type index, of a declaration in a module of the unit: its path. A
+    /// type without one is printed by its name.
+    pub own_paths: Vec<String>,
 }
 
 /// Units today's checker compiled, for both sides: its registry of them, and
@@ -1501,6 +1522,7 @@ impl NewSide {
             decls: Decls::default(),
             st: AnnotState::default(),
             units: Published::default(),
+            own_paths: Vec::new(),
         };
         side.scopes.enter();
         side.decls
@@ -1551,6 +1573,7 @@ impl NewSide {
             decls,
             st,
             units,
+            own_paths: _,
         } = self;
         let mut annot = Annot {
             c,
@@ -1604,7 +1627,7 @@ impl NewSide {
     /// the same types. That two members, or a member and a parameter, share a
     /// node is read off the declaration's own nodes, which are printed with
     /// one numbering.
-    fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
+    pub fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
         let row = self.decls.row_of(type_index);
         let info = self.c.types.info(type_index);
         assert_eq!(info.arity, row.arity);
@@ -1883,7 +1906,10 @@ impl NewSide {
                     None if self.st.foreign.rows.iter().any(|row| row.type_index == node.a) => {
                         out.push_str(&self.foreign_path(node.a));
                     }
-                    None => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                    None => match self.own_paths.get(node.a as usize) {
+                        Some(path) if !path.is_empty() => out.push_str(path),
+                        _ => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                    },
                 }
                 if node.arity() == 0 {
                     ("", "", node.b + 1)
