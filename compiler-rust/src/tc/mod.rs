@@ -186,6 +186,8 @@ mod owed_tests;
 #[cfg(test)]
 mod unit_tests;
 #[cfg(test)]
+mod driver_tests;
+#[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
 mod r3_tests;

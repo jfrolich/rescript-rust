@@ -443,7 +443,11 @@ pub(crate) fn type_command_line_open(
     name: &str,
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
+    // `Env.lookup_module` asks the environment before it looks for a unit
+    // (compiler/ml/env.ml:1114-1136): a module of an earlier open, `Array` of
+    // the Stdlib too, comes before a unit of its name.
     if !name.contains('.')
+        && env.find_module(name).is_err()
         && let Some(pers) = tctx.persistent_env.as_mut()
         && pers.open_module(
             name,
