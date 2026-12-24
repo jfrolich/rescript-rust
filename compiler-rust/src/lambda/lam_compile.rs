@@ -6449,8 +6449,8 @@ fn collect_modules_from_lambda(lam: &Lambda, seen: &mut AHashSet<ModuleId>) {
 /// Add the modules with an effect to those the program reads: the modules asked
 /// for, in order, then those the source names (`populate_required_modules`,
 /// lam_compile_env.ml:146-153). A module that is there already keeps its entry.
-/// Cost: one question of purity per entry of `asked.log`, and one search or
-/// question per module the source names.
+/// Cost: one question of purity per entry of `asked.log` and per module the
+/// source names.
 fn populate_required_modules(
     module_path_resolver: Option<&ModulePathResolver>,
     asked: &mut AskedModules,
@@ -6467,7 +6467,7 @@ fn populate_required_modules(
     for module in std::mem::take(&mut asked.log) {
         add_if_impure(module);
     }
-    for module in extras.iter().filter(|module| !asked.has(&module.id)) {
+    for module in extras {
         add_if_impure(module.clone());
     }
 }
