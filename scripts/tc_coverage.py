@@ -68,7 +68,6 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "RecordAttribute",
-    "OptionalField",
     "DeprecatedType",
     "RuntimeAnnotation",
     "FfiExternal",

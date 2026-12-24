@@ -72,8 +72,6 @@ pub(crate) enum Declined {
     ModulePath,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `x?: t`. (R6e)
-    OptionalField,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
