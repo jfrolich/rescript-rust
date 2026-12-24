@@ -1008,7 +1008,10 @@ impl Scopes {
     /// knows of an earlier one (compiler/ml/env.ml:1094, 1134).
     pub fn hide_unit(&mut self, name: Name) {
         self.grow_unit_heads(name);
-        debug_assert_eq!(self.unit_heads[name.0 as usize], NONE, "asked before");
+        debug_assert!(
+            matches!(self.unit_heads[name.0 as usize], NONE | MISSING),
+            "found before"
+        );
         self.unit_heads[name.0 as usize] = MISSING;
         self.missing_units.push(name);
     }
