@@ -3480,14 +3480,15 @@ files and end state fixed here; each gets its skeleton and tests from a
 design turn, T6l first. T6u, T6v and the T4 slices need a design turn
 each.
 
-**T6y: what is known.** Not designed. Measured with today's emitter on the 920
-sources of `tests/tests` and the runtime, one output each with a source map,
-with every refusal counted instead of taken; an output can have several.
+**T6y: what is known.** Not designed. Measured before T6f, with the emitter that
+slice replaced ("the emitter" below), on the 920 sources of `tests/tests` and the
+runtime, one output each with a source map, with every refusal counted instead of
+taken; an output can have several.
 
 | Cause | Nodes | Outputs |
 | --- | ---: | ---: |
 | Located expression without a token of its own | 24,089 | see below |
-| Function written as an expression: today's emitter refuses every one, as its body can be written in another form | 1,967 | 336 |
+| Function written as an expression: the emitter refused every one, as its body can be written in another form | 1,967 | 336 |
 | Located statement without a start token: `throw` 598, expression 34, `switch` 3 | 635 | 111, 12, 3 |
 | Raw JavaScript: the text is put in after the map is made, so what follows on its line and below moves | 239 | 85 |
 | Clauses of a `switch`, which have positions of their own (counted by `switch`) | 219 | 73 |
@@ -3500,9 +3501,9 @@ member 3,128 in 296, computed 281 in 61; object 2,421 in 391; arrow function
 element 92 in 6 and fragment 9 in 4; unary 89 in 24; template 74 in 26, tagged
 14 in 3; conditional 11 in 4; function 7 in 2; sequence 2 in 2. Most begin where
 their first operand does (call, member, binary), which is located itself or not.
-The driver `Walk` refuses the last three causes of the table as today's emitter
-does; the builder has no check of its own for them. T6v's owed item (the brace
-of an object literal, "T4g") is a mapping too.
+Of the last three causes of the table the first two are refused by the walk of
+`emit/build.rs`, as the emitter did; the builder has no check of its own for them.
+T6v's owed item (the brace of an object literal, "T4g") is a mapping too.
 
 #### T6k: the skeleton
 
@@ -8301,8 +8302,8 @@ the backend in use has to read a variable of a field there that nothing declares
 
 #### T6c: the shaped literals
 
-Status: built, for tests only: `emit/builder_shape.rs` and
-`emit/builder_shape_tests.rs`. `emit/build.rs` calls it (T6f).
+Status: built: `emit/builder_shape.rs` and `emit/builder_shape_tests.rs`.
+`emit/build.rs` calls it (T6f); what only the lowering will call says so (T6v).
 
 **The functions.** All are of `Builder`; each writes one node and one row
 and counts one step, and a list constructor one more per operand since the
@@ -8568,10 +8569,21 @@ compiler from the source shown; `ext` and `later` are externals.
 9. *A point or an exponent behind the prefix `0b` or `0o`* (T6f). The parser
    lets it through, in a constant and in `@as`. OCaml drops the `0` in front and
    writes a name with a point, `b1.5`; behind a minus it keeps the spelling,
-   `-0b1.5`. Neither parses. Every printer and both lowerings write OCaml's text:
+   `-0b1.5`. Neither parses. Every printer and both lowerings write that text:
    the source has no meaning another text could keep, and refusing it is for the
    parser, whose errors are OCaml's
-   (`a_float_behind_a_radix_prefix_is_ocaml_s_text`).
+   (`a_float_behind_a_radix_prefix_is_ocaml_s_text`). Two things differ:
+
+   - *Parentheses.* OCaml and the legacy printer write `(-0b1.5) ** x` and
+     `(b1.5).toString()`. The text is an identifier to `oxc_codegen`, which
+     writes `-0b1.5 ** x` and `b1.5.toString()`. None of the four parses.
+   - *A comparison of constants and a pattern.* For `0b1.5 < 2.0` and for
+     `| 0b1.5 => 1 | 2.5 => 2` OCaml writes nothing: it stops with
+     `Failure("float_of_string")`. The Rust compiler compiles both, and may drop
+     a case: `| -0b1.5 => 1 | 0o1.5 => 2 | _ => 3` is
+     `if (x !== o1.5) return 3; else return 1;`. The type checker and the
+     lowering did so before T6f. It ends when the parser refuses the constant,
+     which no slice has.
 
    ```rescript
    type t = | @as(0b1.5) A(int) | B(int)
@@ -8769,6 +8781,8 @@ not proved.
 | nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
+| statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
+| non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 
@@ -8796,7 +8810,7 @@ too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
   `Js::jsx_head` still needs the owner column. `Js` has no span: `locate` and
   `locate_statement` take one and refuse what has no token. `Js::raw` makes a
   variable for the piece (`new_var_id`), which the replay does not name; a
-  variable that is printed without a name fails a debug assertion of `print`.
+  variable that is printed without a name fails an assertion of `print`.
 
 #### T6e: the print forms
 
@@ -8975,7 +8989,7 @@ block at the top (1262) and `while (1)` (1299).
 - *T6y.* The span of a node that is omitted, of a declaration that prints as its
   value and of a function that prints as its callee is what `seal` refuses.
 - *T6s.* `walk::{prints_declaration, eta_target, function_form,
-  function_body, omitted_expression, else_omitted, else_if}` have no reader
+  omitted_expression, else_omitted, else_if}` have no reader
   after T6f but the naming pass.
 
 #### The opt-in printer on the builder

@@ -318,8 +318,7 @@ mod oracle_tests {
         );
     }
 
-    /// The text of `source` by the oxc printer (and the builder,
-    /// `builder_file::tests::compare`), and by the legacy printer.
+    /// The text of `source` by the oxc printer and by the legacy printer.
     fn both_texts(source: &str, commonjs: bool) -> [String; 2] {
         let stats = Arc::new(PrinterStats::default());
         let mut options = CompilerOptions {
