@@ -1139,40 +1139,66 @@ pub(crate) fn wrap_ocaml_int(value: i64) -> i64 {
     (value << 1) >> 1
 }
 
-/// Parse like OCaml's `int_of_string` on a 64-bit runtime, whose integers have
-/// 63 bits: a literal with a radix prefix may use all of them and wraps, a
-/// decimal one has to be in range (runtime/ints.c, `parse_intnat`). One sign
-/// and one prefix, then a digit of the base, and only after it separators.
-/// O(length).
-pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
-    let (negative, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
+/// `s` as OCaml's integer readers take it apart (runtime/ints.c,
+/// `parse_sign_and_base` and `parse_intnat`): whether it is negative, its base
+/// and its magnitude. One sign and one prefix, then a digit of the base, and
+/// only after it separators. O(length), no allocation.
+pub(crate) fn read_ocaml_int(s: &str) -> Option<(bool, u32, u64)> {
+    let (negative, digits) = match s.as_bytes() {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
     };
-    let (base, digits) = match digits.as_bytes() {
-        [b'0', b'x' | b'X', ..] => (16, &digits[2..]),
-        [b'0', b'o' | b'O', ..] => (8, &digits[2..]),
-        [b'0', b'b' | b'B', ..] => (2, &digits[2..]),
+    let (base, digits) = match digits {
+        [b'0', b'x' | b'X', digits @ ..] => (16, digits),
+        [b'0', b'o' | b'O', digits @ ..] => (8, digits),
+        [b'0', b'b' | b'B', digits @ ..] => (2, digits),
         _ => (10, digits),
     };
-    if !digits.starts_with(|c: char| c.is_digit(base)) {
+    if digits.first() == Some(&b'_') || digits.is_empty() {
         return None;
     }
-    let digits: String = digits.chars().filter(|c| *c != '_').collect();
-    let magnitude = i128::from_str_radix(&digits, base).ok()?;
-    if base != 10 && magnitude < 1i128 << 63 {
-        let value = magnitude as i64;
-        return Some(wrap_ocaml_int(if negative { -value } else { value }));
+    let mut magnitude = 0u64;
+    for &byte in digits {
+        if byte != b'_' {
+            let digit = char::from(byte).to_digit(base)?;
+            magnitude = magnitude.checked_mul(base.into())?.checked_add(digit.into())?;
+        }
     }
-    let value = if negative { -magnitude } else { magnitude };
-    let min = -(1i128 << 62);
-    let max = (1i128 << 62) - 1;
-    if value < min || value > max {
-        None
-    } else {
-        Some(value as i64)
+    Some((negative, base, magnitude))
+}
+
+/// The 63 bits of a literal [`read_ocaml_int`] read: one with a radix prefix
+/// may use all of them and wraps, a decimal one has to be in range. O(1).
+fn ocaml_int_of_magnitude(negative: bool, base: u32, magnitude: u64) -> Option<i64> {
+    let max = match (base, negative) {
+        (10, false) => (1 << 62) - 1,
+        (10, true) => 1 << 62,
+        _ => (1 << 63) - 1,
+    };
+    if magnitude > max {
+        return None;
     }
+    let value = magnitude as i64;
+    Some(wrap_ocaml_int(if negative { -value } else { value }))
+}
+
+/// Parse like OCaml's `int_of_string` on a 64-bit runtime, whose integers have
+/// 63 bits. O(length), no allocation.
+pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
+    let (negative, base, magnitude) = read_ocaml_int(s)?;
+    ocaml_int_of_magnitude(negative, base, magnitude)
+}
+
+/// OCaml `Misc.Int_literal_converter.int` (misc.ml:118): an integer constant.
+/// It is read as a negative number and negated, so the decimal 2^62, one more
+/// than the largest integer, is accepted and wraps. O(length), no allocation.
+pub(crate) fn parse_ocaml_int_constant(s: &str) -> Option<i64> {
+    if s.starts_with('-') {
+        return parse_ocaml_int_literal(s);
+    }
+    let (_, base, magnitude) = read_ocaml_int(s)?;
+    ocaml_int_of_magnitude(true, base, magnitude).map(|value| wrap_ocaml_int(-value))
 }
 
 #[cfg(test)]
@@ -1205,6 +1231,30 @@ mod tests {
         assert_eq!(parse_ocaml_int_literal("0x7FFF_FFFF_FFFF_FFFF"), Some(-1));
         assert_eq!(parse_ocaml_int_literal("-0x7FFFFFFFFFFFFFFF"), Some(1));
         assert_eq!(parse_ocaml_int_literal("0x8000000000000000"), None);
+    }
+
+    #[test]
+    fn an_integer_constant_may_be_one_more_than_the_largest_integer() {
+        let min = -(1i64 << 62);
+        for (literal, value) in [
+            ("4611686018427387903", Some(-(min + 1))),
+            ("4_611_686_018_427_387_904", Some(min)),
+            ("0004611686018427387904", Some(min)),
+            ("4611686018427387905", None),
+            ("-4611686018427387904", Some(min)),
+            ("-4611686018427387905", None),
+            ("18446744073709551616", None),
+            ("0x4000000000000000", Some(min)),
+            ("0x7fff_ffff_ffff_ffff", Some(-1)),
+            ("-0x7fffffffffffffff", Some(1)),
+            ("0x8000000000000000", None),
+            ("0x10000000000000000", None),
+            ("0o777777777777777777777", Some(-1)),
+            ("0x_10", None),
+            ("-0b_1", None),
+        ] {
+            assert_eq!(parse_ocaml_int_constant(literal), value, "{literal}");
+        }
     }
 
     #[test]

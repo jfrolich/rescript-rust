@@ -132,11 +132,6 @@ impl<'a> Checker<'a> {
                 let (_rec_flag, tdcls) = &**inner;
                 self.type_declarations_with_deriving(tdcls, true)
             }
-            StructureItemDesc::Pstr_primitive(vd)
-                if is_rs_external(&vd.pval_attributes, &vd.pval_prim, self.arena) =>
-            {
-                self.external(vd)
-            }
             StructureItemDesc::Pstr_value(inner) => {
                 let (rec_flag, bindings) = inner;
                 let bindings = self.arena.vb_list(*bindings).to_vec();
@@ -243,18 +238,20 @@ impl<'a> Checker<'a> {
                 let (_rec_flag, tdcls) = &**inner;
                 self.type_declarations_with_deriving(tdcls, false)
             }
+            // The type checker resolves an FFI external.
+            SignatureItemDesc::Psig_value(vd)
+                if is_rs_external(&vd.pval_attributes, &vd.pval_prim, self.arena) =>
+            {
+                self.value_description(vd)
+            }
             SignatureItemDesc::Psig_value(vd) => {
                 self.attributes(&vd.pval_attributes)?;
-                if is_rs_external(&vd.pval_attributes, &vd.pval_prim, self.arena) {
-                    self.external(vd)
-                } else {
-                    // bs_builtin_ppx.ml:471-480: the semantic string of an
-                    // `@inline` string payload.
-                    if let Some(expr) = find_inline_payload_expr(&vd.pval_attributes, self.arena) {
-                        inline_string_semantic(expr, self.arena)?;
-                    }
-                    self.value_description(vd)
+                // bs_builtin_ppx.ml:471-480: the semantic string of an
+                // `@inline` string payload.
+                if let Some(expr) = find_inline_payload_expr(&vd.pval_attributes, self.arena) {
+                    inline_string_semantic(expr, self.arena)?;
                 }
+                self.value_description(vd)
             }
             SignatureItemDesc::Psig_typext(te) => self.type_extension(te),
             SignatureItemDesc::Psig_exception(ec) => self.extension_constructor(ec),
@@ -311,14 +308,6 @@ impl<'a> Checker<'a> {
                 Ok(())
             }
         }
-    }
-
-    /// `Ast_external.handle_external_in_stru`/`handle_external_in_sig`
-    /// (ast_external.ml:25-95): the type, the attributes, then the primitive.
-    fn external(&mut self, vd: &ValueDescription) -> PpxResult<()> {
-        self.typ(vd.pval_type)?;
-        self.attributes(&vd.pval_attributes)?;
-        validate_external_attribute_errors(vd, self.arena, &mut self.warnings)
     }
 
     // ------------------------------------------------------------------
