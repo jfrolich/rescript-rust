@@ -815,7 +815,7 @@ fn jm13_checked_and_unchecked_division_and_modulo() {
 }
 #[test]
 fn jm14_statement_modes_and_sequence_boundaries() {
-    for mode in 0..3 {
+    for mode in 0..2 {
         for i in 0..12 {
             for j in 0..12 {
                 stmt_oracle(
@@ -832,8 +832,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                             0 => {
                                 crate::lambda::lam_coercion::push_effect_expression(a, &mut out, v)
                             }
-                            1 => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
-                            _ => crate::lambda::lam_coercion::push_s_if_empty(a, &mut out, v),
+                            _ => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
                         };
                         crate::js_ir::build::stmt::block(&out, a)
                     },
@@ -845,8 +844,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                         let mut out = vec![];
                         match mode {
                             0 => n::jm14_push_effect_expression(b, value, &mut out),
-                            1 => n::jm14_push_s_exp(b, value, &mut out),
-                            _ => n::jm14_push_s_if_empty(b, value, &mut out),
+                            _ => n::jm14_push_s_exp(b, value, &mut out),
                         };
                         n::js2_block(b, out)
                     },

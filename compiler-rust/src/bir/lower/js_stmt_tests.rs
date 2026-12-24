@@ -628,26 +628,18 @@ fn the_statement_rules_are_their_rows_of_section_6() {
                 built(norm::js1_exp(&mut u.b, value));
             },
         );
-        // J-M14: the statements come in the rule's order, and as many.
-        for if_impure in [false, true] {
+        // J-M14: at most one statement.
+        {
             let (mut left, mut right) = (unit(), unit());
             let mut rows = Rows::default();
             let mut given = Vec::new();
             let e = value(&mut rows, &mut left, operand);
-            if if_impure {
-                rows.effect_if_impure(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
-            } else {
-                rows.effect(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
-            }
+            rows.effect(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
             let mut today = Vec::new();
             let node = value_today(&mut right, operand);
-            if if_impure {
-                norm::jm14_push_s_if_empty(&mut right.b, node, &mut today);
-            } else {
-                norm::jm14_push_effect_expression(&mut right.b, node, &mut today);
-            }
-            assert_eq!(given, today, "{operand:?}, if_impure {if_impure}");
-            assert_eq!(left.b.dump(), right.b.dump(), "{operand:?}, if_impure {if_impure}");
+            norm::jm14_push_effect_expression(&mut right.b, node, &mut today);
+            assert_eq!(given, today, "{operand:?}");
+            assert_eq!(left.b.dump(), right.b.dump(), "{operand:?}");
             // The rule gives its statements on as it makes them: the
             // operand stack is not used.
             assert_eq!((rows.mark().0, rows.operand_capacity()), (0, 0));
@@ -853,23 +845,34 @@ fn remade(r: &mut Rows, u: &mut Unit, width: usize) -> S {
     r.block_of(&mut u.b, list)
 }
 
-/// The effect statements of a comma of `length` calls.
-fn effects(r: &mut Rows, u: &mut Unit, length: usize) -> S {
+/// A comma of `length` calls used for its effect is one statement, made in
+/// as many steps whatever the length: the seal splits it.
+#[test]
+fn the_effect_of_a_comma_is_one_statement() {
+    let steps = |length| {
+        let (mut u, mut r) = (unit(), Rows::default());
+        let chain = commas(&mut r, &mut u, length);
+        let before = r.steps();
+        let mut statements = 0;
+        r.effect(&mut u.b, chain, |_| statements += 1);
+        assert_eq!(statements, 1);
+        r.steps() - before
+    };
+    assert_eq!(steps(1_000), steps(10_000));
+}
+
+fn commas(r: &mut Rows, u: &mut Unit, length: usize) -> <Rows as Js>::E {
     let mut chain = value(r, u, Value::Call);
     for _ in 1..length {
         let call = value(r, u, Value::Call);
         chain = r.seq(&mut u.b, call, chain);
     }
-    let mut statements = Vec::with_capacity(length);
-    r.effect(&mut u.b, chain, |s| statements.push(s));
-    assert_eq!(statements.len(), length);
-    let list = r.list(&mut u.b, length as u32, statements.into_iter());
-    r.block_of(&mut u.b, list)
+    chain
 }
 
 #[test]
 fn ten_thousand_statements_cost_ten_times_a_thousand() {
-    for build in [wide, nest, remade, effects] {
+    for build in [wide, nest, remade] {
         let steps = |size: usize| {
             let mut u = unit();
             let mut r = Rows::default();
@@ -923,10 +926,10 @@ fn rows_allocates_what_the_calls_of_today_allocate() {
         let direct = allocation_counter::measure(|| {
             let mut statements = Vec::new();
             norm::jm14_push_effect_expression(&mut right.b, chain_today, &mut statements);
-            assert_eq!(statements.len(), length);
+            assert_eq!(statements.len(), 1);
         })
         .count_total;
-        assert_eq!(count, length);
+        assert_eq!(count, 1);
         assert!(through < direct, "length {length}: {through} through the interface, {direct} direct");
         assert_eq!(rows.operand_capacity(), 0);
     }

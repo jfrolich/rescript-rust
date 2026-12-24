@@ -748,96 +748,86 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let scrutinee = plan.value.take().expect("lowered scrutinee");
         let body_cont = plan.target.map_or(cx.cont, Cont::Assign);
-        let empty = self.switch_output_nodes[plan.output.start as usize..(plan.output.start + plan.output.len) as usize].iter().all(|body| self.js.is_empty_block(&self.arena, body.as_ref().expect("lowered switch body")));
-        if empty && plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(Tail::No)) {
-            for i in 0..plan.output.len {
-                let body = self.switch_output_nodes[(plan.output.start + i) as usize].take().expect("lowered switch body");
-                self.js.release_stmt(&mut self.arena, body);
-            }
-            let statement = self.js.exp_rule(&mut self.arena, scrutinee);
-            self.statements.push(statement);
-        } else {
-            let source_keys = self.arena.pools.switches[plan.header.index()].keys;
-            let mut keys = crate::bir::KeySpan {
-                start: self.arena.pools.switch_keys.len() as u32,
-                len: 0,
-            };
-            let mut clauses = crate::bir::ClauseSpan {
-                start: self.arena.pools.switch_clauses.len() as u32,
-                len: 0,
-            };
-            let mark = self.statements.mark();
-            for group in 0..plan.groups.heads.len as usize {
-                let mut case = self.group_indices[plan.groups.heads.start as usize + group];
-                loop {
-                    self.append_switch_key(source_keys.start as usize + case);
-                    keys.len += 1;
-                    let next = self.group_indices[plan.groups.next.start as usize + case];
-                    let (action, clause) = if next == NONE {
-                        (
-                            self.switch_output_nodes[plan.output.start as usize + group].take().expect("lowered switch body"),
-                            self.switch_output_clauses[plan.output.start as usize + group],
-                        )
-                    } else {
-                        let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
-                        let action = self.js.block_of(&mut self.arena, empty);
-                        let source = self.source.lists.get(plan.operands)[case];
-                        let loc = self.switch_location(source);
-                        (
-                            action,
-                            ClauseMeta {
-                                should_break: false,
-                                comment: None,
-                                loc,
-                            },
-                        )
-                    };
-                    self.statements.push(action);
-                    self.arena.pools.switch_clauses.push(clause);
-                    clauses.len += 1;
-                    if next == NONE {
-                        break;
-                    }
-                    case = next;
-                }
-            }
-            let mut has_default = plan.default.is_some();
-            if has_default {
-                let body = self.switch_output_nodes
-                    [(plan.output.start + plan.output.len - 1) as usize]
-                    .take()
-                    .expect("lowered default body");
-                if !matches!(body_cont, Cont::Assign(_)) && self.js.is_empty_block(&self.arena, &body) {
-                    self.js.release_stmt(&mut self.arena, body);
-                    has_default = false;
+        let source_keys = self.arena.pools.switches[plan.header.index()].keys;
+        let mut keys = crate::bir::KeySpan {
+            start: self.arena.pools.switch_keys.len() as u32,
+            len: 0,
+        };
+        let mut clauses = crate::bir::ClauseSpan {
+            start: self.arena.pools.switch_clauses.len() as u32,
+            len: 0,
+        };
+        let mark = self.statements.mark();
+        for group in 0..plan.groups.heads.len as usize {
+            let mut case = self.group_indices[plan.groups.heads.start as usize + group];
+            loop {
+                self.append_switch_key(source_keys.start as usize + case);
+                keys.len += 1;
+                let next = self.group_indices[plan.groups.next.start as usize + case];
+                let (action, clause) = if next == NONE {
+                    (
+                        self.switch_output_nodes[plan.output.start as usize + group].take().expect("lowered switch body"),
+                        self.switch_output_clauses[plan.output.start as usize + group],
+                    )
                 } else {
-                    self.statements.push(body);
-                    self.arena.pools.switch_clauses.push(
-                        self.switch_output_clauses
-                            [(plan.output.start + plan.output.len - 1) as usize],
-                    );
-                    clauses.len += 1;
+                    let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
+                    let action = self.js.block_of(&mut self.arena, empty);
+                    let source = self.source.lists.get(plan.operands)[case];
+                    let loc = self.switch_location(source);
+                    (
+                        action,
+                        ClauseMeta {
+                            should_break: false,
+                            comment: None,
+                            loc,
+                        },
+                    )
+                };
+                self.statements.push(action);
+                self.arena.pools.switch_clauses.push(clause);
+                clauses.len += 1;
+                if next == NONE {
+                    break;
                 }
+                case = next;
             }
-            let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
-            let header = self.arena.switch_record(crate::bir::SwitchRecord {
-                constants: keys.len,
-                keys,
-                clauses,
-                has_default,
-                consts_full: false,
-                blocks_full: false,
-                dispatch: crate::lambda::SwitchDispatch::Direct,
-            });
-            let statement = self.js.switch(
-                &mut self.arena,
-                scrutinee,
-                actions,
-                header,
-                plan.kind != Kind::Integer,
-            );
-            self.statements.push(statement);
         }
+        let mut has_default = plan.default.is_some();
+        if has_default {
+            let body = self.switch_output_nodes
+                [(plan.output.start + plan.output.len - 1) as usize]
+                .take()
+                .expect("lowered default body");
+            if !matches!(body_cont, Cont::Assign(_)) && self.js.is_empty_block(&self.arena, &body) {
+                self.js.release_stmt(&mut self.arena, body);
+                has_default = false;
+            } else {
+                self.statements.push(body);
+                self.arena.pools.switch_clauses.push(
+                    self.switch_output_clauses
+                        [(plan.output.start + plan.output.len - 1) as usize],
+                );
+                clauses.len += 1;
+            }
+        }
+        let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let header = self.arena.switch_record(crate::bir::SwitchRecord {
+            constants: keys.len,
+            keys,
+            clauses,
+            has_default,
+            consts_full: false,
+            blocks_full: false,
+            dispatch: crate::lambda::SwitchDispatch::Direct,
+        });
+        let statement = self.js.switch(
+            &mut self.arena,
+            scrutinee,
+            actions,
+            header,
+            plan.kind != Kind::Integer,
+        );
+        self.statements.push(statement);
         self.switch_result(cx, &plan)
     }
 

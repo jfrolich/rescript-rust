@@ -12,7 +12,15 @@ use crate::lambda::lam_compat::Comparison;
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes `js_expr_no_side_effects` read, for the tests of its callers.
+    pub(crate) static PURITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn js_expr_no_side_effects(a: &JsArena, expr: Expr) -> bool {
+    #[cfg(test)]
+    PURITY_STEPS.with(|steps| steps.set(steps.get() + 1));
     let pure = |e: Expr| js_expr_no_side_effects(a, e);
     match a.ek(expr) {
         ExprKind::Undefined { .. }
