@@ -184,7 +184,7 @@ impl Importer {
                 C::ImmString(s) => Constant::ImmString(self.bir.intern_text(s)),
                 C::Pointer(s) => Constant::Pointer(self.bir.intern_text(s)),
                 C::Float(spelling) => {
-                    let id = self.bir.intern_float(spelling)?;
+                    let id = self.bir.intern_float(spelling);
                     values.truncate(start);
                     values.push(id);
                     continue;
@@ -799,13 +799,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_spelling_falls_back() {
-        let mut a = LamArena::new();
-        let root = a.const_(C::Float("not a float".into()));
-        assert!(matches!(
-            import_lambda(&a, root),
-            Err(Unsupported("invalid float constant spelling"))
-        ));
+    fn a_float_that_is_no_number_keeps_its_spelling() {
+        let mut b = Bir::default();
+        let id = b.intern_float("0b1.5");
+        let Constant::Float(f) = b.constant(id) else { panic!("not a float") };
+        assert!(f.value().is_nan());
+        assert_eq!(b.text(f.spelling()), "0b1.5");
+        assert_eq!(id, b.intern_float("0b1.5"));
     }
 }
 
@@ -1196,9 +1196,9 @@ mod roundtrip_tests {
         let mut b = Bir::default();
         let mut ids = Vec::new();
         for spelling in ["1.", "1.0", "1e0", "0x1p0", "1.00"] {
-            let id = b.intern_float(spelling).unwrap();
+            let id = b.intern_float(spelling);
             assert!(!ids.contains(&id));
-            assert_eq!(id, b.intern_float(spelling).unwrap());
+            assert_eq!(id, b.intern_float(spelling));
             let Constant::Float(f) = b.constant(id) else {
                 panic!("not a float")
             };
@@ -1206,7 +1206,7 @@ mod roundtrip_tests {
             assert_eq!(b.text(f.spelling()), spelling);
             ids.push(id);
         }
-        let id = b.intern_float("-0.").unwrap();
+        let id = b.intern_float("-0.");
         let Constant::Float(f) = b.constant(id) else {
             panic!("not a float")
         };
