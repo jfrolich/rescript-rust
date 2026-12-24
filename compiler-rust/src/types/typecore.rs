@@ -5806,7 +5806,12 @@ fn build_as_type(
                 }
             }
         }
-        _ => Ok(pat.pat_type),
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_var(..)
+        | PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_array(_) => Ok(pat.pat_type),
     }
 }
 
@@ -5973,7 +5978,19 @@ fn alpha_pattern(ta: &mut TypedArena, alpha_env: &[(Ident, Ident)], pat: &Patter
             let new_right = ta.push_pattern(new_right);
             PatternDesc::Tpat_or(new_left, new_right, row.clone())
         }
-        _ => return pat.clone(),
+        PatternDesc::Tpat_dict(entries) => PatternDesc::Tpat_dict(
+            entries
+                .iter()
+                .map(|entry| {
+                    let new_pattern = alpha_child(ta, alpha_env, entry.tdp_pattern);
+                    let tdp_pattern = ta.push_pattern(new_pattern);
+                    crate::types::typedtree::DictPatternEntry { tdp_pattern, ..entry.clone() }
+                })
+                .collect(),
+        ),
+        PatternDesc::Tpat_any | PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) => {
+            return pat.clone();
+        }
     };
     Pattern {
         pat_desc,
@@ -6334,7 +6351,21 @@ fn type_pattern_construct(
                 crate::parser::ast::PatternDesc::Ppat_constraint(..) => {
                     Err(TypeCoreError::InlinedRecordEscape { loc: pat.ppat_loc })
                 }
-                _ => Ok(()),
+                crate::parser::ast::PatternDesc::Ppat_any
+                | crate::parser::ast::PatternDesc::Ppat_var(_)
+                | crate::parser::ast::PatternDesc::Ppat_constant(_)
+                | crate::parser::ast::PatternDesc::Ppat_interval(_)
+                | crate::parser::ast::PatternDesc::Ppat_tuple(_)
+                | crate::parser::ast::PatternDesc::Ppat_construct(..)
+                | crate::parser::ast::PatternDesc::Ppat_variant(_)
+                | crate::parser::ast::PatternDesc::Ppat_record(_)
+                | crate::parser::ast::PatternDesc::Ppat_array(_)
+                | crate::parser::ast::PatternDesc::Ppat_type(_)
+                | crate::parser::ast::PatternDesc::Ppat_variant_spread(_)
+                | crate::parser::ast::PatternDesc::Ppat_unpack(_)
+                | crate::parser::ast::PatternDesc::Ppat_exception(_)
+                | crate::parser::ast::PatternDesc::Ppat_extension(_)
+                | crate::parser::ast::PatternDesc::Ppat_dict(_) => Ok(()),
             }
         }
         for sp in &sargs {
@@ -12664,7 +12695,21 @@ fn is_simple_variable_pattern(arena: &ParseArena, pat: &ParsedPattern) -> bool {
         crate::parser::ast::PatternDesc::Ppat_alias(inner, _) => {
             is_simple_variable_pattern(arena, arena.get_pat(*inner))
         }
-        _ => false,
+        crate::parser::ast::PatternDesc::Ppat_constant(_)
+        | crate::parser::ast::PatternDesc::Ppat_interval(_)
+        | crate::parser::ast::PatternDesc::Ppat_tuple(_)
+        | crate::parser::ast::PatternDesc::Ppat_construct(..)
+        | crate::parser::ast::PatternDesc::Ppat_variant(_)
+        | crate::parser::ast::PatternDesc::Ppat_record(_)
+        | crate::parser::ast::PatternDesc::Ppat_array(_)
+        | crate::parser::ast::PatternDesc::Ppat_type(_)
+        | crate::parser::ast::PatternDesc::Ppat_variant_spread(_)
+        | crate::parser::ast::PatternDesc::Ppat_unpack(_)
+        | crate::parser::ast::PatternDesc::Ppat_exception(_)
+        | crate::parser::ast::PatternDesc::Ppat_extension(_)
+        | crate::parser::ast::PatternDesc::Ppat_dict(_)
+        | crate::parser::ast::PatternDesc::Ppat_or(..)
+        | crate::parser::ast::PatternDesc::Ppat_constraint(_) => false,
     }
 }
 
@@ -13622,7 +13667,16 @@ fn type_function_nary(
                 parameter_ident(ta, ctx, ta.pattern(ta.pattern_list(*args)[0]))
                     .map(|id| ctx.rename_ident(&id))
             }
-            _ => None,
+            PatternDesc::Tpat_any
+            | PatternDesc::Tpat_constant(_)
+            | PatternDesc::Tpat_interval(..)
+            | PatternDesc::Tpat_tuple(_)
+            | PatternDesc::Tpat_construct(..)
+            | PatternDesc::Tpat_variant(..)
+            | PatternDesc::Tpat_record(..)
+            | PatternDesc::Tpat_dict(_)
+            | PatternDesc::Tpat_array(_)
+            | PatternDesc::Tpat_or(..) => None,
         }
     }
 
@@ -29294,7 +29348,14 @@ fn pattern_surely_irrefutable(ta: &TypedArena, p: &Pattern) -> bool {
         PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => true,
         PatternDesc::Tpat_alias(p, _, _) => pattern_surely_irrefutable(ta, ta.pattern(*p)),
         PatternDesc::Tpat_tuple(ps) => ta.patterns(*ps).all(|p| pattern_surely_irrefutable(ta, p)),
-        _ => false,
+        PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_construct(..)
+        | PatternDesc::Tpat_variant(..)
+        | PatternDesc::Tpat_record(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_array(_)
+        | PatternDesc::Tpat_or(..) => false,
     }
 }
 
