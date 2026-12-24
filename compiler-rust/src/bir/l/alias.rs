@@ -114,6 +114,14 @@ pub(crate) enum Entry {
         /// Number of elements.
         len: u32,
     },
+    /// `SparseRecord` (lam_stats.rs): the elements from `start` of the pool,
+    /// one per field of the `Pmakeblock` record `tag`, found by name.
+    Sparse {
+        /// First element.
+        start: u32,
+        /// The construction, whose tag names the fields.
+        tag: PrimId,
+    },
     /// `FunctionId` whose definition is a function.
     Function {
         /// The function node.
@@ -197,6 +205,11 @@ fn element(b: &Bir, n: NodeId) -> Elem {
     }
 }
 
+/// `None` of an optional field that is not written, interned. O(1).
+fn optional_none(e: &mut Engine<'_>) -> ConstId {
+    e.intern_const(Constant::Undefined(false))
+}
+
 impl Table {
     /// A table for a round over `e`'s unit, empty.
     pub(crate) fn new(e: &Engine<'_>) -> Self {
@@ -214,10 +227,14 @@ impl Table {
         self.entries[var.index()] = entry;
     }
 
-    /// `Lam_util.kind_of_lambda_block` (lam_pass_collect.rs:36-38).
-    fn block(&mut self, b: &Bir, args: &[NodeId]) -> Entry {
+    /// `Lam_util.kind_of_lambda_block` (lam_pass_collect.rs) of the
+    /// immutable block that `primitive` makes. One step per argument.
+    fn block(&mut self, b: &Bir, primitive: PrimId, args: &[NodeId]) -> Entry {
         let start = self.elems.len() as u32;
         self.elems.extend(args.iter().map(|x| element(b, *x)));
+        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.is_sparse()) {
+            return Entry::Sparse { start, tag: primitive };
+        }
         Entry::Block {
             start,
             len: args.len() as u32,
@@ -254,11 +271,11 @@ impl Table {
             Fact::Module(m) => Entry::Module(ImportId(m)),
             Fact::Block(node) => {
                 // Level L: an immutable block is a `Pmakeblock`.
-                let View::Prim { args, .. } = b.view(node) else {
+                let View::Prim { args, primitive } = b.view(node) else {
                     return Entry::Na;
                 };
                 let args: smallvec::SmallVec<[NodeId; 8]> = args.into();
-                self.block(b, &args)
+                self.block(b, primitive, &args)
             }
             Fact::Optional(x) => Entry::Optional(match element(b, x) {
                 simple @ (Elem::Var(_) | Elem::Const(_)) => simple,
@@ -332,7 +349,7 @@ impl Table {
         let entry = match (&b.primitive(primitive).primitive, args) {
             (Primitive::Pmakeblock(_, Mutable::Immutable), args) => {
                 let args: smallvec::SmallVec<[NodeId; 8]> = args.into();
-                self.block(b, &args)
+                self.block(b, primitive, &args)
             }
             (Primitive::Psome | Primitive::PsomeNotNest, [x]) => {
                 Entry::Optional(match element(b, *x) {
@@ -592,11 +609,29 @@ impl Pass {
                 e.normalise(n);
                 fired(e, "field-of-module");
             }
-            // lam_util.rs:139-142.
-            Entry::Block { start, len } => {
-                let element = usize::try_from(i)
-                    .ok()
-                    .and_then(|i| self.table.elements(start, len).get(i).copied());
+            // lam_util.rs `field_flatten_get`, a block and a sparse record.
+            block @ (Entry::Block { .. } | Entry::Sparse { .. }) => {
+                let element = match block {
+                    Entry::Block { start, len } => usize::try_from(i)
+                        .ok()
+                        .and_then(|i| self.table.elements(start, len).get(i).copied()),
+                    Entry::Sparse { start, tag } => {
+                        let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(tag).primitive else {
+                            unreachable!("a sparse record is a block")
+                        };
+                        match (tag.record_fields(), info) {
+                            (Some(fields), FieldDbgInfo::Record { name }) => {
+                                match fields.iter().position(|(field, _)| *field == name) {
+                                    Some(at) => self.table.elements(start, fields.len() as u32).get(at).copied(),
+                                    // `None`, the element of OCaml's block.
+                                    None => Some(Elem::Const(optional_none(e))),
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => unreachable!("matched above"),
+                };
                 let replacement = match element {
                     Some(Elem::Var(var)) => e.node(View::Var { var }, 0, weight),
                     Some(Elem::Const(value)) => e.node(View::Const { value }, 0, weight),
@@ -629,7 +664,13 @@ impl Pass {
             }
             // lam_util.rs:143-175.
             Entry::Const(c) => {
+                // A field that a sparse record does not write.
+                let absent = matches!((e.bir().constant(c), info),
+                    (Constant::Block { tag, .. }, FieldDbgInfo::Record { name })
+                        if tag.is_sparse()
+                            && tag.record_fields().is_some_and(|fields| fields.iter().all(|(field, _)| *field != name)));
                 let picked = match e.bir().constant(c) {
+                    _ if absent => Some(optional_none(e)),
                     Constant::Block {
                         tag: TagInfo::Record(record),
                         fields,
@@ -685,7 +726,7 @@ impl Pass {
                 };
                 match self.table.entry(e, var) {
                     Entry::Const(c) if is_const_some(e.bir(), c) => Some(then_),
-                    Entry::Block { .. } | Entry::Optional(_) => Some(then_),
+                    Entry::Block { .. } | Entry::Sparse { .. } | Entry::Optional(_) => Some(then_),
                     Entry::Nullable(payload, kind) => {
                         self.work.push(Work::Nullable(n, payload, kind));
                         self.work.push(Work::Simpl(else_));
@@ -1195,6 +1236,40 @@ mod tests {
             let root = a.let_(LetKind::Strict, b, block, body);
             let stats = compare(a, root);
             assert_eq!(count(&stats, "field-of-block"), u64::from((0..4).contains(&index)));
+        }
+    }
+
+    /// A record that holds two of its twenty fields: `last`, at position 19
+    /// of the type and 1 of the block, is found by its name, and the field at
+    /// position 1 of the type is `undefined`, not the block's element there.
+    #[test]
+    fn a_field_of_a_sparse_record_is_found_by_its_name() {
+        for constant in [false, true] {
+            for (index, name) in [(0, "first"), (1, "absent"), (19, "last")] {
+                let mut a = LamArena::new();
+                let (b, y) = (id("b", 1), id("y", 2));
+                let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
+                    fields: vec![("first".into(), false), ("last".into(), false)],
+                    logical_field_count: Some(20),
+                    mutable_flag: crate::parser::ast::MutableFlag::Immutable,
+                    array: false,
+                }));
+                let block = if constant {
+                    a.const_(C::Block { tag_info: Box::new(tag), elements: vec![C::int(3), C::int(7)] })
+                } else {
+                    let (first, last) = (a.var(y), int(&mut a, 7));
+                    prim(&mut a, Primitive::Pmakeblock(tag, Mutable::Immutable), &[first, last])
+                };
+                let vb = a.var(b);
+                let info = FieldDbgInfo::Record { name: Name::new(name) };
+                let got = prim(&mut a, Primitive::Pfield(index, info), &[vb]);
+                let other = call(&mut a, "use", 5);
+                let body = a.seq_raw(got, other);
+                let root = a.let_(LetKind::Strict, b, block, body);
+                let stats = compare(a, root);
+                let rule = if constant { "field-of-constant" } else { "field-of-block" };
+                assert_eq!(count(&stats, rule), 1, "constant {constant}, {name}");
+            }
         }
     }
 

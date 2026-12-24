@@ -10,7 +10,7 @@ use super::expand::DATATYPE;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
-use super::r5a3_tests::{linear, run};
+use super::r5a3_tests::{STAGE, linear, run};
 use super::scope::{DEPRECATED, WarningKind};
 use crate::parse_arena::{LocIdx, ParseArena};
 
@@ -37,6 +37,7 @@ fn generated_records_agree_with_todays_checker() {
             refused: 288,
             refused_later: 33,
             not_built: 0,
+            tied: 0,
             declined: 51,
             mutual: 18,
             mutual_accepted: 6,
@@ -65,6 +66,7 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
             refused: 261,
             refused_later: 36,
             not_built: 0,
+            tied: 0,
             declined: 33,
             mutual: 467,
             mutual_accepted: 170,
@@ -120,8 +122,10 @@ pub(super) enum Ocaml {
     Refuses,
     /// Refused in a later step, so the new checker accepts it here.
     RefusesLater,
+    /// Declined here for this reason; OCaml accepts it, or refuses it.
+    Declines(Declined, bool),
 }
-use Ocaml::{Accepts, Refuses, RefusesLater};
+use Ocaml::{Accepts, Declines, Refuses, RefusesLater};
 
 const PROGRAMS: &[(&str, Ocaml)] = &[
     (
@@ -383,11 +387,17 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                     assert_eq!(old, Verdict::Rejected, "{text}");
                 } else {
                     assert_eq!(
-                        agree(Stage::Shapes, Refusals::OfTheSlice, &old, &new),
+                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
                         Agreement::Same,
                         "{text}"
                     );
                 }
+            }
+            (Declines(reason, accepted), Verdict::Declined(declined)) => {
+                assert_eq!(reason, declined, "{text}");
+                assert_eq!(*accepted, old_differs.contains(text), "{text}");
+                differ += usize::from(*accepted);
+                assert_eq!(old, Verdict::Rejected, "{text}");
             }
             (Refuses, Verdict::Rejected) | (RefusesLater, Verdict::Accepted(_)) => {
                 assert_eq!(old, Verdict::Rejected, "{text}");

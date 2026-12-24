@@ -15,6 +15,8 @@ use std::convert::Infallible;
 #[repr(u8)]
 pub(crate) enum Declined {
     NotBuilt,
+    /// More than 65,535 parameters, or arguments of one constructor.
+    Arity,
     Expression,
     GadtConstructor,
     PrivateRow,
@@ -26,6 +28,9 @@ pub(crate) enum Declined {
     VariantSpread,
     Reexport,
     Constraint,
+    /// A recursive group that gives one of its members to an earlier
+    /// abbreviation whose parameters are tied to each other or to a type.
+    TiedRecursion,
     PrivateType,
     ObjectType,
     PolyVariantType,
@@ -121,6 +126,7 @@ pub mod scope;
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
+pub(crate) mod decl_properties;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -167,3 +173,5 @@ mod r5a2b_tests;
 mod corpus_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a6_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a7_tests;

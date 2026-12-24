@@ -3,10 +3,11 @@
 //! which now has to refuse what the new one refuses and nothing more; the
 //! fixed programs carry the answers of an OCaml built from `compiler/`.
 
+use super::Declined;
 use super::decl_oracle::*;
 use super::r5a3_tests::{linear, run};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Refuses},
+    Ocaml::{self, Accepts, Declines, Refuses, RefusesLater},
     answers,
 };
 
@@ -22,10 +23,11 @@ fn generated_rings_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1226,
-            refused: 1274,
-            mutual: 863,
-            mutual_accepted: 769,
+            accepted: 1152,
+            refused: 1254,
+            tied: 94,
+            mutual: 826,
+            mutual_accepted: 719,
             ..Tally::default()
         }
     );
@@ -40,10 +42,11 @@ fn generated_hidden_rings_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 2152,
-            refused: 348,
-            mutual: 917,
-            mutual_accepted: 886,
+            accepted: 2030,
+            refused: 377,
+            tied: 93,
+            mutual: 879,
+            mutual_accepted: 824,
             ..Tally::default()
         }
     );
@@ -54,7 +57,7 @@ fn generated_hidden_rings_agree_with_todays_checker() {
 #[test]
 fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused, mut later) = (0, 0, 0);
+    let (mut accepted, mut refused, mut tied, mut later) = (0, 0, 0, 0);
     for hidden in [false, true] {
         for seed in 0..2500 {
             let [wrapped, plain] = generate_wrapped_ring(seed, hidden);
@@ -65,13 +68,14 @@ fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
             match (side.judge(&text), old_judge(&plain)) {
                 (Verdict::Accepted(_), Verdict::Accepted(_)) => accepted += 1,
                 (Verdict::Rejected, Verdict::Rejected) => refused += 1,
+                (Verdict::Declined(Declined::TiedRecursion), _) => tied += 1,
                 (Verdict::Accepted(_), _) if waits_for_constraints(&plain) => later += 1,
                 (new, old) => panic!("{text}new: {new:?}\ntoday, unwrapped: {old:?}"),
             }
         }
     }
-    println!("wrapped: accepted {accepted} refused {refused} later {later}");
-    assert_eq!((accepted, refused, later), (1395, 674, 0));
+    println!("wrapped: accepted {accepted} refused {refused} tied {tied} later {later}");
+    assert_eq!((accepted, refused, tied, later), (1297, 677, 95, 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -217,16 +221,15 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:p | &0(g<&1(tuple(&2(a<'0:p>), &3(b<'0:p>)))>)",
         ]),
     ),
-    // No way leads through a record.
     (
         "type g<'a> = int\ntype rec a<'p> = g<(b<'p>, c<'p>)> and b<'p> = g<c<'p>> and c<'p> = g<(a<'p>, b<int>)>",
         Refuses,
     ),
+    // No way leads through a record.
     (
         "type rec t<'a> = {x: array<t<int>>}",
         Accepts(&["'0:a | record; x: &0(array<&1(t<&2(int)>)>)"]),
     ),
-    // Parameters that are no variables, or are one.
     (
         "type g<'a> = int\ntype rec t<'a> = g<r<'a>> and r<'b> = {x: t<int>}",
         Accepts(&[
@@ -235,6 +238,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:b | record; x: &0(t<&1(int)>)",
         ]),
     ),
+    // Parameters that are no variables, or are one.
     (
         "type g<'a> = int\ntype rec t<'a> = (int as 'a, g<t<int>>)",
         Accepts(&[
@@ -271,8 +275,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type g<'a> = int\ntype rec u<'a, 'b> = g<t<'a, 'b>> and t<'c, 'd> = ('c as 'd, g<u<'c, 'd>>)",
         Refuses,
     ),
-    // "A type variable is unbound in this type declaration" (1623): the
-    // variable is a copy of `'r`, made when `b<'p, int>` was expanded.
     (
         "type g<'a> = int\ntype rec t<'a, 'b> = ('a as 'b, g<t<'b, 'a>>)",
         Accepts(&[
@@ -280,6 +282,8 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:a, '0:a | &0(tuple('0:a, &1(g<&2(t<'0:a, '0:a>)>)))",
         ]),
     ),
+    // "A type variable is unbound in this type declaration" (1623): the
+    // variable is a copy of `'r`, made when `b<'p, int>` was expanded.
     (
         "type rec a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
         Refuses,
@@ -288,11 +292,19 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type rec a<'p> = {x: (b<'p, int> as 'x, array<'p> as 'x)} and b<'q, 'r> = array<'q>",
         Refuses,
     ),
-    // Arguments are compared after expansion (`Ctype.equal`).
     (
         "type rec a<'p> = A(b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
         Refuses,
     ),
+    (
+        "type g<'a> = int\ntype rec a<'p> = g<(b<'p, int> as 'x, array<'p> as 'x)> and b<'q, 'r> = array<'q>",
+        Refuses,
+    ),
+    (
+        "type g<'a> = int\ntype rec a<'p> = {f: g<(b<'p, int> as 'x, array<'p> as 'x)>} and b<'q, 'r> = array<'q>",
+        Refuses,
+    ),
+    // Arguments are compared after expansion (`Ctype.equal`).
     (
         "type g<'a> = int\ntype i<'a> = 'a\ntype rec t<'a> = g<t<i<'a>>>",
         Accepts(&[
@@ -326,14 +338,94 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:a | &0(g<&1(t<&2(i<'0:a>)>)>)",
         ]),
     ),
+    // The parameter is a type, and the argument another: "In the definition of
+    // t, type t<string> should be t<int>". `t<string>` is no instance of `t`,
+    // which is step 18's to find.
+    (
+        "type g<'a> = int\ntype rec t<'a> = (int as 'a, g<t<string>>)",
+        RefusesLater,
+    ),
+    // A member of the group given to an earlier abbreviation whose parameters
+    // are one variable, or of which one is a type. "The definition of t
+    // contains a cycle", twice; accepted; "The type abbreviation t is
+    // cyclic"; and "This type constructor expands to type .. but is used here
+    // with type ..", of step 10.
+    (
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = (m<t<'a>, g<'a>> as 'a)",
+        TIED,
+    ),
+    (
+        "type g<'a> = int\ntype i<'a> = 'a\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>",
+        TIED,
+    ),
+    (
+        "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<s, t>",
+        Declines(Declined::TiedRecursion, true),
+    ),
+    (
+        "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<t, s>",
+        TIED,
+    ),
+    (
+        "type g<'a> = int\ntype p<'a, 'b> = 'a\ntype m<'a, 'b> = g<(array<'b> as 'a)>\ntype rec t<'a> = 'a and u<'a> = (g<m<t<'a>, p<int, 'a>>> as 'a)",
+        TIED,
+    ),
+    // Such an abbreviation without a member of the group, or in a group that
+    // is not recursive; and a record, which is not expanded.
+    (
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype rec t = {x: m<int, int>, y: t}",
+        Accepts(&[
+            "'0:a | &0(int)",
+            "'0:a, '0:a | &0(g<'0:a>)",
+            " | record; x: &0(m<&1(int), @1>); y: &2(t)",
+        ]),
+    ),
+    (
+        "type g<'a> = int\ntype m<'a, 'b> = g<('a as 'b)>\ntype s = int\ntype t = m<s, s>",
+        Accepts(&[
+            "'0:a | &0(int)",
+            "'0:a, '0:a | &0(g<'0:a>)",
+            " | &0(int)",
+            " | &0(m<&1(s), @1>)",
+        ]),
+    ),
+    (
+        "type r<'a, 'b> = {x: ('a as 'b)}\ntype s = int\ntype rec t = {y: r<u, s>} and u = s",
+        Accepts(&[
+            "'0:a, '0:a | record; x: '0:a",
+            " | &0(int)",
+            " | record; y: &0(r<&1(u), &2(s)>)",
+            " | &0(s)",
+        ]),
+    ),
+    (
+        "type r<'a, 'b> = {x: ('a as 'b)}\ntype g<'a> = int\ntype rec t = g<r<t, int>>",
+        Accepts(&[
+            "'0:a, '0:a | record; x: '0:a",
+            "'0:a | &0(int)",
+            " | &0(g<&1(r<&2(t), &3(t)>)>)",
+        ]),
+    ),
+    (
+        "type r<'a, 'b> = {x: ('a as 'b)}\ntype s = int\ntype rec t = {y: r<u, s>} and u = string",
+        Refuses,
+    ),
 ];
 
-/// Today's checker compares the arguments without expanding them.
+/// OCaml and today's checker refuse it.
+const TIED: Ocaml = Declines(Declined::TiedRecursion, false);
+
+/// Today's checker compares the arguments without expanding them; it calls
+/// `un<s, t>` a cycle (CHECKER_DEPARTURES, G); and it unifies no stub
+/// (`r5a3_tests`), which the last two need.
 const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
     "type g<'a> = int\ntype i<'a> = 'a\ntype rec t<'a> = g<t<i<'a>>>",
     "type g<'a> = int\ntype l<'a, 'b> = 'b\ntype rec t<'a> = g<t<l<int, 'a>>>",
     "type g<'a> = int\ntype i<'a> = 'a\ntype rec t<'a> = g<u<i<'a>>> and u<'b> = g<t<'b>>",
     "type g<'a> = int\ntype rec i<'a> = 'a and t<'a> = g<t<i<'a>>>",
+    "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<s, t>",
+    "type r<'a, 'b> = {x: ('a as 'b)}\ntype s = int\ntype rec t = {y: r<u, s>} and u = s",
+    "type r<'a, 'b> = {x: ('a as 'b)}\ntype g<'a> = int\ntype rec t = g<r<t, int>>",
 ];
 
 #[test]
@@ -437,6 +529,17 @@ fn checks_of_a_group_are_linear() {
         |n| pairs(n, &|_, to| format!("g<t{to}<'a>>")),
         true,
         300,
+    );
+    // Each reads its own use of `m`, and no earlier one.
+    linear(
+        "groups with a tied abbreviation",
+        |n| {
+            (0..n).fold("type m<'a, 'b> = ('a as 'b)\n".to_string(), |text, at| {
+                text + &format!("type rec t{at} = {{x: m<int, int>, y: t{at}}}\n")
+            })
+        },
+        true,
+        100,
     );
 }
 

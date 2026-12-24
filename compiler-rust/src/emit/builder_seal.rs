@@ -501,8 +501,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `let x` for `let x = undefined`; at the top a function is a
-    /// declaration (`js_dump.ml:1185`, `Name_top`).
+    /// At the top a function is a declaration (`js_dump.ml:1185`, `Name_top`).
     fn seal_declaration<'s>(
         &mut self,
         stmt: &'s mut Statement<'a>,
@@ -515,10 +514,6 @@ impl<'a> Builder<'a> {
         let Statement::VariableDeclaration(node) = &mut *stmt else { unreachable!("a declaration") };
         let Some(value) = &mut node.declarations[0].init else { return Ok(()) };
         let row = self.row(value);
-        if declares && row.kind == Kind::Undefined {
-            node.declarations[0].init = None;
-            return Ok(());
-        }
         if declares && top && row.kind == Kind::Fun {
             let body = self.literal_body(row.payload);
             match self.reduced(value, body, unit) {

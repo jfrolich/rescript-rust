@@ -2247,7 +2247,7 @@ impl<'a> TypeCheckContext<'a> {
 
     /// `Delayed_checks.force_delayed_checks`: run value-usage and unused-case
     /// checks in registration order. The first pattern whose tag its type
-    /// cannot have ends them ([`check_absent_variant`]): the warnings of the
+    /// cannot have ends them (`check_absent_variant`): the warnings of the
     /// checks before it are in `warnings`.
     pub fn flush_value_usage_checks(&mut self) -> TypeCoreResult<()> {
         self.drain_open_slot_uses();
