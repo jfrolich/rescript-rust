@@ -3747,7 +3747,9 @@ where an import of `a` or `f` fails. None is accepted: each is open.
    throw(Not_found)
    ```
 2. *A pair in a pair.* `let l14 = eff(3); log(l14)`, where OCaml writes
-   `log(eff(3))`; the same for an element of an array.
+   `log(eff(3))`; the same for an element of an array. In a branch of a
+   conditional, the declaration also takes the `else` away: the branch is
+   written after the `if`.
 
    ```rescript
    let _ = log({let (l12, _) = {let (l14, _) = (eff(3), 2); (l14, l14)}; l12})
@@ -3768,8 +3770,6 @@ where an import of `a` or `f` fails. None is accepted: each is open.
 5. *A function that calls a member of another module with its parameters.*
    `function f(n) { return A.r2(n); }`, where OCaml writes `let f = A.r2`. In
    larger programs only, where the function is the argument of a functor.
-6. *A branch of a conditional in a recursive function* that is written after the
-   `if`, where OCaml has an `else`. In larger programs only.
 
 ### S3.6 measured lowering work
 
