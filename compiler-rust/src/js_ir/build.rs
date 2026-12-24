@@ -508,18 +508,11 @@ pub mod exp {
         }
     }
 
-    /// A conditional expression (`Js_exp_make.econd`).
+    /// A conditional expression (`Js_exp_make.econd`), its rules in OCaml's
+    /// order (js_exp_make.ml:1336-1377): equal branches are the last, so that
+    /// `!c` is `c` by then.
     pub fn cond(test: Expr, consequent: Expr, alternate: Expr, j: &mut JsArena) -> Expr {
-        if let (ExprKind::Seq(c_effect, c_suffix), ExprKind::Seq(a_effect, a_suffix)) =
-            (j.ek(consequent), j.ek(alternate))
-            && is_undefined(j, c_suffix)
-            && is_undefined(j, a_suffix)
-        {
-            let inner = cond(test, c_effect, a_effect, j);
-            let undef = undefined(false, j);
-            return seq(inner, undef, j);
-        }
-
+        use crate::lambda::js_exp_make::js_seq;
         match j.ek(test) {
             ExprKind::Bool(false) => return alternate,
             ExprKind::Number(_) if int_of(j, test) == Some(0) => return alternate,
@@ -537,13 +530,6 @@ pub mod exp {
             (ExprKind::Bool(true), ExprKind::Bool(false))
         ) {
             return test;
-        }
-
-        if ocaml_eq_expression(j, consequent, alternate) {
-            if expression_has_no_side_effects(j, test) {
-                return consequent;
-            }
-            return seq(test, consequent, j);
         }
 
         if let ExprKind::Cond(inner_test, inner_then, inner_else) = j.ek(consequent) {
@@ -570,26 +556,38 @@ pub mod exp {
             }
         }
 
-        if let ExprKind::JsNot(inner) = j.ek(test) {
-            if expression_branch_is_not_empty(j, alternate) {
-                return cond(inner, alternate, consequent, j);
-            }
-            // A fresh `!inner` node without the original's comment.
-            let negated = j.expr(ExprKind::JsNot(inner));
-            return j.expr(ExprKind::Cond(negated, consequent, alternate));
-        }
-
-        if matches!(j.ek(alternate), ExprKind::Bool(false))
-            && let Some(expr) = simplify_and_if_no_side_effects(test, consequent, j)
+        if let ExprKind::JsNot(inner) = j.ek(test)
+            && expression_branch_is_not_empty(j, alternate)
         {
-            return expr;
+            return cond(inner, alternate, consequent, j);
         }
 
-        if matches!(j.ek(consequent), ExprKind::Bool(false)) {
+        if let (ExprKind::Seq(c_effect, c_suffix), ExprKind::Seq(a_effect, a_suffix)) =
+            (j.ek(consequent), j.ek(alternate))
+            && is_undefined(j, c_suffix)
+            && is_undefined(j, a_suffix)
+        {
+            let inner = cond(test, c_effect, a_effect, j);
+            let undef = undefined(false, j);
+            return js_seq(inner, undef, j);
+        }
+
+        if matches!(j.ek(alternate), ExprKind::Bool(false)) {
+            if let Some(expr) = simplify_and_if_no_side_effects(test, consequent, j) {
+                return expr;
+            }
+        } else if matches!(j.ek(consequent), ExprKind::Bool(false)) {
             let negated = not(test, j);
             if let Some(expr) = simplify_and_if_no_side_effects(negated, alternate, j) {
                 return expr;
             }
+        }
+
+        if ocaml_eq_expression(j, consequent, alternate) {
+            if expression_has_no_side_effects(j, test) {
+                return consequent;
+            }
+            return js_seq(test, consequent, j);
         }
 
         j.expr(ExprKind::Cond(test, consequent, alternate))

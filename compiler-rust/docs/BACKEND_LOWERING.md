@@ -2211,18 +2211,18 @@ limit: the bound is the smaller tree's node count plus compared literal bytes.
 | | | both operands pure | J-E9, if it gives a result |  |
 | J-E6 | `js_or` (B:836) | `x \|\| x`; `x \|\| (x \|\| r)`; `x \|\| (l \|\| x)` | `x`; the right operand; `x \|\| l` | `je6_js_or` |
 | | | both operands pure | J-E10, if it gives a result |  |
-| J-E7 | `cond` (B:512), tried in this order | both branches are `(effect, undefined)` | `(cond(test, effect_t, effect_e), undefined)` | `je7_cond` |
-| | | the test is `false` or the integer `0` | the else branch |  |
+| J-E7 | `cond` (B:512), in the order of `econd` (js_exp_make.ml:1336-1377) | the test is `false` or the integer `0` | the else branch | `je7_cond` |
 | | | the test is `true`, or a pure number, array or block literal | the then branch |  |
 | | | the branches are `true` and `false` | the test |  |
-| | | the branches are equal | the branch if the test is pure, else `(test, branch)` |  |
 | | | then is `c2 ? a : b` and `b` equals else | `cond(test && c2, a, else)` |  |
 | | | then is `c2 ? a : b` and `a` equals else | `cond(test && !c2, b, else)` |  |
 | | | else is `c2 ? a : b` and then equals `a` | `cond(test \|\| c2, then, b)` |  |
 | | | else is `c2 ? a : b` and then equals `b` | `cond(test \|\| !c2, then, a)` |  |
-| | | the test is `!c` | `cond(c, else, then)` if else is neither the integer `0` nor `undefined`; otherwise the node as given, the `!` rebuilt without its comment |  |
+| | | the test is `!c` and else is neither the integer `0` nor `undefined` | `cond(c, else, then)` |  |
+| | | both branches are `(effect, undefined)` | `J-M1(cond(test, effect_t, effect_e), undefined)` |  |
 | | | else is `false` and J-E9 applies to `(test, then)` | its result |  |
-| | | then is `false` and J-E9 applies to `(!test, else)` | its result |  |
+| | | then is `false`, else is not, and J-E9 applies to `(!test, else)` | its result |  |
+| | | the branches are equal | the branch if the test is pure, else `J-M1(test, branch)` |  |
 | J-E8 | `not` (B:599) | an integer literal | `true` for 0, else `false` | `je8_not` |
 | | | `!x` | `x` |  |
 | | | a boolean literal | the other one |  |
