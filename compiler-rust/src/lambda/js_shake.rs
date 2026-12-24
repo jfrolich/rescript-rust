@@ -19,7 +19,6 @@ use crate::js_ir::walk::{
 use crate::lambda::lam_compat::LetKind;
 
 use super::js_exp_make::js_expr_no_side_effects;
-use super::lam_coercion::same_reusable_export_value;
 
 pub(crate) fn apply_js_shake_pass(mut deps: DepsProgram) -> DepsProgram {
     shake_program(&mut deps.program);
@@ -178,52 +177,6 @@ fn substitute_after(
     }
     flattened.remove(index);
     flattened
-}
-
-pub(crate) fn move_reused_same_name_export_binding_to_export_tail(
-    j: &mut JsArena,
-    block: &mut Block,
-    export: &Ident,
-    value: Expr,
-) -> Option<(Expr, LetKind)> {
-    // Same OCaml contract as `move_same_name_export_alias_to_export_tail`:
-    // export identity decisions come from `compiler/core/lam_coercion.ml:82-121`.
-    let flattened = flatten_toplevel_block(j, block);
-    let (index, reused, _initializer, property) =
-        direct_reused_same_name_export_alias_binding(j, &flattened, export, value)?;
-    let replacement =
-        resolve_tail_move_replacement_expression(j, &flattened, value, &reused, false);
-    let a: &JsArena = j;
-    let initializer_kind = same_name_export_initializer_kind(a, &flattened, replacement);
-    let remaining = &flattened[index + 1..];
-    let blocked_by_literal_binding = matches!(initializer_kind, TailMoveInitializerKind::Literal)
-        && (!matches!(property, LetKind::Alias)
-            || !has_later_toplevel_function_binding(a, remaining));
-    let blocked_by_later_effect = !later_toplevel_effect_allows_tail_move(
-        a,
-        remaining,
-        &reused,
-        initializer_kind,
-        replacement,
-        replacement_resolves_to_recursive_function(a, &flattened, replacement),
-    );
-    if matches!(property, LetKind::Variable)
-        || blocked_by_literal_binding
-        || matches!(initializer_kind, TailMoveInitializerKind::Other)
-        || !js_expr_no_side_effects(a, replacement)
-        || flattened[..index]
-            .iter()
-            .any(|stmt| statement_mentions_ident_anywhere(a, *stmt, &reused))
-        || (matches!(initializer_kind, TailMoveInitializerKind::Qualified)
-            && !qualified_tail_move_uses_are_safe_to_inline(a, remaining, &reused, replacement))
-        || later_toplevel_initializer_mentions_ident(a, remaining, &reused)
-        || blocked_by_later_effect
-    {
-        return None;
-    }
-
-    *block = substitute_after(j, flattened, index, &reused, replacement);
-    Some((replacement, property))
 }
 
 fn same_name_export_alias_binding(
@@ -577,35 +530,6 @@ fn expression_uses_ident_only_in_tail_move_safe_positions(
         ExprKind::Fun(f) => tail_move_list_safe(a, a.fun(f).body, target),
         _ => !any_child(a, expr, |child| !check(child, Other)),
     }
-}
-
-fn direct_reused_same_name_export_alias_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<(usize, Ident, Expr, LetKind)> {
-    block.iter().enumerate().find_map(|(index, stmt)| {
-        let StmtKind::Variable(v) = a.sk(*stmt) else {
-            return None;
-        };
-        let decl = a.var(v);
-        let initializer = decl.value?;
-        (decl.ident.name() == export.name() && same_reusable_export_value(a, initializer, value))
-            .then_some((index, decl.ident, initializer, decl.property))
-    })
-}
-
-pub(crate) fn keeps_declared_same_name_reusable_export_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> bool {
-    let flattened = flatten_toplevel_block(a, block);
-    direct_reused_same_name_export_alias_binding(a, &flattened, export, value).is_some_and(
-        |(_, ident, _, property)| ident.same(export) && !matches!(property, LetKind::Variable),
-    )
 }
 
 /// The initializer of a top-level `let x = function ...`.

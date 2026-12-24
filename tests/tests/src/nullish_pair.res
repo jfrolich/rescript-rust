@@ -28,6 +28,8 @@ let item = (a, i) =>
 let imported = () => f(magic(M.e) === Nullable.null || magic(M.e) === Nullable.undefined)
 let floats = () => f(f(1.50) === Nullable.null || f(1.5) === Nullable.undefined)
 let float = () => f(f(1.5) === Nullable.null || f(1.5) === Nullable.undefined)
+let unit = () => f(magic(f(None)) === Nullable.null || magic(f()) === Nullable.undefined)
+let comment = () => f(magic(f(list{})) === Nullable.null || magic(f(0)) === Nullable.undefined)
 let char = () => f(f('a') === Nullable.null || f(97) === Nullable.undefined)
 let bigints = () => f(f(1n) === Nullable.null || f(-1n) === Nullable.undefined)
 let strings = () => f(f("a") === Nullable.null || f(`a`) === Nullable.undefined)

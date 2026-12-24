@@ -43,4 +43,13 @@ assert.deepEqual(seen.splice(0), ["OnlyDynamic"]);
 assert.equal(await onlyDynamic.load(), 2);
 assert.deepEqual(seen.splice(0), ["Late"]);
 
+const staysLazy = await load("StaysLazy");
+assert.deepEqual(seen.splice(0), ["StaysLazy"]);
+assert.equal(await staysLazy.load(), 2);
+assert.deepEqual(seen.splice(0), ["Lazily"]);
+
+const reExports = await load("ReExports");
+assert.deepEqual(seen.splice(0), ["ReExported", "ReExports"]);
+assert.equal(reExports.z, true);
+
 await execClean();
