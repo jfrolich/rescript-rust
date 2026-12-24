@@ -134,3 +134,5 @@ mod r5a2_tests;
 mod r5a3_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a4_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a5_tests;

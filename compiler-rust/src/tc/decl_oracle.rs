@@ -11,7 +11,9 @@
 //! Today's checker is driven as a build drives it for `rescript build
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
-use super::decl::{ABSTRACT, Decls, MEMBER_MUTABLE, MemberRow, PREDEFINED, RECORD, RECORD_ARRAY};
+use super::decl::{
+    ABSTRACT, Decls, MEMBER_MUTABLE, MemberRow, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
+};
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -101,8 +103,16 @@ pub(crate) enum Body {
     Abstract,
     Abbreviation(T),
     Record(Vec<Field>),
-    /// The arguments of the constructors.
-    Variant(Vec<Vec<T>>),
+    Variant(Vec<Constructor>),
+}
+
+/// A constructor of a generated variant.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Constructor {
+    /// `Some(i)`: the name `K<i>`, which other constructors may have;
+    /// `None`: a name of its own.
+    pub name: Option<u8>,
+    pub args: Vec<T>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,10 +196,11 @@ pub(crate) fn generate(seed: u64) -> Group {
                 ),
                 _ => Body::Variant(
                     (0..1 + rng.below(3))
-                        .map(|_| {
-                            (0..rng.below(3))
+                        .map(|_| Constructor {
+                            name: None,
+                            args: (0..rng.below(3))
                                 .map(|_| gen_type(&mut rng, &arities, arity, 0))
-                                .collect()
+                                .collect(),
                         })
                         .collect(),
                 ),
@@ -370,6 +381,20 @@ fn gen_record(rng: &mut Rng, arities: &[u8], targets: &std::ops::Range<usize>, o
     Body::Record(fields.collect())
 }
 
+/// 1 to 4 constructors of 0 to 2 arguments, one in three with one of nine
+/// names that every variant of the unit draws from, so that a variant has a
+/// constructor twice (refused) or two variants of a group have it (warning
+/// 30).
+fn gen_variant(rng: &mut Rng, arities: &[u8], targets: &std::ops::Range<usize>, own: u8) -> Body {
+    let constructors = (0..1 + rng.below(4)).map(|_| Constructor {
+        name: (rng.below(3) == 0).then(|| rng.below(9) as u8),
+        args: (0..rng.below(3))
+            .map(|_| gen_member(rng, arities, targets, own))
+            .collect(),
+    });
+    Body::Variant(constructors.collect())
+}
+
 /// Put a variable of the binder in place of half the leaves of a type.
 fn quantify(rng: &mut Rng, ty: &mut T, binders: u8) {
     if parts(ty).is_empty() && rng.below(2) == 0 {
@@ -397,13 +422,77 @@ pub(crate) fn generate_records(seed: u64) -> Group {
     group
 }
 
-/// A unit of [`generate_records`] and a group more, of an abbreviation and
-/// a record that name each other ([`names_each_other`]): the abbreviation
-/// in the record's field, the record in the abbreviation, each at the head
-/// or below a type, with arguments drawn like any other. The uniform seeds
-/// almost never draw one.
+/// The unit of a seed for the slice of variants (R5a-5): one declaration in
+/// seven abstract, two abbreviations, one record, three variants of
+/// [`gen_variant`]. No alias in a unit that has a cycle
+/// ([`generate_abbreviations`]).
+pub(crate) fn generate_variants(seed: u64) -> Group {
+    let rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x3C6EF372FE94F82B);
+    let mut group = generate_unit(rng, &|rng, arities, targets, own| match rng.below(7) {
+        0 => Body::Abstract,
+        1 | 2 => Body::Abbreviation(gen_abbreviation(rng, arities, targets, own, 0)),
+        3 => gen_record(rng, arities, targets, own),
+        _ => gen_variant(rng, arities, targets, own),
+    });
+    bind_variables(&mut Rng(seed), &mut group);
+    if cyclic(&group) {
+        without_aliases(&mut group);
+    }
+    group
+}
+
+/// A unit of [`generate_records`] and an abbreviation and a record that name
+/// each other ([`mutual`]).
 pub(crate) fn generate_mutual(seed: u64) -> Group {
-    let mut group = generate_records(seed);
+    mutual(
+        seed,
+        generate_records(seed),
+        &|rng, arities, targets, own, named| {
+            let mut body = gen_record(rng, arities, targets, own);
+            if let Body::Record(fields) = &mut body {
+                let at = rng.below(fields.len() as u64) as usize;
+                fields[at].binders = 0;
+                fields[at].ty = named;
+            }
+            body
+        },
+    )
+}
+
+/// A unit of [`generate_variants`] and an abbreviation and a variant that
+/// name each other ([`mutual`]), in one argument of the variant.
+pub(crate) fn generate_mutual_variants(seed: u64) -> Group {
+    mutual(
+        seed,
+        generate_variants(seed),
+        &|rng, arities, targets, own, named| {
+            let mut body = gen_variant(rng, arities, targets, own);
+            if let Body::Variant(constructors) = &mut body {
+                let at = rng.below(constructors.len() as u64) as usize;
+                let args = &mut constructors[at].args;
+                let at = rng.below(args.len() as u64 + 1) as usize;
+                args.insert(at, named);
+            }
+            body
+        },
+    )
+}
+
+/// [`DrawBody`] of a declaration with members, one of which is, or has, the
+/// type given last.
+type DrawMembers<'a> = dyn Fn(&mut Rng, &[u8], &std::ops::Range<usize>, u8, T) -> Body + 'a;
+
+/// `group` and a group more, of an abbreviation and a declaration with
+/// members that name each other ([`names_each_other`]): the abbreviation in
+/// a member, the declaration in the abbreviation, each at the head or below
+/// a type, with arguments drawn like any other. `members` draws the
+/// declaration, from the type that names the abbreviation. The uniform seeds
+/// almost never draw one.
+fn mutual(
+    seed: u64,
+    mut group: Group,
+    members: &DrawMembers<'_>,
+) -> Group {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x6A09E667F3BCC909);
     let first = group.0.len();
     let mut arities: Vec<u8> = group.0.iter().map(|decl| decl.arity).collect();
@@ -426,16 +515,11 @@ pub(crate) fn generate_mutual(seed: u64) -> Group {
         }
     };
     let abbreviation = Body::Abbreviation(name(&mut rng, first + 1, own[0]));
-    let field = name(&mut rng, first, own[1]);
-    let Body::Record(mut fields) = gen_record(&mut rng, &arities, &(0..first + 2), own[1]) else {
-        unreachable!("a record")
-    };
-    let at = rng.below(fields.len() as u64) as usize;
-    fields[at].binders = 0;
-    fields[at].ty = field;
+    let named = name(&mut rng, first, own[1]);
+    let body = members(&mut rng, &arities, &(0..first + 2), own[1], named);
     for (arity, body, starts) in [
         (own[0], abbreviation, Starts::Rec),
-        (own[1], Body::Record(fields), Starts::And),
+        (own[1], body, Starts::And),
     ] {
         group.0.push(Decl {
             arity,
@@ -703,7 +787,7 @@ fn print_type(out: &mut String, ty: &T, parenthesize: bool) {
 
 /// The source text of a group: what a failing case prints. Constructor
 /// `j` of declaration `i` is `C<i>_<j>`, field `j` is `f<i>_<j>` unless it
-/// has a shared name ([`Field::name`]).
+/// has a shared name ([`Field::name`], [`Constructor::name`]).
 pub(crate) fn source(group: &Group) -> String {
     let mut out = String::new();
     for (index, decl) in group.0.iter().enumerate() {
@@ -758,8 +842,11 @@ pub(crate) fn source(group: &Group) -> String {
             }
             Body::Variant(constructors) => {
                 out.push_str(" =");
-                for (at, args) in constructors.iter().enumerate() {
-                    let _ = write!(out, " | C{index}_{at}");
+                for (at, Constructor { name, args }) in constructors.iter().enumerate() {
+                    let _ = match name {
+                        Some(name) => write!(out, " | K{name}"),
+                        None => write!(out, " | C{index}_{at}"),
+                    };
                     if !args.is_empty() {
                         out.push('(');
                         for (arg_at, arg) in args.iter().enumerate() {
@@ -832,12 +919,16 @@ fn types_of(body: &mut Body) -> Vec<&mut T> {
         Body::Abstract => Vec::new(),
         Body::Abbreviation(ty) => vec![ty],
         Body::Record(fields) => fields.iter_mut().map(|field| &mut field.ty).collect(),
-        Body::Variant(constructors) => constructors.iter_mut().flatten().collect(),
+        Body::Variant(constructors) => constructors
+            .iter_mut()
+            .flat_map(|constructor| &mut constructor.args)
+            .collect(),
     }
 }
 
 /// The smaller groups one step away: a declaration dropped (its uses
-/// become `int`), a member dropped, a field made plain, a member's or a manifest's type
+/// become `int`), a member dropped, a field made plain, an argument or the
+/// shared name of a constructor dropped, a member's or a manifest's type
 /// replaced by `int` or by a type directly below it.
 fn smaller(group: &Group) -> Vec<Group> {
     let mut out = Vec::new();
@@ -881,6 +972,19 @@ fn smaller(group: &Group) -> Vec<Group> {
                     fields[member] = Field::plain(fields[member].ty.clone());
                 }
                 out.push(next);
+            }
+            if let Body::Variant(constructors) = &group.0[removed].body {
+                for part in 0..constructors[member].args.len() + 1 {
+                    let mut next = group.clone();
+                    if let Body::Variant(constructors) = &mut next.0[removed].body {
+                        if part < constructors[member].args.len() {
+                            constructors[member].args.remove(part);
+                        } else if constructors[member].name.take().is_none() {
+                            continue;
+                        }
+                    }
+                    out.push(next);
+                }
             }
         }
         let mut probe = group.clone();
@@ -1126,10 +1230,7 @@ pub(crate) enum Stage {
 /// [`Stage::Properties`] without what R5a-7 computes: the `variance`
 /// line of a declaration is dropped and its `params` line ends after
 /// the privacy word (`immediate=..` and the representation word are
-/// cut); and without the `shape` line, which `Variant_layout.
-/// resolve_shapes` gives a declaration (step 8 of CHECKER_REWRITE 10.3,
-/// R5a-5): it is read from the manifest's own type, whose members decide
-/// it.
+/// cut).
 pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     let items = match canonical.find("== items\n") {
         Some(at) => &canonical[at + "== items\n".len()..],
@@ -1141,7 +1242,7 @@ pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     let mut out = String::with_capacity(items.len());
     for line in items.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("variance [") || trimmed.starts_with("shape ") {
+        if trimmed.starts_with("variance [") {
             continue;
         }
         match (trimmed.starts_with("params ["), line.find(" immediate=")) {
@@ -1214,7 +1315,7 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Declined with `Declined::NotBuilt`: a variant.
+    /// Declined with `Declined::NotBuilt`.
     pub not_built: u32,
     /// Declined for any other reason.
     pub declined: u32,
@@ -1394,7 +1495,7 @@ impl NewSide {
 
     /// The lines of one installed declaration in the syntax of today's
     /// canonical signature (`types/canonical_sig.rs`), for what the slices
-    /// up to R5a-4 fill: its nodes are printed, and what an expansion
+    /// up to R5a-5 fill: its nodes are printed, and what an expansion
     /// ([`super::expand::Manifest`]) or a member's use
     /// ([`NewSide::used_member`]) instantiates is instantiated and must be
     /// the same types. That two members, or a member and a parameter, share a
@@ -1436,7 +1537,7 @@ impl NewSide {
             assert_eq!(self.print(&instance, false), self.print(&roots, false));
         }
         for member in &members {
-            self.used_member(type_index, &roots[..arity], member);
+            self.used_member(type_index, row.kind, &roots[..arity], member);
         }
         let name = self.scopes.names.text(row.name);
         let params: Vec<String> = printed.by_ref().take(arity).collect();
@@ -1467,38 +1568,51 @@ impl NewSide {
                     );
                 }
             }
-            kind => panic!("the lines of kind {kind} are a later slice's"),
+            VARIANT => {
+                let named: Vec<(&str, bool)> = members
+                    .iter()
+                    .map(|member| {
+                        (
+                            self.scopes.names.text(member.name),
+                            member.types().is_empty(),
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(out, "  variant {}", plain_layout(&named));
+                for (member, (name, _)) in members.iter().zip(named) {
+                    let _ = writeln!(out, "    constructor {name} tag=None");
+                    let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
+                    if !args.is_empty() {
+                        let _ = writeln!(out, "      args ({})", args.join(", "));
+                    }
+                }
+            }
+            kind => panic!("no slice of R5a makes the kind {kind}"),
         }
     }
 
-    /// One use of a member of declaration `type_index`, as
-    /// `Checker::instance_label` gives it: a type of the declaration over
-    /// parameters of its own, which the argument shares with it as the
-    /// member's nodes share `params`; and for a polymorphic field, its body
-    /// with a new variable for each bound one.
-    fn used_member(&mut self, type_index: u32, params: &[Ty], member: &MemberRow) {
+    /// One use of a member of declaration `type_index`, of kind `kind`, as
+    /// `Checker::instance_label` or `Checker::instance_constructor` gives
+    /// it: a type of the declaration over parameters of its own, which the
+    /// arguments share with it, and with each other, as the member's nodes
+    /// share `params`; and for a polymorphic field, its body with a new
+    /// variable for each bound one.
+    fn used_member(&mut self, type_index: u32, kind: u8, params: &[Ty], member: &MemberRow) {
         let result = self.c.g.nodes[member.result.0 as usize];
         assert_eq!(
             (result.head, result.a),
             (CONSTR | (params.len() as u32) << 8, type_index)
         );
         let base = self.c.g.nodes.len() as u32;
-        for at in member.types() {
-            let ty = self.decls.types[at];
-            let mut vars = Vec::new();
-            let (argument, result) = self.c.instance_label(false, ty, member.result, &mut vars);
-            let node = self.c.g.nodes[result.0 as usize];
-            assert_eq!((node.tag(), node.a), (CONSTR, type_index));
-            let args = &self.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
-            let mut instance = args.to_vec();
-            instance.push(argument);
-            instance.extend(&vars);
-            assert!(
-                instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
-                "every node is the instance's own"
-            );
-            let mut own = params.to_vec();
-            let ty = self.c.g.repr(ty);
+        let types = &self.decls.types[member.types()];
+        let mut own = params.to_vec();
+        let mut copies = Vec::new();
+        let result = if kind == VARIANT {
+            own.extend_from_slice(types);
+            self.c
+                .instance_constructor(types, member.result, &mut copies)
+        } else {
+            let ty = self.c.g.repr(types[0]);
             let node = self.c.g.nodes[ty.0 as usize];
             let poly = node.head & EXTENDED != 0
                 && self.c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
@@ -1508,13 +1622,25 @@ impl NewSide {
             } else {
                 own.push(ty);
             }
-            let own: Vec<String> = self
-                .print(&own, false)
-                .iter()
-                .map(|text| text.replace('!', "'"))
-                .collect();
-            assert_eq!(self.print(&instance, false), own);
-        }
+            let (argument, result) = self.c.instance_label(false, ty, member.result, &mut copies);
+            copies.insert(0, argument);
+            result
+        };
+        let node = self.c.g.nodes[result.0 as usize];
+        assert_eq!((node.tag(), node.a), (CONSTR, type_index));
+        let args = &self.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+        let mut instance = args.to_vec();
+        instance.extend(copies);
+        assert!(
+            instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
+            "every node is the instance's own"
+        );
+        let own: Vec<String> = self
+            .print(&own, false)
+            .iter()
+            .map(|text| text.replace('!', "'"))
+            .collect();
+        assert_eq!(self.print(&instance, false), own);
     }
 
     /// The types of a declaration as text, nodes and variables numbered in
@@ -1634,6 +1760,20 @@ impl NewSide {
         out.push_str(close);
         out.push(')');
     }
+}
+
+/// `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml) as
+/// `canonical_sig::layout_text` prints it, from the names of the
+/// constructors and whether each is a constant.
+pub(crate) fn plain_layout(constructors: &[(&str, bool)]) -> String {
+    let cases: Vec<String> = constructors
+        .iter()
+        .map(|(name, constant)| match constant {
+            true => format!("{name}=Constant(String({name:?}))"),
+            false => format!("{name}=Tagged(String({name:?}), tag_name=None)"),
+        })
+        .collect();
+    format!("unboxed=false tag_name=None [{}]", cases.join(", "))
 }
 
 #[cfg(test)]

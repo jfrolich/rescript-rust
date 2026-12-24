@@ -125,33 +125,40 @@ impl Graph {
         self.instance_externals.clear();
     }
 
-    /// Forget the unit: [`Graph::clear_instances`], the level and the trail
-    /// as a new graph has them, and the template pools cut back to
+    /// Forget the unit: the level and the trail as a new graph has them,
+    /// and the nodes, the list slots and the template pools cut back to
     /// `prefix`, the lengths they had when the worker's predefined types
-    /// were made (closed templates, which outlive the nodes). `mode` is the
+    /// were made. A node below it is generic and is written by nobody, and
+    /// none has an arrow parameter. No speculation may be open. `mode` is the
     /// caller's and `copy_generation` only grows. O(1) a pool; the pools
     /// keep their capacity. The pattern names every field, so that a field
     /// added later is decided here.
     pub(crate) fn reset(&mut self, prefix: &super::unify::Prefix) {
-        self.clear_instances();
+        assert_eq!(self.speculation_depth, 0, "open speculation at reset");
         let Graph {
-            nodes: _,
-            lists: _,
-            params: _,
+            nodes,
+            lists,
+            params,
             level,
             mode: _,
             trail,
             speculation_depth: _,
-            work: _,
-            forward: _,
+            work,
+            forward,
             copy_generation: _,
             template_nodes,
             template_lists,
             template_params,
             template_pools,
             template_externals,
-            instance_externals: _,
+            instance_externals,
         } = self;
+        nodes.truncate(prefix.nodes as usize);
+        lists.truncate(prefix.lists as usize);
+        params.clear();
+        forward.clear();
+        work.clear();
+        instance_externals.clear();
         *level = 1;
         trail.clear();
         template_nodes.truncate(prefix.template_nodes as usize);

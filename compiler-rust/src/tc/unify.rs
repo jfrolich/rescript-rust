@@ -285,9 +285,11 @@ pub struct CaseMark {
 
 /// How long the pools were that hold the worker's predefined types when
 /// `decl::Decls::predefine` had made them: what [`Checker::reset`] cuts
-/// them back to. One a worker, 52 bytes, passed by reference.
+/// them back to. One a worker, 60 bytes, passed by reference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefix {
+    pub nodes: u32,
+    pub lists: u32,
     pub rows: u32,
     pub manifests: u32,
     pub roots: u32,
@@ -534,6 +536,8 @@ impl Checker {
     /// once a worker, when its predefined types are made.
     pub fn prefix(&self) -> Prefix {
         Prefix {
+            nodes: self.g.nodes.len() as u32,
+            lists: self.g.lists.len() as u32,
             rows: self.types.rows.len() as u32,
             manifests: self.types.manifests.len() as u32,
             roots: self.types.roots.len() as u32,
@@ -558,7 +562,7 @@ impl Checker {
     /// the generations and `path_clock`, with the tables they date (`marks`,
     /// `instance_marks`, `renaming`, `path_entries`: a row of an older
     /// generation is no row). `Graph::mode` stays the caller's. No
-    /// speculation may be open ([`Graph::clear_instances`] asserts it).
+    /// speculation may be open ([`Graph::reset`] asserts it).
     /// O(1) a pool, plus the entries of the pair sets the unit left (none
     /// outside pattern mode and relations). No pool is freed. (R5a-3)
     pub fn reset(&mut self, prefix: &Prefix) {
