@@ -311,6 +311,7 @@ impl<'a> Builder<'a> {
     /// the loop gets the form [`Builder::for_range`] would have given it.
     /// `replace` gives the expression for a reference, or `None` when there
     /// is no use left. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub(super) fn substitute_range(
         &mut self,
         node: &mut ForStatement<'a>,
@@ -362,6 +363,7 @@ impl<'a> Builder<'a> {
 
     /// The variable a range loop computes its bound into, when it does: the
     /// one the replay names. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn finish_of(&self, statement: &S<'a>) -> Option<u32> {
         let mut stmt = &statement.stmt;
         if let Statement::LabeledStatement(node) = stmt {
@@ -388,9 +390,8 @@ impl<'a> Builder<'a> {
     /// `switch (scrutinee) { ... }`. Each clause has one block of `actions`,
     /// whose statements become the clause's; an empty one without a `break`
     /// falls into the next clause. `header` is the lowering's id of the
-    /// clauses, `string` the `aux` of [`Kind::Switch`]. `Err` for a literal
-    /// the printer cannot spell. One step, one per clause, and the bytes of
-    /// its literal. Panics when an action is no block or there are not as
+    /// clauses, `string` the `aux` of [`Kind::Switch`]. One step, one per
+    /// clause, and the bytes of its literal. Panics when an action is no block or there are not as
     /// many as clauses.
     pub fn switch<'t>(
         &mut self,
@@ -399,7 +400,7 @@ impl<'a> Builder<'a> {
         actions: List,
         header: u32,
         string: bool,
-    ) -> Result<S<'a>, Unsupported> {
+    ) -> S<'a> {
         assert_eq!(cases.len(), actions.len(), "one action per clause of the switch");
         let mut clauses = ArenaVec::with_capacity_in(actions.len(), &self.ast);
         let mut flags = scrutinee.row.flags;
@@ -411,16 +412,13 @@ impl<'a> Builder<'a> {
             if case.breaks {
                 body.push(Statement::new_break_statement(SPAN, None, &self.ast));
             }
-            let test = match case.test {
-                Some(test) => Some(self.scalar(test)?),
-                None => None,
-            };
+            let test = case.test.map(|test| self.scalar(test));
             clauses.push(SwitchCase::new(SPAN, test, body, &self.ast));
         }
         self.steps += clauses.len() as u64;
         let stmt = Statement::new_switch_statement(SPAN, scrutinee.expr, clauses, &self.ast);
         let row = Row { aux: u8::from(string), payload: header, ..Self::statement(Kind::Switch, flags) };
-        Ok(self.attach_statement(stmt, row))
+        self.attach_statement(stmt, row)
     }
 
     /// `try { body } catch (exception) { handler } finally { finaliser }`.
@@ -487,6 +485,7 @@ impl<'a> Builder<'a> {
     /// The variables a rest declaration binds beside its own, in order,
     /// `None` for a field that binds none. O(1) for each. Panics on another
     /// statement.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn rest_fields<'s>(&self, statement: &'s S<'a>) -> impl Iterator<Item = Option<u32>> + use<'s, 'a> {
         let Statement::VariableDeclaration(node) = &statement.stmt else { panic!("not a rest declaration") };
         let BindingPattern::ObjectPattern(pattern) = &node.declarations[0].id else { panic!("not a rest declaration") };
@@ -803,6 +802,7 @@ impl<'a> Builder<'a> {
 
     /// The lowering's id of the text of a piece of raw JavaScript, by its
     /// row. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn raw_id(&self, row: Row) -> u32 {
         debug_assert_eq!(row.kind, Kind::Raw);
         self.raws[row.payload as usize].id
@@ -829,17 +829,17 @@ impl<'a> Builder<'a> {
 
     /// Piece `index` as the text pass writes it. `Err` for a statement that
     /// stands where an expression does. O(1).
-    pub(super) fn piece(&self, index: usize) -> Option<Result<raw::Piece<'a>, Unsupported>> {
-        let raw = self.raws.get(index)?;
+    pub(super) fn piece(&self, index: usize) -> Result<raw::Piece<'a>, Unsupported> {
+        let raw = &self.raws[index];
         if let Some(eats) = raw.own {
-            return Some(Ok(raw::Piece { text: raw.text, before: "", after: "", eats }));
+            return Ok(raw::Piece { text: raw.text, before: "", after: "", eats });
         }
         let (text, wrapping) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
             (raw.comment.unwrap_or(""), Ok(("", "", raw::Eats::Semicolon)))
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        Some(wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats }))
+        wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats })
     }
 
     /// The imported module `variable`, or its value `member`, `import` the

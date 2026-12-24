@@ -1,9 +1,7 @@
 //! Verbatim holes in otherwise canonical oxc output. Inserted text is never
-//! scanned again, so a programmer's occurrence of our prefix remains untouched.
+//! scanned again, so what a programmer writes there is not read as a hole.
 use super::Unsupported;
 use std::ops::Range;
-
-pub(super) const PREFIX: &str = "__rescript_raw$";
 
 #[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
@@ -19,12 +17,9 @@ pub(super) enum Eats {
     Nothing,
     /// The `;` after it: the piece is a whole statement.
     Semicolon,
-    /// The `, ` after it: it is the first part of a sequence. Written by the
-    /// seal, as the next, which the build does not have until T6f.
-    #[cfg(test)]
+    /// The `, ` after it: it is the first part of a sequence.
     CommaAfter,
     /// The `, ` before it: it is the last part of a sequence.
-    #[cfg(test)]
     CommaBefore,
 }
 
@@ -38,35 +33,20 @@ pub struct RawSegment {
     pub text_range: Range<usize>,
     /// The entire substitution, including wrapping and statement termination.
     pub replacement_range: Range<usize>,
-    /// Canonical oxc text to restore when masking this substitution.
+    /// JavaScript to restore when masking this substitution: what stood there,
+    /// with a name for the hole.
     pub placeholder: String,
 }
 
-/// One left-to-right pass over codegen's buffer, never over inserted text.
-/// Every registered hole must occur exactly once. A prefix appearing in a
-/// non-raw string/comment/property is a specific fallback, not a replacement.
-/// Namespace selection excludes all names produced by the naming pass.
-pub(super) fn substitute(
-    code: &str,
-    prefix: &str,
-    pieces: &[Piece<'_>],
-    seen: &mut [bool],
-    output: &mut String,
-    audit: Option<&mut Vec<RawSegment>>,
-) -> Result<(), Unsupported> {
-    fill(code, prefix, |id| pieces.get(id).copied().map(Ok), seen, output, audit)?;
-    if seen.iter().any(|seen| !seen) {
-        return Err(Unsupported("raw placeholder collision"));
-    }
-    Ok(())
-}
-
-/// [`substitute`], with the pieces looked up by `piece` and `seen` left to the
-/// caller, who knows whether a hole may be missing.
+/// One left-to-right pass over codegen's buffer, never over inserted text:
+/// each `prefix`, a number and a `$` gives way to that `piece`. `prefix` is in
+/// nothing else of `code`, and a hole is printed once
+/// ([`super::builder::Builder::hole`]): both are asserted. `seen` says after it
+/// which pieces were printed. `Err` is that of a piece. O(bytes).
 pub(super) fn fill<'p>(
     code: &str,
     prefix: &str,
-    piece: impl Fn(usize) -> Option<Result<Piece<'p>, Unsupported>>,
+    piece: impl Fn(usize) -> Result<Piece<'p>, Unsupported>,
     seen: &mut [bool],
     output: &mut String,
     mut audit: Option<&mut Vec<RawSegment>>,
@@ -75,45 +55,31 @@ pub(super) fn fill<'p>(
         output.push_str(code);
         return Ok(());
     }
-    let collision = Unsupported("raw placeholder collision");
     let mut cursor = 0;
     while let Some(offset) = code[cursor..].find(prefix) {
         let start = cursor + offset;
-        let digits_start = start + prefix.len();
-        let digits_end = digits_start
-            + code[digits_start..]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-        if code.as_bytes().get(digits_end) != Some(&b'$') {
-            return Err(collision);
-        }
-        let id = code[digits_start..digits_end]
-            .parse::<usize>()
-            .map_err(|_| collision)?;
-        let piece = piece(id).ok_or(collision)??;
-        let mut end = digits_end + 1;
-        // A hole is written without leading zeros.
-        let padded = digits_end - digits_start > 1 && code.as_bytes()[digits_start] == b'0';
-        if seen[id] || padded {
-            return Err(collision);
-        }
-        seen[id] = true;
-        let before = match piece.eats {
-            Eats::Nothing => start,
-            Eats::Semicolon if code[end..].starts_with(';') => {
+        let number = start + prefix.len();
+        let digits = code[number..].find('$').expect("a hole ends in a `$`");
+        let id = code[number..number + digits].parse::<usize>().expect("the number of a piece");
+        let mut end = number + digits + 1;
+        assert!(!std::mem::replace(&mut seen[id], true), "a piece is printed once");
+        let piece = piece(id)?;
+        let mut before = start;
+        match piece.eats {
+            Eats::Nothing => {}
+            Eats::Semicolon => {
+                assert!(code[end..].starts_with(';'), "the piece is a statement");
                 end += 1;
-                start
             }
-            #[cfg(test)]
-            Eats::CommaAfter if code[end..].starts_with(", ") => {
+            Eats::CommaAfter => {
+                assert!(code[end..].starts_with(", "), "the piece begins a sequence");
                 end += 2;
-                start
             }
-            #[cfg(test)]
-            Eats::CommaBefore if code[cursor..start].ends_with(", ") => start - 2,
-            _ => return Err(collision),
-        };
+            Eats::CommaBefore => {
+                assert!(code[cursor..start].ends_with(", "), "the piece ends a sequence");
+                before -= 2;
+            }
+        }
         output.push_str(&code[cursor..before]);
         let replacement_start = output.len();
         output.push_str(piece.before);
@@ -121,12 +87,15 @@ pub(super) fn fill<'p>(
         output.push_str(piece.text);
         let text_end = output.len();
         output.push_str(piece.after);
-        if let Some(audit) = audit.as_deref_mut() {
+        // The parentheses of a sequence in JSX are not the programmer's text.
+        if let Some(audit) = audit.as_deref_mut()
+            && matches!(piece.eats, Eats::Nothing | Eats::Semicolon)
+        {
             audit.push(RawSegment {
                 text: piece.text.into(),
                 text_range: text_start..text_end,
                 replacement_range: replacement_start..output.len(),
-                placeholder: code[before..end].into(),
+                placeholder: code[before..end].replace(prefix, "raw$"),
             });
         }
         cursor = end;
@@ -139,56 +108,30 @@ pub(super) fn fill<'p>(
 mod tests {
     use super::*;
 
+    const X: Piece<'_> = Piece { text: "x", before: "", after: "", eats: Eats::Nothing };
+
     #[test]
-    fn substitution_never_scans_inserted_prefixes() {
-        let pieces = [Piece {
-            text: "/* __rescript_raw$0$ */ x(  1 )",
-            before: "(",
-            after: ")",
-            eats: Eats::Nothing,
-        }];
+    fn inserted_text_is_not_scanned() {
+        let piece = Piece { text: "/* \u{7}0$ */ x(  1 )", before: "(", after: ")", eats: Eats::Nothing };
         let mut output = String::new();
         let mut audit = Vec::new();
-        substitute(
-            "let x = __rescript_raw$0$;",
-            PREFIX,
-            &pieces,
-            &mut [false],
-            &mut output,
-            Some(&mut audit),
-        )
-        .unwrap();
-        assert_eq!(output, "let x = (/* __rescript_raw$0$ */ x(  1 ));");
-        assert_eq!(&output[audit[0].text_range.clone()], pieces[0].text);
+        fill("let x = \u{7}0$;", "\u{7}", |_| Ok(piece), &mut [false], &mut output, Some(&mut audit)).unwrap();
+        assert_eq!(output, "let x = (/* \u{7}0$ */ x(  1 ));");
+        assert_eq!(&output[audit[0].text_range.clone()], piece.text);
+        assert_eq!(audit[0].placeholder, "raw$0$");
     }
 
     #[test]
-    fn missing_duplicate_and_invalid_holes_are_rejected() {
-        let pieces = [Piece {
-            text: "x",
-            before: "",
-            after: "",
-            eats: Eats::Nothing,
-        }];
-        for code in [
-            "missing;",
-            "__rescript_raw$0$; __rescript_raw$0$;",
-            "__rescript_raw$9$;",
-            "__rescript_raw$00$;",
-            "__rescript_raw$not_a_hole",
-        ] {
-            assert_eq!(
-                substitute(
-                    code,
-                    PREFIX,
-                    &pieces,
-                    &mut [false],
-                    &mut String::new(),
-                    None
-                ),
-                Err(Unsupported("raw placeholder collision"))
-            );
-        }
+    fn a_piece_that_is_not_printed_is_not_seen() {
+        let mut seen = [false; 2];
+        fill("\u{7}1$;", "\u{7}", |_| Ok(X), &mut seen, &mut String::new(), None).unwrap();
+        assert_eq!(seen, [false, true]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a piece is printed once")]
+    fn a_hole_printed_twice_is_a_defect() {
+        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| Ok(X), &mut [false], &mut String::new(), None).unwrap();
     }
 
     #[test]
