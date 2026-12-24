@@ -13111,7 +13111,7 @@ fn add_univar_to_parents(
     }
 }
 
-fn compute_univars_per_node(
+pub(crate) fn compute_univars_per_node(
     ctx: &TypeContext,
     ty: TypeExprRef,
 ) -> HashMap<TypeExprRef, HashSet<TypeExprRef>> {

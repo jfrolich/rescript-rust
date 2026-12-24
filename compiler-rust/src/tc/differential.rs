@@ -228,6 +228,13 @@ pub(crate) const RELATIONS: u16 = 1 << 11;
 /// answer line is compared.
 pub(crate) const SUBTYPING: u16 = 1 << 12;
 
+/// The copy a pattern with a polymorphic variant is checked against
+/// (section 8.14). The operations get [`Op::Partial`], [`Op::Correct`],
+/// [`Op::Either`] and [`Op::Tag`], and the sequences that put a node that
+/// is not generic under a generic one, which is where the copy forgets.
+/// The program gets [`PARTIAL_VALUES`].
+pub(crate) const PARTIAL: u16 = 1 << 13;
+
 /// A tier and what a case adds to it. 4 bytes, passed by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -360,6 +367,23 @@ pub(crate) enum Op {
     /// it returns (`warn`) and whether the type is the operand itself
     /// (`same`) or a new one (`new`). [`SUBTYPING`].
     Enlarge(u16),
+    /// A new operand: `instance ~partial:false env operand` (compiler/ml/
+    /// ctype.ml:879-887; `Checker::instance_partial`), with the
+    /// environment under [`INSTANCES`]. [`PARTIAL`].
+    Partial(u16),
+    /// A new operand: `correct_levels operand` (compiler/ml/ctype.ml:675;
+    /// `Checker::duplicate_type`). [`PARTIAL`].
+    Correct(u16),
+    /// `contains_variant_either operand` (compiler/ml/typecore.ml:
+    /// 2319-2345), an answer line as a relation's. [`PARTIAL`].
+    Either(u16),
+    /// A new operand: the type of a pattern `#A`, `#B` or `#C` (bits 0 and
+    /// 1 of the second field) at the current level: an open row whose one
+    /// field is `Reither (_, _, true, ref None)`, with the operand as its
+    /// argument when bit 2 is set. With bit 3 the row is over the row
+    /// variable of the operand, when that is a variant: two variants with
+    /// one row variable. [`PARTIAL`].
+    Tag(u16, u8),
 }
 
 /// A deliberately wrong new side, for the tests that prove the harness sees
@@ -410,6 +434,9 @@ pub(crate) enum Fault {
     /// [`Op::Enlarge`] returns its operand unchanged, with the flag the
     /// enlargement returned. [`SUBTYPING`].
     EnlargeUnchanged,
+    /// [`Op::Partial`] is the plain copy, which shares every node that is
+    /// not generic and opens no row. [`PARTIAL`].
+    PlainCopy,
 }
 
 /// What one side reports for one case.
@@ -550,7 +577,7 @@ fn type_text_with(
                 if index != 0 {
                     out.push_str(" | ");
                 }
-                let _ = write!(out, "#{}", ["A", "B", "C"][member]);
+                let _ = write!(out, "#{}", TAGS[member]);
                 if rng.below(2) == 0 {
                     out.push('(');
                     type_text_with(rng, with, depth - 1, vars, nullary, unary, out);
@@ -689,6 +716,9 @@ pub(crate) fn program_source(rng: &mut Rng, plan: impl Into<Plan>) -> String {
         type_text_with(rng, plan.with, 3, &["'a", "'b"], &nullary, &unary, &mut body);
         let _ = writeln!(source, "external v{index}: {body} = \"v{index}\"");
     }
+    for value in &PARTIAL_VALUES[..partial_values(plan)] {
+        source.push_str(value);
+    }
     if plan.has(PATTERN) {
         source.push_str(PATTERN_VALUES);
         if plan.has(VARIANTS) {
@@ -706,11 +736,34 @@ pub(crate) fn program_source(rng: &mut Rng, plan: impl Into<Plan>) -> String {
     source
 }
 
+/// The values of a [`PARTIAL`] program, after the generated ones, with
+/// [`VARIANTS`]: bounded rows, with a name and without, over a variable,
+/// under each other. No row variable has a name of its own (`as 'r`): the
+/// plain copy drops it where OCaml's `newty more.desc` keeps it (section
+/// 8.14, "Found beside it"). The second one, with [`UNIVARS`], has a bounded row in
+/// which the bound variable is free and one that ends in it.
+const PARTIAL_VALUES: [&str; 2] = [
+    "type rn = [#A(int) | #B]\n\
+     external z0: ([< rn], [< #A('a) | #B([< #C('a) | #B])], ('a, [< #A(int) | #B]), 'a) => unit = \"z0\"\n",
+    "external z1: ({\"m\": 'p. ('p, [< #A('p) | #B]) => 'p}, {\"m\": 'p. ([< #A(int) | #B] as 'p) => 'p}, [< #A(int) | #C]) => unit = \"z1\"\n",
+];
+
+/// O(1): how many of [`PARTIAL_VALUES`] a program of `plan` has.
+fn partial_values(plan: Plan) -> usize {
+    match plan.has(PARTIAL | VARIANTS) {
+        true => 1 + usize::from(plan.has(UNIVARS)),
+        false => 0,
+    }
+}
+
 /// The predefined types a generated program names.
 const PREDEFINED: [&str; 6] = ["int", "string", "unit", "float", "bool", "array"];
 
 /// The two types a [`PATTERN`] case makes locally abstract.
 const NEWTYPES: [&str; 2] = ["n0", "n1"];
+
+/// The tags of a generated row.
+const TAGS: [&str; 3] = ["A", "B", "C"];
 
 /// The declarations of a [`PATTERN`] program: the two locally abstract
 /// types, an abstract type with a parameter and a data type with one.
@@ -1016,6 +1069,109 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                 9 => Op::Enlarge(a),
                 _ => Op::Subtype(a, b),
             }
+        } else if plan.has(PARTIAL) && rng.below(3) == 0 {
+            // [`PARTIAL`], `follow` being last first: the copy of an
+            // operand; what the two callers run, the question, the
+            // correction of the levels and one copy a case; a scheme of
+            // each mixture: an annotation's type (`GeneralizeStructure`),
+            // an instance made inside a definition, and a generic tuple of
+            // it and an operand that is not.
+            // A value is one of [`PARTIAL_VALUES`] one time in two.
+            let a = operand(rng);
+            let next = operands as u16;
+            let patterns = match (plan.has(PATTERN), plan.has(VARIANTS)) {
+                (false, _) => 0,
+                (_, false) => 4,
+                _ => 6,
+            };
+            let own = partial_values(plan);
+            let value = if own != 0 && rng.below(2) == 0 {
+                values - 2 - patterns - own + rng.below(own)
+            } else {
+                rng.below(values)
+            } as u16;
+            match rng.below(13) {
+                0..=2 => Op::Partial(a),
+                3 => {
+                    follow = vec![Op::Partial(next), Op::Partial(next), Op::Correct(a)];
+                    Op::Either(a)
+                }
+                4 | 5 => {
+                    follow = vec![Op::Partial(a), Op::Partial(a)];
+                    Op::GeneralizeStructure(a)
+                }
+                6 if depth < 4 => {
+                    follow = vec![
+                        Op::Partial(next + 1),
+                        Op::GeneralizeStructure(next + 1),
+                        Op::EndDef,
+                        Op::Tuple(next, a),
+                        Op::Instance(value),
+                    ];
+                    Op::BeginDef
+                }
+                7 if depth < 4 => {
+                    follow = vec![
+                        Op::Unify(next + 1, next + 2),
+                        Op::Partial(next),
+                        Op::Partial(next),
+                        Op::Generalize(next),
+                        Op::EndDef,
+                        Op::Instance(value),
+                    ];
+                    Op::BeginDef
+                }
+                // The type of a pattern, unified with an operand and not,
+                // left as it is, generalized and lowered.
+                8 => {
+                    follow = vec![Op::Partial(next)];
+                    if rng.below(2) == 0 {
+                        follow.push(Op::Unify(next, a));
+                    }
+                    follow.push(if rng.below(2) == 0 { Op::Generalize(next) } else { Op::GeneralizeStructure(next) });
+                    Op::Tag(a, rng.below(8) as u8)
+                }
+                // Two variants over one row variable, copied together. No
+                // other operation of a case sees them: the plain copy
+                // makes two variants of them, OCaml's one (section 8.14).
+                9 | 10 => {
+                    let mut end = vec![Op::BeginDef, Op::Instance(value)];
+                    let part = next + 1;
+                    end.push(Op::Child(next, rng.below(4) as u8));
+                    end.push(Op::Tag(part, 8 | rng.below(8) as u8));
+                    end.push(Op::Tuple(part, part + 1));
+                    if rng.below(2) == 0 {
+                        end.push(Op::EndDef);
+                    }
+                    end.push(match rng.below(3) {
+                        0 => Op::Generalize(part + 2),
+                        1 => Op::GeneralizeStructure(part + 2),
+                        _ => Op::Var,
+                    });
+                    end.push(Op::Partial(part + 2));
+                    ops.extend(end);
+                    return ops;
+                }
+                // The node `n0` and the node `int` of the first pattern
+                // value made members of a set, and a copy of them.
+                11 | 12 if plan.has(INSTANCES) && depth < 4 => {
+                    let copied = next + rng.below(3) as u16;
+                    follow = vec![
+                        Op::Lower(next + 3, 0),
+                        Op::Partial(copied),
+                        if rng.below(2) == 0 { Op::Generalize(copied) } else { Op::GeneralizeStructure(copied) },
+                        Op::EndDef,
+                        Op::Unify(next + 1, next + 2),
+                        Op::Gadt(next + 1, next + 2, 3),
+                        Op::Scope,
+                        Op::Child(next, 2),
+                        Op::Child(next, 0),
+                        Op::Instance((values - 2 - patterns) as u16),
+                    ];
+                    Op::BeginDef
+                }
+                _ => Op::Correct(a),
+            }
         } else if plan.has(BUILD) && rng.below(4) == 0 {
             match rng.below(4) {
                 0 => Op::Var,
@@ -1040,6 +1196,7 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
         };
         match op {
             Op::Instance(_) | Op::Copy(_) | Op::Expand(_) | Op::Enlarge(_) => operands += 1,
+            Op::Partial(_) | Op::Correct(_) | Op::Tag(..) => operands += 1,
             Op::Var
             | Op::Tuple(..)
             | Op::Child(..)
@@ -1054,9 +1211,9 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
             Op::EndDef => {
                 depth -= 1;
                 if !follow.is_empty() {
-                    // The `EndDef` of a [`RELATIONS`] or a [`SUBTYPING`]
-                    // sequence: what follows it is drawn already. No other
-                    // plan has an `EndDef` in `follow`.
+                    // The `EndDef` of a [`RELATIONS`], a [`SUBTYPING`] or a
+                    // [`PARTIAL`] sequence: what follows it is drawn
+                    // already. No other plan has an `EndDef` in `follow`.
                 } else if plan.has(BUILD) && rng.below(2) == 0 {
                     let (tuple, var) = (operands as u16, operands as u16 + 1);
                     let unify = if rng.below(2) == 0 {
@@ -1247,6 +1404,199 @@ fn old_slot(ctx: &TypeContext, ty: TypeExprRef, n: u8) -> TypeExprRef {
         0 => ty,
         len => children[n as usize % len],
     }
+}
+
+/// `instance ~partial:false env ty` on the old side: today's
+/// `ctype::instance_partial`, corrected in the two places where it departs
+/// from ctype.ml (section 8.14, "Where today's checker departs"), and,
+/// with `env`, the joins it does not make because it takes no environment.
+///
+/// - A node that is not generic and holds a universal variable is shared;
+///   OCaml copies it as a generic one (`else generic_level`, compiler/ml/
+///   ctype.ml:764). Such nodes, which today's own
+///   `compute_univars_per_node` names, are made generic for the call. Not a
+///   universal variable that ends a row and that no type inside binds: the
+///   row reads its level (`keep`, 814). A row that ends in one that WAS
+///   raised gets the references of its source back, for the same reason.
+/// - A row that is not opened keeps a row variable that is not generic;
+///   OCaml gives every row of the copy a new one, at the variable's level
+///   (841-849).
+///
+/// What the call did not make has its level again afterwards. O(nodes).
+fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExprRef {
+    use crate::types::type_expr::RowField;
+    let holders = ctype::compute_univars_per_node(ctx, ty);
+    let (mut bound, mut ends) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut seen, mut work) = (std::collections::HashSet::new(), vec![ty]);
+    while let Some(ty) = work.pop() {
+        let ty = ctx.repr(ty);
+        if !seen.insert(ty) {
+            continue;
+        }
+        let desc: TypeDesc = *ctx.get_desc(ty);
+        match desc {
+            TypeDesc::Tpoly { vars, .. } => bound.extend(ctx.type_list(vars).iter().map(|var| ctx.repr(var))),
+            TypeDesc::Tvariant(row) => {
+                ends.insert(ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row))));
+            }
+            _ => {}
+        }
+        crate::types::btype::iter_type_expr(ctx, ty, |child| work.push(child));
+    }
+    let mut raised = Vec::new();
+    for (&node, free) in &holders {
+        let level = ctx.get_level(node);
+        if !free.is_empty() && level != GENERIC_LEVEL && (bound.contains(&node) || !ends.contains(&node)) {
+            raised.push((node, level));
+        }
+    }
+    for &(node, _) in &raised {
+        ctx.set_level(node, GENERIC_LEVEL);
+    }
+    let first = ctx.new_var(None);
+    let copy = ctype::instance_partial(ctx, ty, false);
+    let made = |ty: TypeExprRef| !ty.is_store() && ty.index() > first.index();
+    let env = env.filter(|env| env.has_local_constraints());
+    let mut seen = std::collections::HashSet::new();
+    let mut joins = Vec::new();
+    // First child first, as the copy went: of two variants over one row
+    // variable the first one's fields are the copy's, and the second one is
+    // not walked.
+    let mut variants = std::collections::HashSet::new();
+    let mut work = vec![(ty, copy)];
+    while let Some((source, copy)) = work.pop() {
+        let (source, copy) = (ctx.repr(source), ctx.repr(copy));
+        let (from, to): (TypeDesc, TypeDesc) = (*ctx.get_desc(source), *ctx.get_desc(copy));
+        // Of the nodes that are not generic now, only the end of a row above
+        // is a holder, and no step leads to it.
+        let generic = ctx.get_level(source) == GENERIC_LEVEL;
+        if !generic && matches!(to, TypeDesc::Tvar(_)) || !seen.insert(source) {
+            continue;
+        }
+        joins.push((source, copy));
+        if !made(copy) || matches!(to, TypeDesc::Tvariant(_)) && !variants.insert(copy) {
+            continue;
+        }
+        let above = work.len();
+        let list = |types| ctx.type_list(types).iter().collect::<Vec<_>>();
+        match (from, to) {
+            (TypeDesc::Tconstr { args: a, .. }, TypeDesc::Tconstr { args: b, .. })
+            | (TypeDesc::Ttuple(a), TypeDesc::Ttuple(b)) => work.extend(list(a).into_iter().zip(list(b))),
+            (TypeDesc::Tarrow { args: a, ret: r }, TypeDesc::Tarrow { args: b, ret: q }) => {
+                let types = |args| ctx.type_args(args).iter().map(|arg| arg.typ).collect::<Vec<_>>();
+                work.extend(types(a).into_iter().zip(types(b)));
+                work.push((r, q));
+            }
+            (TypeDesc::Tobject { fields: a }, TypeDesc::Tobject { fields: b }) => work.push((a, b)),
+            (TypeDesc::Tfield { typ: a, rest: r, .. }, TypeDesc::Tfield { typ: b, rest: q, .. }) => {
+                work.extend([(a, b), (r, q)])
+            }
+            (TypeDesc::Tpoly { body: a, vars: r }, TypeDesc::Tpoly { body: b, vars: q }) => {
+                work.push((a, b));
+                work.extend(list(r).into_iter().zip(list(q)));
+            }
+            (TypeDesc::Tvariant(a), TypeDesc::Tvariant(b)) => {
+                let a = crate::types::btype::row_repr(ctx, &ctx.row_desc(a));
+                let mut b = ctx.row_desc(b);
+                for (label, field) in &a.row_fields {
+                    let Some((_, other)) = b.row_fields.iter().find(|(other, _)| other == label) else {
+                        continue;
+                    };
+                    let types = |field: &RowField| match crate::types::btype::row_field_repr(ctx, field) {
+                        RowField::Rpresent(ty) => ty.into_iter().collect::<Vec<_>>(),
+                        RowField::Reither { types, .. } => types.iter().copied().collect(),
+                        RowField::Rabsent => Vec::new(),
+                    };
+                    work.extend(types(field).into_iter().zip(types(other)));
+                }
+                if let (Some((_, a)), Some((_, b))) = (&a.row_name, &b.row_name) {
+                    work.extend(a.iter().copied().zip(b.iter().copied()));
+                }
+                let end = ctx.repr(crate::types::btype::row_more(ctx, &a));
+                if raised.iter().any(|&(node, _)| node == end) {
+                    for (label, field) in &mut b.row_fields {
+                        let source = a.row_fields.iter().find(|(other, _)| other == label);
+                        let source = source.map(|(_, field)| crate::types::btype::row_field_repr(ctx, field));
+                        if let (RowField::Reither { link, .. }, Some(RowField::Reither { link: shared, .. })) =
+                            (field, source)
+                        {
+                            *link = shared;
+                        }
+                    }
+                    ctx.set_desc(copy, TypeDesc::Tvariant(ctx.new_row_desc(b.clone())));
+                }
+                let more = ctx.repr(b.row_more);
+                if !made(more) {
+                    let new = ctx.new_var(None);
+                    ctx.set_level(new, ctx.get_level(more));
+                    b.row_more = new;
+                    ctx.set_desc(copy, TypeDesc::Tvariant(ctx.new_row_desc(b)));
+                }
+            }
+            _ => {}
+        }
+        work[above..].reverse();
+    }
+    for (node, level) in raised {
+        ctx.set_level(node, level);
+    }
+    if let Some(env) = env {
+        let scope = env.gadt_instance_scope();
+        for (source, copy) in joins {
+            if let Some(level) = ctx.gadt_instance_level(scope, source) {
+                ctx.add_gadt_instances(scope, level, &[copy]);
+            }
+        }
+    }
+    copy
+}
+
+/// `correct_levels ty` on the old side (`ctype::subst_identity_copy`), with
+/// every `Tnil` copied once a call as OCaml copies it (compiler/ml/subst.ml:
+/// 149-158; decision 77 of 8.6 has the departure).
+fn old_correct_levels(ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef {
+    let copy = ctype::subst_identity_copy(ctx, ty);
+    let first = ctx.new_var(None);
+    let is_nil = |ty: TypeExprRef| matches!(*ctx.get_desc(ctx.repr(ty)), TypeDesc::Tnil);
+    let mut nils: Vec<(TypeExprRef, TypeExprRef)> = Vec::new();
+    let mut new_nil = |ty: TypeExprRef| {
+        let ty = ctx.repr(ty);
+        if let Some(&(_, new)) = nils.iter().find(|(source, _)| *source == ty) {
+            return new;
+        }
+        nils.push((ty, ctx.new_generic_type(TypeDesc::Tnil)));
+        nils.last().expect("just pushed").1
+    };
+    if is_nil(copy) {
+        return new_nil(copy);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![copy];
+    while let Some(ty) = work.pop() {
+        let ty = ctx.repr(ty);
+        if ty.index() > first.index() && !ty.is_store() || !seen.insert(ty) {
+            continue;
+        }
+        let desc: TypeDesc = *ctx.get_desc(ty);
+        match desc {
+            TypeDesc::Tobject { fields } if is_nil(fields) => {
+                ctx.set_desc(ty, TypeDesc::Tobject { fields: new_nil(fields) })
+            }
+            TypeDesc::Tfield { name, mutability, typ, rest } if is_nil(rest) => {
+                ctx.set_desc(ty, TypeDesc::Tfield { name, mutability, typ, rest: new_nil(rest) })
+            }
+            TypeDesc::Tvariant(row) => {
+                let mut row = ctx.row_desc(row);
+                if is_nil(row.row_more) {
+                    row.row_more = new_nil(row.row_more);
+                    ctx.set_desc(ty, TypeDesc::Tvariant(ctx.new_row_desc(row)));
+                }
+            }
+            _ => {}
+        }
+        crate::types::btype::iter_type_expr(ctx, ty, |child| work.push(child));
+    }
+    copy
 }
 
 /// What a form has numbered so far on the old side: the nodes, and under
@@ -1456,6 +1806,39 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                     // the traces of its error.
                     return Outcome { failed: Some(index), form: relations, unchanged: 0, changed: 0 };
                 }
+            }
+            Op::Partial(operand) => {
+                let env = plan.has(INSTANCES).then_some(env);
+                operands.push(old_partial(ctx, env, operands[operand as usize]))
+            }
+            Op::Correct(operand) => operands.push(old_correct_levels(ctx, operands[operand as usize])),
+            Op::Tag(operand, flags) => {
+                use crate::types::type_expr::{RowDesc, RowField};
+                let operand = operands[operand as usize];
+                let row_more = match *ctx.get_desc(ctx.repr(operand)) {
+                    TypeDesc::Tvariant(row) if flags & 8 != 0 => {
+                        ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)))
+                    }
+                    _ => ctx.new_var(None),
+                };
+                let constant = flags & 4 == 0;
+                let field = RowField::Reither {
+                    constant,
+                    types: if constant { vec![] } else { vec![operand] },
+                    matched: true,
+                    link: ctx.alloc_row_field(None),
+                };
+                operands.push(ctx.new_type(TypeDesc::Tvariant(ctx.new_row_desc(RowDesc {
+                    row_fields: vec![(TAGS[(flags as usize & 3) % TAGS.len()].into(), field)].into(),
+                    row_more,
+                    row_closed: false,
+                    row_fixed: false,
+                    row_name: None,
+                }))));
+            }
+            Op::Either(operand) => {
+                let ty = operands[operand as usize];
+                answer = Some(("either", crate::types::typecore::type_contains_variant_either(ctx, ty)));
             }
             Op::Enlarge(operand) => {
                 let ty = operands[operand as usize];
@@ -2319,6 +2702,41 @@ impl New {
                     self.checker.g.copy(source)
                 };
                 self.operands.push(ty);
+            }
+            Op::Partial(operand) => {
+                let source = self.operands[operand as usize];
+                let ty = match fault {
+                    Fault::PlainCopy => self.checker.copy(source),
+                    _ => self.checker.instance_partial(source),
+                };
+                self.operands.push(ty);
+            }
+            Op::Tag(operand, flags) => {
+                use super::r3_tests::{Tag, variant_at};
+                let operand = self.operands[operand as usize];
+                let c = &mut self.checker;
+                let root = c.g.repr(operand);
+                let node = c.g.nodes[root.0 as usize];
+                let more = if flags & 8 != 0 && c.is_variant(node) {
+                    c.end_of_row(node).2
+                } else {
+                    let level = c.g.level;
+                    c.g.push(Node { head: super::graph::VAR, level, a: NONE, b: 0 })
+                };
+                let constant = flags & 4 == 0;
+                let tag = Tag::Either(constant, (!constant).then_some(operand), true);
+                let label = TAGS[(flags as usize & 3) % TAGS.len()];
+                let level = c.g.level;
+                let ty = variant_at(c, level, &[(label, tag)], more, false, NONE);
+                self.operands.push(ty);
+            }
+            Op::Correct(operand) => {
+                let ty = self.checker.duplicate_type(self.operands[operand as usize]);
+                self.operands.push(ty);
+            }
+            Op::Either(operand) => {
+                let answer = self.checker.contains_variant_either(self.operands[operand as usize]);
+                self.answer("either", answer);
             }
             Op::BeginDef => self.checker.g.begin_def(),
             Op::EndDef => self.checker.g.end_def(),

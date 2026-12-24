@@ -12835,7 +12835,7 @@ fn parsed_pattern_contains_polymorphic_variant(arena: &ParseArena, pat: &ParsedP
     }
 }
 
-fn type_contains_variant_either(ctx: &TypeContext, ty: TypeExprRef) -> bool {
+pub(crate) fn type_contains_variant_either(ctx: &TypeContext, ty: TypeExprRef) -> bool {
     let mut worklist = vec![ctx.repr(ty)];
     let mut visited = TypeExprRefSet::new();
     while let Some(current) = worklist.pop() {

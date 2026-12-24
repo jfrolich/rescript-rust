@@ -118,6 +118,8 @@ pub(crate) mod scope_oracle;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod partial_tests;
+#[cfg(test)]
 mod r3_tests;
 // The R4 tests read the old environment's trace, which exists with debug
 // assertions only.
