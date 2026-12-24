@@ -10,11 +10,9 @@
     "unsupported": {}
   },
   "runtime": {
-    "emitted": 224,
+    "emitted": 226,
     "outputs": 226,
-    "unsupported": {
-      "delete call syntax": 2
-    }
+    "unsupported": {}
   },
   "tests/tests": {
     "emitted": 714,

@@ -19,7 +19,9 @@ name: Instruction count
 on:
   pull_request:
   push:
-    branches: [ocaml-to-rust-rewrite]
+    # `compiler-next` is where work is collected; the trunk takes it when it
+    # passes, because each push to the trunk publishes a nightly.
+    branches: [ocaml-to-rust-rewrite, compiler-next]
 
 permissions:
   contents: read

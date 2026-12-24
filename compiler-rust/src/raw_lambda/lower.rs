@@ -552,9 +552,10 @@ pub(crate) fn lower_constant(constant: Constant) -> Constant {
             let PointerInfo::PolyVariant(name) = *info else {
                 unreachable!()
             };
-            name.parse::<i32>()
-                .map(|i| Constant::Int { i, comment: None })
-                .unwrap_or_else(|_| Constant::Pointer(name))
+            match crate::types::typecore::hash_number_as_i32(&name) {
+                Some(i) => Constant::Int { i, comment: None },
+                None => Constant::Pointer(name),
+            }
         }
         Constant::String(s) => Constant::String(s),
         Constant::ImmString(s) => Constant::String(s),
@@ -596,25 +597,9 @@ pub(crate) fn lower_constant(constant: Constant) -> Constant {
 }
 
 fn polyvar_block_tag_constant(name: &str) -> Constant {
-    if is_valid_hash_number(name) {
-        Constant::Int {
-            i: name
-                .parse::<i32>()
-                .expect("validated polyvariant hash should fit in i32"),
-            comment: None,
-        }
-    } else {
-        Constant::String(name.to_string())
-    }
-}
-
-fn is_valid_hash_number(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    match bytes {
-        [] => false,
-        [b'0'..=b'9'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
+    match crate::types::typecore::hash_number_as_i32(name) {
+        Some(i) => Constant::Int { i, comment: None },
+        None => Constant::String(name.to_string()),
     }
 }
 
