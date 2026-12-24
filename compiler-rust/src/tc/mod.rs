@@ -132,6 +132,7 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
 pub mod publish;
 pub mod bridge;
 
