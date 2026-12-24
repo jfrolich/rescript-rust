@@ -551,12 +551,12 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1966,
+            accepted: 1973,
             refused: 1944,
             refused_later: 0,
             tied: 2,
-            shared: 6,
-            spelled: 8,
+            shared: 1,
+            spelled: 6,
             unasked: 1074,
             not_built: 0,
             declined: 0,
@@ -582,7 +582,7 @@ fn constraints_are_linear() {
             format!("type t<{params}> = {{x: int}} {written}")
         },
         true,
-        80,
+        60,
     );
     linear(
         "n constraints on one parameter",
@@ -593,7 +593,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        60,
+        26,
     );
     linear(
         "n uses in one type",
@@ -604,7 +604,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        80,
+        43,
     );
     linear(
         "n uses in n fields",
@@ -613,7 +613,7 @@ fn constraints_are_linear() {
             format!("type rec r = {{{fields}}} and {C}")
         },
         true,
-        80,
+        48,
     );
     linear(
         "n uses and one that fails",
@@ -622,7 +622,7 @@ fn constraints_are_linear() {
             format!("type rec r = {{{fields}, last: c<int>}} and {C}")
         },
         false,
-        120,
+        41,
     );
     linear(
         "n variables, each in a use",
@@ -632,7 +632,7 @@ fn constraints_are_linear() {
             format!("type rec r<{params}> = {{f: ({uses})}} and {C}")
         },
         true,
-        120,
+        56,
     );
     linear(
         "uses nested n deep",
@@ -644,7 +644,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        80,
+        33,
     );
     linear(
         "a group each using the next",
@@ -658,7 +658,7 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        150,
+        128,
     );
     linear(
         "n later declarations",
@@ -673,7 +673,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        150,
+        73,
     );
     // The walk for the error of a refused group.
     linear(
@@ -686,7 +686,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        400,
+        108,
     );
     linear(
         "an irregular group whose expansions double",
@@ -698,7 +698,7 @@ fn constraints_are_linear() {
             format!("type g<'a> = int\ntype rec {}", join(n, &each, " and "))
         },
         false,
-        400,
+        153,
     );
     const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
     linear(
@@ -708,7 +708,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype r = {{{fields}}}")
         },
         true,
-        200,
+        150,
     );
     linear(
         "expansions nested n deep",
@@ -717,7 +717,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype r = {{f: ({nested} as 'x, int as 'x)}}")
         },
         true,
-        200,
+        76,
     );
     linear(
         "expansions nested n deep, in a group",
@@ -726,7 +726,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype rec r = {{f: ({nested} as 'x, s as 'x)}} and s = int")
         },
         true,
-        200,
+        158,
     );
     linear(
         "n abbreviations each using the next",
@@ -738,7 +738,7 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        400,
+        204,
     );
     linear(
         "n variables below a parameter",
@@ -747,7 +747,7 @@ fn constraints_are_linear() {
             format!("type t<'a> = {{x: ({variables})}} constraint 'a = ({variables})\ntype u = t<({})>", vec!["int"; n].join(", "))
         },
         true,
-        200,
+        63,
     );
     linear(
         "a parameter n deep",
@@ -756,7 +756,7 @@ fn constraints_are_linear() {
             format!("type t<'a> = 'b constraint 'a = {nested}\ntype u = t<{}>", nested.replace("'b", "int"))
         },
         true,
-        200,
+        59,
     );
 }
 

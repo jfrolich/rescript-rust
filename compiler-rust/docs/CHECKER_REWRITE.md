@@ -14295,10 +14295,10 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     or a use that OCaml's own unification has changed before it is compared.
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
-`generate_constrained` against today's checker, 1,966 accepted by both and
+`generate_constrained` against today's checker, 1,973 accepted by both and
 1,944 refused by both. The others are counted by shape: 1,074 on which today's
 checker can overflow its stack and is not asked (CHECKER_DEPARTURES, G-5), 2
-where it is wrong (G-4, G-6), 6 and 8 that differ in which nodes are shared and
+where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
 in how the argument of a constrained abbreviation is spelled.
 
 OCaml, asked once, on units with their verdicts:
@@ -14317,4 +14317,6 @@ those accepted here are its cycles that OCaml's own links make.
 The tests assert steps in proportion to n at 1,000 and 10,000
 (`constraints_are_linear`): constraints on n parameters and n on one, n uses of
 a constrained type in one member and in n, uses nested n deep, a group in which
-each uses the next, n later declarations, and expansions of all these.
+each uses the next, n later declarations, and expansions of all these. The bounds
+are the measured steps: 26 an element for n constraints on one parameter, 60 for
+n on n parameters, 204 for n constrained abbreviations each using the next.
