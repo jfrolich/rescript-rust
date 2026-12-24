@@ -261,7 +261,9 @@ replaced by one binding per field (the test is on the identifier's name);
 `nullable` conversions of non-variables get a fresh temporary
 (`Ident::rename`); pure sequence heads are dropped; beta-reduction residue
 (`rhs_is_beta_residue`) is deliberately left nested so that pass 15 can
-substitute it back. `refine_let` decides the let kind (`Alias`, `StrictOpt`,
+substitute it back; the first members of a `let rec` that mention no member
+leave the group as strict lets, and an empty group stays (`extract`,
+`rec_groups.rs`). `refine_let` decides the let kind (`Alias`, `StrictOpt`,
 `Strict`) and three peepholes (`let x = e in x`, `let x = e in prim(x)`,
 `let x = e in f(x)`).
 

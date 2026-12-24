@@ -669,21 +669,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ) -> Probed<B> {
         let yes = self.run(cx, yes);
         let no = self.run(cx, no);
-        if matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. }))) {
-            return self.tail_return_conditional(parts, test, yes, no);
-        }
         self.if_output(parts, test, yes, no);
-        Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6: O(consumed statements), with the fallthrough run kept in place.
-    /// Unlike R5, do not discard unit returns or fold non-free return tails.
-    /// A unit return exits the loop; falling through repeats it.
-    fn tail_return_conditional(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) -> Probed<B> {
-        self.if_in_place(parts.head, test, yes, no);
-        let prelude = Span { start: parts.start, len: parts.head - parts.start };
-        if self.statements.first(prelude).is_some() { self.block_statement(parts.head); }
-        self.unnest(parts.start);
         Probed::Out(self.output(parts.start, None, Finished::False))
     }
 

@@ -938,7 +938,7 @@ value, it has no statements".
 | R3 | **A** (`compile_if_assignment_block` (C:4873)) | `A(id)(t)`, `A(id)(e)`, once | `compile_test_assignment_block` (C:4895): if `c` is `!c'` and `E` is not empty, the branches are swapped and `c'` is the test (`normalize_if_assignment_merge_order` (C:6595)); if each branch is the single statement `id = x`: `id = cond(c, x_t, x_e)`; else `if_(c, T, E)` |
 | R4 | **E** (`compile_if_effect_output` (C:4761)) | `V(t)`, `V(e)`. Then, depending on the result, `E(e)`, or `E(t)`, or both | below |
 | R5 | **R** (`compile_if_return_output` (C:5144)) | `R(t)`, `R(e)`; then, unless the fold of the first stage applies, `V(t)`, `V(e)` | below |
-| R6 | **R** in a tail loop (`compile_tail_loop_if_return_output` (C:4086)) | if neither branch contains a self tail call: `V(t)`, `V(e)`. Then `R(t)`, `R(e)` | below |
+| R6 | **R** in a tail loop (`compile_tail_loop_if_return_output` (C:4086)) | `V(t)`, `V(e)`, where a self tail call is a statement. Then `R(t)`, `R(e)` | as R5 |
 
 Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
@@ -967,11 +967,13 @@ At first legacy built the value from the statements of the two returns. That
 lost the nesting of a sequence, and took the statement `c();` of a conditional
 with pure arms for a value, so branches were merged that OCaml keeps apart.
 
-Row R6: both free (when tried): `return cond(c, t, e)`, finished. Else
-`T = R(t)`, `E = R(e)`: if the test is a conjunction, `T` ends in `continue`
-and `E` ends in `return`, `throw` or `break`: a plain `if (!c) E'` followed by
-`T`, where `E'` is `E` with a leading guard merged
-(`merge_terminal_guard_fallthrough_else` (C:6750)); else `if_(c, T, E)`.
+Row R6 had a rule of its own, for a test that is a conjunction: a guard that
+OCaml does not print. It is removed from both lowerings.
+
+The values asked first are thrown away when a branch needs statements, and a
+nested conditional is then asked again at each level. Legacy remembers which
+nodes need statements (`compile_tail_value`), so each node is compiled a
+constant number of times.
 
 **The new lowering.** OCaml has one rule for rows R5 and R6
 (`lam_compile.ml:1636-1712`): the branches are lowered in **VR**; both free
@@ -988,9 +990,9 @@ test in row R6 approximates. The new lowering therefore implements:
 | **E** | `E` | row R4 step 1 on the two `Free`s | row R4 steps 2 to 4, where a `Free` branch that is needed as statements is realized in **E** |
 | **R** | `R` | `return cond(c, t, e)`, finished | `S.if_` on the two outputs, with the block wrapper of row R5 step 2 |
 
-Row R5 step 2's wrapper and row R6's guard merge are legacy forms
-that OCaml reaches through `S.if_` and block wrappers. They are ported as
-written and are the first place to look when `Check` reports a difference in
+Row R5 step 2's wrapper is a legacy form
+that OCaml reaches through `S.if_` and block wrappers. It is ported as
+written and is the first place to look when `Check` reports a difference in
 a conditional. Row R5 had a step 0 without a counterpart in OCaml: in a
 function that returns unit, `(if c unit unit)` was the test alone, called
 finished, so a switch case ran into the next one. Both lowerings had it, so
@@ -1000,9 +1002,7 @@ at the end of a function only (js_dump.ml `function_body`).
 S3.6 also found a separate legacy discrepancy: R6's value probe changed a
 short circuit under a conditional to `&&`/`||`, unlike OCaml's
 `NeedValue should_return`; `compile_tail_value` keeps the conditional. `tests/tests/src/lowering_tail_short_circuit.res`
-is the reference-compiler fixture. R6 retains the block produced by `S.if_`
-when it follows statements of the test; the explicit conjunction/continue
-guard remains unwrapped.
+is the reference-compiler fixture.
 
 `realize(Free::Cond { test, then_, else_ }, k)`:
 
@@ -1709,12 +1709,11 @@ branches with `NeedValue should_return`
 (`compiler/core/lam_compile.ml:1636-1644`); the discarded probe allocates
 `loop_0`, and the retained return lowering allocates `loop_1`. The legacy
 Rust return lowering previously retained the first pass and printed
-`loop_0`. It now saves the existing label counter before lowering return
-branches. If that lowering allocated labels, it resets the counter to the
-saved value, performs the value probe, and lowers the retained return
-branches with the resulting counter. The decision uses the counter already
-maintained by label allocation, not another traversal of the Lambda body.
-Ordinary foldable conditionals require no additional value probe. Labels
+`loop_0`. It now asks for the values first and remembers, per node and
+continuation, how many labels a discarded lowering used up
+(`discarded_labels`). In a unit without `break` and `continue` nothing is
+lowered to count labels. The counts can double at each level, so the counter
+wraps around at 31 bits. Labels
 are allocated lazily, not on entering a loop
 (`compiler/core/lam_compile_context.ml:92-102`).
 
