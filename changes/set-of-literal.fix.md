@@ -1,0 +1,1 @@
+- Assigning to an item of an array, tuple or record literal no longer assigns the variable the literal was built from: `Array.set([x], 0, 2)` printed `x = 2`, and is now `[x][0] = 2`.
