@@ -818,6 +818,8 @@ impl<'r> JsPrinter<'r> {
                 self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
+                // `P.brace_vgroup` (ext_pp.ml:174), seen where no case is left.
+                self.newline();
 
                 for (value, clause) in &info.clauses {
                     self.print_int_case(*value, clause);
@@ -847,6 +849,8 @@ impl<'r> JsPrinter<'r> {
                 self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
+                // `P.brace_vgroup` (ext_pp.ml:174), seen where no case is left.
+                self.newline();
 
                 for clause in &info.clauses {
                     self.print_string_case(clause);
@@ -7903,6 +7907,16 @@ module JsxC = { type props = {} }
         let head = "switch ((() => {\n    let b = 9;\n    return 0;\n  })()) {\n  default:\n    break;\n}";
         assert_eq!(print_stmts(&j, &[int]), head);
         assert_eq!(print_stmts(&j, &[string]), head);
+    }
+
+    #[test]
+    fn test_print_switch_without_cases_has_an_empty_line() {
+        let mut j = JsArena::new();
+        let tag = Ident::create_local("tag");
+        let ints = JS::int_switch(JE::var(tag, &mut j), Vec::new(), None, &mut j);
+        let strings = JS::string_switch(JE::var(tag, &mut j), Vec::new(), None, &mut j);
+        assert_eq!(print_stmts(&j, &[ints]), "switch (tag) {\n  \n}");
+        assert_eq!(print_stmts(&j, &[strings]), "switch (tag) {\n  \n}");
     }
 
     #[test]
