@@ -22,6 +22,7 @@
 //! - [`lam_compile_context`] - Compilation context for Lambda to JS IR
 
 pub mod arena;
+mod asked_modules;
 pub mod js_exp_make;
 pub mod js_pass_external_shadow;
 pub mod js_pass_flatten_and_mark_dead;

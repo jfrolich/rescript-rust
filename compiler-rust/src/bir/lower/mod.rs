@@ -441,6 +441,9 @@ pub(crate) struct Options<'a> {
     /// The modules the passes before the lowering asked for, in order
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
+    /// The modules the source names (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-268).
+    pub mentioned: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
 }
 impl Options<'_> {
     /// The same options for one more lowering. O(1).
@@ -454,7 +457,7 @@ impl Options<'_> {
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[] }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], mentioned: None }
     }
 }
 
@@ -548,7 +551,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// where its first reference was lowered, and the modules of dynamic
     /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
     /// imported also when no reference is left, and statically or not as
-    /// their entry says.
+    /// their entry says. Last, when the unit is lowered, come those that
+    /// only the source names (`Options::mentioned`).
     registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,

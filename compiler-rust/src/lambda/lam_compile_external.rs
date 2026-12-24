@@ -578,7 +578,7 @@ impl LambdaCompiler {
         };
         if known.is_none() {
             self.external_module_ids.insert(key, id);
-            self.registered_modules.push(module.clone());
+            self.asked.log.push(module.clone());
         }
         module
     }
@@ -1351,7 +1351,7 @@ impl LambdaCompiler {
                     kind: Kind::Ml,
                     dynamic_import: true,
                 };
-                self.registered_modules.push(oid.clone());
+                self.asked.log.push(oid.clone());
                 let Some(import_path) = self
                     .module_path_resolver
                     .as_ref()
