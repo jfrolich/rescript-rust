@@ -8837,7 +8837,7 @@ reads one.
   expansion, which it does not affect; the traced head expansion
   (`expand_head_traced`) adds the chain; the unifier's expansions
   (`unify2`, `ctype.ml:2289-2292`) propagate the refusal
-  (`expand_heads_unif`, `expand_head_in_unify`);
+  (`expand_heads_unif`);
   `update_level_pass` (`ctype.rs:2999`) makes the level test. Without OCaml's arm of `unify`
   for two nullary locally abstract types (`ctype.ml:2255-2268`: expand
   only the later one, lower nothing first), p11 became refused. A trace
@@ -29870,7 +29870,7 @@ Found while the checks of a group were built in the new checker
 (CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
 errors of today's checker, which refuses what OCaml accepts.
 
-- **G-1, open.** "The type abbreviation t is cyclic":
+- **G-1, open.** "This type t should be an instance of type s = int":
 
   ```rescript
   type un<'a, 'b> = ('a as 'b)
@@ -30142,3 +30142,21 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   ```
 
   No fixture: the harnesses record OCaml's answer, which is the refusal.
+
+## K — a declaration OCaml refuses against itself
+
+- **K-1, kept.** OCaml checks a unit without an interface against the
+  signature it inferred for it. For this unit it finds that `t3` does not
+  match, and prints the same declaration as the actual and as the expected
+  one:
+
+  ```rescript
+  type t0<'a>
+  type rec t1 = bool
+  and t2<'a> = t0<t4<'a>>
+  and t3<'a, 'b> = (t1, unit) constraint 'a = t0<t3<'b, t1>>
+  and t4<'a> = array<int>
+  ```
+
+  A type that does not match itself is no answer about the program. Ours
+  accepts it, and has no fixture for it: the harnesses record OCaml's answer.
