@@ -255,11 +255,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     return Probed::Free(self.free.push(Free::Cond { test, then_, else_ }));
                 }
                 if matches!(cx.cont, Cont::Effect(Tail::No)) {
-                    // C:7612 compiled_from_effect_block reads the whole block.
                     let then_ = self.free_value(cx, then_);
                     let else_ = self.free_value(cx, else_);
-                    self.free_effect(test, then_, else_);
-                    return self.effect_output(parts.start);
+                    let value = self.free_effect(test, then_, else_);
+                    return Probed::Out(self.output(parts.start, value, Finished::False));
                 }
                 let free = self.free.push(Free::Cond { test, then_, else_ });
                 let out = self.realize(cx, Probed::Free(free));
@@ -461,29 +460,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C:7612 compiled_from_effect_block over the output from `start`: a
-    /// lone expression statement becomes the value. O(1), plus `unnest`.
-    fn effect_output(&mut self, start: u32) -> Probed<B> {
-        let value = match self.unnest(start) {
-            Some(slot) if self.js.stmt_kind(&self.arena, self.statements.at(slot)) == row::Kind::Exp => {
-                let statement = self.statements.take(slot);
-                let value = self.js.take_value(&mut self.arena, statement);
-                self.statements.trim(Self::from(start));
-                value
-            }
-            _ => self.js.undefined(&mut self.arena, false),
-        };
-        Probed::Out(self.output(start, Some(value), Finished::False))
-    }
-
-    /// O:359 push_s_if_empty: the test as a statement when it has effects.
-    /// Cost: J-M14's: one step, O(1) per statement pushed, and the nodes of
-    /// a pure test released.
-    fn push_s_if_empty(&mut self, test: B::E) {
-        let statements = &mut self.statements;
-        self.js.effect_if_impure(&mut self.arena, test, |s| statements.push(s));
-    }
-
     /// Rows R1 to R3 on the two runs that assign `target`. Cost:
     /// `if_statement`'s, or O(1) when both branches are one assignment.
     fn assigning_conditional(
@@ -576,8 +552,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// R4 steps 2 to 4, C:4884 compile_if_effect_block, then C:7612
-    /// compiled_from_effect_block. Cost: one `if_statement` over the branch
+    /// R4 steps 2 to 4, C:4884 compile_if_effect_block
+    /// as a statement. Cost: one `if_statement` over the branch
     /// that becomes the guarded list; the other branch is not read.
     fn effect_conditional(
         &mut self,
@@ -620,7 +596,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
         self.place(parts.head, statement);
-        self.effect_output(parts.start)
+        Probed::Out(self.output(parts.start, None, Finished::False))
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
@@ -644,23 +620,24 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// R4 step 1 on the values of two free branches: pushes the statements.
+    /// R4 step 1 on the values of two free branches: the conditional when
+    /// both have an effect, else its statement is pushed and there is no
+    /// value (lam_compile.ml:1455-1465).
     /// O(1), plus J-M0 over the comma spine of each value.
-    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) {
+    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
         let (test, value) = match (yes, no) {
-            (None, None) => return self.push_s_if_empty(test),
-            (Some(yes), Some(no)) => {
-                let value = self.js.cond(&mut self.arena, test, yes, no);
-                return self.drop_pure_effect(value);
-            }
-            (Some(value), None) => (test, value),
-            (None, Some(value)) => (self.js.not(&mut self.arena, test), value),
+            (None, None) => (test, None),
+            (Some(yes), Some(no)) => return Some(self.js.cond(&mut self.arena, test, yes, no)),
+            (Some(value), None) => (test, Some(value)),
+            (None, Some(value)) => (self.js.not(&mut self.arena, test), Some(value)),
         };
         let mark = self.statements.mark();
-        let statement = self.js.exp_rule(&mut self.arena, value);
-        self.statements.push(statement);
+        if let Some(value) = value {
+            let statement = self.js.exp_rule(&mut self.arena, value);
+            self.statements.push(statement);
+        }
         let run = self.statements.since(mark);
         let statement = self.if_statement(test, run, EMPTY);
         let empty = self.js.is_empty_block(&self.arena, &statement)
@@ -670,6 +647,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(id) = empty {
             self.statements.note_empty_block(slot, id);
         }
+        None
     }
 
     /// R5 steps 1 and 3, C:5267 compile_if_return_output, then the
@@ -908,18 +886,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// `realize(Free::Cond, k)` of section 3.6: on the values of the two
     /// branches, or in **A** on their assignments. O(1), plus
-    /// `free_effect` and `effect_output` in an effect continuation.
+    /// `free_effect` in an effect continuation.
     pub(super) fn realize_conditional(&mut self, cx: Cx, test: B::E, yes: Out<B>, no: Out<B>) -> Out<B> {
         match cx.cont {
             Cont::Effect(Tail::No) => {
                 let start = self.statements.mark().start;
                 let yes = yes.value.expect("free value");
                 let no = no.value.expect("free value");
-                self.free_effect(test, yes, no);
-                let Probed::Out(out) = self.effect_output(start) else {
-                    unreachable!()
-                };
-                out
+                let value = self.free_effect(test, yes, no);
+                self.output(start, value, Finished::False)
             }
             Cont::Assign(target) => {
                 // R3, C:4996: the branches were realized for `A(target)`.

@@ -1530,48 +1530,36 @@ pub fn jm13_int32_mod(b: &mut Bir, check_zero: bool, left: NodeId, right: NodeId
     je4_bin(b, BinOp::Mod, left, right)
 }
 
-/// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
-/// strictly pure values, and preserve assignment locations carried by unit pairs.
+/// J-M14, O:339 push_effect_expression (js_output.ml:64): nothing for a
+/// strictly pure value, else one statement of the whole value. A sequence is
+/// split by the flatten pass, after the rules of `if` have read it as one
+/// statement. An assignment keeps the location of its unit pair.
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
 }
-/// J-M14 with each statement given to `sink` as it is made, in order. One step per comma
-/// operand of `value`; the spine is held in the arena's `effect_work`.
+/// J-M14 with its one statement, if any, given to `sink`. Cost: O(1) plus
+/// [`jm14_s_exp`], or the nodes of a pure value released.
 pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    let mut work = std::mem::take(&mut b.effect_work);
-    work.push(value);
-    while let Some(value) = work.pop() {
-        if let View::JSeq { first, second } = b.view(value) {
-            if p::undefined(b, second)
-                && b.node(second).aux() == 0
-                && p::binary(b, first, BinOp::Eq).is_some()
-                && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
-                && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
-            {
-                let outer = b.cold(value).unwrap();
-                let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
-                b.set_cold(
-                    first,
-                    crate::bir::Cold {
-                        loc: outer.loc,
-                        comment,
-                    },
-                );
-                let mut flags = b.node(first).flags();
-                flags.0 |= NodeFlags::JS_LOC_PRESENT;
-                b.nodes[first.index()].set_flags(flags);
-            }
-            p::retain(b, &[value], &[first, second]);
-            work.push(second);
-            work.push(first);
-        } else if super::facts::strictly_pure(b, value) {
-            discard_pure_effect(b, value);
-        } else {
-            sink(js1_exp(b, value));
-        }
+    if super::facts::strictly_pure(b, value) {
+        return discard_pure_effect(b, value);
     }
-    b.effect_work = work;
+    if let View::JSeq { first, second } = b.view(value)
+        && p::undefined(b, second)
+        && b.node(second).aux() == 0
+        && p::binary(b, first, BinOp::Eq).is_some()
+        && b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT)
+        && !b.node(first).flags().contains(NodeFlags::JS_LOC_PRESENT)
+    {
+        let outer = b.cold(value).unwrap();
+        let comment = b.cold(first).and_then(|c| c.comment).or(outer.comment);
+        let loc = outer.loc;
+        b.set_cold(first, crate::bir::Cold { loc, comment });
+        let mut flags = b.node(first).flags();
+        flags.0 |= NodeFlags::JS_LOC_PRESENT;
+        b.nodes[first.index()].set_flags(flags);
+    }
+    jm14_s_exp(b, value, sink);
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.
 pub fn jm14_push_s_exp(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
@@ -1601,19 +1589,6 @@ pub fn jm14_s_exp(b: &mut Bir, mut value: NodeId, sink: &mut impl FnMut(NodeId))
         }
         sink(js1_exp(b, value));
         return;
-    }
-}
-/// J-M14, O:359 push_s_if_empty uses permissive PURE, not STRICT.
-pub fn jm14_push_s_if_empty(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
-    jm14_s_if_empty(b, value, &mut |statement| statements.push(statement));
-}
-/// [`jm14_push_s_if_empty`] that gives its one statement, if any, to
-/// `sink`. O(1) plus [`jm14_s_exp`].
-pub fn jm14_s_if_empty(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    if p::pure(b, value) {
-        b.release(value);
-    } else {
-        jm14_s_exp(b, value, sink);
     }
 }
 #[cfg(test)]

@@ -230,6 +230,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 };
                 let tail = children.next().expect("sequence tail");
                 let keeps_value = matches!(cx.cont, Cont::Value(_) | Cont::Effect(Tail::No));
+                let converts = !matches!(cx.cont, Cont::Value(_));
                 let slot = first.stmts.start + first.stmts.len - 1;
                 if first.finished == Finished::True {
                     let second = self.realize(cx, tail);
@@ -241,13 +242,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
-                    // in the continuations that convert a value (1.4) too.
+                    // in the continuations that convert a value (1.4) too,
+                    // and where the value is used for its effect: a branch of
+                    // an `if` is read for its value first.
                     Probed::Free(tail)
-                        if head.is_some() && !keeps_value && !self.statements.has_statements(first.stmts) =>
+                        if converts && !self.statements.has_statements(first.stmts) =>
                     {
-                        let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);
-                        if self.js.has(&self.arena, B::of(&head), flag::STRICT) {
+                        let Some(head) = head else { return Probed::Free(tail) };
+                        // Kept for its effect until the tail is known to have
+                        // a value (`State::seq`).
+                        if !keeps_value && self.js.has(&self.arena, B::of(&head), flag::STRICT) {
                             self.js.release(&mut self.arena, head);
                             return Probed::Free(tail);
                         }
@@ -256,9 +261,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
-                if let Some(value) = head {
-                    if keeps_value && !self.statements.has_statements(second.stmts) {
-                        let second_value = second.value.expect("value continuation");
+                let joins = keeps_value && !self.statements.has_statements(second.stmts);
+                if second.finished == Finished::Dummy {
+                    // js_output.ml:122 `append_output x dummy`: `x`.
+                    first.value = head;
+                } else if let Some(value) = head {
+                    if joins && !self.statements.has_statements(first.stmts) {
+                        let second_value = second.value.expect("a value");
                         let value = if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
                             self.js.release(&mut self.arena, value);
                             second_value
@@ -271,11 +280,24 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                 }
                 let value = second.value.take();
-                let out = self.append_outputs(first, second, value);
-                if !self.statements.has_statements(out.stmts) && let Some(value) = out.value {
-                    self.statements.remove_empty(out.stmts);
-                    self.probe_leaf(cx, value)
-                } else { Probed::Out(out) }
+                let mut out = self.append_outputs(first, second, value);
+                if self.statements.has_statements(out.stmts) {
+                    return Probed::Out(out);
+                }
+                match out.value {
+                    Some(value) => {
+                        self.statements.remove_empty(out.stmts);
+                        self.probe_leaf(cx, value)
+                    }
+                    None => {
+                        // `dummy` has no slots either (`StatementStack::append`).
+                        if out.finished == Finished::Dummy {
+                            self.statements.remove_empty(out.stmts);
+                            out.stmts.len = 0;
+                        }
+                        Probed::Out(out)
+                    }
+                }
             }
             Resume::Fun { header, loop_, .. } => {
                 let Probed::Out(body) = children.next().expect("function body") else {
@@ -300,21 +322,20 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 if let Some(loc) = source_loc {
                     self.js.locate(&mut self.arena, &mut value, loc);
                 }
-                self.probe_leaf(cx, value)
+                self.probe_bare(cx, value)
             }
         }
     }
     /// K2: O:339 push_effect_expression into the slot reserved after the head
-    /// of a sequence. One step per comma operand of the value; each
-    /// statement is held once, O(1), and the hold placed in O(1).
-    fn hold_effect(&mut self, slot: u32, value: B::E) {
+    /// of a sequence. O(1): one statement held and placed, plus J-M14.
+    pub(super) fn hold_effect(&mut self, slot: u32, value: B::E) {
         let statements = &mut self.statements;
         let mark = statements.held_mark();
         self.js.effect(&mut self.arena, value, |s| statements.hold(s));
         statements.fill_held_since(slot, mark);
     }
-    /// K2: O:339 push_effect_expression. Calls may have effects; pure values
-    /// are removed and comma values are split before statements are emitted.
+    /// K2: O:339 push_effect_expression. Calls may have effects; a pure value
+    /// is removed.
     /// Cost: O(R): releases the R nodes owned by a discarded strict expression; the purity
     /// decision reads one cached flag.
     pub(super) fn drop_pure_effect(&mut self, value: B::E) {

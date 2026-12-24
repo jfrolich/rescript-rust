@@ -146,6 +146,11 @@ impl Cx {
 pub trait Realizer<B: js::Js> {
     /// K1/K6: C:6658 return_compiled; convert one lowered value.
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
+    /// `cx(value)` for a [`Free::Bare`]: no value where the value is used
+    /// for its effect.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B>;
+    /// The place of a head's statement, before its tail is realized.
+    fn before_tail(&mut self, cx: Cx);
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
     /// O:339 push_effect_expression; an effect as statements before its tail.
@@ -759,6 +764,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Free(self.free.push(Free::Leaf(value)))
         }
     }
+    /// [`Self::probe_leaf`] of a function, a variable, a constant or a field
+    /// of a module (`Free::Bare`). Cost: O(1).
+    fn probe_bare(&mut self, cx: Cx, value: B::E) -> Probed<B> {
+        if self.direct && !cx.probing {
+            Probed::Out(self.bare(cx, value))
+        } else {
+            Probed::Free(self.free.push(Free::Bare(value)))
+        }
+    }
     /// H13: A:28 delay_safe; K1: C:1529 compile_expr. The supported literal,
     /// variable, module and function expressions are strictly pure by construction.
     /// Delay safety reads child flags or the variable's final ASSIGNED/JS_GLOBAL facts.
@@ -1006,7 +1020,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             View::Global { module } => {
                 let mut value = self.js.qualified(&mut self.arena, module, None);
                 self.js.assume_strict(&mut self.arena, &mut value);
-                value
+                return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
             }
             View::Const { value } => self.constant(value),
             View::Apply { callee, info, .. } => {
@@ -1069,7 +1083,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(self.arena.primitive(primitive).primitive,
                     Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { name }) if name.as_str() == "make") {
                     if let Some(value) = self.flat_make_field(node) {
-                        return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                        return Ok(ProbePlan::Ready(self.probe_bare(cx, value)));
                     }
                 }
                 return Ok(ProbePlan::Children(expr::Resume::Prim(prim::Prim {
@@ -1159,7 +1173,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             | View::SDebugger
             | View::SRest { .. } => unreachable!("expected level-L source"),
         };
-        Ok(ProbePlan::Ready(self.probe_leaf(cx, value)))
+        Ok(ProbePlan::Ready(self.probe_bare(cx, value)))
     }
     /// K4/K2/K10: C:2411 compile_let_binding_output / C:4603 compile_effect_output / C:1997 with_function_scope.
     fn children(&self, cx: Cx, resume: &Self::Resume, into: &mut Vec<(Cx, NodeId)>) {
@@ -1229,11 +1243,42 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
             finished,
         }
     }
-    /// K2: C:4715 append_effect_output, where the value is kept: a comma,
-    /// or the tail alone when the head has no effect. Cost: O(1), plus one
-    /// step per node released when the head has no effect.
-    fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
-        if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+    /// js_output.ml:42 `output_of_expression ~no_effects:no_effects_const`:
+    /// `dummy` where the value is used for its effect, else [`Self::leaf`].
+    /// Cost: that of `leaf`, or the release of the value.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B> {
+        if !matches!(cx.cont, Cont::Effect(Tail::No)) {
+            return self.leaf(cx, value);
+        }
+        self.js.release(&mut self.arena, value);
+        Out { stmts: self.statements.mark(), value: None, finished: Finished::Dummy }
+    }
+    /// A tail used for its effect may be a conditional that is a statement:
+    /// the slot below it is the head's (`seq`). Cost: O(1).
+    fn before_tail(&mut self, cx: Cx) {
+        if matches!(cx.cont, Cont::Effect(Tail::No)) {
+            self.statements.reserve();
+        }
+    }
+    /// K2: js_output.ml:122 append_output of a head without statements: a
+    /// comma, the tail alone when the head has no effect, the head alone
+    /// when the tail is `dummy`; and the head as a statement before a tail
+    /// that has some. Cost: O(1), plus one step per node released when the
+    /// head has no effect.
+    fn seq(&mut self, cx: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
+        if matches!(cx.cont, Cont::Effect(Tail::No)) {
+            let slot = second.stmts.start - 1;
+            let run = Span { start: slot, len: second.stmts.len + 1 };
+            if self.statements.has_statements(second.stmts) {
+                self.hold_effect(slot, first);
+                return Out { stmts: run, ..second };
+            }
+            self.statements.remove_empty(run);
+            second.stmts = self.statements.mark();
+        }
+        if second.value.is_none() {
+            second = Out { value: Some(first), finished: Finished::False, ..second };
+        } else if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
         } else {
             let value = second.value.take().expect("the tail of a kept sequence has a value");
@@ -1250,8 +1295,8 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
         self.statements.since(mark)
     }
     /// R1–R5: realize a deferred conditional from its value operands.
-    /// Cost: that of `realize_conditional`: O(1), plus `free_effect` and
-    /// `effect_output` in an effect continuation.
+    /// Cost: that of `realize_conditional`: O(1), plus `free_effect` in an
+    /// effect continuation.
     fn cond(&mut self, cx: Cx, test: B::E, yes: Out<B>, no: Out<B>) -> Out<B> {
         self.realize_conditional(cx, test, yes, no)
     }

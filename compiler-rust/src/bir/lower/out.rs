@@ -311,13 +311,6 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// The statement of a slot that holds one, read in place: a statement
-    /// slot or a hold of exactly one, the slots `only` and
-    /// `first_single_slot` give. O(1). Panics on any other slot.
-    pub(super) fn at(&self, slot: u32) -> &B::S {
-        assert!(self.slot_len(slot as usize) == 1, "slot {slot} holds no single statement");
-        self.slot_ref(slot as usize, 0)
-    }
     /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
@@ -688,6 +681,10 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
+    /// The leaf of a function, a variable, a constant or a field of a module:
+    /// no value at all where a value is used for its effect
+    /// (js_output.ml:42, `no_effects_const`).
+    Bare(B::E),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -785,6 +782,7 @@ impl<B: Js> FreePool<B> {
                         .expect("Free realized twice")
                     {
                         Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
+                        Free::Bare(value) => outputs.push(emit.bare(cx, value)),
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
@@ -792,6 +790,7 @@ impl<B: Js> FreePool<B> {
                                 cx.cont,
                                 super::Cont::Value(_) | super::Cont::Effect(super::Tail::No)
                             ) {
+                                emit.before_tail(cx);
                                 work.push(RealizeWork::Seq(first, cx));
                             } else {
                                 work.push(RealizeWork::After(emit.effect(first)));
@@ -858,6 +857,10 @@ mod tests {
             self.visits.push(value.0);
             output(Span::default(), Some(value), Finished::False)
         }
+        fn bare(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
+            self.leaf(cx, value)
+        }
+        fn before_tail(&mut self, _: Cx) {}
         fn seq(&mut self, _: Cx, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.visits.push(Rows::node(first).0);
             second
@@ -914,7 +917,7 @@ mod tests {
         let run = stack.since(mark);
         assert_eq!(stack.only(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
         assert_eq!(stack.first_single_slot(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
-        assert_eq!(stack.at(slot).row(), NodeId(7));
+        assert_eq!(stack.head(slot).row(), NodeId(7));
         assert_eq!(stack.take(slot).row(), NodeId(7));
         assert!(!stack.has_statements(run));
         assert_eq!(stack.only(run).map(|(at, _)| at), None);

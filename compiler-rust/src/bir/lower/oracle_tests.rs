@@ -3045,3 +3045,75 @@ fn a_located_conditional_gives_its_location_to_the_if_the_seal_writes() {
 mod splice_tests;
 #[path = "rest_tests.rs"]
 mod rest_tests;
+
+/// The text of `root` where its value is used for its effect, by the
+/// backend in use after its flatten pass, compared with the lowering.
+fn effect_text(arena: LamArena, root: Lam) -> String {
+    compare(arena.clone(), root);
+    let mut arena = arena;
+    let mut compiler = LambdaCompiler::new();
+    let block = compiler.compile_effect_block(&mut arena, root);
+    let program = JsDepsProgram {
+        program: JsProgram::new_in(block, vec![], compiler.j),
+        modules: vec![],
+        side_effect: None,
+    };
+    let program = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(program);
+    let text = crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false);
+    text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" /* No side effect */", "")
+}
+
+/// js_output.ml:42 and 64 and lam_compile.ml:1455-1465: what is left of a
+/// value that nothing reads.
+#[test]
+fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
+    use crate::lambda::lam_primitive::Primitive;
+    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    let call = |a: &mut LamArena, name: &str, args: &[Lam]| {
+        let callee = a.var(Ident::new(name, i32::from(name.as_bytes()[0]), IdentFlags::NONE));
+        a.apply_raw(callee, args, ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull })
+    };
+    let x = |a: &mut LamArena| a.var(Ident::new("x", 2, IdentFlags::NONE));
+    let not_x = |a: &mut LamArena| {
+        let x = x(a);
+        a.prim_raw(Primitive::Pnot, &[x], LamLoc::NONE)
+    };
+
+    // A pure value after an effect stays with it; alone it goes.
+    let mut a = LamArena::new();
+    let (first, pure) = (call(&mut a, "f", &[]), not_x(&mut a));
+    let root = a.seq_raw(first, pure);
+    assert_eq!(effect_text(a, root), "f(); !x;");
+    let mut a = LamArena::new();
+    let root = not_x(&mut a);
+    assert!(!effect_text(a, root).contains('!'));
+
+    // A variable is no value at all: it is not in the sequence.
+    let mut a = LamArena::new();
+    let (first, var, last) = (call(&mut a, "f", &[]), x(&mut a), call(&mut a, "g", &[]));
+    let head = a.seq_raw(first, var);
+    let value = a.seq_raw(head, last);
+    let root = call(&mut a, "h", &[value]);
+    assert_eq!(effect_text(a, root), "h((f(), g()));");
+
+    // A conditional with nothing in its branches is a statement.
+    let mut a = LamArena::new();
+    let (first, test, last) = (call(&mut a, "f", &[]), call(&mut a, "c", &[]), call(&mut a, "g", &[]));
+    let (yes, no) = (x(&mut a), x(&mut a));
+    let nothing = a.if_raw(test, yes, no);
+    let head = a.seq_raw(first, nothing);
+    let value = a.seq_raw(head, last);
+    let root = call(&mut a, "h", &[value]);
+    assert_eq!(effect_text(a, root), "f(); c(); h(g());");
+
+    // The branches of a conditional are read for their value first.
+    let mut a = LamArena::new();
+    let (test, first) = (call(&mut a, "c", &[]), call(&mut a, "f", &[]));
+    let (unit, no) = (a.const_(C::JsUndefined { is_unit: true }), a.const_(C::JsUndefined { is_unit: true }));
+    let yes = a.seq_raw(first, unit);
+    let head = a.if_raw(test, yes, no);
+    let last = call(&mut a, "g", &[]);
+    let value = a.seq_raw(head, last);
+    let root = call(&mut a, "h", &[value]);
+    assert_eq!(effect_text(a, root), "h((c() ? (f(), undefined) : undefined, g()));");
+}

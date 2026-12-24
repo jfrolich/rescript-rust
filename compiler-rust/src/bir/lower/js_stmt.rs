@@ -25,8 +25,7 @@
 //!
 //! As in [`Js`]. The rule functions are J-S1 ([`JsStmt::exp_rule`]), J-S3
 //! ([`JsStmt::if_`], and [`JsStmt::if_head`] for its rules 0 to 6 over two
-//! runs of the caller's stack) and J-M14 ([`JsStmt::effect`],
-//! [`JsStmt::effect_if_impure`]). No other statement rule of
+//! runs of the caller's stack) and J-M14 ([`JsStmt::effect`]). No other statement rule of
 //! BACKEND_LOWERING 6 is called by the lowering: J-S2 and J-S5 are done on
 //! its stack, and J-S4 has no call (a switch is built as given).
 //!
@@ -795,16 +794,12 @@ pub trait JsStmt: Js {
     ) -> Option<IfHead<Self::S, R::Run>>
     where
         Self: Sized;
-    /// J-M14: the statements of a value used for its effect, given to
-    /// `sink` in order; a value without effect gives none and is released.
-    /// Its cost: that of the rule (one visit per comma operand, and the
-    /// nodes it releases); counted as one step and one per statement
+    /// J-M14: the statement of a value used for its effect, given to
+    /// `sink`; a value without effect gives none and is released. A comma is
+    /// one statement, which the seal splits. Its cost: O(1) and the nodes
+    /// released; counted as one step and one per statement
     /// given. No allocation in a warm unit.
     fn effect(&mut self, a: &mut Pools, value: Self::E, sink: impl FnMut(Self::S));
-    /// J-M14 for the test of an `if` whose branches are empty: nothing
-    /// for a pure test, which is released; otherwise its statement. One
-    /// step, and one per statement given.
-    fn effect_if_impure(&mut self, a: &mut Pools, value: Self::E, sink: impl FnMut(Self::S));
 }
 
 #[cfg(test)]

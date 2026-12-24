@@ -68,7 +68,6 @@ pub struct Bir {
     weight_path: Vec<(NodeId, u32)>,
     count_stack: Vec<(NodeId, i64)>,
     release_stack: Vec<(NodeId, u32)>,
-    effect_work: Vec<NodeId>,
     #[cfg(debug_assertions)]
     checked_children: Vec<u32>,
     #[cfg(debug_assertions)]
