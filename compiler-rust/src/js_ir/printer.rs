@@ -3900,7 +3900,8 @@ pub(crate) fn is_js_keyword_or_global(s: &str) -> bool {
     is_reserved_word(s)
         || matches!(
             s,
-            "await"
+            "let"
+                | "await"
                 | "static"
                 | "yield"
                 | "implements"
