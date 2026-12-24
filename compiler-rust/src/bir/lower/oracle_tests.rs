@@ -3211,10 +3211,12 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let nothing = a.if_raw(test, one, two);
     let unit = a.const_(crate::lambda::lam_constant::Constant::JsUndefined { is_unit: true });
     let nothing = a.seq_raw(nothing, unit);
-    let body = a.seq_raw(first, nothing);
+    let rest = a.seq_raw(first, nothing);
+    let effect = call(&mut a, "f", &[]);
+    let body = a.seq_raw(effect, rest);
     let test = call(&mut a, "g", &[]);
     let root = a.while_(test, body);
-    assert_eq!(effect_text(a, root), "while (g()) { };");
+    assert_eq!(effect_text(a, root), "while (g()) { f(); };");
 
     // Read for its value such a sequence is its unit, so a conditional of two
     // is a value as well (lam_compile.ml:1645-1662).

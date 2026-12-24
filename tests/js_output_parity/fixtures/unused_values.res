@@ -309,3 +309,30 @@ let ofAnotherModule = c => {
   })
   h(3)
 }
+
+// The block of a guard is opened after a value, so its last `throw` ends the
+// branch.
+exception First
+exception Second
+let guardInABranch = (p, q) => {
+  if p {
+    use(1)
+    if q {
+      throw(First)
+    } else {
+      use(2)
+      throw(Second)
+    }
+  } else {
+    use(3)
+  }
+  use(4)
+}
+
+// A pure value before an unused pure conditional at the end of a body.
+let pureAtTheEnd = (a, c) =>
+  while bool() {
+    use(1)
+    ignore(a + c)
+    ignore(a > c ? a : c)
+  }
