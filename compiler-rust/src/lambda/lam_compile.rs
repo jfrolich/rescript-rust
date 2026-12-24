@@ -50,7 +50,6 @@ use tracing::info_span;
 use super::js_exp_make::{
     int_expr, int_literal, js_expr_no_side_effects, js_seq, remove_pure_subexpression, to_int32,
 };
-use super::js_stmt_make::strict_single_return_expr;
 #[cfg(test)]
 use super::js_stmt_make::{block_finishes_output, block_terminates};
 use super::lam_coercion::{
@@ -2853,13 +2852,18 @@ impl LambdaCompiler {
                 bindings.append(body)
             }
             Node::If { cond, then_, else_ } => {
-                BlockOutput::make(self.compile_if_effect_block(a, cond, then_, else_))
+                let compiled = self.compile_if_effect_block(a, cond, then_, else_);
+                BlockOutput::make(self.compiled_to_effect_block(compiled))
             }
-            Node::Sequence(first, second) => {
-                // lam_compile.ml:1905-1910: both parts are compiled first.
-                let first = self.compile_effect_block_output(a, first);
-                let second = self.compile_effect_block_output(a, second);
-                first.append(second)
+            Node::Sequence(..) => {
+                // lam_compile.ml:1905-1910 joins the two values before
+                // `Js_output.output_as_block` asks whether they are pure.
+                let compiled = self.compile_effect_output(a, lam);
+                let finished = compiled.finished;
+                BlockOutput {
+                    block: self.compiled_to_effect_block(compiled),
+                    finished,
+                }
             }
             Node::StaticCatch {
                 body,
@@ -4530,14 +4534,33 @@ impl LambdaCompiler {
                     finished: body_compiled.finished,
                 }
             }
+            Node::LetRec { ids, values, body } => {
+                // lam_compile.ml:2057-2059.
+                let bindings = letrec_bindings(a, ids, values);
+                let bindings = self.compile_recursive_bindings_output(a, &bindings);
+                let body = self.compile_effect_output(a, body);
+                let first = Compiled {
+                    prelude: bindings.block,
+                    expr: JE::undefined(false, &mut self.j),
+                    finished: bindings.finished,
+                };
+                self.append_effect_output(first, body)
+            }
             Node::Apply { func, args, info } => self.compile_apply_call(a, func, args, info),
             Node::If { cond, then_, else_ } => {
-                let block = self.compile_if_effect_block(a, cond, then_, else_);
-                compiled_from_effect_block(&mut self.j, block)
+                self.compile_if_effect_block(a, cond, then_, else_)
             }
             Node::Sequence(first, second) => {
                 let first = self.compile_effect_output(a, first);
                 let second = self.compile_effect_output(a, second);
+                // js_output.ml:121-129: before a part without statements and
+                // value the output stays as it is, a pure value too.
+                if second.prelude.is_empty()
+                    && second.finished != OutputFinished::True
+                    && matches!(self.j.ek(second.expr), ExprKind::Undefined { .. })
+                {
+                    return first;
+                }
                 self.append_effect_output(first, second)
             }
             Node::TryWith { body, id, handler } => {
@@ -4606,7 +4629,31 @@ impl LambdaCompiler {
                 expr: JE::undefined(false, &mut self.j),
                 finished: OutputFinished::False,
             },
+            // `Js_output.output_of_expression` (js_output.ml:46-49): these
+            // have no value where only the effect counts, so a sequence does
+            // not keep them.
+            _ if self.has_no_effect_value(a, lam) => {
+                let compiled = self.compile_expr(a, lam);
+                Compiled {
+                    expr: JE::undefined(false, &mut self.j),
+                    ..compiled
+                }
+            }
             _ => self.compile_expr(a, lam),
+        }
+    }
+
+    /// Whether lam_compile.ml passes the value of `lam` to
+    /// `Js_output.output_of_expression`: a variable, a constant, a function, a
+    /// field of another module (`compile_external_field`) or a flat `make`.
+    fn has_no_effect_value(&mut self, a: &LamArena, lam: Lam) -> bool {
+        match a.node(lam) {
+            Node::Var(_) | Node::Const(_) | Node::Function { .. } => true,
+            Node::Prim { args, info } => {
+                self.module_field_apply_target(a, lam).is_some()
+                    || self.compile_flat_make_field(a, info, args).is_some()
+            }
+            _ => false,
         }
     }
 
@@ -4658,13 +4705,15 @@ impl LambdaCompiler {
         block
     }
 
+    /// lam_compile.ml `compile_ifthenelse` for `EffectCall Not_tail`: a value
+    /// only when both branches are expressions with effects, else statements.
     fn compile_if_effect_block(
         &mut self,
         a: &mut LamArena,
         cond: Lam,
         then_: Lam,
         else_: Lam,
-    ) -> Block {
+    ) -> Compiled {
         let cond_compiled = self.compile_expr(a, cond);
         let then_compiled = self.compile_expr(a, then_);
         let else_compiled = self.compile_expr(a, else_);
@@ -4685,12 +4734,15 @@ impl LambdaCompiler {
                 (None, None) => {
                     // OCaml's `S.if_ cond []` (lam_compile.ml `compile_ifthenelse`).
                     push_s_if_empty(&mut self.j, &mut block, cond_expr);
-                    return block;
+                    return compiled_from_effect_block(&mut self.j, block);
                 }
                 (Some(then_expr), Some(else_expr)) => {
                     let value = JE::cond(cond_expr, then_expr, else_expr, &mut self.j);
-                    push_effect_expression(&mut self.j, &mut block, value);
-                    return block;
+                    return Compiled {
+                        prelude: block,
+                        expr: value,
+                        finished: OutputFinished::False,
+                    };
                 }
                 (Some(then_expr), None) => {
                     block.push(JS::if_(
@@ -4699,7 +4751,7 @@ impl LambdaCompiler {
                         &[],
                         &mut self.j,
                     ));
-                    return block;
+                    return compiled_from_effect_block(&mut self.j, block);
                 }
                 (None, Some(else_expr)) => {
                     block.push(JS::if_(
@@ -4708,7 +4760,7 @@ impl LambdaCompiler {
                         &[],
                         &mut self.j,
                     ));
-                    return block;
+                    return compiled_from_effect_block(&mut self.j, block);
                 }
             }
         }
@@ -4726,7 +4778,7 @@ impl LambdaCompiler {
                 &[],
                 &mut self.j,
             ));
-            return block;
+            return compiled_from_effect_block(&mut self.j, block);
         }
 
         if else_prelude_empty && else_expr_pure {
@@ -4736,38 +4788,13 @@ impl LambdaCompiler {
                 &[],
                 &mut self.j,
             ));
-            return block;
+            return compiled_from_effect_block(&mut self.j, block);
         }
 
-        // OCaml S.if_ rule 5 (js_stmt_make.ml:247-248): when the else branch
-        // is *exactly* `[Return _]`, flip to `if (!cond) { return; }` and
-        // emit the then branch as sibling statements.
         let then_block = JS::unnest_block(self.compile_effect_block(a, then_), &self.j);
         let else_block = JS::unnest_block(self.compile_effect_block(a, else_), &self.j);
-        if matches!(
-            else_block.as_slice(),
-            [stmt] if matches!(self.j.sk(*stmt), StmtKind::Return(_))
-        ) {
-            block.push(JS::if_(
-                JE::not(cond_expr, &mut self.j),
-                &else_block,
-                &[],
-                &mut self.j,
-            ));
-            block.extend(then_block);
-            return block;
-        }
-        // OCaml S.if_ rule 7 (js_stmt_make.ml:249-250): when the then branch
-        // ends with return/throw/continue/break, keep `if (cond) { then }`
-        // and append the else branch as sibling statements.
-        if !then_block.is_empty() && JS::block_last_is_terminal(&self.j, &then_block) {
-            block.push(JS::if_(cond_expr, &then_block, &[], &mut self.j));
-            block.extend(else_block);
-            return block;
-        }
-
         block.push(JS::if_(cond_expr, &then_block, &else_block, &mut self.j));
-        block
+        compiled_from_effect_block(&mut self.j, block)
     }
 
     fn compile_if_assignment_block(
@@ -5119,7 +5146,7 @@ impl LambdaCompiler {
         // produced by `compile_if_return_block` for inner `Lifthenelse`
         // branches whose tails fold via `E.econd`'s Seq+Undefined rule.
         let mut block = cond_compiled.prelude;
-        block.extend(self.compile_test_return_block_with_fallback(
+        block.extend(self.compile_test_return_block(
             cond_compiled.expr,
             then_block_raw,
             else_block_raw,
@@ -5127,94 +5154,16 @@ impl LambdaCompiler {
         BlockOutput::make(block)
     }
 
+    /// `[S.if_ cond then_block ~else_:else_block]` (lam_compile.ml
+    /// `compile_ifthenelse`). The one statement hides a trailing return of
+    /// its branches from an outer `S.if_`.
     pub(crate) fn compile_test_return_block(
         &mut self,
         cond: Expr,
         then_block: Block,
         else_block: Block,
     ) -> Block {
-        self.compile_test_return_block_with_fallback(cond, then_block, else_block)
-    }
-
-    /// Separate the raw blocks used for rule-4 folding
-    /// (js_stmt_make.ml:244-246 — both branches single-return) from the
-    /// pre-normalized blocks used as the `Statement::if_` fallback when
-    /// rule 4 can't fire. OCaml runs `js_pass_flatten` AFTER `S.if_`, so
-    /// the raw `[Return(Seq(...))]` shape survives until rule 4's chance
-    /// to collapse has passed.
-    fn compile_test_return_block_with_fallback(
-        &mut self,
-        cond: Expr,
-        then_fallback: Block,
-        else_fallback: Block,
-    ) -> Block {
-        // OCaml's `S.if_` rule 4 (js_stmt_make.ml:244-246) folds to
-        // `return_stmt (E.econd e ret_ifso ret_ifnot)` ONLY when both
-        // branches are `[Return _]` — a strictly-single-Return statement each.
-        // Multi-statement effect-plus-Return shapes like
-        // `[Exp e1, ..., Exp eN, Return X]` do NOT match rule 4; they take
-        // rule 249-250 (`block_last_is_return_throw_or_continue ifso` → flip
-        // to sequence) via the `Statement::if_` fallback, which wraps the
-        // flipped sequence in `S.block` (js_stmt_make.ml:37-42) → a single
-        // `Block` statement that hides the trailing Return from the OUTER
-        // `S.if_`'s rule-249 check. Without this gate, `take_return_tail_expr`
-        // would fold any effect-prefix via `Seq` → `Return(Cond(Seq,Seq))` →
-        // after `js_pass_flatten`, a top-level `Return` that the outer
-        // `Statement::if_` happily flips, collapsing OCaml's outer if/else.
-        // (js_json_test's JSONNull switch callback: OCaml preserves the outer
-        // `if (typeof ty !== "object") { ... } else { ... }` because the inner
-        // flip produces a Block-wrapped 3-statement sequence; Rust's aggressive
-        // fold lost that shape.)
-        // The fold inspects the same raw blocks that are used as the
-        // fallback; move the single return expressions out instead of
-        // cloning both branches.
-        if strict_single_return_expr(&self.j, &then_fallback).is_some()
-            && strict_single_return_expr(&self.j, &else_fallback).is_some()
-        {
-            let take_return = |block: Block| match block.first().map(|stmt| self.j.sk(*stmt)) {
-                Some(StmtKind::Return(expr)) => expr,
-                _ => unreachable!("strict single return block"),
-            };
-            let then_expr = take_return(then_fallback);
-            let else_expr = take_return(else_fallback);
-            // Go through `S.if_` instead of calling `E.econd` directly:
-            // OCaml applies the `Js_not` branch swap before the
-            // single-Return fold (compiler/core/js_stmt_make.ml:237-246).
-            return vec![JS::if_(
-                cond,
-                &[JS::return_(then_expr, &mut self.j)],
-                &[JS::return_(else_expr, &mut self.j)],
-                &mut self.j,
-            )];
-        }
-        // OCaml S.if_ rule 5 (js_stmt_make.ml:247-248): when the
-        // else branch is *exactly* `[Return _]`, flip to
-        // `if (!cond) { return _; }` and emit the then branch as
-        // sibling statements. This matches the `if (cond) { return; }
-        // body;` early-return shape OCaml produces for function
-        // bodies like `if cond then body else ()` in return context.
-        if matches!(
-            else_fallback.as_slice(),
-            [stmt] if matches!(self.j.sk(*stmt), StmtKind::Return(_))
-        ) {
-            let mut out = vec![JS::if_(
-                JE::not(cond, &mut self.j),
-                &else_fallback,
-                &[],
-                &mut self.j,
-            )];
-            out.extend(then_fallback);
-            // OCaml wraps the rule-5 result with `block
-            // ({If ...} :: ifso)` (compiler/core/js_stmt_make.ml:
-            // 247-248, with `block` at lines 37-42). That block
-            // boundary is observable by an outer `S.if_`: it hides the
-            // trailing return until `js_pass_flatten` runs later.
-            return vec![JS::block(&out, &mut self.j)];
-        }
-        // Use the normalized fallback blocks when we can't collapse
-        // to `Return(Cond)`, matching the previous behavior for
-        // non-both-single-return cases.
-        vec![JS::if_(cond, &then_fallback, &else_fallback, &mut self.j)]
+        vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
     pub(crate) fn compile_switch_value_block(
@@ -7162,37 +7111,22 @@ fn required_module_side_effect_reason(
     })
 }
 
-pub(crate) fn compiled_from_effect_block(j: &mut JsArena, block: Block) -> Compiled {
-    if let [stmt] = block.as_slice() {
-        let stmt = *stmt;
-        let comment = j.stmt_comment(stmt).map(str::to_string);
-        return match j.sk(stmt) {
-            StmtKind::Exp(expr) => {
-                let expr = if j.expr_comment(expr).is_none() && comment.is_some() {
-                    j.with_expr_comment(expr, comment.as_deref())
-                } else {
-                    expr
-                };
-                Compiled {
-                    prelude: vec![],
-                    expr,
-                    finished: OutputFinished::False,
-                }
-            }
-            StmtKind::Block(inner) if comment.is_none() => {
+/// The output of statements run for their effect: no value, also when the only
+/// statement is an expression (`Js_output.make block`).
+fn compiled_from_effect_block(j: &mut JsArena, block: Block) -> Compiled {
+    let prelude = match block.as_slice() {
+        [stmt] => match j.sk(*stmt) {
+            StmtKind::Block(inner) if j.stmt_comment(*stmt).is_none() => {
                 let inner = j.block_vec(inner);
-                compiled_from_effect_block(j, inner)
+                return compiled_from_effect_block(j, inner);
             }
-            _ => Compiled {
-                prelude: vec![j.with_stmt_loc(stmt, None)],
-                expr: JE::undefined(false, j),
-                finished: OutputFinished::False,
-            },
-        };
-    }
-
+            StmtKind::Exp(_) => block,
+            _ => vec![j.with_stmt_loc(*stmt, None)],
+        },
+        _ => block,
+    };
     Compiled {
-        prelude: block,
+        prelude,
         expr: JE::undefined(false, j),
         finished: OutputFinished::False,
     }

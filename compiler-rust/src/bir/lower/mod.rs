@@ -759,6 +759,25 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Free(self.free.push(Free::Leaf(value)))
         }
     }
+    /// `Js_output.output_of_expression` (js_output.ml:43-52) for a variable,
+    /// constant, function or field of another module: where only the effect
+    /// counts it has no value, so a sequence does not keep it. A conditional
+    /// compiles its branches for their values first (`NeedValue`,
+    /// `compile_ifthenelse`), so a value stays while `cx.probing`. O(1), plus
+    /// one step per node released.
+    fn plain_value(&mut self, cx: Cx, value: B::E) -> B::E {
+        if matches!(cx.cont, Cont::Effect(Tail::No)) && !cx.probing {
+            self.js.release(&mut self.arena, value);
+            self.js.undefined(&mut self.arena, false)
+        } else {
+            value
+        }
+    }
+    /// [`Self::probe_leaf`] of [`Self::plain_value`]; their cost.
+    fn probe_plain(&mut self, cx: Cx, value: B::E) -> Probed<B> {
+        let value = self.plain_value(cx, value);
+        self.probe_leaf(cx, value)
+    }
     /// H13: A:28 delay_safe; K1: C:1529 compile_expr. The supported literal,
     /// variable, module and function expressions are strictly pure by construction.
     /// Delay safety reads child flags or the variable's final ASSIGNED/JS_GLOBAL facts.
@@ -1006,7 +1025,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             View::Global { module } => {
                 let mut value = self.js.qualified(&mut self.arena, module, None);
                 self.js.assume_strict(&mut self.arena, &mut value);
-                value
+                return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
             }
             View::Const { value } => self.constant(value),
             View::Apply { callee, info, .. } => {
@@ -1069,7 +1088,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(self.arena.primitive(primitive).primitive,
                     Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { name }) if name.as_str() == "make") {
                     if let Some(value) = self.flat_make_field(node) {
-                        return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                        return Ok(ProbePlan::Ready(self.probe_plain(cx, value)));
                     }
                 }
                 return Ok(ProbePlan::Children(expr::Resume::Prim(prim::Prim {
@@ -1159,7 +1178,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             | View::SDebugger
             | View::SRest { .. } => unreachable!("expected level-L source"),
         };
-        Ok(ProbePlan::Ready(self.probe_leaf(cx, value)))
+        Ok(ProbePlan::Ready(self.probe_plain(cx, value)))
     }
     /// K4/K2/K10: C:2411 compile_let_binding_output / C:4603 compile_effect_output / C:1997 with_function_scope.
     fn children(&self, cx: Cx, resume: &Self::Resume, into: &mut Vec<(Cx, NodeId)>) {

@@ -694,12 +694,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         // C: primitive_uses_default_compilation / with_source_loc. Preserve
         // a child's existing location when a normalizer returns that child.
-        let located = match primitive {
-            Primitive::Pdebugger => false,
-            Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
-                !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
-            _ => true,
-        };
+        let external_field = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
+        if external_field {
+            value = self.plain_value(cx, value);
+        }
+        let located = !external_field && !matches!(primitive, Primitive::Pdebugger);
         if located && !self.js.located(&self.arena, B::of(&value))
             && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);

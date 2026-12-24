@@ -104,6 +104,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 into.push((
                     Cx {
                         cont: Cont::Effect(Tail::No),
+                        probing: false,
                         ..cx
                     },
                     first,
@@ -256,8 +257,31 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
+                // js_output.ml:121-129: before a part without statements and
+                // value the output stays as it is, a pure value too.
+                if matches!(cx.cont, Cont::Effect(Tail::No))
+                    && !cx.probing
+                    && second.finished != Finished::True
+                    && !self.statements.has_statements(second.stmts)
+                    && second.value.as_ref().is_some_and(|value| {
+                        self.js.kind(&self.arena, B::of(value)) == crate::emit::row::Kind::Undefined
+                    })
+                {
+                    if let Some(value) = second.value.take() {
+                        self.js.release(&mut self.arena, value);
+                    }
+                    self.statements.trim(first.stmts);
+                    first.stmts = self.statements.since(Span { start: first.stmts.start, len: 0 });
+                    first.value = head;
+                    return Probed::Out(first);
+                }
                 if let Some(value) = head {
-                    if keeps_value && !self.statements.has_statements(second.stmts) {
+                    // js_output.ml:118-138: one comma value only when neither
+                    // part has statements.
+                    if keeps_value
+                        && !self.statements.has_statements(first.stmts)
+                        && !self.statements.has_statements(second.stmts)
+                    {
                         let second_value = second.value.expect("value continuation");
                         let value = if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
                             self.js.release(&mut self.arena, value);
@@ -300,7 +324,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 if let Some(loc) = source_loc {
                     self.js.locate(&mut self.arena, &mut value, loc);
                 }
-                self.probe_leaf(cx, value)
+                self.probe_plain(cx, value)
             }
         }
     }

@@ -255,11 +255,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     return Probed::Free(self.free.push(Free::Cond { test, then_, else_ }));
                 }
                 if matches!(cx.cont, Cont::Effect(Tail::No)) {
-                    // C:7612 compiled_from_effect_block reads the whole block.
                     let then_ = self.free_value(cx, then_);
                     let else_ = self.free_value(cx, else_);
-                    self.free_effect(test, then_, else_);
-                    return self.effect_output(parts.start);
+                    let value = self.free_effect(test, then_, else_);
+                    return self.effect_output(parts.start, value);
                 }
                 let free = self.free.push(Free::Cond { test, then_, else_ });
                 let out = self.realize(cx, Probed::Free(free));
@@ -355,16 +354,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.statements.kill(run);
     }
 
-    /// `[return value]`: whether the run is one `return` with a value, read
-    /// in place. O(1) on a trimmed run.
-    fn single_return(&mut self, run: Span) -> bool {
-        let Some((_, statement)) = self.statements.only(run) else {
-            return false;
-        };
-        self.js.stmt_kind(&self.arena, statement) == row::Kind::Return
-            && self.js.value_of(&self.arena, statement).is_some()
-    }
-
     /// C:5187 take_single_result_assignment: `[target = value]`, the slot of
     /// the statement, read in place. O(1) on a trimmed run.
     pub(super) fn single_assignment(&mut self, run: Span, target: VarId) -> Option<u32> {
@@ -425,6 +414,23 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
+    /// The output `[S.if_ test yes ~else_:no]` after the statements of the
+    /// test: a kept tail and its guard are one block when statements precede
+    /// them, else they are the output. Cost: `if_in_place`'s, plus
+    /// `block_statement`'s or `unnest`'s.
+    fn if_output(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) {
+        self.if_in_place(parts.head, test, yes, no);
+        let prelude = Span {
+            start: parts.start,
+            len: parts.head - parts.start,
+        };
+        if self.statements.first(prelude).is_some() {
+            self.block_statement(parts.head);
+        } else {
+            self.unnest(parts.start);
+        }
+    }
+
     /// B:1225 block over the statements from `head`: more than one becomes
     /// one explicit block. One step per statement wrapped, each wrapped once.
     fn block_statement(&mut self, head: u32) {
@@ -461,18 +467,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C:7612 compiled_from_effect_block over the output from `start`: a
-    /// lone expression statement becomes the value. O(1), plus `unnest`.
-    fn effect_output(&mut self, start: u32) -> Probed<B> {
-        let value = match self.unnest(start) {
-            Some(slot) if self.js.stmt_kind(&self.arena, self.statements.at(slot)) == row::Kind::Exp => {
-                let statement = self.statements.take(slot);
-                let value = self.js.take_value(&mut self.arena, statement);
-                self.statements.trim(Self::from(start));
-                value
-            }
-            _ => self.js.undefined(&mut self.arena, false),
-        };
+    /// C: compiled_from_effect_block over the output from `start`, which has
+    /// the value `value` or none (`Js_output.make`). O(1), plus `unnest`.
+    fn effect_output(&mut self, start: u32, value: Option<B::E>) -> Probed<B> {
+        self.unnest(start);
+        let value = value.unwrap_or_else(|| self.js.undefined(&mut self.arena, false));
         Probed::Out(self.output(start, Some(value), Finished::False))
     }
 
@@ -598,29 +597,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // Step 3: a free else branch without effects.
             (Some(yes), None) => self.if_statement(test, yes, EMPTY),
             (Some(yes), Some(no)) => {
-                // js_stmt_make.ml:186 block_last_is_return_throw_or_continue,
-                // on the literal last statement.
-                let terminal = self.statements.last(yes).is_some_and(|last| {
-                    matches!(
-                        self.js.stmt_kind(&self.arena, last),
-                        row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue
-                    )
-                });
-                if self.single_return(no) {
-                    // Step 4, first form: the then branch follows in place.
-                    let test = self.js.not(&mut self.arena, test);
-                    self.if_statement(test, no, EMPTY)
-                } else if terminal {
-                    // Step 4, second form: the else branch follows in place.
-                    self.if_statement(test, yes, EMPTY)
-                } else {
-                    self.if_statement(test, yes, no)
-                }
+                self.if_output(parts, test, yes, no);
+                return self.effect_output(parts.start, None);
             }
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
         self.place(parts.head, statement);
-        self.effect_output(parts.start)
+        self.effect_output(parts.start, None)
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
@@ -644,17 +627,19 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// R4 step 1 on the values of two free branches: pushes the statements.
+    /// R4 step 1 on the values of two free branches: the conditional when both
+    /// have effects, else pushes the statements (lam_compile.ml
+    /// `compile_ifthenelse`, `EffectCall Not_tail`).
     /// O(1), plus J-M0 over the comma spine of each value.
-    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) {
+    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
         let (test, value) = match (yes, no) {
-            (None, None) => return self.push_s_if_empty(test),
-            (Some(yes), Some(no)) => {
-                let value = self.js.cond(&mut self.arena, test, yes, no);
-                return self.drop_pure_effect(value);
+            (None, None) => {
+                self.push_s_if_empty(test);
+                return None;
             }
+            (Some(yes), Some(no)) => return Some(self.js.cond(&mut self.arena, test, yes, no)),
             (Some(value), None) => (test, value),
             (None, Some(value)) => (self.js.not(&mut self.arena, test), value),
         };
@@ -670,6 +655,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(id) = empty {
             self.statements.note_empty_block(slot, id);
         }
+        None
     }
 
     /// R5 steps 1 and 3, C:5267 compile_if_return_output, then the
@@ -702,25 +688,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.statements.fill(parts.head, statement);
             return Probed::Out(self.output(parts.start, None, Finished::True));
         }
-        // Step 3, C:5368 compile_test_return_block_with_fallback.
-        if !self.single_return(yes) && self.single_return(no) {
-            // One block of `if (!c) E` and `T`; `T` stays in place.
-            let test = self.js.not(&mut self.arena, test);
-            let statement = self.if_statement(test, no, EMPTY);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-        }
-        let prelude = Span {
-            start: parts.start,
-            len: parts.head - parts.start,
-        };
-        if self.statements.first(prelude).is_some() {
-            // The block is one of several statements and stays a block.
-            self.block_statement(parts.head);
-        } else {
-            self.unnest(parts.start);
-        }
+        // Step 3, C: compile_test_return_block.
+        self.if_output(parts, test, yes, no);
         Probed::Out(self.output(parts.start, None, Finished::False))
     }
 
@@ -915,8 +884,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let start = self.statements.mark().start;
                 let yes = yes.value.expect("free value");
                 let no = no.value.expect("free value");
-                self.free_effect(test, yes, no);
-                let Probed::Out(out) = self.effect_output(start) else {
+                let value = self.free_effect(test, yes, no);
+                let Probed::Out(out) = self.effect_output(start, value) else {
                     unreachable!()
                 };
                 out

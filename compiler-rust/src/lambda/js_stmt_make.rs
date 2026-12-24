@@ -1,28 +1,13 @@
 //! Statement construction helpers for JS IR.
 //!
-//! Port of `js_stmt_make.ml` — block termination analysis, return
-//! expression extraction, and output-finishing predicates.
+//! Port of `js_stmt_make.ml` — block termination analysis
+//! and output-finishing predicates.
 
-use crate::js_ir::arena::{Expr, JsArena, Stmt, StmtKind};
+use crate::js_ir::arena::{JsArena, Stmt, StmtKind};
 
 #[cfg(test)]
 pub(crate) fn block_terminates(a: &JsArena, block: &[Stmt]) -> bool {
     block.last().is_some_and(|s| statement_terminates(a, *s))
-}
-
-/// Port of OCaml's `S.if_` rule 4 match condition (js_stmt_make.ml:244-246):
-/// both branches must be `[{statement_desc = Return _}]` — strictly a
-/// single-element list whose sole statement is a `Return`. No effect prefix
-/// allowed. Used by `compile_test_return_block_with_fallback` to mirror
-/// OCaml's rule-4 fold exactly.
-pub(crate) fn strict_single_return_expr(a: &JsArena, block: &[Stmt]) -> Option<Expr> {
-    let [stmt] = block else {
-        return None;
-    };
-    match a.sk(*stmt) {
-        StmtKind::Return(expr) => Some(expr),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

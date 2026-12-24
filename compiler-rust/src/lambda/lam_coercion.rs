@@ -336,14 +336,26 @@ pub(crate) fn same_reusable_export_value(a: &JsArena, left: Expr, right: Expr) -
     }
 }
 
+/// `Js_output.block_with_opt_expr` (js_output.ml:55-59) and the split of a
+/// sequence in `Js_pass_flatten` (js_pass_flatten.ml:42-46): a pure value goes;
+/// of a value with effects every comma operand stays, a pure one too. One step
+/// per comma operand.
 pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: Expr) {
+    if !js_expr_no_side_effects(j, expr) {
+        push_comma_operands(j, block, expr);
+    }
+}
+
+/// Each comma operand of `expr` as a statement, without the numbers and
+/// `undefined` that `Js_exp_make.seq` and `Js_stmt_make.exp` drop.
+fn push_comma_operands(j: &mut JsArena, block: &mut Block, expr: Expr) {
     let expr = effect_value_without_unit(j, expr);
     match j.ek(expr) {
         ExprKind::Seq(left, right) => {
-            push_effect_expression(j, block, left);
-            push_effect_expression(j, block, right);
+            push_comma_operands(j, block, left);
+            push_comma_operands(j, block, right);
         }
-        _ if js_expr_no_side_effects(j, expr) => {}
+        ExprKind::Number(_) | ExprKind::Undefined { .. } => {}
         _ => block.push(S::exp(expr, j)),
     }
 }
@@ -353,9 +365,8 @@ pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: E
 /// are silently dropped (along with the Number/Undefined side of a top-level
 /// `Seq`). Use this wherever OCaml would construct `S.exp e` — e.g. the
 /// empty-branches reduction inside `S.if_` (js_stmt_make.ml:242), and the
-/// all-empty switch collapses. `push_effect_expression` is more aggressive and
-/// strips every side-effect-free expression, which matches OCaml's
-/// `output_of_expression` (js_output.ml:42-52) but not `S.exp`.
+/// all-empty switch collapses. `push_effect_expression` drops a value without
+/// side effects first, like `Js_output.block_with_opt_expr`.
 pub(crate) fn push_s_if_empty(j: &mut JsArena, block: &mut Block, cond: Expr) {
     if matches!(j.ek(cond), ExprKind::Bool(_))
         || crate::js_ir::build::expression_has_no_side_effects(j, cond)

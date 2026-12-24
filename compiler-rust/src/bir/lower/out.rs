@@ -311,13 +311,6 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// The statement of a slot that holds one, read in place: a statement
-    /// slot or a hold of exactly one, the slots `only` and
-    /// `first_single_slot` give. O(1). Panics on any other slot.
-    pub(super) fn at(&self, slot: u32) -> &B::S {
-        assert!(self.slot_len(slot as usize) == 1, "slot {slot} holds no single statement");
-        self.slot_ref(slot as usize, 0)
-    }
     /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
@@ -914,7 +907,7 @@ mod tests {
         let run = stack.since(mark);
         assert_eq!(stack.only(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
         assert_eq!(stack.first_single_slot(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
-        assert_eq!(stack.at(slot).row(), NodeId(7));
+        assert_eq!(stack.head(slot).row(), NodeId(7));
         assert_eq!(stack.take(slot).row(), NodeId(7));
         assert!(!stack.has_statements(run));
         assert_eq!(stack.only(run).map(|(at, _)| at), None);

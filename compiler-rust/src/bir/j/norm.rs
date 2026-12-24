@@ -1536,8 +1536,9 @@ pub fn jm13_int32_mod(b: &mut Bir, check_zero: bool, left: NodeId, right: NodeId
     je4_bin(b, BinOp::Mod, left, right)
 }
 
-/// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
-/// strictly pure values, and preserve assignment locations carried by unit pairs.
+/// J-M14, O:339 push_effect_expression. Drop a strictly pure value; split
+/// another at its commas left-to-right, keep its pure operands except numbers
+/// and `undefined`, and preserve assignment locations carried by unit pairs.
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
@@ -1545,6 +1546,9 @@ pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut 
 /// J-M14 with each statement given to `sink` as it is made, in order. One step per comma
 /// operand of `value`; the spine is held in the arena's `effect_work`.
 pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
+    if super::facts::strictly_pure(b, value) {
+        return discard_pure_effect(b, value);
+    }
     let mut work = std::mem::take(&mut b.effect_work);
     work.push(value);
     while let Some(value) = work.pop() {
@@ -1571,8 +1575,8 @@ pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(
             p::retain(b, &[value], &[first, second]);
             work.push(second);
             work.push(first);
-        } else if super::facts::strictly_pure(b, value) {
-            discard_pure_effect(b, value);
+        } else if trivial(b, value) {
+            b.release(value);
         } else {
             sink(js1_exp(b, value));
         }
