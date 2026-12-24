@@ -10,7 +10,22 @@ pub(super) struct Piece<'a> {
     pub text: &'a str,
     pub before: &'static str,
     pub after: &'static str,
-    pub remove_semicolon: bool,
+    pub eats: Eats,
+}
+
+/// What goes with the hole of a piece. One byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Eats {
+    Nothing,
+    /// The `;` after it: the piece is a whole statement.
+    Semicolon,
+    /// The `, ` after it: it is the first part of a sequence. Written by the
+    /// seal, as the next, which the build does not have until T6f.
+    #[cfg(test)]
+    CommaAfter,
+    /// The `, ` before it: it is the last part of a sequence.
+    #[cfg(test)]
+    CommaBefore,
 }
 
 /// Optional oracle evidence, copied directly from the raw IR payload, not from
@@ -84,13 +99,22 @@ pub(super) fn fill<'p>(
             return Err(collision);
         }
         seen[id] = true;
-        if piece.remove_semicolon {
-            if code.as_bytes().get(end) != Some(&b';') {
-                return Err(collision);
+        let before = match piece.eats {
+            Eats::Nothing => start,
+            Eats::Semicolon if code[end..].starts_with(';') => {
+                end += 1;
+                start
             }
-            end += 1;
-        }
-        output.push_str(&code[cursor..start]);
+            #[cfg(test)]
+            Eats::CommaAfter if code[end..].starts_with(", ") => {
+                end += 2;
+                start
+            }
+            #[cfg(test)]
+            Eats::CommaBefore if code[cursor..start].ends_with(", ") => start - 2,
+            _ => return Err(collision),
+        };
+        output.push_str(&code[cursor..before]);
         let replacement_start = output.len();
         output.push_str(piece.before);
         let text_start = output.len();
@@ -102,7 +126,7 @@ pub(super) fn fill<'p>(
                 text: piece.text.into(),
                 text_range: text_start..text_end,
                 replacement_range: replacement_start..output.len(),
-                placeholder: code[start..end].into(),
+                placeholder: code[before..end].into(),
             });
         }
         cursor = end;
@@ -121,7 +145,7 @@ mod tests {
             text: "/* __rescript_raw$0$ */ x(  1 )",
             before: "(",
             after: ")",
-            remove_semicolon: false,
+            eats: Eats::Nothing,
         }];
         let mut output = String::new();
         let mut audit = Vec::new();
@@ -144,7 +168,7 @@ mod tests {
             text: "x",
             before: "",
             after: "",
-            remove_semicolon: false,
+            eats: Eats::Nothing,
         }];
         for code in [
             "missing;",

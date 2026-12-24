@@ -1527,7 +1527,6 @@ impl<'r> JsPrinter<'r> {
                 }
                 ExprKind::Fun(f) => return a.fun(f).is_method || whole && !under_some,
                 ExprKind::RawJsCode(info) => return whole && !under_some && !a.raw(info).is_stmt,
-                ExprKind::JsonLiteral(_) => return whole && !under_some,
                 ExprKind::Seq(first, _) if level == 0 => (first, 0),
                 ExprKind::Cond(test, ..) if level <= 1 => (test, 3),
                 ExprKind::Bin(op, left, _) => {
@@ -3164,12 +3163,18 @@ fn strip_some(a: &JsArena, mut expr: Expr) -> Expr {
 
 /// Whether a call of `callee` is a prefix operator: an external with the name
 /// of one. O(1).
-fn is_operator_name(a: &JsArena, callee: Expr) -> bool {
+pub(crate) fn is_operator_name(a: &JsArena, callee: Expr) -> bool {
     let ExprKind::Var(id) = a.ek(callee) else {
         return false;
     };
     let id = a.ident(id);
-    (id.stamp() == 0 || id.is_js()) && matches!(id.name(), "delete" | "void" | "typeof" | "await")
+    (id.stamp() == 0 || id.is_js()) && is_prefix_operator(id.name())
+}
+
+/// Whether a call of the global `name` is an operator in the text OCaml
+/// writes: `delete(x)`. O(1).
+pub(crate) fn is_prefix_operator(name: &str) -> bool {
+    matches!(name, "delete" | "void" | "typeof" | "await")
 }
 
 fn is_undefined_literal(a: &JsArena, expr: Expr) -> bool {

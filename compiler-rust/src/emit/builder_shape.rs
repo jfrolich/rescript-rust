@@ -819,25 +819,30 @@ impl<'a> Builder<'a> {
     /// The value of a `throw` that is dropped: an exception loses the field
     /// [`Builder::with_stack`] gave it. O(1), as that function.
     pub(super) fn without_stack(&mut self, mut value: J<'a>) -> J<'a> {
-        if value.row.kind != Kind::BlockLit {
-            return value;
-        }
-        let shape = self.shapes[value.row.payload as usize];
-        if !shape.exception || shape.trailing == 0 {
-            return value;
-        }
+        let Some(row) = self.unstacked(value.row) else { return value };
         let Expression::ObjectExpression(object) = &mut value.expr else {
             unreachable!("an exception is built as an object")
         };
         object.properties.pop();
-        value.row.payload = self.shapes.len() as u32;
-        self.shapes.push(Shape {
-            trailing: 0,
-            ..shape
-        });
-        self.rows[value.expr.node_id().index()] = value.row;
+        value.row = row;
+        self.rows[value.expr.node_id().index()] = row;
         value
     }
+
+    /// The row `row` of a block without the field [`Builder::with_stack`]
+    /// gave it; `None` when it has none. O(1).
+    pub(super) fn unstacked(&mut self, row: Row) -> Option<Row> {
+        if row.kind != Kind::BlockLit {
+            return None;
+        }
+        let shape = self.shapes[row.payload as usize];
+        if !shape.exception || shape.trailing == 0 {
+            return None;
+        }
+        self.shapes.push(Shape { trailing: 0, ..shape });
+        Some(Row { payload: self.shapes.len() as u32 - 1, ..row })
+    }
+
 
     /// The shape of a block literal by its row. O(1).
     pub fn shape(&self, row: Row) -> Shape {
@@ -1012,23 +1017,31 @@ impl<'a> Builder<'a> {
         labels: impl ExactSizeIterator<Item = &'s str>,
         info: u32,
     ) -> J<'a> {
+        let mut fields = ArenaVec::with_capacity_in(labels.len(), &self.ast);
+        for label in labels {
+            let (key, computed) = property_key(label, &self.ast);
+            let unused = BindingIdentifier::new(SPAN, "", &self.ast);
+            let unused = BindingPattern::BindingIdentifier(ArenaBox::new_in(unused, &self.ast));
+            fields.push(BindingProperty::new(SPAN, key, unused, false, computed, &self.ast));
+        }
+        self.rest_call(value, fields, info)
+    }
+
+    /// [`Builder::record_rest`] of the fields of a pattern, each given a name
+    /// nobody reads. One step per field.
+    pub(super) fn rest_call(&mut self, value: J<'a>, mut fields: ArenaVec<'a, BindingProperty<'a>>, info: u32) -> J<'a> {
         use std::fmt::Write;
         let flags = of_operand(value.row, 0);
-        self.steps += labels.len() as u64;
+        self.steps += fields.len() as u64;
         let Self { ast, text, .. } = self;
         let binding = |name| {
             let binding = BindingIdentifier::new(SPAN, name, ast);
             BindingPattern::BindingIdentifier(ArenaBox::new_in(binding, ast))
         };
-        let mut fields = ArenaVec::with_capacity_in(labels.len(), ast);
-        for (index, label) in labels.enumerate() {
+        for (index, field) in fields.iter_mut().enumerate() {
             text.clear();
             write!(text, "__unused{index}").expect("writing a String cannot fail");
-            let unused = binding(ast.allocator().alloc_str(text));
-            let (key, computed) = property_key(label, ast);
-            fields.push(BindingProperty::new(
-                SPAN, key, unused, false, computed, ast,
-            ));
+            field.value = binding(ast.allocator().alloc_str(text));
         }
         let rest = BindingRestElement::new(SPAN, binding("__rest"), ast);
         let pattern = ObjectPattern::new(SPAN, fields, Some(ArenaBox::new_in(rest, ast)), ast);
