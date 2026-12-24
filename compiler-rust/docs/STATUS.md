@@ -32,7 +32,8 @@ How to read it.
   W4 whole or nearly, W5 in part). The old mechanisms J.2 lists as "gone" are
   still there in 10 of 13 rows.
 - **That decision was reversed after this audit.** CHECKER_REWRITE builds a
-  new checker beside today's (`src/tc`), and it checks 7 units of 1,028 to their end. Its
+  new checker beside today's (`src/tc`). It checks 7 of the 1,028 units of
+  the runtime library and `tests/tests` to their end; no build uses it. Its
   state by slice is in section 1.6.
 - **The backend's new structures exist beside the old ones and none is on the
   default path.** The new lowering handles 1,453 of 1,454 units of the three
