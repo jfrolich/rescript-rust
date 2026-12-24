@@ -664,7 +664,9 @@ impl JsStmt for Rows {
         while let Some(node) = work.pop() {
             nodes += 1;
             match a.view(node) {
-                View::JDot { object, property, .. } if let View::Var { var } = a.view(object) => {
+                View::JDot { object, property, .. }
+                    if a.node(node).aux() == 0 && let View::Var { var } = a.view(object) =>
+                {
                     let Some(field) = read(a, var, property) else { continue };
                     if let Some(parent) = a.parents[node.index()]
                         && let View::JBin { left, .. } = a.view(parent)

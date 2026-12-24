@@ -910,7 +910,8 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// dead, as check mode does before it compares (`before`); 8 makes a dead
 /// record rest the statement of its value, as pass 3 does where it maps one:
 /// it does not map the function literals among the arguments of a call it
-/// inlines.
+/// inlines; 9, after pass 4, spells every read of a field of such a rest
+/// `undeclared`.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -942,6 +943,34 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 }
                 let block = std::mem::take(&mut program.program.block);
                 program.program.block = crate::js_ir::walk::Mapper::block_items(&mut DeadRests, &mut program.program.arena, &block);
+                program
+            }
+            9 => {
+                #[derive(Default)]
+                struct FieldsOfDeadRests(ahash::AHashSet<Ident>);
+                impl crate::js_ir::walk::Mapper for FieldsOfDeadRests {
+                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
+                        use crate::js_ir::op::UsedStats::{DeadNonPure, DeadPure};
+                        if let StmtKind::Variable(v) = j.sk(statement)
+                            && matches!(j.var(v).ident_info.used_stats, DeadNonPure | DeadPure)
+                            && let Some(value) = j.var(v).value
+                            && let crate::js_ir::arena::ExprKind::RecordRest(fields, _) = j.ek(value)
+                        {
+                            self.0.extend(j.rest(fields).iter().filter_map(|field| field.ident));
+                        }
+                        crate::js_ir::walk::map_statement_children(self, j, statement)
+                    }
+                    fn expression(&mut self, j: &mut crate::js_ir::arena::JsArena, e: crate::js_ir::arena::Expr) -> crate::js_ir::arena::Expr {
+                        if let crate::js_ir::arena::ExprKind::Var(id) = j.ek(e)
+                            && self.0.contains(&j.ident(id))
+                        {
+                            return crate::js_ir::build::exp::var(Ident::create_persistent("undeclared"), j);
+                        }
+                        crate::js_ir::walk::map_expression_children(self, j, e)
+                    }
+                }
+                let block = std::mem::take(&mut program.program.block);
+                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut FieldsOfDeadRests::default(), &mut program.program.arena, &block);
                 program
             }
             _ => unreachable!("pass number"),

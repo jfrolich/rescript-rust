@@ -3602,7 +3602,7 @@ reason:
 | `effect` and `effect_if_impure` give their statements to a closure | J-M14 pushes to a vector. On rows the vector is the operand stack above its length on entry, cut back afterwards, so the rule gets a warm vector and `Rows` gets no second one |
 | `explicit_block` is added | `Bir::explicit_block_from_list` (`cond.rs`, `untagged.rs`) is a different statement: it keeps its braces |
 | `switch` is plain | No function of `bir/lower` calls J-S4 (`rg 'js4_normalize\|plain::statement' src/bir/lower` is empty); (c) said every statement constructor applies it |
-| `rest` and `for_range_existing` are not in the trait | No function of `bir/lower` builds an `SRest` or an `SForRangeExisting` outside the tests of `globals.rs`; the replay (T6r) reads them and adds what it needs |
+| `rest` and `for_range_existing` are not in the trait | No function of `bir/lower` built an `SRest` or an `SForRangeExisting` outside the tests of `globals.rs` then (T4d builds the first with `JsStmt::rest_pattern`); the replay (T6r) reads them and adds what it needs |
 | `row_at` is `kind_at`; `stmt_has` and a flag reader by position are not in the trait | Rows has no `Row` to return. A statement of `Bir` has no strict flag today (`export::has_toplevel_effect` reads a compound statement until its first effect), so `stmt_has` cannot be O(1) on rows without a new flag: it is T6q's, with `export.rs` |
 | `stmt_aux` is added | The declaration kind, the string bit of a switch and the explicit bit of a block are read by the lowering (`cond.rs`, `tail.rs`) and by the replay |
 | `if_head` is not in the trait | It works on runs of the lowering's stack (`norm::simplify_if_head` over `IfLists`), which `out.rs` owns until T6x: see "T6m to T6x: what each slice adds" |
@@ -7149,8 +7149,8 @@ appended again, on the builder a move each way).
   call. One thing this turn's build adds to its list: `Replay::want`
   is the place the second flag goes, and the visitor of `below` in
   `Replay::statement` gets the arm for `Below::Global`.
-- Item 4 of the corrections list (the record rest). `State:` owed to
-  T4d, unchanged.
+- Item 4 of the corrections list (the record rest). `State:` met by T4d on
+  rows; the builder's bodies are T6v's.
 - Item 5 (the builder: a second `take_body`, a released literal's
   slot, the copy of a literal, a substitution that enters one, a
   labelled `while` in `S::value`). `State:` owed to T6v, unchanged.
@@ -8168,7 +8168,11 @@ lookup. A later rest of the same source covers the entry and the end of its
 list gives it back, so a read belongs to the last rest before it whose list it
 stands in, as in the pass. A source that a rest above it turned into a variable
 (`{...s.a} without b` prints as `{...a} without b`) captures nothing: no read
-is of that variable.
+is of that variable. The declaration made of a returned rest captures nothing:
+the pass rewrites the `return` alone (js_pass_record_rest.ml:103-118), and
+statements can stand after one, where the splice decided the test of a guard.
+The walk offers that declaration again as final (`Mode::Off`), and that is what
+says so.
 
 **Why not the recorded sites.** A site says which function a reference was
 built in, not where it stands: whether a read lies after a rest in its list and
@@ -8180,20 +8184,23 @@ whatever the number of rests.
 
 **Cost.** One step per statement of the unit; per statement after a rest one
 per node of its own expressions, and one lookup per member read of a variable;
-two per field. 10,000 rests in one list, each with a tail and a read, are
+two per field; one read per function header. 10,000 rests in one list, each with a tail and a read, are
 linear (`ten_thousand_rests_of_one_list_do_not_read_its_tail_again`). The table
 is a hash map: a pair of a variable and a label has no index.
 
 **(b) Kinds.** Every kind of statement and expression, function literals
 included; the target of an assignment too, as OCaml's `Js_record_map`. Only a
 cast reaches that one: a record with a mutable field cannot have a rest
-pattern.
+pattern. The tag of a block is no field: OCaml has `Caml_block_tag` for it, which
+the pass does not match, and `replace_members` does not ask about a `JDot` with
+the tag bit.
 
 **(c) Names.** The variable of a field is made at its first read, the unused
 ones and those of a list where it ends, a returned `rest` where the `return`
 stands. The pass makes them in another order. An order shows where a function
 reserves a name for the first time, and a field is read after its pattern has
-named it, so none shows. A field's home is the function its rest stands in.
+named it, so none shows. The home of a field and of the declared variable is the
+function the rest stands in, written once, where its list ends.
 
 **(d) What the next slice reads.** The counts are kept by the arena: a replaced
 read is one use of `source` less and one of the field more, and a read replaced
@@ -8204,9 +8211,24 @@ declaration: OCaml has them share one `ident_info`
 (js_pass_flatten_and_mark_dead.ml:92-100), so a pattern whose rest is unused
 stays when a field is used.
 
+What T4e finds, counted on the final tree of every random unit by the review of
+#449: `Uses::remaining` is exact for the variable of every rest and of every
+field, and so are the binders and `ASSIGNED`. Three things are not as for
+another declaration:
+- A rest whose uses went with a function that was dropped can still have the
+  status `Used` with no use left, sometimes with uses of its fields. The status
+  is of the declaration as the lowering built it.
+- The variables of fields and that of a returned rest are made after
+  `Plan::decide`. They have no row in the plan of the splice and none among the
+  recorded decisions: T4e has to decide on them itself, from their counts.
+- `CAPTURED` can be set on a field that no function reads, when `source` is
+  captured elsewhere. It is never missing where one does.
+
 **(e) Forms**, each with a test in `rest_tests.rs`: a source that is no variable
 (every field unused); a returned rest (`let rest`, then `return rest`); two
-rests of one source in one list; a rest inside another's tail; a field read by a
+rests of one source in one list; a rest inside another's tail; statements after a
+returned rest; a source that is assigned (it captures as any other); the tag of
+the source; two equal labels (the first has the reads); a field read by a
 declaration and by an expression (both use the variable); the labels
 `__proto__`, `class`, `a-b`; a record rested and spread; a field named as a
 global (it shadows none: the external-shadow pass reads declared variables).
@@ -8237,8 +8259,10 @@ builder's bodies are T6v's.
 **The gate.** `before` is the legacy program after P1, P3 and P4 (names and
 numbers exact), `after` both sides through P5 and P6. The random units of
 `splice_tests.rs` hold rests, member reads and writes; they are compared
-exactly, in the one form above against the pass with a dead rest made a
-statement first (pass 8 of `legacy_passes`).
+exactly with the plain order of the passes. Only a unit that differs there is
+compared with a dead rest made a statement first (pass 8 of `legacy_passes`), and
+the backend in use has to read a variable of a field there that nothing declares
+(`as_in_use`; pass 9 finds the read by its identifier).
 
 #### T6c: the shaped literals
 

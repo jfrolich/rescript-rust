@@ -40,8 +40,13 @@ impl Gen<'_> {
             }
         }
     }
-    /// What a rest or a member read is of: mostly a variable in scope.
+    /// What a rest or a member read is of: mostly a variable in scope, one
+    /// that is assigned too.
     fn record(&mut self) -> Lam {
+        if !self.mutable.is_empty() && self.next(3) == 0 {
+            let at = self.next(self.mutable.len() as u64) as usize;
+            return self.a.var(self.mutable[at]);
+        }
         match self.values.len() as u64 {
             count if count != 0 && self.next(8) != 0 => {
                 // Two of all, so that a read often meets a rest of its source.
@@ -52,9 +57,14 @@ impl Gen<'_> {
         }
     }
     fn label(&mut self) -> &'static str {
-        ["a", "b", "class", "__proto__", "a-b", "location"][self.next(6) as usize]
+        ["a", "b", "class", "__proto__", "a-b", "location", "TAG"][self.next(7) as usize]
     }
+    /// A field, or now and then the tag, which is no field of any label.
     fn member(&mut self) -> Lam {
+        if self.next(8) == 0 {
+            let record = self.record();
+            return self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Pobjtag, &[record], LamLoc::NONE);
+        }
         let (record, label) = (self.record(), self.label());
         member(self.a, record, label)
     }
@@ -81,7 +91,32 @@ impl Gen<'_> {
             _ => self.atom(),
         }
     }
+    /// `{...record} without some labels`.
+    fn rest(&mut self) -> Lam {
+        let source = self.record();
+        let labels: Vec<_> = (0..self.next(4)).map(|_| self.label()).collect();
+        rest_of(self.a, source, &labels)
+    }
+    /// A call, now and then with a rest declared before it or of a record
+    /// that is spread: the body of a loop, an operand.
     fn effect(&mut self) -> Lam {
+        match self.next(12) {
+            0 if self.fuel > 0 => {
+                let rest = self.rest();
+                let id = self.id(&["rest", "a", "location"]);
+                self.values.push(id);
+                self.fuel -= 1;
+                let effect = self.effect();
+                self.values.pop();
+                return self.a.let_(LetKind::Strict, id, rest, effect);
+            }
+            1 => {
+                let source = self.record();
+                let copy = self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Pduprecord, &[source], LamLoc::NONE);
+                return ext_call(self.a, &[copy]);
+            }
+            _ => {}
+        }
         let count = self.next(3);
         let args: Vec<_> = (0..count).map(|_| self.argument()).collect();
         ext_call(self.a, &args)
@@ -147,7 +182,7 @@ impl Gen<'_> {
         let mut attr = FunctionAttribute::default();
         match self.next(24) {
             0 => attr.async_ = true,
-            1 => attr.directive = Some("use memo".to_string()),
+            1 => attr.directive = Some("\"use memo\"".to_string()),
             _ => {}
         }
         let mut function = self.a.function_(arity as i32, &params, body, attr, LamLoc::NONE);
@@ -171,13 +206,49 @@ impl Gen<'_> {
         let args: Vec<_> = (0..count).map(|_| self.argument()).collect();
         call(self.a, callee, &args)
     }
+    /// `let f = (p, k) => { if (p) { return {...r} without .. } <loop>; let
+    /// x = ext(); ext(x, x, r.label) }; f(<constant>, <value>)`: the splice
+    /// decides the test, and statements follow the returned rest in its
+    /// list.
+    fn decided_guard(&mut self) -> Lam {
+        let (f, p, k) = (self.id(&["f", "location"]), self.id(&["p"]), self.id(&["k", "location"]));
+        self.values.push(k);
+        let source = match self.values.first() {
+            Some(&first) => first,
+            None => k,
+        };
+        let labels = [self.label(), self.label()];
+        let record = self.a.var(source);
+        let rest = rest_of(self.a, record, &labels);
+        let i = self.id(&["i"]);
+        let (from, to, effect) = (self.a.var(k), self.a.var(k), self.effect());
+        let looped = self.a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, effect);
+        let x = self.id(&["x", "a"]);
+        let record = self.a.var(source);
+        let read = member(self.a, record, labels[0]);
+        let (one, two) = (self.a.var(x), self.a.var(x));
+        let used = ext_call(self.a, &[one, two, read]);
+        let init = ext_call(self.a, &[]);
+        let tail = self.a.let_(LetKind::Strict, x, init, used);
+        let tail = self.a.seq_raw(looped, tail);
+        self.values.pop();
+        let test = self.a.var(p);
+        let yes = self.next(3) > 0;
+        let body = if yes { self.a.if_raw(test, rest, tail) } else { self.a.if_raw(test, tail, rest) };
+        let function = lambda(self.a, &[p, k], body);
+        let decided = if self.next(6) == 0 { !yes } else { yes };
+        let decided = if decided { self.a.true_() } else { self.a.false_() };
+        let argument = self.atom();
+        let call = call_of(self.a, f, &[decided, argument]);
+        self.a.let_(LetKind::Strict, f, function, call)
+    }
     fn body(&mut self) -> Lam {
         self.fuel -= 1;
         if self.fuel <= 0 {
             return if self.next(2) == 0 { self.tail_call() } else { self.atom() };
         }
         let marks = (self.values.len(), self.mutable.len());
-        let body = match self.next(37) {
+        let body = match self.next(39) {
             0..=6 => {
                 let functions = self.functions.len();
                 let (value, arity) = self.function();
@@ -319,6 +390,7 @@ impl Gen<'_> {
                 let rest = self.body();
                 self.a.seq(write, rest)
             }
+            36 | 37 => self.decided_guard(),
             _ => self.tail_call(),
         };
         self.values.truncate(marks.0);
@@ -344,11 +416,30 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
 }
 
 /// Whether the tail-call pass changed a random unit, whether the record-rest
-/// pass did, and whether that pass captures a read for a rest that is dead.
+/// pass did, and whether the unit has the form of [`as_in_use`].
 struct Compared {
     spliced: bool,
     rested: bool,
     dead_rest: bool,
+}
+
+/// Whether `new` is the text of the backend in use, `legacy(order)`: false
+/// in the one form in which it is not (THREE_TREES 11.4, "T4d: the record
+/// rest", what differs). There a rest that is dead captures reads in the
+/// backend in use, so the unit reads a variable of a field that nothing
+/// declares (pass 9 finds the read, also where a later pass drops it or it is
+/// spelled as a variable around it); without that capture (pass 8 before pass
+/// 4) the text is `new`.
+fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> String) -> bool {
+    let in_use = legacy(order);
+    if new == in_use {
+        return true;
+    }
+    let mut captures_nothing = order.to_vec();
+    captures_nothing.insert(order.iter().position(|&pass| pass == 4).expect("the record-rest pass"), 8);
+    assert_eq!(new, legacy(&captures_nothing), "{what}");
+    assert!(legacy(&[1, 3, 4, 9]).contains("undeclared"), "{what}\n--- new\n{new}\n--- in use\n{in_use}");
+    false
 }
 
 /// What one random unit is compared on: the text of the backend in use
@@ -370,16 +461,15 @@ fn random_unit(seed: u64, copied: bool) -> Option<Compared> {
     if raw.lines().any(|line| line.trim().strip_suffix(';').is_some_and(value)) {
         return None;
     }
-    // 8: a rest that was dead before the pass captures no read here
-    // (THREE_TREES 11.4, "T4d: the record rest").
-    let before = legacy(&[1, 3, 8, 4, 7]);
-    assert_eq!(new(&[]), before, "seed {seed}, copied: {copied}");
-    assert_eq!(new(&[2, 5, 6]), legacy(&[1, 3, 8, 4, 5, 2, 6]), "seed {seed}, copied: {copied}");
+    let what = format!("seed {seed}, copied: {copied}");
+    let before = new(&[]);
+    let as_before = as_in_use(&what, &before, &[1, 3, 4, 7], legacy);
+    let as_after = as_in_use(&what, &new(&[2, 5, 6]), &[1, 3, 4, 5, 2, 6], legacy);
     if !copied {
         let (unit, root) = unit_of_function(a, root);
         names_agree(unit, root, None, false);
     }
-    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: before != legacy(&[1, 3, 4, 7]) })
+    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: !(as_before && as_after) })
 }
 
 /// `f; f;` for the function `build` gives, one literal the backend in use
@@ -434,7 +524,9 @@ fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &a
 fn random_units_print_as_the_backend_in_use_prints_them() {
     let (mut changed, mut rested, mut dead) = (0, 0, 0);
     let seeds = std::env::var("SPLICE_SEEDS").ok().and_then(|seeds| seeds.parse().ok()).unwrap_or(2_000u64);
-    for seed in 0..seeds {
+    // A second range: `SPLICE_FROM`.
+    let from = std::env::var("SPLICE_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0u64);
+    for seed in from..from + seeds {
         if let Some(unit) = random_unit(seed, false) {
             changed += usize::from(unit.spliced);
             rested += usize::from(unit.rested);

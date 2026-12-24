@@ -203,6 +203,160 @@ fn a_returned_rest_is_declared_first() {
 }
 
 #[test]
+fn a_returned_rest_captures_nothing_after_it() {
+    // `let f = p => { if (p) { return {...s} without a } <loop>; .. s.a }`
+    // called with `true`: the splice decides the test, and the statements
+    // after it stand behind the `return` in one list. The pass leaves them
+    // as they are (js_pass_record_rest.ml:103-118), but for what a rest
+    // before the `return` captures.
+    let build = |a: &mut LamArena, before: bool| {
+        let (s, t, f, p, x, i) = (id("s", 10), id("t", 11), id("f", 12), id("p", 18), id("x", 15), id("i", 16));
+        let source = a.var(s);
+        let value = rest_of(a, source, &["a"]);
+        let (from, to, used) = (a.var(t), a.var(t), ext_call(a, &[]));
+        let looped = a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, used);
+        let (one, two, field) = (a.var(x), a.var(x), read(a, s, "a"));
+        let used = ext_call(a, &[one, two, field]);
+        let init = ext_call(a, &[]);
+        let tail = a.let_(LetKind::Strict, x, init, used);
+        let tail = a.seq_raw(looped, tail);
+        let test = a.var(p);
+        let body = a.if_raw(test, value, tail);
+        let function = lambda(a, &[p], body);
+        let yes = a.true_();
+        let call = call_of(a, f, &[yes]);
+        let body = a.let_(LetKind::Strict, f, function, call);
+        if !before {
+            return lambda(a, &[s, t], body);
+        }
+        let rest = id("rest", 17);
+        let source = a.var(s);
+        let value = rest_of(a, source, &["a"]);
+        let body = keep(a, rest, body);
+        let body = a.let_(LetKind::Strict, rest, value, body);
+        lambda(a, &[s, t], body)
+    };
+    let printed = lines(|a| build(a, false));
+    assert_eq!(printed[..2], ["let {a: __unused0, ...rest} = s;", "return rest;"]);
+    assert!(printed.contains(&"return ext(x, x, s.a);".to_string()), "{printed:?}");
+    let printed = lines(|a| build(a, true));
+    assert_eq!(printed[..4], ["let {a, ...rest} = s;", "ext(rest);", "let {a: __unused0, ...rest$1} = s;", "return rest$1;"]);
+    assert!(printed.contains(&"return ext(x, x, a);".to_string()), "{printed:?}");
+}
+
+#[test]
+fn a_returned_rest_of_a_nested_function_is_free_in_none() {
+    // The reference to `rest` was recorded with no function open: in the
+    // function it stands in, it is free nowhere, and the name is free for
+    // the variable around it.
+    let mut a = LamArena::new();
+    let build = |a: &mut LamArena| {
+        let (s, rest) = (id("s", 10), id("rest", 12));
+        let source = a.var(s);
+        let inner = rest_of(a, source, &["a"]);
+        let inner = lambda(a, &[], inner);
+        let inner = lambda(a, &[], inner);
+        let (value, one) = (ext_call(a, &[]), a.var(rest));
+        let last = ext_call(a, &[one, inner, one]);
+        let body = a.let_(LetKind::Strict, rest, value, last);
+        lambda(a, &[s], body)
+    };
+    assert!(rule(build).0.contains("let {a: __unused0, ...rest} = s;"));
+    let unit = build(&mut a);
+    let lowered = super::splice_tests::lowered_from(&a, unit);
+    let arena = &lowered.program.arena;
+    let mut nodes = vec![lowered.program.root];
+    let mut returned = 0;
+    while let Some(node) = nodes.pop() {
+        let view = arena.view(node);
+        nodes.extend((0..view.child_count()).map(|at| view.child_at(at)));
+        if let View::SReturn { value } = view
+            && let View::Var { var } = arena.view(value)
+        {
+            // Two literals deep: the scope row of neither `run` nor the unit.
+            assert!(arena.site_row(value) > 2);
+            assert_eq!(arena.vars.name(var).as_str(), "rest");
+            returned += 1;
+        }
+    }
+    assert_eq!(returned, 1);
+    let run = build(&mut a);
+    let name = id("run", 900);
+    let end = export_of(&mut a, name);
+    let root = a.let_(LetKind::Strict, name, run, end);
+    names_agree(a, root, None, false);
+}
+
+#[test]
+fn a_tag_is_no_field() {
+    // `%obj_tag` of the source, whose tag the rest of an inline record
+    // leaves out, beside a field of that name.
+    let printed = lines(|a| {
+        let (s, rest) = (id("s", 10), id("rest", 12));
+        let source = a.var(s);
+        let value = rest_of(a, source, &["TAG", "x"]);
+        let again = a.var(s);
+        let (tag, field) = (prim(a, P::Pobjtag, &[again]), read(a, s, "x"));
+        let last = ext_call(a, &[tag, field]);
+        let body = keep(a, rest, last);
+        let body = a.let_(LetKind::Strict, rest, value, body);
+        lambda(a, &[s], body)
+    });
+    assert_eq!(printed, ["let {TAG: __unused0, x, ...rest} = s;", "ext(rest);", "return ext(s.TAG, x);"]);
+}
+
+#[test]
+fn an_assigned_source_captures_as_any_other() {
+    // The pass does not ask whether `m` is written between the two.
+    let printed = lines(|a| {
+        let (s, m, rest) = (id("s", 10), id("m", 11), id("rest", 12));
+        let source = a.var(m);
+        let value = rest_of(a, source, &["a"]);
+        let (other, last) = (a.var(s), use_a(a, m));
+        let write = a.assign(m, other);
+        let body = a.seq_raw(write, last);
+        let body = keep(a, rest, body);
+        let body = a.let_(LetKind::Strict, rest, value, body);
+        let first = ext_call(a, &[]);
+        let body = a.let_(LetKind::Variable, m, first, body);
+        lambda(a, &[s], body)
+    });
+    assert_eq!(printed, ["let m = ext();", "let {a, ...rest} = m;", "ext(rest);", "m = s;", "return ext(a);"]);
+}
+
+#[test]
+fn the_first_of_two_equal_labels_has_the_reads() {
+    // js_pass_record_rest.ml, `List.assoc_opt`.
+    let printed = lines(|a| {
+        let (s, rest) = (id("s", 10), id("rest", 12));
+        let source = a.var(s);
+        let value = rest_of(a, source, &["a", "b", "a"]);
+        let last = use_a(a, s);
+        let body = keep(a, rest, last);
+        let body = a.let_(LetKind::Strict, rest, value, body);
+        lambda(a, &[s], body)
+    });
+    assert_eq!(printed, ["let {a, b: __unused1, a: __unused2, ...rest} = s;", "ext(rest);", "return ext(a);"]);
+}
+
+#[test]
+fn a_field_is_numbered_by_its_place_in_its_own_rest() {
+    let printed = lines(|a| {
+        after_rest(a, |a, [_, t, rest]| {
+            let second = id("second", 20);
+            let source = a.var(t);
+            let value = rest_of(a, source, &["b", "a-b", "a"]);
+            let last = read(a, t, "a-b");
+            let last = ext_call(a, &[last]);
+            let body = keep(a, second, last);
+            let body = a.let_(LetKind::Strict, second, value, body);
+            keep(a, rest, body)
+        })
+    });
+    assert_eq!(printed[2..], ["let {b: __unused0$1, \"a-b\": __rest_field1, a: __unused2, ...second} = t;", "ext(second);", "return ext(__rest_field1);"]);
+}
+
+#[test]
 fn of_two_rests_of_one_source_the_last_before_the_read_has_it() {
     let printed = lines(|a| {
         after_rest(a, |a, [s, _, rest]| {
@@ -466,6 +620,21 @@ fn a_unit_without_a_rest_has_no_step_of_the_rule() {
     }) {
         assert_eq!(lowered.switch_stats.rested, Default::default());
     }
+}
+
+#[test]
+fn the_counters_are_those_of_the_unit_in_hand() {
+    // Of a storage that held a unit with a rest, in one without.
+    let mut a = LamArena::new();
+    let s = id("s", 10);
+    let body = use_a(&mut a, s);
+    let root = lambda(&mut a, &[s], body);
+    let input = bridge::import_lambda(&a, root).unwrap();
+    let source_root = input.root;
+    let mut state = State::new(input);
+    state.names.rest.done.rests = 1;
+    let probed = state.probe(Cx::value(), source_root).unwrap();
+    assert_eq!(state.complete(Cx::value(), probed).switch_stats.rested, Default::default());
 }
 
 #[test]

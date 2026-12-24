@@ -687,8 +687,10 @@ pub trait JsStmt: Js {
     fn substitute_parameters(&mut self, a: &mut Pools, s: &mut Self::S, substitution: &super::splice::Substitution<Self::E>);
     /// The statement's own expressions (as [`JsStmt::below`] defines them)
     /// with `object.label` replaced by a reference to the variable `read`
-    /// gives for it, wherever `object` is a variable and `read` gives one:
-    /// the target of an assignment too, whose variable is then
+    /// gives for it, wherever `object` is a variable and `read` gives one,
+    /// except where the member is a block's tag (`Js::dot` with `tag`), which
+    /// `read` is not asked about (OCaml has `Caml_block_tag` for it, and the
+    /// pass matches `Static_index`): the target of an assignment too, whose variable is then
     /// `VarFlags::ASSIGNED`. `read` is given each such member once. The
     /// reference has no location and no comment, and stands in the function
     /// the reference to `object` was recorded in. A function literal is not

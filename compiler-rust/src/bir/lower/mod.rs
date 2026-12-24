@@ -893,6 +893,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
             plan.decide(&self.arena);
             splice::substitute(&mut self.js, &mut self.arena, plan, (&mut *walk, &mut scratch.staged));
+            rest.done = rest::Rested::default();
             if self.has_rest {
                 let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
                 rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));

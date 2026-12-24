@@ -46,7 +46,7 @@ impl Rested {
     }
 }
 
-/// The removed field a read of `source.label` becomes. 12 bytes.
+/// The removed field a read of `source.label` becomes. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capture {
     /// Its entry of `pools.rest_fields`, which holds its variable once a
@@ -54,12 +54,13 @@ struct Capture {
     field: u32,
     /// Its place among the fields of its rest.
     index: u32,
-    /// The scope row its rest stands in.
-    row: u32,
 }
 
-/// A read as it is looked up. The pass compares identifiers; a local, and
-/// a global (`State::global_value`), has one variable in the lowering.
+/// A read as it is looked up. The pass compares identifiers. A local has
+/// one variable in the lowering, and so has a global a source can name
+/// (`State::global_value`); the `Array` of an `Array.isArray` the lowering
+/// writes itself (`State::untagged_instance`) is another variable each
+/// time, and no pattern of a source has that global as its record.
 type Read = (VarId, StrId);
 
 /// A rest of an open list. 8 bytes.
@@ -82,7 +83,8 @@ struct List {
     covered: u32,
 }
 
-/// The tables of the rule, reused between units.
+/// The tables of the rule. One unit has them for itself; the tests give
+/// them to a second one.
 #[derive(Default)]
 pub(crate) struct Storage {
     /// The fields the walk is after, by the read they answer. A hash map: a
@@ -94,6 +96,7 @@ pub(crate) struct Storage {
     lists: Vec<List>,
     rests: Vec<Rest>,
     spelling: String,
+    /// The unit in hand: `State::finish` resets it, with a rest or without.
     pub(crate) done: Rested,
 }
 
@@ -126,11 +129,11 @@ impl Fresh<'_> {
 /// statements in them, and the replay finds them there.
 ///
 /// Cost, whatever the number of rests and the length of what follows them:
-/// `walk::run` over the unit; per statement after a rest one step per node
-/// of its own expressions ([`JsStmt::replace_members`]) and one lookup per
-/// member read of a variable; two steps per field of a rest. Nothing is
-/// allocated once the storage has held a unit of this size, but for the
-/// variables.
+/// one read per function header of the unit; `walk::run` over the unit; per
+/// statement after a rest one step per node of its own expressions
+/// ([`JsStmt::replace_members`]) and one lookup per member read of a
+/// variable; two steps per field of a rest. Nothing is allocated once the
+/// storage has held a unit of this size, but for the variables.
 pub(crate) fn materialize<B: JsStmt>(
     js: &mut B,
     a: &mut Pools,
@@ -144,7 +147,6 @@ pub(crate) fn materialize<B: JsStmt>(
     storage.covered.clear();
     storage.lists.clear();
     storage.rests.clear();
-    storage.done = Rested::default();
     // A bound: the literal of a spliced function is among them and is never
     // found.
     let literals = a.func_owners.iter().flatten().count();
@@ -153,7 +155,7 @@ pub(crate) fn materialize<B: JsStmt>(
     }
     let list = js.body(a, root, 0);
     let mut rules = Materialize { plan, storage, fresh, literal: Some(ScopeId::PROGRAM.0) };
-    let (list, changed) = walk::run(js, a, &mut rules, list, Mode::Off, literals, (&mut *stacks.0, stacks.1));
+    let (list, changed) = walk::run(js, a, &mut rules, list, Mode::Seal, literals, (&mut *stacks.0, stacks.1));
     storage.done.rest_nodes += stacks.0.descended;
     debug_assert!(storage.captures.is_empty() && storage.lists.is_empty(), "a field captured after its list");
     if changed {
@@ -194,10 +196,13 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
 
     /// The reads of the statement's own expressions, then the fields it
     /// removes itself. A `return` of a rest is the declaration of a variable
-    /// `rest` and the `return` of that (js_pass_record_rest.ml, `Return`).
+    /// `rest` and the `return` of that. The pass leaves the statements after
+    /// it as they are (js_pass_record_rest.ml:103-118), so the declaration,
+    /// which is offered as final (`Mode::Off`), captures nothing: a branch
+    /// that the splice decided can stand before other statements.
     /// Cost: one step, those of [`JsStmt::replace_members`] when a field is
     /// captured, one per field of a rest.
-    fn step(&mut self, js: &mut B, a: &mut Pools, mut statement: B::S, _: Mode, pending: &mut Vec<Pending<B::S>>) -> Outcome<B::S> {
+    fn step(&mut self, js: &mut B, a: &mut Pools, mut statement: B::S, mode: Mode, pending: &mut Vec<Pending<B::S>>) -> Outcome<B::S> {
         self.storage.done.rest_statements += 1;
         // Statements leave the list around it, so nothing may read that list.
         js.own(a, &mut statement);
@@ -206,11 +211,10 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
         if rest.is_some() && js.stmt_kind(a, &statement) == Kind::Return {
             let var = self.fresh.variable(a, Name::new("rest"));
             let (declaration, returned) = js.declare_returned(a, statement, LetKind::Strict, var);
+            // Recorded with no function open.
             let id = js.id(a, js.value_of(a, &returned).expect("a returned value"));
             let site = a.site_of(id) as usize;
-            let scope = a.js_scope.as_mut().expect("lowering scope");
-            scope.names.set_home(var, ScopeId(row));
-            scope.sites[site].row = row;
+            a.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
             pending.push(Pending { statement: returned, mode: Mode::Off, group: false });
             pending.push(Pending { statement: declaration, mode: Mode::Off, group: false });
             return Outcome::Replaced;
@@ -226,9 +230,9 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
             done.rest_nodes += read as usize;
         }
         if let Some((info, source)) = rest {
-            self.capture(a, info, source, row);
+            self.capture(a, info, source.filter(|_| mode != Mode::Off));
         }
-        Outcome::Final { statement, literals: Mode::Off, bodies: Mode::Off, written: true }
+        Outcome::Final { statement, literals: Mode::Seal, bodies: Mode::Seal, written: true }
     }
 
     /// The rests of the list become patterns, a field nothing read with the
@@ -271,11 +275,11 @@ impl<B: JsStmt> Rules<B> for Materialize<'_, B> {
 }
 
 impl<B: JsStmt> Materialize<'_, B> {
-    /// The rest `info` of the statement in hand is a rest of its list. When
-    /// its source is a variable it captures that variable's reads from here
+    /// The rest `info` of the statement in hand is a rest of its list. With
+    /// a variable as `source` it captures that variable's reads from here
     /// to the end of the list; the first of two fields with one label has
     /// them (`List.assoc_opt`). Cost: one step and one lookup per field.
-    fn capture(&mut self, a: &Pools, info: JsId, source: Option<VarId>, row: u32) {
+    fn capture(&mut self, a: &Pools, info: JsId, source: Option<VarId>) {
         let storage = &mut *self.storage;
         let at = storage.lists.last().expect("an open list").len;
         let fields = fields_of(a, info);
@@ -285,7 +289,7 @@ impl<B: JsStmt> Materialize<'_, B> {
         // The last first, so the first of two is the one that stays.
         for (index, field) in fields.enumerate().rev() {
             let read = (source, a.pools.rest_fields[field].name);
-            let capture = Capture { field: self::index(field), index: self::index(index), row };
+            let capture = Capture { field: self::index(field), index: self::index(index) };
             storage.covered.push((read, storage.captures.insert(read, capture)));
         }
     }
@@ -333,7 +337,6 @@ fn variable(a: &mut Pools, fresh: &mut Fresh<'_>, spelling: &mut String, object:
             };
             let var = fresh.variable(a, name);
             a.pools.rest_fields[capture.field as usize].binding = Some(var);
-            a.js_scope.as_mut().expect("lowering scope").names.set_home(var, ScopeId(capture.row));
             var
         }
     };
@@ -359,7 +362,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Capture>(), 12);
+        assert_eq!(std::mem::size_of::<Capture>(), 8);
         assert_eq!(std::mem::size_of::<Rest>(), 8);
         assert_eq!(std::mem::size_of::<List>(), 16);
     }

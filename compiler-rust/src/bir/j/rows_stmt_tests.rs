@@ -2427,7 +2427,8 @@ mod rest {
     }
 
     /// `x.a = x.b + f(() => x.a)`: the target is replaced and its variable is
-    /// assigned, `x.b` is asked for and stays, the literal is not entered.
+    /// assigned, `x.b` is asked for and stays, the tag beside it is not asked
+    /// for, the literal is not entered.
     /// The new reference has the function of the old one.
     #[test]
     fn members_are_replaced_where_the_caller_says_so() {
@@ -2444,6 +2445,10 @@ mod rest {
         let list = r.list(&mut u.b, 1, std::iter::once(inner));
         let header = u.b.function_header(VarSpan::default(), Default::default(), LamLoc::NONE);
         let function = r.function(&mut u.b, header, list);
+        // The tag of a block is not asked for.
+        let object = r.var(&mut u.b, u.x);
+        let tag = r.dot(&mut u.b, object, a, FieldPos::NONE, true);
+        let kept = r.bin_plain(&mut u.b, BinOp::Plus, kept, tag);
         let sum = r.bin_plain(&mut u.b, BinOp::Plus, kept, function);
         let write = r.bin_plain(&mut u.b, BinOp::Eq, target, sum);
         let mut statement = r.exp(&mut u.b, write);
@@ -2454,15 +2459,16 @@ mod rest {
             (label == a).then_some(field)
         });
         assert_eq!(asked, [(u.x, a), (u.x, b)]);
-        // The assignment, its target, the sum, `x.b` and the literal; one
+        // The assignment, its target, the two sums, `x.b`, the tag and its
+        // object, and the literal; one
         // step more for the reference made.
-        assert_eq!((read, r.steps() - start), (5, 6));
+        assert_eq!((read, r.steps() - start), (8, 9));
         let write = r.value_of(&u.b, &statement).expect("a value");
         let target = r.operand(&u.b, write, 0);
         assert_eq!((r.var_of(&u.b, target), u.b.site_row(target)), (Some(field), 7));
         assert!(u.b.vars.flags(field).contains(VarFlags::ASSIGNED));
         let uses = &u.b.js_scope.as_ref().unwrap().uses;
-        assert_eq!([field, u.x].map(|var| uses[var.index()].remaining), [1, 2]);
+        assert_eq!([field, u.x].map(|var| uses[var.index()].remaining), [1, 3]);
     }
 
     /// `return x;` with a location: `let f = x;` without one and `return f;`
