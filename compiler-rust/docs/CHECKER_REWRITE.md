@@ -14334,6 +14334,19 @@ call. The numbers follow 10.17's.
 group `type t = int` 31, 3 more in one recursive group, a field of type `int` 15; an
 item or member of a unit that declines at its last 1.
 
+**How far it gets.** `scripts/tc_coverage.py`, one build of each corpus:
+
+| | runtime library | `tests/tests` |
+|---|---:|---:|
+| units checked to the end | 0 of 158 | 7 of 870 |
+| lines | 0 of 29,509 | 16 of 45,683 |
+| the most frequent first reasons | `RuntimeAnnotation` 49, `IntrinsicExternal` 23, `FfiExternal` 19 | `Expression` 317, `Open` 188, `Module` 115 |
+
+No unit of a real build says anything about speed before R5b. The instructions
+of `check_unit` a line are not measured: there is no optimized build of it yet
+with a counter around the call. The application corpus has no row until it is
+measured again.
+
 **Evidence.** Every file of the runtime library (Belt is in it) and of
 `tests/tests` gets the same verdict from both checkers. The generated groups of
 R5a-3 to R5a-7 go through `check_unit`, with the numbers they had. 12,000
