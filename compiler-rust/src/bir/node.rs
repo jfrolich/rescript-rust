@@ -435,6 +435,10 @@ impl Node {
     pub(super) fn explicit_block_list(list: ListId) -> Self {
         Self { aux: 1, ..Self::block_list(list) }
     }
+    /// Write the operation-specific payload. O(1).
+    pub(super) fn set_aux(&mut self, aux: u16) {
+        self.aux = aux;
+    }
     pub(super) fn set_flags(&mut self, flags: NodeFlags) {
         self.flags = flags;
     }
