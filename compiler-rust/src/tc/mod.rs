@@ -1,23 +1,45 @@
-//! New checker boundary. R0 deliberately cannot produce a checked unit.
+//! The new checker (CHECKER_REWRITE.md). [`unit::Worker::check_unit`] checks a
+//! unit or says why today's checker takes it.
 
 #[cfg(test)]
 pub(crate) mod steps;
-
-use std::convert::Infallible;
 
 /// Closed set of reasons a unit must take the old road, before any effects.
 /// One variant per feature a slice does not build (CHECKER_REWRITE.md 10.5,
 /// which gives the syntax that reaches each and the slice that takes it).
 /// The driver logs the variant's name as `Debug` prints it.
-// Only `NotBuilt` is made until the slices of R5a build their walks.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Declined {
-    NotBuilt,
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
+    /// A `let` or an expression that stands alone. (R5b)
     Expression,
+    /// `module M = ..`. (R5b, functors R6d)
+    Module,
+    /// `module rec`. (R6d)
+    RecursiveModule,
+    /// `module type`. (R6d)
+    ModuleType,
+    /// `open`. (R5b)
+    Open,
+    /// `include`. (R6d)
+    Include,
+    /// `exception`. (R6e)
+    Exception,
+    /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
+    ExtensionItem,
+    /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
+    /// a member, or on an annotation: they change or raise warnings. (R5b)
+    WarningAttribute,
+    /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
+    /// (R5a-9)
+    IntrinsicExternal,
+    /// `let x: t` of an interface. (R5a-9)
+    ValueDeclaration,
+    /// The unit has an interface it must be included in; every item of it is
+    /// built. (R6f)
+    Interface,
     GadtConstructor,
     PrivateRow,
     ExtensibleType,
@@ -55,29 +77,27 @@ pub(crate) enum Declined {
     /// A published alias has more components waiting than
     /// `names::Scopes::module_shape` keeps.
     ModulePath,
-    AliasType,
+    /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    TypeAttribute,
+    /// `x?: t`. (R6e)
+    OptionalField,
+    /// `@deprecated` on a type: each use of it warns. (R5b)
+    DeprecatedType,
+    /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
+    /// `@module` and `@scope` that go with them: they are checked. (R6e)
+    RuntimeAnnotation,
     FfiExternal,
     DerivedItem,
-    DictType,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
 /// feature that is not built, or it has an error. Either way the unit
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
 /// 10.2, decision 1); nothing is kept for the error.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     Declined(Declined),
     Error,
-}
-
-/// O(1), with no allocations, warnings, writes or publication.
-/// The uninhabited success type prevents a stub from pretending to check a unit.
-pub(crate) fn check_unit() -> Result<Infallible, Declined> {
-    Err(Declined::NotBuilt)
 }
 
 #[cfg(test)]
@@ -85,10 +105,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_built_cannot_publish() {
-        assert_eq!(check_unit(), Err(Declined::NotBuilt));
+    fn sizes() {
         assert_eq!(std::mem::size_of::<Declined>(), 1);
         assert_eq!(std::mem::size_of::<Stop>(), 1);
+    }
+
+    /// `REASONS` of `scripts/tc_coverage.py` are the variants of [`Declined`]
+    /// in their order, read from the two texts.
+    #[test]
+    fn the_ratchet_knows_every_reason() {
+        let between = |text: &'static str, from: &str, to: &str| {
+            let start = text.find(from).expect(from) + from.len();
+            &text[start..start + text[start..].find(to).expect(to)]
+        };
+        let script = include_str!("../../../scripts/tc_coverage.py");
+        let listed: Vec<&str> = between(script, "REASONS = [", "]")
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        let variants: Vec<&str> = between(include_str!("mod.rs"), "enum Declined {", "\n}")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        assert_eq!(listed, variants);
     }
 }
 
@@ -121,8 +163,8 @@ pub mod names;
 pub mod scope;
 
 // R5a: type declarations and annotations (CHECKER_REWRITE.md, "R5a as
-// designed" and what follows it). Nothing calls them outside tests until
-// `check_unit` takes a unit (R5a-10), so they are dead code to a build.
+// designed" and what follows it). `allow(dead_code)`: what a later slice
+// calls first (externals, uses of members, the forms R5b reads).
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
@@ -131,6 +173,7 @@ pub(crate) mod decl_properties;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+pub(crate) mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -145,6 +188,8 @@ pub(crate) mod scope_oracle;
 mod differential;
 #[cfg(test)]
 mod owed_tests;
+#[cfg(test)]
+mod unit_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
