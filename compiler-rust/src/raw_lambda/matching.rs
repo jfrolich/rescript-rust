@@ -34,7 +34,7 @@ use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
 use crate::types::decl::{ConstructorDescription, LabelDescription, RecordRepresentation};
-use crate::types::parmatch::{int_range, make_int_range};
+use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
 use crate::types::typedtree::Partial;
@@ -347,6 +347,8 @@ pub struct PatStore {
 /// (`compiler/ml/matching.ml`). Sub-patterns are handles; overlay handles
 /// carry a flag bit, so every lookup goes through this type.
 pub struct PatArena<'p> {
+    /// The type context the patterns' types live in.
+    ctx: &'p TypeContext,
     ta: &'p TypedArena,
     store: &'p PatStore,
     overlay: RefCell<Vec<&'p Pattern>>,
@@ -357,8 +359,9 @@ pub struct PatArena<'p> {
 }
 
 impl<'p> PatArena<'p> {
-    pub(crate) fn new(ta: &'p TypedArena, store: &'p PatStore) -> Self {
+    pub(crate) fn new(ctx: &'p TypeContext, ta: &'p TypedArena, store: &'p PatStore) -> Self {
         let pa = PatArena {
+            ctx,
             ta,
             store,
             overlay: RefCell::new(Vec::new()),
@@ -470,6 +473,16 @@ impl<'p> PatArena<'p> {
     }
 }
 
+impl<'a, 'p: 'a> crate::types::parmatch::PatSource<'a> for PatArena<'p> {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern {
+        self.pat(idx)
+    }
+
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx] {
+        self.list(list)
+    }
+}
+
 /// OCaml `omega = make_pat Tpat_any Ctype.none Env.empty`: one shared value.
 static OMEGA: std::sync::LazyLock<Pattern> = std::sync::LazyLock::new(|| {
     Pattern::new(
@@ -509,56 +522,6 @@ fn bump_raise_count(next_raise_count: &mut i32) -> i32 {
 /// Make a pattern with given desc, type, and env.
 fn make_pat(desc: PatternDesc, ty: TypeExprRef, env: EnvRef) -> Pattern {
     Pattern::new(desc, LocIdx::none(), ty, env)
-}
-
-/// Compare two typed constants.
-/// Equivalent to OCaml's `const_compare`.
-fn const_compare(c1: &Constant, c2: &Constant) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn normalize_bigint_digits(digits: &str) -> &str {
-        let trimmed = digits.trim_start_matches('0');
-        if trimmed.is_empty() { "0" } else { trimmed }
-    }
-
-    fn compare_bigint(positive1: bool, digits1: &str, positive2: bool, digits2: &str) -> Ordering {
-        if positive1 != positive2 {
-            return if positive1 {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-
-        let digits1 = normalize_bigint_digits(digits1);
-        let digits2 = normalize_bigint_digits(digits2);
-        let abs_cmp = digits1
-            .len()
-            .cmp(&digits2.len())
-            .then_with(|| digits1.cmp(digits2));
-        if positive1 {
-            abs_cmp
-        } else {
-            abs_cmp.reverse()
-        }
-    }
-
-    match (c1, c2) {
-        (Constant::Float(f1), Constant::Float(f2)) => {
-            let v1: f64 = f1.parse().unwrap_or(0.0);
-            let v2: f64 = f2.parse().unwrap_or(0.0);
-            v1.partial_cmp(&v2).unwrap_or(Ordering::Equal)
-        }
-        (Constant::BigInt(s1, b1), Constant::BigInt(s2, b2)) => compare_bigint(*s1, b1, *s2, b2),
-        (Constant::String(s1), Constant::String(s2)) => s1.cmp(s2),
-        (Constant::Int(i1), Constant::Int(i2)) => i1.cmp(i2),
-        (Constant::Char(c1), Constant::Char(c2)) => c1.cmp(c2),
-        _ => {
-            // Fall back to debug-based comparison for mixed types.
-            let d1 = format!("{:?}", c1);
-            let d2 = format!("{:?}", c2);
-            d1.cmp(&d2)
-        }
-    }
 }
 
 fn same_constructor(c1: &ConstructorDescription, c2: &ConstructorDescription) -> bool {
@@ -627,22 +590,15 @@ fn records_args_for_le_pats<'p>(
 /// Check if one pattern is less specific than another (le_pat p q means
 /// everything matched by q is also matched by p).
 /// Equivalent to OCaml's `le_pat`.
-fn le_pat<'p>(pa: &PatArena<'p>, p: &Pattern, q: &Pattern) -> bool {
+///
+/// Cost: one step per pair of nodes. Where the shapes differ, one step per
+/// node of `p` if [`covers_every_value`] can tell, otherwise a search
+/// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable)).
+fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
         (PatternDesc::Tpat_alias(p, _, _), _) => le_pat(pa, pa.pat(*p), q),
         (_, PatternDesc::Tpat_alias(q, _, _)) => le_pat(pa, p, pa.pat(*q)),
-        // OCaml reaches or-pattern implication through the `satisfiable`
-        // fallback in `Parmatch.le_pat` (compiler/ml/parmatch.ml:1772-1791).
-        (PatternDesc::Tpat_or(_, _, _), PatternDesc::Tpat_or(q1, q2, _)) => {
-            le_pat(pa, p, pa.pat(*q1)) && le_pat(pa, p, pa.pat(*q2))
-        }
-        (PatternDesc::Tpat_or(p1, p2, _), _) => {
-            le_pat(pa, pa.pat(*p1), q) || le_pat(pa, pa.pat(*p2), q)
-        }
-        (_, PatternDesc::Tpat_or(q1, q2, _)) => {
-            le_pat(pa, p, pa.pat(*q1)) && le_pat(pa, p, pa.pat(*q2))
-        }
         (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => {
             const_compare(c1, c2) == std::cmp::Ordering::Equal
         }
@@ -673,11 +629,43 @@ fn le_pat<'p>(pa: &PatArena<'p>, p: &Pattern, q: &Pattern) -> bool {
         (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => {
             ps.len() == qs.len() && le_pat_lists(pa, *ps, *qs)
         }
-        // OCaml falls back to `not (satisfiable [[p]] [q])` here
-        // (compiler/ml/parmatch.ml:1772-1791). Keep the remaining fallback
-        // conservative until that enumeration path is ported.
-        _ => false,
+        // `not (satisfiable [[p]] [q])` (parmatch.ml:1766-1767): `p` can cover
+        // a wildcard, as the only constructor of a type or the only tag of a
+        // closed row does, and an or-pattern can cover what neither side does.
+        _ => {
+            let known = match q.pat_desc {
+                PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => covers_every_value(pa, p),
+                _ => None,
+            };
+            known.unwrap_or_else(|| !crate::types::typecore::parmatch_satisfiable(pa.ctx, pa.ta, pa, p, q))
+        }
     }
+}
+
+/// Whether `p` matches every value of its type, or `None` where that depends
+/// on a row or on an or-pattern. Cost: at most one step per node of `p`.
+fn covers_every_value(pa: &PatArena<'_>, p: &Pattern) -> Option<bool> {
+    match &p.pat_desc {
+        PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => Some(true),
+        PatternDesc::Tpat_alias(p, _, _) => covers_every_value(pa, pa.pat(*p)),
+        PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_) => Some(false),
+        PatternDesc::Tpat_construct(_, cstr, ps) => {
+            if crate::types::typecore::pm_variant_length(pa.ctx, cstr) == 1 {
+                all_cover(pa, pa.pats(*ps))
+            } else {
+                Some(false)
+            }
+        }
+        PatternDesc::Tpat_tuple(ps) => all_cover(pa, pa.pats(*ps)),
+        PatternDesc::Tpat_record(fields, _, _) => all_cover(pa, fields.iter().map(|(_, _, p, _)| pa.pat(*p))),
+        PatternDesc::Tpat_variant(..) | PatternDesc::Tpat_or(..) => None,
+        PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Matching.le_pat: dict pattern"),
+    }
+}
+
+/// [`covers_every_value`] of the parts of a tuple, record or constructor.
+fn all_cover<'p>(pa: &PatArena<'p>, mut ps: impl Iterator<Item = &'p Pattern>) -> Option<bool> {
+    ps.try_fold(true, |covered, p| Some(covers_every_value(pa, p)? && covered))
 }
 
 /// [`le_pats`] over the sub-pattern lists of two patterns.
@@ -686,10 +674,10 @@ fn le_pat_lists(pa: &PatArena<'_>, ps: TPatList, qs: TPatList) -> bool {
 }
 
 /// Check if patterns ps are pairwise le_pat to qs.
-fn le_pats<A: Borrow<Pattern>, B: Borrow<Pattern>>(pa: &PatArena<'_>, ps: &[A], qs: &[B]) -> bool {
+fn le_pats<'a>(pa: &PatArena<'a>, ps: &[&'a Pattern], qs: &[&'a Pattern]) -> bool {
     ps.iter()
         .zip(qs)
-        .all(|(p, q)| le_pat(pa, p.borrow(), q.borrow()))
+        .all(|(p, q)| le_pat(pa, p, q))
 }
 
 /// Indices of the minimal elements of `ps` under a partial order `le`,
@@ -1300,7 +1288,7 @@ pub struct Ctx<'p> {
 }
 
 /// Check if context c1 is less-or-equal to c2.
-pub fn le_ctx<'p>(pa: &PatArena<'p>, c1: &Ctx<'_>, c2: &Ctx<'_>) -> bool {
+pub fn le_ctx<'p>(pa: &PatArena<'p>, c1: &Ctx<'p>, c2: &Ctx<'p>) -> bool {
     le_pats(pa, &c1.left, &c2.left) && le_pats(pa, &c1.right, &c2.right)
 }
 
@@ -3853,7 +3841,7 @@ fn conda(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
 
 /// Condition (b) for appending: action is not guarded and qs <= ps.
 /// Equivalent to OCaml's `condb`.
-fn condb<'p>(pa: &PatArena<'p>, act: &MatchAction, ps: &[&Pattern], qs: &[&Pattern]) -> bool {
+fn condb<'p>(pa: &PatArena<'p>, act: &MatchAction, ps: &[&'p Pattern], qs: &[&'p Pattern]) -> bool {
     !act.is_guarded() && le_pats(pa, qs, ps)
 }
 
@@ -3871,7 +3859,7 @@ fn or_ok_iter<'p: 'a, 'a>(
 
 /// Check if two patterns are equivalent (each le the other).
 /// Equivalent to OCaml's `equiv_pat`.
-fn equiv_pat(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
+fn equiv_pat<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &'p Pattern) -> bool {
     le_pat(pa, p, q) && le_pat(pa, q, p)
 }
 
@@ -6676,7 +6664,15 @@ fn as_interval_nofail<B: RawLambdaBuilder>(
 type Intervals<'a, B> = (Vec<(i32, i32, usize)>, StoreExp<'a, B>);
 
 /// `as_interval_ranges fail low high l`: `l` maps disjoint ranges
-/// `lo .. hi` to actions.
+/// `lo .. hi` to actions, so the intervals it returns are ascending and
+/// disjoint too, which the dense switches of `switch.rs` index by.
+///
+/// The ranges of a constant column are disjoint because `divide_constant`
+/// gives each its own key: with an interval in the column the keys are the
+/// pieces between consecutive cuts, and without one they are values no two of
+/// which are equal under `const_compare`, which compares an int and a char by
+/// their value. The other caller switches on the length of an array, with one
+/// key per length.
 fn as_interval_ranges<B: RawLambdaBuilder>(
     b: &B,
     fail: Option<RawLambda>,
@@ -6685,6 +6681,7 @@ fn as_interval_ranges<B: RawLambdaBuilder>(
     mut l: Vec<(i32, i32, RawLambda)>,
 ) -> ((i32, i32), Intervals<'_, B>) {
     l.sort_by_key(|&(i, _, _)| i);
+    debug_assert!(l.windows(2).all(|pair| pair[0].1 < pair[1].0), "ranges of a column are disjoint");
     let edges = get_edges(low, high, &l);
     let result = match fail {
         None => as_interval_nofail(b, l),
@@ -9070,8 +9067,6 @@ impl<'p, 'a, B: RawLambdaBuilder> Clone for MatchCx<'p, 'a, B> {
 
 /// The translation state a match is compiled in.
 pub struct MatchEnv<'p, 'a, B: RawLambdaBuilder> {
-    /// The type context the patterns' types live in.
-    pub ctx_ref: &'a TypeContext,
     /// The patterns of the match: the typed tree's, and the ones its caller
     /// or the match compiler allocate in the overlay. A caller without typed
     /// patterns (a derived item) builds its cases there from constructor
@@ -9095,11 +9090,11 @@ pub fn compile_matching<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     let pat_act_list = lower_dict_patterns(ctx_ref, pa, pat_act_list);
     let cx = MatchCx {
         ctx_ref,
@@ -9280,9 +9275,8 @@ pub fn for_let<B: RawLambdaBuilder>(
         }
         _ => {
             let store = PatStore::default();
-            let pa = PatArena::new(ta, &store);
+            let pa = PatArena::new(ctx_ref, ta, &store);
             let env = MatchEnv {
-                ctx_ref,
                 pa: &pa,
                 arena,
                 next_raise_count,
@@ -9302,11 +9296,11 @@ pub fn for_tupled_function<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     for_tupled_function_unresolved(
         MatchCx {
             ctx_ref,
@@ -9699,11 +9693,11 @@ pub fn for_multiple_match<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     let b = arena.b;
     let v_paraml: Vec<(Ident, Option<RawLambda>)> = paraml
         .iter()
@@ -9820,7 +9814,8 @@ mod tests {
         use super::*;
         let ta = TypedArena::new();
         let store = PatStore::default();
-        let pa = &PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = &PatArena::new(&type_ctx, &ta, &store);
         let a: Jumps<'_> = vec![(9, empty_ctxs(1)), (5, empty_ctxs(2)), (1, empty_ctxs(1))];
         let b: Jumps<'_> = vec![(7, empty_ctxs(1)), (5, empty_ctxs(1)), (0, empty_ctxs(3))];
         // Equal empty contexts are mutually `le_ctx`, so get_mins keeps one.
@@ -9973,7 +9968,8 @@ mod tests {
     fn split_runs(runs: &[usize]) -> (u64, Vec<usize>) {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -10000,7 +9996,8 @@ mod tests {
     fn splitting_into_one_group_compares_no_rows() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -10033,7 +10030,8 @@ mod tests {
     fn one_row_split_uses_no_work_list() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -10138,7 +10136,8 @@ mod tests {
     fn unread_contexts_are_not_built() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         for depth in [1usize, 8, 64, 512] {
             let pool = CtxPool::default();
             let pair = nested_pairs(&pa, 1);
@@ -10189,7 +10188,8 @@ mod tests {
     fn contexts_with_patterns_are_filtered_when_derived() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let constant = |text: &str| -> &Pattern {
             pa.alloc(make_pat(
                 PatternDesc::Tpat_constant(Constant::String(text.to_string())),
@@ -10224,7 +10224,8 @@ mod tests {
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         for depth in [1usize, 4, 32] {
             let store = PatStore::default();
-            let pa = PatArena::new(&ta, &store);
+            let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+            let pa = PatArena::new(&type_ctx, &ta, &store);
             let b = RawArena::new();
             let arena = LocArena::new(&parse_arena, &locs, &b);
             let pool = CtxPool::default();
