@@ -2464,14 +2464,10 @@ fn validate_external_attribute_errors(
     let vd_type = fixed_args_as_attributes(&vd_type, arena);
     let (args, result_type) = list_of_arrow(&vd_type, arena);
 
-    // OCaml `handle_external_in_stru`/`handle_external_in_sig` map the
-    // attributes with the builtin mapper before `encode_attributes_as_string`
-    // (ast_external.ml:29-39, 58-68), so payload checks see expanded payloads.
-    let mapped_attrs = rewrite_attributes(&vd.pval_attributes, arena);
-    validate_external_attribute_payload_errors(&mapped_attrs, prim_name.as_str(), arena)?;
+    validate_external_attribute_payload_errors(&vd.pval_attributes, prim_name.as_str(), arena)?;
 
     let desc = parse_external_attrs(
-        &mapped_attrs,
+        &vd.pval_attributes,
         prim_name.as_str(),
         args.is_empty(),
         vd.pval_loc,
@@ -4591,7 +4587,7 @@ fn filter_ffi_attributes(attrs: &[Attribute], arena: &mut ParseArena) -> Vec<Att
 }
 
 /// The checks and warnings of `Ast_external_process.resolve` for the FFI
-/// external `vd`, as written: its warnings, or the primitive the type checker
+/// external `vd`: its warnings, or the primitive the type checker
 /// refuses where it reaches the declaration. One call per external.
 fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<PpxWarning>, PrimitiveRepr> {
     let Some(PrimitiveRepr::PrimName(name)) = vd.pval_prim else {
@@ -4608,9 +4604,91 @@ fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<P
     }
 }
 
-/// `vd` with a primitive the type checker refuses.
-fn refused_external(vd: &ValueDescription, refused: PrimitiveRepr) -> Box<ValueDescription> {
-    Box::new(ValueDescription { pval_prim: Some(refused), ..vd.clone() })
+/// `Ast_external.resolve` for the FFI external `vd`, which the built-in PPX has
+/// mapped when it runs: the declaration the type checker reads, and whether it
+/// has a relative path. An external the type checker refuses keeps what is
+/// written. One call per external, O(its attributes and type).
+fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> (ValueDescription, bool) {
+    let warnings = match check_external(vd, arena) {
+        Ok(warnings) => warnings,
+        Err(refused) => {
+            return (ValueDescription { pval_prim: Some(refused), ..vd.clone() }, false);
+        }
+    };
+    let encoded = encode_external(vd, warnings, arena);
+    // OCaml's FFI processing (ast_external_process.ml handle_attributes)
+    // reconstructs the arrow type with ptyp_loc = pval_loc.
+    // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
+    let written = arena.get_core_type(vd.pval_type).clone();
+    let pval_type = process_obj_type(&written, vd.pval_loc, &vd.pval_attributes, arena);
+    let resolved = ValueDescription {
+        pval_jsx_component: vd.pval_jsx_component.clone(),
+        pval_name: vd.pval_name,
+        pval_type: arena.push_core_type(pval_type),
+        pval_prim: encoded.pval_prim,
+        pval_attributes: encoded.pval_attributes.into(),
+        pval_loc: vd.pval_loc,
+    };
+    (resolved, encoded.has_relative_path)
+}
+
+/// The structure item of the FFI external `vd`, resolved. One with a relative
+/// path is wrapped in an `include` that exports it as a value, so that other
+/// modules do not inline it (typemod.ml:1476).
+fn resolve_structure_external(
+    vd: &ValueDescription,
+    pstr_loc: LocIdx,
+    arena: &mut ParseArena,
+) -> StructureItem {
+    let (resolved, has_relative_path) = resolve_external(vd, arena);
+    if !has_relative_path {
+        return StructureItem {
+            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
+            pstr_loc,
+        };
+    }
+    let loc = vd.pval_loc;
+    let sig_value = ValueDescription { pval_prim: None, ..resolved.clone() };
+    let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
+        pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![StructureItem {
+            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolved)),
+            pstr_loc,
+        }])),
+        pmod_loc: loc,
+        pmod_attributes: Attributes::new(),
+    });
+    let sig_mod_type_idx = arena.push_mod_type(ModuleType {
+        pmty_desc: ModuleTypeDesc::Pmty_signature(Box::new(vec![SignatureItem {
+            psig_desc: SignatureItemDesc::Psig_value(Box::new(sig_value)),
+            // This signature describes the same declaration as the
+            // implementation, not a second unused value. Preserve
+            // its identity even when source spans are not retained.
+            psig_loc: pstr_loc,
+        }])),
+        pmty_loc: loc,
+        pmty_attributes: Attributes::new(),
+    });
+    let constrained_idx = arena.push_mod_expr(ModuleExpr {
+        pmod_desc: ModuleExprDesc::Pmod_constraint(inner_mod_idx, sig_mod_type_idx),
+        pmod_loc: loc,
+        pmod_attributes: Attributes::new(),
+    });
+    StructureItem {
+        pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
+            pincl_mod: constrained_idx,
+            pincl_loc: loc,
+            pincl_attributes: Attributes::new(),
+        })),
+        pstr_loc: loc,
+    }
+}
+
+/// `vd` as the built-in PPX maps an FFI external: its attributes and its type.
+fn map_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
+    let pval_attributes = rewrite_attributes(&vd.pval_attributes, arena).into();
+    let written = arena.get_core_type(vd.pval_type).clone();
+    let mapped = rewrite_core_type(&written, arena);
+    ValueDescription { pval_type: arena.push_core_type(mapped), pval_attributes, ..vd.clone() }
 }
 
 /// Encode an external [`check_external`] accepted with FFI metadata and the
@@ -10537,45 +10615,80 @@ fn try_rewrite_structure_item(
 }
 
 /// Without the built-in PPX, the type checker still resolves an FFI external
-/// (ast_external.ml `resolve`, which `Ppx_entry` registers for every
-/// driver): the externals of the structure's top level are resolved as the
-/// built-in PPX resolves them, and nothing else is rewritten. Externals in
-/// nested modules are left as written.
-pub fn resolve_top_level_externals_structure(
-    structure: Vec<StructureItem>,
-    arena: &mut ParseArena,
-) -> Vec<StructureItem> {
-    let mut resolved = Vec::with_capacity(structure.len());
-    for item in structure {
-        match &item.pstr_desc {
-            StructureItemDesc::Pstr_primitive(vd)
-                if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) =>
-            {
-                resolved.extend(rewrite_structure_item_body(&item, arena));
-            }
-            _ => resolved.push(item),
-        }
-    }
-    resolved
+/// (ast_external.ml `resolve`, which `Ppx_entry` registers for every driver).
+/// It reads the arena without changing it, so the externals are resolved
+/// before it runs, as written: those of `structure`, and those of every
+/// structure and signature in the arena, however deep it is nested. Nothing
+/// else is rewritten, and an error waits on its declaration, so one the type
+/// checker never reaches is not reported. O(module nodes and their items).
+pub fn resolve_externals_structure(structure: &mut [StructureItem], arena: &mut ParseArena) {
+    resolve_nested_externals(arena);
+    resolve_structure_items(structure, arena);
 }
 
-/// [`resolve_top_level_externals_structure`] for a signature.
-pub fn resolve_top_level_externals_signature(
-    signature: Vec<SignatureItem>,
-    arena: &mut ParseArena,
-) -> Vec<SignatureItem> {
-    let mut resolved = Vec::with_capacity(signature.len());
-    for item in signature {
-        match &item.psig_desc {
-            SignatureItemDesc::Psig_value(vd)
-                if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) =>
-            {
-                resolved.push(rewrite_signature_item_no_spice(&item, arena));
-            }
-            _ => resolved.push(item),
+/// [`resolve_externals_structure`] for a signature.
+pub fn resolve_externals_signature(signature: &mut [SignatureItem], arena: &mut ParseArena) {
+    resolve_nested_externals(arena);
+    resolve_signature_items(signature, arena);
+}
+
+/// `vd` with argument types only it has. The arena finds an arrow's arguments
+/// by its first argument type, and resolving stores a new list; the JSX
+/// transform's copy of a module shares the types of the one it copied. The
+/// built-in PPX makes new types when it maps them. O(arguments).
+fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
+    let mut typ = arena.get_core_type(vd.pval_type).clone();
+    if let CoreTypeDesc::Ptyp_arrow(arrow) = &mut typ.ptyp_desc {
+        let (first, _, arity) = &mut **arrow;
+        let mut args = arena.nary_arrow_args(first, *arity).into_owned();
+        let first_type = arena.get_core_type(first.typ).clone();
+        args[0].typ = arena.push_core_type(first_type);
+        **first = args[0].clone();
+        arena.set_nary_arrow_args(*arity, args);
+    }
+    ValueDescription { pval_type: arena.push_core_type(typ), ..vd.clone() }
+}
+
+fn resolve_nested_externals(arena: &mut ParseArena) {
+    for idx in arena.mod_expr_indices() {
+        let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
+        else {
+            continue;
+        };
+        let mut items = std::mem::take(items);
+        resolve_structure_items(&mut items, arena);
+        arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
+    }
+    for idx in arena.mod_type_indices() {
+        let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
+        else {
+            continue;
+        };
+        let mut items = std::mem::take(items);
+        resolve_signature_items(&mut items, arena);
+        arena.get_mod_type_mut(idx).pmty_desc = ModuleTypeDesc::Pmty_signature(items);
+    }
+}
+
+fn resolve_structure_items(items: &mut [StructureItem], arena: &mut ParseArena) {
+    for item in items {
+        if let StructureItemDesc::Pstr_primitive(vd) = &item.pstr_desc
+            && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
+        {
+            let vd = with_own_arguments(vd, arena);
+            *item = resolve_structure_external(&vd, item.pstr_loc, arena);
         }
     }
-    resolved
+}
+
+fn resolve_signature_items(items: &mut [SignatureItem], arena: &mut ParseArena) {
+    for item in items {
+        if let SignatureItemDesc::Psig_value(vd) = &mut item.psig_desc
+            && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
+        {
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena).0;
+        }
+    }
 }
 
 /// Rewrite a structure item, potentially returning multiple items for @deriving.
@@ -10622,95 +10735,8 @@ fn rewrite_structure_item_body(
     match &item.pstr_desc {
         StructureItemDesc::Pstr_primitive(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
-                let warnings = match check_external(vd, arena) {
-                    Ok(warnings) => warnings,
-                    Err(refused) => {
-                        return vec![StructureItem {
-                            pstr_desc: StructureItemDesc::Pstr_primitive(refused_external(vd, refused)),
-                            pstr_loc: item.pstr_loc,
-                        }];
-                    }
-                };
-                // OCaml rewrites attributes (e.g. "js" -> "*j" in strings) before
-                // encoding the external (ast_external.ml line 59).
-                let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
-                // Rewrite the type to transform string delimiters in @as attributes
-                let vd_type = arena.get_core_type(vd.pval_type).clone();
-                let rewritten_type = rewrite_core_type(&vd_type, arena);
-                let rewritten_vd = ValueDescription {
-                    pval_jsx_component: vd.pval_jsx_component.clone(),
-                    pval_name: vd.pval_name,
-                    pval_type: arena.push_core_type(rewritten_type.clone()),
-                    pval_prim: vd.pval_prim.clone(),
-                    pval_attributes: rewritten_attrs.into(),
-                    pval_loc: vd.pval_loc,
-                };
-
-                let encoded = encode_external(&rewritten_vd, warnings, arena);
-                let no_inline = encoded.has_relative_path;
-                // OCaml's FFI processing (ast_external_process.ml handle_attributes)
-                // reconstructs the arrow type with ptyp_loc = pval_loc.
-                // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
-                let pval_type =
-                    process_obj_type(&rewritten_type, vd.pval_loc, &vd.pval_attributes, arena);
-                let external_result = StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_prim: encoded.pval_prim,
-                        pval_attributes: encoded.pval_attributes.clone().into(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type.clone()),
-                        pval_loc: vd.pval_loc,
-                    })),
-                    pstr_loc: item.pstr_loc,
-                };
-
-                if no_inline {
-                    // Wrap in Pstr_include to prevent cross-module inlining
-                    // of relative path externals (ast_external.ml lines 78-98)
-                    let loc = vd.pval_loc;
-                    let sig_value = ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type.clone()),
-                        pval_prim: None,
-                        pval_attributes: encoded.pval_attributes.clone().into(),
-                        pval_loc: vd.pval_loc,
-                    };
-                    let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
-                        pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![external_result])),
-                        pmod_loc: loc,
-                        pmod_attributes: Attributes::new(),
-                    });
-                    let sig_mod_type_idx = arena.push_mod_type(ModuleType {
-                        pmty_desc: ModuleTypeDesc::Pmty_signature(Box::new(vec![SignatureItem {
-                            psig_desc: SignatureItemDesc::Psig_value(Box::new(sig_value)),
-                            // This signature describes the same declaration as the
-                            // implementation, not a second unused value. Preserve
-                            // its identity even when source spans are not retained.
-                            // compiler/frontend/ast_external.ml:78-98 gives both
-                            // declarations the same source span.
-                            psig_loc: item.pstr_loc,
-                        }])),
-                        pmty_loc: loc,
-                        pmty_attributes: Attributes::new(),
-                    });
-                    let constrained_idx = arena.push_mod_expr(ModuleExpr {
-                        pmod_desc: ModuleExprDesc::Pmod_constraint(inner_mod_idx, sig_mod_type_idx),
-                        pmod_loc: loc,
-                        pmod_attributes: Attributes::new(),
-                    });
-                    vec![StructureItem {
-                        pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
-                            pincl_mod: constrained_idx,
-                            pincl_loc: loc,
-                            pincl_attributes: Attributes::new(),
-                        })),
-                        pstr_loc: loc,
-                    }]
-                } else {
-                    vec![external_result]
-                }
+                let mapped = map_external(vd, arena);
+                vec![resolve_structure_external(&mapped, item.pstr_loc, arena)]
             } else {
                 // Non-ReScript externals still need attribute and type rewriting
                 // (e.g. "js" -> "*j" in @ocaml.doc string delimiters and @as attributes in types)
@@ -11123,45 +11149,11 @@ fn rewrite_module_type(
 fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena) -> SignatureItem {
     match &item.psig_desc {
         SignatureItemDesc::Psig_value(vd) => {
-            // OCaml rewrites attributes (e.g. "js" -> "*j" in strings) before
-            // encoding the external (ast_external.ml handle_external_in_sig,
-            // bs_builtin_ppx.ml line 409).
-            let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
-                let warnings = match check_external(vd, arena) {
-                    Ok(warnings) => warnings,
-                    Err(refused) => {
-                        return SignatureItem {
-                            psig_desc: SignatureItemDesc::Psig_value(refused_external(vd, refused)),
-                            psig_loc: item.psig_loc,
-                        };
-                    }
-                };
-                // OCaml runs type mapping before external encoding.
-                let vd_type = arena.get_core_type(vd.pval_type).clone();
-                let rewritten_type = rewrite_core_type(&vd_type, arena);
-                let rewritten_vd = ValueDescription {
-                    pval_jsx_component: vd.pval_jsx_component.clone(),
-                    pval_name: vd.pval_name,
-                    pval_type: arena.push_core_type(rewritten_type.clone()),
-                    pval_prim: vd.pval_prim.clone(),
-                    pval_attributes: rewritten_attrs.into(),
-                    pval_loc: vd.pval_loc,
-                };
-                let encoded = encode_external(&rewritten_vd, warnings, arena);
-                // OCaml's FFI processing reconstructs the arrow type with ptyp_loc = pval_loc
-                // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
-                let pval_type =
-                    process_obj_type(&rewritten_type, vd.pval_loc, &vd.pval_attributes, arena);
+                let mapped = map_external(vd, arena);
+                let (resolved, _) = resolve_external(&mapped, arena);
                 SignatureItem {
-                    psig_desc: SignatureItemDesc::Psig_value(Box::new(ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_prim: encoded.pval_prim,
-                        pval_attributes: encoded.pval_attributes.into(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type),
-                        pval_loc: vd.pval_loc,
-                    })),
+                    psig_desc: SignatureItemDesc::Psig_value(Box::new(resolved)),
                     psig_loc: item.psig_loc,
                 }
             } else if let Some(inline_vd) = transform_inline_sig_value(vd, arena) {

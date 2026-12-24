@@ -1139,7 +1139,9 @@ fn preprocess_signature_for_typecheck_with_source(
     };
 
     if file_config.no_builtin_ppx(options) {
-        Ok(ppx::resolve_top_level_externals_signature(signature, arena))
+        let mut signature = signature;
+        ppx::resolve_externals_signature(&mut signature, arena);
+        Ok(signature)
     } else {
         arena.set_builtin_spice(options.builtin_spice());
         let (rewritten, warnings) =
@@ -6529,7 +6531,9 @@ pub fn run_implementation_frontend(
     };
 
     let structure = if file_config.no_builtin_ppx(options) {
-        ppx::resolve_top_level_externals_structure(structure, parser.arena_mut())
+        let mut structure = structure;
+        ppx::resolve_externals_structure(&mut structure, parser.arena_mut());
+        structure
     } else {
         // OCaml `Ast_config.process_str` marks the leading `@@config` before
         // the builtin mapper runs (compiler/frontend/ppx_entry.ml:48-50).

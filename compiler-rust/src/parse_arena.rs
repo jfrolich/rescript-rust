@@ -3788,6 +3788,26 @@ impl ParseArena {
         self.mod_exprs.get(idx)
     }
 
+    /// The module expressions allocated so far, in allocation order.
+    pub fn mod_expr_indices(&self) -> impl Iterator<Item = ModExprIdx> + use<> {
+        (0..self.mod_exprs.len() as u32).map(ModExprIdx)
+    }
+
+    /// Get a module expression by index, to change it in place.
+    pub fn get_mod_expr_mut(&mut self, idx: ModExprIdx) -> &mut ModuleExpr {
+        self.mod_exprs.get_mut(idx)
+    }
+
+    /// The module types allocated so far, in allocation order.
+    pub fn mod_type_indices(&self) -> impl Iterator<Item = ModTypeIdx> + use<> {
+        (0..self.mod_types.len() as u32).map(ModTypeIdx)
+    }
+
+    /// Get a module type by index, to change it in place.
+    pub fn get_mod_type_mut(&mut self, idx: ModTypeIdx) -> &mut ModuleType {
+        self.mod_types.get_mut(idx)
+    }
+
     /// Push a module type into the arena and return its index.
     #[inline]
     pub fn push_mod_type(&mut self, mt: ModuleType) -> ModTypeIdx {
