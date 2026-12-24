@@ -3,3 +3,4 @@
 - Rust compiler: read an optional field that a literal of a record type with 20 or more fields leaves out as `undefined`. It could get the value of another field.
 - Rust compiler: print an arrow function whose body had an unused declaration with braces, as the OCaml compiler does.
 - Rust compiler: drop toplevel bindings that only unused code refers to before generating JavaScript, as the OCaml compiler does.
+- Rust compiler: count a pure expression that ends the program as a use of what it reads, as the OCaml compiler does; this decides the names in a record rest pattern.

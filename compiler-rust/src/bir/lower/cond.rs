@@ -646,9 +646,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 return None;
             }
             (Some(yes), Some(no)) => {
-                // Two equal branches are a comma of the test and one.
-                let value = self.js.cond(&mut self.arena, test, yes, no);
-                return self.js.effect_parts(&mut self.arena, value);
+                // Two equal branches are a comma of the test and one. It stays
+                // a value when it folds to a pure one.
+                return Some(self.js.cond(&mut self.arena, test, yes, no));
             }
             (Some(value), None) => (test, value),
             (None, Some(value)) => (self.js.not(&mut self.arena, test), value),

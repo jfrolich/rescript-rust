@@ -142,6 +142,9 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
     let last = toplevel_groups(a, &mut groups, lam);
     remove_unreachable(a, &mut groups, last);
     let mut result = bind_exports(a, meta, last);
+    if matches!(a.node(result), Node::Prim { .. }) {
+        join_last_expressions(a, &mut groups);
+    }
     for group in groups.into_iter().rev() {
         result = match group {
             Group::Single(kind, id, value) => a.let_with(kind, id, value, result),
@@ -150,6 +153,28 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
         };
     }
     result
+}
+
+/// `Js_output.concat` (js_output.ml:140-142) joins the groups from the last one
+/// on, so a pure expression with no statement after it is the end of a comma
+/// that starts with an effect, and stays in it: `f(1); r.a` reads `a`. Makes one
+/// group of the expressions that end the program, back to the last one that is
+/// an application: it has an effect, so what is before it cannot change what
+/// stays. One step per group joined, none for a program that ends in an
+/// application.
+fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
+    while let [.., Group::Nop(before), Group::Nop(last)] = groups[..] {
+        let first = match a.node(last) {
+            Node::Sequence(first, _) => first,
+            _ => last,
+        };
+        if matches!(a.node(first), Node::Apply { .. }) {
+            return;
+        }
+        groups.pop();
+        let joined = a.seq_raw(before, last);
+        *groups.last_mut().expect("the group before") = Group::Nop(joined);
+    }
 }
 
 /// `Lam_dce.remove` (lam_dce.ml:41-90): drops the toplevel functions, aliases

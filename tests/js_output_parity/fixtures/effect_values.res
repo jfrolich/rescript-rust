@@ -201,3 +201,11 @@ include (
     let used: int => int
   }
 )
+
+// A pure expression that ends the program is a use of what it reads.
+type whole = {first: int, second: int}
+type part = {second: int}
+let whole: whole = {first: f(1), second: 3}
+let {first: _, ...part as part} = whole
+g(part)
+ignore(whole.first)

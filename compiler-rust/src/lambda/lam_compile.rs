@@ -4720,11 +4720,11 @@ impl LambdaCompiler {
                 (Some(then_), Some(else_)) => {
                     // Two equal branches are a comma of the test and one.
                     let value = JE::cond(cond, then_, else_, &mut self.j);
-                    let mut output = self.statements_output(block);
-                    if let Some(value) = effect_parts(&mut self.j, value) {
-                        output.expr = value;
-                    }
-                    return output;
+                    // It stays a value when it folds to a pure one.
+                    return Compiled {
+                        expr: value,
+                        ..self.statements_output(block)
+                    };
                 }
                 (Some(then_), None) => (cond, then_),
                 (None, Some(else_)) => (JE::not(cond, &mut self.j), else_),
