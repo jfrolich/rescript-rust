@@ -318,8 +318,7 @@ mod oracle_tests {
         );
     }
 
-    /// The text of `source` by the oxc printer (and the builder,
-    /// `builder_file::tests::compare`), and by the legacy printer.
+    /// The text of `source` by the oxc printer and by the legacy printer.
     fn both_texts(source: &str, commonjs: bool) -> [String; 2] {
         let stats = Arc::new(PrinterStats::default());
         let mut options = CompilerOptions {
@@ -382,6 +381,8 @@ mod oracle_tests {
             "type rest = {b: int}; type t = {a: int, b: int}; let f = (r: t) => {let {a, ...rest as other} = r; (a, other)}",
             "let f = x => Some(x)",
             "let f = x => x ++ (x ++ x)",
+            // An item of a literal: `[1][0] = 2`, not `1 = 2`.
+            "let f = () => Array.setUnsafe([1], 0, 2)",
         ] {
             for commonjs in [false, true] {
                 oracle(source, commonjs);

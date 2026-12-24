@@ -137,6 +137,14 @@ fn fold(b: &Bir, p: &Primitive, args: &[&Constant]) -> Option<Folded> {
                 }))
             }
             (
+                Primitive::Pintcomp(op @ (Comparison::Eq | Comparison::Neq)),
+                Constant::Constructor(x),
+                Constant::Constructor(y),
+            ) => {
+                let same = crate::types::variant_runtime::same_literal_value(&x.literal, &y.literal);
+                Some(Folded::Bool(same == (*op == Comparison::Eq)))
+            }
+            (
                 Primitive::Paddint
                 | Primitive::Psubint
                 | Primitive::Pmulint
@@ -1222,6 +1230,20 @@ mod tests {
                 let y = a.const_(C::Pointer("b".to_owned()));
                 prim(a, smart, Primitive::Pintcomp(op), &[x, y])
             });
+        }
+        // By their runtime values: two names of one, and 1 and 1.0.
+        use crate::types::{VariantLiteralTag as L, VariantTag};
+        let literals = [L::String("A".into()), L::String("B".into()), L::Int(1), L::Float("1.0".into()), L::Undefined];
+        for op in [Comparison::Eq, Comparison::Neq, Comparison::Lt] {
+            for x in &literals {
+                for y in &literals {
+                    agrees(|a, smart| {
+                        let [x, y] = [("X", x), ("Y", y)]
+                            .map(|(name, literal)| a.const_(C::Constructor(VariantTag { name: name.into(), literal: literal.clone() })));
+                        prim(a, smart, Primitive::Pintcomp(op), &[x, y])
+                    });
+                }
+            }
         }
         for p in [Primitive::Psequand, Primitive::Psequor] {
             for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
