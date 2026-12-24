@@ -316,6 +316,60 @@ fn lets_and_sequences_in_all_contexts() {
     }
 }
 
+/// Every nesting of `parts` as a sequence, in the order given.
+fn nestings(a: &mut LamArena, parts: &[Lam]) -> Vec<Lam> {
+    if let [part] = parts {
+        return vec![*part];
+    }
+    let mut all = vec![];
+    for split in 1..parts.len() {
+        let (heads, tails) = (nestings(a, &parts[..split]), nestings(a, &parts[split..]));
+        for head in &heads {
+            for tail in &tails {
+                all.push(a.seq_raw(*head, *tail));
+            }
+        }
+    }
+    all
+}
+
+/// `if x {A} else if y {B} else {C}`, where A and B have the same parts in
+/// every pair of nestings. `S.if_` compares the statement lists of A and B,
+/// so a value that follows a statement may not be joined to the next one
+/// (compiler/core/js_output.ml:127-137). A plain `if` compares no lists.
+#[test]
+fn branches_of_an_else_if_are_one_only_with_the_same_nesting() {
+    // Bit `i` of a mask: part `i` is a conditional with pure arms, a statement.
+    for (len, count, masks) in [(3, 2, 0..8_u32), (4, 5, 2..3)] {
+        for statements in masks {
+            for pair in 0..count * count {
+                let mut a = LamArena::new();
+                let mut var = |name, stamp| a.var(Ident::new(name, stamp, IdentFlags::NONE));
+                let (x, y, f) = (var("x", 10), var("y", 11), var("f", 12));
+                let mut branch = |nesting: usize| {
+                    let parts: Vec<_> = (0..len)
+                        .map(|i| {
+                            let effect = call(&mut a, f, &[]);
+                            if statements >> i & 1 == 0 {
+                                return effect;
+                            }
+                            let one = a.const_(C::Int { i: 1, comment: None });
+                            let two = a.const_(C::Int { i: 2, comment: None });
+                            a.if_raw(effect, one, two)
+                        })
+                        .collect();
+                    nestings(&mut a, &parts)[nesting]
+                };
+                let (first, second) = (branch(pair / count), branch(pair % count));
+                let last = call(&mut a, f, &[x]);
+                let inner = a.if_raw(y, second, last);
+                let root = a.if_raw(x, first, inner);
+                compare(a, root);
+            }
+        }
+    }
+}
+
 #[test]
 fn functions_and_function_attributes_in_all_contexts() {
     use crate::lambda::{FunctionAttribute, LamLoc};

@@ -261,7 +261,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 };
                 let mut second = self.realize(cx, tail);
                 if let Some(value) = head {
-                    if keeps_value && !self.statements.has_statements(second.stmts) {
+                    // compiler/core/js_output.ml:127-137: a comma only when
+                    // neither part has statements. A head after a statement is
+                    // one too, or `{s; b}; d` would equal `s; {b; d}`.
+                    if keeps_value
+                        && !self.statements.has_statements(first.stmts)
+                        && !self.statements.has_statements(second.stmts)
+                    {
                         second = self.seq(cx, value, second);
                     } else {
                         self.hold_effect(slot, value);

@@ -277,3 +277,53 @@ let guardedHandler = (x, n, s) => {
   }
   a(9)
 }
+
+// The branches of an `else if` are compared as lists of statements, so a call
+// after a statement is not joined to what follows it.
+let elseIf = (x, r) => {
+  if x {
+    ignore(c() ? 1 : 2)
+
+    {
+      b(1)
+      r.n = 1
+    }
+  } else if c() {
+    {
+      ignore(c() ? 1 : 2)
+      b(1)
+    }
+
+    r.n = 1
+  } else {
+    b(7)
+  }
+  a(9)
+}
+
+let elseIfLocalStore = (x, r) => {
+  let z = ref(0)
+  if x {
+    b(2)
+
+    {
+      z := v(3)
+      r.n = 1
+      r.m = v(1)
+    }
+  } else if c() {
+    {
+      {
+        b(2)
+        z := v(3)
+      }
+
+      r.n = 1
+    }
+
+    r.m = v(1)
+  } else {
+    b(7)
+  }
+  a(z.contents)
+}
