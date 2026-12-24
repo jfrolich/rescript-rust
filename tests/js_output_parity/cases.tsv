@@ -83,6 +83,9 @@ tests/js_output_parity/fixtures/unused_object_statements.res
 tests/js_output_parity/fixtures/function_body_source_map	
 tests/js_output_parity/fixtures/runtime_tag_literals.res	
 tests/js_output_parity/fixtures/integer_tag_literals.res	
+tests/js_output_parity/fixtures/switch_empty_default.res	
+tests/js_output_parity/fixtures/switch_assignment_targets.res	
+tests/js_output_parity/fixtures/return_conditional_statements.res	
 tests/js_output_parity/fixtures/effect_values.res	
 tests/js_output_parity/fixtures/array_literal_index.res	
 tests/js_output_parity/fixtures/integer_constant_edges.res	

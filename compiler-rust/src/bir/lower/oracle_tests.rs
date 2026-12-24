@@ -772,7 +772,7 @@ fn block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining() {
 
 #[test]
 fn a_return_conditional_does_not_fold_over_a_statement_form() {
-    // C:5139 lambda_contains_statement_value_form: the branch is a string
+    // compiler/core/lam_compile.ml:1708-1716: the branch is a string
     // switch of one complete case, lowered to its body `e; return 5`. The
     // conditional stays a statement instead of `return x ? (e, 5) : 2`.
     use crate::lambda::LamLoc;

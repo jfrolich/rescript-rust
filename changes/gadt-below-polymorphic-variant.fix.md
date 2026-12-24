@@ -1,0 +1,1 @@
+- A GADT constructor below a polymorphic variant tag, as in `#A(Int)`, is seen by the type checker. A program that let an existential type leave its case was accepted, valid programs were refused, and some stopped the compiler.

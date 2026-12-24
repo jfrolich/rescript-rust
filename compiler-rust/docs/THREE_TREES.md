@@ -2865,7 +2865,7 @@ interface, revisited".)
 | T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
-| T6g | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
+| T6g (the rules done, see "T6g: the rules on operands"; the nullish test of two targets is open) | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
@@ -8581,14 +8581,7 @@ printer. The one program tried has its comma moved out before (`g(),
 `record_rest`, `template`, `json`. What the naming pass reads is still in
 `walk.rs` ("The opt-in printer on the builder").
 
-**Taking a literal apart (T6g).** `Js::unpack_rev` moves the operands out
-of the arena vector of the node, last first: the elements as they are
-(`element.argument` of a spread is the `Spread` node), the values of the
-properties between `leading` and `trailing`, a new `undefined` for each
-entry of the run of `omitted`. The keys stay in the pool the payload names
-(for a block, `Shape::info`). `Js::take_operands` is the same with the
-node kept, and `Js::refill` is the constructor again with that id.
-`operand` reads each of these places, for every form, in the tests.
+**Taking a literal apart:** "T6g: the rules on operands".
 
 **Found for later slices.**
 
@@ -8605,14 +8598,49 @@ node kept, and `Js::refill` is the constructor again with that id.
   `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
 - *T6f (done).* A `Spread` that is no element or argument has no form, and
   the lowering makes none: every constructor asserts it.
-- *T6g.* The row of a string literal has no id of its text
-  (`Builder::string` takes a `&str` and writes payload 0), which J-E1,
-  J-E2 and J-M12 read by "T6 design" (b): the constructor takes the id.
+- *T6g (done).* The row of a string literal holds the id of its text.
 - *T6v.* `Js::operand` is specified as O(1) (`bir/lower/js.rs`); for a
   block with fields left out the builder's is O(log of those): the doc
   comment of the interface says so, or the callers that read every operand
   walk the block once. `Js` returns `E` and not `Result`: the implementation keeps the
   first `Unsupported` and gives the unit up at its end.
+
+#### T6g: the rules on operands
+
+`emit/rules_e.rs`: J-E1 to J-E4 and J-E8 over handles, `equal`, and a node taken
+apart. The rules in use were compared with OCaml's arm by arm first; what
+differed was in `===` and in what `bin` folds, and is mended in the rules in use.
+
+1. *A rule reads the rows of the operands where those are*, not a flag above
+   them: `x.length >= 0` asks the row of `x`. What it drops it releases, and the
+   lowering is told each reference (`Ground::released`).
+2. *`Ground` is what a rule asks of the pools*: the text of an id, an id for a
+   text, whether two variables are one (`j_origin`), whether two tags are equal.
+   Five questions, so that `emit/` does not name `Bir`.
+3. *J-E8 turns a comparison and a junction where they are.* They keep their id
+   and their location, as OCaml's `{e with ...}` does; a literal gets a new node
+   without one. The flags of a junction are computed again from its operands: a
+   `||` over two `===` may print as one nullish test, the `&&` it was may not.
+4. *Whether a junction can be negated is a walk of its own*, before anything is
+   turned: a part that cannot leaves the whole as it was. A flag for it in the
+   row would be wrong after a substitution.
+5. *J-E1 keeps an operand that waits on the operand stack*, so a chain needs no
+   stack of its own.
+6. *`equal` is partial, as OCaml's `eq_expression`*: a float, a string append and
+   a function are unequal to themselves. The tag information of a block is
+   compared, and what the block leaves out.
+7. *`unpack_rev` gives back what the constructor was given*: the `undefined` of
+   an optional field and the unit value of a call are made again, the tag of a
+   variant is left behind. `take_operands` leaves an empty node with the id and
+   the row; the way back (`Js::refill`) is the constructor of that kind. A
+   function literal and a JSX element are not taken apart: no caller does.
+
+*Open.* The seal's test of `x === null || y === undefined` needs another
+equality than `equal`. OCaml's is structural (`js_dump.ml:819`, `e1 = e2`): a
+function without parameters is equal to its like, one with parameters is not,
+because its identifiers differ, and with a source map two located nodes are not
+equal, so `r.b === null || r.b === undefined` stays two tests. The printer in use
+compares texts.
 
 #### T6: forms where OCaml's program does not run
 
@@ -8992,7 +9020,6 @@ too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
   prints as `delete(x)`, which `reformat` writes `delete x`: the seal writes the
   operator. The flat sequence is the seal's too (finding 5). A function under an identity
   `Some` that is an arrow's body gets its parentheses from `write_arrow`.
-- *T6g.* A string literal's payload is the id of its text.
 - *T6v.* `for_range` takes a variable for the bound, always; the replay names
   the one `finish_of` gives. A label is an id: `Js` gives its `StrId`.
   `jsx_element` is `jsx` with an `Element` made from the `JsxHeader`.

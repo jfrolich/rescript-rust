@@ -12208,6 +12208,10 @@ fn finalize_variant_node(
     }
 }
 
+/// OCaml `contains_gadt` (typecore.ml:2369-2388): whether a constructor of a
+/// generalized type is named anywhere in `pat`. The patterns are named one by
+/// one, as in `iter_ppat` (2345-2358): one left out types its case without the
+/// equations and existentials it brings. One step a node.
 fn pattern_contains_generalized_constructor(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -12257,6 +12261,11 @@ fn pattern_contains_generalized_constructor(
                     pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(*inner))
                 })
         }
+        crate::parser::ast::PatternDesc::Ppat_variant(inner) => {
+            tctx.arena.pat_list(inner.1.txt).iter().any(|inner| {
+                pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(*inner))
+            })
+        }
         crate::parser::ast::PatternDesc::Ppat_alias(inner, _) => {
             pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(*inner))
         }
@@ -12288,7 +12297,14 @@ fn pattern_contains_generalized_constructor(
         crate::parser::ast::PatternDesc::Ppat_exception(inner) => {
             pattern_contains_generalized_constructor(tctx, env, tctx.arena.get_pat(*inner))
         }
-        _ => false,
+        crate::parser::ast::PatternDesc::Ppat_any
+        | crate::parser::ast::PatternDesc::Ppat_var(_)
+        | crate::parser::ast::PatternDesc::Ppat_constant(_)
+        | crate::parser::ast::PatternDesc::Ppat_interval(_)
+        | crate::parser::ast::PatternDesc::Ppat_type(_)
+        | crate::parser::ast::PatternDesc::Ppat_variant_spread(_)
+        | crate::parser::ast::PatternDesc::Ppat_unpack(_)
+        | crate::parser::ast::PatternDesc::Ppat_extension(_) => false,
     }
 }
 
