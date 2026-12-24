@@ -587,6 +587,12 @@ jobs:
         run: |
           node tests/build_tests/js_set_of_literal/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_set_of_literal/input.js
+      # The OCaml compiler writes a reference to a variable of another function
+      # here, so the program is run as well.
+      - name: Run a function the output holds twice
+        run: |
+          node tests/build_tests/copied_function_blocks/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/copied_function_blocks/input.js
       # JavaScript that needs parentheses the OCaml compiler leaves out has no
       # reference output, so it is run, as both printers write it.
       - name: Run JavaScript the OCaml compiler writes without parentheses

@@ -15,8 +15,6 @@ pub(super) struct Gen<'a> {
     /// each seed.
     blocks: Vec<(Ident, Shape)>,
     projections: bool,
-    /// A recursive group with blocks was made.
-    grouped: bool,
     /// Functions in scope with their arity; one is used up to `uses` more
     /// times.
     functions: Vec<(Ident, usize, u32)>,
@@ -186,6 +184,11 @@ impl Gen<'_> {
             }
             8 if self.fuel > 0 => self.effect(),
             9 if self.fuel > 0 => self.function().0,
+            // A variable an assignment can change before the read.
+            10 if !self.mutable.is_empty() => {
+                let at = self.next(self.mutable.len() as u64) as usize;
+                self.a.var(self.mutable[at])
+            }
             _ => self.atom(),
         }
     }
@@ -216,7 +219,6 @@ impl Gen<'_> {
                 let (f, g, second) = (self.id(&["f"]), self.id(&["g"]), self.id(&["t", "u"]));
                 let other = Shape::ALL[self.next(6) as usize];
                 self.blocks.extend([(id, shape), (second, other)]);
-                self.grouped = true;
                 let member = |this: &mut Self| {
                     if this.next(3) == 0 { return this.constant() }
                     let (one, two) = (this.projection(), this.effect());
@@ -595,16 +597,11 @@ impl Gen<'_> {
 /// The function of the seed: with block literals and reads of them when
 /// `projections` is set. Its variables have the stamps from `stamps` on.
 pub(super) fn unit_from(a: &mut LamArena, seed: u64, fuel: i32, projections: bool, stamps: i32) -> Lam {
-    made_from(a, seed, fuel, projections, stamps).0
-}
-/// The function of `unit_from`, and whether it has a recursive group with
-/// blocks.
-fn made_from(a: &mut LamArena, seed: u64, fuel: i32, projections: bool, stamps: i32) -> (Lam, bool) {
     let (p, q) = (Ident::new("a", stamps + 20, IdentFlags::NONE), Ident::new("b", stamps + 21, IdentFlags::NONE));
-    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: stamps + 1_000, values: vec![p, q], mutable: vec![], blocks: vec![], projections, grouped: false, functions: vec![], fuel };
+    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: stamps + 1_000, values: vec![p, q], mutable: vec![], blocks: vec![], projections, functions: vec![], fuel };
     for _ in 0..4 { g.next(2); }
     let body = g.body();
-    (g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE), g.grouped)
+    g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE)
 }
 
 /// `let run = root`, exported, as a unit.
@@ -655,12 +652,7 @@ fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> Stri
 pub(super) fn random_unit(seed: u64, copied: bool, projections: bool) -> Option<Compared> {
     let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32, projections, 0);
     let mut a = LamArena::new();
-    let (root, grouped) = made_from(&mut a, seed, 2 + (seed % 12) as i32, projections, 0);
-    if copied && grouped {
-        // The backend in use writes a program that does not run
-        // (`a_copy_of_a_function_reads_its_own_blocks`).
-        return None;
-    }
+    let root = build(&mut a);
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
     let legacy = |order: &[u8]| if copied { legacy_copied(build, order, &assignable) } else { legacy_text_assigning(build, order, &assignable) };
     let new = |order: &[u8]| if copied { new_copied(build, order) } else { new_text(build, None, order).0 };

@@ -60,6 +60,7 @@ fn flatten_and_mark_dead_program(
         id_gen,
         assignable,
         substitution: HashMap::new(),
+        known: Vec::new(),
         written: HashSet::new(),
         jsx_preserve,
     };
@@ -73,6 +74,7 @@ fn flatten_and_mark_dead_program(
     // is not reachable from the second result.
     if !subst.written.is_empty() {
         subst.substitution.clear();
+        subst.known.clear();
         substituted = subst.block_items(&mut program.arena, &block);
     }
     program.block = substituted;
@@ -85,6 +87,9 @@ struct Substitute<'g> {
     /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
     assignable: &'g HashSet<Ident>,
     substitution: HashMap<Ident, Expr>,
+    /// The keys of `substitution`, in the order they were entered: those of a
+    /// function literal are taken out where it ends.
+    known: Vec<Ident>,
     /// The items `x[i]` and `x.f` some assignment writes, for `x` in
     /// `substitution`: not the value they were built with any more. Empty but
     /// for a program that writes to an immutable value through an external.
@@ -146,6 +151,7 @@ impl Mapper for Substitute<'_> {
                     ExprKind::CamlBlock(rewritten_items, MutableFlag::Immutable, tag),
                 );
                 self.substitution.insert(decl.ident, rewritten_value);
+                self.known.push(decl.ident);
 
                 let new_var = j.var_id(VarDecl {
                     value: Some(rewritten_value),
@@ -235,6 +241,20 @@ impl Mapper for Substitute<'_> {
                 };
                 let id = j.jsx_id(mapped);
                 j.rekind_expr(expr, ExprKind::Jsx(id))
+            }
+            // A block is known inside the function that declares it. OCaml keeps
+            // it (js_pass_flatten_and_mark_dead.ml:176), and a literal that
+            // stands twice (`simplify_and_`, js_exp_make.ml:893-901) then
+            // reads, above its own block, the elements of the other one, which
+            // are not in scope: that program does not run
+            // (`copied_function_blocks`, tests/build_tests).
+            ExprKind::Fun(_) => {
+                let outer = self.known.len();
+                let mapped = map_expression_children(self, j, expr);
+                for ident in self.known.drain(outer..) {
+                    self.substitution.remove(&ident);
+                }
+                mapped
             }
             _ => map_expression_children(self, j, expr),
         }

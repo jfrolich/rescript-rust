@@ -1,0 +1,1 @@
+- A function that the output repeats, for example on the right of `&&`, no longer reads a variable of its other copy when it holds a recursive group with a record, tuple or module.

@@ -445,9 +445,9 @@ fn an_argument_that_becomes_undefined_is_written() {
 #[test]
 fn a_copy_of_a_function_reads_its_own_blocks() {
     // Two of the function: each declares its elements, and a read that
-    // stands before its block stays in both. The backend in use maps one
-    // shared literal twice, as OCaml does: the second time it knows `x` from
-    // the first, and its `f` reads the `x_0` of the other function.
+    // stands before its block stays in both. OCaml maps one shared literal
+    // twice: the second time it knows `x` from the first, and its `f` reads the
+    // `x_0` of the other function.
     let names @ [f, x, w] = [id("f", 20), id("x", 21), id("w", 22)];
     let build = |a: &mut LamArena| {
         let read = item(a, x, 1);
@@ -458,9 +458,9 @@ fn a_copy_of_a_function_reads_its_own_blocks() {
     };
     let text = new_copied(build, &[]);
     let shared = legacy_copied(build, &[1, 3, 4, 5], &Default::default());
-    assert!(shared.contains("let f = () => ext(x_0);\n    let x_0$1 = "), "{shared}");
+    assert_eq!(text, shared);
     let parts: Vec<_> = text.split("(a => {").collect();
-    assert!(parts.len() == 3 && parts[2].starts_with(parts[1].trim_end()) && shared.contains(parts[1]), "{text}\n{shared}");
+    assert!(parts.len() == 3 && parts[2].starts_with(parts[1].trim_end()), "{text}");
     assert_eq!((text.matches("let f = () => ext(x[0]);").count(), text.matches("() => ext(x_0)").count()), (2, 2), "{text}");
 }
 
