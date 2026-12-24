@@ -347,7 +347,7 @@ pub fn check_exits(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()
     let legacy_counts = crate::lambda::lam_pass_exits::count_helper(&legacy, expected);
     if counts.iter().filter(|&&count| count != 0).count() != legacy_counts.len()
         || legacy_counts.iter().any(|(&label, &count)| {
-            imported.arena.pools.catch_labels.get(&(label as u32))
+            imported.arena.pools.catch_labels.get(&crate::bir::label_in(label))
                 .and_then(|header| counts.get(header.index())) != Some(&count)
         })
     {

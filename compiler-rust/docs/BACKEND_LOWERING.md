@@ -325,7 +325,7 @@ against it.
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
 | K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special case `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
-| K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `continues_toplevel_spine` (C:1513) | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
+| K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `enter_group` | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
 | K12 | Exits, explicit form | `flatten_nested_caches` (C:190), `compile_staticcatch_effect_output` (C:3378) and its three siblings, the four `compile_multi_staticcatch_effect_output` (C:3267) siblings, `emit_multi_staticcatch_prelude` (C:6441), `compile_exit_dispatch` (C:6528), `compile_static_raise_jump_output` (C:3173), `next_static_jump_exit_code` (C:6334) | `let exit = 0`, the handler parameters, the body, a dispatch on `exit` | a jump-stack entry with `order > 0`; one function for all continuations (4.1) |
 | K13 | Exits, cheap form (the handler follows the body) | `compile_fallthrough_staticcatch_return_output` (C:3463), `compile_fallthrough_static_raise_return_output` (C:3485), `with_fallthrough_return_handler` (C:3516) | the handler parameters, the body, the handler | a jump-stack entry with `order = -1` (`add_pseudo_jmp`) |
 | K14 | Exits, choice of the form | `compile_staticcatch_in_return` (C:3091), `staticcatch_takes_pseudo_jump` and the predicates in the index (before S3.5: `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump` and eighteen more, deleted there, 4.6) | a boolean | one test: the continuation is `Effect(Return(Named { in_catch: false, .. }))`, the flattened table has one handler, and the handler has no `HAS_EXIT` flag (4.1). No walk |
@@ -389,7 +389,7 @@ Every function name of the files below, by row.
 | H2 | `resolve_cmj_module_field_lambda_any` 1193, `resolve_cmj_module_field_lambda` 1211, `resolve_cmj_module_field_arity` 1222, `module_field_apply_target` 1243, `compile_external_field_apply` 1266 |
 | H8 | `try_statement` 1391, `compile_try_finally` 1400 |
 | H9 | `collect_record_spread_overrides` 1424, `try_compile_record_spread` 1450 |
-| K11 | `continues_toplevel_spine` 1513, `with_switch_depth` 1988, `with_fresh_loop_label_counter` 2034, `push_loop` 2044, `pop_loop` 2050, `ensure_current_loop_label` 2059 |
+| K11 | `enter_group`, `with_switch_depth` 1988, `with_fresh_loop_label_counter` 2034, `push_loop` 2044, `pop_loop` 2050, `ensure_current_loop_label` 2059 |
 | K1 | `compile_expr` 1529, `compile_short_circuit_expr` 2794, `compile_short_circuit_js` 2806 |
 | K3 | `compile_effect_block` 2541, `compile_effect_block_output` 2554, `compile_if_effect_output` 4761, `compile_switch_effect_block` 5800, `compile_switch_effect_block_inner` 5814, `compile_string_switch_effect_block` 5886, `compile_string_switch_effect_block_inner` 5895 |
 | H7 | `compile_for_loop` 2074, `compile_for_of` 2154, `lower_ocaml_for_range_direction` 6717 |
@@ -654,10 +654,9 @@ A `Seq` is free (1.5) when the head has no statements and the second part is
 free.
 
 **Top-level groups.** The legacy code lowers the whole unit as one expression
-and recognises the top-level spine while doing so: a `Let`, `LetRec` or `Seq`
-whose rest is another `Let`, `LetRec`, `Seq` or the export block, outside any
-loop (`continues_toplevel_spine` (C:1513)), lowers its binding or head with a fresh
-label counter. OCaml lowers a list of groups (`lam_compile_main.ml`). The new
+and carries the next top-level group along (`next_group`): the root, then the
+rest of each `Let`, `LetRec` or `Seq` on the spine. Each lowers its binding or
+head with a fresh label counter; a binding inside a function does not. OCaml lowers a list of groups (`lam_compile_main.ml`). The new
 lowering walks the spine in a loop of its own (no recursion on the spine,
 which is as long as the module) and lowers each group; the label schedule is
 per group (4.5). Heads of the top-level spine that are a variable, constant
@@ -973,7 +972,7 @@ value, it has no statements".
 | R3 | **A** (`compile_if_assignment_block` (C:4873)) | `A(id)(t)`, `A(id)(e)`, once | `compile_test_assignment_block` (C:4895): if `c` is `!c'` and `E` is not empty, the branches are swapped and `c'` is the test (`normalize_if_assignment_merge_order` (C:6595)); if each branch is the single statement `id = x`: `id = cond(c, x_t, x_e)`; else `if_(c, T, E)` |
 | R4 | **E** (`compile_if_effect_output` (C:4761)) | `V(t)`, `V(e)`. Then, depending on the result, `E(e)`, or `E(t)`, or both | below |
 | R5 | **R** (`compile_if_return_output` (C:5144)) | `R(t)`, `R(e)`; then, unless the fold of the first stage applies, `V(t)`, `V(e)` | below |
-| R6 | **R** in a tail loop (`compile_tail_loop_if_return_output` (C:4086)) | if neither branch contains a self tail call: `V(t)`, `V(e)`. Then `R(t)`, `R(e)` | below |
+| R6 | **R** in a tail loop (`compile_tail_loop_if_return_output` (C:4086)) | `V(t)`, `V(e)`, where a self tail call is a statement. Then `R(t)`, `R(e)` | as R5 |
 
 Row R4, in order (`remove_pure_subexpression` (E:96) is J-M0):
 
@@ -1002,11 +1001,13 @@ At first legacy built the value from the statements of the two returns. That
 lost the nesting of a sequence, and took the statement `c();` of a conditional
 with pure arms for a value, so branches were merged that OCaml keeps apart.
 
-Row R6: both free (when tried): `return cond(c, t, e)`, finished. Else
-`T = R(t)`, `E = R(e)`: if the test is a conjunction, `T` ends in `continue`
-and `E` ends in `return`, `throw` or `break`: a plain `if (!c) E'` followed by
-`T`, where `E'` is `E` with a leading guard merged
-(`merge_terminal_guard_fallthrough_else` (C:6750)); else `if_(c, T, E)`.
+Row R6 had a rule of its own, for a test that is a conjunction: a guard that
+OCaml does not print. It is removed from both lowerings.
+
+The values asked first are thrown away when a branch needs statements, and a
+nested conditional is then asked again at each level. Legacy remembers which
+nodes need statements (`compile_tail_value`), so each node is compiled a
+constant number of times.
 
 **The new lowering.** OCaml has one rule for rows R5 and R6
 (`lam_compile.ml:1636-1712`): the branches are lowered in **VR**; both free
@@ -1023,9 +1024,9 @@ test in row R6 approximates. The new lowering therefore implements:
 | **E** | `E` | row R4 step 1 on the two `Free`s | row R4 steps 2 to 4, where a `Free` branch that is needed as statements is realized in **E** |
 | **R** | `R` | `return cond(c, t, e)`, finished | `S.if_` on the two outputs, with the block wrapper of row R5 step 2 |
 
-Row R5 step 2's wrapper and row R6's guard merge are legacy forms
-that OCaml reaches through `S.if_` and block wrappers. They are ported as
-written and are the first place to look when `Check` reports a difference in
+Row R5 step 2's wrapper is a legacy form
+that OCaml reaches through `S.if_` and block wrappers. It is ported as
+written and is the first place to look when `Check` reports a difference in
 a conditional. Row R5 had a step 0 without a counterpart in OCaml: in a
 function that returns unit, `(if c unit unit)` was the test alone, called
 finished, so a switch case ran into the next one. Both lowerings had it, so
@@ -1035,9 +1036,7 @@ at the end of a function only (js_dump.ml `function_body`).
 S3.6 also found a separate legacy discrepancy: R6's value probe changed a
 short circuit under a conditional to `&&`/`||`, unlike OCaml's
 `NeedValue should_return`; `compile_tail_value` keeps the conditional. `tests/tests/src/lowering_tail_short_circuit.res`
-is the reference-compiler fixture. R6 retains the block produced by `S.if_`
-when it follows statements of the test; the explicit conjunction/continue
-guard remains unwrapped.
+is the reference-compiler fixture.
 
 `realize(Free::Cond { test, then_, else_ }, k)`:
 
@@ -1744,12 +1743,11 @@ branches with `NeedValue should_return`
 (`compiler/core/lam_compile.ml:1636-1644`); the discarded probe allocates
 `loop_0`, and the retained return lowering allocates `loop_1`. The legacy
 Rust return lowering previously retained the first pass and printed
-`loop_0`. It now saves the existing label counter before lowering return
-branches. If that lowering allocated labels, it resets the counter to the
-saved value, performs the value probe, and lowers the retained return
-branches with the resulting counter. The decision uses the counter already
-maintained by label allocation, not another traversal of the Lambda body.
-Ordinary foldable conditionals require no additional value probe. Labels
+`loop_0`. It now asks for the values first and remembers, per node and
+continuation, how many labels a discarded lowering used up
+(`discarded_labels`). In a unit without `break` and `continue` nothing is
+lowered to count labels. The counts can double at each level, so the counter
+wraps around at 31 bits. Labels
 are allocated lazily, not on entering a loop
 (`compiler/core/lam_compile_context.ml:92-102`).
 
@@ -1764,8 +1762,8 @@ The rule lives in `bir/lower/label.rs`. Only retained lowering builds J:
   statements and jumps, including copied untagged arms, share that handle.
   Group finalization aliases its string-pool entry to the numbered spelling;
   no J traversal or per-user patch list is needed.
-- During the same source traversal, a pooled event program summarizes six
-  continuation classes: **V**, **D**, **A**, **E**, **R**, and named tail-loop
+- During the same source traversal, a pooled event program summarizes seven
+  continuation classes: **V**, **VR**, **D**, **A**, **E**, **R**, and named tail-loop
   **R**. **D** cannot alias **A** (it probes conditional branches), nor **V**
   (only **V** resets counters along a top-level binding spine).
 - Each summary is a pair: internal allocations and the offset of the first
@@ -2242,16 +2240,14 @@ cites its row. "E" rows are `js_ir::build::exp`, "S" rows are
 `js_ir::build::stmt`, "M" rows are `js_exp_make.rs`. A constructor not listed
 builds its node as given.
 
-Purity. Two predicates exist and differ: `expression_has_no_side_effects` (B:102)
-("pure" below) and `js_expr_no_side_effects` (E:15) ("strictly pure"), which is
-the same except that `**`, `/` and `%` require a literal right operand:
-for integers, `**` accepts any exponent while `/` and `%` require nonzero;
-float literals always qualify (including zero); bigint `**` requires the
-positive-sign marker, while bigint `/` and `%` reject the digit spelling
-`"0"`. These are the legacy predicate's exact syntactic tests, not a general
-JavaScript exception analysis.
-The E and S rows use the first, the M rows and the lowering the second,
-except where a row says otherwise. Both are node flags in `Bir` (section 7).
+Purity is one predicate, `expression_has_no_side_effects` (B:102; "pure"
+below), as in OCaml (`js_analyzer.ml:105`). `**`, `/` and `%` throw on some
+bigints and the operand types are not known, so they require a literal right
+operand that cannot throw: for integers, `**` accepts any exponent while `/`
+and `%` require nonzero; float literals always qualify (including zero);
+bigint `**` requires the positive-sign marker, while bigint `/` and `%` reject
+the digit spelling `"0"`. `Bir` keeps it in the node flags `PURE` and `STRICT`
+(section 7).
 
 "Equal" is `ocaml_eq_expression` (B:237) for expressions and `ocaml_eq_block` (B:217)
 for statement lists: structural equality on a fixed set of kinds, false for
@@ -2501,7 +2497,7 @@ levels and does not carry the L flag.
 | `free_variables(body)` | `compile_for_of` (C:2154) | `uses[v] == 0` |
 | `arena_assigned_variables` (whole unit, and per inlined body in `extend_assignable` (A:280)) | `delay_safe` (A:28) | `ASSIGNED` |
 | `expression_has_no_side_effects` (B:102) | J-E2, J-E4, J-E5, J-E6, J-E7, J-S3 | J flag `PURE` |
-| `js_expr_no_side_effects` (E:15) | the lowering, the M rows | J flag `STRICT` (pure, and no `**`, `/`, `%` that may throw) |
+| the same | the lowering, the M rows | J flag `STRICT`: `PURE` under a second name |
 | `is_pure_subexpression` (E:146) | J-M0 | J flag `J_SUBEXPR`, reusing L `DEAD`; distinct from both purity predicates |
 | `delay_safe` (A:28) | sequencing | J flag `DELAY_SAFE`. It depends on `ASSIGNED` of the variables in the expression, which is final before lowering starts: an assignment the lowering builds (a result temporary, a handler parameter) does not set it in the lowering's arena, as the legacy `assignable` set holds the targets of L assignments only |
 | `runs_no_code` (A:90) | sequencing | Iterative inspection of the owned record-field spine; unknown property reads stop it. Variables read the final `JS_GLOBAL` fact. This predicate differs from `J_SUBEXPR` and does not share its bit |
@@ -3692,10 +3688,8 @@ there, in the section named.
    is that of the pass whose output is kept (3.8). OCaml and the legacy code
    already differ in identifier numbers (OCaml creates `exit` for the cheap
    form and lowers a switch's default before its cases); neither is visible.
-5. "Folding in JS smart constructors": two different purity predicates are
-   in use (`expression_has_no_side_effects` (B:102) and
-   `js_expr_no_side_effects` (E:15); section 6), and the lowering builds some
-   nodes plainly so that a rule does not fire (section 6.3).
+5. "Folding in JS smart constructors": the lowering builds some nodes plainly
+   so that a rule does not fire (section 6.3).
 6. The files of A.5 are about 16,000 lines, not 15,000 (C 7,938, V 1,948, X
    1,452, U 1,302, P 1,042, E 895, A 587, O 417, K 274, S 85).
 

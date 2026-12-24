@@ -79,7 +79,7 @@ allocator.
   (`lambda/js_pass_tailcall_inline.rs`).
 - **Reads.** (a) The number of `Var` occurrences of every local in the whole
   JS program before the pass (`UseCounts`); (b) whether a declaration's value
-  is strictly pure (`js_expr_no_side_effects`); (c) the export set; (d) the
+  is strictly pure (`expression_has_no_side_effects`); (c) the export set; (d) the
   set of functions called by the final `return f(...)` of some block
   (`collect_tail_callees`); (e) at the site: the last statement of a block is
   `return f(args)`, `f` is a variable with status `OncePure` bound by a
@@ -2536,7 +2536,7 @@ adds one pool in T6c: `Shape` (16 bytes, blocks only: what the print form
 adds to the operands and leaves out of them; as built in "T6c: the shaped
 literals").
 
-*Flags.* `PURE` (B:102), `STRICT` (E:15), `DELAY_SAFE` (A:28), `SUBEXPR`
+*Flags.* `PURE` (B:102), `STRICT` (the same fact), `DELAY_SAFE` (A:28), `SUBEXPR`
 (E:146), `DUPLICABLE` (X:60), each computed from the operands' rows in
 O(arity) as `bir/j/facts.rs` does today; `HAS_FUN` (a function literal at
 or below) and `SEAL` (the seal has work at or below: (e)), both the "or" of
@@ -8684,7 +8684,7 @@ mark, `record_rest` one more per label. The doc comments say the rest.
 | `block_literal(mark, tag, info, mutability)` | mutability, the index of its `Shape` | bytes of the names | all | all | no | no |
 | `optional(value, identity)` | identity, 0 | - | operand | operand | no | no |
 | `spread(value)`, `await_(value)` | 0, 0 | - | no | no | no | no |
-| `template(segments, mark, info)` | 1 without interpolation, `info` | bytes of the segments | all | all | without interpolation | yes |
+| `template(segments, mark, info)` | 1 without interpolation, `info` | bytes of the segments | all | all | without interpolation | without interpolation |
 | `tagged(tag, segments, mark, info)` | 0, `info` | bytes of the segments | all, the tag too | no | no | no |
 | `json(text, info)` | 0, `info` | the text is parsed | yes | yes | yes | no |
 | `flat_call(callee, args)` | 0, 0 | - | no | no | no | no |
