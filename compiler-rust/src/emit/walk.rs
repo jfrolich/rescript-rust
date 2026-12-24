@@ -129,42 +129,22 @@ pub(super) fn else_if(a: &JsArena, body: &[Stmt]) -> Option<Stmt> {
     }
 }
 
-/// Legacy rewrites x === null || x === undefined to x == null when the
-/// rendered targets match. For identical variables/qualified paths this can
-/// be proven without rendering or allocating; other target comparisons remain
-/// a specific fallback. Only the retained left target is met by naming.
-pub(super) fn nullish_target(
-    a: &JsArena,
-    op: BinOp,
-    l: Expr,
-    r: Expr,
-) -> Result<Option<Expr>, Unsupported> {
+/// The `x` of `x === null || x === undefined`, in either order, which prints as
+/// one test (js_dump.ml:811-820): naming meets the left target only.
+pub(super) fn nullish_target(a: &JsArena, op: BinOp, l: Expr, r: Expr) -> Option<Expr> {
     if op != BinOp::Or {
-        return Ok(None);
+        return None;
     }
-    let (ExprKind::Bin(BinOp::EqEqEq, x, lx), ExprKind::Bin(BinOp::EqEqEq, y, ly)) =
-        (a.ek(l), a.ek(r))
-    else {
-        return Ok(None);
+    let (ExprKind::Bin(BinOp::EqEqEq, x, lx), ExprKind::Bin(BinOp::EqEqEq, y, ly)) = (a.ek(l), a.ek(r)) else {
+        return None;
     };
-    if !matches!(
+    let pair = matches!(
         (a.ek(lx), a.ek(ly)),
         (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null)
-    ) {
-        return Ok(None);
-    }
-    let same = x == y
-        || match (a.ek(x), a.ek(y)) {
-            (ExprKind::Var(x), ExprKind::Var(y)) => a.ident(x).same(&a.ident(y)),
-            (ExprKind::Qualified(x), ExprKind::Qualified(y)) => a.qual(x) == a.qual(y),
-            _ => false,
-        };
-    if same {
-        Ok(Some(x))
-    } else {
-        Err(Unsupported("nullish comparison target equality"))
-    }
+    );
+    (pair && crate::js_ir::equal::same_expression(a, x, y)).then_some(x)
 }
+
 /// Children in legacy print order, with their original field indices.
 /// `print_caml_block` skips only literal Undefined optional fields: such a
 /// node cannot contain any identifiers. The legacy free-variable scan visits
