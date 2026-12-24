@@ -969,13 +969,14 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let names::Storage { plan, shake, .. } = &mut self.names;
             shake::shake(&mut self.js, &mut self.arena, &mut block, plan, shake);
         }
-        let modules = self.modules();
+        let mut modules = self.modules();
         let mut asked_modules = std::mem::take(&mut self.registered_modules);
         asked_modules.truncate(self.asked_modules);
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
         let replayed = self.replay_names(&mut block, &modules, &mut printed);
+        self.keep_first_named(root, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
@@ -1022,8 +1023,9 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// imported in (lam_compile_main.ml:425-450): those a reference is left to
     /// that is no dynamic import (js_fold_basic.ml:31-49; a reference in a
     /// declaration that is not printed counts), and those with an effect that
-    /// were asked for or that the source names ([`State::registered_modules`]). The first of two entries of one module stays, which says
-    /// whether it is imported statically
+    /// were asked for or that the source names
+    /// ([`State::registered_modules`]). The first of two entries of one module
+    /// stays, which says whether it is imported statically
     /// (`Lam_module_ident.Cmp` does not compare that).
     ///
     /// A module of the source and a runtime module of the same name are one
@@ -1070,12 +1072,32 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                     && a.id == b.id
                     && resolver.is_none_or(|resolver| resolver.resolve_module_path(a) == resolver.resolve_module_path(b)))
         };
-        let printed = &mut self.arena.js_scope.as_mut().expect("lowering scope").printed_import;
+        let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+        let has_option = scope.wrapped_options > 0;
+        let is_referenced = |import: ImportId| {
+            let module = &modules[import.index()];
+            !module.dynamic_import
+                && (is_used(&scope.import_uses, import)
+                    || has_option && matches!(module.kind, crate::js_ir::Kind::Runtime) && module.id.name() == "Primitive_option")
+        };
+        let shared = &mut self.import_storage.shared;
+        shared.clear();
+        let printed = &mut scope.printed_import;
         printed.clear();
         printed.extend((0..modules.len() as u32).map(ImportId));
         list.dedup_by(|import, first| {
             let same = is_same(*import, *first);
             if same {
+                // The source's entry is sorted first; a reference decides.
+                let two_kinds = modules[import.index()].kind != modules[first.index()].kind;
+                if two_kinds && is_referenced(*import) && !is_referenced(*first) {
+                    for printed in printed.iter_mut().filter(|printed| **printed == *first) {
+                        *printed = *import;
+                    }
+                    *first = *import;
+                } else if two_kinds && is_referenced(*import) {
+                    shared.push([*first, *import]);
+                }
                 printed[import.index()] = *first;
             }
             same

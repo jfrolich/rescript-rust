@@ -409,6 +409,55 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
     }
 }
 
+/// `Primitive_option` as the source names it (`own`), as the compiler asks
+/// for it to unwrap an option (`unwrap`) and for `Some(value)` (`some`), in the
+/// order of `parts`, each the value of a declaration of its own that is
+/// exported, or of a dead one (`dead`). The kind of the one entry.
+fn kind_of_shared(parts: &[&str]) -> crate::js_ir::Kind {
+    let mut a = LamArena::new();
+    let (mut items, mut exports) = (vec![], vec![]);
+    for (at, part) in parts.iter().enumerate() {
+        let argument = ext_call(&mut a, &[]);
+        let value = match *part {
+            "own" => { let member = module(&mut a, "Primitive_option"); call(&mut a, member, &[]) }
+            "dead" => { let member = module(&mut a, "Primitive_option"); lambda(&mut a, &[], member) }
+            "unwrap" => a.prim_raw(Primitive::PvalFromOption, &[argument], LamLoc::NONE),
+            "some" => a.prim_raw(Primitive::Psome, &[argument], LamLoc::NONE),
+            other => panic!("{other}"),
+        };
+        let name = id("p", 70 + at as i32);
+        items.push(declare(name, value));
+        if *part != "dead" { exports.push(name) }
+    }
+    let root = program(&mut a, items, &exports);
+    let required = crate::lambda::lam_compile::collect_possible_required_modules_in_arena(&a, root);
+    let mut compiler = LambdaCompiler::new();
+    let paths = resolver();
+    paths.set_bir_test_path("Primitive_option", &paths.resolve_module_path(&crate::lambda::lam_compile::runtime_module_id("Primitive_option")).unwrap());
+    compiler.module_path_resolver = Some(paths);
+    let (_, check) = compiler.compile_simplified::<true>(a, root, required);
+    let check = check.expect("check mode");
+    let crate::bir::shadow::LowerCheck::Supported(pair) = &check else { panic!("{parts:?}") };
+    let [module] = &pair.programs[1].modules[..] else { panic!("{parts:?} {:?}", pair.programs[1].modules) };
+    let kind = module.kind.clone();
+    crate::bir::shadow::check_lower(check, "Program.res", false).unwrap_or_else(|error| panic!("{parts:?}: {error:#}"));
+    kind
+}
+
+#[test]
+fn the_first_reference_decides_how_a_module_asked_for_twice_is_listed() {
+    // js_fold_basic.ml:31-49: the set keeps the first of two equal modules.
+    use crate::js_ir::Kind;
+    for asked in ["unwrap", "some"] {
+        assert_eq!(kind_of_shared(&["own", asked]), Kind::Ml, "{asked}");
+        assert_eq!(kind_of_shared(&[asked, "own"]), Kind::Runtime, "{asked}");
+        // The source names it, but nothing that is left refers to it.
+        assert_eq!(kind_of_shared(&["dead", asked]), Kind::Runtime, "{asked}");
+        assert_eq!(kind_of_shared(&["dead", asked, "own"]), Kind::Runtime, "{asked}");
+        assert_eq!(kind_of_shared(&["dead", "own", asked]), Kind::Ml, "{asked}");
+    }
+}
+
 #[test]
 fn what_is_removed_shadows_a_global_all_the_same() {
     // js_pass_external_shadow.ml runs before the shake: a binding `location`,
