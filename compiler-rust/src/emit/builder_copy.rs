@@ -185,7 +185,7 @@ impl<'a> Builder<'a> {
     /// The nodes of one tree; the bodies of its literals are left in
     /// `Scratch::dead`.
     fn release_node(&mut self, root: Node<'_, 'a>, given: &mut impl FnMut(Released)) -> u32 {
-        let mut work: Vec<Node> = recycle(std::mem::take(&mut self.tasks));
+        let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
         let mut count = 0;
         work.push(root);
         while let Some(node) = work.pop() {
@@ -292,8 +292,8 @@ impl<'a> Builder<'a> {
         let mut source = std::mem::replace(&mut self.pool, std::mem::take(&mut self.scratch.pool));
         let base = source.len() as u32;
         let result = {
-            let mut work: Vec<Node> = recycle(std::mem::take(&mut self.tasks));
-            let mut order: Vec<Node> = recycle(std::mem::take(&mut self.scratch.order));
+            let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
+            let mut order: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.scratch.order));
             work.extend(expr.map(Node::Expression));
             work.extend(in_flight(&source, list));
             while let Some(node) = work.pop() {

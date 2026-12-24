@@ -873,7 +873,7 @@ fn a_function_that_only_calls_another_is_that_one() {
             [let_(b, 9, literal)]
         });
     }
-    let others: [([u32; 2], u32, u8, Option<&str>, &str); 4] = [
+    let others = [
         ([2, 1], 1, 0, None, "function v9(v1, v2) { return v5(v2, v1); }"),
         ([1, 2], 0, 0, None, "function v9(v1, v2) { return v5(v1, v2); }"),
         ([1, 2], 1, fun::ASYNC, None, "async function v9(v1, v2) { return v5(v1, v2); }"),
