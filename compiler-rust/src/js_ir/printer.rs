@@ -44,6 +44,25 @@ struct MangledNames {
     stamps: Vec<(i32, Name)>,
 }
 
+/// What `level` says besides the precedence of where an expression stands. The
+/// bits are for the expression itself and are read once, where it is printed:
+/// only an arm that prints an operand without brackets passes `HEAD` on.
+mod place {
+    /// In a declaration of a `for` head, not inside brackets: `in` would make
+    /// it a `for ... in`.
+    pub const HEAD: u8 = 0x80;
+    /// The operand of a prefix operator, printed at the level of `**`, which
+    /// JavaScript refuses there.
+    pub const PREFIX: u8 = 0x40;
+    /// Directly behind a `-`: another one would make `--`.
+    pub const MINUS: u8 = 0x20;
+    pub const ALL: u8 = HEAD | PREFIX | MINUS;
+}
+
+/// The level of a branch of a conditional. OCaml has 3, where an arrow function
+/// is an operand too (of `||`); no operator has 2.
+const BRANCH: u8 = 2;
+
 struct FunctionPrintContext<'a> {
     is_method: bool,
     params: &'a [Ident],
@@ -58,6 +77,8 @@ struct FunctionPrintContext<'a> {
     /// An operand, the object of a member read or a tag: an arrow function
     /// has parentheses there. OCaml writes `f === x => x`, no JavaScript.
     operand: bool,
+    /// [`place::HEAD`] for a body that is an expression, or 0.
+    head: u8,
 }
 
 /// A variable reference (`J.vident`): a local identifier or a module member.
@@ -704,11 +725,11 @@ impl<'r> JsPrinter<'r> {
                             this.write("let ");
                             this.write(&id_name);
                             this.write(" = ");
-                            this.print_expression(init_expr, 1);
+                            this.print_expression(init_expr, 1 | place::HEAD);
                             this.write(", ");
                             this.write(finish_name);
                             this.write(" = ");
-                            this.print_expression(end, 1);
+                            this.print_expression(end, 1 | place::HEAD);
                         }
                         // js_dump.ml: `Some ident_expression, (Number _ | Var _)`
                         // prints the start at level 0, and `let i = a, n`
@@ -717,14 +738,14 @@ impl<'r> JsPrinter<'r> {
                             this.write("let ");
                             this.write(&id_name);
                             this.write(" = ");
-                            this.print_expression(init_expr, 1);
+                            this.print_expression(init_expr, 1 | place::HEAD);
                         }
                         // js_dump.ml: `None, _` prints the finish at level 15.
                         (None, Some(finish_name)) => {
                             this.write("let ");
                             this.write(finish_name);
                             this.write(" = ");
-                            this.print_expression(end, 15);
+                            this.print_expression(end, 15 | place::HEAD);
                         }
                         (None, None) => {}
                     }
@@ -1081,6 +1102,7 @@ impl<'r> JsPrinter<'r> {
                         function_ident: Some(&decl.ident),
                         reserved_idents: reserved_idents.as_deref(),
                         operand: false,
+                        head: 0,
                     });
                 } else {
                     self.print_expression(value, 1);
@@ -1177,6 +1199,7 @@ impl<'r> JsPrinter<'r> {
             function_ident,
             reserved_idents,
             operand,
+            head,
         } = context;
         let computed_reserved_idents;
         let reserved_idents = match reserved_idents {
@@ -1261,7 +1284,7 @@ impl<'r> JsPrinter<'r> {
                 if needs_paren {
                     this.write_char('(');
                 }
-                this.print_expression(expr, 0);
+                this.print_expression(expr, if needs_paren || parenthesized { 0 } else { head });
                 if needs_paren {
                     this.write_char(')');
                 }
@@ -1543,23 +1566,6 @@ impl<'r> JsPrinter<'r> {
         }
     }
 
-    /// The operand of a prefix operator. OCaml prints it at level 13, which is
-    /// the level of `**` too (js_op_util.ml:31), and `-x ** y` does not parse.
-    fn print_prefix_operand(&mut self, operand: Expr) {
-        let power = matches!(
-            self.a.ek(strip_some(self.a, operand)),
-            ExprKind::Bin(BinOp::Pow, _, _)
-        );
-        self.print_expression(operand, if power { 14 } else { 13 });
-    }
-
-    /// A branch of a conditional or what is spread, where an arrow function
-    /// needs no parentheses.
-    fn print_branch(&mut self, expr: Expr, level: u8) {
-        let function = matches!(self.a.ek(strip_some(self.a, expr)), ExprKind::Fun(_));
-        self.print_expression(expr, if function { 1 } else { level });
-    }
-
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
         match a.ek(strip_some(a, expr)) {
@@ -1570,6 +1576,12 @@ impl<'r> JsPrinter<'r> {
             ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
             _ => false,
         }
+    }
+
+    /// What is spread: an arrow function needs no parentheses there.
+    fn print_spread(&mut self, expr: Expr) {
+        let function = matches!(self.a.ek(strip_some(self.a, expr)), ExprKind::Fun(_));
+        self.print_expression(expr, if function { 1 } else { 13 });
     }
 
     /// `print_jsx`: an element that `jsx_printable` accepts.
@@ -1743,10 +1755,11 @@ impl<'r> JsPrinter<'r> {
     }
 
     /// `e == null`, which binds like `===` (js_dump.ml `Is_null_or_undefined`).
-    fn print_null_check(&mut self, e: Expr, level: u8) {
+    fn print_null_check(&mut self, e: Expr, level: u8, head: u8) {
         let (out, lft, _) = op_precedence(BinOp::EqEqEq);
+        let head = if level > out { 0 } else { head };
         self.paren_if(level > out, |this| {
-            this.print_expression(e, lft);
+            this.print_expression(e, lft | head);
             this.write(" == null");
         });
     }
@@ -1754,6 +1767,8 @@ impl<'r> JsPrinter<'r> {
     /// Print an expression description
     fn print_expression_desc(&mut self, desc: ExprKind, level: u8) {
         let a = self.a;
+        let (place, level) = (level & place::ALL, level & !place::ALL);
+        let head = place & place::HEAD;
         match desc {
             ExprKind::Null => {
                 self.write("null");
@@ -1776,7 +1791,7 @@ impl<'r> JsPrinter<'r> {
             }
 
             ExprKind::Number(n) => {
-                self.print_number(a.number(n), level);
+                self.print_number(a.number(n), level | place & place::MINUS);
             }
 
             ExprKind::Str(txt) => {
@@ -1837,14 +1852,17 @@ impl<'r> JsPrinter<'r> {
             }
 
             ExprKind::Cond(cond, then_, else_) => {
+                let parenthesized = level > 1;
+                // JavaScript allows `in` between the `?` and the `:`.
+                let head = if parenthesized { 0 } else { head };
                 let print_cond = |this: &mut Self| {
-                    this.print_expression(cond, 3);
+                    this.print_expression(cond, 3 | head);
                     this.write(" ? ");
-                    this.with_indent(1, |this| this.print_branch(then_, 3));
+                    this.with_indent(1, |this| this.print_expression(then_, BRANCH));
                     this.write(" : ");
-                    this.with_indent(1, |this| this.print_branch(else_, 3));
+                    this.with_indent(1, |this| this.print_expression(else_, BRANCH | head));
                 };
-                if level > 2 {
+                if parenthesized {
                     self.print_paren_vgroup(1, print_cond);
                 } else {
                     print_cond(self);
@@ -1857,16 +1875,24 @@ impl<'r> JsPrinter<'r> {
                 {
                     match a.number(n) {
                         Number::Int { i: 0, .. } => {
+                            // `-` before `-x` or `-1` is a decrement in
+                            // OCaml's text.
+                            if place & place::MINUS != 0 && level <= 13 {
+                                self.space();
+                            }
                             self.paren_if(level > 13, |this| {
                                 this.write_char('-');
-                                this.print_prefix_operand(right);
+                                this.print_expression(right, 13 | place::PREFIX | place::MINUS);
                             });
                             return;
                         }
                         Number::Float(float) if float.f == "0." => {
+                            if place & place::MINUS != 0 && level <= 13 {
+                                self.space();
+                            }
                             self.paren_if(level > 13, |this| {
                                 this.write("- ");
-                                this.print_prefix_operand(right);
+                                this.print_expression(right, 13 | place::PREFIX);
                             });
                             return;
                         }
@@ -1877,36 +1903,42 @@ impl<'r> JsPrinter<'r> {
                 if op == BinOp::Or
                     && let Some(target) = self.nullish_or_target(left, right)
                 {
-                    self.print_null_check(target, level);
+                    self.print_null_check(target, level, head);
                     return;
                 }
 
                 let (out, lft, rght) = op_precedence(op);
                 // OCaml keeps shift operators parenthesized even in low-precedence
                 // contexts to preserve the backend's conservative JS byte shape.
-                let needs_paren = level > out || matches!(op, BinOp::Lsl | BinOp::Lsr | BinOp::Asr);
+                let needs_paren = level > out
+                    || match op {
+                        BinOp::Lsl | BinOp::Lsr | BinOp::Asr => true,
+                        BinOp::Pow => place & place::PREFIX != 0,
+                        _ => false,
+                    };
+                let head = if needs_paren { 0 } else { head };
                 self.paren_if(needs_paren, |this| {
                     // `delete(x)` prints as a call and is a prefix operator.
                     let operator = op == BinOp::Pow && is_operator_call(a, left);
-                    this.print_expression(left, if operator { 16 } else { lft });
+                    this.print_expression(left, if operator { 16 } else { lft | head });
                     this.space();
                     this.write(op.to_js_string());
                     this.space();
-                    this.print_expression(right, rght);
+                    this.print_expression(right, rght | head);
                 });
             }
 
             ExprKind::JsNot(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write_char('!');
-                    this.print_prefix_operand(e);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
             ExprKind::JsBnot(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write_char('~');
-                    this.print_prefix_operand(e);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
@@ -1919,7 +1951,7 @@ impl<'r> JsPrinter<'r> {
                     this.print_expression(e, 1);
                     this.write_char(')');
                 } else {
-                    this.print_prefix_operand(e);
+                    this.print_expression(e, 13 | place::PREFIX);
                 }
             }),
 
@@ -1928,7 +1960,7 @@ impl<'r> JsPrinter<'r> {
             // `c ? a : b`. An object needs no parentheses on the right.
             ExprKind::In(prop, obj) => {
                 let (out, lft, rght) = op_precedence(BinOp::Lt);
-                self.paren_if(level > out, |this| {
+                self.paren_if(level > out || head != 0, |this| {
                     this.print_expression(prop, lft);
                     this.write(" in ");
                     let object = matches!(
@@ -2057,7 +2089,7 @@ impl<'r> JsPrinter<'r> {
                 });
             }
 
-            ExprKind::IsNullOrUndefined(e) => self.print_null_check(e, level),
+            ExprKind::IsNullOrUndefined(e) => self.print_null_check(e, level, head),
 
             ExprKind::StringAppend(e1, e2) => {
                 let (out, lft, rght) = op_precedence(BinOp::Plus);
@@ -2079,7 +2111,8 @@ impl<'r> JsPrinter<'r> {
                     directive: info.directive.map(|d| a.text(d)),
                     function_ident: None,
                     reserved_idents: None,
-                    operand: level > 1,
+                    operand: level > BRANCH,
+                    head,
                 });
             }
 
@@ -2090,7 +2123,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Await(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write("await ");
-                    this.print_prefix_operand(e);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
@@ -2118,7 +2151,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Spread(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write("...");
-                    this.print_branch(e, 13);
+                    this.print_spread(e);
                 });
             }
 
@@ -2529,7 +2562,7 @@ impl<'r> JsPrinter<'r> {
         match name {
             PropName::Spread | PropName::RecordSpread => {
                 self.write("...");
-                self.print_branch(value, 13);
+                self.print_spread(value);
             }
             PropName::Lit(_) | PropName::Symbol => {
                 self.print_property_name(name);
@@ -2642,6 +2675,7 @@ impl<'r> JsPrinter<'r> {
 
     /// Print a number
     fn print_number(&mut self, n: &Number, level: u8) {
+        let (minus, level) = (level & place::MINUS != 0, level & !place::MINUS);
         let s = match n {
             Number::Float(f) => normalize_float_literal_for_js(&f.f),
             Number::Int { i, c: Some(c) } => {
@@ -2659,6 +2693,8 @@ impl<'r> JsPrinter<'r> {
 
         if needs_paren {
             self.write_char('(');
+        } else if minus && s.starts_with('-') {
+            self.space();
         }
         self.write(&s);
         if needs_paren {
@@ -4697,6 +4733,22 @@ exception Failed(int)
                 r#"let f = () => { ignore(Some({"__proto__": num()})); g() }"#,
                 r#"({ ["__proto__"]: num() });"#,
             ),
+            // `in` in the head of a loop, outside brackets.
+            (
+                r#"let f = (d, n) => for i in has(d, "k") ? 1 : 2 to n { use(i) }"#,
+                r#"for (let i = ("k" in d) ? 1 : 2; i <= n; ++i) {"#,
+            ),
+            (
+                r#"let f = d => for i in 0 to has(d, "k") ? 1 : 2 { use(i) }"#,
+                r#"for (let i = 0, i_finish = ("k" in d) ? 1 : 2; i <= i_finish; ++i) {"#,
+            ),
+            (
+                r#"let f = d => for i in any(() => has(d, "k")) to 2 { use(i) }"#,
+                r#"for (let i = () => ("k" in d); i <= 2; ++i) {"#,
+            ),
+            // `--` is a decrement.
+            ("let f = x => subint(0, any(neg(x)))", "return - - x | 0;"),
+            ("let f = () => subint(0, any(-1.5))", "return - -1.5 | 0;"),
         ];
         let kept = [
             (
@@ -4728,6 +4780,10 @@ exception Failed(int)
             (
                 r#"let f = () => { ignore(Some(({maybe: num()}: optional))); g() }"#,
                 "{ { maybe: num() }; g(); }",
+            ),
+            (
+                r#"let f = d => for i in any([has(d, "k")]) to 2 { use(i) }"#,
+                r#"for (let i = ["k" in d]; i <= 2; ++i) {"#,
             ),
         ];
         for (source, expected) in changed.into_iter().chain(kept) {
