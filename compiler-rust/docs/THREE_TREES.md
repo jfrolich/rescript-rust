@@ -3277,7 +3277,7 @@ fired. "After the flip" is the file of phase B.
 | J-M9 | `typeof_` | `jm9_typeof` | `rules_m.rs` |
 | J-M11 | `project(a, e, field, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
 | J-M12 | `template` | `jm12_interpolated_template` | `rules_m.rs` |
-| J-M14 | `effect(a, e)`: stages the statements of a value used for its effect; `effect_if_impure` | `jm14_push_effect_expression`, `jm14_push_s_if_empty`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
+| J-M14 | `effect(a, e)`: stages the statements of a value used for its effect | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
 
 What stays a decision of the lowering, in the file it is in today: the
 literal folds of the primitives (`prim_cmp.rs`: `comparison_constant`,
@@ -9638,8 +9638,6 @@ Do exactly this, one commit each, in this order, each pushed when made:
      call.
    - `effect_output`: a lone `Exp` statement gives
      `self.js.take_value`.
-   - `push_s_if_empty`: `self.js.effect_if_impure(.., test, sink)` with
-     the same sink; `self.scratch` is not used.
    - A declaration without a value: `self.js.declare(.., kind, target,
      None)` (`LetKind::Strict` in R1).
    - `merge_assignments`: for each of the two assignment statements,

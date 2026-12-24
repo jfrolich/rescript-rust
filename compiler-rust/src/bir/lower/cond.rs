@@ -6,7 +6,6 @@
 //! before both branches, so no statement is moved once per enclosing
 //! conditional. A run becomes a child list exactly once.
 use super::*;
-use crate::bir::NodeFlags;
 use crate::emit::row;
 use crate::js_ir::BinOp;
 
@@ -44,9 +43,6 @@ pub(super) struct Conditional {
     kind: Kind,
     /// A slot for a declaration is reserved before the head slot.
     declares: bool,
-    /// Row R5 step 1 may apply: neither branch holds a construct that is
-    /// lowered to statements in every continuation (C:5139).
-    folds: bool,
 }
 
 /// Where the output of a conditional starts and where its head slot is. The
@@ -55,15 +51,13 @@ pub(super) struct Conditional {
 struct Parts {
     start: u32,
     head: u32,
-    /// Row R5 step 1 may apply (`Conditional::folds`).
-    folds: bool,
 }
 
 pub(super) const EMPTY: Span = Span { start: 0, len: 0 };
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// K1: C:1812, rows R1 to R6 and section 3.7, on entering the node. One
-    /// call costs O(1): two flag reads and at most one new variable.
+    /// call costs O(1): at most one new variable.
     pub(super) fn conditional(
         &mut self,
         cx: Cx,
@@ -82,11 +76,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // 3.7: the result of a short circuit is created after its operands.
             (Kind::And | Kind::Or, Cont::Value(_) | Cont::Effect(_)) => (Target::None, !returns),
         };
-        // C:5139 lambda_contains_statement_value_form, as two flag reads.
-        let statement = |node: NodeId| {
-            self.source.node(node).flags().contains(NodeFlags::HAS_STATEMENT)
-        };
-        let folds = !statement(then_) && !statement(else_);
         Ok(Conditional {
             condition,
             then_,
@@ -94,7 +83,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             target,
             kind,
             declares,
-            folds,
         })
     }
 
@@ -211,7 +199,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let parts = Parts {
             start,
             head: end - 1,
-            folds: conditional.folds,
         };
         let yes = children.next().expect("first branch");
         if conditional.kind == Kind::If {
@@ -463,23 +450,20 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// The output of an effect conditional from `start`, with its value when
     /// it has one. What `if_statement` makes stays a statement, also when it
-    /// is one expression (compiler/core/lam_compile.ml:1645-1700). O(1), plus
-    /// `unnest`.
+    /// is one expression or an empty block
+    /// (compiler/core/lam_compile.ml:1645-1700). O(1), plus `unnest`.
     fn effect_output(&mut self, start: u32, value: Option<B::E>) -> Probed<B> {
-        self.unnest(start);
+        let run = self.statements.trim(Self::from(start));
+        let empty = self.statements.only(run)
+            .is_some_and(|(_, statement)| self.js.is_empty_block(&self.arena, statement));
+        if !empty {
+            self.unnest(start);
+        }
         let value = match value {
             Some(value) => value,
             None => self.js.undefined(&mut self.arena, false),
         };
         Probed::Out(self.output(start, Some(value), Finished::False))
-    }
-
-    /// O:359 push_s_if_empty: the test as a statement when it has effects.
-    /// Cost: J-M14's: one step, O(1) per statement pushed, and the nodes of
-    /// a pure test released.
-    fn push_s_if_empty(&mut self, test: B::E) {
-        let statements = &mut self.statements;
-        self.js.effect_if_impure(&mut self.arena, test, |s| statements.push(s));
     }
 
     /// Rows R1 to R3 on the two runs that assign `target`. Cost:
@@ -650,22 +634,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
+        let mark = self.statements.mark();
         let (test, value) = match (yes, no) {
-            (None, None) => {
-                self.push_s_if_empty(test);
-                return None;
-            }
+            (None, None) => (test, None),
             (Some(yes), Some(no)) => {
                 // Two equal branches are a comma of the test and one.
                 let value = self.js.cond(&mut self.arena, test, yes, no);
                 return self.js.effect_parts(&mut self.arena, value);
             }
-            (Some(value), None) => (test, value),
-            (None, Some(value)) => (self.js.not(&mut self.arena, test), value),
+            (Some(value), None) => (test, Some(value)),
+            (None, Some(value)) => (self.js.not(&mut self.arena, test), Some(value)),
         };
-        let mark = self.statements.mark();
-        let statement = self.js.exp_rule(&mut self.arena, value);
-        self.statements.push(statement);
+        if let Some(value) = value {
+            let statement = self.js.exp_rule(&mut self.arena, value);
+            self.statements.push(statement);
+        }
         let run = self.statements.since(mark);
         let statement = self.if_statement(test, run, EMPTY);
         let empty = self.js.is_empty_block(&self.arena, &statement)
@@ -678,12 +661,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         None
     }
 
-    /// R5 steps 1 and 3, C:5267 compile_if_return_output, then the
-    /// unnest_block of C:3179 compile_return_output. Step 1 reads the
-    /// expression statements that lead each branch and stops at the first
-    /// other statement; step 3 is `if_in_place`. A branch kept as the
-    /// statements after a guard is not read, moved or copied. Cost: O(the
-    /// statements read, folded or consumed), plus `if_in_place`'s.
+    /// R5 when a branch needs statements: `S.if_` on the two returned
+    /// branches (compiler/core/lam_compile.ml:1708-1716; two free branches are
+    /// `finish_if`'s), then the unnest_block of C:3179 compile_return_output.
+    /// A branch kept as the statements after a guard is not read, moved or
+    /// copied. Cost: that of `if_in_place`.
     fn return_conditional(
         &mut self,
         cx: Cx,
@@ -696,17 +678,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let no = self.run(cx, no);
         if matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. }))) {
             return self.tail_return_conditional(parts, test, yes, no);
-        }
-        // Step 1, C:5241 try_fold_effect_only_return_tail, behind the legacy
-        // gate lambda_contains_statement_value_form (C:5139): `folds`.
-        if parts.folds && self.returns_after_effects(yes) && self.returns_after_effects(no) {
-            let then_ = self.fold_return_tail(yes);
-            let else_ = self.fold_return_tail(no);
-            self.kill(yes, no);
-            let value = self.js.cond(&mut self.arena, test, then_, else_);
-            let statement = self.js.return_(&mut self.arena, value);
-            self.statements.fill(parts.head, statement);
-            return Probed::Out(self.output(parts.start, None, Finished::True));
         }
         // Step 3, C:5368 compile_test_return_block_with_fallback.
         if !self.single_return(yes) && self.single_return(no) {
@@ -787,51 +758,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
             self.js.block_of(&mut self.arena, list)
         }
-    }
-
-    /// C:5241: the run is expression statements followed by one `return`.
-    /// One step per leading expression statement, counted in `scanned`.
-    fn returns_after_effects(&mut self, run: Span) -> bool {
-        let Some(last) = self.statements.last(run) else {
-            return false;
-        };
-        if self.js.stmt_kind(&self.arena, last) != row::Kind::Return {
-            return false;
-        }
-        let mut steps = 0;
-        let mut folds = true;
-        let mut statements = self.statements.statement_refs(run).peekable();
-        while let Some(statement) = statements.next() {
-            steps += 1;
-            // The statement after which there is none is the `return`.
-            if statements.peek().is_none() {
-                break;
-            }
-            if self.js.stmt_kind(&self.arena, statement) != row::Kind::Exp {
-                folds = false;
-                break;
-            }
-        }
-        drop(statements);
-        self.statements.scanned += steps;
-        folds
-    }
-
-    /// C:5241: `(e1, (e2, ..., value))` from `e1; e2; ...; return value`.
-    /// One step per slot of the run, whose statements are moved out last
-    /// first; the caller kills the run.
-    fn fold_return_tail(&mut self, run: Span) -> B::E {
-        let mut result = None;
-        for statement in self.statements.take_run_rev(run) {
-            // Checked by returns_after_effects: a `return` led by expression
-            // statements.
-            let value = self.js.take_value(&mut self.arena, statement);
-            result = Some(match result {
-                None => value,
-                Some(result) => self.js.seq_rule(&mut self.arena, value, result),
-            });
-        }
-        result.expect("a return statement")
     }
 
     /// Section 3.7 outside a return continuation: C:2918
@@ -1750,7 +1676,7 @@ mod tests {
         };
         let (then_, else_) = (branch(&mut hand, 0, yes), branch(&mut hand, 1, no));
         let test = hand.test(0);
-        let parts = Parts { start: 0, head, folds: true };
+        let parts = Parts { start: 0, head };
         let Probed::Out(out) =
             hand.state
                 .effect_conditional(Cx::effect(), parts, crate::bir::lower::out::of_row(test), then_, else_)
@@ -1882,7 +1808,7 @@ mod tests {
         // (written, copied to a list, holes and dead ranges skipped)
         assert_eq!(value, (2 * depth + 3, 2 * depth + 1, 0));
         assert_eq!(assign, (2 * depth + 2, 2 * depth + 1, 0));
-        assert_eq!(returning, (2 * depth + 2, depth, 2 * depth));
+        assert_eq!(returning, (2 * depth + 2, depth, 0));
     }
 
     #[test]
@@ -1919,7 +1845,7 @@ mod tests {
         assert_eq!(size_of::<Kind>(), 1);
         assert_eq!(size_of::<Target>(), 8);
         assert_eq!(size_of::<Conditional>(), 24);
-        assert_eq!(size_of::<Parts>(), 12);
+        assert_eq!(size_of::<Parts>(), 8);
         assert_eq!(size_of::<Cx>(), 32);
     }
 }

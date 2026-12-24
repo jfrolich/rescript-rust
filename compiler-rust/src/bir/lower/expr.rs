@@ -224,7 +224,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     None => body,
                 })
             }
-            Resume::Seq { .. } => {
+            Resume::Seq { second: tail_node, .. } => {
                 let Probed::Out(mut first) = children.next().expect("sequence head") else {
                     unreachable!("head realized before tail")
                 };
@@ -237,6 +237,22 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         self.hold_effect(slot, value);
                     }
                     return Probed::Out(self.append_outputs(first, second, None));
+                }
+                if self.statements.has_statements(first.stmts) {
+                    if matches!(cx.cont, Cont::Effect(Tail::No))
+                        && matches!(self.source.view(tail_node), View::Const { .. } | View::Var { .. })
+                    {
+                        // compiler/core/js_output.ml:46 and 121: the output
+                        // of a constant or a variable is `dummy`, which
+                        // leaves the head as it is.
+                        if let Some(value) = self.realize(cx, tail).value {
+                            self.js.release(&mut self.arena, value);
+                        }
+                        return Probed::Out(first);
+                    }
+                    // js_output.ml:135: append_output opens a part that is
+                    // one block, so the empty one of a pure conditional goes.
+                    self.statements.drop_empty_blocks(&mut self.js, &mut self.arena, first.stmts);
                 }
                 let head = first.value.take();
                 let tail = match tail {
@@ -273,6 +289,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         self.hold_effect(slot, value);
                     }
                 }
+                self.statements.drop_empty_blocks(&mut self.js, &mut self.arena, second.stmts);
                 let value = second.value.take();
                 let out = self.append_outputs(first, second, value);
                 if !self.statements.has_statements(out.stmts) && let Some(value) = out.value {

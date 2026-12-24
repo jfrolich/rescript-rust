@@ -239,35 +239,6 @@ impl<B: JsStmt> StatementStack<B> {
             }
         })
     }
-    /// C:5241 try_fold_effect_only_return_tail folds a run from its end:
-    /// the statements of a run moved out, last first; a slot or a hold that
-    /// gave its statements is left a hole, and the caller kills the run.
-    /// Cost: O(slots of the run + held statements), one step per slot and
-    /// per held statement, a dead range crossed in one, each statement
-    /// moved once.
-    pub(super) fn take_run_rev(&mut self, span: Span) -> impl Iterator<Item = B::S> + '_ {
-        let (start, mut at) = (span.start as usize, span.end());
-        let (mut inner_start, mut inner) = (0usize, 0usize);
-        std::iter::from_fn(move || loop {
-            if inner > inner_start {
-                inner -= 1;
-                return Some(self.held[inner].take().expect("held statement"));
-            }
-            if at <= start {
-                return None;
-            }
-            at -= 1;
-            match self.slots[at].take() {
-                Some(Slot::Statement(s)) => return Some(s),
-                Some(Slot::Held(span)) => (inner_start, inner) = (span.start as usize, span.end()),
-                other => {
-                    let range = Self::dead_end(&other);
-                    self.slots[at] = other;
-                    at = (at + 1).saturating_sub(range).max(start);
-                }
-            }
-        })
-    }
     /// The slots a read from the end crosses at `slot`: the length of the
     /// dead range that ends there, one for any other slot. O(1).
     fn dead_end(slot: &Option<Slot<B::S>>) -> usize {
@@ -1029,8 +1000,7 @@ mod tests {
         assert_eq!(scanned, (clauses + 1) as usize);
     }
     /// One slot that holds `n` statements between two plain slots, read in
-    /// place in order (`statement_refs`) and then taken last first
-    /// (`take_run_rev`): each read gives every statement of the hold once,
+    /// place in order (`statement_refs`) and then taken (`take_run`): each read gives every statement of the hold once,
     /// in its order, and allocates nothing, at 1,000 and at 10,000; a
     /// taken hold has nothing left to read. The iterators count no step:
     /// what the test pins is one item per held statement and no storage.
@@ -1054,12 +1024,12 @@ mod tests {
             });
             assert_eq!(read.count_total, 0, "{n}: {read:?}");
             let taken = allocation_counter::measure(|| {
-                let mut next = n + 2;
-                for statement in stack.take_run_rev(run) {
-                    next -= 1;
+                let mut next = 0;
+                for statement in stack.take_run(run) {
                     assert_eq!(Rows::stmt_node(statement), NodeId(next));
+                    next += 1;
                 }
-                assert_eq!(next, 0);
+                assert_eq!(next, n + 2);
             });
             assert_eq!(taken.count_total, 0, "{n}: {taken:?}");
             assert_eq!(stack.statement_refs(run).count(), 0);
@@ -1195,34 +1165,6 @@ mod tests {
             assert_eq!(stack.mark(), Span::default());
         }
     }
-    /// The same from the end of the run: `take_run_rev` crosses the dead
-    /// slot and gives the stand-in where the held statement stood.
-    #[test]
-    fn a_run_with_a_statement_taken_by_its_place_is_taken_from_its_end() {
-        let mut bir = Bir::default();
-        bir.begin_bulk();
-        let mut js = Rows::default();
-        let mut stack = StatementStack::<Rows>::default();
-        let hole = stack.reserve();
-        let held: Vec<_> = (0..3).map(|_| js.debugger(&mut bir)).collect();
-        let mut ids: Vec<u32> = held.iter().map(|s| js.stmt_id(&bir, s)).collect();
-        stack.fill_held(hole, held);
-        for _ in 0..2 {
-            let statement = js.debugger(&mut bir);
-            ids.push(js.stmt_id(&bir, &statement));
-            stack.push(statement);
-        }
-        let run = stack.since(Span::default());
-        let places: Vec<u32> = stack.placed_refs(run).map(|(place, _)| place).collect();
-        let stand_in = js.debugger(&mut bir);
-        ids[1] = js.stmt_id(&bir, &stand_in);
-        stack.take_placed(places[1], || stand_in);
-        stack.take_placed(places[3], || unreachable!("a slot needs no stand-in"));
-        ids.remove(3);
-        ids.reverse();
-        let given: Vec<u32> = stack.take_run_rev(run).map(|s| js.stmt_id(&bir, &s)).collect();
-        assert_eq!(given, ids);
-    }
     /// A place whose statement was taken is not taken again.
     #[test]
     #[should_panic(expected = "place 0 holds no statement")]
@@ -1243,8 +1185,7 @@ mod tests {
         stack.at_place(0);
     }
     /// A statement, a dead range of `n` slots and a dead slot above it: a
-    /// read from the end (`last`), a take from the end (`take_run_rev`) and
-    /// a trim each cross the range in one step, at 1,000 and at 10,000
+    /// read from the end (`last`) and a trim each cross the range in one step, at 1,000 and at 10,000
     /// slots. Walking the range slot by slot costs `n` and fails each.
     #[test]
     fn a_dead_range_of_ten_thousand_slots_is_crossed_from_its_end_in_one_step() {
@@ -1268,24 +1209,16 @@ mod tests {
             assert_eq!(stack.last(run).map(|statement| statement.row()), Some(NodeId(0)));
             assert_eq!(stack.last_slot(run), Some(0));
             let read = stack.scanned - before;
-            // The take puts the dead slots back as it found them.
-            let mut taken = 0;
-            for statement in stack.take_run_rev(run) {
-                assert_eq!(Rows::stmt_node(statement), NodeId(0));
-                taken += 1;
-            }
-            assert_eq!(taken, 1);
             let before = stack.scanned;
             let trimmed = stack.trim(Span::default());
-            // The hole the take left goes with the dead slots.
-            assert_eq!(trimmed.len, 0);
+            assert_eq!(trimmed.len, 1);
             (read, stack.scanned - before)
         };
         // Two reads of the end (`last`, `last_slot`), each one step for the
-        // dead slot and one for the range; the trim pops the dead slot, the
-        // range and the hole of the taken statement.
-        assert_eq!(crossed(1_000), (4, 3));
-        assert_eq!(crossed(10_000), (4, 3));
+        // dead slot and one for the range; the trim pops the dead slot and
+        // the range.
+        assert_eq!(crossed(1_000), (4, 2));
+        assert_eq!(crossed(10_000), (4, 2));
     }
     #[test]
     fn append_finished_truncates_and_dummy_preserves() {

@@ -629,29 +629,19 @@ fn the_statement_rules_are_their_rows_of_section_6() {
             },
         );
         // J-M14: the statements come in the rule's order, and as many.
-        for if_impure in [false, true] {
-            let (mut left, mut right) = (unit(), unit());
-            let mut rows = Rows::default();
-            let mut given = Vec::new();
-            let e = value(&mut rows, &mut left, operand);
-            if if_impure {
-                rows.effect_if_impure(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
-            } else {
-                rows.effect(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
-            }
-            let mut today = Vec::new();
-            let node = value_today(&mut right, operand);
-            if if_impure {
-                norm::jm14_push_s_if_empty(&mut right.b, node, &mut today);
-            } else {
-                norm::jm14_push_effect_expression(&mut right.b, node, &mut today);
-            }
-            assert_eq!(given, today, "{operand:?}, if_impure {if_impure}");
-            assert_eq!(left.b.dump(), right.b.dump(), "{operand:?}, if_impure {if_impure}");
-            // The rule gives its statements on as it makes them: the
-            // operand stack is not used.
-            assert_eq!((rows.mark().0, rows.operand_capacity()), (0, 0));
-        }
+        let (mut left, mut right) = (unit(), unit());
+        let mut rows = Rows::default();
+        let mut given = Vec::new();
+        let e = value(&mut rows, &mut left, operand);
+        rows.effect(&mut left.b, e, |s| given.push(Rows::stmt_node(s)));
+        let mut today = Vec::new();
+        let node = value_today(&mut right, operand);
+        norm::jm14_push_effect_expression(&mut right.b, node, &mut today);
+        assert_eq!(given, today, "{operand:?}");
+        assert_eq!(left.b.dump(), right.b.dump(), "{operand:?}");
+        // The rule gives its statements on as it makes them: the operand
+        // stack is not used.
+        assert_eq!((rows.mark().0, rows.operand_capacity()), (0, 0));
         // J-S3, on every pair of branches.
         for yes in SHAPES {
             for no in SHAPES {

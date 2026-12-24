@@ -241,9 +241,6 @@ impl Bir {
                 if node.flags().contains(NodeFlags::HAS_EXIT) != facts.contains(NodeFlags::HAS_EXIT) {
                     return fail("stale exit flag");
                 }
-                if node.flags().contains(NodeFlags::HAS_STATEMENT) != facts.contains(NodeFlags::HAS_STATEMENT) {
-                    return fail("stale statement-form flag");
-                }
             }
             let actual = self.effects(id, |c| effects[c.index()]);
             effects[id.index()] = actual;

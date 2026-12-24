@@ -1665,19 +1665,6 @@ pub fn jm14_s_exp(b: &mut Bir, mut value: NodeId, sink: &mut impl FnMut(NodeId))
         return;
     }
 }
-/// J-M14, O:359 push_s_if_empty uses permissive PURE, not STRICT.
-pub fn jm14_push_s_if_empty(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
-    jm14_s_if_empty(b, value, &mut |statement| statements.push(statement));
-}
-/// [`jm14_push_s_if_empty`] that gives its one statement, if any, to
-/// `sink`. O(1) plus [`jm14_s_exp`].
-pub fn jm14_s_if_empty(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    if p::pure(b, value) {
-        b.release(value);
-    } else {
-        jm14_s_exp(b, value, sink);
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
