@@ -376,13 +376,6 @@ fn a_type_of_more_than_sixteen_bits_of_parameters_declines() {
 // Fixed programs with OCaml's answers.
 // ---------------------------------------------------------------------------
 
-/// Programs that today's checker answers wrongly (CHECKER_DEPARTURES, H).
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type a<+'p, -'q> = {x: ('p as 'q)}",
-    "type \\\"#foo\"<+'p> = 'p => int",
-    "type \\\"#foo\"<+'p> = {mutable x: 'p}",
-];
-
 const PROGRAMS: &[(&str, Ocaml)] = &[
     // Two parameters that are one variable: "The 2nd type parameter was
     // expected to be contravariant, but it is injective covariant".
@@ -522,7 +515,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS, &[]);
 }
 
 /// What declines: any other attribute beside `@immediate`, and a payload.

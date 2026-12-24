@@ -13894,11 +13894,11 @@ table, which is without these steps.
 
 **Evidence.** Against today's checker, on the whole text, no difference in
 the units of these generators; the tests assert these numbers, and those of
-10.16 did not change. `not_built` is 0. Today's checker is wrong for two kinds
-of programs that the generators do not write. It accepts
+10.16 did not change. `not_built` is 0. Today's checker was wrong for two kinds
+of programs that the generators do not write (corrected since). It accepted
 `type a<+'p, -'q> = {x: ('p as 'q)}`, where two parameters are one variable:
 OCaml refuses it ("The 2nd type parameter was expected to be contravariant,
-but it is injective covariant"). And it refuses `type \"#foo"<+'p> = 'p => int`:
+but it is injective covariant"). And it refused `type \"#foo"<+'p> = 'p => int`:
 OCaml does not check the signs of a type whose name starts with `#`
 (typedecl.ml:1360, 1425). The new checker answers as OCaml does; both are in
 `r5a7_tests::PROGRAMS` and CHECKER_DEPARTURES, H.

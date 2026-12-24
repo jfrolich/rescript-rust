@@ -29898,10 +29898,13 @@ fixed: the new checker replaces it (R5c).
 ## H — signs of parameters
 
 Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
-the programs are in `src/tc/r5a7_tests.rs`. In both, the new checker answers as
-OCaml does and today's does not.
+the programs are in `src/tc/r5a7_tests.rs`. The new checker answered both as
+OCaml does. Today's now does too: `check_variance_decl` in types/ctype.rs is
+the `check` part of `compute_variance_type`, for GADT results and extensions
+as well (typedecl.ml:1184-1240, 1286-1317).
 
-- **H-1, open.** Accepted by today's checker:
+- **H-1, corrected.** Was accepted by today's checker
+  (`super_errors/fixtures/variance_two_parameters_one_variable.res`):
 
   ```rescript
   type a<+'p, -'q> = {x: ('p as 'q)}
@@ -29910,7 +29913,8 @@ OCaml does and today's does not.
   OCaml refuses it: "In this definition, expected parameter variances are not
   satisfied. The 2nd type parameter was expected to be contravariant, but it is
   injective covariant."
-- **H-2, open.** Refused by today's checker for its sign:
+- **H-2, corrected.** Was refused by today's checker for its sign
+  (`super_errors/fixtures/variance_hash_name_accepted.res`):
 
   ```rescript
   type \"#foo"<+'p> = 'p => int
