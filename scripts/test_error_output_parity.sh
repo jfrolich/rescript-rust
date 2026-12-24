@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # Compare user-facing parser/compiler diagnostics between the OCaml and Rust
-# compilers. This is intentionally snapshot-free: OCaml is the oracle, and the
-# captured output must match byte-for-byte.
+# compilers, and the JavaScript of the compiler fixtures both accept. This is
+# intentionally snapshot-free: OCaml is the oracle, and the captured output must
+# match byte-for-byte.
 
 set -euo pipefail
 
@@ -237,6 +238,7 @@ run_capture_stderr() {
 total=0
 pass=0
 fail=0
+javascript=0
 failed_files=""
 built_packages=" "
 
@@ -286,11 +288,49 @@ compare_outputs() {
     elif ! cmp -s "$ocaml_out" "$rust_out"; then
         diff -u --text "$ocaml_out" "$rust_out" > "$diff_out" 2>&1 || true
         record_failure "$label" "output differs" || return 1
+    elif [[ "$kind" == "compiler" && "$ocaml_status" == 0 ]] && ! compare_javascript "$ocaml_out" "$rust_out" "$diff_out"; then
+        record_failure "$label" "JavaScript differs" || return 1
     else
         pass=$((pass + 1))
     fi
     return 0
 }
+
+# A fixture both compilers accept, with or without warnings, also has the same
+# JavaScript: without -bs-package-output it is on stdout. An interface and a
+# case with a package output write nothing there.
+compare_javascript() {
+    local ocaml_js="$1.stdout" rust_js="$2.stdout" diff_out="$3"
+    if [[ -s "$ocaml_js" ]]; then
+        javascript=$((javascript + 1))
+    fi
+    local known=false name
+    for name in "${KNOWN_JAVASCRIPT_DIFFERENCES[@]}"; do
+        [[ "$ocaml_js" == *"_$name.out.stdout" ]] && known=true
+    done
+    if cmp -s "$ocaml_js" "$rust_js"; then
+        [[ "$known" == "false" ]] && return 0
+        echo "The JavaScript is equal: remove the fixture from KNOWN_JAVASCRIPT_DIFFERENCES." > "$diff_out"
+        return 1
+    fi
+    [[ "$known" == "true" ]] && return 0
+    diff -u --text "$ocaml_js" "$rust_js" > "$diff_out" 2>&1 || true
+    return 1
+}
+
+# Accepted fixtures whose standard output differs, and why. One that becomes
+# equal fails until it is removed here.
+KNOWN_JAVASCRIPT_DIFFERENCES=(
+    # OCaml also prints its version there, once for each time it reads `-v` in
+    # `@@config`.
+    file_config_version_flag.res
+    # A recursive module whose body only aliases it: `let A;` in OCaml, which
+    # leaves the module undefined, and `let A = {};` here.
+    unused_module_in_recursive_module_body.res
+    # A top-level `throw(..)` as a statement: the exports and the bindings
+    # before it are missing here. To be repaired.
+    warnings5.res
+)
 
 # A case compiled against a fixture package passes `-I <package>/lib/rescript`.
 # The OCaml compiler reads that package's compiled files, so build it once
@@ -425,6 +465,17 @@ run_jsx_parser_warning_cases() {
     done
 }
 
+# A case whose package or interface OCaml could not compile is a failure of
+# its own, and the cases after it still run. The collect phase only queues
+# commands, so the compare phase meets it again and counts it.
+preparation_failed() {
+    if [[ "$PHASE" == "collect" ]]; then
+        return 0
+    fi
+    total=$((total + 1))
+    record_failure "$1" "preparation failed"
+}
+
 run_compiler_case() {
     local source_file="$1"
     shift
@@ -435,10 +486,16 @@ run_compiler_case() {
     rust_out="$CACHE_DIR/compiler/rust_${safe}.out"
     diff_out="$CACHE_DIR/diffs/${safe}.diff"
 
-    prebuild_ocaml_packages "${flags[@]}" || return 1
+    if ! prebuild_ocaml_packages "${flags[@]}"; then
+        preparation_failed "$source_file"
+        return
+    fi
     if [[ "$source_file" == .parity-cache/error-output/compiler/* &&
           ! ( "$PHASE" == "compare" && -f "$ocaml_out.status" ) ]]; then
-        prepare_cached_case "$source_file" "${flags[@]}" || return 1
+        if ! prepare_cached_case "$source_file" "${flags[@]}"; then
+            preparation_failed "$source_file"
+            return
+        fi
     fi
     run_capture_stderr "$ocaml_out" "$OCAML_BSC" "${flags[@]}" "$source_file"
     run_capture_stderr "$rust_out" "$RUST_BSC" "${flags[@]}" "$source_file"
@@ -529,6 +586,7 @@ echo -e "${BOLD}Error output parity summary${RESET}"
 echo "  total:  $total"
 echo -e "  pass:   ${GREEN}$pass${RESET}"
 echo -e "  fail:   ${RED}$fail${RESET}"
+echo "  JavaScript compared: $javascript"
 echo "  cache:  $CACHE_DIR"
 
 if [[ "$fail" -gt 0 ]]; then
@@ -550,4 +608,4 @@ if [[ "$fail" -gt 0 ]]; then
     exit 1
 fi
 
-echo -e "${GREEN}SUCCESS: OCaml and Rust diagnostic output match for tested fixtures.${RESET}"
+echo -e "${GREEN}SUCCESS: OCaml and Rust output match for tested fixtures.${RESET}"
