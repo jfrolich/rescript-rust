@@ -886,9 +886,10 @@ impl LambdaCompiler {
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
             // C:828: the flatten pass of the backend in use, then its
-            // tail-call pass. The gate's `before` is its program after
-            // both: the lowering seals and splices its lists itself
-            // (`bir/lower/seal.rs`, `bir/lower/splice.rs`).
+            // tail-call pass, then its record-rest pass. The gate's `before`
+            // is its program after the three: the lowering seals and splices
+            // its lists and writes its record rests itself
+            // (`bir/lower/seal.rs`, `splice.rs`, `rest.rs`).
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
@@ -896,6 +897,10 @@ impl LambdaCompiler {
             let deps = {
                 let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
                 apply_js_tailcall_inline_pass(deps, &self.assignable)
+            };
+            let deps = {
+                let _phase = info_span!("compiler.js_pass_record_rest").entered();
+                apply_js_record_rest_pass(deps)
             };
             // The values of the declarations the pass marked dead go: their
             // names would count in the numbers of the others until the next
@@ -1046,10 +1051,6 @@ impl LambdaCompiler {
         possible_required_modules: &AHashSet<ModuleId>,
         external_shadow: ExternalShadow,
     ) -> DepsProgram {
-        deps = {
-            let _phase = info_span!("compiler.js_pass_record_rest").entered();
-            apply_js_record_rest_pass(deps)
-        };
         deps = {
             let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
             apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)

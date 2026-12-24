@@ -64,6 +64,10 @@
 //! | `declaration_value` | T4g | the value detached, the `SDecl` released, `SExp` of it with `plain::copy_cold` |
 //! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
 //! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
+//! | `replace_members` | T4d | a walk on `Rows::work` of the children of the statement that are no statements, the last pushed first: a `JDot` of a `Var` that `read` answers is `Bir::replace_local`d by a new `Var` with the site row of the old one, a `JFun` is not entered |
+//! | `declare_returned` | T4d | the value detached, an `SDecl` of it, an `SReturn` of a new `Var` with `plain::copy_cold`; the old `SReturn` released |
+//! | `rest_pattern` | T4d | the value detached and `SRest` over it, as the importer writes one: the `JRecordRest` stays as its descriptor and bit 15 of `aux` says so; `plain::copy_cold`; the `SDecl` released |
+//! | `rest_info` | T4d | the `info` of the `SRest` |
 //! | `binder` | T6r | the `var` of `SDecl`, `SRest`, `SForRange`, `SForOf` and `SForAwaitOf`; the `exception` of `STry`; `None` otherwise |
 //! | `status` | T6r | of an `SDecl` or an `SRest`: the bits of `aux` above the two of the `LetKind`, bit 15 apart (an `SRest` keeps it for its descriptor); a panic for any other |
 //! | `range_of` | T6r | of an `SForRange` its `var`, of an `SForRangeExisting` the `var` of its `variable` when that is a `Var`; with `rows::kind_of` of the operation of the part before the body (the bound); `None` for any other statement |
@@ -645,6 +649,78 @@ impl JsStmt for Rows {
             }
         }
         self.work = work;
+    }
+    fn replace_members(&mut self, a: &mut Pools, s: &mut S, mut read: impl FnMut(&mut Pools, VarId, StrId) -> Option<VarId>) -> u32 {
+        let mut work = std::mem::take(&mut self.work);
+        debug_assert!(work.is_empty());
+        let view = a.view(s.0);
+        for at in (0..view.child_count()).rev() {
+            let child = view.child_at(at);
+            if !is_statement(a.node(child).op()) {
+                work.push(child);
+            }
+        }
+        let mut nodes = 0;
+        while let Some(node) = work.pop() {
+            nodes += 1;
+            match a.view(node) {
+                View::JDot { object, property, .. }
+                    if a.node(node).aux() == 0 && let View::Var { var } = a.view(object) =>
+                {
+                    let Some(field) = read(a, var, property) else { continue };
+                    if let Some(parent) = a.parents[node.index()]
+                        && let View::JBin { left, .. } = a.view(parent)
+                        && left == node
+                        && a.node(parent).aux() == crate::js_ir::BinOp::Eq as u16
+                    {
+                        a.vars.flags[field.index()].0 |= crate::bir::VarFlags::ASSIGNED;
+                    }
+                    // The site stays in the function it was built in.
+                    let row = a.site_row(object);
+                    let renamed = self.leaf(a, View::Var { var: field }, 0);
+                    a.set_site_row(renamed.0, row);
+                    a.replace_local(node, renamed.0);
+                }
+                View::JFun { .. } => {}
+                view => {
+                    for at in (0..view.child_count()).rev() {
+                        work.push(view.child_at(at));
+                    }
+                }
+            }
+        }
+        self.work = work;
+        self.steps += u64::from(nodes);
+        nodes
+    }
+    fn declare_returned(&mut self, a: &mut Pools, s: S, kind: LetKind, var: VarId) -> (S, S) {
+        let View::SReturn { value } = a.view(s.0) else { panic!("not a return") };
+        a.detach(value);
+        let declaration = self.declare(a, kind, var, Some(E(value)));
+        let value = self.var(a, var);
+        let returned = self.return_(a, value);
+        plain::copy_cold(a, s.0, returned.0);
+        a.release(s.0);
+        (declaration, returned)
+    }
+    fn rest_pattern(&mut self, a: &mut Pools, s: &mut S) {
+        let View::SDecl { var, value: Some(value) } = a.view(s.0) else { panic!("not a declaration with a value") };
+        let View::JRecordRest { info, .. } = a.view(value) else { panic!("not the declaration of a record rest") };
+        let aux = a.node(s.0).aux() | 1 << 15;
+        a.detach(value);
+        // The binder leaves with the declaration.
+        let old = s.0;
+        a.unbind(old);
+        let pattern = plain::node(a, View::SRest { var, value, info }, aux);
+        plain::copy_cold(a, old, pattern);
+        a.release(old);
+        let &crate::bir::JsPayload::Rest(fields) = a.javascript(info) else { unreachable!("the information of a rest is its fields") };
+        self.steps += 1 + u64::from(fields.len);
+        s.0 = pattern;
+    }
+    fn rest_info(&self, a: &Pools, s: &S) -> crate::bir::JsId {
+        let View::SRest { info, .. } = a.view(s.0) else { panic!("not a record rest") };
+        info
     }
     fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
         let mut work = std::mem::take(&mut self.work);

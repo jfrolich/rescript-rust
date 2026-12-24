@@ -1,0 +1,1 @@
+- Write record rest patterns in the new backend lowering, so the new side of check mode no longer runs the record rest pass.

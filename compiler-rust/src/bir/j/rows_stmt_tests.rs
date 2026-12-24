@@ -2531,3 +2531,109 @@ mod splice {
         assert!(plain::equal(&mut u.b, ours.0, theirs.0));
     }
 }
+
+/// The functions of THREE_TREES 11.4, "T4d: the record rest".
+mod rest {
+    use super::*;
+    use crate::bir::{RestField, StrId, VarFlags, VarSpan};
+    use crate::js_ir::BinOp;
+    use crate::js_ir::arena::FieldPos;
+
+    fn dot(r: &mut Rows, u: &mut Unit, label: StrId) -> E {
+        let object = r.var(&mut u.b, u.x);
+        r.dot(&mut u.b, object, label, FieldPos::NONE, false)
+    }
+    fn located(r: &mut Rows, u: &mut Unit, s: &mut S) {
+        let loc = crate::lambda::LamLocTable::located(Default::default()).intern(crate::location::Location::new(Default::default(), 1, 8));
+        r.locate_stmt(&mut u.b, s, loc);
+    }
+
+    /// `x.a = x.b + f(() => x.a)`: the target is replaced and its variable is
+    /// assigned, `x.b` is asked for and stays, the tag beside it is not asked
+    /// for, the literal is not entered.
+    /// The new reference has the function of the old one.
+    #[test]
+    fn members_are_replaced_where_the_caller_says_so() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let field = u.b.new_var_id(Name::new("a"), 30);
+        let (a, b) = (u.b.intern_text("a"), u.b.intern_text("b"));
+        let target = dot(&mut r, &mut u, a);
+        let object = r.operand(&u.b, target.0, 0);
+        u.b.set_site_row(object, 7);
+        let kept = dot(&mut r, &mut u, b);
+        let inner = dot(&mut r, &mut u, a);
+        let inner = r.return_(&mut u.b, inner);
+        let list = r.list(&mut u.b, 1, std::iter::once(inner));
+        let header = u.b.function_header(VarSpan::default(), Default::default(), LamLoc::NONE);
+        let function = r.function(&mut u.b, header, list);
+        // The tag of a block is not asked for.
+        let object = r.var(&mut u.b, u.x);
+        let tag = r.dot(&mut u.b, object, a, FieldPos::NONE, true);
+        let kept = r.bin_plain(&mut u.b, BinOp::Plus, kept, tag);
+        let sum = r.bin_plain(&mut u.b, BinOp::Plus, kept, function);
+        let write = r.bin_plain(&mut u.b, BinOp::Eq, target, sum);
+        let mut statement = r.exp(&mut u.b, write);
+        let mut asked = Vec::new();
+        let start = r.steps();
+        let read = r.replace_members(&mut u.b, &mut statement, |_, object, label| {
+            asked.push((object, label));
+            (label == a).then_some(field)
+        });
+        assert_eq!(asked, [(u.x, a), (u.x, b)]);
+        // The assignment, its target, the two sums, `x.b`, the tag and its
+        // object, and the literal; one
+        // step more for the reference made.
+        assert_eq!((read, r.steps() - start), (8, 9));
+        let write = r.value_of(&u.b, &statement).expect("a value");
+        let target = r.operand(&u.b, write, 0);
+        assert_eq!((r.var_of(&u.b, target), u.b.site_row(target)), (Some(field), 7));
+        assert!(u.b.vars.flags(field).contains(VarFlags::ASSIGNED));
+        let uses = &u.b.js_scope.as_ref().unwrap().uses;
+        assert_eq!([field, u.x].map(|var| uses[var.index()].remaining), [1, 3]);
+    }
+
+    /// `return x;` with a location: `let f = x;` without one and `return f;`
+    /// with it.
+    #[test]
+    fn a_returned_value_is_declared() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let value = r.var(&mut u.b, u.x);
+        let id = value.0.0;
+        let mut statement = r.return_(&mut u.b, value);
+        located(&mut r, &mut u, &mut statement);
+        let (declaration, returned) = r.declare_returned(&mut u.b, statement, LetKind::Strict, u.f);
+        assert_eq!(read(&r, &u.b, &declaration), (declaration.0.0, Kind::Declare, Some(u.f), Some(id)));
+        assert_eq!(r.var_of(&u.b, r.value_of(&u.b, &returned).unwrap()), Some(u.f));
+        assert_eq!((r.stmt_kind(&u.b, &returned), r.stmt_located(&u.b, &declaration), r.stmt_located(&u.b, &returned)), (Kind::Return, false, true));
+    }
+
+    /// `let f = {...x} without a` as `let {a, ...f} = x`: a rest that binds
+    /// both, with the location, the kind and the status of the declaration.
+    #[test]
+    fn a_declaration_of_a_rest_is_a_pattern() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let field = u.b.new_var_id(Name::new("a"), 30);
+        let name = u.b.intern_text("a");
+        let info = u.b.rest_info([RestField { name, binding: Some(field) }]);
+        let source = r.var(&mut u.b, u.x);
+        let value = r.record_rest(&mut u.b, source, info);
+        let mut statement = r.declare(&mut u.b, LetKind::Alias, u.f, Some(value));
+        located(&mut r, &mut u, &mut statement);
+        let (status, start) = (r.status(&u.b, &statement), r.steps());
+        r.rest_pattern(&mut u.b, &mut statement);
+        assert_eq!(r.steps(), start + 2);
+        assert_eq!((r.stmt_kind(&u.b, &statement), r.rest_info(&u.b, &statement)), (Kind::Rest, info));
+        assert_eq!((r.binder(&u.b, &statement), r.status(&u.b, &statement)), (Some(u.f), status));
+        assert_eq!(u.b.node(statement.0).aux(), LetKind::Alias as u16 | u16::from(status) << 2 | 1 << 15);
+        assert!(r.stmt_located(&u.b, &statement));
+        assert_eq!([u.f, field].map(|var| u.b.vars.binder(var)), [Some(statement.0); 2]);
+        // It is found among the declarations of its list.
+        let list = r.list(&mut u.b, 1, std::iter::once(statement));
+        let mut found = Vec::new();
+        r.declarations(&u.b, list, |r, a, s| found.push(r.declared(a, s)));
+        assert_eq!(found, [Some(u.f)]);
+    }
+}

@@ -23,6 +23,7 @@ mod konst;
 mod prim;
 mod record;
 mod rec;
+pub(crate) mod rest;
 mod tail;
 mod import;
 mod jsx;
@@ -336,6 +337,9 @@ pub(crate) struct SwitchStats {
     /// The splice of the unit.
     #[serde(flatten)]
     pub splice: splice::Spliced,
+    /// The record rests of the unit, zero in one without.
+    #[serde(flatten)]
+    pub rested: rest::Rested,
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
@@ -535,6 +539,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// located. Set by `unit::lower` when it has a table; 0 otherwise.
     source_functions: u32,
     next_order: u32,
+    /// The lowering built a record rest (`State::record_rest`): the unit has
+    /// a walk of `rest::materialize`.
+    has_rest: bool,
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
@@ -708,6 +715,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             source_steps: 0,
             direct: false,
             source_functions: 0,
+            has_rest: false,
             next_order,
             resolver: None,
             cross_module_inline: false,
@@ -876,10 +884,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         });
         self.names.reserve_seal(&self.arena);
         {
-            let names::Storage { walk, plan, sealed, scratch, .. } = &mut self.names;
+            let names::Storage { walk, plan, sealed, scratch, rest, .. } = &mut self.names;
             splice::seal(&mut self.js, &mut self.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged));
             plan.decide(&self.arena);
-            splice::substitute(&mut self.js, &mut self.arena, plan, (walk, &mut scratch.staged));
+            splice::substitute(&mut self.js, &mut self.arena, plan, (&mut *walk, &mut scratch.staged));
+            rest.done = rest::Rested::default();
+            if self.has_rest {
+                let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
+                rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));
+            }
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
@@ -918,6 +931,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 names_uncompared: 0,
                 sealed,
                 splice: self.names.plan.done,
+                rested: self.names.rest.done,
             },
             printed,
             name_imports,
