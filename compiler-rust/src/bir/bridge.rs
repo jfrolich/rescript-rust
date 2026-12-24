@@ -21,18 +21,6 @@ impl std::fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
-/// The number of a legacy label in `Bir`. The labels of matching count up from
-/// one, those of exception arms down from minus one: both get numbers from the
-/// low end, so a copied catch always finds a higher one free. O(1).
-fn label_in(label: i32) -> u32 {
-    (label.unsigned_abs() << 1).wrapping_sub(u32::from(label < 0))
-}
-/// The inverse of [`label_in`]. O(1).
-fn label_out(number: u32) -> i32 {
-    let half = (number >> 1) as i32;
-    if number & 1 == 0 { half } else { !half }
-}
-
 /// Imported tree and the legacy identities required by the temporary exporter.
 /// This is bridge metadata, not a second copy of the source tree.
 pub struct Imported {
@@ -790,8 +778,15 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), labels.len());
-        // The label of an exception arm leaves room for the copies of a catch.
-        assert_eq!((label_in(-1), label_in(1)), (1, 2));
+        // The label of an exception arm leaves room for the copies of a catch,
+        // and a copy is an exception arm's when its source is.
+        let mut b = Bir::default();
+        b.catch_header(label_in(-1), VarSpan::default());
+        for source in [-1, 1] {
+            let copy = b.fresh_label(label_in(source));
+            assert_eq!(is_exception_label(copy), source < 0);
+            b.catch_header(copy, VarSpan::default());
+        }
     }
 
     #[test]

@@ -1483,8 +1483,7 @@ impl Bir {
                 }
                 View::Catch { header, .. } => {
                     let old = *self.catch(header);
-                    let label =
-                        u32::try_from(self.pools.next_label).expect("static label overflow");
+                    let label = self.fresh_label(old.label);
                     let params = VarSpan {
                         start: old.params.iter().next().map_or(0, |v| vars[&v].0),
                         len: old.params.len,

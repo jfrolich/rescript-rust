@@ -837,7 +837,7 @@ impl<'a> Engine<'a> {
     /// are set with [`Engine::set_catch_params`] before the handler node is.
     /// Constant time.
     pub fn copy_catch_header(&mut self, source: u32) -> (u32, CatchId) {
-        let label = u32::try_from(self.bir.pools.next_label).expect("static label overflow");
+        let label = self.bir.fresh_label(source);
         self.stats.labels.push((label, source));
         (label, self.bir.catch_header(label, VarSpan::default()))
     }
