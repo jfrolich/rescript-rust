@@ -1,1 +1,1 @@
-- Enter types of other units in the new Rust checker's type declarations (in progress).
+- Enter types of other units, also through module aliases, in the new Rust checker's type declarations.
