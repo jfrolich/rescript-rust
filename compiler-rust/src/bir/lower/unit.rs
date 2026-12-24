@@ -271,7 +271,7 @@ mod tests {
                         super::super::lower_with(
                             input,
                             Options {
-                                locations: l.as_deref_mut(),
+                                locations: l,
                                 resolver: r,
                                 direct: true,
                                 ..Options::default()
