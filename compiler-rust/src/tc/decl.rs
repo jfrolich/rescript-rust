@@ -15,6 +15,7 @@
 use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
+use super::decl_constraints::{Constraints, declared_instance};
 use super::decl_properties::{CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties, is_immediate};
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
@@ -342,8 +343,50 @@ pub struct Decls {
     /// What the checks of a generalized group know and use
     /// (`decl_checks`). (R5a-6)
     pub checks: Checks,
+    /// The two sides of each constraint of the declaration being
+    /// translated, and its location. (R5a-8)
+    pub written: Vec<(Ty, Ty, u32)>,
+    /// Scratch of step 18 (`decl_constraints`). (R5a-8)
+    pub constraints: Constraints,
+    /// Written with the `Stop::Error` of a constraint. (R5a-8)
+    pub error: Option<DeclError>,
     /// The scratch of the variances and immediacies of a group. (R5a-7)
     pub properties: Properties,
+}
+
+/// Which error of a group [`DeclError`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeclErrorKind {
+    /// `Inconsistent_constraint` (compiler/ml/typedecl.ml:757-763): the two
+    /// sides of a constraint, at the constraint.
+    InconsistentConstraint,
+    /// `Constraint_failed` (819): a use whose arguments are no instance of
+    /// its declaration, and an instance of the declaration, at the type of
+    /// the member the use is in; or the same found by `check_recursion`
+    /// (1046), at the declaration.
+    ConstraintFailed,
+    /// `Parameters_differ` (1020-1026): a use of the declaration at the
+    /// location in the expansion of its manifest, and that type with its own
+    /// parameters.
+    ParametersDiffer,
+    /// `Recursive_abbrev` (938-944) of a type that a constraint names: that
+    /// type, twice, at its declaration. The other cycles have no
+    /// [`DeclError`] yet.
+    RecursiveAbbrev,
+}
+
+/// What the reporter (R8c) is told of an error of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeclError {
+    pub kind: DeclErrorKind,
+    pub loc: u32,
+    pub left: Ty,
+    pub right: Ty,
+    /// The type "in the definition of" which `left` stands
+    /// ([`DeclErrorKind::ParametersDiffer`]), else `NONE`.
+    pub definition: u32,
 }
 
 impl Decls {
@@ -529,6 +572,9 @@ impl Decls {
             node_marks: _,
             next_mark: _,
             checks,
+            written,
+            constraints,
+            error,
             properties,
         } = self;
         rows.truncate(*first as usize);
@@ -541,7 +587,23 @@ impl Decls {
         *group_binder = 0;
         warnings.clear();
         checks.reset();
+        written.clear();
+        constraints.reset();
+        *error = None;
         properties.clear();
+    }
+
+    /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
+    #[cold]
+    pub(super) fn refuse(&mut self, kind: DeclErrorKind, loc: u32, left: Ty, right: Ty) -> Stop {
+        self.error = Some(DeclError {
+            kind,
+            loc,
+            left,
+            right,
+            definition: NONE,
+        });
+        Stop::Error
     }
 
     /// `transl_type_decl env rec_flag sdecl_list` (compiler/ml/typedecl.ml:
@@ -580,21 +642,14 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
-        annot.st.tied.clear();
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
-            let done = self.translate(annot, recursive, at as u32, declaration);
-            if recursive && done == Err(Stop::Error) {
-                // The clash can be of the arguments tied to each other.
-                self.tied_recursion(annot.c, annot.st)?;
-            }
-            done?;
+            self.translate(annot, recursive, at as u32, declaration)?;
         }
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
         self.duplicates(annot.scopes, group);
         if recursive {
-            self.tied_recursion(annot.c, annot.st)?;
             self.close_stubs(annot.c)?;
         } else {
             // Step 9: `newenv` (1582-1586).
@@ -602,7 +657,37 @@ impl Decls {
         }
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
-        self.check_recursion(annot.c, &annot.st.foreign)?;
+        if let Err(stop) = self.check_recursion(annot.c, &annot.st.foreign) {
+            let Some(at) = self.checks.cyclic.checked_sub(self.group) else {
+                return Err(stop);
+            };
+            let Some(declaration) = group.get(at as usize) else {
+                return Err(stop);
+            };
+            let ty = declared_instance(annot, self.group + at);
+            let kind = DeclErrorKind::RecursiveAbbrev;
+            return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
+        }
+        // Steps 14, 15 and 18. Which of them refuses decides nothing but the
+        // error, so that is asked when one does.
+        let regular = self.same_parameters(annot.c);
+        self.stop_expansions(annot.c);
+        let checked = match self.checks.unbound {
+            true => Err(Stop::Error),
+            false => self.check_constraints(annot, group),
+        };
+        if let Err(stop) = regular.and(checked) {
+            self.irregular(annot, group);
+            return Err(stop);
+        }
+        self.settle_parameters(annot);
+        if self.stopped_expansions() {
+            debug_assert!(false, "a use that is no instance passed step 18");
+            return Err(Stop::Error);
+        }
+        for type_index in self.group..self.group + self.group_len {
+            self.install_projection(annot.c, type_index);
+        }
         self.properties(annot.c, annot.arena, group)
     }
 
@@ -750,6 +835,16 @@ impl Decls {
             let param = annot.transl_type_param(param)?;
             self.params.push(param);
         }
+        // Both sides of every constraint now, unified after the manifest
+        // (424-430, 755-763).
+        self.written.clear();
+        for &(left, right, loc) in &declaration.ptype_cstrs {
+            #[cfg(test)]
+            super::steps::tick();
+            let left = annot.transl_simple_type(left, false)?;
+            let right = annot.transl_simple_type(right, false)?;
+            self.written.push((left, right, loc.0));
+        }
         match &declaration.ptype_kind {
             TypeKind::Ptype_record(labels) => self.labels(annot, type_index, labels)?,
             TypeKind::Ptype_variant(constructors) => {
@@ -759,6 +854,14 @@ impl Decls {
         }
         if let Some(root) = declaration.ptype_manifest {
             self.rows[type_index as usize].manifest = annot.transl_simple_type(root, true)?;
+        }
+        for at in 0..self.written.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let (left, right, loc) = self.written[at];
+            if annot.c.unify(left, right).is_err() {
+                return Err(self.refuse(DeclErrorKind::InconsistentConstraint, loc, left, right));
+            }
         }
         annot.c.g.end_def();
         let manifest = self.rows[type_index as usize].manifest;
@@ -1095,8 +1198,7 @@ impl Decls {
     /// parameters, after `repr`, are variables no two of which are one
     /// node (one pass over the parameters with a mark by node; all of
     /// them, with no limit of 32). A declaration without it gets its
-    /// parameter nodes in `AnnotState::params` and its row of
-    /// `AnnotState::params_of`, and when a parameter is no variable,
+    /// parameter nodes in `AnnotState::declared`, and when a parameter is no variable,
     /// whatever its position, a row of `TypeTable::constrained_bits`. An alias can make one without a `constraint` (`type
     /// t<'a> = int as 'a`), and so can step 10. The memos are forgotten
     /// with the rows they were made from.
@@ -1137,15 +1239,11 @@ impl Decls {
             let params = row.params as usize..row.params as usize + usize::from(row.arity);
             let (plain, constrained) = shape_of_params(c, &self.params[params.clone()]);
             if !plain {
-                let index = type_index as usize;
-                c.types.rows[index].reserved &= !PLAIN_PARAMS;
-                st.params_of.resize(index + 1, NONE);
-                st.params_of[index] = st.params.len() as u32;
-                st.params.extend_from_slice(&self.params[params.clone()]);
+                c.types.rows[type_index as usize].reserved &= !PLAIN_PARAMS;
+                st.declared.add(type_index, &self.params[params.clone()]);
             }
             if let Some(bits) = constrained {
-                c.types.constrained_bits.resize(type_index as usize + 1, 0);
-                c.types.constrained_bits[type_index as usize] = bits;
+                c.types.set_constrained(type_index, bits);
             }
             if row.kind != ABSTRACT {
                 c.types.rows[type_index as usize].flags |= DATATYPE;
@@ -1199,7 +1297,7 @@ impl Decls {
 
 /// O(1): a variable without a name at the current level (`newvar ()`),
 /// whose serial is its index.
-fn variable(g: &mut Graph) -> Ty {
+pub(super) fn variable(g: &mut Graph) -> Ty {
     let (level, serial) = (g.level, g.nodes.len() as u32);
     g.push(Node {
         head: VAR,
@@ -1222,7 +1320,7 @@ fn generic_variable(g: &mut Graph) -> Ty {
 
 /// The generic node of a declaration's type over its own parameters. O(1)
 /// plus the copy of the list. (R5a-4)
-fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
+pub(super) fn own_type(g: &mut Graph, type_index: u32, params: &[Ty]) -> Ty {
     let b = g.lists.len() as u32;
     g.lists.push(Ty(NONE));
     g.lists.extend_from_slice(params);
@@ -1320,6 +1418,15 @@ fn stub_manifest(c: &mut Checker, arity: u16, body: Ty) -> u32 {
     c.types.manifests.len() as u32 - 1
 }
 
+/// The template of the tuple of `types`, all generic, as a new manifest row
+/// without parameters. The cost of [`capture_manifest`]. (R5a-8)
+pub(super) fn capture_types(c: &mut Checker, types: &[Ty]) -> u32 {
+    let b = c.g.lists.len() as u32;
+    c.g.lists.extend_from_slice(types);
+    let body = tuple_from(&mut c.g, b);
+    capture_manifest(c, &[], body, NONE)
+}
+
 /// The final manifest row of a declaration: the template of the tuple
 /// `(params.., body)`, all generic, captured once, with the references of
 /// the parameters and of the body in it. Written in row `slot` of
@@ -1367,7 +1474,7 @@ pub(super) fn capture_manifest(c: &mut Checker, params: &[Ty], body: Ty, slot: u
 /// that is none (a parameter past the 32nd reads as constrained in a type
 /// that has a row, so the row is made for it too). 1 step a parameter: a mark by node (`Checker::marks`, which
 /// no walk holds here) finds a node met twice. (R5a-3)
-fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u32>) {
+pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u32>) {
     let generation = c.fresh_marks();
     let (mut plain, mut constrained) = (true, None);
     for (at, &param) in params.iter().enumerate() {
@@ -1409,6 +1516,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
+        assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
 
     /// The variances of [`PREDEFINED`] are those of `types/variance.rs`.

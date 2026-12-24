@@ -21,11 +21,7 @@ use crate::parse_arena::{LocIdx, ParseArena};
 /// Units of abbreviations and records (mutable fields, binders, labelled
 /// arrows, a label twice in a record and across a group). What declines is
 /// an alias of a variable of a binder and nothing else (CHECKER_REWRITE
-/// 10.12, decision 16). `refused_later`: OCaml was put 2,500 other units of
-/// each of the two classes once and refused none that is accepted here in a
-/// step of this slice. The seeds are fixed, so the tallies are pinned: a
-/// fault of this slice that is accepted would only move a unit from
-/// `refused` to `refused_later`.
+/// 10.12, decision 16). The seeds are fixed, so the tallies are pinned.
 #[test]
 fn generated_records_agree_with_todays_checker() {
     let tally = run(0..800, &generate_records, Refusals::OfAnySlice);
@@ -34,9 +30,11 @@ fn generated_records_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 428,
-            refused: 288,
-            refused_later: 33,
+            refused: 321,
+            refused_later: 0,
             tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 51,
             mutual: 18,
             mutual_accepted: 6,
@@ -62,9 +60,11 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
         tally,
         Tally {
             accepted: 170,
-            refused: 261,
-            refused_later: 36,
+            refused: 297,
+            refused_later: 0,
             tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 33,
             mutual: 467,
             mutual_accepted: 170,
@@ -115,14 +115,9 @@ pub(super) enum Ocaml {
     /// Accepted, with the declarations as [`compact`] writes them, read off
     /// OCaml's printed signature.
     Accepts(&'static [&'static str]),
-    /// Refused in a step built so far.
     Refuses,
-    /// Refused in a later step, so the new checker accepts it here.
-    RefusesLater,
-    /// Declined here for this reason; OCaml accepts it, or refuses it.
-    Declines(Declined, bool),
 }
-use Ocaml::{Accepts, Declines, Refuses, RefusesLater};
+use Ocaml::{Accepts, Refuses};
 
 const PROGRAMS: &[(&str, Ocaml)] = &[
     (
@@ -303,7 +298,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type rec a = array<a> and r = {x: a}", Refuses),
     (
         "type rec b<'q> = array<'q> and a<'p> = {x: (b<int> as 'x, array<int> as 'x), y: b<string>}",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type a = {x: int, y: string, x: string} and b = {x: int}",
@@ -390,13 +385,7 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                     );
                 }
             }
-            (Declines(reason, accepted), Verdict::Declined(declined)) => {
-                assert_eq!(reason, declined, "{text}");
-                assert_eq!(*accepted, old_differs.contains(text), "{text}");
-                differ += usize::from(*accepted);
-                assert_eq!(old, Verdict::Rejected, "{text}");
-            }
-            (Refuses, Verdict::Rejected) | (RefusesLater, Verdict::Accepted(_)) => {
+            (Refuses, Verdict::Rejected) => {
                 let accepted = matches!(old, Verdict::Accepted(_));
                 assert_eq!(accepted, old_differs.contains(text), "{text}");
                 differ += usize::from(accepted);
@@ -439,11 +428,6 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
-        ("type t<'a> = {x: 'a} constraint 'a = int", Constraint),
-        (
-            "type rec s = {t: t<int>} and t<'a> = {x: 'a} constraint 'a = int",
-            Constraint,
-        ),
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
         ("@foo @instanceOf(\"X\") type t = {x: int}", RuntimeAnnotation),

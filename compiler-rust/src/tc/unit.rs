@@ -279,9 +279,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
             }
         }
     }
-    if !declaration.ptype_cstrs.is_empty() {
-        return Err(Declined::Constraint);
-    }
     Ok(())
 }
 
