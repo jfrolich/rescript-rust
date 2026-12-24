@@ -1,5 +1,6 @@
 """Check actual directory entries, including on case-insensitive filesystems."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,6 +38,28 @@ class PackageOutputFilenames(unittest.TestCase):
                         self.assertEqual(sorted(p.name for p in output.iterdir()), [f"{stem}.mjs"])
                     self.assertEqual((root / "0/output" / f"{stem}.mjs").read_bytes(),
                                      (root / "1/output" / f"{stem}.mjs").read_bytes())
+
+    def test_a_linked_or_hidden_source_map_is_a_file_beside_the_output(self):
+        compilers = [Path(os.environ.get("OCAML_BSC", ROOT / "_build/install/default/bin/bsc")),
+                     Path(os.environ.get("RUST_BSC", ROOT / "rewatch/target/release/bsc"))]
+        env = dict(os.environ, RESCRIPT_RUNTIME=str(ROOT / "packages/@rescript/runtime"))
+        for compiler in compilers:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            directory = Path(tmp.name)
+            (directory / "output").mkdir()
+            # In this order: `inline` removes the file `hidden` left.
+            for mode, written in (("linked", True), ("hidden", True), ("inline", False)):
+                with self.subTest(compiler=compiler, mode=mode):
+                    (directory / "A.res").write_text("let f = x => x\n")
+                    subprocess.run([str(compiler), "-nopervasives", "-bs-project-root", str(directory),
+                                    "-bs-package-name", "map-test", "-bs-source-map", mode,
+                                    "-bs-package-output", "esmodule:output:.mjs", "A.res"],
+                                   cwd=directory, env=env, check=True, capture_output=True, timeout=10)
+                    source_map = directory / "output/A.mjs.map"
+                    self.assertEqual(source_map.exists(), written)
+                    if written:
+                        self.assertEqual(json.loads(source_map.read_text())["sources"], ["../A.res"])
 
 
 if __name__ == "__main__":
