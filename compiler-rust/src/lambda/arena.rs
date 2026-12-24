@@ -1436,9 +1436,9 @@ impl LamArena {
                     (Primitive::Pnegint, Constant::Int { i, .. }) => {
                         c(Constant::int(i.wrapping_neg()))
                     }
-                    (Primitive::Pintoffloat, Constant::Float(s)) => match s.parse::<f64>() {
-                        Ok(f) => c(Constant::int(f as i32)),
-                        Err(_) => None,
+                    (Primitive::Pintoffloat, Constant::Float(s)) => match crate::ocaml_float::float_of_string(s) {
+                        Some(f) => c(Constant::int(f as i32)),
+                        None => None,
                     },
                     (Primitive::Pstringlength, Constant::String(s)) => c(Constant::int(
                         crate::string_literal::utf16_length(s)
@@ -1461,8 +1461,8 @@ impl LamArena {
                         Constant::Int { i: bi, .. },
                     ) => b(cmp.cmp_int32(*ai, *bi)),
                     (Primitive::Pfloatcomp(cmp), Constant::Float(af), Constant::Float(bf)) => {
-                        match (af.parse::<f64>(), bf.parse::<f64>()) {
-                            (Ok(av), Ok(bv)) => b(cmp.cmp_float(av, bv)),
+                        match (crate::ocaml_float::float_of_string(af), crate::ocaml_float::float_of_string(bf)) {
+                            (Some(av), Some(bv)) => b(cmp.cmp_float(av, bv)),
                             _ => None,
                         }
                     }
