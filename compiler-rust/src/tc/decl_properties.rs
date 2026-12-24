@@ -28,8 +28,6 @@ pub const POS: u8 = 16;
 pub const NEG: u8 = 32;
 /// `Inv`.
 pub const INV: u8 = 64;
-/// `Variance.may_inv`.
-pub const MAY_INV: u8 = MAY_POS | MAY_NEG | MAY_WEAK;
 /// `Variance.full`.
 pub const FULL: u8 = 127;
 /// `Variance.covariant`.
@@ -61,7 +59,7 @@ pub struct Flow {
 pub struct Part {
     from: u32,
     to: u32,
-    /// [`SAME`], [`TURNED`], [`UNKNOWN`], or the byte of
+    /// [`SAME`], [`TURNED`], or the byte of
     /// `TypeTable::occurs` that is the variance of the parameter it is the
     /// argument of.
     by: u32,
@@ -74,8 +72,6 @@ pub struct Part {
 const SAME: u32 = NONE;
 /// [`Part::by`]: a parameter of an arrow.
 const TURNED: u32 = NONE - 1;
-/// [`Part::by`]: an argument of a type whose declaration is not known.
-const UNKNOWN: u32 = NONE - 2;
 
 /// A parameter of the group.
 #[derive(Clone, Copy, Debug)]
@@ -150,7 +146,6 @@ impl Properties {
         let variance = match part.by {
             SAME => variance,
             TURNED => turned(variance),
-            UNKNOWN => MAY_INV,
             byte => argument(variance, occurs[byte as usize]),
         };
         self.raise(part.to, variance);
@@ -327,14 +322,15 @@ impl Decls {
         self.immediacies(c)?;
         let first = c.types.occurs.len() as u32;
         let base = self.rows[self.group as usize].params;
-        c.types.variances.resize(self.group as usize, NONE);
-        c.types.injective_bits.resize(self.group as usize, 0);
-        c.types
-            .occurs
-            .resize(first as usize + self.params.len() - base as usize, 0);
+        // The types of other units that the group named first have their
+        // variance already, in rows behind the group's own.
+        c.types.variances.resize(c.types.rows.len(), NONE);
+        c.types.injective_bits.resize(c.types.rows.len(), 0);
         for at in self.group..self.group + self.group_len {
             let row = self.rows[at as usize];
-            c.types.variances.push(first + (row.params - base));
+            c.types.variances[at as usize] = first + (row.params - base);
+            let end = c.types.occurs.len() + usize::from(row.arity);
+            c.types.occurs.resize(end, 0);
         }
         for (at, declaration) in group.iter().enumerate() {
             self.params_of(c, self.group + at as u32, declaration);
@@ -385,7 +381,7 @@ impl Decls {
                     injective |= 1 << position;
                 }
             }
-            c.types.injective_bits.push(injective);
+            c.types.injective_bits[at as usize] = injective;
         }
         Ok(())
     }
@@ -509,16 +505,16 @@ impl Decls {
             if node.tag() == VAR && param == NONE {
                 return Err(Stop::Declined(Declined::Constraint));
             }
-            // The byte of the constructor's first parameter.
+            // The byte of the constructor's first parameter. Every type has
+            // its bytes: the predefined ones, those of other units and of
+            // earlier groups from before, those of this group from above. The
+            // `Not_found` of `Env.find_type` (1125), a type whose unit is not
+            // there, declines (`Declined::MissingType`).
             let bytes = match node.tag() {
-                CONSTR => c
-                    .types
-                    .variances
-                    .get(node.a as usize)
-                    .copied()
-                    .unwrap_or(NONE),
+                CONSTR => c.types.variances[node.a as usize],
                 _ => NONE,
             };
+            debug_assert!(node.tag() != CONSTR || bytes != NONE);
             // The slices that build rows, objects and packages give them
             // their rules (R6b, R6d).
             debug_assert!(
@@ -534,13 +530,12 @@ impl Decls {
                 super::steps::tick();
                 let by = match node.tag() {
                     ARROW if at < node.arity() => TURNED,
-                    CONSTR if bytes == NONE => UNKNOWN,
                     CONSTR => bytes + at,
                     _ => SAME,
                 };
                 let to = self.flow(c, marks, start, child);
                 let mut next = NONE;
-                if node.tag() == CONSTR && bytes != NONE && by >= first {
+                if node.tag() == CONSTR && by >= first {
                     let param = &mut self.properties.params[(by - first) as usize];
                     next =
                         std::mem::replace(&mut param.readers, self.properties.parts.len() as u32);

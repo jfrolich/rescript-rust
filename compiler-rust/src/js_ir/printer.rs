@@ -1565,6 +1565,8 @@ impl<'r> JsPrinter<'r> {
         }
     }
 
+    /// js_dump.ml:219 `exp_need_paren ~arrow:true`: whether the body of an
+    /// arrow function needs parentheses. One step per `Some` around it.
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
         match a.ek(strip_some(a, expr)) {
@@ -1573,6 +1575,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
             ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
+            ExprKind::Call(callee, ..) => matches!(a.ek(callee), ExprKind::RawJsCode(_)),
             _ => false,
         }
     }
@@ -4787,6 +4790,11 @@ exception Failed(int)
                 "return (1)`a${x}`;",
             ),
         ];
+        // Without parentheses JavaScript reads this text as the same program.
+        let more = [(
+            "let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }",
+            "for (let i = sql`p${(use(1), num())}q`; i <= n; ++i) {",
+        )];
         let kept = [
             (
                 "let f = () => { ignore(Some({\"a\": num()})); g() }",
@@ -4833,7 +4841,7 @@ exception Failed(int)
             ),
             (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
         ];
-        for (source, expected) in changed.into_iter().chain(kept) {
+        for (source, expected) in changed.into_iter().chain(more).chain(kept) {
             let options = CompilerOptions {
                 nopervasives: true,
                 ..CompilerOptions::default()
@@ -7717,6 +7725,52 @@ module JsxC = { type props = {} }
         );
 
         assert_eq!(print_expr(&j, expr), "{\n  RE_EXN_ID: \"Not_found\"\n}");
+    }
+
+    /// js_dump.ml:219 `exp_need_paren`: a block that prints as an object is
+    /// in parentheses as a statement, one that prints as an array is not.
+    #[test]
+    fn a_block_statement_that_prints_an_object_is_in_parentheses() {
+        let tags = [
+            (TagInfo::Extension, true),
+            (TagInfo::Module(vec!["value".to_string()]), true),
+            (TagInfo::Tuple, false),
+        ];
+        for (tag, parentheses) in tags {
+            let mut j = JsArena::new();
+            let items = JE::list(&[JE::string("a", &mut j)], &mut j);
+            let tag = j.tag_id(tag);
+            let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+            let mut printer = JsPrinter::with_capacity(&j, 0);
+            printer.print_expression_statement(block);
+            assert_eq!(printer.into_output().starts_with('('), parentheses);
+        }
+    }
+
+    /// js_dump.ml:219: a call of raw code is in parentheses as a statement and
+    /// as the body of an arrow. So is what a `Some` holds, for which OCaml
+    /// leaves them out in a statement and prints no JavaScript.
+    #[test]
+    fn some_and_a_call_of_raw_code_are_in_parentheses() {
+        let mut j = JsArena::new();
+        let items = JE::list(&[JE::string("a", &mut j), JE::string("b", &mut j)], &mut j);
+        let tag = j.tag_id(TagInfo::Extension);
+        let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+        let some = JE::new(ExprKind::OptionalBlock(block, true), &mut j);
+        let raw = j.raw_id(JsRawInfo { code: "f".to_string(), is_stmt: false });
+        let raw = JE::new(ExprKind::RawJsCode(raw), &mut j);
+        let call = JE::call(raw, &[], CallInfo::default(), &mut j);
+        let printer = JsPrinter::with_capacity(&j, 0);
+        for (expr, arrow, expected) in
+            [(some, true, true), (some, false, true), (call, true, true), (call, false, true)]
+        {
+            let parentheses = if arrow {
+                printer.arrow_expr_needs_paren(expr)
+            } else {
+                JsPrinter::statement_needs_paren(&j, expr, &mut 0)
+            };
+            assert_eq!(parentheses, expected, "arrow {arrow}");
+        }
     }
 
     #[test]

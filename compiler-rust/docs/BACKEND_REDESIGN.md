@@ -343,7 +343,7 @@ Order dependence of the passes is the subject of section C.2.
 `lam_compile.ml` and `js_exp_make.ml`. One recursive walk of the simplified
 Lambda that builds a `JsArena`. Unlike OCaml, which threads a continuation
 value, the Rust code has one function per context
-(`compile_effect_block_inner`, `compile_return_output_inner`,
+(`compile_effect_output`, `compile_return_output_inner`,
 `compile_assign_to_target_output`, `compile_let_binding_output`,
 `compile_tail_loop_return_output_inner`, ...). The result of an expression is
 `Compiled { prelude, expr, finished }` and of a statement context

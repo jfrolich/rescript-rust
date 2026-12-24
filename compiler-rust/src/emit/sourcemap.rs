@@ -190,7 +190,6 @@ mod tests {
 
     #[test]
     fn large_synthetic_file_uses_one_start_token_per_located_literal() {
-        use crate::emit::build::Allocate;
         use oxc_allocator::Allocator;
         use oxc_ast::{ast::*, builder::AstBuilder};
         use oxc_codegen::{Codegen, CodegenOptions};
@@ -214,7 +213,7 @@ mod tests {
         let spans = Spans::new(locations.clone(), &source);
         let alloc = Allocator::default();
         let b = AstBuilder::new(&alloc);
-        let mut body = b.vec();
+        let mut body = oxc_allocator::Vec::new_in(&b);
         for loc in handles {
             let value = Expression::new_numeric_literal(
                 spans.span(Some(loc)).unwrap(),
@@ -230,9 +229,9 @@ mod tests {
             SPAN,
             SourceType::mjs(),
             &text,
-            b.vec(),
+            oxc_allocator::Vec::new_in(&b),
             None,
-            b.vec(),
+            oxc_allocator::Vec::new_in(&b),
             body,
             &b,
         );

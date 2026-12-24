@@ -8,6 +8,7 @@
 //! the nodes from the root down, giving each binder its fresh variable, and
 //! then makes them from the end of that list, so that the parts of a node are
 //! on the builder's stacks when the node is made.
+#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, List, Mark, Row, S, recycle};
 use super::builder_program::{Bound, ends_case, fun};
 use super::builder_shape::{argument_value, element_value, is_row, property_value};
@@ -62,6 +63,13 @@ pub(super) enum Node<'s, 'a> {
 struct Renaming {
     to: Vec<u32>,
     touched: Vec<u32>,
+}
+
+impl Scratch<'_> {
+    /// The storage for a builder of another arena: nothing is in it. O(1).
+    pub(super) fn emptied<'b>(self) -> Scratch<'b> {
+        Scratch { pool: recycle(self.pool), dead: self.dead, order: self.order, variables: self.variables, labels: self.labels, functions: self.functions }
+    }
 }
 
 impl Renaming {

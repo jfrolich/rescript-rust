@@ -28,9 +28,10 @@ fn generated_signs_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 1294,
-            refused: 1090,
+            refused: 1088,
             refused_later: 58,
             not_built: 0,
+            tied: 2,
             declined: 58,
             mutual: 64,
             mutual_accepted: 20
@@ -50,6 +51,7 @@ fn generated_rounds_agree_with_todays_checker() {
             refused: 583,
             refused_later: 0,
             not_built: 0,
+            tied: 0,
             declined: 0,
             mutual: 750,
             mutual_accepted: 560
@@ -183,7 +185,6 @@ fn every_rule_is_monotone() {
 fn the_constants_are_todays() {
     use crate::types::Variance as Old;
     assert_eq!(FULL, Old::full().bits());
-    assert_eq!(MAY_INV, Old::MAY_INV.bits());
     assert_eq!(COVARIANT, Old::covariant().bits());
     assert_eq!(CONTRAVARIANT, Old::contravariant().bits());
     for v in 0..128 {
@@ -434,6 +435,73 @@ fn an_attribute_that_is_not_kept_declines() {
             Verdict::Declined(Declined::RecordAttribute),
             "{text}"
         );
+    }
+}
+
+/// The units a group is the first to name a type of: their variances are
+/// written while the group is translated, in rows behind the group's own.
+const DEP: [(&str, &str); 2] = [
+    (
+        "Dep",
+        "type sink<-'a>\ntype source<+'a>\ntype cell<'a> = {mutable it: 'a}\n\
+         type drop<'a> = int\ntype call<'a, 'b> = 'a => 'b\n@immediate type tag\n\
+         type eat<'a> = {eat: 'a => int}\n",
+    ),
+    ("Way", "module D = Dep\n"),
+];
+
+/// A type of another unit has its whole variance in the group that names it
+/// first and in every later one, by its path and through an alias. OCaml
+/// gives each sign the same verdict.
+#[test]
+fn types_of_other_units_have_their_variance() {
+    let library = Library::new(&DEP);
+    let mut worker = library.worker();
+    let sides = |worker: &mut NewSide, text: &str| {
+        let old = match old_judge_in(&library.registry, text) {
+            Verdict::Accepted(old) => {
+                Verdict::Accepted(stage_text(&without_positions(&old), Stage::Properties))
+            }
+            other => other,
+        };
+        let new = worker.judge(text);
+        assert_eq!(old, new, "{text}");
+        new
+    };
+    for way in ["Dep", "Way.D"] {
+        let body = format!("{{x: {way}.eat<'a>, y: {way}.cell<'b>, z: {way}.tag}}");
+        for word in ["type", "type rec"] {
+            // The group that names them first, one that names them again, and
+            // one that reads the first.
+            let text = format!(
+                "{word} t<'a, 'b> = {body}\ntype u<'a, 'b> = {body}\ntype v<'a, 'b> = t<'b, 'a>\ntype w = {way}.tag"
+            );
+            let Verdict::Accepted(signature) = sides(&mut worker, &text) else {
+                panic!("{text}");
+            };
+            // `Pos`, `Neg`, `Inv` and `Inj` too.
+            let lines = variance_lines(&signature);
+            assert_eq!(lines[0], "[Variance(46), Variance(127)]", "{text}");
+            assert_eq!(lines[0], lines[1], "{text}");
+        }
+        for (of, minus, plus) in [
+            ("sink<'a>", true, false),
+            ("source<'a>", false, true),
+            ("cell<'a>", false, false),
+            ("drop<'a>", true, true),
+            ("sink<Dep.sink<'a>>", false, true),
+            ("call<'a, int>", true, false),
+            ("call<Dep.sink<'a>, 'a>", false, true),
+        ] {
+            for (sign, accepted) in [("-", minus), ("+", plus)] {
+                let one = format!("type t<{sign}'a> = {way}.{of}\n");
+                let two = format!("type rec s<'a> = {{x: {way}.{of}, y: s<int>}}\n{one}");
+                for text in [one, two] {
+                    let verdict = sides(&mut worker, &text);
+                    assert_eq!(matches!(verdict, Verdict::Accepted(_)), accepted, "{text}");
+                }
+            }
+        }
     }
 }
 

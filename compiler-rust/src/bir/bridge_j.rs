@@ -281,7 +281,7 @@ impl Importer {
     fn number(&mut self, n: &Number) -> Result<ConstId, Unsupported> {
         Ok(match n {
             Number::Int { i, c: _ } => self.b.intern_const(Constant::Int(i64::from(*i))),
-            Number::Float(f) => self.b.intern_float(&f.f)?,
+            Number::Float(f) => self.b.intern_float(&f.f),
             Number::BigInt(n) => {
                 let text = self.b.intern_text(&format!(
                     "{}{}",

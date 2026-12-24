@@ -9,10 +9,17 @@ use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, PropName, St
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
 use crate::lambda::lam_compat::Comparison;
-use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes `js_expr_no_side_effects` read, for the tests of its callers.
+    pub(crate) static PURITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn js_expr_no_side_effects(a: &JsArena, expr: Expr) -> bool {
+    #[cfg(test)]
+    PURITY_STEPS.with(|steps| steps.set(steps.get() + 1));
     let pure = |e: Expr| js_expr_no_side_effects(a, e);
     match a.ek(expr) {
         ExprKind::Undefined { .. }
@@ -190,37 +197,6 @@ pub(crate) fn comparison_to_runtime_member(cmp: Comparison) -> &'static str {
         Comparison::Le => "lessequal",
         Comparison::Gt => "greaterthan",
         Comparison::Ge => "greaterequal",
-    }
-}
-
-pub(crate) fn runtime_member_for_eta_wrapped_primitive(
-    primitive: &Primitive,
-) -> Option<(&'static str, &'static str)> {
-    match primitive {
-        Primitive::Pobjcomp(cmp) => Some(("Primitive_object", comparison_to_runtime_member(*cmp))),
-        Primitive::Pobjorder => Some(("Primitive_object", "compare")),
-        Primitive::Pobjmin => Some(("Primitive_object", "min")),
-        Primitive::Pobjmax => Some(("Primitive_object", "max")),
-        Primitive::Pboolorder => Some(("Primitive_bool", "compare")),
-        Primitive::Pboolmin => Some(("Primitive_bool", "min")),
-        Primitive::Pboolmax => Some(("Primitive_bool", "max")),
-        Primitive::Phash => Some(("Primitive_hash", "hash")),
-        Primitive::PhashMixint => Some(("Primitive_hash", "hash_mix_int")),
-        Primitive::PhashMixstring => Some(("Primitive_hash", "hash_mix_string")),
-        Primitive::PhashFinalmix => Some(("Primitive_hash", "hash_final_mix")),
-        Primitive::Pintorder => Some(("Primitive_int", "compare")),
-        Primitive::Pintmin => Some(("Primitive_int", "min")),
-        Primitive::Pintmax => Some(("Primitive_int", "max")),
-        Primitive::Pfloatorder => Some(("Primitive_float", "compare")),
-        Primitive::Pfloatmin => Some(("Primitive_float", "min")),
-        Primitive::Pfloatmax => Some(("Primitive_float", "max")),
-        Primitive::Pbigintorder => Some(("Primitive_bigint", "compare")),
-        Primitive::Pbigintmin => Some(("Primitive_bigint", "min")),
-        Primitive::Pbigintmax => Some(("Primitive_bigint", "max")),
-        Primitive::Pstringorder => Some(("Primitive_string", "compare")),
-        Primitive::Pstringmin => Some(("Primitive_string", "min")),
-        Primitive::Pstringmax => Some(("Primitive_string", "max")),
-        _ => None,
     }
 }
 
