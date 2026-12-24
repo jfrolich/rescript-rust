@@ -13772,12 +13772,11 @@ draws one second use in a ring of more than 4 for that reason. The 65
 programs of `r5a6_tests::PROGRAMS` have OCaml's verdict and its printed
 declarations.
 
-**Today's checker differs from OCaml** in one more way: it compares the
-arguments of a recursive use without expanding them. The smallest:
-`type g<'a> = int`, `type i<'a> = 'a` and `type rec t<'a> = g<t<i<'a>>>`, which OCaml
-accepts and it refuses. Four such programs are in
-`r5a6_tests::OLD_DIFFERS_FROM_OCAML`. R5c removes it. It also refuses
-`un<s, t>` of decision 49. Both are in CHECKER_DEPARTURES, G.
+**Today's checker differed from OCaml** in one more way: it compared the
+arguments of a recursive use without expanding them, so it refused
+`type g<'a> = int`, `type i<'a> = 'a` and `type rec t<'a> = g<t<i<'a>>>`. It
+calls `ctype::equal` now. It still refuses `un<s, t>` of decision 49. Both
+are in CHECKER_DEPARTURES, G.
 
 **Owed.** What R5a-8 owed here is in 10.19: decisions 62, 63 and 65. A cycle through an object type or a polymorphic
 variant, which starts with nothing above it
@@ -14295,9 +14294,8 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     or a use that OCaml's own unification has changed before it is compared.
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
-`generate_constrained` against today's checker, 1,973 accepted by both and
-1,944 refused by both. The others are counted by shape: 1,074 on which today's
-checker can overflow its stack and is not asked (CHECKER_DEPARTURES, G-5), 2
+`generate_constrained` against today's checker, 1,976 accepted by both and
+3,014 refused by both. The others are counted by shape: 3
 where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
 in how the argument of a constrained abbreviation is spelled.
 

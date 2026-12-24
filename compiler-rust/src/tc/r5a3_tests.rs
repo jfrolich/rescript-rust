@@ -84,7 +84,6 @@ fn generated_groups_agree_with_todays_checker() {
             tied: 0,
             shared: 0,
             spelled: 0,
-            unasked: 0,
             not_built: 0,
             declined: 0,
             mutual: 129,

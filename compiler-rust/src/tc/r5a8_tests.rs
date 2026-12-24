@@ -327,7 +327,6 @@ const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
         "type rec t0<'a> = {x: 'x} constraint 'a = t0<'x>",
         Accepts,
     ),
-    // Today's checker overflows its stack (CHECKER_DEPARTURES, G-5).
     (
         "type rec t1<'a> = int constraint 'a = ('x, 'y) and t2 = t1<t2>",
         Refuses,
@@ -522,9 +521,9 @@ fn constraints_and_uses_have_ocamls_answers() {
 }
 
 /// "The type abbreviation t2 is cyclic", at its declaration
-/// (docs/CHECKER_DEPARTURES.md, G-5). The first is OCaml's answer. On the
+/// (docs/CHECKER_DEPARTURES.md, I). The first is OCaml's answer. On the
 /// second OCaml overflows its stack, and the text is chosen: that of the
-/// first. Today's checker overflows its stack on both and is not asked.
+/// first. Today's checker refuses both, the second as a cycle in `t1`.
 #[test]
 fn a_constraint_that_leads_back_is_cyclic() {
     for argument in ["t2", "int"] {
@@ -532,6 +531,7 @@ fn a_constraint_that_leads_back_is_cyclic() {
         let mut side = NewSide::new();
         let (result, arena) = side.check_with_arena(&text);
         assert_eq!(result, Err(Stop::Error), "{text}");
+        assert_eq!(old_judge(&text), Verdict::Rejected, "{text}");
         let error = side.decls.error.expect(&text);
         assert_eq!(error.kind, DeclErrorKind::RecursiveAbbrev, "{text}");
         let loc = LocIdx(error.loc);
@@ -551,16 +551,15 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1973,
-            refused: 1944,
+            accepted: 1976,
+            refused: 3014,
             refused_later: 0,
-            tied: 2,
+            tied: 3,
             shared: 1,
             spelled: 6,
-            unasked: 1074,
             not_built: 0,
             declined: 0,
-            mutual: 44,
+            mutual: 54,
             mutual_accepted: 18
         }
     );

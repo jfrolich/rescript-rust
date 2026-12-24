@@ -29851,11 +29851,8 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 - F2-22: no depth. `deprecated_submodule_through_32_module_type_aliases.res`.
 - F2-19: no depth. `super_errors_multi/fixtures/deprecated_submodule_34_components_deep`.
 
-- F2-9 and F2-10: the first 20 heads still go through the `seen` array, with
-  the same code; a longer chain is expanded on to its end with no array, as
-  `try_expand_head`. The array was a cycle guard, and a declared abbreviation
-  cannot be cyclic (`cyclic_abbrev` and the recursive-module checks refuse
-  every cycle tried, in both compilers). A chain of 4,000 aliases is
+- F2-9 and F2-10: a chain is expanded on to its end, as `try_expand_head`.
+  A cycle ends it with an error (`HeadCycle`, I below). A chain of 4,000 aliases is
   accepted by both: OCaml 137 s, Rust 16 s. Fixtures
   `tests/tests/src/type_abbreviation_chain.res`,
   `super_errors/fixtures/gadt_branch_mismatch_through_25_aliases.res`.
@@ -29871,8 +29868,7 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 
 Found while the checks of a group were built in the new checker
 (CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
-errors of today's checker, which refuses what OCaml accepts. Neither is
-fixed: the new checker replaces it (R5c).
+errors of today's checker, which refuses what OCaml accepts.
 
 - **G-1, open.** "The type abbreviation t is cyclic":
 
@@ -29884,7 +29880,7 @@ fixed: the new checker replaces it (R5c).
 
   OCaml accepts it, and refuses `un<t, s>` as cyclic. So does the new
   checker.
-- **G-2, open.** "In the definition of t, type t<i<'a>> should be t<'a>":
+- **G-2, fixed.** "In the definition of t, type t<i<'a>> should be t<'a>":
 
   ```rescript
   type g<'a> = int
@@ -29893,7 +29889,10 @@ fixed: the new checker replaces it (R5c).
   ```
 
   OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
-  expands them, and accepts it; today's checker compares them as written.
+  expands them, and accepts it; today's checker compared them as written. It
+  calls `ctype::equal` now. Fixtures
+  `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
+  `recursive_use_differs_after_expansion.res`.
 - **G-4, open.** A member of the group as the argument of an earlier
   constrained type:
 
@@ -29906,26 +29905,6 @@ fixed: the new checker replaces it (R5c).
   checker refuses it, also as the type of a field and when `box` is declared
   in a module or in another unit. The new checker accepts it
   (`constrained_types_of_another_unit`).
-- **G-5, open.** A constraint that leads back to its own type:
-
-  ```rescript
-  type rec t1<'p0> = 'p0 constraint 'p0 = t2
-  and t2 = t1<t2>
-  ```
-
-  OCaml: "The type abbreviation t2 is cyclic", at the declaration of `t2`.
-  Today's checker overflows its stack. With `t2 = t1<int>` OCaml crashes too
-  ("Stack overflow"), so there is no answer to follow: both checkers are to
-  give the same text as for the first. The new checker gives it for both
-  (`a_constraint_that_leads_back_is_cyclic`). Today's checker overflows its
-  stack too when the constraint does not lead back but the manifest does:
-  `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which
-  OCaml crashes as well; the new checker refuses it. And on `type rec t1<'a> =
-  int constraint 'a = ('x, 'y) and t2 = t1<t2>`, where OCaml says "The
-  definition of t2 contains a cycle: t1<t2>"; the new checker refuses it.
-  Until today's checker is fixed
-  the oracle does not run it on such a unit (`constraint_leads_back`,
-  `Tally::unasked`).
 - **G-6, open.** A constraint that is a use of its own type, after another:
 
   ```rescript
@@ -29996,3 +29975,38 @@ OCaml does and today's does not.
 
   OCaml does not check the signs of a type whose name starts with `#`
   (`is_hash`, typedecl.ml:1360, 1425).
+
+## I — OCaml overflows its stack, we refuse
+
+A constraint that names an abbreviation of its own group can make the
+expansion of a head come back to itself. OCaml's `try_expand_head`
+(ctype.ml:1267-1285) then expands without end:
+
+```rescript
+type rec t1<'p0> = 'p0 constraint 'p0 = t2
+and t2 = t1<int>
+```
+
+To expand `t2` is to expand `t1<int>`, which unifies the parameter `t2` with
+`int`, which expands `t2`. OCaml's compiler ends with `Stack overflow`. Ours
+refuses the group with an error for a cyclic abbreviation: here "The definition
+of t1 contains a cycle: t2", and "The type abbreviation t2 is cyclic" when the
+check meets the cycle at the member it started from. `expand_head_plain` and
+`expand_head_traced` compare each head with one earlier head, which moves up
+after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
+a chain: a cycle of `c` heads after `t` expansions is found within
+`2 * max(t + 1, c) + c`.
+
+The new checker refuses the same group with "The type abbreviation t2 is
+cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
+(`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
+`type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
+overflows its stack too.
+
+Fixtures `super_errors/fixtures/cyclic_constraint_expanded_by_unification.res`,
+`cyclic_constraint_through_25_aliases.res`; their expected text is ours. Where
+OCaml answers, the answer is the same:
+`cyclic_constraint_names_its_user.res`,
+`cyclic_constraint_dropped_structured.res`,
+`constraint_clash_is_not_a_cycle.res`, and the accepted
+`cyclic_constraint_names_its_user_accepted.res`.

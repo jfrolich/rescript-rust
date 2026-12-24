@@ -2037,8 +2037,6 @@ pub(crate) struct Tally {
     /// constrained abbreviations (`type rec t0<'p> = int constraint 'p =
     /// t0<'x>` is printed with `t0<t0<'b>>` by today's checker).
     pub spelled: u32,
-    /// [`constraint_leads_back`]: today's checker is not asked.
-    pub unasked: u32,
     /// Declined with `Declined::NotBuilt`.
     pub not_built: u32,
     /// Declined for any other reason.
@@ -2105,10 +2103,6 @@ pub(crate) fn first_difference_from(
     let mut tally = Tally::default();
     for seed in seeds {
         let group = make(seed);
-        if constraint_leads_back(&group) {
-            tally.unasked += 1;
-            continue;
-        }
         let verdict = judged(&group);
         if !matches!(verdict.0, Agreement::Declined(_)) && names_each_other(&group) {
             tally.mutual += 1;
@@ -2129,7 +2123,6 @@ pub(crate) fn first_difference_from(
                         && !refuses_tied(group)
                         && !shares(group)
                         && !spells(group)
-                        && !constraint_leads_back(group)
                 });
                 let text = source(&group);
                 let (old, new) = (old_judge(&text), judge(&text));
@@ -2199,51 +2192,6 @@ pub(crate) fn tied_member(group: &Group) -> bool {
             .iter_mut()
             .flat_map(|decl| types_of(&mut decl.body))
             .any(|ty| gives(ty, &members, &tied))
-    })
-}
-
-/// Whether an abbreviation that leads back to itself has a constraint or
-/// names an abbreviation of its group that has one: today's checker can
-/// overflow its stack on such a unit (docs/CHECKER_DEPARTURES.md, G-5).
-/// A constraint that is a use of its own type is no such way back.
-pub(crate) fn constraint_leads_back(group: &Group) -> bool {
-    fn names(ty: &mut T, out: &mut Vec<usize>) {
-        if let T::Ref(target, _) = ty {
-            out.push(*target);
-        }
-        for part in parts(ty) {
-            names(part, out);
-        }
-    }
-    let mut group = group.clone();
-    // By declaration: what an abbreviation and its constraints name, and
-    // whether it has some.
-    let mut named = vec![Vec::new(); group.0.len()];
-    let mut constrained = vec![false; group.0.len()];
-    for (at, decl) in group.0.iter_mut().enumerate() {
-        let (body, constraints) = match &mut decl.body {
-            Body::Constrained(body, constraints) => (&mut **body, constraints.as_mut_slice()),
-            body => (body, &mut [][..]),
-        };
-        let Body::Abbreviation(ty) = body else {
-            continue;
-        };
-        constrained[at] = !constraints.is_empty();
-        for (_, ty) in constraints {
-            names(ty, &mut named[at]);
-        }
-        named[at].retain(|&to| to != at);
-        names(ty, &mut named[at]);
-    }
-    (0..named.len()).any(|at| {
-        let mut met = vec![false; named.len()];
-        let mut work = named[at].clone();
-        while let Some(next) = work.pop() {
-            if !std::mem::replace(&mut met[next], true) {
-                work.extend(&named[next]);
-            }
-        }
-        met[at] && (constrained[at] || named[at].iter().any(|&to| constrained[to]))
     })
 }
 
