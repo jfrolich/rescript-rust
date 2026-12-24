@@ -462,13 +462,15 @@ jobs:
       # time of the suite. They count steps and measure no time, so they share
       # the processors.
       - name: Test the checker and the backend
-        run: cargo test --locked --manifest-path compiler-rust/Cargo.toml --lib -- tc:: bir::
+        run: |
+          cargo test --locked --manifest-path compiler-rust/Cargo.toml --lib -- tc:: bir::
 
       # The rest includes subprocess timing assertions. Run it serially so
       # those benchmarks do not compete with one another for CPU time.
       - name: Test the rest of the Rust compiler
         if: ${{ !cancelled() }}
-        run: cargo test --locked --manifest-path compiler-rust/Cargo.toml -- --test-threads=1 --skip tc:: --skip bir::
+        run: |
+          cargo test --locked --manifest-path compiler-rust/Cargo.toml -- --test-threads=1 --skip tc:: --skip bir::
 
   backend-coverage:
     name: Backend bridge coverage
