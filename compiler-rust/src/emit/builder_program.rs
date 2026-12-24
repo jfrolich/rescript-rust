@@ -551,7 +551,8 @@ impl<'a> Builder<'a> {
     /// table grows to the largest header seen, 8 bytes a header: an
     /// allocation only when it grows ([`Builder::reserve_literals`]). A
     /// directive is parsed ([`literal::directive`]). Panics on a header that
-    /// has a literal.
+    /// has a literal, and on a method without a first parameter: its lowering
+    /// keeps the one that stands for `this`.
     pub fn function(
         &mut self,
         header: u32,
@@ -559,9 +560,9 @@ impl<'a> Builder<'a> {
         form: u8,
         directive: Option<&str>,
         body: List,
-    ) -> Result<J<'a>, Unsupported> {
-        if form & fun::METHOD != 0 && parameters.next().is_none() {
-            return Err(Unsupported("method without this parameter"));
+    ) -> J<'a> {
+        if form & fun::METHOD != 0 {
+            parameters.next().expect("a method has a parameter for `this`");
         }
         let mut items = ArenaVec::with_capacity_in(parameters.len(), &self.ast);
         items.extend(parameters.map(|parameter| {
@@ -599,7 +600,7 @@ impl<'a> Builder<'a> {
         );
         let aux = form | if directive.is_some() { fun::DIRECTIVE } else { 0 };
         let flags = PURITY | flag::DELAY_SAFE | flag::HAS_FUN;
-        Ok(self.attach(expr, Row { flags, kind: Kind::Fun, aux, payload: header }))
+        self.attach(expr, Row { flags, kind: Kind::Fun, aux, payload: header })
     }
 
     /// Write the directive of `literal`, whose row is `row`, as the statement

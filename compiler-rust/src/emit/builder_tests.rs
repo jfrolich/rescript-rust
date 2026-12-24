@@ -17,7 +17,7 @@ use js_reformat::{ReformatOptions, reformat};
 impl<'a> Builder<'a> {
     /// A function literal without parameters, for a test of its body.
     pub(crate) fn plain(&mut self, header: u32, body: List) -> J<'a> {
-        self.function(header, std::iter::empty(), 0, None, body).unwrap()
+        self.function(header, std::iter::empty(), 0, None, body)
     }
 }
 
