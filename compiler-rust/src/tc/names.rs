@@ -81,7 +81,7 @@ pub enum PathErrorKind {
     Abstract,
     /// A published path applies a functor. (R6d)
     Application,
-    /// An alias of a dependency with more than [`PENDING`] components
+    /// An alias of a dependency with more than 16 components
     /// waiting, or a published row that names no module. The unit is
     /// declined.
     Unsupported,
