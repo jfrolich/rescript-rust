@@ -6470,7 +6470,12 @@ fn type_pattern_variant(
         row_fixed: false,
         row_name: None,
     });
-    unify_pattern_types(tctx, loc, variant_ty, expected_ty)?;
+    // PR#7404 (typecore.ml:1647-1650): the tag a counter-example of a match on
+    // an open row has does not unify with the abstract row variable of a
+    // private type, so it is taken as it is. Only `Parmatch` makes it.
+    if !(state.counter_example && label == crate::types::parmatch::SOME_OTHER_TAG) {
+        unify_pattern_types(tctx, loc, variant_ty, expected_ty)?;
+    }
 
     let typed_arg = match (arg, arg_ty) {
         (Some(arg_pat), Some(arg_ty)) => Some(Box::new(type_pattern_inner(
@@ -29220,26 +29225,29 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         self.ctx
     }
 
-    fn expand_head(&mut self, _env: EnvRef, ty: TypeExprRef) -> TypeExprRef {
+    fn expand_head(&mut self, env: EnvRef, ty: TypeExprRef) -> TypeExprRef {
+        let env = pm_pattern_env(self.ctx, env);
         self.ctx
-            .repr(crate::types::ctype::expand_head(self.ctx, self.env, ty))
+            .repr(crate::types::ctype::expand_head(self.ctx, &env, ty))
     }
 
     fn variant_constructors(
         &mut self,
-        _env: EnvRef,
+        env: EnvRef,
         ty: TypeExprRef,
     ) -> Vec<crate::types::ConstructorDescription> {
-        pm_variant_constructors(self.ctx, self.env, self.persistent_env, ty)
+        let env = pm_pattern_env(self.ctx, env);
+        pm_variant_constructors(self.ctx, &env, self.persistent_env, ty)
     }
 
     fn type_shape(
         &mut self,
-        _env: EnvRef,
+        env: EnvRef,
         ty: TypeExprRef,
         always: bool,
     ) -> crate::types::parmatch::TypeShape {
-        pm_type_shape(self.ctx, self.env, self.persistent_env, ty, always)
+        let env = pm_pattern_env(self.ctx, env);
+        pm_type_shape(self.ctx, &env, self.persistent_env, ty, always)
     }
 
     fn create_ident(&mut self, name: &str) -> Ident {
@@ -29300,12 +29308,14 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
         pm_variant_length(self.ctx, cstr)
     }
 
-    fn type_path(&mut self, _env: EnvRef, ty: TypeExprRef) -> Path {
-        pm_type_path(self.ctx, self.env, ty)
+    fn type_path(&mut self, env: EnvRef, ty: TypeExprRef) -> Path {
+        let env = pm_pattern_env(self.ctx, env);
+        pm_type_path(self.ctx, &env, ty)
     }
 
-    fn row_of(&mut self, _env: EnvRef, ty: TypeExprRef) -> crate::types::type_expr::RowDesc {
-        pm_row_of(self.ctx, self.env, ty)
+    fn row_of(&mut self, env: EnvRef, ty: TypeExprRef) -> crate::types::type_expr::RowDesc {
+        let env = pm_pattern_env(self.ctx, env);
+        pm_row_of(self.ctx, &env, ty)
     }
 }
 
