@@ -1461,7 +1461,7 @@ fn compile_deps_program_rebinds_different_name_exports_after_effects() {
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Debugger; let[Strict,Exported] MyURL = unit"
+        "Debugger; let[Strict,Exported] MyURL"
     );
 }
 

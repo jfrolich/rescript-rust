@@ -3128,6 +3128,91 @@ mod splice_tests;
 #[path = "rest_tests.rs"]
 mod rest_tests;
 
+/// js_exp_make.ml:530 `array_index`: the element of an array literal without
+/// effect replaces the read as it is built, so the addition sees a literal.
+/// It stays where the literal has an effect or no such element.
+#[test]
+fn an_element_of_an_array_literal_replaces_its_read() {
+    use crate::lambda::lam_primitive::Primitive;
+    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    let sum = |effect: bool, position: i32| {
+        let mut a = LamArena::new();
+        let callee = a.var(Ident::new("f", 1, IdentFlags::NONE));
+        let first = if effect {
+            a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull })
+        } else {
+            a.const_(C::int(1))
+        };
+        let (second, position) = (a.const_(C::int(2)), a.const_(C::int(position)));
+        let array = a.prim_raw(Primitive::Pmakearray, &[first, second], LamLoc::NONE);
+        let read = a.prim_raw(Primitive::Parrayrefu, &[array, position], LamLoc::NONE);
+        let root = a.prim_raw(Primitive::Paddint, &[read, second], LamLoc::NONE);
+        compare(a.clone(), root);
+        let mut compiler = LambdaCompiler::new();
+        let value = compiler.compile_expr(&mut a, root).expr;
+        crate::js_ir::build::int_of(&compiler.j, value)
+    };
+    assert_eq!(sum(false, 1), Some(4));
+    assert_eq!(sum(false, 2), None);
+    assert_eq!(sum(true, 1), None);
+}
+
+/// An item of an array literal that is assigned stays a place, where OCaml
+/// writes `1 = 5` and `n = 5` (js_of_lam_array.ml:30).
+#[test]
+fn an_assigned_item_of_an_array_literal_is_not_read() {
+    use crate::js_ir::arena::ExprKind;
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive;
+    let mut a = LamArena::new();
+    let (zero, five) = (a.const_(C::int(0)), a.const_(C::int(5)));
+    let n = a.var(Ident::new("n", 1, IdentFlags::NONE));
+    let array = a.prim_raw(Primitive::Pmakearray, &[n], LamLoc::NONE);
+    let root = a.prim_raw(Primitive::Parraysetu, &[array, zero, five], LamLoc::NONE);
+    compare(a.clone(), root);
+    let mut compiler = LambdaCompiler::new();
+    let value = compiler.compile_expr(&mut a, root).expr;
+    let j = &compiler.j;
+    let ExprKind::Seq(assignment, _) = j.ek(value) else { panic!("an assignment and its unit") };
+    let ExprKind::Bin(_, target, _) = j.ek(assignment) else { panic!("an assignment") };
+    assert!(matches!(j.ek(target), ExprKind::ArrayIndex(..)));
+}
+
+/// js_exp_make.ml:1524 reads the left constant as unsigned, and gives the
+/// opposite of each of these.
+#[test]
+fn a_comparison_of_a_negative_constant_is_signed() {
+    use crate::js_ir::arena::ExprKind;
+    use crate::js_ir::{BinOp, arena::JsArena, build::exp as E};
+    use crate::lambda::lam_primitive::Primitive;
+    use crate::lambda::{Comparison, LamLoc};
+    for (comparison, left, right, expected) in [
+        (Comparison::Lt, -1, 1, true),
+        (Comparison::Le, -1, 1, true),
+        (Comparison::Gt, -1, 1, false),
+        (Comparison::Ge, -1, 0, false),
+        (Comparison::Eq, -1, -1, true),
+        (Comparison::Neq, -1, -1, false),
+        (Comparison::Lt, 2, 3, true),
+        (Comparison::Ge, 2, 3, false),
+    ] {
+        let mut a = LamArena::new();
+        let args = [left, right].map(|value| a.const_(C::int(value)));
+        let root = a.prim_raw(Primitive::Pintcomp(comparison), &args, LamLoc::NONE);
+        compare(a.clone(), root);
+        let mut compiler = LambdaCompiler::new();
+        let value = compiler.compile_expr(&mut a, root).expr;
+        assert!(matches!(compiler.j.ek(value), ExprKind::Bool(value) if value == expected));
+    }
+    // The rule of a plain binary operation.
+    for (op, expected) in [(BinOp::Lt, true), (BinOp::Le, true), (BinOp::Gt, false), (BinOp::Ge, false)] {
+        let mut j = JsArena::new();
+        let (left, right) = (E::int(-1, &mut j), E::int(1, &mut j));
+        let value = E::bin(op, left, right, &mut j);
+        assert!(matches!(j.ek(value), ExprKind::Bool(value) if value == expected));
+    }
+}
+
 /// The text of `root` where its value is used for its effect, by the
 /// backend in use after its flatten pass, compared with the lowering.
 fn effect_text(arena: LamArena, root: Lam) -> String {

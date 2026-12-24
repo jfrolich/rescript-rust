@@ -1657,20 +1657,26 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// The predicate of O:266: a declaration of a later export whose
-    /// initialiser equals the literal (B:237 ocaml_eq_expression). Cost:
+    /// initialiser equals the literal (B:237 ocaml_eq_expression); one without
+    /// an initialiser is `undefined` (`JsStmt::declare`). Cost:
     /// O(1) to reach the initialiser, then `Js::equal`: one step per pair of
     /// nodes it inspects, bounded by the smaller tree.
     fn equivalent_later(&self, row: u32, export: u32, value: &B::E) -> bool {
-        if !self.coercion.rows[row as usize].has(Row::DECL | Row::VALUE) {
+        if !self.coercion.rows[row as usize].has(Row::DECL) {
             return false;
         }
         let (var, binds, _) = self.declared_by(row);
-        binds == Binds::Value
-            && self.coercion.position[var.index()] > export + 1
-            && self.with_row(row, |s| {
+        if self.coercion.position[var.index()] <= export + 1 {
+            return false;
+        }
+        match binds {
+            Binds::Value => self.with_row(row, |s| {
                 let initialiser = self.js.value_of(&self.arena, s).expect("an initialiser");
                 self.js.equal(&self.arena, initialiser, B::of(value), &mut 0)
-            })
+            }),
+            Binds::Nothing => self.js.kind(&self.arena, B::of(value)) == row::Kind::Undefined,
+            Binds::Rest => false,
+        }
     }
 
     /// C:1099 coerce_toplevel_exports_with_name_reservations on the rows of
