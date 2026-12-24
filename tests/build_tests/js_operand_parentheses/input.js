@@ -69,6 +69,7 @@ for (const [name, count] of Object.entries({
   nestedObject: 3,
   sameField: 2,
   firstOfASequence: 4,
+  unusedField: 3,
   oneField: 2,
   oneFieldNested: 2,
 })) {
@@ -107,6 +108,11 @@ assert.equal(main.functionOrNot(false), undefined);
 
 assert.deepEqual(effects(() => main.loopOver([1, 2])).seen, ["start", 1, 2]);
 assert.deepEqual(effects(() => main.loopFrom(2)).seen, ["start", 2, 3]);
+assert.deepEqual(effects(() => main.countKeys({ k: 1 }, 2)).seen, [1, 2]);
+assert.deepEqual(effects(() => main.countKeys({}, 2)).seen, [2]);
+assert.deepEqual(effects(() => main.countToKeys({ k: 1 })).seen, [0, 1]);
+assert.equal(main.twiceNegated(3), 3);
+assert.equal(main.nameLength(1), "number".length);
 
 // The package whose components Scoped.res names, below a scope with a dash.
 const scoped = path.join(lib, "node_modules", "scoped-components");

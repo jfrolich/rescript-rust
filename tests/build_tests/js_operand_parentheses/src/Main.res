@@ -100,3 +100,25 @@ let loopFrom = (from: int) =>
   for i in {see("start"); from} to 3 {
     see(i)
   }
+
+// `in` in the head of a loop would make it a `for ... in`.
+let countKeys = (dict: dict<int>, upTo: int) =>
+  for i in Dict.has(dict, "k") ? 1 : 2 to upTo {
+    see(i)
+  }
+let countToKeys = (dict: dict<int>) =>
+  for i in 0 to Dict.has(dict, "k") ? 1 : 2 {
+    see(i)
+  }
+
+// An unused object that is under no `Some`.
+let unusedField = () => {
+  let pair = {a: num(), b: num()}
+  ignore(pair.a)
+  num()
+}
+
+// A minus before a minus, and an external that is an operator.
+let twiceNegated = (x: float) => 0 - toAny(-.x)
+@val external typeName: 'a => string = "typeof"
+let nameLength = x => typeName(x)->String.length

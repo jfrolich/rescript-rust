@@ -1918,9 +1918,7 @@ impl<'r> JsPrinter<'r> {
                     };
                 let head = if needs_paren { 0 } else { head };
                 self.paren_if(needs_paren, |this| {
-                    // `delete(x)` prints as a call and is a prefix operator.
-                    let operator = op == BinOp::Pow && is_operator_call(a, left);
-                    this.print_expression(left, if operator { 16 } else { lft | head });
+                    this.print_expression(left, lft | head);
                     this.space();
                     this.write(op.to_js_string());
                     this.space();
@@ -1974,7 +1972,8 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Call(func, args, _) => {
                 let args = a.exprs(args);
 
-                let needs_paren = level > 15;
+                // `delete(x)` prints as a call and is a prefix operator.
+                let needs_paren = level > 13 && (level > 15 || is_operator_name(a, func));
                 if needs_paren {
                     self.write_char('(');
                 }
@@ -3148,16 +3147,14 @@ fn strip_some(a: &JsArena, mut expr: Expr) -> Expr {
     expr
 }
 
-/// A call of an external whose name is a prefix operator: `delete(x)`.
-fn is_operator_call(a: &JsArena, expr: Expr) -> bool {
-    let ExprKind::Call(callee, ..) = a.ek(strip_some(a, expr)) else {
-        return false;
-    };
+/// Whether a call of `callee` is a prefix operator: an external with the name
+/// of one. O(1).
+fn is_operator_name(a: &JsArena, callee: Expr) -> bool {
     let ExprKind::Var(id) = a.ek(callee) else {
         return false;
     };
     let id = a.ident(id);
-    (id.stamp() == 0 || id.is_js()) && matches!(id.name(), "delete" | "void" | "typeof")
+    (id.stamp() == 0 || id.is_js()) && matches!(id.name(), "delete" | "void" | "typeof" | "await")
 }
 
 fn is_undefined_literal(a: &JsArena, expr: Expr) -> bool {
@@ -4749,6 +4746,13 @@ exception Failed(int)
             // `--` is a decrement.
             ("let f = x => subint(0, any(neg(x)))", "return - - x | 0;"),
             ("let f = () => subint(0, any(-1.5))", "return - -1.5 | 0;"),
+            // The external `void` is an operator.
+            ("let f = x => length(void(x))", "return (void(x)).length;"),
+            ("let f = x => any(void(x))(1)", "return (void(x))(1);"),
+            (
+                "let f = x => length(isType(x))",
+                "return (typeof(x)).length;",
+            ),
         ];
         let kept = [
             (
@@ -4785,6 +4789,7 @@ exception Failed(int)
                 r#"let f = d => for i in any([has(d, "k")]) to 2 { use(i) }"#,
                 r#"for (let i = ["k" in d]; i <= 2; ++i) {"#,
             ),
+            (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
         ];
         for (source, expected) in changed.into_iter().chain(kept) {
             let options = CompilerOptions {
