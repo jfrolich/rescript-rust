@@ -230,6 +230,25 @@ pub(super) fn resolver_with_checked_in_cmj() -> ModulePathResolver {
     )
 }
 
+/// js_output.ml:122: an output without statements and without a value that
+/// follows a value leaves that value as it is. Joined with the `undefined`
+/// that stands for no value it would become `f(), undefined`.
+#[test]
+fn an_output_without_a_value_leaves_the_value_before_it() {
+    let mut compiler = LambdaCompiler::new();
+    let f = JE::var(Ident::create_persistent("f"), &mut compiler.j);
+    let call = JE::call(f, &[], CallInfo::default(), &mut compiler.j);
+    let value = |expr| Compiled { prelude: vec![], expr, finished: OutputFinished::False };
+    let nothing = JE::undefined(false, &mut compiler.j);
+    let output = compiler.append_effect_output(
+        EffectOutput::new(value(call)),
+        EffectOutput::statements(value(nothing)),
+    );
+    assert_eq!(output.compiled.expr, call);
+    assert!(output.compiled.prelude.is_empty());
+    assert_eq!(output.value, EffectValue::Unread);
+}
+
 #[test]
 fn compile_raw_js_trims_outer_whitespace_before_js_ir_printing() {
     let mut compiler = LambdaCompiler::new();
@@ -6710,12 +6729,12 @@ fn recursive_lets_put_functions_before_values_without_resplitting() {
     assert_eq!(names, ["second", "first", "value"]);
 }
 
-/// lam_compile.ml:1232: compile_for builds the tuple `(compile_lambda
-/// new_cxt start, compile_lambda new_cxt finish)`, which OCaml evaluates
-/// right to left, so the finish bound allocates first; the emitted block
-/// still puts the start bound's statements first (lines 1256-1270).
+/// lam_compile.ml:1399 matches on `(compile_lambda new_cxt start,
+/// compile_lambda new_cxt finish)`. The compiler of OCaml builds no tuple for
+/// that match and evaluates the start bound first, as the labels in the
+/// output of `compile_order.res` show.
 #[test]
-fn for_loop_compiles_its_finish_bound_before_its_start_bound() {
+fn for_loop_compiles_its_start_bound_before_its_finish_bound() {
     let index = Ident::create_local("i");
     let lam = Lambda::Lfor(
         index,
@@ -6731,8 +6750,8 @@ fn for_loop_compiles_its_finish_bound_before_its_start_bound() {
         panic!("expected two exit declarations, got {:?}", compiled.prelude);
     };
     assert!(
-        start_exit > finish_exit,
-        "the finish bound allocates first: {stamps:?}"
+        start_exit < finish_exit,
+        "the start bound allocates first: {stamps:?}"
     );
 }
 
@@ -6872,7 +6891,7 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
             &input,
             false,
             &mut |_, _| None,
-            &mut |_, _| None,
+            &mut |_: &_, _: &str| None,
             &[],
         );
         assert_eq!(

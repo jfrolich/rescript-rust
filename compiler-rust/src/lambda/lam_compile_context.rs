@@ -88,13 +88,6 @@ pub enum ExternalArityInfo {
     Submodule(Vec<Arity>),
 }
 
-/// Arities of one module's fields, by field name; `None` for a field without
-/// arity information.
-pub type ExternalArityFieldTable = HashMap<String, Option<ExternalArityInfo>>;
-
-/// `Lam_compile_env.query_external_id_info` results, per module and field.
-pub type ExternalArityTable = HashMap<String, ExternalArityFieldTable>;
-
 /// Lambda compilation statistics and metadata.
 #[derive(Debug, Clone)]
 pub struct LamStats {
@@ -104,14 +97,6 @@ pub struct LamStats {
     pub exports: Vec<Ident>,
     /// Identifier kind table
     pub ident_tbl: IdentTable,
-    /// Arity metadata loaded from dependency `.cmj` entries.
-    ///
-    /// OCaml's `Lam_arity_analysis.get_arity` queries
-    /// `Lam_compile_env.query_external_id_info` directly
-    /// (compiler/core/lam_arity_analysis.ml:43-71). Rust keeps the resolved
-    /// metadata here so the later collect/alpha passes can consult it without
-    /// probing the filesystem themselves.
-    pub external_arities: ExternalArityTable,
     /// Shared stamp counter for `Ident::rename` calls across the pipeline.
     ///
     /// OCaml's `Ident.rename` consults a single global mutable counter, so every
@@ -132,7 +117,6 @@ impl LamStats {
             export_idents,
             exports,
             ident_tbl: HashMap::new(),
-            external_arities: ExternalArityTable::default(),
             id_gen: std::sync::Arc::new(crate::context::IdGenerator::new()),
         }
     }

@@ -9,6 +9,9 @@ let fn = x => {
 }
 module Sub = {
   let value = log("Sub")
+  let f = x => x + 1
+  let make = x => x + 2
 }
+let k = true
 type t = {mutable count: int}
 let cell = {count: 1}

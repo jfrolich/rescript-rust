@@ -401,6 +401,9 @@ pub(crate) struct Lowered {
     /// The modules of the program, in the order they are imported in
     /// (`State::modules`).
     pub modules: Vec<crate::bir::ImportId>,
+    /// Those that something asked for, each once, in the order of the first
+    /// request (`State::asked_modules`); for check mode.
+    pub asked_modules: Vec<crate::bir::ImportId>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -443,6 +446,9 @@ pub(crate) struct Options<'a> {
     /// The modules the passes before the lowering asked for, in order
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
+    /// What the passes before the lowering know of each identifier, for the
+    /// arity of a callee (`State::ask_for_callee`).
+    pub ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
     /// The modules the source names (`required_modules`,
     /// compiler/core/lam_compile_main.ml:257-268).
     pub mentioned: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
@@ -459,7 +465,7 @@ impl Options<'_> {
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], mentioned: None }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], ident_tbl: None, mentioned: None }
     }
 }
 
@@ -556,6 +562,16 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// their entry says. Last, when the unit is lowered, come those that
     /// only the source names (`Options::mentioned`).
     registered_modules: Vec<crate::bir::ImportId>,
+    /// How many of `registered_modules` something asked for: those before the
+    /// ones that only the source names.
+    asked_modules: usize,
+    /// What the passes know of each identifier (`Options::ident_tbl`).
+    ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
+    /// The arity of each callee that is neither a variable, a call nor an
+    /// export (`ask_for_callee`). Hashed because almost no unit has one: a
+    /// dense table would cost every unit a row per node.
+    callee_arities: std::collections::HashMap<NodeId, crate::lambda::lam_arity::Arity>,
+    callee_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -721,7 +737,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            registered_modules: Vec::new(), import_storage: Default::default(),
+            registered_modules: Vec::new(), asked_modules: 0, ident_tbl: None, callee_arities: Default::default(), callee_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -954,6 +970,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             shake::shake(&mut self.js, &mut self.arena, &mut block, plan, shake);
         }
         let modules = self.modules();
+        let mut asked_modules = std::mem::take(&mut self.registered_modules);
+        asked_modules.truncate(self.asked_modules);
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
@@ -970,6 +988,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             finished: _finished,
             coerced,
             modules,
+            asked_modules,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,

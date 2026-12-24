@@ -599,6 +599,12 @@ jobs:
         run: |
           node tests/build_tests/js_operand_parentheses/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_operand_parentheses/input.js
+      # The parity fixtures compare the imports as text; here the effects of the
+      # imported modules run, as both printers write them.
+      - name: Run the effects of modules imported statically and dynamically
+        run: |
+          node tests/build_tests/dynamic_import_effects/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/dynamic_import_effects/input.js
 
   # A dependency served from the prebuilt snapshot must give the JavaScript,
   # diagnostics and stored records that compiling it from source gives.
