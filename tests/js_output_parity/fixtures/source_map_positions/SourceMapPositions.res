@@ -160,3 +160,24 @@ let takenFunction = v =>
       go(roll())
     }
   }
+
+// The test of an option has the position of the value it reads.
+external cast: 'a => 'b = "%identity"
+@val external call: 'a => 'b = "call"
+let toOption = y =>
+  call(Nullable.toOption(cast(Math.Constants.pi)) === cast(1) || cast(y) === Nullable.undefined)
+let toOptionOfNull = y =>
+  call(Null.toOption(cast(Math.Constants.pi)) === cast(1) || cast(y) === Nullable.undefined)
+
+// `Some` of a function prints as a call, and its only argument has no mark.
+let someFunction = x => call(Some(cast(() => call(x))))
+let someCall = x => call(Some(cast(call(x))))
+
+// Reading an object has no position, so two tests of one member are equal and
+// print as `== null`; those of a record field have two positions and stay.
+type nullable = {field: Nullable.t<int>}
+let nullishMember = (object: {"member": Nullable.t<int>}) =>
+  call(object["member"] === Nullable.null || object["member"] === Nullable.undefined)
+let nullishField = (record: nullable) =>
+  call(record.field === Nullable.null || record.field === Nullable.undefined)
+let objectArgument = () => call({"b": 1, "c": {"d": call(1)}})
