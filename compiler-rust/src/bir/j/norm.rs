@@ -893,12 +893,6 @@ pub fn js3_simplify_if(
 fn trivial(b: &Bir, id: NodeId) -> bool {
     matches!(b.view(id), View::JNumber { .. } | View::JUndefined)
 }
-fn clear_location(b: &mut Bir, id: NodeId) {
-    let mut flags = b.node(id).flags();
-    flags.0 &= !NodeFlags::JS_LOC_PRESENT;
-    b.nodes[id.index()].set_flags(flags);
-}
-
 /// J-M0, E:96 remove_pure_subexpression. The narrower cached J_SUBEXPR fact
 /// answers the array/index tests; only sequence spines need traversal.
 pub fn jm0_remove_pure_subexpression(b: &mut Bir, root: NodeId) -> Option<NodeId> {
@@ -1283,7 +1277,7 @@ pub fn jm9_typeof(b: &mut Bir, value: NodeId) -> NodeId {
         b.release(value);
         p::string(b, ty)
     } else {
-        clear_location(b, value);
+        // js_exp_make.ml:297: the operand keeps its location.
         p::node(b, View::JTypeof { value }, 0)
     }
 }

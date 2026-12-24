@@ -147,7 +147,8 @@ Current focused coverage:
 - `required_modules/`: modules with an effect that are imported dynamically and
   asked for statically before or after it, by the passes or by the lowering, or
   through an inlined function, with no reference left; and the import of an
-  external module that shadows no global once nothing reads it.
+  external module that shadows no global once nothing reads it. A module that only
+  the source names is imported, takes its name, and shadows no global either.
 - `module_boundary_patterns/`: a multi-source fixture covering local module
   artifacts, `.resi` plus `.res` provider compilation, consumer imports, module
   aliases, abstract exported values, and cross-module optimization reads.

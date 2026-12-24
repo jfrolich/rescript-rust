@@ -414,18 +414,17 @@ pub(crate) struct Lowered {
 #[cfg(test)]
 pub(crate) fn lower(
     input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
+    locations: Option<&mut crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
     unit::lower(input, Options { locations, direct, ..Options::default() })
 }
 
-/// What a unit is lowered with beside its Lambda. The references are read
-/// only.
-#[derive(Clone, Copy)]
+/// What a unit is lowered with beside its Lambda.
 pub(crate) struct Options<'a> {
-    /// The source locations, for a source map.
-    pub locations: Option<&'a crate::lambda::LamLocTable>,
+    /// The source locations, for a source map. A body inlined from another
+    /// module adds its own.
+    pub locations: Option<&'a mut crate::lambda::LamLocTable>,
     /// The summaries of other modules (H2: C:1266
     /// compile_external_field_apply).
     pub resolver: Option<&'a crate::js_ir::ModulePathResolver>,
@@ -442,11 +441,23 @@ pub(crate) struct Options<'a> {
     /// The modules the passes before the lowering asked for, in order
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
+    /// The modules the source names (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-268).
+    pub mentioned: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
+}
+impl Options<'_> {
+    /// The same options for one more lowering. O(1).
+    pub(crate) fn reborrow(&mut self) -> Options<'_> {
+        Options {
+            locations: self.locations.as_deref_mut(),
+            ..*self
+        }
+    }
 }
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[] }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], mentioned: None }
     }
 }
 
@@ -540,7 +551,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// where its first reference was lowered, and the modules of dynamic
     /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
     /// imported also when no reference is left, and statically or not as
-    /// their entry says.
+    /// their entry says. Last, when the unit is lowered, come those that
+    /// only the source names (`Options::mentioned`).
     registered_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
@@ -559,11 +571,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
-    /// Function headers below this index are the unit's source headers,
-    /// whose location `location::is_located` reads from `locations` when
-    /// the body is closed; later headers (copies, inlined bodies) are never
-    /// located. Set by `unit::lower` when it has a table; 0 otherwise.
-    source_functions: u32,
     next_order: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
@@ -571,7 +578,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
-    locations: Option<&'a crate::lambda::LamLocTable>,
+    locations: Option<&'a mut crate::lambda::LamLocTable>,
     switch_locations: Vec<location::Fact>,
     location_work: Vec<(NodeId,bool)>,
     location_steps: usize,
@@ -740,7 +747,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             ffi_suffix: Vec::new(), ffi_params: Vec::new(),
             source_steps: 0,
             direct: false,
-            source_functions: 0,
             has_rest: false,
             next_order,
             resolver: None,

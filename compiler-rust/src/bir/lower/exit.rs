@@ -315,6 +315,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else if plan.len == 1 {
             into.push((inner, self.catch_table[plan.table as usize].0));
         } else {
+            // Several handlers are the cases of a `switch`, one is an `if`
+            // (compiler/core/lam_compile.ml:738-744 and 792).
+            let inner = Cx { switch_depth: inner.switch_depth + 1, ..inner };
             into.extend(self.grouped_bodies(&plan.groups).iter().map(|&handler| (inner, handler)));
         }
     }
