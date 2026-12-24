@@ -922,7 +922,7 @@ impl<'r> JsPrinter<'r> {
         if matches!(a.ek(expr), ExprKind::Var(_) | ExprKind::Qualified(_)) {
             return;
         }
-        let needs_paren = self.expr_needs_paren(expr);
+        let needs_paren = self.exp_needs_paren(expr, false);
         if needs_paren {
             // OCaml js_dump.ml:1351-1353 wraps expression statements with
             // P.paren_group f 1, so multiline object/function bodies inherit
@@ -1244,7 +1244,7 @@ impl<'r> JsPrinter<'r> {
                 && let Some(expr) = single_arrow_function_expr(a, body)
             {
                 this.write(" ");
-                let needs_paren = this.arrow_expr_needs_paren(expr);
+                let needs_paren = this.exp_needs_paren(expr, true);
                 if needs_paren {
                     this.write_char('(');
                 }
@@ -1447,38 +1447,28 @@ impl<'r> JsPrinter<'r> {
         self.print_case_body(&clause.clause);
     }
 
-    /// Check if an expression needs parentheses when used as a statement
-    fn expr_needs_paren(&self, expr: Expr) -> bool {
+    /// js_dump.ml:219 `exp_need_paren`: whether an expression that is a
+    /// statement, or the body of an arrow function, needs parentheses. One
+    /// step, and in an arrow one per `Some` around the value.
+    fn exp_needs_paren(&self, expr: Expr, arrow: bool) -> bool {
+        use crate::lambda::TagInfo;
         let a = self.a;
         match a.ek(expr) {
             ExprKind::Call(func, _, _) => matches!(a.ek(func), ExprKind::RawJsCode(_)),
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
-            _ => false,
-        }
-    }
-
-    fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
-        let a = self.a;
-        match a.ek(expr) {
-            ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
-            ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
-            // An array record prints as an array literal, which needs no
-            // parentheses (compiler/core/js_dump.ml `exp_need_paren`).
             ExprKind::CamlBlock(_, _, tag_info) => match a.tag(tag_info) {
-                crate::lambda::TagInfo::Record(record) => !record.array,
-                crate::lambda::TagInfo::Module(_)
-                | crate::lambda::TagInfo::PolyVar(_)
-                | crate::lambda::TagInfo::Extension
-                | crate::lambda::TagInfo::RecordExt { .. }
-                | crate::lambda::TagInfo::RecordInlined(_)
-                | crate::lambda::TagInfo::Constructor(_) => true,
-                crate::lambda::TagInfo::Tuple
-                | crate::lambda::TagInfo::ModuleExport(_)
-                | crate::lambda::TagInfo::Some
-                | crate::lambda::TagInfo::SomeNotNested => false,
+                // An array record prints as an array literal.
+                TagInfo::Record(record) => !record.array,
+                TagInfo::Module(_)
+                | TagInfo::PolyVar(_)
+                | TagInfo::Extension
+                | TagInfo::RecordExt { .. }
+                | TagInfo::RecordInlined(_)
+                | TagInfo::Constructor(_) => true,
+                TagInfo::Tuple | TagInfo::ModuleExport(_) | TagInfo::Some | TagInfo::SomeNotNested => false,
             },
-            ExprKind::OptionalBlock(inner, true) => self.arrow_expr_needs_paren(inner),
+            ExprKind::OptionalBlock(inner, true) if arrow => self.exp_needs_paren(inner, arrow),
             _ => false,
         }
     }
@@ -7058,6 +7048,26 @@ mod tests {
         );
 
         assert_eq!(print_expr(&j, expr), "{\n  RE_EXN_ID: \"Not_found\"\n}");
+    }
+
+    /// js_dump.ml:219 `exp_need_paren`: a block that prints as an object is
+    /// in parentheses as a statement, one that prints as an array is not.
+    #[test]
+    fn a_block_statement_that_prints_an_object_is_in_parentheses() {
+        let tags = [
+            (TagInfo::Extension, true),
+            (TagInfo::Module(vec!["value".to_string()]), true),
+            (TagInfo::Tuple, false),
+        ];
+        for (tag, parentheses) in tags {
+            let mut j = JsArena::new();
+            let items = JE::list(&[JE::string("a", &mut j)], &mut j);
+            let tag = j.tag_id(tag);
+            let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+            let mut printer = JsPrinter::with_capacity(&j, 0);
+            printer.print_expression_statement(block);
+            assert_eq!(printer.into_output().starts_with('('), parentheses);
+        }
     }
 
     #[test]

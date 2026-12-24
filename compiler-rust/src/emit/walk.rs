@@ -612,7 +612,7 @@ pub(super) fn call_supported(a: &JsArena, callee: Expr) -> Result<(), Unsupporte
 }
 
 /// Identity options print their payload unchanged. Legacy arrow bodies group a
-/// function under any number of these wrappers (printer::arrow_expr_needs_paren).
+/// function under any number of these wrappers (printer::exp_needs_paren).
 pub(super) fn arrow_function_body(a: &JsArena, mut e: Expr) -> bool {
     while let ExprKind::OptionalBlock(inner, true) = a.ek(e) {
         e = inner;
