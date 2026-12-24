@@ -8677,7 +8677,7 @@ mark, `record_rest` one more per label. The doc comments say the rest.
 | `block_literal(mark, tag, info, mutability)` | mutability, the index of its `Shape` | bytes of the names | all | all | no | no |
 | `optional(value, identity)` | identity, 0 | - | operand | operand | no | no |
 | `spread(value)`, `await_(value)` | 0, 0 | - | no | no | no | no |
-| `template(segments, mark, info)` | 1 without interpolation, `info` | bytes of the segments | all | all | without interpolation | yes |
+| `template(segments, mark, info)` | 1 without interpolation, `info` | bytes of the segments | all | all | without interpolation | without interpolation |
 | `tagged(tag, segments, mark, info)` | 0, `info` | bytes of the segments | all, the tag too | no | no | no |
 | `json(text, info)` | 0, `info` | the text is parsed | yes | yes | yes | no |
 | `flat_call(callee, args)` | 0, 0 | - | no | no | no | no |
