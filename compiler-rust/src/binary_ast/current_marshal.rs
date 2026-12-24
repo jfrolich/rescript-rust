@@ -2280,8 +2280,9 @@ fn marshal_prim(prim: &Option<PrimitiveRepr>, w: &mut MarshalWriter<'_>) {
         w.write_int(0);
         return;
     };
-    // `bsc -bs-ast` writes the AST after the builtin PPX digested externals
-    // (js_implementation.ml `after_parsing_impl`).
+    // The frontend digests every external before `bsc -bs-ast` writes the AST,
+    // also without the built-in PPX. OCaml leaves that to the type checker and
+    // writes the name; one that was refused is written so here too.
     let prim = match prim {
         PrimitiveRepr::PrimName(prim) | PrimitiveRepr::PrimRefused { name: prim, .. } => prim,
         PrimitiveRepr::PrimFfi { name, spec, .. } => {

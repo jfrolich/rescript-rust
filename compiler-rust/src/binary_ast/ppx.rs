@@ -4771,7 +4771,7 @@ fn encode_external(
         pval_prim: Some(PrimitiveRepr::PrimFfi {
             name: prim_name,
             spec: Box::new(ffi),
-            warnings,
+            warnings: (!warnings.is_empty()).then(|| Box::new(warnings)),
         }),
         pval_attributes: filtered_attrs,
         has_relative_path,
@@ -10637,14 +10637,14 @@ fn try_rewrite_structure_item(
 /// checker never reaches is not reported. O(module nodes and their items).
 pub fn prepare_structure_without_ppx(structure: &mut [StructureItem], arena: &mut ParseArena) {
     arena.keep_integer_suffix();
-    resolve_nested_externals(arena);
+    resolve_nested_externals(arena, || {});
     resolve_structure_items(structure, arena);
 }
 
 /// [`prepare_structure_without_ppx`] for a signature.
 pub fn prepare_signature_without_ppx(signature: &mut [SignatureItem], arena: &mut ParseArena) {
     arena.keep_integer_suffix();
-    resolve_nested_externals(arena);
+    resolve_nested_externals(arena, || {});
     resolve_signature_items(signature, arena);
 }
 
@@ -10665,22 +10665,27 @@ fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDes
     ValueDescription { pval_type: arena.push_core_type(typ), ..vd.clone() }
 }
 
-fn resolve_nested_externals(arena: &mut ParseArena) {
+/// `step` runs once per module node and per item of one.
+fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
     for idx in arena.mod_expr_indices() {
+        step();
         let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
         else {
             continue;
         };
         let mut items = std::mem::take(items);
+        items.iter().for_each(|_| step());
         resolve_structure_items(&mut items, arena);
         arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
     }
     for idx in arena.mod_type_indices() {
+        step();
         let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
         else {
             continue;
         };
         let mut items = std::mem::take(items);
+        items.iter().for_each(|_| step());
         resolve_signature_items(&mut items, arena);
         arena.get_mod_type_mut(idx).pmty_desc = ModuleTypeDesc::Pmty_signature(items);
     }
@@ -12219,6 +12224,50 @@ let f = value => {
             arena.get_string(arena.get_longident(first_rhs).last_idx()),
             "x"
         );
+    }
+
+    /// Resolving without the built-in PPX visits every module node and item
+    /// once, however deep they are nested, and not those it makes itself: an
+    /// external with a relative path becomes three module nodes.
+    #[test]
+    fn nested_externals_are_resolved_in_linear_steps() {
+        let steps_at = |depth: usize| {
+            let (mut arena, structure) =
+                parse_structure("@module(\"./x\") external f: (int, @as(1) _) => int = \"f\"");
+            let external = structure[0].clone();
+            let loc = external.pstr_loc;
+            let mut inner = Vec::new();
+            for _ in 0..depth {
+                let mut items = vec![external.clone()];
+                items.append(&mut inner);
+                let pincl_mod = arena.push_mod_expr(ModuleExpr {
+                    pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(items)),
+                    pmod_loc: loc,
+                    pmod_attributes: Attributes::new(),
+                });
+                inner.push(StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
+                        pincl_mod,
+                        pincl_loc: loc,
+                        pincl_attributes: Attributes::new(),
+                    })),
+                    pstr_loc: loc,
+                });
+            }
+            let written = arena.mod_expr_indices().count();
+            let mut steps = 0;
+            resolve_nested_externals(&mut arena, || steps += 1);
+            for idx in arena.mod_expr_indices().take(written) {
+                let ModuleExprDesc::Pmod_structure(items) = &arena.get_mod_expr(idx).pmod_desc
+                else {
+                    panic!("only structures were written");
+                };
+                assert!(matches!(items[0].pstr_desc, StructureItemDesc::Pstr_include(_)));
+            }
+            steps
+        };
+        assert_eq!(steps_at(1_000), 3 * 1_000 - 1);
+        assert_eq!(steps_at(10_000), 3 * 10_000 - 1);
     }
 
     fn obj_optional_label_nested_flags(source: &str) -> Vec<(String, bool)> {

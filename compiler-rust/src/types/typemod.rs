@@ -1395,7 +1395,7 @@ fn check_resolved_external(
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
         Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
-            let mut warnings = warnings.clone();
+            let mut warnings = warnings.as_deref().cloned().unwrap_or_default();
             let error =
                 crate::binary_ast::ppx::check_resolved_attributes(vd, arena, &mut warnings);
             report(tctx, warnings);
