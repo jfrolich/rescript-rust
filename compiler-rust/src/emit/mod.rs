@@ -1,18 +1,13 @@
-//! Opt-in AST emitter. Unsupported modules are printed entirely by the legacy path.
+//! The opt-in JavaScript printer: the JS IR goes through the builder of oxc
+//! nodes (`build.rs`), and `oxc_codegen` prints them. A unit it refuses is
+//! printed entirely by the legacy path.
 mod build;
-#[cfg(test)]
 pub(crate) mod builder;
-#[cfg(test)]
-pub(crate) mod builder_file;
-#[cfg(test)]
-pub(crate) mod builder_jsx;
-#[cfg(test)]
 pub(crate) mod builder_copy;
-#[cfg(test)]
-pub(crate) mod builder_seal;
-#[cfg(test)]
+pub(crate) mod builder_file;
+pub(crate) mod builder_jsx;
 pub(crate) mod builder_program;
-#[cfg(test)]
+pub(crate) mod builder_seal;
 pub(crate) mod builder_shape;
 mod literal;
 mod naming;
@@ -412,17 +407,12 @@ mod oracle_tests {
             }
         }
     }
+    /// Nothing the source writes is taken for a hole of raw JavaScript.
     #[test]
-    fn placeholder_in_non_raw_string_falls_back_without_replacement() {
-        let source = "let text = \"__rescript_raw$0$\"; let value = %raw(`({x:1})`)";
-        let stats = Arc::new(PrinterStats::with_raw_audit());
-        let mut options = CompilerOptions::default();
-        let legacy = compile_source_to_js_with_options(source, "Collision.res", &options).unwrap();
-        options.js_printer = PrinterMode::Oxc(stats.clone());
-        let actual = compile_source_to_js_with_options(source, "Collision.res", &options).unwrap();
-        assert_eq!(actual, legacy);
-        assert_eq!(stats.snapshot().unsupported["raw placeholder collision"], 1);
-        assert!(stats.take_raw_segments().is_empty());
+    fn a_string_like_a_hole_is_a_string() {
+        for text in ["raw$0$", "\\u{7}0$", "\\x070$"] {
+            oracle(&format!("let text = \"{text}\"; let value = %raw(`({{x:1}})`)"), false);
+        }
     }
 
     #[test]
