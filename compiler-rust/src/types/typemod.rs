@@ -6132,9 +6132,12 @@ fn touch_manifest_cyclic_abbrev_check(
             break;
         }
         seen.push(current_repr);
-        let Ok(Some(expanded)) =
-            crate::types::ctype::expand_abbrev_opt_once(ctx, env, current_repr, crate::types::ctype::Clash::Undo)
-        else {
+        let Ok(Some(expanded)) = crate::types::ctype::expand_abbrev_opt_once(
+            ctx,
+            env,
+            current_repr,
+            crate::types::ctype::Clash::Undo,
+        ) else {
             if let crate::types::type_expr::TypeDesc::Tconstr { path, .. } =
                 &*ctx.get_desc(current_repr)
             {
@@ -6583,7 +6586,12 @@ fn check_well_founded(
                         }
                         arg_exn
                     };
-                    match crate::types::ctype::expand_abbrev_opt_once(ctx, self.env, ty, crate::types::ctype::Clash::Keep) {
+                    match crate::types::ctype::expand_abbrev_opt_once(
+                        ctx,
+                        self.env,
+                        ty,
+                        crate::types::ctype::Clash::Keep,
+                    ) {
                         Ok(Some(expanded)) => {
                             let ty0 = if parents.is_empty() { ty } else { ty0 };
                             self.check(ty0, &parents.update(ty), expanded)

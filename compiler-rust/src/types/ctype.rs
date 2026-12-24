@@ -2403,7 +2403,9 @@ pub(crate) fn occur_check(
                 };
                 // `try_expand_head try_expand_once env ty`, then retry.
                 let expanded = match env {
-                    Some(env) => try_expand_once(ctx, env, ty, Clash::Keep).map_err(OccurStop::Clash)?,
+                    Some(env) => {
+                        try_expand_once(ctx, env, ty, Clash::Keep).map_err(OccurStop::Clash)?
+                    }
                     None => None,
                 };
                 match expanded {
@@ -4894,23 +4896,22 @@ fn try_expand_head_with_mode(
                 return Ok(Some(ctx.repr(cached)));
             }
 
-            let expand_with_subst =
-                |params: &[TypeExprRef], manifest: TypeExprRef| -> Expansion {
-                    subst_with_memo(
-                        ctx,
-                        env,
-                        ty,
-                        lookup_abbrev,
-                        private_flag,
-                        AbbrevDefinition {
-                            params: params.into(),
-                            body: manifest,
-                        },
-                        ctx.type_list(args),
-                        clash,
-                    )
-                    .map(Some)
-                };
+            let expand_with_subst = |params: &[TypeExprRef], manifest: TypeExprRef| -> Expansion {
+                subst_with_memo(
+                    ctx,
+                    env,
+                    ty,
+                    lookup_abbrev,
+                    private_flag,
+                    AbbrevApplication {
+                        params: params.into(),
+                        body: manifest,
+                        args: ctx.type_list(args),
+                    },
+                    clash,
+                )
+                .map(Some)
+            };
 
             let can_expand_decl_manifest =
                 |decl: &super::decl::TypeDeclaration, manifest: TypeExprRef| {
@@ -5494,8 +5495,7 @@ pub(crate) fn expand_head_opt(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> 
         expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Optimize)
             .unwrap_or_else(|_| ctx.repr(ty))
     } else {
-        expand_head_plain(ctx, env, ty, ExpandHeadMode::Optimize)
-            .unwrap_or_else(|_| ctx.repr(ty))
+        expand_head_plain(ctx, env, ty, ExpandHeadMode::Optimize).unwrap_or_else(|_| ctx.repr(ty))
     }
 }
 
@@ -7637,7 +7637,9 @@ fn expand_head_plain(
         }
         seen[seen_len] = current;
         let seen_len = seen_len + 1;
-        match try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash()).map_err(|error| (current, error))? {
+        match try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())
+            .map_err(|error| (current, error))?
+        {
             Some(expanded) => {
                 let expanded = ctx.repr(expanded);
                 if expanded == current {
@@ -7665,8 +7667,8 @@ fn expand_head_plain_past_seen(
     mut current: TypeExprRef,
     mode: ExpandHeadMode,
 ) -> Result<TypeExprRef, (TypeExprRef, Box<TypeError>)> {
-    while let Some(expanded) =
-        try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash()).map_err(|error| (current, error))?
+    while let Some(expanded) = try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())
+        .map_err(|error| (current, error))?
     {
         let expanded = ctx.repr(expanded);
         if expanded == current {
@@ -8184,12 +8186,13 @@ fn subst_type(
     }
 }
 
-/// A type abbreviation's definition: its declared parameters and the
-/// manifest they occur in.
+/// A type abbreviation applied to its arguments: its declared parameters,
+/// the manifest they occur in and the arguments, as many as the parameters.
 #[derive(Clone, Copy)]
-struct AbbrevDefinition<'a> {
+struct AbbrevApplication<'a> {
     params: crate::types::type_expr::TypeSlice<'a>,
     body: TypeExprRef,
+    args: crate::types::type_expr::TypeSlice<'a>,
 }
 
 /// OCaml's `subst` with abbreviation memoization.
@@ -8213,11 +8216,10 @@ fn subst_with_memo(
     ty: TypeExprRef,              // original Tconstr being expanded
     lookup_abbrev: AbbrevMemoRef, // proper_abbrevs target memo
     private_flag: PrivateFlag,    // OCaml subst `priv` argument
-    definition: AbbrevDefinition<'_>,
-    args: crate::types::type_expr::TypeSlice<'_>, // actual type arguments
+    application: AbbrevApplication<'_>,
     clash: Clash,
 ) -> Result<TypeExprRef, Box<TypeError>> {
-    let AbbrevDefinition { params, body } = definition;
+    let AbbrevApplication { params, body, args } = application;
     // Match OCaml subst: run the whole substitution/unification at the
     // Tconstr's level, then restore.
     let tconstr_level = ctx.get_level(ctx.repr(ty));
@@ -14894,7 +14896,11 @@ pub(crate) fn copy_type_cached(
     if !copied_whole && let Some(partial) = &cache.partial {
         copied_whole = partial.holds_univar(ty);
         if !copied_whole {
-            forget_level = Some(if partial.keep { level } else { ctx.current_level() });
+            forget_level = Some(if partial.keep {
+                level
+            } else {
+                ctx.current_level()
+            });
         }
     }
 
@@ -14980,20 +14986,13 @@ pub(crate) fn copy_type_cached(
                 TypeDesc::Tvar(..) => CopyAction::NewVar(None),
                 // btype.ml:508-516 `Tunivar _ as ty -> ty`: the copy keeps
                 // the descriptor.
-                TypeDesc::Tunivar(name) => {
-                    CopyAction::NewUnivar(*name)
-                }
+                TypeDesc::Tunivar(name) => CopyAction::NewUnivar(*name),
                 TypeDesc::Tarrow { args, ret } => CopyAction::Arrow {
                     args: *args,
                     ret: *ret,
                 },
                 TypeDesc::Ttuple(types) => CopyAction::Tuple(*types),
-                TypeDesc::Tconstr {
-                    path,
-                    args,
-
-                    ..
-                } => CopyAction::Constr {
+                TypeDesc::Tconstr { path, args, .. } => CopyAction::Constr {
                     path: *path,
                     args: *args,
                 },
@@ -15030,10 +15029,7 @@ pub(crate) fn copy_type_cached(
         CopyAction::ReturnSelf => ty,
         CopyAction::Link(target) => copy_type_cached(ctx, target, cache),
         // ctype.ml:771: `newty2 forget (Tvar None)`, the static constant.
-        CopyAction::Forget(level) => ctx.alloc_type_at_level(
-            TypeDesc::Tvar(None),
-            level,
-        ),
+        CopyAction::Forget(level) => ctx.alloc_type_at_level(TypeDesc::Tvar(None), level),
         CopyAction::NewVar(name) => {
             if let Some(arg) = cache.param_subst.and_then(|subst| subst.arg_for(ctx, ty)) {
                 cache.nodes.insert(ty, arg);
@@ -15219,9 +15215,15 @@ pub(crate) fn copy_type_cached(
                     // fixed, before the test that opens a row.
                     let mut changed_row = None;
                     if !row.row_fixed
-                        && matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. })
+                        && matches!(
+                            &*ctx.get_desc(ctx.repr(more_copy)),
+                            TypeDesc::Tconstr { .. }
+                        )
                     {
-                        changed_row = Some(RowDesc { row_fixed: true, ..row.clone() });
+                        changed_row = Some(RowDesc {
+                            row_fixed: true,
+                            ..row.clone()
+                        });
                     }
                     if let Some(partial) = cache.partial.as_ref().filter(|partial| !partial.keep) {
                         // ctype.ml:836-843: EVERY row of the copy, opened or
@@ -15232,8 +15234,12 @@ pub(crate) fn copy_type_cached(
                             more_copy = ctx.new_var(None);
                             ctx.set_level(more_copy, more_level);
                         }
-                        let is_either =
-                            |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
+                        let is_either = |field: &RowField| {
+                            matches!(
+                                super::btype::row_field_repr(ctx, field),
+                                RowField::Reither { .. }
+                            )
+                        };
                         // ctype.ml:849-863.
                         if row.row_closed
                             && !changed_row.as_ref().unwrap_or(row).row_fixed
@@ -15763,11 +15769,11 @@ fn nondep_type_rec(
                                 ty,
                                 proper_abbrevs(ctx, path, ctx.type_list(args), *abbrev),
                                 PrivateFlag::Public,
-                                AbbrevDefinition {
+                                AbbrevApplication {
                                     params: params.into(),
                                     body: manifest,
+                                    args: ctx.type_list(args),
                                 },
-                                ctx.type_list(args),
                                 Clash::Undo,
                             );
                             // `Cannot_expand | Unify _ -> raise Not_found`

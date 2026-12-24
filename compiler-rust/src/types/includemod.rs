@@ -4379,9 +4379,12 @@ fn type_manifest_for_inclusion(
         // whose ctype.ml:1269-1275 path uses Private expansion. This is what
         // allows inclusion against a private manifest to walk through the
         // implementation's strengthened self constructor.
-        let Ok(Some(next)) =
-            crate::types::ctype::expand_abbrev_opt_once(type_ctx, env, current, crate::types::ctype::Clash::Undo)
-        else {
+        let Ok(Some(next)) = crate::types::ctype::expand_abbrev_opt_once(
+            type_ctx,
+            env,
+            current,
+            crate::types::ctype::Clash::Undo,
+        ) else {
             break;
         };
         current = type_ctx.repr(next);
