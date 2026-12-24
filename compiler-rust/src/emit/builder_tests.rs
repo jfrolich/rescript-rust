@@ -1202,6 +1202,7 @@ pub(crate) mod statements {
             ("TAG", ".TAG", ".TAG"),
             ("na\u{c3}\u{af}ve", ".na\u{ef}ve", "[\"na\u{ef}ve\"]"),
             ("my-kind", "[\"my-kind\"]", "[\"my-kind\"]"),
+            ("\\\"Foo\"", ".Foo", ".Foo"),
         ] {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);

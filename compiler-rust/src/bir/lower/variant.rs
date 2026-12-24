@@ -704,6 +704,26 @@ mod tests {
         (a, root)
     }
 
+    /// The scrutinee of the tag switch is a read of the tag
+    /// (`Caml_block_tag`), not of a field with that name.
+    #[test]
+    fn the_scrutinee_of_a_block_switch_is_a_tag_read() {
+        let (a, root) = named_fixture(2, false);
+        let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+        let root = input.root;
+        let mut state = State::new(input);
+        let out = state.probe(Cx::returning(), root).unwrap();
+        state.realize(Cx::returning(), out);
+        let reads: Vec<_> = state
+            .arena
+            .nodes
+            .iter()
+            .filter(|node| node.op() == crate::bir::Op::JDot)
+            .map(|node| node.aux())
+            .collect();
+        assert_eq!(reads, [1], "one read, with the tag bit");
+    }
+
     #[test]
     fn numeric_constructor_spelling_does_not_merge_float_and_bigint_values() {
         let (a, root) = named_fixture(1, true);

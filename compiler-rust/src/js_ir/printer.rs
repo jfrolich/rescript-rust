@@ -6410,8 +6410,9 @@ mod tests {
         assert_eq!(print_expr(&j, call), "f(({\n  _5: 3\n}).TAG)");
     }
 
-    /// OCaml prints `.` and the label whatever it is (js_dump.ml:952), a
-    /// program that does not parse for the last three.
+    /// OCaml prints `.` and the label whatever it is (js_dump.ml:952). For
+    /// the last five that is another program: one with a `-` is a
+    /// subtraction, `v.a.b` reads another property, the others do not parse.
     #[test]
     fn test_print_a_tag_read_quotes_only_what_is_no_name() {
         for (label, text) in [
@@ -6423,6 +6424,8 @@ mod tests {
             ("my-kind", "v[\"my-kind\"]"),
             ("a.b", "v[\"a.b\"]"),
             ("0", "v[0]"),
+            // `@tag("\\\"Foo\"")`, as an exotic name is kept.
+            ("\\\"Foo\"", "v.Foo"),
         ] {
             let mut j = JsArena::new();
             let value = JE::var(Ident::create_local("v"), &mut j);

@@ -616,6 +616,28 @@ fn jm2_a_truncated_tag_is_compared_as_it_is() {
         }
     }
 }
+/// The shape itself, so that both lowerings cannot lose the rule together.
+#[test]
+fn jm2_a_truncated_tag_loses_its_truncation() {
+    for (tag, kept) in [(true, false), (false, true)] {
+        let mut a = JsArena::new();
+        let value = var(&mut a, "x");
+        let name = a.str("TAG");
+        let read = a.expr(if tag {
+            ExprKind::CamlBlockTag(value, name)
+        } else {
+            ExprKind::StaticIndex(value, name, FieldPos::NONE)
+        });
+        let zero = e::int(0, &mut a);
+        let left = a.expr(ExprKind::Bin(BinOp::Bor, read, zero));
+        let one = e::int(1, &mut a);
+        let test = crate::lambda::js_exp_make::compile_int_equality(left, one, &mut a);
+        let ExprKind::Bin(_, operand, _) = a.ek(test) else {
+            panic!("a comparison")
+        };
+        assert_eq!(matches!(a.ek(operand), ExprKind::Bin(BinOp::Bor, _, _)), kept);
+    }
+}
 #[test]
 fn jm3_through_jm8_arithmetic_matrix() {
     use crate::lambda::js_exp_make as old;
