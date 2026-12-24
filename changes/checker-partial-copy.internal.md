@@ -1,0 +1,1 @@
+- New type checker: copy the type of a scrutinee as OCaml's `instance ~partial:false` does, so that a case may name a tag the scrutinee's bounded row lacks. No build uses it yet.

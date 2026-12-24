@@ -750,9 +750,10 @@ fn unbuilt_row(extra: ExtraDescriptor) -> Declined {
 }
 
 /// The reason a path that does not end at a declaration declines for. In a
-/// published manifest every kind does: OCaml enters the type and leaves it
-/// unexpanded (`Not_found` of `find_type`, compiler/ml/ctype.ml), and nothing
-/// here can hold a type without a declaration. O(1).
+/// published manifest every kind does: OCaml expands to the path and leaves
+/// that unexpanded (`Not_found` of `find_type`, compiler/ml/ctype.ml), and
+/// nothing here can hold a type without a declaration until R6d
+/// (CHECKER_REWRITE 10.18, F9). O(1).
 pub fn declined(kind: PathErrorKind) -> Declined {
     match kind {
         PathErrorKind::Abstract | PathErrorKind::RecursiveModule => Declined::AbstractModule,

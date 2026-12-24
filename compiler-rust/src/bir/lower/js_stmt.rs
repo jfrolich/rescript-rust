@@ -180,7 +180,8 @@ pub trait JsStmt: Js {
     /// and records the site.
     fn assign(&mut self, a: &mut Pools, var: VarId, value: Self::E) -> Self::S;
     /// `let var = value;` or `let var;`, with the declaration kind. Binds
-    /// the variable.
+    /// the variable. A value that is `undefined` is released: the statement
+    /// is `let var;` (js_stmt_make.ml:65 `define_variable`).
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<Self::E>) -> Self::S;
     /// `return value;`.
     fn return_(&mut self, a: &mut Pools, value: Self::E) -> Self::S;

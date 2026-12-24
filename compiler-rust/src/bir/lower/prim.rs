@@ -324,17 +324,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Primitive::Parrayrefs => self.runtime("Primitive_array", "get", &mut values),
             Primitive::Parrayrefu => {
                 if values.len() == 2 {
-                    let (array, index) = (take(&mut values), take(&mut values));
-                    // js_exp_make.ml:530: an element of a pure literal is
-                    // folded here, before the read's location is given to it.
-                    let at = self.js.int(&self.arena, B::of(&index));
-                    match self.js.project(&mut self.arena, array, None, at) {
-                        Ok(element) => {
-                            self.js.release(&mut self.arena, index);
-                            element
-                        }
-                        Err(array) => self.js.index(&mut self.arena, array, index),
-                    }
+                    self.array_index(take(&mut values), take(&mut values))
                 } else {
                     for v in values.by_ref() {
                         self.js.release(&mut self.arena, v);
@@ -344,6 +334,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             Primitive::Parraysetu => {
                 if values.len() == 3 {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     let target = self.js.index(&mut self.arena, take(&mut values), take(&mut values));
                     let assignment = self.js.bin(&mut self.arena, BinOp::Eq, target, take(&mut values));
                     let unit = self.js.undefined(&mut self.arena, false);

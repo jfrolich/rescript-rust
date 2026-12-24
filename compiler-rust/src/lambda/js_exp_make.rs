@@ -326,6 +326,10 @@ pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> 
     if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
         return E::bool(l == r, j);
     }
+    // js_exp_make.ml:1382.
+    if let (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) = (j.ek(left), j.ek(right)) {
+        return E::bool(true, j);
+    }
     let left = tag_of_truncation(j, left, right);
     // OCaml's `Js_exp_make.int_equal` (= float_equal) constructs a raw
     // `Bin (EqEqEq, e0, e1)` without going through `bin`/`triple_equal`,
@@ -697,33 +701,19 @@ pub(crate) fn pure_record_field_item(
     }
 }
 
-pub(crate) fn direct_projection_from_pure_literal(
-    a: &JsArena,
-    target: Expr,
-    field: Option<&str>,
-    index: Option<i32>,
-) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
-        return None;
+/// `array_index` (js_exp_make.ml:530): `array[index]`, or the element when an
+/// array literal without effect has one at the literal `index`. The element is
+/// taken here because later rules read it: `[1, 2][0] + 1` is `2`.
+///
+/// Cost: O(1), and one step per node of an array literal read at a literal.
+pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
+    if let ExprKind::Array(..) = j.ek(array)
+        && let Some(position) = int_literal(j, index)
+        && let Some(element) = pure_indexed_block_item(j, array, position)
+    {
+        return element;
     }
-
-    match a.ek(target) {
-        ExprKind::CamlBlock(items, _, tag)
-            if matches!(a.tag(tag), TagInfo::Record(_) | TagInfo::RecordInlined(_)) =>
-        {
-            if let Some(field) = field {
-                record_block_field(a, target, field).flatten()
-            } else {
-                let index = usize::try_from(index?).ok()?;
-                a.exprs(items).get(index).copied()
-            }
-        }
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            let index = usize::try_from(index?).ok()?;
-            a.exprs(items).get(index).copied()
-        }
-        _ => None,
-    }
+    E::new(ExprKind::ArrayIndex(array, index), j)
 }
 
 pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {
