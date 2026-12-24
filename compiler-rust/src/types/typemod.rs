@@ -1403,8 +1403,13 @@ fn check_resolved_external(
         }
         Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
             let mut warnings = warnings.clone();
-            warnings.extend(crate::binary_ast::ppx::resolved_external_warnings(vd, arena));
-            report(tctx, warnings)
+            let error =
+                crate::binary_ast::ppx::check_resolved_attributes(vd, arena, &mut warnings);
+            report(tctx, warnings)?;
+            match error {
+                Some(error) => Err(TypeModError::RefusedExternal { error: Box::new(error) }),
+                None => Ok(()),
+            }
         }
         Some(PrimitiveRepr::PrimRefused { error, .. }) => {
             let mut error = error.clone();

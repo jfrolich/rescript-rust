@@ -1320,7 +1320,7 @@ macro_rules! validation_methods {
             }
             // bs_ast_invariant.ml `emit_external_warnings`: the type checker
             // checks a resolved FFI external in its resolved form
-            // (`resolved_external_warnings`), within its warning scope; so
+            // (`check_resolved_attributes`), within its warning scope; so
             // the signature of the include that wraps a relative one, which
             // has its location, is not checked again.
             match &vd.pval_prim {
@@ -1607,16 +1607,16 @@ fn mark_first_config_attribute<'a>(
 /// warnings for a resolved FFI external, which the type checker reports when
 /// it types the declaration, within its warning scope
 /// (`Ast_external.resolve`). The structure and signature sweeps skip it.
-pub fn resolved_external_warnings(vd: &ValueDescription, arena: &ParseArena) -> Vec<PpxWarning> {
-    let mut warnings = Vec::new();
-    let mut sweep = UnusedAttributeSweep {
-        warnings: &mut warnings,
-        stopped: false,
-        error: None,
-        ffi_loc: None,
-    };
+/// Adds them to `warnings` and returns the error the sweep raised, such as one
+/// for `@ocaml.deprecated`. O(attributes and type of `vd`).
+pub fn check_resolved_attributes(
+    vd: &ValueDescription,
+    arena: &ParseArena,
+    warnings: &mut Vec<PpxWarning>,
+) -> Option<PpxError> {
+    let mut sweep = UnusedAttributeSweep { warnings, stopped: false, error: None, ffi_loc: None };
     super::ast_iter::walk_value_description(&mut sweep, arena, vd);
-    warnings
+    sweep.error
 }
 
 /// OCaml `Bs_ast_invariant.emit_external_warnings_on_structure`: the warnings
