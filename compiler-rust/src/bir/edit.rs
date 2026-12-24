@@ -672,9 +672,10 @@ impl Bir {
         if node.op() == Op::Var {
             if let Some(scope) = &mut self.js_scope {
                 let View::Var { var } = node.view(&self.lists) else { unreachable!() };
-                scope.occurrence(var, add);
-                if !add {
-                    scope.sites[node.site() as usize].node = NodeId(u32::MAX);
+                if add {
+                    scope.occurrence(var, true);
+                } else {
+                    scope.released(var, node.site());
                 }
             }
         }
@@ -1542,6 +1543,12 @@ impl Bir {
         self.capture_moved(result);
         if self.js_scope.is_some() && !funcs.touched.is_empty() {
             self.scope_copy(result, stack);
+            // A copied function stands in a recursive group where its source
+            // does.
+            let log = &mut self.js_scope.as_mut().expect("lowering scope").names;
+            for &source in &funcs.touched {
+                log.set_source(funcs.rows[source].expect("a copied header"), FuncId(source as u32));
+            }
         }
         result
     }
@@ -1609,14 +1616,29 @@ impl Bir {
         self.repair(id);
     }
 
+    /// Write `status` over that of the declaration `id`: the bits of its `aux`
+    /// above the `LetKind`, below bit 15. O(1).
+    pub(crate) fn set_declaration_status(&mut self, id: NodeId, status: u16) {
+        let aux = self.nodes[id.index()].aux();
+        self.nodes[id.index()].set_aux(aux & (1 << 15 | 3) | status << 2);
+    }
+
     /// The scope row the reference `id` is recorded in. O(1).
     pub(crate) fn site_row(&self, id: NodeId) -> u32 {
         self.js_scope.as_ref().expect("lowering scope").sites[self.site_of(id.0) as usize].row
     }
     /// Record the reference `id` in the scope row `row`. O(1).
     pub(crate) fn set_site_row(&mut self, id: NodeId, row: u32) {
-        let site = self.site_of(id.0) as usize;
-        self.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
+        let site = self.site_of(id.0);
+        let var = match self.view(id) {
+            View::Var { var } => Some(var),
+            _ => None,
+        };
+        let scope = self.js_scope.as_mut().expect("lowering scope");
+        match var {
+            Some(var) if row == crate::bir::lower::names::ScopeRow::GONE => scope.gone(var, site),
+            _ => scope.sites[site as usize].row = row,
+        }
     }
 
     /// The site of the reference with the id `id`. O(1).

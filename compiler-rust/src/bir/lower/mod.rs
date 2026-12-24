@@ -23,6 +23,7 @@ mod konst;
 mod prim;
 mod record;
 mod rec;
+pub(crate) mod project;
 pub(crate) mod rest;
 mod tail;
 mod import;
@@ -348,6 +349,9 @@ pub(crate) struct SwitchStats {
     /// The record rests of the unit, zero in one without.
     #[serde(flatten)]
     pub rested: rest::Rested,
+    /// The block projections of the unit.
+    #[serde(flatten)]
+    pub projected: project::Projected,
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
@@ -915,6 +919,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
                 rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));
             }
+            let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
+            project::project(&mut self.js, &mut self.arena, plan, fresh);
         }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
@@ -954,6 +960,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 sealed,
                 splice: self.names.plan.done,
                 rested: self.names.rest.done,
+                projected: self.names.plan.projections.done,
             },
             printed,
             name_imports,
