@@ -8447,7 +8447,7 @@ all the way down alone, which OCaml does not (`deep_constant`).
 
 #### T4f: the shake
 
-Status: designed, being built (`bir/lower/shake.rs`). The lowering removes the
+Status: built (`bir/lower/shake.rs`, tests in `shake_tests.rs`). The lowering removes the
 top-level statements nothing needs. The new side of check mode runs no
 `apply_js_shake_pass` and makes its own module list, so `before` and `after`
 are one comparison: of the program that is printed.
@@ -8506,8 +8506,10 @@ origin are one identifier for the pass and live together (`Row::same`).
 *From a site to its row.* The site has the function it stands in. From it to the
 outermost function (rows of the log), from that function's literal, or from the
 reference when it stands in none, by `Js::owner` to a statement of the list.
-Each row of the log and each node is passed once a unit; both tables are dense
-and reused.
+Each row of the log and each node is passed once a unit, however deep they
+nest: what a climb passes is remembered, so with one reference at each of n
+levels the climbs together pass n levels. Both tables are dense and reused, and
+nothing clears them: the entries that were written are listed and undone.
 
 *Liveness.* The declarations that are no roots are the candidates. A unit without one
 is done after its rows. Of each candidate the sites are read: one in a row known
@@ -8579,7 +8581,9 @@ reserves. One answer for the three ways:
 - *The counts* are not kept. After step 3 `Uses::remaining` and `import_uses`
   count the program that is left. They are read by `project::status` below the
   top, the raw names, the import list and `Replayed::unnamed_references`.
-  `Uses::built` was read by the splice and is not read any more.
+  There is one count. `Uses::built` differed from `remaining` only by what
+  goes with a spliced call, which is taken off after the last read of it: it
+  is gone.
 
 **(d) Decided after the shake.**
 
@@ -8612,20 +8616,21 @@ statements of the open top-level list and for a function literal by its header
 its literals' bodies; `set_status` before the list is put back. A removed
 statement is never written.
 
-**Cost.** One step per top-level row, one per statement read by `effect_free`
-until its first effect, one per site of a candidate, per edge, per node and per
-function passed, one per node released; one write per node of the unit
-when there is a candidate. No hash table, no recursion, no allocation once the
-storage has held such a unit.
+**Cost.** One step per top-level row and one per statement `effect_free` reads
+until its first effect. When a declaration is no root: one per site of such a
+declaration up to the first in a live row, one per node and per function
+passed, one per edge followed, one per node released. A large unit with one such
+declaration that is read once pays for its rows and for that one. In a unit
+with copies one write per variable. No hash table, no recursion, no allocation
+once the storage has held such a unit.
 
-**One question for the owner of the flip.** A unit that reads a module of its
-own named like a runtime module, and also gets the runtime module from the
-compiler (a file `Primitive_option.res` and an option that is unwrapped), has
-one import for both in OCaml, the one that stands first
-(`Lam_module_ident.Cmp`): the program calls a function the import does not have
-and does not run, whichever comes first. The new side has no order of first
-mention, and takes the unit's own module. This entry goes to "forms where
-OCaml's program does not run" when it is accepted.
+**A module of the unit's own named like a runtime module** (a file
+`Primitive_option.res`, and an option that is unwrapped). OCaml has one import
+for both, the one mentioned first (`Lam_module_ident.Cmp`), and the program calls a
+function that import does not have: it does not run in either order. Ruled:
+the new side prints what was meant, two modules and two imports, the second
+under a name of its own. The list is keyed by kind and name. The backend in use
+stays as OCaml.
 
 #### T6c: the shaped literals
 

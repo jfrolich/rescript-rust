@@ -625,7 +625,7 @@ fn gate(a: LamArena, root: Lam, what: &str) -> bool {
     if names.name_differences != 0 {
         // Prints the names of both sides.
         names_agree_printing(unit, root, None, false, false);
-        println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&pair.before[1], None, &[], false, false, false));
+        println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&pair.programs[1], None, &[], false, false, false));
     }
     assert_eq!((pair.stats.names_compared, names.name_differences, names.finish_differences, names.free_differences), (1, 0, 0, 0), "{what}");
     crate::bir::shadow::check_lower(check, "Program.res", false).unwrap_or_else(|error| panic!("{what}: {error:#}"));

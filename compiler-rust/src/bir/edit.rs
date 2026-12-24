@@ -698,6 +698,12 @@ impl Bir {
                 }
             }
         }
+        // `Primitive_option.some(value)`; one that is its value names nothing.
+        if node.op() == Op::JOptional && node.aux() == 0 {
+            if let Some(scope) = &mut self.js_scope {
+                scope.wrapped_option(add);
+            }
+        }
         if self.is_weighted_switch(node) {
             if add {
                 self.weighted_switches += 1;

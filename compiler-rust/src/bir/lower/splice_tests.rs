@@ -708,13 +708,14 @@ pub(super) fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8]) -> 
     let copy = crate::bir::j::logic::copy_j(&mut state.arena, row);
     let statement = state.arena.new_node(View::SExp { value: copy }, 0);
     state.statements.push(crate::bir::j::rows::Rows::stmt_from_node(statement));
-    let lowered = state.complete(Cx::value(), Probed::Out(out));
+    let out = Probed::Out(out);
+    let lowered = if order.contains(&6) { state.complete_shaken(Cx::value(), out) } else { state.complete(Cx::value(), out) };
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
     if order.first() == Some(&2) {
         bridge_j::qualify(&mut program, &qualified);
     }
-    new_passes(program, order)
+    printed(&program)
 }
 
 /// Two thousand random units: functions used once, twice or never, called at
@@ -1202,8 +1203,8 @@ fn an_exported_function_is_not_spliced() {
     let (_, check) = compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());
     let Some(LowerCheck::Supported(pair)) = check else { panic!("supported unit") };
     let print = |p: &JsDepsProgram| crate::js_ir::print_deps_program_with_directives_and_options(p, None, &[], false, false, false);
-    let text = print(&pair.after[1]);
-    assert_eq!(text, print(&pair.after[0]));
+    let text = print(&pair.programs[1]);
+    assert_eq!(text, print(&pair.programs[0]));
     assert!(text.contains("return f(1);"), "{text}");
     assert_eq!(pair.stats.splice.spliced, 0);
 }
@@ -1548,15 +1549,15 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
 }
 
 /// The allocations of the seal, the decision, the substitution, the record
-/// rest and the block projections of the unit `root`, twice with one storage. The unit's own
+/// rest, the block projections and the shake of the unit `root`, twice with one storage. The unit's own
 /// vectors are reserved but for the columns of its variables.
-pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
+pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 6]; 2] {
     use super::super::js_stmt::JsStmt;
-    use super::super::{names, project, rest, splice};
+    use super::super::{globals, names, project, rest, shake, splice};
     use crate::bir::NodeId;
     let mut storage = names::Storage::default();
     let mut js = crate::bir::j::rows::Rows::default();
-    let mut allocations = [[0; 5]; 2];
+    let mut allocations = [[0; 6]; 2];
     for count in &mut allocations {
         let input = bridge::import_lambda(a, root).unwrap();
         let source_root = input.root;
@@ -1587,7 +1588,7 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
         arena.vars.funcs.reserve(room);
         arena.js_scope.as_mut().unwrap().sites.reserve(room);
         let has_rest = state.has_rest;
-        let names::Storage { walk, plan, sealed, scratch, rest: rests, .. } = &mut storage;
+        let names::Storage { walk, plan, sealed, scratch, rest: rests, shake: shaken, .. } = &mut storage;
         *count = [
             allocation_counter::measure(|| splice::seal(&mut js, &mut state.arena, &mut block, plan, sealed, (&mut *walk, &mut scratch.staged))),
             allocation_counter::measure(|| plan.decide(&state.arena)),
@@ -1600,6 +1601,10 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
                 let fresh = rest::Fresh { idents: &mut state.idents, next_order: &mut state.next_order };
                 project::project(&mut js, &mut state.arena, plan, fresh);
             }),
+            {
+                globals::decide(&mut state.arena, &state.idents);
+                allocation_counter::measure(|| shake::shake(&mut js, &mut state.arena, &mut block, plan, shaken))
+            },
         ].map(|info| info.count_total);
     }
     allocations

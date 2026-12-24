@@ -753,15 +753,18 @@ pub trait JsStmt: Js {
     fn rest_info(&self, a: &Pools, s: &Self::S) -> crate::bir::JsId;
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
-    /// free when their value is strictly pure (E:15); a block, an `if`, a
+    /// free when their value is strictly pure (E:15); a declaration that is
+    /// `gone`, which prints nothing, is; a block, an `if`, a
     /// `while`, a range loop, a `switch` and a `try` when every statement
-    /// and expression below them is; a `throw`, a `debugger`, a jump, a
-    /// declaration and a loop over an iterable never are. One step per
+    /// and expression below them is; a `throw`, a `debugger`, a jump, any
+    /// other declaration and a loop over an iterable never are. `gone` is
+    /// asked for the variable of each `Declare` the read reaches
+    /// (`shake.rs`: `splice::Plan::is_gone`). One step per
     /// node read; the read stops at the first effect. An implementation
     /// that keeps the fact with the statement answers in O(1). (T6q:
     /// `export.rs::has_toplevel_effect`; the review of the T6l skeleton,
     /// decisions 4 and 9.)
-    fn effect_free(&mut self, a: &Pools, s: &Self::S) -> bool;
+    fn effect_free(&mut self, a: &Pools, s: &Self::S, gone: impl Fn(&Pools, VarId) -> bool) -> bool;
     /// A copy of the statement `s` and everything below it: the binders
     /// and the static labels inside it are fresh, and `(fresh, source)` is
     /// appended to `fresh` for each binder, in the order the fresh

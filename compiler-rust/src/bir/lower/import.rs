@@ -209,7 +209,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// X: external_module_id / compile_import. O(1) amortized plus module
     /// spelling bytes; source imports and J module metadata stay index-aligned.
-    fn add_import_module(&mut self, module: crate::js_ir::ModuleId) -> ImportId {
+    pub(super) fn add_import_module(&mut self, module: crate::js_ir::ModuleId) -> ImportId {
         let id = ImportId(self.arena.pools.imports.len() as u32);
         let path = self.arena.intern_text(module.id.name());
         self.arena.pools.imports.push(crate::bir::Import {
@@ -464,9 +464,8 @@ mod tests {
             let root = a.seq_raw(first, rest);
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
-            let found: Vec<_> = lowered.registered_modules.iter().map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
+            let found: Vec<_> = lowered.modules.iter().map(|import| &lowered.program.arena.pools.j_modules[import.index()]).map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
             assert_eq!(found, [("M".to_owned(), dynamic)], "member_first={member_first} registered={}", registered.len());
-            assert_eq!(lowered.name_imports.len(), usize::from(!dynamic));
         }
     }
 
@@ -489,7 +488,7 @@ mod tests {
         assert_eq!(state.source_steps, 1);
         assert_eq!(state.primitive_steps, 10_001);
         let lowered = state.complete(Cx::value(), out);
-        assert_eq!(lowered.registered_modules.len(), 1);
+        assert_eq!(lowered.modules.len(), 1);
         lowered
             .program
             .arena

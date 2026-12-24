@@ -13,13 +13,14 @@ use super::*;
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
 pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
-    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered } = options;
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, required } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
     state.direct = direct;
     state.keep_unsealed = keep_unsealed;
     state.resolver = resolver;
+    state.required = required;
     state.register(registered);
     state.cross_module_inline = cross_module_inline;
     state.check_div_by_zero = check_div_by_zero;
@@ -123,21 +124,24 @@ mod tests {
     // so its stacks of open lists and held statements are allocated too,
     // the free lists once a unit has a function, and the splice's tables of
     // declarations and entries (11.4, "T4g: the splice"): two more each.
+    // T4f: the shake's statements and rows, two more; in a unit with a
+    // declaration that is no root also its tables of nodes and functions,
+    // their paths, its edges, its work and what it removes, once a unit.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 88);
+        assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 107);
+        assert_unit_allocation_count("switches", 116);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 88);
+        assert_unit_allocation_count("applications", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 160);
+        assert_unit_allocation_count("untagged", 168);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

@@ -411,7 +411,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             let pure = js.value_of(a, statement).is_some_and(|value| js.has(a, value, flag::STRICT));
             let valued = js.value_of(a, statement).is_some();
             let scope = a.js_scope.as_mut().expect("lowering scope");
-            let built = scope.uses[var.index()].built;
+            let built = scope.uses[var.index()].remaining;
             let exported = scope.facts[a.vars.j_origin[var.index()].index()].state & VarFacts::EXPORTED != 0;
             let status = if exported {
                 UsedStats::Exported
@@ -572,7 +572,7 @@ impl<B: JsStmt> Plan<B> {
             self.totals.clear();
             self.totals.resize(origins.len(), 0);
             for (uses, origin) in scope.uses.iter().zip(origins) {
-                self.totals[origin.index()] += uses.built;
+                self.totals[origin.index()] += uses.remaining;
             }
             for decision in &mut scope.decisions {
                 if decision.status() == UsedStats::OncePure as u32 && self.totals[origins[decision.var.index()].index()] != 1 {
@@ -623,6 +623,44 @@ impl<B: JsStmt> Plan<B> {
             Element::Own(variable) => Some(*variable),
             _ => None,
         })
+    }
+
+    /// Whether a variable of the unit prints as another. O(1).
+    pub(super) fn has_copies(&self) -> bool {
+        self.copied
+    }
+
+    /// Whether the declaration of `var` leaves its list when that is opened,
+    /// without an effect. O(1).
+    pub(super) fn is_gone(&self, a: &Pools, var: VarId) -> bool {
+        let declaration = a.js_scope.as_ref().expect("lowering scope").facts[var.index()].declaration;
+        self.declarations.get(declaration as usize).is_some_and(|declaration| declaration.fate == Fate::Hole)
+    }
+
+    /// Release the statements of each spliced function that wait for the list
+    /// of their call to be opened, when `gone` says that the function the call
+    /// stands in, by its scope row, goes. Cost: one read per callee, `gone` per
+    /// one that waits, one step per node released.
+    pub(super) fn release_waiting(&mut self, js: &mut B, a: &mut Pools, mut gone: impl FnMut(&B, &mut Pools, u32) -> bool) {
+        for callee in 0..self.parked.len() {
+            if self.parked[callee].is_none() {
+                continue;
+            }
+            let row = self.calls[self.callees[callee].call as usize].row;
+            if gone(js, a, row) {
+                self.callees[callee].placed = true;
+                self.release_body(js, a, callee as u32);
+            }
+        }
+    }
+
+    /// Release the statements of the spliced `callee`. One step per node.
+    fn release_body(&mut self, js: &mut B, a: &mut Pools, callee: u32) {
+        let list = self.statements(js, a, callee);
+        for at in 0..js.len(a, list) {
+            let statement = js.take_at(a, list, at);
+            js.release_stmt(a, statement);
+        }
     }
 
     /// What the reads of the elements of the block `row` became. O(1).
@@ -850,11 +888,7 @@ pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B
             }
             plan.callees[callee].placed = true;
             if plan.parked[callee].is_some() || a.func_owners[header.index()].is_some() {
-                let list = plan.statements(js, a, callee as u32);
-                for at in 0..js.len(a, list) {
-                    let statement = js.take_at(a, list, at);
-                    js.release_stmt(a, statement);
-                }
+                plan.release_body(js, a, callee as u32);
             }
         }
     }
