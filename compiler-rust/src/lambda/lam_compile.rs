@@ -861,6 +861,7 @@ impl LambdaCompiler {
                 check_div_by_zero: self.check_div_by_zero,
                 jsx_preserve: self.jsx_preserve,
                 registered: &self.asked.log,
+                mentioned: Some(&possible_required_modules),
                 ..Default::default()
             }))
         } else { None };
