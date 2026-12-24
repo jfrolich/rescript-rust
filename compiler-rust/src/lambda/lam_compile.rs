@@ -5018,8 +5018,7 @@ impl LambdaCompiler {
             .collect();
         block.extend(self.compile_named_string_switch_assignment(
             a,
-            result,
-            declaration,
+            crate::lambda::lam_compile_variant::Assigned { result, declaration },
             scrut_compiled.expr,
             &cases,
             default,
