@@ -15,7 +15,7 @@ use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
     RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::IMMEDIATE_TYPE;
+use super::expand::{IMMEDIATE_TYPE, PLAIN_PARAMS};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
@@ -108,6 +108,8 @@ pub(crate) enum Body {
     Abbreviation(T),
     Record(Vec<Field>),
     Variant(Vec<Constructor>),
+    /// A body with `constraint 'p<i> = ty` after it, in order.
+    Constrained(Box<Body>, Vec<(u8, T)>),
 }
 
 /// A constructor of a generated variant.
@@ -844,7 +846,12 @@ pub(crate) fn source(group: &Group) -> String {
             }
             out.push('>');
         }
-        match &decl.body {
+        let (body, constraints) = match &decl.body {
+            Body::Constrained(body, constraints) => (&**body, constraints.as_slice()),
+            body => (body, &[][..]),
+        };
+        match body {
+            Body::Constrained(..) => unreachable!("one list of constraints"),
             Body::Abstract => {}
             Body::Abbreviation(ty) => {
                 out.push_str(" = ");
@@ -895,6 +902,10 @@ pub(crate) fn source(group: &Group) -> String {
                 }
             }
         }
+        for (param, ty) in constraints {
+            let _ = write!(out, " constraint 'p{param} = ");
+            print_type(&mut out, ty, false);
+        }
         out.push('\n');
     }
     out
@@ -923,37 +934,6 @@ pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
     }
 }
 
-/// Whether today's checker refuses the text because an argument does not
-/// satisfy a constraint (`Constraint_failed`, compiler/ml/typedecl.ml:819),
-/// which is R5a-8's to find. `Parameters_differ` can say it first, of a type
-/// whose parameters are no plain variables, all different: "type t<string>
-/// should be t<int>". Of any other type that text is a refusal of R5a-6.
-pub(crate) fn waits_for_constraints(text: &str) -> bool {
-    todays_answer(&ModuleRegistry::new(), text).is_err_and(|error| {
-        error.contains("Constraints are not satisfied")
-            || error
-                .split_once(" should be ")
-                .is_some_and(|(_, declared)| !plain_parameters(declared))
-    })
-}
-
-/// Whether a printed type, with anything after it, has arguments that are
-/// variables, all different.
-fn plain_parameters(declared: &str) -> bool {
-    let arguments = declared.split_once('<').map_or("", |(_, rest)| rest);
-    let arguments = arguments.split('>').next().unwrap();
-    let mut seen: Vec<&str> = Vec::new();
-    arguments.split(',').map(str::trim).all(|argument| {
-        let fresh = argument.starts_with('\'')
-            && argument[1..]
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_')
-            && !seen.contains(&argument);
-        seen.push(argument);
-        fresh
-    })
-}
-
 fn old_options() -> CompilerOptions {
     CompilerOptions {
         check_only: true,
@@ -964,7 +944,7 @@ fn old_options() -> CompilerOptions {
 }
 
 /// The canonical signature today's checker gives a text, or its error.
-fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
+pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
     let options = old_options();
     match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(error) => Err(error.to_string()),
@@ -1009,7 +989,194 @@ pub(crate) fn types_of(body: &mut Body) -> Vec<&mut T> {
             .iter_mut()
             .flat_map(|constructor| &mut constructor.args)
             .collect(),
+        Body::Constrained(body, constraints) => {
+            let mut types = types_of(body);
+            types.extend(constraints.iter_mut().map(|(_, ty)| ty));
+            types
+        }
     }
+}
+
+/// The type of an argument that fits `pattern`, what a constraint says of its
+/// parameter: `variables` stand for its variables.
+fn fit(pattern: &T, variables: &[T]) -> T {
+    match pattern {
+        T::X(at) => variables[usize::from(*at) % variables.len()].clone(),
+        T::Var(at) => variables[usize::from(*at) % variables.len()].clone(),
+        _ => {
+            let mut ty = pattern.clone();
+            for part in parts(&mut ty) {
+                *part = fit(part, variables);
+            }
+            ty
+        }
+    }
+}
+
+/// What the types of [`generate_constrained`] are drawn from.
+struct Drawn<'a> {
+    arities: &'a [u8],
+    /// By declaration, the constraints written on it.
+    constraints: &'a [Vec<(u8, T)>],
+    /// The declarations that can be named.
+    targets: std::ops::Range<usize>,
+    own: u8,
+    /// How many of `'x0`, `'x1` the declaration's constraints bind.
+    extra: u8,
+}
+
+/// A type; the arguments of a constrained declaration fit its constraints
+/// three times in four, all of them or all but a part.
+fn gen_constrained(rng: &mut Rng, drawn: &Drawn<'_>, depth: u32) -> T {
+    let choice = rng.below(if depth >= 3 { 6 } else { 18 });
+    let inner = |rng: &mut Rng| gen_constrained(rng, drawn, depth + 1);
+    match choice {
+        0 => T::Int,
+        1 => T::Str,
+        2 | 3 if drawn.own != 0 => T::Var(rng.below(u64::from(drawn.own)) as u8),
+        4 | 5 if drawn.extra != 0 => T::X(rng.below(u64::from(drawn.extra)) as u8),
+        6 | 7 => T::Array(Box::new(inner(rng))),
+        8 | 9 => T::Tuple(vec![inner(rng), inner(rng)]),
+        10.. if !drawn.targets.is_empty() => {
+            let count = drawn.targets.len() as u64;
+            let target = drawn.targets.start + rng.below(count) as usize;
+            let mut variables = vec![inner(rng), inner(rng), inner(rng)];
+            if drawn.own != 0 && rng.below(2) == 0 {
+                variables[0] = T::Var(rng.below(u64::from(drawn.own)) as u8);
+            }
+            let args = (0..drawn.arities[target])
+                .map(|param| {
+                    let constraint = drawn.constraints[target].iter().find(|row| row.0 == param);
+                    match constraint {
+                        _ if rng.below(8) == 0 => inner(rng),
+                        Some((_, pattern)) => fit(pattern, &variables),
+                        // A constraint of another parameter can name it.
+                        None => variables[usize::from(param)].clone(),
+                    }
+                })
+                .collect();
+            T::Ref(target, args)
+        }
+        _ => T::Int,
+    }
+}
+
+/// What a constraint makes of a parameter: another one, a variable of its
+/// own, a structure over those, or a type of the unit.
+fn gen_pattern(rng: &mut Rng, drawn: &Drawn<'_>) -> T {
+    let leaf = |rng: &mut Rng| match rng.below(5) {
+        0 => T::Int,
+        1 if drawn.own > 1 => T::Var(1),
+        2 => T::X(1),
+        _ => T::X(0),
+    };
+    match rng.below(8) {
+        0 | 1 if drawn.own > 1 => T::Var(1),
+        0 | 1 => T::Int,
+        2 | 3 => T::Array(Box::new(leaf(rng))),
+        4 | 5 => T::Tuple(vec![leaf(rng), leaf(rng)]),
+        6 => T::Tuple(vec![T::Array(Box::new(leaf(rng))), leaf(rng)]),
+        _ if drawn.targets.is_empty() => leaf(rng),
+        _ => {
+            let count = drawn.targets.len() as u64;
+            let target = drawn.targets.start + rng.below(count) as usize;
+            let args = (0..drawn.arities[target]).map(|_| leaf(rng)).collect();
+            T::Ref(target, args)
+        }
+    }
+}
+
+/// The unit of a seed for constraints (R5a-8): 2 to 6 declarations of 0 to 2
+/// parameters in groups, recursive or not; two in three of those with a
+/// parameter have constraints, on one parameter, on both, or twice on one;
+/// abbreviations, records and variants name each other, with arguments that
+/// fit, fit in part, or are any.
+pub(crate) fn generate_constrained(seed: u64) -> Group {
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x2545F4914F6CDD1D);
+    let count = 2 + rng.below(5) as usize;
+    let arities: Vec<u8> = (0..count).map(|_| [0, 1, 1, 2][rng.below(4) as usize]).collect();
+    let mut starts: Vec<Starts> = (0..count)
+        .map(|_| match rng.below(6) {
+            0 | 1 => Starts::Type,
+            2 => Starts::Rec,
+            _ => Starts::And,
+        })
+        .collect();
+    if starts[0] == Starts::And {
+        starts[0] = Starts::Rec;
+    }
+    let targets = |index: usize| {
+        let first = (0..=index).rev().find(|&at| starts[at] != Starts::And).unwrap();
+        let end = (index + 1..count).find(|&at| starts[at] != Starts::And);
+        match starts[first] {
+            Starts::Rec => 0..end.unwrap_or(count),
+            _ => 0..first,
+        }
+    };
+    let constraints: Vec<Vec<(u8, T)>> = (0..count)
+        .map(|index| {
+            let own = arities[index];
+            if own == 0 || rng.below(3) == 0 {
+                return Vec::new();
+            }
+            let drawn = Drawn {
+                arities: &arities,
+                constraints: &[],
+                targets: targets(index),
+                own,
+                extra: 0,
+            };
+            let mut rows = vec![(0, gen_pattern(&mut rng, &drawn))];
+            if rng.below(4) == 0 {
+                let param = rng.below(u64::from(own)) as u8;
+                let only = Drawn { own: 0, ..drawn };
+                rows.push((param, gen_pattern(&mut rng, &only)));
+            }
+            rows
+        })
+        .collect();
+    let decls = (0..count)
+        .map(|index| {
+            let extra = |at: u8| {
+                fn has(ty: &mut T, at: u8) -> bool {
+                    *ty == T::X(at) || parts(ty).into_iter().any(|part| has(part, at))
+                }
+                let mut rows = constraints[index].clone();
+                rows.iter_mut().any(|(_, ty)| has(ty, at))
+            };
+            let drawn = Drawn {
+                arities: &arities,
+                constraints: &constraints,
+                targets: targets(index),
+                own: arities[index],
+                extra: match (extra(0), extra(1)) {
+                    (true, true) => 2,
+                    (true, false) => 1,
+                    _ => 0,
+                },
+            };
+            let ty = |rng: &mut Rng| gen_constrained(rng, &drawn, 0);
+            let body = match rng.below(6) {
+                0 => Body::Record((0..1 + rng.below(2)).map(|_| Field::plain(ty(&mut rng))).collect()),
+                1 => Body::Variant(vec![Constructor {
+                    name: None,
+                    args: (0..1 + rng.below(2)).map(|_| ty(&mut rng)).collect(),
+                }]),
+                _ => Body::Abbreviation(ty(&mut rng)),
+            };
+            let body = match constraints[index].clone() {
+                rows if rows.is_empty() => body,
+                rows => Body::Constrained(Box::new(body), rows),
+            };
+            Decl {
+                arity: arities[index],
+                body,
+                starts: starts[index],
+                signs: [Sign::None; 2],
+            }
+        })
+        .collect();
+    Group(decls)
 }
 
 /// The smaller groups one step away: a declaration dropped (its uses
@@ -1035,17 +1202,22 @@ fn smaller(group: &Group) -> Vec<Group> {
             }
             out.push(next);
         }
-        for at in 0..2 {
-            if group.0[removed].signs[at] != Sign::None {
+        if let Body::Constrained(body, constraints) = &group.0[removed].body {
+            for at in 0..constraints.len() {
+                let mut left = constraints.clone();
+                left.remove(at);
                 let mut next = group.clone();
-                next.0[removed].signs[at] = Sign::None;
+                next.0[removed].body = match left.is_empty() {
+                    true => (**body).clone(),
+                    false => Body::Constrained(body.clone(), left),
+                };
                 out.push(next);
             }
         }
         let members = match &group.0[removed].body {
             Body::Record(fields) => fields.len(),
             Body::Variant(constructors) => constructors.len(),
-            Body::Abstract | Body::Abbreviation(_) => 0,
+            Body::Abstract | Body::Abbreviation(_) | Body::Constrained(..) => 0,
         };
         for member in 0..members {
             if members > 1 {
@@ -1053,7 +1225,7 @@ fn smaller(group: &Group) -> Vec<Group> {
                 match &mut next.0[removed].body {
                     Body::Record(fields) => drop(fields.remove(member)),
                     Body::Variant(constructors) => drop(constructors.remove(member)),
-                    Body::Abstract | Body::Abbreviation(_) => {}
+                    Body::Abstract | Body::Abbreviation(_) | Body::Constrained(..) => {}
                 }
                 out.push(next);
             }
@@ -1609,8 +1781,7 @@ pub(crate) enum Stage {
     /// class of seeds whose fault these slices find
     /// ([`Refusals::OfTheSlice`]).
     Shapes,
-    /// R5a-6: the same text, and every rejection but those of
-    /// [`waits_for_constraints`].
+    /// R5a-6 and R5a-8: the same text, and every rejection.
     WellFounded,
     /// R5a-7 on: the whole canonical text (variance, immediacy and the
     /// representation word included), and every rejection.
@@ -1686,9 +1857,8 @@ pub(crate) fn without_positions(text: &str) -> String {
 pub(crate) enum Agreement {
     Same,
     Differ,
-    /// Today's checker refuses the group for a check that is not built:
-    /// before [`Stage::WellFounded`] any, from there on
-    /// [`waits_for_constraints`] only. Nothing is compared.
+    /// Before [`Stage::WellFounded`], today's checker refuses the group,
+    /// maybe for a check that is not built. Nothing is compared.
     RefusedLater,
     /// The new side declined: nothing is compared, and nothing agrees.
     Declined(Declined),
@@ -1724,6 +1894,134 @@ pub(crate) fn agree(stage: Stage, refusals: Refusals, old: &Verdict, new: &Verdi
     }
 }
 
+/// The text of a declaration's types with every type written where it is
+/// used again: `&n(..)` names one and `@n` stands for the last of that number.
+/// Inside itself it stays a name, counted from the inside. `None` above
+/// 1 << 20 bytes.
+fn unshared(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    // By number: where the type starts and ends in `out`.
+    let mut types: Vec<std::ops::Range<usize>> = Vec::new();
+    // The parentheses under way, those of a type with its number.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(next) = chars.next() {
+        let mut number = None;
+        while let Some(digit) = chars.peek().and_then(|digit| digit.to_digit(10)) {
+            if !matches!(next, '&' | '@') {
+                break;
+            }
+            number = Some(number.unwrap_or(0) * 10 + digit as usize);
+            chars.next();
+        }
+        match (next, number) {
+            ('&', Some(number)) => {
+                assert_eq!(chars.next(), Some('('), "{text}");
+                types.resize(types.len().max(number + 1), 0..0);
+                types[number] = out.len()..usize::MAX;
+                open.push(Some(number));
+            }
+            ('@', Some(number)) if types[number].end == usize::MAX => {
+                let inside = open.iter().rev().flatten().position(|&at| at == number);
+                out.push_str(&format!("@{}", inside.expect("under way")));
+            }
+            ('@', Some(number)) => {
+                let shared = out[types[number].clone()].to_string();
+                out.push_str(&shared);
+            }
+            ('(', _) => {
+                open.push(None);
+                out.push('(');
+            }
+            (')', _) => match open.pop().expect("an open parenthesis") {
+                Some(number) => types[number].end = out.len(),
+                None => out.push(')'),
+            },
+            _ => out.push(next),
+        }
+        if out.len() > 1 << 20 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `text` without the arguments of the uses of the types in `names`.
+fn without_arguments(text: &str, names: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let word = rest.len() - rest.trim_start_matches(|at: char| at.is_ascii_alphanumeric() || at == '_').len();
+        let (word, after) = rest.split_at(word.max(next.len_utf8()));
+        out.push_str(word);
+        rest = after;
+        if !names.iter().any(|name| name == word) || !rest.starts_with('<') {
+            continue;
+        }
+        let (mut depth, mut before) = (0, ' ');
+        let end = rest.find(|at: char| {
+            depth += i32::from(at == '<') - i32::from(at == '>' && before != '=');
+            before = at;
+            depth == 0
+        });
+        rest = &rest[end.expect("a closing bracket") + 1..];
+    }
+    out
+}
+
+/// Both accept, with one text but for the arguments of uses of constrained
+/// abbreviations: an argument equal to a part of a parameter is written there
+/// as either.
+fn spells(stage: Stage, group: &Group, old: &Verdict, new: &Verdict) -> bool {
+    let constrained = |decl: &Decl| match &decl.body {
+        Body::Constrained(body, _) => matches!(**body, Body::Abbreviation(_)),
+        _ => false,
+    };
+    let names: Vec<String> = (0..group.0.len())
+        .filter(|&at| constrained(&group.0[at]))
+        .map(|at| format!("t{at}"))
+        .collect();
+    let text = |text: &str| {
+        let text = without_arguments(&unshared(&stage_text(text, stage))?, &names);
+        // The number of a variable counts those before it, of the arguments
+        // too.
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = String::new();
+        for (at, piece) in text.split('\'').enumerate() {
+            let digits = piece.len() - piece.trim_start_matches(|at: char| at.is_ascii_digit()).len();
+            let (number, rest) = piece.split_at(digits);
+            if at != 0 && digits != 0 {
+                let number = seen.iter().position(|&other| other == number).unwrap_or_else(|| {
+                    seen.push(number);
+                    seen.len() - 1
+                });
+                let _ = write!(out, "'{number}");
+            }
+            out.push_str(rest);
+        }
+        Some(out)
+    };
+    match (old, new) {
+        (Verdict::Accepted(old), Verdict::Accepted(new)) => {
+            let old = text(old);
+            old.is_some() && old == text(new)
+        }
+        _ => false,
+    }
+}
+
+/// Both accept, with texts that differ only in what is one node and what is
+/// two of one content.
+pub(crate) fn shares(stage: Stage, old: &Verdict, new: &Verdict) -> bool {
+    match (old, new) {
+        (Verdict::Accepted(old), Verdict::Accepted(new)) => {
+            let old = unshared(&stage_text(old, stage));
+            old.is_some() && old == unshared(&stage_text(new, stage))
+        }
+        _ => false,
+    }
+}
+
 /// A reported difference: the seed, the shrunk group and the two
 /// verdicts on its text.
 pub(crate) struct Difference {
@@ -1733,7 +2031,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first five
+/// What the seeds of a run without a difference said; the first eight
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -1743,8 +2041,17 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Declined with `Declined::TiedRecursion`.
+    /// Today's checker refuses a unit with [`tied_member`], which the new one
+    /// accepts (CHECKER_DEPARTURES, G-1, G-4 and G-6): OCaml judges these, once.
     pub tied: u32,
+    /// Both accept, with one text but for the nodes that are shared: today's
+    /// checker unifies the arguments of a constrained type with each other,
+    /// which makes equal ones one node.
+    pub shared: u32,
+    /// Both accept, with one text but for the arguments of uses of
+    /// constrained abbreviations (`type rec t0<'p> = int constraint 'p =
+    /// t0<'x>` is printed with `t0<t0<'b>>` by today's checker).
+    pub spelled: u32,
     /// Declined for any other reason.
     pub declined: u32,
     /// Of the seeds not declined, those with an abbreviation and a record or
@@ -1790,13 +2097,21 @@ pub(crate) fn first_difference_from(
             return (Agreement::Declined(reason), false);
         }
         let old = old_judge(&text);
-        let mut agreement = agree(stage, refusals, &old, &new);
-        if (agreement, &old) == (Agreement::Differ, &Verdict::Rejected)
-            && waits_for_constraints(&text)
-        {
-            agreement = Agreement::RefusedLater;
-        }
-        (agreement, new == Verdict::Rejected)
+        (agree(stage, refusals, &old, &new), new == Verdict::Rejected)
+    };
+    let refuses_tied = |group: &Group| {
+        let text = source(group);
+        tied_member(group)
+            && old_judge(&text) == Verdict::Rejected
+            && matches!(judge(&text), Verdict::Accepted(_))
+    };
+    let shares = |group: &Group| {
+        let text = source(group);
+        shares(stage, &old_judge(&text), &judge(&text))
+    };
+    let spells = |group: &Group| {
+        let text = source(group);
+        spells(stage, group, &old_judge(&text), &judge(&text))
     };
     let mut tally = Tally::default();
     for seed in seeds {
@@ -1810,10 +2125,17 @@ pub(crate) fn first_difference_from(
             (Agreement::Same, false) => tally.accepted += 1,
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
-            (Agreement::Declined(Declined::TiedRecursion), _) => tally.tied += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
+            (Agreement::Differ, _) if refuses_tied(&group) => tally.tied += 1,
+            (Agreement::Differ, _) if shares(&group) => tally.shared += 1,
+            (Agreement::Differ, _) if spells(&group) => tally.spelled += 1,
             (Agreement::Differ, _) => {
-                let group = shrink(&group, &|group| judged(group).0 == Agreement::Differ);
+                let group = shrink(&group, &|group| {
+                    judged(group).0 == Agreement::Differ
+                        && !refuses_tied(group)
+                        && !shares(group)
+                        && !spells(group)
+                });
                 let text = source(&group);
                 let (old, new) = (old_judge(&text), judge(&text));
                 return Err(Box::new(Difference {
@@ -1826,6 +2148,63 @@ pub(crate) fn first_difference_from(
         }
     }
     Ok(tally)
+}
+
+/// Whether a recursive group gives one of its members to an earlier
+/// abbreviation with two parameters that are one variable, or one that is a
+/// type. Today's checker unifies the finished types again at each expansion
+/// and calls the group a cycle, whatever the order of the arguments. A
+/// member given to any earlier type with a constraint it refuses while the
+/// member is a stub (G-4).
+/// It does so with a constraint that is a use of its own type too: `type rec
+/// t0<'p> = 'p constraint 'p = int constraint 'p = t0<'x>`, which OCaml
+/// accepts.
+pub(crate) fn tied_member(group: &Group) -> bool {
+    fn names(ty: &mut T, members: &std::ops::Range<usize>) -> bool {
+        matches!(ty, T::Ref(target, _) if members.contains(target))
+            || parts(ty).into_iter().any(|part| names(part, members))
+    }
+    fn gives(ty: &mut T, members: &std::ops::Range<usize>, tied: &[bool]) -> bool {
+        let earlier = matches!(ty, T::Ref(target, _) if *target < members.start && tied[*target]);
+        parts(ty)
+            .into_iter()
+            .any(|part| earlier && names(part, members) || gives(part, members, tied))
+    }
+    fn ties(ty: &mut T) -> bool {
+        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
+    }
+    if (0..group.0.len()).any(|at| {
+        let mut decl = group.0[at].clone();
+        let Body::Constrained(_, constraints) = &mut decl.body else {
+            return false;
+        };
+        constraints
+            .iter_mut()
+            .any(|(_, ty)| matches!(ty, T::Ref(target, _) if *target == at))
+    }) {
+        return true;
+    }
+    let mut group = group.clone();
+    let tied: Vec<bool> = group
+        .0
+        .iter_mut()
+        .map(|decl| match &mut decl.body {
+            Body::Abbreviation(ty) => ties(ty),
+            Body::Constrained(..) => true,
+            _ => false,
+        })
+        .collect();
+    let starts: Vec<usize> = (0..group.0.len())
+        .filter(|&at| group.0[at].starts != Starts::And)
+        .chain([group.0.len()])
+        .collect();
+    starts.windows(2).any(|ends| {
+        let members = ends[0]..ends[1];
+        group.0[members.clone()]
+            .iter_mut()
+            .flat_map(|decl| types_of(&mut decl.body))
+            .any(|ty| gives(ty, &members, &tied))
+    })
 }
 
 /// The new checker as a judge: one worker checks unit after unit through
@@ -2043,7 +2422,11 @@ impl NewSide {
                 .map(|&root| node(root))
                 .collect();
             instance.push(node(manifest.body));
-            assert_eq!(self.print(&instance, false), self.print(&roots, false));
+            // `Decls::settle_parameters` binds the declaration's own nodes
+            // after its manifest was captured: the parameters can have a
+            // type where the manifest's have a variable no use can reach.
+            let (instance, roots) = (self.print(&instance, false), self.print(&roots, false));
+            assert!(instance == roots || info.reserved & PLAIN_PARAMS == 0, "{instance:?} {roots:?}");
         }
         for member in &members {
             self.used_member(type_index, row.kind, &roots[..arity], member);

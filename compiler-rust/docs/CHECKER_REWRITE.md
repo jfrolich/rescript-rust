@@ -11672,9 +11672,8 @@ form a row holds" is therefore owed by R6b, and 10.5 says so in its row.
    hand-written table: `t<int, string>` is an error, `t<'x, k<'v>>`
    has its two arguments one node) and
    `a_type_without_plain_parameters_is_declined` (R5a-1). The same
-   from source is first reachable in R5a-8, which builds constraints;
-   its design turn adds the six programs above as generated-group
-   classes.
+   from source is in `r5a8_tests.rs`, a test for each reader of
+   `PLAIN_PARAMS`, and in the generated groups with constraints.
 6. **A stub of a recursive group is an abbreviation whose body is a
    node, not a template.** `enter_type` gives a declaration with a
    manifest the manifest `newvar ()`, which is NOT generic, so
@@ -11966,9 +11965,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
 | `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
-| `Constraint` | `constraint 'a = ...` on a declaration, and a parameter that holds a variable that is no parameter (10.17, decision 53) (until R5a-8) | R5a-8 |
 | `Arity` | a type of more than 65,535 parameters, a constructor of more than 65,535 arguments (10.17, decision 55) | none |
-| `TiedRecursion` | a member of a recursive group in an argument of an earlier abbreviation of which a parameter is a type or two are one variable (10.16, decision 49) | R5a-8 |
 | `PrivateType` | `type t = private ...` that is not a row | R6f |
 | `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
 | `PolyVariantType` | `[#a | #b]` in an annotation | R6b |
@@ -11977,7 +11974,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ExtensionType` | `%ext` in an annotation | R6e |
 | `AbstractModule` | a path of a type through a module of a named module type, or a functor's parameter | R6d |
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
-| `ForeignConstraint` | a type of another unit with a parameter that is no variable, or two that are one | R5a-8 |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
@@ -12050,7 +12046,7 @@ and layouts that R5a-3 to R5a-6 do not compute).
   | R5a-3 | `Shapes` | `type tN Trec..`, `params [..] arity=N Public`, `manifest ..`, `abstract` | as written by the second turn: compared only for a class built to be refused in the steps of R5a-3 (`generate_one_member_cycle`, `generate_fault`: both must refuse); any other refusal of today's checker is counted as REFUSED LATER, R5a-6's or R5a-8's. A refusal of the NEW side is always compared (corrected as built: 10.11 item 1, 10.13 decision 27) |
   | R5a-4 | `Shapes` | the same and `record RecordRegular`, the `label ..` lines | the same |
   | R5a-5 | `Shapes` | the same and the `variant ..` line with its layout, the `constructor ..` and `args ..` lines | the same |
-  | R5a-6 | `WellFounded` | the same | every refusal but `Constraint_failed`, which is R5a-8's and is counted as refused later by its message (`waits_for_constraints`) |
+  | R5a-6 | `WellFounded` | the same | every refusal but `Constraint_failed`, which is R5a-8's and was counted as refused later by its message until that slice |
   | R5a-7 | `Properties` | the whole item text: `immediate=`, the representation word, `variance [..]` | every refusal |
   | R5a-8 | `Properties` | the whole item text, on groups with constraints (a generator class R5a-8's design turn adds) | every refusal |
 
@@ -12756,7 +12752,8 @@ decided or owed; each has a `State:` line.
    `State:` the test of R5a-1 and the prototype follow OCaml and are
    right. Today's checker is corrected by a pull request of its own.
 7. *Items that had no owner.* `check_manifest_annotation` (typedecl.ml
-   1650-1653): R5a-8's design turn, with the constraints. The two
+   1650-1653): it does nothing without a runtime attribute on the
+   declaration (355-360), and such a declaration declines until R6c. The two
    hashes the parse tree imposes (open question 3): a parser task on
    the project's queue, measured when R5a-10 runs units. The
    application's count of declaration-only units (open question 5):
@@ -13640,7 +13637,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     it was made, so those parts are read as the argument of `'q`. The first
     draft walked the parameter beside the argument; nothing it found was
     new, and it is gone. A constraint that is written can hold a variable
-    that is no parameter: R5a-8 has to look at this again.
+    that is no parameter: 10.21, decision 74, has those.
 46. **`Parameters_differ` is a labelling.** OCaml starts at each abbreviation
     with parameters, follows the expansions inside the group, each
     constructor once on a way (`prev_exp`) and each type once at all
@@ -13655,7 +13652,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     argument of every use, expanded, the variable with the position of the
     parameter it stands for. That an argument is an instance of its
     parameter, and that the arguments of two parameters that are one variable
-    are one, is step 18's to refuse (R5a-8): it is not asked here, though such
+    are one, is step 18's to refuse (10.21, decisions 73 and 77): it is not asked here, though such
     a unit can be refused here already. OCaml refuses it at step 14, with that
     step's text: with `type g<'a> = int`, `type rec t<'a> = (int as 'a, g<t<string>>)`
     is "In the definition of t, type t<string> should be t<int>".
@@ -13673,7 +13670,7 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     `type rec t = g<u<int>> and u<'b> = g<t>` is refused from `u`.
     An error stops the check, as in OCaml, at whichever use is met first.
     OCaml's other error here, `Constraint_failed` (1046), is
-    `check_constraints`' too: R5a-8.
+    `check_constraints`' too: 10.21, decision 77.
 47. **Marks.** `Decls::marks` hands out numbers that no walk has used, and a
     table by node holds the last one a node got. `cyclic_abbrev` uses them
     too. Nothing is cleared between declarations or on the way out of an error.
@@ -13681,9 +13678,10 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     that today's checker refuses and the new one accepts is a difference,
     unless today's message is that a constraint is not satisfied, or that a
     type should be another whose arguments are no plain variables, all
-    different (decision 46; `waits_for_constraints`): `refused_later`, R5a-8.
+    different (decision 46): `refused_later` until R5a-8, compared since.
 49. **A member of the group given to an earlier abbreviation whose parameters
-    are tied declines** (`TiedRecursion`). Tied is: one is a type, or two are
+    are tied declined** (`TiedRecursion`); R5a-8 decides it (10.21, decision
+    74), and this text says what it met. Tied is: one is a type, or two are
     one variable (`PLAIN_PARAMS` is not set). Expanding the use unifies the
     arguments with each other. While the group is translated a member is a stub
     without a type of its own, so that ties nothing for good;
@@ -13789,10 +13787,7 @@ arguments of a recursive use without expanding them, so it refused
 calls `ctype::equal` now. It still refuses `un<s, t>` of decision 49. Both
 are in CHECKER_DEPARTURES, G.
 
-**Owed.** A constraint that is written, and with it a variable of a
-parameter that is no parameter (decision 45): R5a-8, as the verdict for
-decision 49 and the refusals of decision 46 whose text is
-`Parameters_differ`'s. A cycle through an object type or a polymorphic
+**Owed.** What R5a-8 owed here is in 10.21: decisions 74, 75 and 77. A cycle through an object type or a polymorphic
 variant, which starts with nothing above it
 (`rec_ok`, 953-957): the slice that builds rows, R6b. `check_recursion` with
 a private abbreviation: R6f.
@@ -13849,8 +13844,8 @@ once a group after the checks of 10.16.
     -2), and accepts it with `+'p` or without a sign. The check compares every type
     of the body with every type of the parameters, expanded (`Ctype.equal`,
     1218); with a written constraint that is needed for ordinary programs.
-    Until then a declaration with such a variable declines as `Constraint`,
-    whether or not it has a sign. Without such a variable OCaml's check does
+    Until R5a-8 a declaration with such a variable declined, whether or not
+    it has a sign (10.21, decision 75). Without such a variable OCaml's check does
     nothing.
 54. **`@immediate` is built when it is all there is.** One `@immediate`
     without a payload is a bit of the row (`MARKED_IMMEDIATE`), checked and
@@ -13942,7 +13937,7 @@ sign is not checked; both accept them.) What OCaml's source gives for the
 other bits, `Pos`, `Neg`, `Inv` and `Inj`, is compared with today's checker
 only.
 
-**Owed.** Decision 53, and `Unavailable_type_constructor`: R5a-8. Objects,
+**Owed.** Decision 53, and `Unavailable_type_constructor`: settled in 10.21. Objects,
 polymorphic variants and packages have their own rules here (1127-1152): the
 slices that build them, R6b and R6d (a debug assertion in `flows_of` stops
 one that comes early). `Varying_anonymous` and the variance of a stated
@@ -14203,8 +14198,8 @@ an abbreviation never one of its parameters; one with a later row not done
 first; a private one through an alias taken for a data type; the facts kept
 from the previous unit.
 
-**Owed.** R5a-8: a declaration whose parameters
-are no distinct variables (`ForeignConstraint`). R5a-9 and R5b: the members
+**Owed.** A declaration whose parameters are no distinct variables declined
+(`ForeignConstraint`) until R5a-8. R5a-9 and R5b: the members
 (F6), the text of the errors (F9). R6b and R6d: manifests with a polymorphic
 variant, an object or a package, the only ones the corpora have being
 polymorphic variants, 15 declarations; types through a module type or a
@@ -14232,15 +14227,14 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor`, `Constraint` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
-    | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType`, `ForeignConstraint` | what a path names is known when it is looked up |
-    | walk, by the types | `TiedRecursion`, and `Constraint` for a parameter that holds a variable that is none (decision 53) | nodes |
+    | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
 
-    Two reasons are found by both. `WarningAttribute` is one feature that can
-    stand anywhere. `Constraint` has no declaration that both find, because a
-    written constraint is met first. `NotBuilt`, `AliasType` and
+    One reason is found by both: `WarningAttribute`, a feature that can
+    stand anywhere. `Constraint`, `TiedRecursion` and `ForeignConstraint` were
+    reasons until R5a-8 (10.21). `NotBuilt`, `AliasType` and
     `DictType` are gone: nothing made them. What declined as `NotBuilt` in the
     walk could not be reached and is an assertion.
 61. **First in source order.** The reason of a unit is the first the scan
@@ -14280,10 +14274,9 @@ call. The numbers follow 10.17's.
     item was checked.
 67. **Under `both` two verdicts are compared.** Accepted here and refused by
     today's checker, or the reverse, fails the unit with its name. What today's
-    checker refuses is reported by it alone. Until R5a-8 a unit refused only
-    for an unsatisfied constraint fails so; and the programs of 10.13 and 10.16
-    that today's checker refuses and OCaml accepts do too. No file of the
-    corpora is one.
+    checker refuses is reported by it alone. The programs on which the new
+    checker and today's differ (CHECKER_DEPARTURES, G and H) fail so. No file of
+    the corpora is one.
 68. **Without the switch nothing is made**: one load and one branch a unit. The
     worker is made for the first unit offered, and the environment that finds
     other units for the first one named, so a unit the scan declines has none.
@@ -14406,3 +14399,126 @@ index of each group, and the worker's tables have its declarations until
 
 Open: `both` refuses to publish a unit that R5a-8 would refuse only once R5a-8
 is built; until then the verdict comparison (decision 67) fails such a unit.
+
+### 10.21 R5a-8 as built: constraints on type parameters
+
+The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
+(`decl.rs`), `decl_constraints.rs` (step 18), the parts of `decl_checks.rs`,
+`Checker::project` (`expand.rs`), `Annot::unify_params` (`walk/typetexp.rs`),
+`Decls::held_variables` (`decl_properties.rs`).
+
+71. **Where a written constraint is unified.** Both sides are translated after
+    the parameters and before the kind; they are unified after the manifest,
+    in order, and before `end_def` (compiler/ml/typedecl.ml:757-763). So they
+    are at the level of the group, a new variable is generalized with it, and
+    the manifest is not read through a constraint. A clash is
+    `Inconsistent_constraint` with both sides at the constraint; the unit is
+    dropped, so what the unification left is seen by nobody.
+72. **What a row says.** `PLAIN_PARAMS` is set when the parameters are
+    distinct variables, whether a constraint, an alias or an expansion made
+    them something else. Its readers are the annotation, step 18, the
+    expansion, the parts of `decl_checks` and the variances. A type without it
+    has its parameters in `DeclaredParams`, and once its group is accepted
+    `PROJECTS` and rows of `Projected`.
+73. **Step 18 is a match, not a unification.** OCaml makes an instance of the
+    parameters of each constructor it meets, unifies it with the use and looks
+    whether a variable of the use was bound. Here a constructor with
+    `PLAIN_PARAMS` costs one load, and the arguments of any other are matched
+    against the declared parameters themselves. No instance is made but for an
+    error. A dropped argument is matched like any other. The error is at the
+    member or the manifest the use is in, as OCaml's (806-826).
+    `Unavailable_type_constructor` (817) needs a constructor without a
+    declaration, which an annotation of this unit cannot leave.
+    `Multiple_constraints_on_type` is about `with type` in a package, R6d.
+74. **The use of an earlier abbreviation whose parameters are tied** (decision
+    49). Its expansion is the argument at the first place a variable has in
+    the parameters, left to right, as `subst` leaves it (ctype.ml:1129-1130);
+    what is met later has to be equal to it, which step 18 asks. So `un<s, t>`
+    is `s`, and `un<t, s>` in the definition of `t` is `t`: cyclic. The checks
+    of 10.16 read this from the templates, without making a type
+    (`Decls::evaluate`), with one budget of 1 << 20 steps for the parts of a
+    type; what needs more has no end. After the checks the kernel expands by
+    the same rule (`Checker::project`).
+    *Where this departs from OCaml*, all found by the oracle:
+    - OCaml unifies while it walks, so a type can be a cycle because an
+      earlier walk linked its nodes. Accepted here, refused there, each with
+      a finite expansion that a test reads
+      (`finite_expansions_ocaml_calls_a_cycle`): `type rec t = un<int, t>`,
+      `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)`, and
+      `type rec t = un<int, u> and u = un<int, t>`, on which OCaml overflows
+      its stack.
+    - Refused here, accepted there: abbreviations that are each other's
+      expansion through a parameter whose constraint is a type, `type c<'a> =
+      'a constraint 'a = int` with `type rec t = c<u> and u = c<t>`. `t` is
+      `u` is `t`; OCaml's `t` is `int` because of the constraint alone. It
+      refuses the same with one member, `type rec t = c<t>`.
+    - A constraint that names its own type over a variable of its own, `type
+      rec t<'a> = int constraint 'a = t<'x>`: a use `t<int>` leaves in OCaml
+      an argument that holds itself, `t<'b> as 'b`; here it is `t<'x>`, a
+      variable that no expansion reads and that is not asked for a parameter
+      (`Decls::push_arguments`). Both accept the use.
+      With a structure below the constraint, `type rec t<'a, 'b> = array<'b>
+      constraint 'a = t<'x, int>`, OCaml refuses `t<array<int>, string>`
+      ("should be an instance of t<t<'b, int>, 'c>"), since the argument now
+      holds itself; it is `array<int>`, as the constraint asks, and is
+      accepted here.
+
+    A use of another abbreviation of the group inside a constraint is
+    expanded by OCaml's checks, which binds the variables of the constraint
+    too: with `constraint 'p = t1<'q>` and `t1<'p> = int constraint 'p = int`,
+    `'q` is `int`. `Decls::settle_parameters` does that once, after
+    step 18: before it a member that is such a use has to be refused.
+75. **"A type variable cannot be deduced from the type parameters"**
+    (decision 53). A variable a parameter holds without being one is allowed
+    when a type of the parameters it is in is equal to the type it is used in
+    (1187-1234). `held_variables` gives equal types one class, and nothing is
+    done for a declaration without such a variable.
+76. **A use that is an instance as it stands is not unified.** The
+    annotation compares the arguments with the declared parameters
+    (`Annot::fits`), and unifies only when they do not have that structure. A
+    unification has an occurrence test for each variable, which made n uses
+    one in the other n * n steps. The expansion of a use while its group is
+    open does the same (`Checker::bind_fitting`), and what it binds without a
+    unification cannot make a cycle (`TypeTable::acyclic`).
+77. **The error of an irregular group** (decision 46). OCaml walks the
+    expansions of each manifest before step 18 (1006-1063), so a group that
+    only step 18 refuses here has `Parameters_differ` there when the walk
+    finds a use of the declaration with other arguments, and
+    `Constraint_failed` at the declaration, not at the use, when a use it
+    expands is no instance (1046). `Decls::irregular` makes that walk, for a
+    group that is refused already: 1 << 16 steps at most, then the error is
+    that of the check that refused. The types named are those of a unit that
+    is dropped, so the walk may bind them. For the same reason a variable that
+    no parameter holds is refused after the walks (1595-1625), and a use that
+    is no instance closes no cycle (`Decls::clashes`): OCaml's expansion of it
+    has a clash, which ends its walk (984-986).
+    Of 1,992 generated units that OCaml refuses for a constraint, 1,958 have
+    its error at its place. All 34 others are refused too: 27 without a
+    `DeclError` and 7 with another one. They have several errors at once,
+    or a use that OCaml's own unification has changed before it is compared.
+
+**Evidence.** The oracle on the whole item text: 5,000 seeds of
+`generate_constrained` against today's checker, 1,976 accepted by both and
+3,014 refused by both. The others are counted by shape: 3
+where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
+in how the argument of a constrained abbreviation is spelled.
+
+OCaml, asked once, on units with their verdicts:
+
+| Units | Asked | Accepted by both | Refused by both | Accepted here only | Refused here only |
+|---|---:|---:|---:|---:|---:|
+| written constraints | 25,000 | 9,965 | 14,977 | 6 | 0 |
+| tied parameters, a ring that meets one | 416 | 31 | 385 | 0 | 0 |
+| tied parameters, two classes of the review of R5a-6 | 21,000 | 8,752 | 12,147 | 52 | 0 |
+| structured parameters, the same review | 5,000 | 940 | 4,056 | 0 | 1 |
+
+What is left of each row overflowed OCaml's stack or did not end in time: 52,
+0, 49 and 3 units. The one refused here is the mutual loop of decision 74; most of
+those accepted here are its cycles that OCaml's own links make.
+
+The tests assert steps in proportion to n at 1,000 and 10,000
+(`constraints_are_linear`): constraints on n parameters and n on one, n uses of
+a constrained type in one member and in n, uses nested n deep, a group in which
+each uses the next, n later declarations, and expansions of all these. The bounds
+are the measured steps: 26 an element for n constraints on one parameter, 60 for
+n on n parameters, 205 for n constrained abbreviations each using the next.
