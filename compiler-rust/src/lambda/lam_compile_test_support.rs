@@ -199,6 +199,7 @@ pub(crate) fn simplify_tree_for_js_backend(lam: &Lambda) -> Lambda {
         false,
         &mut no_external_inline,
         &mut no_external_arity,
+        &[],
     );
     s.arena.export(s.lam)
 }
