@@ -117,8 +117,9 @@ impl Checker {
     }
 
     /// `duplicate_type ty` (compiler/ml/ctype.ml:496, `Subst.type_expr
-    /// Subst.identity`): a copy of every node of `ty` that is not a
-    /// variable, at the generic level, around the variables themselves.
+    /// Subst.identity`), which is `correct_levels` too (675): a copy of
+    /// every node of `ty` that is not a variable, at the generic level,
+    /// around the variables themselves.
     ///
     /// ```text
     /// (* compiler/ml/subst.ml:132-143, typexp_rec *)
@@ -166,12 +167,24 @@ impl Checker {
     /// source was unopened again and `set_row_field e1 (Reither (c2,
     /// [], m2, e2))` of `moregen_row_field` wrote a reference the
     /// subject did not hold; 8.6, decision 117). The pass reads handles
-    /// (`first`), not levels. The
-    /// caller, `moregeneral`, passes a type none of whose nodes is
-    /// generic (an instance made at `GENERIC - 1`). Cost: one step a
+    /// (`first`) for what the copy made and the source's own levels for
+    /// what it shares.
+    ///
+    /// A type with generic nodes (`correct_levels` of a scrutinee's type;
+    /// `moregeneral` passes none) differs in three places. A generic
+    /// variable is shared as any other (`else ty`, subst.ml:143): the walk
+    /// writes level 0 on it, so that the copy leaves it. The generic
+    /// variable a row ends in is copied (`dup`), and so are the row's
+    /// references. A field whose row ends in a generic variable gets a
+    /// cell of its own (`row_terminator_generic`, btype.ml:524-526, read
+    /// on the shared variable).
+    ///
+    /// A variant or an object whose row ends in `M.t#row` is copied as
+    /// `M.t` ([`Checker::fixed_row_name`]); asked only of a table that has a
+    /// row type, one load a call and node otherwise. Cost: one step a
     /// node visited and one trail entry a level written, one step a node
     /// copied, one step a level restored. (R3i)
-    fn duplicate_type(&mut self, ty: Ty) -> Ty {
+    pub fn duplicate_type(&mut self, ty: Ty) -> Ty {
         let token = self.g.speculate();
         let generation = self.fresh_marks();
         let base = self.g.work.len();
@@ -192,6 +205,9 @@ impl Checker {
             // `Tvar _ | Tunivar _ -> ty` (subst.ml:135-143): shared, and an
             // unresolved reference is a variable too.
             if node.tag() == VAR || self.is_univar(next) {
+                if node.level == GENERIC {
+                    self.g.write(next, Node { level: 0, ..node });
+                }
                 continue;
             }
             if node.level != GENERIC {
@@ -217,9 +233,9 @@ impl Checker {
                     self.g.children(current, true);
                 }
                 // `dup && is_Tvar more` (subst.ml:191-207): the row
-                // variable of a static row is copied.
+                // variable of a static row and a generic one are copied.
                 let rest = self.g.nodes[more.0 as usize];
-                if static_row && rest.tag() == VAR {
+                if (static_row || rest.level == GENERIC) && rest.tag() == VAR {
                     self.marks[more.0 as usize] = generation;
                     if rest.level != GENERIC {
                         self.g.write(more, Node { level: GENERIC, ..rest });
@@ -248,8 +264,22 @@ impl Checker {
                 if node.head & EXTENDED == 0 {
                     continue;
                 }
-                match self.extras.descriptors[node.a as usize] {
-                    ExtraDescriptor::Field { .. } => self.dup_cell(Ty(index as u32), node, first as u32),
+                let descriptor = self.extras.descriptors[node.a as usize];
+                if !self.types.row_owners.is_empty()
+                    && matches!(descriptor, ExtraDescriptor::Variant(_) | ExtraDescriptor::Object)
+                    && let Some(named) = self.fixed_row_name(self.g.work[index - first])
+                {
+                    self.g.nodes[index] = named;
+                    continue;
+                }
+                match descriptor {
+                    ExtraDescriptor::Field { .. } => {
+                        let rest = self.g.lists[node.b as usize + 1];
+                        let session = self.mark_generation;
+                        if self.row_ends(rest, session, |_, node| node.tag() == VAR && node.level == GENERIC) {
+                            self.own_cell(Ty(index as u32), node, first as u32);
+                        }
+                    }
                     ExtraDescriptor::Variant(_) => self.copy_refs(Ty(index as u32), node, first as u32),
                     _ => {}
                 }
@@ -258,6 +288,43 @@ impl Checker {
             self.extras.copying = false;
         }
         copy
+    }
+
+    /// `has_fixed_row` (compiler/ml/subst.ml:152-166) for `source`, a
+    /// variant or an object: when its row ends in `M.t#row<args>` the copy is
+    /// the constructor `M.t<args>` at the generic level, with an empty memo
+    /// and the ARGUMENTS THEMSELVES (`tl` is not substituted), else `None`.
+    /// One step a field of an object, a node of a chain of variants.
+    fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
+        let node = self.g.nodes[source.0 as usize];
+        let mut end = match self.extras.descriptors[node.a as usize] {
+            ExtraDescriptor::Object => self.g.repr(self.g.lists[node.b as usize]),
+            _ => self.end_of_row(node).2,
+        };
+        // `row_of_type` (btype.ml:199-210).
+        let mut last = self.g.nodes[end.0 as usize];
+        while last.head & EXTENDED != 0
+            && matches!(self.extras.descriptors[last.a as usize], ExtraDescriptor::Field { .. })
+        {
+            #[cfg(test)]
+            super::steps::tick();
+            end = self.g.repr(self.g.lists[last.b as usize + 1]);
+            last = self.g.nodes[end.0 as usize];
+        }
+        if last.tag() != CONSTR {
+            return None;
+        }
+        let owner = self.types.row_owner(last.a);
+        if owner == NONE {
+            return None;
+        }
+        let b = self.g.lists.len() as u32;
+        self.g.lists.push(Ty(NONE));
+        for index in 0..last.arity() {
+            let argument = self.g.lists[(last.b + 1 + index) as usize];
+            self.g.lists.push(argument);
+        }
+        Some(Node { head: CONSTR | last.arity() << 8, level: GENERIC, a: owner, b })
     }
 
     /// The outer `moregen` (compiler/ml/ctype.ml:3087-3090: `Must empty
@@ -284,7 +351,7 @@ impl Checker {
     pub fn moregen(&mut self, inst_nongen: bool, pattern: Ty, subject: Ty) -> bool {
         self.empty_scopes();
         self.enter_relation();
-        self.related.keys.clear();
+        self.related.empty();
         let base = self.frames.len();
         self.push_pair(pattern, subject);
         let result = self.relate_run(Relation::Moregen { inst_nongen }, base);
@@ -333,7 +400,7 @@ impl Checker {
         }
         let token = self.g.speculate();
         self.enter_relation();
-        self.related.keys.clear();
+        self.related.empty();
         if rename {
             self.renamed.clear();
             self.renaming_trail = self.g.trail.len();
@@ -679,7 +746,7 @@ impl Checker {
 
     /// O(1): whether `node` (a descriptor) is a variant node.
     #[inline]
-    fn is_variant(&self, node: Node) -> bool {
+    pub(super) fn is_variant(&self, node: Node) -> bool {
         node.head & EXTENDED != 0 && matches!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Variant(_))
     }
 
@@ -1651,12 +1718,12 @@ impl Checker {
         out.scopes.clear();
         (out.quiet, out.held, out.dirty) = (0, NONE, false);
         self.subtype_trace.clear();
-        self.subtyped.keys.clear();
+        self.subtyped.empty();
         let base = self.subtyping.len();
         let link = self.subtype_link(out, NONE, left, right);
         self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Pair, dirty: false });
         let result = self.subtype_frames(out, base);
-        self.subtyped.keys.clear();
+        self.subtyped.empty();
         let Err(link) = result else {
             return Ok(());
         };
@@ -3434,7 +3501,7 @@ impl Checker {
             renamed: std::mem::replace(&mut self.renamed, outer.renamed),
             trail: 0,
         };
-        inner.related.keys.clear();
+        inner.related.empty();
         inner.renamed.clear();
         self.related_spare.push(inner);
         self.renaming_trail = outer.trail;

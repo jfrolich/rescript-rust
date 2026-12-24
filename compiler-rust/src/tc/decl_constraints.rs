@@ -12,9 +12,9 @@
 //! meets again. No instance is made and nothing is bound.
 
 use super::Stop;
-use super::decl::{DeclErrorKind, Decls};
-use super::expand::{ExpandMode, PLAIN_PARAMS};
-use super::graph::{ARROW, CONSTR, NONE, Node, Ty, VAR};
+use super::decl::{DeclErrorKind, Decls, shape_of_params, variable};
+use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::Checker;
 use super::walk::typetexp::Annot;
@@ -43,6 +43,8 @@ pub struct Constraints {
     bound: Vec<Ty>,
     /// The variables that stand for a binder's (`instance_poly`); not read.
     univars: Vec<Ty>,
+    /// The declaration under way has a universal variable outside its binder.
+    escaped: bool,
 }
 
 impl Constraints {
@@ -50,8 +52,8 @@ impl Constraints {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?}",
-            self.uses, self.work, self.pairs, self.bound, self.univars
+            "{:?} {:?} {:?} {:?} {:?} {}",
+            self.uses, self.work, self.pairs, self.bound, self.univars, self.escaped
         )
     }
 
@@ -64,22 +66,84 @@ impl Constraints {
             pairs,
             bound,
             univars,
+            escaped,
         } = self;
         uses.clear();
         work.clear();
         pairs.clear();
         bound.clear();
         univars.clear();
+        *escaped = false;
     }
 }
 
 impl Decls {
+    /// The uses of the group's abbreviations inside the parameters of the
+    /// group, each unified with an instance of its declaration, and what a
+    /// parameter is then written back. OCaml's checks expand such a use, which
+    /// binds its variables (`subst`, compiler/ml/ctype.ml:1129-1130) and those
+    /// of the declaration with them: after `type rec t0<'p> = int constraint
+    /// 'p = t1<'x> and t1<'p> = int constraint 'p = int` the parameter of `t0`
+    /// is `t1<int>`. Step 18 comes first: a member that is such a use is no
+    /// instance before. A use that clashes stays as it is, and one of a type in
+    /// its own parameters too.
+    ///
+    /// Two loads for a unit without a constrained declaration. Else 1 step a
+    /// node of the parameters, and [`Annot::unify_params`] a use.
+    pub(super) fn settle_parameters(&mut self, annot: &mut Annot<'_>) {
+        if annot.st.declared.nodes.is_empty() {
+            return;
+        }
+        let group = self.group..self.group + self.group_len;
+        let level = std::mem::replace(&mut annot.c.g.level, GENERIC);
+        for type_index in group.clone() {
+            if annot.c.types.info(type_index).reserved & PLAIN_PARAMS != 0 {
+                continue;
+            }
+            let row = self.rows[type_index as usize];
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            let met = self.marks(1);
+            let mut settled = false;
+            self.constraints.work.clear();
+            self.constraints.work.extend(self.params[params.clone()].iter().rev());
+            while let Some(ty) = self.constraints.work.pop() {
+                #[cfg(test)]
+                super::steps::tick();
+                let ty = annot.c.g.repr(ty);
+                if std::mem::replace(self.mark(annot.c, ty), met) == met {
+                    continue;
+                }
+                let node = annot.c.g.nodes[ty.0 as usize];
+                if node.tag() == CONSTR && node.a != type_index && group.contains(&node.a) {
+                    let info = annot.c.types.info(node.a);
+                    if info.reserved & PLAIN_PARAMS == 0 && info.flags & (ABBREV | PRIVATE) != 0 {
+                        settled |= annot.settle(node);
+                    }
+                }
+                let mut at = 0;
+                while let Some(child) = annot.c.child(node, at) {
+                    self.constraints.work.push(child);
+                    at += 1;
+                }
+            }
+            if settled && let (_, Some(bits)) = shape_of_params(annot.c, &self.params[params]) {
+                annot.c.types.set_constrained(type_index, bits);
+            }
+        }
+        annot.c.g.level = level;
+    }
+
     /// `check_constraints` of each declaration of the group in order
     /// (compiler/ml/typedecl.ml:833-893, called at 1654): its members, then
     /// its manifest. `Stop::Error` with [`DeclErrorKind::ConstraintFailed`]:
     /// the first use OCaml finds, and a new instance of its declaration.
     ///
-    /// Cost: one load for a unit without a constrained declaration. Else 1
+    /// A universal variable can be outside its binder, through an alias of a
+    /// use that drops it (`{m: 'u. (t<'u> as 'x), n: 'x}` with `type t<'p> =
+    /// int`). A use of any type can fail then ([`escapes`]).
+    ///
+    /// Cost: two loads for a unit without a constrained declaration and
+    /// without a polymorphic field. Else 1
     /// step a node of each declaration's types, and [`Decls::matches_params`]
     /// a use of a constrained constructor.
     pub(super) fn check_constraints(
@@ -87,7 +151,7 @@ impl Decls {
         annot: &mut Annot<'_>,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
-        if annot.st.params.is_empty() {
+        if annot.st.declared.nodes.is_empty() && annot.c.extras.descriptors.is_empty() {
             return Ok(());
         }
         // `backtrack` of each `matches` (compiler/ml/ctype.ml:3174): an
@@ -99,7 +163,8 @@ impl Decls {
         match failed {
             Some(ConstrainedUse { ty, loc }) => {
                 let kind = DeclErrorKind::ConstraintFailed;
-                let declared = declared_instance(annot, ty);
+                let type_index = annot.c.g.nodes[ty.0 as usize].a;
+                let declared = declared_instance(annot, type_index);
                 Err(self.refuse(kind, loc, ty, declared))
             }
             None => Ok(()),
@@ -114,14 +179,21 @@ impl Decls {
         group: &[TypeDeclaration],
     ) -> Option<ConstrainedUse> {
         for (at, declaration) in group.iter().enumerate() {
+            self.constraints.escaped = false;
             self.uses_of_constrained(annot, self.group + at as u32, declaration);
+            if self.constraints.escaped {
+                // Every use now, of a plain type too.
+                self.uses_of_constrained(annot, self.group + at as u32, declaration);
+            }
             // The last first: what a use below another expands to is then
             // known when the other is matched. The first that fails is
             // OCaml's.
             let mut failed = None;
             for at in (0..self.constraints.uses.len()).rev() {
                 let used = self.constraints.uses[at];
-                if !self.matches_params(annot, used.ty) {
+                if self.constraints.escaped && escapes(annot, used.ty)
+                    || !self.matches_params(annot, used.ty)
+                {
                     failed = Some(used);
                 }
             }
@@ -195,9 +267,18 @@ impl Decls {
                 self.constraints.work.push(body);
                 continue;
             }
-            if node.tag() == CONSTR && annot.c.types.info(node.a).reserved & PLAIN_PARAMS == 0 {
+            if node.tag() == CONSTR
+                && (annot.c.types.info(node.a).reserved & PLAIN_PARAMS == 0
+                    || self.constraints.escaped)
+                && !self.is_left_over(annot.c, node)
+            {
                 self.constraints.uses.push(ConstrainedUse { ty, loc });
             }
+            self.constraints.escaped |= node.head & EXTENDED != 0
+                && matches!(
+                    annot.c.extras.descriptors[node.a as usize],
+                    ExtraDescriptor::Univar(_)
+                );
             let first = self.constraints.work.len();
             let mut at = 0;
             while let Some(child) = annot.c.child(node, at) {
@@ -206,6 +287,27 @@ impl Decls {
             }
             self.constraints.work[first..].reverse();
         }
+    }
+
+    /// Whether a use of an earlier type that names itself in a constraint has
+    /// a variable where the parameter is a type: no such use is written, since the
+    /// annotation binds the variable. It is what the constraint left
+    /// (`Decls::push_arguments`), where OCaml has a type that holds itself and
+    /// so is an instance. O(1) for a plain type, else 1 step an argument.
+    fn is_left_over(&self, c: &mut Checker, node: Node) -> bool {
+        if c.types.info(node.a).reserved & PLAIN_PARAMS != 0
+            || node.a >= self.group
+            || !self.names_itself(node.a)
+        {
+            return false;
+        }
+        (0..node.arity()).any(|at| {
+            #[cfg(test)]
+            super::steps::tick();
+            let argument = c.g.lists[(node.b + 1 + at) as usize];
+            let argument = c.g.repr(argument);
+            c.g.nodes[argument.0 as usize].tag() == VAR && c.types.constrained(node.a, at)
+        })
     }
 
     /// `Ctype.matches env ty ty'` (compiler/ml/ctype.ml:3163-3175) for a use
@@ -219,14 +321,17 @@ impl Decls {
     /// argument's; and `Checker::equal` for a node of them that is met again.
     fn matches_params(&mut self, annot: &mut Annot<'_>, ty: Ty) -> bool {
         let node = annot.c.g.nodes[ty.0 as usize];
-        let first = annot.st.params_of[node.a as usize];
+        if annot.c.types.info(node.a).reserved & PLAIN_PARAMS != 0 {
+            return true;
+        }
+        let first = annot.st.declared.of[node.a as usize];
         self.constraints.bound.clear();
         self.constraints.pairs.clear();
         for at in (0..node.arity()).rev() {
             #[cfg(test)]
             super::steps::tick();
             let argument = annot.c.g.lists[(node.b + 1 + at) as usize];
-            let param = annot.st.params[(first + at) as usize];
+            let param = annot.st.declared.nodes[(first + at) as usize];
             self.constraints.pairs.push([argument, param]);
         }
         // The marks are consecutive: the node of `bound[i]` has `base + i`.
@@ -274,6 +379,20 @@ impl Decls {
     }
 }
 
+/// Whether a use has no instance of its declaration because a universal
+/// variable stands in an argument outside its binder: no variable can be bound
+/// to it (`occur_univar`, compiler/ml/ctype.ml:1570-1615). OCaml's own test,
+/// the unification. Its cost, twice the parameters, and what it undoes.
+#[cold]
+fn escapes(annot: &mut Annot<'_>, ty: Ty) -> bool {
+    let token = annot.c.g.speculate();
+    let type_index = annot.c.g.nodes[ty.0 as usize].a;
+    let declared = declared_instance(annot, type_index);
+    let escapes = annot.c.unify(ty, declared).is_err();
+    annot.c.restore(token);
+    escapes
+}
+
 /// Both types with their heads expanded, or `None` when an expansion has a
 /// clash: a use inside one is no instance of its declaration. The cost of
 /// the expansions.
@@ -287,7 +406,7 @@ fn expanded(c: &mut Checker, argument: Ty, param: Ty) -> Option<[Ty; 2]> {
 /// tuples of one length, or arrows of one length whose labels match. 1 step
 /// a parameter of an arrow. The nodes of a constraint are those an annotation
 /// makes, which are no others yet: a row or a package declines.
-fn same_head(c: &Checker, left: Node, right: Node) -> bool {
+pub(super) fn same_head(c: &Checker, left: Node, right: Node) -> bool {
     let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
     if kind(left) != kind(right) {
         return false;
@@ -307,10 +426,19 @@ fn same_head(c: &Checker, left: Node, right: Node) -> bool {
 /// A new constructor node over an instance of its declared parameters:
 /// `newconstr path args'` after `enforce_constraints` (811-815). The cost of
 /// the instance.
-fn declared_instance(annot: &mut Annot<'_>, ty: Ty) -> Ty {
-    let type_index = annot.c.g.nodes[ty.0 as usize].a;
+pub(super) fn declared_instance(annot: &mut Annot<'_>, type_index: u32) -> Ty {
     let mark = annot.st.values.len();
-    let arity = annot.instance_params(type_index);
+    let info = annot.c.types.info(type_index);
+    if info.reserved & PLAIN_PARAMS == 0 {
+        annot.instance_params(type_index);
+    } else {
+        for _ in 0..info.arity {
+            #[cfg(test)]
+            super::steps::tick();
+            let param = variable(&mut annot.c.g);
+            annot.st.values.push(param);
+        }
+    }
     let b = annot.c.g.lists.len() as u32;
     annot.c.g.lists.push(Ty(NONE));
     let params = &annot.st.values[mark..];
@@ -318,7 +446,7 @@ fn declared_instance(annot: &mut Annot<'_>, ty: Ty) -> Ty {
     annot.st.values.truncate(mark);
     let level = annot.c.g.level;
     annot.c.g.push(Node {
-        head: CONSTR | arity << 8,
+        head: CONSTR | u32::from(info.arity) << 8,
         level,
         a: type_index,
         b,

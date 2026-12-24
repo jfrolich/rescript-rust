@@ -5,9 +5,10 @@
 
 use super::decl::DeclErrorKind;
 use super::decl_oracle::*;
-use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty, VAR};
+use super::expand::{ExpandMode, PLAIN_PARAMS, PROJECTS};
+use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::r5a3_tests::linear;
+use super::r5a3_tests::{linear, run};
 use super::{Stop, decl::PREDEFINED};
 use crate::parse_arena::LocIdx;
 
@@ -247,13 +248,202 @@ const PROGRAMS: &[(&str, Answer)] = &[
     ),
 ];
 
+/// A constraint over a use of a constrained abbreviation: of the type itself,
+/// which leaves an argument no expansion reads, and of another of the group,
+/// whose own constraint then holds for the variables of this one
+/// (`Decls::settle_parameters`).
+const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
+    // Expansions while a group is open.
+    (
+        "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = (un<'a, int> as 'a)",
+        Accepts,
+    ),
+    (
+        "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = (un<'a, t0<'a>> as 'a)",
+        Accepts,
+    ),
+    (
+        "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = array<(un<'a, 'a> as 'a)>",
+        Accepts,
+    ),
+    (
+        "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = m<'a, int>",
+        Accepts,
+    ),
+    (
+        "type p1<'a, 'b> = 'a\ntype un<'a, 'b> = p1<'a, (int as 'a)>\ntype m<'a, 'b> = int constraint 'a = 'b\ntype rec t0<'a> = m<'a, 'a>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>\ntype u<'q> = {a: t<array<'q>, 'q>}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u<'q> = {a: t<array<'q>, 'q>}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u<'q> = {a: t<'q, 'q>}",
+        Refuses,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u<'q, 'r> = {a: t<'q, 'r>}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = {a: t<int>}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = array<t<int>>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = {a: t<t<int>>}",
+        Accepts,
+    ),
+    (
+        "type p<'a, 'b> = ('a as 'b)\ntype u = p<array<p<int, int>>, array<p<int, int>>>",
+        Accepts,
+    ),
+    (
+        "type p<'a, 'b> = ('a as 'b)\ntype u = p<array<int>, array<int>>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0, 'q> = int constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int and r = {x: t0<int, string>}",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'q> = {a: 'q} constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0, 'q> = array<'q> constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int and r = {x: t0<int, int>}",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0, 'q> = array<'p0> constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int",
+        Refuses,
+    ),
+    (
+        "type t1<'p0> = int constraint 'p0 = int\ntype rec t0<'p0> = C1_0(int, 'p0) constraint 'p0 = t1<'x1>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u<'q> = {a: t<int>, b: 'q}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype rec u = {a: t<int>, b: v} and v = array<t<int>>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0> = int constraint 'p0 = int and t1<'p0> = C1_0(int, 'p0) constraint 'p0 = t0<'x1>",
+        Refuses,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = t<int>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = t<t<t<int>>>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype rec u = t<t<int>> and v = {a: t<u>}",
+        Accepts,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<array<'x>>\ntype u = t<int>",
+        Refuses,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = t<'x>\ntype u = t<string>",
+        Refuses,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u = t<array<string>, string>",
+        Accepts,
+    ),
+    (
+        "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, 'b>\ntype u = t<array<int>, string>",
+        Refuses,
+    ),
+    (
+        "type rec t<'a> = {x: int} constraint 'a = t<'x>\ntype u = t<t<int>>",
+        Refuses,
+    ),
+    (
+        "type rec t<'a> = int constraint 'a = s<'x> and s<'a> = int constraint 'a = t<'x>\ntype u = t<int>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = int constraint 'p0 = t1<'x0>\nand t1<'p0> = int constraint 'p0 = int\ntype u = t0<int>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0> = 'p0 constraint 'p0 = int constraint 'p0 = t0<'x0>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0, 'q> = int constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<int, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0, 'q> = array<'q> constraint 'p0 = t1<'q> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<int, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = {a: int} constraint 'p0 = t1<'x> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<int>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0> = {a: int} constraint 'p0 = t1<'x> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> constraint 'p0 = array<t1<'x>> and t1<'p0> = int constraint 'p0 = array<'y>\ntype u = t0<string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = int constraint 'p0 = t1<'x> and t1<'p0> = int constraint 'p0 = array<'y>\ntype u = t0<int>",
+        Refuses,
+    ),
+    (
+        "type rec t1<'p0> = int constraint 'p0 = int and t0<'p0> = int constraint 'p0 = t1<'x>\ntype u = t0<int>",
+        Accepts,
+    ),
+    (
+        "type rec t0<'p0, 'q> = array<'q> constraint 'p0 = t1<'q> and t1<'p0> = {a: int} constraint 'p0 = int\ntype u = t0<t1<int>, string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = int constraint 'p0 = t1<array<'x>> and t1<'p0> = int constraint 'p0 = array<int>\ntype u = t0<string>",
+        Refuses,
+    ),
+    (
+        "type rec t0<'p0> = int constraint 'p0 = t1<string> and t1<'p0> = int constraint 'p0 = int\ntype u = t0<string>",
+        Refuses,
+    ),
+];
+
+#[test]
+fn uses_in_constraints_have_ocamls_answers() {
+    for &(text, answer) in USES_IN_CONSTRAINTS {
+        let new = NewSide::new().judge(text);
+        let accepted = matches!(answer, Accepts);
+        assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
+    }
+}
+
 #[test]
 fn constraints_and_uses_have_ocamls_answers() {
     answers(PROGRAMS);
 }
 
 /// OCaml refuses each at `t2<int..>`; today's checker accepts all of them
-/// (docs/CHECKER_DEPARTURES.md, "A constraint that is an abbreviation").
+/// (docs/CHECKER_DEPARTURES.md, G-3).
 /// When it is fixed, this list goes to [`PROGRAMS`] and `Tally::excluded`
 /// goes away.
 const OLD_ACCEPTS: &[(&str, &str, &str, &str)] = &[
@@ -278,6 +468,81 @@ fn todays_checker_accepts_a_constraint_that_is_an_abbreviation() {
         fails(&mut side, text, at, left, right);
         assert!(matches!(old_judge(text), Verdict::Accepted(_)), "{text}");
     }
+}
+
+/// OCaml refuses each at the use of `t1`; today's checker accepts all of them
+/// (docs/CHECKER_DEPARTURES.md, G-3). When it is fixed this list goes to
+/// [`PROGRAMS`].
+#[test]
+fn todays_checker_accepts_a_violated_constraint_on_a_dropped_parameter() {
+    for (text, at) in [
+        (
+            "type rec t0 = {x: t1<string>} and t1<'p0> = int constraint 'p0 = int",
+            "t1<string>",
+        ),
+        (
+            "type rec t0 = C(t1<string>) and t1<'p0> = int constraint 'p0 = int",
+            "t1<string>",
+        ),
+        (
+            "type rec t0 = array<t1<string>> and t1<'p0> = int constraint 'p0 = int",
+            "array<t1<string>>",
+        ),
+        (
+            "type rec t1<'p0> = int constraint 'p0 = int and t0 = {x: t1<string>}",
+            "t1<string>",
+        ),
+    ] {
+        let mut side = NewSide::new();
+        fails(&mut side, text, at, "t1<string>", "t1<int>");
+        assert!(matches!(old_judge(text), Verdict::Accepted(_)), "{text}");
+    }
+}
+
+/// "The type abbreviation t2 is cyclic", at its declaration
+/// (docs/CHECKER_DEPARTURES.md, G-5). The first is OCaml's answer. On the
+/// second OCaml overflows its stack, and the text is chosen: that of the
+/// first. Today's checker overflows its stack on both and is not asked.
+#[test]
+fn a_constraint_that_leads_back_is_cyclic() {
+    for argument in ["t2", "int"] {
+        let text = format!("type rec t1<'p0> = 'p0 constraint 'p0 = t2 and t2 = t1<{argument}>");
+        let mut side = NewSide::new();
+        let (result, arena) = side.check_with_arena(&text);
+        assert_eq!(result, Err(Stop::Error), "{text}");
+        let error = side.decls.error.expect(&text);
+        assert_eq!(error.kind, DeclErrorKind::RecursiveAbbrev, "{text}");
+        let loc = LocIdx(error.loc);
+        let range = arena.loc_start(loc).cnum as usize..arena.loc_end(loc).cnum as usize;
+        assert_eq!(text[range], format!("and t2 = t1<{argument}>"));
+        assert_eq!(print(&mut side, error.left, &mut Vec::new()), "t2");
+    }
+}
+
+/// Generated groups with written constraints (`generate_constrained`):
+/// today's checker gives the same signature or refuses too, but for the
+/// classes the tally counts. OCaml has judged all of these seeds.
+#[test]
+fn generated_constraints_agree_with_todays_checker() {
+    let tally = run(0..5000, &generate_constrained, Refusals::OfAnySlice);
+    println!("constraints: {tally:?}");
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 1969,
+            refused: 2857,
+            refused_later: 0,
+            excluded: 10,
+            tied: 3,
+            shared: 6,
+            spelled: 8,
+            unasked: 147,
+            not_built: 0,
+            declined: 0,
+            mutual: 49,
+            mutual_accepted: 18
+        }
+    );
 }
 
 /// The new checker refuses `text` with `Constraint_failed` at `at` and with
@@ -310,7 +575,7 @@ fn constraints_are_linear() {
             format!("type t<{params}> = {{x: int}} {written}")
         },
         true,
-        60,
+        80,
     );
     linear(
         "n constraints on one parameter",
@@ -403,4 +668,271 @@ fn constraints_are_linear() {
         true,
         150,
     );
+    const E: &str = "type e<'a> = 'b constraint 'a = array<'b>";
+    linear(
+        "expansions of n uses",
+        |n| {
+            let fields = join(n, &|at| format!("f{at}: (e<array<int>> as 'x{at}, int as 'x{at})"), ", ");
+            format!("{E}\ntype r = {{{fields}}}")
+        },
+        true,
+        200,
+    );
+    linear(
+        "expansions nested n deep",
+        |n| {
+            let nested = format!("{}int{}", "e<array<".repeat(n), ">>".repeat(n));
+            format!("{E}\ntype r = {{f: ({nested} as 'x, int as 'x)}}")
+        },
+        true,
+        200,
+    );
+    linear(
+        "expansions nested n deep, in a group",
+        |n| {
+            let nested = format!("{}int{}", "e<array<".repeat(n), ">>".repeat(n));
+            format!("{E}\ntype rec r = {{f: ({nested} as 'x, s as 'x)}} and s = int")
+        },
+        true,
+        200,
+    );
+    linear(
+        "n abbreviations each using the next",
+        |n| {
+            let each = |at: usize| match at + 1 == n {
+                true => format!("t{at}<'a> = 'b constraint 'a = array<'b>"),
+                false => format!("t{at}<'a> = t{}<'a> constraint 'a = array<'b>", at + 1),
+            };
+            format!("type rec {}", join(n, &each, " and "))
+        },
+        true,
+        400,
+    );
+    linear(
+        "n variables below a parameter",
+        |n| {
+            let variables = join(n, &|at| format!("'q{at}"), ", ");
+            format!("type t<'a> = {{x: ({variables})}} constraint 'a = ({variables})\ntype u = t<({})>", vec!["int"; n].join(", "))
+        },
+        true,
+        200,
+    );
+    linear(
+        "a parameter n deep",
+        |n| {
+            let nested = format!("{}'b{}", "array<".repeat(n), ">".repeat(n));
+            format!("type t<'a> = 'b constraint 'a = {nested}\ntype u = t<{}>", nested.replace("'b", "int"))
+        },
+        true,
+        200,
+    );
 }
+
+/// `type e<'a> = 'b constraint 'a = array<'b>` and others, from source, and
+/// a node of the last declaration's type over the arguments `make` gives.
+fn applied(
+    text: &str,
+    make: impl FnOnce(&mut NewSide) -> Vec<Ty>,
+) -> (NewSide, u32, Ty) {
+    let mut side = NewSide::new();
+    side.check(text).unwrap();
+    let arguments = make(&mut side);
+    let type_index = side.decls.group;
+    let ty = constructor(&mut side, type_index, &arguments);
+    (side, type_index, ty)
+}
+
+fn constructor(side: &mut NewSide, type_index: u32, arguments: &[Ty]) -> Ty {
+    let b = side.c.g.lists.len() as u32;
+    side.c.g.lists.push(Ty(NONE));
+    side.c.g.lists.extend_from_slice(arguments);
+    let level = side.c.g.level;
+    side.c.g.push(Node {
+        head: CONSTR | (arguments.len() as u32) << 8,
+        level,
+        a: type_index,
+        b,
+    })
+}
+
+fn predefined(side: &mut NewSide, name: &str, arguments: &[Ty]) -> Ty {
+    let at = PREDEFINED.iter().position(|row| row.name == name).unwrap();
+    constructor(side, at as u32, arguments)
+}
+
+fn array_of(side: &mut NewSide, name: &str) -> Ty {
+    let element = predefined(side, name, &[]);
+    predefined(side, "array", &[element])
+}
+
+const ELEMENT: &str = "type e<'a> = 'b constraint 'a = array<'b>";
+
+/// `expand.rs`: the expansion of a use is the part of its argument, that
+/// node; two uses share nothing.
+#[test]
+fn an_expansion_takes_the_part_of_the_argument() {
+    let (mut side, type_index, int) = applied(ELEMENT, |side| vec![array_of(side, "int")]);
+    assert_eq!(side.c.types.info(type_index).reserved & (PLAIN_PARAMS | PROJECTS), PROJECTS);
+    let string = array_of(&mut side, "string");
+    let string = constructor(&mut side, type_index, &[string]);
+    for (use_, name) in [(int, "int"), (string, "string")] {
+        let argument = side.c.child(side.c.g.nodes[use_.0 as usize], 0).unwrap();
+        let element = side.c.child(side.c.g.nodes[argument.0 as usize], 0).unwrap();
+        let head = side.c.expand_head(use_, ExpandMode::Unif).unwrap();
+        assert_eq!(side.c.g.repr(head), element, "{name}");
+        assert_eq!(print(&mut side, head, &mut Vec::new()), name);
+    }
+}
+
+/// An argument that no annotation made fit is unified as OCaml does it: a
+/// variable is bound to an instance of the parameter, another type clashes.
+#[test]
+fn an_expansion_of_no_instance_unifies() {
+    let mut variable = Ty(NONE);
+    let (mut side, type_index, use_) = applied(ELEMENT, |side| {
+        variable = super::decl::variable(&mut side.c.g);
+        vec![variable]
+    });
+    side.c.expand_head(use_, ExpandMode::Unif).unwrap();
+    assert_eq!(print(&mut side, use_, &mut Vec::new()), "e<array<'a>>");
+    let int = predefined(&mut side, "int", &[]);
+    let clash = constructor(&mut side, type_index, &[int]);
+    assert_eq!(side.c.expand_head(clash, ExpandMode::Safe), Ok(clash));
+    assert!(side.c.expand_head(clash, ExpandMode::Unif).is_err());
+}
+
+/// `relate.rs`: `equal`, `moregeneral` and `matches` read a use through its
+/// expansion.
+#[test]
+fn relations_read_a_constrained_use() {
+    let (mut side, _, use_) = applied(ELEMENT, |side| vec![array_of(side, "int")]);
+    let int = predefined(&mut side, "int", &[]);
+    let string = predefined(&mut side, "string", &[]);
+    assert!(side.c.equal(false, &[use_], &[int]));
+    assert!(!side.c.equal(false, &[use_], &[string]));
+    assert!(side.c.matches(use_, int));
+    assert!(!side.c.matches(use_, string));
+    assert!(side.c.moregeneral(false, int, use_));
+    assert!(!side.c.moregeneral(false, string, use_));
+}
+
+/// `rows.rs`: the parameter that is a type makes the occurrence walk of an
+/// equation strict below it (compiler/ml/ctype.ml:1517-1523), the one that is
+/// a variable does not.
+#[test]
+fn a_constrained_parameter_is_entered_strictly() {
+    let text = "type own\ntype k<'a, 'b> constraint 'a = (int, 'c)";
+    let (mut side, k, _) = applied(text, |side| {
+        let int = predefined(side, "int", &[]);
+        vec![int, int]
+    });
+    assert!(side.c.types.constrained(k, 0));
+    assert!(!side.c.types.constrained(k, 1));
+    let own = k - 1;
+    let pair = |side: &mut NewSide| {
+        let (int, own) = (predefined(side, "int", &[]), constructor(side, own, &[]));
+        let b = side.c.g.lists.len() as u32;
+        side.c.g.lists.extend([int, own]);
+        let level = side.c.g.level;
+        side.c.g.push(Node { head: TUPLE | 2 << 8, level, a: 0, b })
+    };
+    let int = predefined(&mut side, "int", &[]);
+    for (at, free) in [(0, false), (1, true)] {
+        let pair = pair(&mut side);
+        let mut arguments = [int, int];
+        arguments[at] = pair;
+        let use_ = constructor(&mut side, k, &arguments);
+        assert_eq!(side.c.non_recursive_abbrev(own, use_), Ok(free), "{at}");
+    }
+}
+
+/// `template.rs`: the instance of a declaration whose parameter has a
+/// structure shares the parts of it with the body.
+#[test]
+fn an_instance_shares_the_parts_of_a_parameter() {
+    let text = "type r<'a> = {x: 'b, y: 'a} constraint 'a = array<'b>";
+    let mut side = NewSide::new();
+    side.check(text).unwrap();
+    let row = side.decls.row_of(side.decls.group);
+    let members = side.decls.members[row.members as usize..][..2].to_vec();
+    let mut copies = Vec::new();
+    let mut elements = Vec::new();
+    for _ in 0..2 {
+        let ty = side.decls.types[members[0].types().start];
+        let (x, result) = side.c.instance_label(false, ty, members[0].result, &mut copies);
+        let result = side.c.g.repr(result);
+        let node = side.c.g.nodes[result.0 as usize];
+        let param = side.c.child(node, 0).unwrap();
+        let param = side.c.g.repr(param);
+        let param = side.c.g.nodes[param.0 as usize];
+        let element = side.c.child(param, 0).unwrap();
+        assert_eq!(side.c.g.repr(element), side.c.g.repr(x));
+        elements.push(side.c.g.repr(x));
+    }
+    assert_ne!(elements[0], elements[1]);
+}
+
+/// The occurrence test (`expand.rs`, `unify.rs`) goes through the expansion:
+/// a variable below an argument the abbreviation drops does not occur.
+#[test]
+fn a_dropped_argument_holds_nothing() {
+    for (body, occurs) in [("int", false), ("array<'b>", true)] {
+        let text = format!("type d<'a> = {body} constraint 'a = array<'b>");
+        let mut variable = Ty(NONE);
+        let (mut side, _, use_) = applied(&text, |side| {
+            variable = super::decl::variable(&mut side.c.g);
+            vec![predefined(side, "array", &[variable])]
+        });
+        assert_eq!(side.c.unify(variable, use_).is_err(), occurs, "{body}");
+    }
+}
+
+/// The variance and injectivity of a parameter that is a type.
+#[test]
+fn the_properties_of_a_constrained_parameter() {
+    let text = "type rec a<'a> = {x: 'b} constraint 'a = array<'b> and b<'a> = int constraint 'a = array<'b> and c<'a, 'b> = array<'b> constraint 'a = int";
+    let mut side = NewSide::new();
+    side.check(text).unwrap();
+    let group = side.decls.group;
+    let types = &side.c.types;
+    for (at, plain) in [(0, false), (1, false), (2, false)] {
+        assert_eq!(types.info(group + at).reserved & PLAIN_PARAMS != 0, plain);
+    }
+    let constrained = |at| [types.constrained(group + at, 0), types.constrained(group + at, 1)];
+    assert_eq!(constrained(2), [true, false]);
+    assert!(types.injective(group, 0));
+    assert!(types.may_occur(group, 0));
+    assert!(types.injective(group + 2, 1));
+}
+
+/// OCaml refuses these ("contains a cycle", "is cyclic", the last with the
+/// text at it) and the new checker
+/// accepts them: the expansion of each is finite, and what OCaml meets is the
+/// type its own unification left (docs/CHECKER_DEPARTURES.md, "Accepted
+/// here"). Each has a use that shows its expansion.
+#[test]
+fn finite_expansions_ocaml_calls_a_cycle() {
+    const BEFORE: &str = "type g<'a> = int\ntype i<'a> = 'a\ntype m<'a, 'b> = g<('a as 'b)>\ntype un<'a, 'b> = ('a as 'b)\n";
+    for (group, use_, same) in [
+        ("type rec t<'a> = (m<t<'a>, g<'a>> as 'a)", "t<int>", "int"),
+        ("type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>", "t<int>", "int"),
+        ("type rec t = un<int, t>", "t", "int"),
+        ("type rec t<'a> = un<array<'a>, t<'a>>", "t<int>", "array<int>"),
+        ("type rec t = un<int, u> and u = un<int, t>", "u", "int"),
+        // "Type t<(t<'a, int> as 'a), string> should be an instance of
+        // t<t<'b, int>, 'c>": the argument is `array<int>`, which is what
+        // `t<'b, int>` is.
+        (
+            "type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>",
+            "t<array<int>, string>",
+            "array<string>",
+        ),
+    ] {
+        for (same, accepted) in [(same, true), ("string", false)] {
+            let text = format!("{BEFORE}{group}\ntype shown = ({use_} as 'x, {same} as 'x)");
+            let answer = NewSide::new().judge(&text);
+            assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
+        }
+    }
+}
+

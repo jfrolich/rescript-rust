@@ -12,9 +12,10 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, MEMBER_MUTABLE, MemberRow, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
+    RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::TypeTable;
+use super::expand::{IMMEDIATE_TYPE, PLAIN_PARAMS, TypeTable};
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::names::ModuleShape;
@@ -127,7 +128,19 @@ pub(crate) struct Decl {
     pub body: Body,
     /// How it is introduced.
     pub starts: Starts,
+    /// The variances written on its parameters.
+    pub signs: [Sign; 2],
 }
+
+/// `+`, `-` or nothing before a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sign {
+    None,
+    Plus,
+    Minus,
+}
+
+pub(crate) const PLAIN: [Sign; 2] = [Sign::None; 2];
 
 /// The word before a declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +228,7 @@ pub(crate) fn generate(seed: u64) -> Group {
                 arity,
                 body,
                 starts: Starts::And,
+                signs: PLAIN,
             }
         })
         .collect();
@@ -341,6 +355,7 @@ fn generate_unit(mut rng: Rng, body: &DrawBody<'_>) -> Group {
             arity: arities[index],
             body: body(&mut rng, &arities, &targets, arities[index]),
             starts: starts[index],
+            signs: PLAIN,
         });
     }
     Group(decls)
@@ -531,6 +546,7 @@ fn mutual(
             arity,
             body,
             starts,
+            signs: PLAIN,
         });
     }
     bind_variables(&mut Rng(seed), &mut group);
@@ -643,6 +659,7 @@ pub(crate) fn generate_fault(seed: u64) -> Group {
         arity,
         body: Body::Abbreviation(fault),
         starts,
+        signs: PLAIN,
     });
     group
 }
@@ -821,6 +838,11 @@ pub(crate) fn source(group: &Group) -> String {
                 if param != 0 {
                     out.push_str(", ");
                 }
+                out.push_str(match decl.signs[usize::from(param)] {
+                    Sign::None => "",
+                    Sign::Plus => "+",
+                    Sign::Minus => "-",
+                });
                 let _ = write!(out, "'p{param}");
             }
             out.push('>');
@@ -923,7 +945,7 @@ fn old_options() -> CompilerOptions {
 }
 
 /// The canonical signature today's checker gives a text, or its error.
-fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
+pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
     let options = old_options();
     match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(error) => Err(error.to_string()),
@@ -1151,6 +1173,7 @@ pub(crate) fn generate_constrained(seed: u64) -> Group {
                 arity: arities[index],
                 body,
                 starts: starts[index],
+                signs: [Sign::None; 2],
             }
         })
         .collect();
@@ -1337,6 +1360,7 @@ pub(crate) fn generate_expansion(seed: u64) -> Group {
             arity: 2,
             body: Body::Abbreviation(T::Tuple(pair.to_vec())),
             starts: Starts::And,
+            signs: PLAIN,
         });
         return group;
     }
@@ -1412,6 +1436,7 @@ pub(crate) fn generate_head_cycle(seed: u64) -> Group {
                     arity,
                     body: Body::Abbreviation(T::Ref((index + 1) % count, args)),
                     starts: Starts::And,
+                    signs: PLAIN,
                 }
             })
             .collect(),
@@ -1433,6 +1458,7 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
                 _ => T::Ref(index - 1, vec![T::Var(0)]),
             }),
             starts: Starts::Type,
+            signs: PLAIN,
         })
         .collect();
     let own = T::Ref(links, (0..arity).map(T::Var).collect());
@@ -1449,6 +1475,7 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
         arity,
         body: Body::Abbreviation(body),
         starts: Starts::Rec,
+        signs: PLAIN,
     });
     Group(decls)
 }
@@ -1457,7 +1484,8 @@ pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
 /// each a group of its own: `t0` drops its argument, `t1` is its second, `t2`
 /// swaps, `t3` repeats, `t4` drops through two others, `t5` is a record that
 /// does not use its parameter, `t6` is its argument, and `t7` drops both by
-/// giving one to `t1` and one to `t0`.
+/// giving one to `t1` and one to `t0`. `t8` drops both and has one variable
+/// for its two parameters.
 fn finished() -> Vec<Decl> {
     let var = T::Var;
     let bodies = [
@@ -1475,11 +1503,16 @@ fn finished() -> Vec<Decl> {
             2,
             Body::Abbreviation(T::Ref(1, vec![var(1), T::Ref(0, vec![var(0)])])),
         ),
+        (
+            2,
+            Body::Abbreviation(T::Ref(0, vec![T::AsParam(Box::new(var(0)), 1)])),
+        ),
     ];
     let decls = bodies.into_iter().map(|(arity, body)| Decl {
         arity,
         body,
         starts: Starts::Type,
+        signs: PLAIN,
     });
     decls.collect()
 }
@@ -1496,7 +1529,9 @@ fn finished() -> Vec<Decl> {
 /// and one unit in six has declarations of any arity. One in four has a
 /// second use of any declaration of the group beside its link, one in
 /// a unit of more than 4: OCaml and today's checker visit every way through the group, and
-/// with 10 of them OCaml can need more than 10 seconds.
+/// with 10 of them OCaml can need more than 10 seconds. One unit in ten has
+/// uses of `t8`: with a link in it, which declines, or with nothing of the
+/// group, which changes nothing.
 ///
 /// With `wrapped`, one parameter in five is passed on through `t6`: the same
 /// unit otherwise, and the same answer. Today's checker is not asked about
@@ -1544,6 +1579,9 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
         });
         T::Ref(first + to, args.collect())
     };
+    // A stream of its own: the other units are what they were without it.
+    let mut ties = Rng(seed ^ 0x1F83D9ABFB41BD6B);
+    let tied = ties.below(10) == 0;
     let mut second = 0;
     for (index, &(arity, _)) in shapes.iter().enumerate() {
         let mut ty = link(&mut rng, index, (index + 1) % count);
@@ -1564,6 +1602,12 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
         } else {
             layers + 1
         };
+        if tied {
+            ty = match ties.below(4) {
+                0 => T::Ref(8, vec![ty, T::Int]),
+                _ => T::Tuple(vec![ty, T::Ref(8, vec![T::Str, T::Str])]),
+            };
+        }
         for layer in 0..=layers {
             if layer == drops {
                 ty = match rng.below(4) {
@@ -1601,6 +1645,7 @@ fn ring(seed: u64, hidden: bool, wrapped: bool) -> Group {
             arity,
             body,
             starts: if index == 0 { Starts::Rec } else { Starts::And },
+            signs: PLAIN,
         });
     }
     Group(decls)
@@ -1620,6 +1665,112 @@ pub(crate) fn generate_hidden_ring(seed: u64) -> Group {
 /// A unit of either class with wrapped parameters, and the same without.
 pub(crate) fn generate_wrapped_ring(seed: u64, hidden: bool) -> [Group; 2] {
     [ring(seed, hidden, true), ring(seed, hidden, false)]
+}
+
+/// A sign on one parameter in three.
+fn sign(rng: &mut Rng, group: &mut Group) {
+    for decl in &mut group.0 {
+        for sign in decl.signs.iter_mut().take(usize::from(decl.arity)) {
+            *sign = match rng.below(6) {
+                0 => Sign::Plus,
+                1 => Sign::Minus,
+                _ => Sign::None,
+            };
+        }
+    }
+}
+
+/// The unit of a seed for variances and immediacy (R5a-7): one of
+/// [`generate_variants`], which has mutable fields, arrows with labels,
+/// parameters that are not used and constant constructors, without a cycle
+/// of abbreviations as far as the seed allows, and signs ([`sign`]).
+pub(crate) fn generate_signs(seed: u64) -> Group {
+    let mut at = seed;
+    let mut group = loop {
+        let group = generate_variants(at);
+        if !cyclic(&group) {
+            break group;
+        }
+        at += 1 << 32;
+    };
+    sign(&mut Rng(seed ^ 0x1F83D9ABFB41BD6B), &mut group);
+    group
+}
+
+/// A recursive group of 2 to 12 declarations, most of them records and
+/// variants, each naming the next one or two with its parameters: as they
+/// are, changed, one twice, below an arrow, an array or a type of its own
+/// group. What a parameter is depends on the end of the way, so OCaml needs
+/// a round for each step. The last has something of its own: a mutable
+/// field, an arrow, a phantom parameter. One unit in four has signs.
+pub(crate) fn generate_rounds(seed: u64) -> Group {
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x5BE0CD19137E2179);
+    let count = 2 + rng.below(11) as usize;
+    let mut decls = Vec::new();
+    for index in 0..count {
+        let mut fields = Vec::new();
+        for _ in 0..1 + rng.below(2) {
+            let to = match rng.below(4) {
+                0 => rng.below(count as u64) as usize,
+                _ => (index + 1) % count,
+            };
+            let (left, right) = match rng.below(6) {
+                0 | 1 => (T::Var(0), T::Var(1)),
+                2 | 3 => (T::Var(1), T::Var(0)),
+                4 => (T::Var(0), T::Var(0)),
+                _ => (T::Arrow(Box::new(T::Var(1)), Box::new(T::Int)), T::Var(0)),
+            };
+            let next = T::Ref(to, vec![left, right]);
+            fields.push(match rng.below(6) {
+                0 => T::Arrow(Box::new(next), Box::new(T::Int)),
+                1 => T::Option(Box::new(next)),
+                2 => T::Tuple(vec![T::Int, next]),
+                _ => next,
+            });
+        }
+        if index + 1 == count || rng.below(6) == 0 {
+            fields.push(match rng.below(4) {
+                0 => T::Array(Box::new(T::Var(0))),
+                1 => T::Arrow(Box::new(T::Var(1)), Box::new(T::Var(0))),
+                2 => T::Var(rng.below(2) as u8),
+                _ => T::Int,
+            });
+        }
+        let body = match rng.below(5) {
+            // A cycle of abbreviations only is refused; a tuple is not one.
+            0 if index % 3 == 1 => Body::Abbreviation(T::Tuple(fields)),
+            0 | 1 => Body::Variant(vec![
+                Constructor {
+                    name: None,
+                    args: fields,
+                },
+                Constructor {
+                    name: None,
+                    args: Vec::new(),
+                },
+            ]),
+            _ => Body::Record(
+                fields
+                    .into_iter()
+                    .map(|ty| Field {
+                        mutable: rng.below(8) == 0,
+                        ..Field::plain(ty)
+                    })
+                    .collect(),
+            ),
+        };
+        decls.push(Decl {
+            arity: 2,
+            body,
+            starts: if index == 0 { Starts::Rec } else { Starts::And },
+            signs: PLAIN,
+        });
+    }
+    let mut group = Group(decls);
+    if rng.below(4) == 0 {
+        sign(&mut rng, &mut group);
+    }
+    group
 }
 
 /// The slice whose bodies are being judged: what of a verdict is
@@ -1728,6 +1879,115 @@ pub(crate) fn agree(stage: Stage, refusals: Refusals, old: &Verdict, new: &Verdi
     }
 }
 
+/// The text of a declaration's types with every type written where it is
+/// used again: `&n(..)` names one and `@n` stands for the last of that number.
+/// Inside itself it stays a name, counted from the inside. `None` above
+/// 1 << 20 bytes.
+fn unshared(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    // By number: where the type starts and ends in `out`.
+    let mut types: Vec<std::ops::Range<usize>> = Vec::new();
+    // The parentheses under way, those of a type with its number.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(next) = chars.next() {
+        let mut number = None;
+        while let Some(digit) = chars.peek().and_then(|digit| digit.to_digit(10)) {
+            if !matches!(next, '&' | '@') {
+                break;
+            }
+            number = Some(number.unwrap_or(0) * 10 + digit as usize);
+            chars.next();
+        }
+        match (next, number) {
+            ('&', Some(number)) => {
+                assert_eq!(chars.next(), Some('('), "{text}");
+                types.resize(types.len().max(number + 1), 0..0);
+                types[number] = out.len()..usize::MAX;
+                open.push(Some(number));
+            }
+            ('@', Some(number)) if types[number].end == usize::MAX => {
+                let inside = open.iter().rev().flatten().position(|&at| at == number);
+                out.push_str(&format!("@{}", inside.expect("under way")));
+            }
+            ('@', Some(number)) => {
+                let shared = out[types[number].clone()].to_string();
+                out.push_str(&shared);
+            }
+            ('(', _) => {
+                open.push(None);
+                out.push('(');
+            }
+            (')', _) => match open.pop().expect("an open parenthesis") {
+                Some(number) => types[number].end = out.len(),
+                None => out.push(')'),
+            },
+            _ => out.push(next),
+        }
+        if out.len() > 1 << 20 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `text` without the arguments of the uses of the types in `names`.
+fn without_arguments(text: &str, names: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let word = rest.len() - rest.trim_start_matches(|at: char| at.is_ascii_alphanumeric() || at == '_').len();
+        let (word, after) = rest.split_at(word.max(next.len_utf8()));
+        out.push_str(word);
+        rest = after;
+        if !names.iter().any(|name| name == word) || !rest.starts_with('<') {
+            continue;
+        }
+        let (mut depth, mut before) = (0, ' ');
+        let end = rest.find(|at: char| {
+            depth += i32::from(at == '<') - i32::from(at == '>' && before != '=');
+            before = at;
+            depth == 0
+        });
+        rest = &rest[end.expect("a closing bracket") + 1..];
+    }
+    out
+}
+
+/// Both accept, with one text but for the arguments of uses of constrained
+/// abbreviations: an argument equal to a part of a parameter is written there
+/// as either.
+fn spells(stage: Stage, group: &Group, old: &Verdict, new: &Verdict) -> bool {
+    let constrained = |decl: &Decl| match &decl.body {
+        Body::Constrained(body, _) => matches!(**body, Body::Abbreviation(_)),
+        _ => false,
+    };
+    let names: Vec<String> = (0..group.0.len())
+        .filter(|&at| constrained(&group.0[at]))
+        .map(|at| format!("t{at}"))
+        .collect();
+    let text = |text: &str| Some(without_arguments(&unshared(&stage_text(text, stage))?, &names));
+    match (old, new) {
+        (Verdict::Accepted(old), Verdict::Accepted(new)) => {
+            let old = text(old);
+            old.is_some() && old == text(new)
+        }
+        _ => false,
+    }
+}
+
+/// Both accept, with texts that differ only in what is one node and what is
+/// two of one content.
+pub(crate) fn shares(stage: Stage, old: &Verdict, new: &Verdict) -> bool {
+    match (old, new) {
+        (Verdict::Accepted(old), Verdict::Accepted(new)) => {
+            let old = unshared(&stage_text(old, stage));
+            old.is_some() && old == unshared(&stage_text(new, stage))
+        }
+        _ => false,
+    }
+}
+
 /// A reported difference: the seed, the shrunk group and the two
 /// verdicts on its text.
 pub(crate) struct Difference {
@@ -1737,7 +1997,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first five
+/// What the seeds of a run without a difference said; the first ten
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -1748,8 +2008,22 @@ pub(crate) struct Tally {
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
     /// Today's checker accepts what it refuses with the abbreviations
-    /// without parameters written out ([`first_difference_from`]).
+    /// without parameters written out, or with a constrained one made a
+    /// record ([`first_difference_from`]).
     pub excluded: u32,
+    /// Today's checker refuses a unit with [`tied_member`], which the new one
+    /// accepts (CHECKER_DEPARTURES, G-1, G-4 and G-6): OCaml judges these, once.
+    pub tied: u32,
+    /// Both accept, with one text but for the nodes that are shared: today's
+    /// checker unifies the arguments of a constrained type with each other,
+    /// which makes equal ones one node.
+    pub shared: u32,
+    /// Both accept, with one text but for the arguments of uses of
+    /// constrained abbreviations (`type rec t0<'p> = int constraint 'p =
+    /// t0<'x>` is printed with `t0<t0<'b>>` by today's checker).
+    pub spelled: u32,
+    /// [`constraint_leads_back`]: today's checker is not asked.
+    pub unasked: u32,
     /// Declined with `Declined::NotBuilt`.
     pub not_built: u32,
     /// Declined for any other reason.
@@ -1801,18 +2075,45 @@ pub(crate) fn first_difference_from(
     };
     // Today's checker takes any argument for a parameter that a constraint
     // makes an abbreviation without parameters (docs/CHECKER_DEPARTURES.md,
-    // "A constraint that is an abbreviation"): with the abbreviation written
-    // out it refuses the unit, as the new one does.
+    // G-3): with the abbreviation written
+    // out it refuses the unit, as the new one does. It does not look at a
+    // constraint on a parameter the manifest drops either: with a
+    // record in place of the manifest it does.
     let excluded = |group: &Group| {
         let text = source(group);
         judge(&text) == Verdict::Rejected
             && matches!(old_judge(&text), Verdict::Accepted(_))
-            && without_plain_names(group)
-                .is_some_and(|plain| old_judge(&source(&plain)) == Verdict::Rejected)
+            && {
+                let plain = without_plain_names(group);
+                let records = with_ties_as_records(group);
+                let both = plain.as_ref().and_then(with_ties_as_records);
+                [plain, records, both]
+                    .iter()
+                    .flatten()
+                    .any(|group| old_judge(&source(group)) == Verdict::Rejected)
+            }
+    };
+    let refuses_tied = |group: &Group| {
+        let text = source(group);
+        tied_member(group)
+            && old_judge(&text) == Verdict::Rejected
+            && matches!(judge(&text), Verdict::Accepted(_))
+    };
+    let shares = |group: &Group| {
+        let text = source(group);
+        shares(stage, &old_judge(&text), &judge(&text))
+    };
+    let spells = |group: &Group| {
+        let text = source(group);
+        spells(stage, group, &old_judge(&text), &judge(&text))
     };
     let mut tally = Tally::default();
     for seed in seeds {
         let group = make(seed);
+        if constraint_leads_back(&group) {
+            tally.unasked += 1;
+            continue;
+        }
         let verdict = judged(&group);
         if !matches!(verdict.0, Agreement::Declined(_)) && names_each_other(&group) {
             tally.mutual += 1;
@@ -1825,9 +2126,17 @@ pub(crate) fn first_difference_from(
             (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
             (Agreement::Differ, _) if excluded(&group) => tally.excluded += 1,
+            (Agreement::Differ, _) if refuses_tied(&group) => tally.tied += 1,
+            (Agreement::Differ, _) if shares(&group) => tally.shared += 1,
+            (Agreement::Differ, _) if spells(&group) => tally.spelled += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| {
-                    judged(group).0 == Agreement::Differ && !excluded(group)
+                    judged(group).0 == Agreement::Differ
+                        && !excluded(group)
+                        && !refuses_tied(group)
+                        && !shares(group)
+                        && !spells(group)
+                        && !constraint_leads_back(group)
                 });
                 let text = source(&group);
                 let (old, new) = (old_judge(&text), judge(&text));
@@ -1841,6 +2150,63 @@ pub(crate) fn first_difference_from(
         }
     }
     Ok(tally)
+}
+
+/// Whether a recursive group gives one of its members to an earlier
+/// abbreviation with two parameters that are one variable, or one that is a
+/// type. Today's checker unifies the finished types again at each expansion
+/// and calls the group a cycle, whatever the order of the arguments. A
+/// member given to any earlier type with a constraint it refuses while the
+/// member is a stub (G-4).
+/// It does so with a constraint that is a use of its own type too: `type rec
+/// t0<'p> = 'p constraint 'p = int constraint 'p = t0<'x>`, which OCaml
+/// accepts.
+pub(crate) fn tied_member(group: &Group) -> bool {
+    fn names(ty: &mut T, members: &std::ops::Range<usize>) -> bool {
+        matches!(ty, T::Ref(target, _) if members.contains(target))
+            || parts(ty).into_iter().any(|part| names(part, members))
+    }
+    fn gives(ty: &mut T, members: &std::ops::Range<usize>, tied: &[bool]) -> bool {
+        let earlier = matches!(ty, T::Ref(target, _) if *target < members.start && tied[*target]);
+        parts(ty)
+            .into_iter()
+            .any(|part| earlier && names(part, members) || gives(part, members, tied))
+    }
+    fn ties(ty: &mut T) -> bool {
+        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
+    }
+    if (0..group.0.len()).any(|at| {
+        let mut decl = group.0[at].clone();
+        let Body::Constrained(_, constraints) = &mut decl.body else {
+            return false;
+        };
+        constraints
+            .iter_mut()
+            .any(|(_, ty)| matches!(ty, T::Ref(target, _) if *target == at))
+    }) {
+        return true;
+    }
+    let mut group = group.clone();
+    let tied: Vec<bool> = group
+        .0
+        .iter_mut()
+        .map(|decl| match &mut decl.body {
+            Body::Abbreviation(ty) => ties(ty),
+            Body::Constrained(..) => true,
+            _ => false,
+        })
+        .collect();
+    let starts: Vec<usize> = (0..group.0.len())
+        .filter(|&at| group.0[at].starts != Starts::And)
+        .chain([group.0.len()])
+        .collect();
+    starts.windows(2).any(|ends| {
+        let members = ends[0]..ends[1];
+        group.0[members.clone()]
+            .iter_mut()
+            .flat_map(|decl| types_of(&mut decl.body))
+            .any(|ty| gives(ty, &members, &tied))
+    })
 }
 
 /// The group with every use of an abbreviation without parameters replaced by
@@ -1880,6 +2246,77 @@ fn without_plain_names(group: &Group) -> Option<Group> {
         }
     }
     (changed && fuel != 0).then_some(plain)
+}
+
+/// The group with every abbreviation that ties its parameters made a record
+/// of its body, or `None` when it has none.
+fn with_ties_as_records(group: &Group) -> Option<Group> {
+    fn ties(ty: &mut T) -> bool {
+        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
+    }
+    let mut records = group.clone();
+    let mut changed = false;
+    for decl in &mut records.0 {
+        let (body, constrained) = match &mut decl.body {
+            Body::Constrained(body, _) => (&mut **body, true),
+            body => (body, false),
+        };
+        if let Body::Abbreviation(ty) = body
+            && (constrained || ties(ty))
+        {
+            *body = Body::Record(vec![Field {
+                name: None,
+                mutable: false,
+                binders: 0,
+                ty: ty.clone(),
+            }]);
+            changed = true;
+        }
+    }
+    changed.then_some(records)
+}
+
+/// Whether a constrained abbreviation leads back to itself through another
+/// abbreviation of its group: today's checker can overflow its stack on such
+/// a unit (docs/CHECKER_DEPARTURES.md, G-5).
+pub(crate) fn constraint_leads_back(group: &Group) -> bool {
+    fn names(ty: &mut T, out: &mut Vec<usize>) {
+        if let T::Ref(target, _) = ty {
+            out.push(*target);
+        }
+        for part in parts(ty) {
+            names(part, out);
+        }
+    }
+    let mut group = group.clone();
+    // By declaration: what an abbreviation and its constraints name.
+    let mut named = vec![Vec::new(); group.0.len()];
+    let mut constrained = Vec::new();
+    for (at, decl) in group.0.iter_mut().enumerate() {
+        let abbreviation = match &decl.body {
+            Body::Constrained(body, _) => matches!(**body, Body::Abbreviation(_)),
+            body => matches!(body, Body::Abbreviation(_)),
+        };
+        if !abbreviation {
+            continue;
+        }
+        if matches!(decl.body, Body::Constrained(..)) {
+            constrained.push(at);
+        }
+        for ty in types_of(&mut decl.body) {
+            names(ty, &mut named[at]);
+        }
+    }
+    constrained.into_iter().any(|at| {
+        let mut met = vec![false; named.len()];
+        let mut work: Vec<usize> = named[at].iter().copied().filter(|&to| to != at).collect();
+        while let Some(next) = work.pop() {
+            if !std::mem::replace(&mut met[next], true) {
+                work.extend(&named[next]);
+            }
+        }
+        met[at]
+    })
 }
 
 /// The new checker as a judge: one worker, whose predefined types were made
@@ -2106,7 +2543,11 @@ impl NewSide {
                 .map(|&root| node(root))
                 .collect();
             instance.push(node(manifest.body));
-            assert_eq!(self.print(&instance, false), self.print(&roots, false));
+            // `Decls::settle_parameters` binds the declaration's own nodes
+            // after its manifest was captured: the parameters can have a
+            // type where the manifest's have a variable no use can reach.
+            let (instance, roots) = (self.print(&instance, false), self.print(&roots, false));
+            assert!(instance == roots || info.reserved & PLAIN_PARAMS == 0, "{instance:?} {roots:?}");
         }
         for member in &members {
             self.used_member(type_index, row.kind, &roots[..arity], member);
@@ -2114,9 +2555,33 @@ impl NewSide {
         let name = self.scopes.names.text(row.name);
         let params: Vec<String> = printed.by_ref().take(arity).collect();
         let _ = writeln!(out, "type {name} {word}");
-        let _ = writeln!(out, "  params [{}] arity={arity} Public", params.join(", "));
+        let private = if row.flags & PRIVATE != 0 {
+            "Private"
+        } else {
+            "Public"
+        };
+        let immediate = row.flags & IMMEDIATE != 0;
+        assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate);
+        let _ = writeln!(
+            out,
+            "  params [{}] arity={arity} {private} immediate={immediate} Boxed",
+            params.join(", ")
+        );
+        let variances = self.c.types.variances[type_index as usize] as usize;
+        let variances = &self.c.types.occurs[variances..variances + arity];
+        let _ = writeln!(
+            out,
+            "  variance {:?}",
+            variances
+                .iter()
+                .map(|&bits| crate::types::Variance::from_bits(bits))
+                .collect::<Vec<_>>()
+        );
         if row.manifest.0 != NONE {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
+        }
+        if row.flags & MARKED_IMMEDIATE != 0 {
+            out.push_str("  @immediate Structure([])\n");
         }
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
@@ -2178,6 +2643,7 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = &self.decls.types[member.types()];
         let mut own = params.to_vec();
+        let mut bound = 0;
         let mut copies = Vec::new();
         let result = if kind == VARIANT {
             own.extend_from_slice(types);
@@ -2190,6 +2656,7 @@ impl NewSide {
                 && self.c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
             if poly {
                 // The body, then the bound variables.
+                bound = node.arity() as usize - 1;
                 own.extend_from_slice(&self.c.g.lists[node.b as usize..][..node.arity() as usize]);
             } else {
                 own.push(ty);
@@ -2207,11 +2674,16 @@ impl NewSide {
             instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
             "every node is the instance's own"
         );
-        let own: Vec<String> = self
-            .print(&own, false)
-            .iter()
-            .map(|text| text.replace('!', "'"))
-            .collect();
+        // A universal variable the field does not bind stays one: it left
+        // its binder through an argument an abbreviation drops.
+        let mut own = self.print(&own, false);
+        let bound = own.split_off(own.len() - bound);
+        for text in &mut own {
+            for variable in &bound {
+                *text = with_variable(text, variable);
+            }
+        }
+        own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
         assert_eq!(self.print(&instance, false), own);
     }
 
@@ -2458,6 +2930,19 @@ pub(crate) fn plain_layout(constructors: &[(&str, bool)]) -> String {
         })
         .collect();
     format!("unboxed=false tag_name=None [{}]", cases.join(", "))
+}
+
+/// `text` with the universal variable `variable` (`!3`) as a variable (`'3`).
+fn with_variable(text: &str, variable: &str) -> String {
+    let mut parts = text.split(variable);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let longer = part.starts_with(|next: char| next.is_ascii_digit());
+        out.push(if longer { '!' } else { '\'' });
+        out.push_str(&variable[1..]);
+        out.push_str(part);
+    }
+    out
 }
 
 #[cfg(test)]

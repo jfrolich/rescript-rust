@@ -2591,7 +2591,7 @@ the arena until the unit is printed.
 | Runtime shape of blocks; `Some` as itself or through `Primitive_option.some`; templates; JSON; method `this` | when the node is built | T6c (with `Shape`), T6d |
 | Parentheses by precedence | never: `oxc_codegen` | - |
 | No parentheses for right-nested `&&`, `\|\|`, `\|`; a nested sequence flat | at the seal (finding 5) | T6e |
-| A dead pure declaration is not printed, a dead impure one prints its value; `let x = undefined` prints `let x`; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
+| A dead pure declaration is not printed, a dead impure one prints its value; an expression statement that is a name or a string is not printed; `else { if }` prints `else if`; an `else` that is omitted; the `;` after a `while`; a block's statements spliced into its list | at the seal (finding 6) | T6e |
 | Function declaration or `let`; a unit function drops its final `return`; an `else` that only returns `undefined` | at the seal: `top` and `tail` are known going down | T6e |
 | Eta reduction; arrow or `function`; expression body or block; `{}` | at the seal, where the body is final (finding 3) | T6e |
 | `for` upper bound bound to `i_finish` | when the loop is built (the bound is simple or not); its name at the replay | T6d (the loop), (d) |
@@ -8111,12 +8111,10 @@ call, and binds the call's arguments as they are
 function that is an *argument* of a spliced call is not spliced, unless a
 later splice maps the body around it again. B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
-for its next visit: argument literals not yet visited, and declarations of
-spliced functions that the next visit removes. The second kind is visible:
-the pass marks the declaration of a spliced function dead and leaves it in
-its list, where the printer writes an empty line, and removes it when the
-list is mapped again. D writes an empty block in the first case and nothing
-in the second. Each entry and each link is read once, so B is linear.
+for its next visit: argument literals not yet visited. A declaration that
+goes leaves an empty block, as in OCaml
+(`compiler/core/js_pass_flatten_and_mark_dead.ml:183-189`): the printer writes
+nothing for it, but a function body that holds one keeps its braces. Each entry and each link is read once, so B is linear.
 
 **What differs from the pass.** A function called *above* its declaration
 (only in a recursive group) is spliced there, and the pass then maps its old
@@ -8576,6 +8574,18 @@ compiler from the source shown; `ext` and `later` are externals.
    ```rescript
    type t = | @as(0b1.5) A(int) | B(int)
    ```
+10. *A comparison of two integer constants, the left one negative.* OCaml reads
+   the left one as unsigned (`js_exp_make.ml:1524`), so for `-1` it writes
+   `false` for `< 1`, `<= 1` and `== -1`, and `true` for `> 1`, `>= 0` and
+   `!= -1`: another program. The Lambda passes fold most of these before and
+   are right, so it takes a constant that is read from a literal. The compiler
+   in use and the new side compare both as signed. With two constants that are
+   not negative the text is OCaml's
+   (`a_comparison_of_a_negative_constant_is_signed`).
+
+   ```rescript
+   let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
+   ```
 
 #### T6: accepted departures where OCaml's program runs
 
@@ -8769,7 +8779,6 @@ not proved.
 | nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
-| method without this parameter | `function` | `let f = @this (_: unit) => { use(1); num() }`: `@this` on `()` is an error, on a parameter of type `unit` it is not. OCaml writes a function without parameters; the legacy printer panics | T6v, or the lowering before it, which should keep the parameter |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 
@@ -8778,7 +8787,9 @@ in a container of JSX and a directive that is no string are written, and an
 element whose tag JSX cannot name is its call. T6f removed seven: a float behind
 a radix prefix is written as OCaml writes it, a hole of raw JavaScript cannot
 collide, and five that no source reached with either compiler are assertions
-(`what_has_no_form_is_a_defect`).
+(`what_has_no_form_is_a_defect`). A method without a parameter for `this` is one
+too: `%unsafe_to_method` keeps the unit parameter (`raw_lambda/convert.rs`,
+`mk_builtin`).
 
 **Found for later slices.**
 
@@ -8838,7 +8849,6 @@ expression, are read for JSX only.
 | `;` after `while` | 1311 | the statement's kind | an empty statement |
 | `while (true)` for `while (1)` | 1299 | the integer in the row of the test | a boolean |
 | `return;` | 1488 | the row of the value | no argument |
-| `let x` for `let x = undefined` | A.7 | the row of the value | no initialiser |
 | Last `return` of a function | 1586 | `tail`, the row of the value, `RETURN_UNIT` | nothing, or the value as `js_stmt_make.ml:47` makes a statement of it |
 | `else` that only returns `undefined` | 1586 | `tail`, the one statement of the `else` | no `else` |
 | Omitted `else`, `else if` | 1274 | the number of statements, the kind of the one | no `else`; the inner `if` |

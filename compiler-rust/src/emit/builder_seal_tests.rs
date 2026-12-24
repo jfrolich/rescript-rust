@@ -618,7 +618,7 @@ fn let_<'a>(b: &mut Builder<'a>, n: u32, value: J<'a>) -> S<'a> {
 fn function<'a>(b: &mut Builder<'a>, parameters: std::ops::Range<u32>, form: u8, body: impl IntoIterator<Item = S<'a>>) -> J<'a> {
     let body = list(b, body);
     let header = b.literals.len() as u32;
-    b.function(header, parameters, form, None, body).unwrap()
+    b.function(header, parameters, form, None, body)
 }
 
 /// `let v9 = <a function over body>;`: the last statement of `body` is at the
@@ -712,8 +712,9 @@ fn a_dead_declaration_is_its_value_when_that_has_an_effect() {
             [run(b, 1), b.declare(6, IMPURE_DEAD, Some(raw)), run(b, 2)]
         });
     }
-    // One that is read stays, without a value when that is `undefined`.
-    prints("let v5; let v6 = 7;", |b, when| {
+    // One that is read stays, with its value: `undefined` is dropped where the
+    // lowering builds the declaration (js_stmt_make.ml:67), not here.
+    prints("let v5 = undefined; let v6 = 7;", |b, when| {
         [when.over(b, |b| b.undefined(false), |b, value| let_(b, 5, value)), when.over(b, |b| b.int(7), |b, value| let_(b, 6, value))]
     });
 }
@@ -952,7 +953,7 @@ fn a_function_that_only_calls_another_is_that_one() {
         let body = b.return_(value);
         let body = list(b, [body]);
         let header = b.literals.len() as u32;
-        b.function(header, 1..3, form, directive, body).unwrap()
+        b.function(header, 1..3, form, directive, body)
     }
     let callees: [(Value, &str); 6] = [
         (|b| b.reference(5, 0), "let v9 = v5;"),
@@ -1091,7 +1092,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
             let value = if nothing { b.undefined(false) } else { b.int(7) };
             let body = b.return_(value);
             let body = list(b, [body]);
-            let literal = b.function(0, 0..0, 0, Some("'use x'"), body).unwrap();
+            let literal = b.function(0, 0..0, 0, Some("'use x'"), body);
             [call_of(b, literal)]
         });
     }
@@ -1100,7 +1101,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
         let value = b.int(7);
         let body = b.return_(value);
         let body = list(b, [body]);
-        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body).unwrap();
+        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body);
         [call_of(b, literal)]
     });
 }
@@ -1125,7 +1126,7 @@ fn bare_directive<'a>(b: &mut Builder<'a>) -> J<'a> {
     let body = b.return_(value);
     let body = list(b, [body]);
     let header = b.literals.len() as u32;
-    b.function(header, 0..0, 0, Some("use strict"), body).unwrap()
+    b.function(header, 0..0, 0, Some("use strict"), body)
 }
 
 /// `js_dump.ml:1254`: a function that is a statement stands in parentheses; not

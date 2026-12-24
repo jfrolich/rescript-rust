@@ -216,6 +216,20 @@ pub struct PairSet {
 }
 
 impl PairSet {
+    /// Empty the set, and give a table back that is much larger than what
+    /// it held. A clear writes every control byte, so without that one
+    /// relation over n pairs would make every later relation that adds a
+    /// pair cost O(n). O(pairs held) amortized: what is cleared is at most
+    /// 16 times that or 256 slots, and a table given back was paid for by
+    /// the insertions that grew it.
+    pub fn empty(&mut self) {
+        if self.keys.capacity() > 256.max(16 * self.keys.len()) {
+            self.keys = Default::default();
+        } else {
+            self.keys.clear();
+        }
+    }
+
     /// O(1): the key of the pair of two nodes whatever their order, the
     /// smaller index in the high half (`order_type_pair`,
     /// compiler/ml/ctype.ml:2105: `if t1.id <= t2.id then (t1, t2) else
@@ -931,13 +945,22 @@ impl Checker {
     /// link_type t1 t2`, compiler/ml/ctype.ml:2244-2247): `left` and
     /// `right` are distinct representatives with descriptors `l` and `r`.
     /// A universal variable has no child and no scope, so the level
-    /// update is one write when `right` is above `left`. Out of line: a
+    /// update is one write when `right` is above `left`. In a unit with a
+    /// member of an instance set it is [`Checker::lower`], which refuses a
+    /// member above the left one's level (586-589), before the link: one
+    /// load of [`Checker::gadt`] and one branch where a level is written, as
+    /// in [`Checker::bind_leaf`] (decision 132). Out of line: a
     /// rare arm of [`Checker::unify_pair`]. O(1) plus
     /// [`Checker::unify_univar`].
     #[inline(never)]
     fn unify_univars(&mut self, [left, right]: [Ty; 2], l: Node, r: Node) -> Result<(), Clash> {
         self.unify_univar(left, right)?;
         if r.level > l.level {
+            if self.gadt & GADT_MEMBER != 0 {
+                self.lower(right, l.level)?;
+                self.g.link(left, right);
+                return Ok(());
+            }
             self.g.write(
                 right,
                 Node {
@@ -2207,9 +2230,19 @@ impl Checker {
     /// lookup a copied node. (R3s; decisions 101 and 107)
     pub fn copy_in(&mut self, root: Ty) -> Ty {
         let copied = self.copy(root);
+        self.join_copies();
+        copied
+    }
+
+    /// The second half of [`Checker::copy_in`], after a copy session of
+    /// either kind ([`Checker::copy`], [`Checker::instance_partial`]): the
+    /// copies of members join their sets. The forwarding row of the end of a
+    /// row `instance_partial` copied has
+    /// [`ROW_COPIED`](super::partial::ROW_COPIED).
+    pub(super) fn join_copies(&mut self) {
         // `Some env when Env.has_local_constraints env` (ctype.ml:771).
         if self.gadt & (GADT_MEMBER | GADT_LOCAL) != GADT_MEMBER | GADT_LOCAL {
-            return copied;
+            return;
         }
         // A source whose copy was added is marked: an outer scope that
         // holds it too adds nothing (`gadt_instance_level` answers the
@@ -2236,12 +2269,17 @@ impl Checker {
                     continue;
                 }
                 self.instance_marks[source.0 as usize] = generation;
-                let target = self.g.repr(Ty(forward.target));
+                let target = if forward.target & super::partial::ROW_COPIED == 0 {
+                    self.g.repr(Ty(forward.target))
+                } else if let Some(constructor) = self.copied_row_constructor(forward.target) {
+                    constructor
+                } else {
+                    continue;
+                };
                 self.push_instance(scope, target);
             }
             scope = row.parent;
         }
-        copied
     }
 
     /// `unify_var` (compiler/ml/ctype.ml:2748-2767): unify a variable that
@@ -2361,7 +2399,7 @@ impl Checker {
         self.gadt = self.gadt & !GADT_PATTERN | pattern;
         self.newtype_level = 0;
         if !self.pairs.keys.is_empty() {
-            self.pairs.keys.clear();
+            self.pairs.empty();
         }
         result
     }

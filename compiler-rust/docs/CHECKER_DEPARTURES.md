@@ -29867,23 +29867,121 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
   bound, and neither compiler finishes in 1,200 s on a single file. Unit
   test `two_types_three_thousand_constructors_deep_unify`.
 
-## G — found by the generated declarations of the new checker
+## G — recursive type groups
 
-### A constraint that is an abbreviation
+Found while the checks of a group were built in the new checker
+(CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
+errors of today's checker, which refuses what OCaml accepts. Neither is
+fixed: the new checker replaces it (R5c).
 
-Today's checker accepts a wrong program. Remove this section, the test
-`r5a8_tests::todays_checker_accepts_a_constraint_that_is_an_abbreviation` and
-`Tally::excluded` of the declaration oracle when it is fixed.
+- **G-1, open.** "The type abbreviation t is cyclic":
+
+  ```rescript
+  type un<'a, 'b> = ('a as 'b)
+  type s = int
+  type rec t = un<s, t>
+  ```
+
+  OCaml accepts it, and refuses `un<t, s>` as cyclic. So does the new
+  checker.
+- **G-2, open.** "In the definition of t, type t<i<'a>> should be t<'a>":
+
+  ```rescript
+  type g<'a> = int
+  type i<'a> = 'a
+  type rec t<'a> = g<t<i<'a>>>
+  ```
+
+  OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
+  expands them, and accepts it; today's checker compares them as written.
+- **G-3, open: wrong programs accepted.** A violated constraint of a type of
+  the group is not found when its manifest drops the parameter, nor when the
+  constraint is an abbreviation:
+
+  ```rescript
+  type rec t0 = {x: t1<string>}
+  and t1<'p0> = int constraint 'p0 = int
+  ```
+
+  ```rescript
+  type rec t1 = {x: t2<int>}
+  and t2<'p0> = array<'p0> constraint 'p0 = t0
+  and t0 = bool
+  ```
+
+  OCaml: "Constraints are not satisfied in this type. Type t1<string> should
+  be an instance of t1<int>", at `t1<string>`, and "Type t2<int> should be an
+  instance of t2<t0>", at `t2<int>` (`check_constraints_rec`,
+  typedecl.ml:819). Today's checker accepts both: the first in a field, a
+  constructor or a manifest, whichever declaration comes first; the second
+  also when `t0` is declared before the group, and when an alias makes the
+  constraint (`('p1, (t0 as 'p0))`). The new checker answers as OCaml does.
+  When this is fixed, remove this row, the tests
+  `todays_checker_accepts_a_constraint_that_is_an_abbreviation` and
+  `todays_checker_accepts_a_violated_constraint_on_a_dropped_parameter`, and
+  `Tally::excluded` with `without_plain_names` and `with_ties_as_records` of
+  the declaration oracle.
+- **G-4, open.** A member of the group as the argument of an earlier
+  constrained type:
+
+  ```rescript
+  type box<'a> = {v: 'a} constraint 'a = array<'b>
+  type rec a = box<b> and b = array<int>
+  ```
+
+  OCaml accepts it: the use is an instance once the group is closed. Today's
+  checker refuses it, also as the type of a field and when `box` is declared
+  in a module or in another unit. The new checker accepts it
+  (`constrained_types_of_another_unit`).
+- **G-5, open.** A constraint that leads back to its own type:
+
+  ```rescript
+  type rec t1<'p0> = 'p0 constraint 'p0 = t2
+  and t2 = t1<t2>
+  ```
+
+  OCaml: "The type abbreviation t2 is cyclic", at the declaration of `t2`.
+  Today's checker overflows its stack. With `t2 = t1<int>` OCaml crashes too
+  ("Stack overflow"), so there is no answer to follow: both checkers are to
+  give the same text as for the first. The new checker gives it for both
+  (`a_constraint_that_leads_back_is_cyclic`). Today's checker overflows its
+  stack too when the constraint does not lead back but the manifest does:
+  `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which
+  OCaml crashes as well; the new checker refuses it. Until today's checker is fixed
+  the oracle does not run it on such a unit (`constraint_leads_back`,
+  `Tally::unasked`).
+- **G-6, open.** A constraint that is a use of its own type, after another:
+
+  ```rescript
+  type rec t0<'p0> = 'p0 constraint 'p0 = int constraint 'p0 = t0<'x0>
+  ```
+
+  OCaml accepts it, as does the new checker; today's checker refuses it. The
+  oracle counts such units with those of G-1 (`Tally::tied`).
+
+### Accepted here and not by OCaml, and the other way round
+
+The new checker's own departures in recursive groups, from the units put to
+OCaml while R5a-8 was built (CHECKER_REWRITE 10.19, decision 62). With
 
 ```rescript
-type rec t1 = {x: t2<int>}
-and t2<'p0> = array<'p0> constraint 'p0 = t0
-and t0 = bool
+type g<'a> = int
+type i<'a> = 'a
+type m<'a, 'b> = g<('a as 'b)>
+type un<'a, 'b> = ('a as 'b)
+type c<'a> = 'a constraint 'a = int
 ```
 
-OCaml: "Constraints are not satisfied in this type. Type t2<int> should be an
-instance of t2<t0>", at `t2<int>` (`check_constraints_rec`,
-compiler/ml/typedecl.ml:819). Today's checker accepts it, also when `t0` is
-declared before the group, and when an alias makes the constraint
-(`('p1, (t0 as 'p0))`). With `constraint 'p0 = bool` it refuses it. The new
-checker answers as OCaml does.
+| Program | OCaml | New checker |
+|---|---|---|
+| `type rec t = un<int, t>` | "The type abbreviation t is cyclic" | accepts, `t` is `int` |
+| `type rec t<'a> = un<array<'a>, t<'a>>` | the same | accepts, `t<int>` is `array<int>` |
+| `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
+| `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
+| `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+
+Each of the first six has an expansion that ends, which
+`finite_expansions_ocaml_calls_a_cycle` reads. The last has none; OCaml
+refuses it with one member, `type rec t = c<t>`.

@@ -15,6 +15,8 @@ use std::convert::Infallible;
 #[repr(u8)]
 pub(crate) enum Declined {
     NotBuilt,
+    /// More than 65,535 parameters, or arguments of one constructor.
+    Arity,
     Expression,
     GadtConstructor,
     PrivateRow,
@@ -37,9 +39,6 @@ pub(crate) enum Declined {
     AbstractModule,
     /// A path of a type applies a functor. (R6d)
     FunctorApplication,
-    /// A type of another unit has a parameter that is no variable, or two
-    /// that are one. (R5a-8)
-    ForeignConstraint,
     /// A type of this unit is named through an alias of a module of this
     /// unit: its spelling needs the manifest of a declaration that is still a
     /// graph here. (R6d, which builds the modules of a unit)
@@ -101,6 +100,7 @@ pub mod canonical;
 // completed (CHECKER_REWRITE.md, "R3 as designed"). `expand` and `relate`
 // are complete; `rows` and `unify` still carry theirs.
 pub mod expand;
+pub mod partial;
 pub mod relate;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
@@ -120,6 +120,7 @@ pub mod scope;
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
+pub(crate) mod decl_properties;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -136,6 +137,10 @@ pub(crate) mod scope_oracle;
 
 #[cfg(test)]
 mod differential;
+#[cfg(test)]
+mod owed_tests;
+#[cfg(test)]
+mod partial_tests;
 #[cfg(test)]
 mod r3_tests;
 // The R4 tests read the old environment's trace, which exists with debug
@@ -162,5 +167,7 @@ mod r5a2b_tests;
 mod corpus_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a6_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;

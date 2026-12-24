@@ -719,7 +719,7 @@ impl Corpus {
         let old = internalize_pers_struct(published.clone(), &ctx);
         let canonical =
             crate::types::canonical_sig::canonical_signature(&ctx, name, &old.ps_sig, None, None);
-        let old = declarations(&without_positions(&stage_text(&canonical, Stage::Shapes)));
+        let old = declarations(&without_positions(&stage_text(&canonical, Stage::Properties)));
         let mut parser = Parser::new(name, text);
         let (structure, signature) = if implementation {
             (module::parse_structure(&mut parser), Vec::new())

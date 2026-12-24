@@ -9,7 +9,6 @@ use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, PropName, St
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
 use crate::lambda::lam_compat::Comparison;
-use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 
 #[cfg(test)]
@@ -201,37 +200,6 @@ pub(crate) fn comparison_to_runtime_member(cmp: Comparison) -> &'static str {
     }
 }
 
-pub(crate) fn runtime_member_for_eta_wrapped_primitive(
-    primitive: &Primitive,
-) -> Option<(&'static str, &'static str)> {
-    match primitive {
-        Primitive::Pobjcomp(cmp) => Some(("Primitive_object", comparison_to_runtime_member(*cmp))),
-        Primitive::Pobjorder => Some(("Primitive_object", "compare")),
-        Primitive::Pobjmin => Some(("Primitive_object", "min")),
-        Primitive::Pobjmax => Some(("Primitive_object", "max")),
-        Primitive::Pboolorder => Some(("Primitive_bool", "compare")),
-        Primitive::Pboolmin => Some(("Primitive_bool", "min")),
-        Primitive::Pboolmax => Some(("Primitive_bool", "max")),
-        Primitive::Phash => Some(("Primitive_hash", "hash")),
-        Primitive::PhashMixint => Some(("Primitive_hash", "hash_mix_int")),
-        Primitive::PhashMixstring => Some(("Primitive_hash", "hash_mix_string")),
-        Primitive::PhashFinalmix => Some(("Primitive_hash", "hash_final_mix")),
-        Primitive::Pintorder => Some(("Primitive_int", "compare")),
-        Primitive::Pintmin => Some(("Primitive_int", "min")),
-        Primitive::Pintmax => Some(("Primitive_int", "max")),
-        Primitive::Pfloatorder => Some(("Primitive_float", "compare")),
-        Primitive::Pfloatmin => Some(("Primitive_float", "min")),
-        Primitive::Pfloatmax => Some(("Primitive_float", "max")),
-        Primitive::Pbigintorder => Some(("Primitive_bigint", "compare")),
-        Primitive::Pbigintmin => Some(("Primitive_bigint", "min")),
-        Primitive::Pbigintmax => Some(("Primitive_bigint", "max")),
-        Primitive::Pstringorder => Some(("Primitive_string", "compare")),
-        Primitive::Pstringmin => Some(("Primitive_string", "min")),
-        Primitive::Pstringmax => Some(("Primitive_string", "max")),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NullishLiteral {
     Null,
@@ -357,6 +325,10 @@ pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> 
     // via `bool (i0 = i1)` at `js_exp_make.ml:1217`.
     if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
         return E::bool(l == r, j);
+    }
+    // js_exp_make.ml:1382.
+    if let (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) = (j.ek(left), j.ek(right)) {
+        return E::bool(true, j);
     }
     let left = tag_of_truncation(j, left, right);
     // OCaml's `Js_exp_make.int_equal` (= float_equal) constructs a raw
@@ -732,33 +704,19 @@ pub(crate) fn pure_record_field_item(
     }
 }
 
-pub(crate) fn direct_projection_from_pure_literal(
-    a: &JsArena,
-    target: Expr,
-    field: Option<&str>,
-    index: Option<i32>,
-) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
-        return None;
+/// `array_index` (js_exp_make.ml:530): `array[index]`, or the element when an
+/// array literal without effect has one at the literal `index`. The element is
+/// taken here because later rules read it: `[1, 2][0] + 1` is `2`.
+///
+/// Cost: O(1), and one step per node of an array literal read at a literal.
+pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
+    if let ExprKind::Array(..) = j.ek(array)
+        && let Some(position) = int_literal(j, index)
+        && let Some(element) = pure_indexed_block_item(j, array, position)
+    {
+        return element;
     }
-
-    match a.ek(target) {
-        ExprKind::CamlBlock(items, _, tag)
-            if matches!(a.tag(tag), TagInfo::Record(_) | TagInfo::RecordInlined(_)) =>
-        {
-            if let Some(field) = field {
-                record_block_field(a, target, field).flatten()
-            } else {
-                let index = usize::try_from(index?).ok()?;
-                a.exprs(items).get(index).copied()
-            }
-        }
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            let index = usize::try_from(index?).ok()?;
-            a.exprs(items).get(index).copied()
-        }
-        _ => None,
-    }
+    E::new(ExprKind::ArrayIndex(array, index), j)
 }
 
 pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {

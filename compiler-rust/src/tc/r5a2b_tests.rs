@@ -402,6 +402,7 @@ fn generate_named(seed: u64) -> Group {
                 arity: own,
                 body,
                 starts: if at == 0 { first } else { Starts::And },
+                signs: PLAIN,
             });
             arities.push(own);
         }
@@ -435,6 +436,7 @@ fn generate_named_fault(seed: u64) -> Group {
             _ => T::Tuple(vec![T::Named("Base.t", vec![]), fault]),
         }),
         starts: Starts::Type,
+        signs: PLAIN,
     });
     group
 }
@@ -446,7 +448,7 @@ fn judge_seeds(seeds: std::ops::Range<u64>, make: &dyn Fn(u64) -> Group) -> Tall
         seeds,
         make,
         Refusals::OfTheSlice,
-        Stage::Shapes,
+        Stage::Properties,
         &|text| old_side(&library, text),
         &|text| worker.borrow_mut().judge(text),
     )
@@ -527,7 +529,7 @@ fn a_group_uses_expansions_of_other_units() {
                         let text = format!("{before}{group}");
                         let old = match old_side(&library, &text) {
                             Verdict::Accepted(old) => Verdict::Accepted(without_positions(
-                                &stage_text(&old, Stage::Shapes),
+                                &stage_text(&old, Stage::Properties),
                             )),
                             other => other,
                         };
@@ -544,6 +546,55 @@ fn a_group_uses_expansions_of_other_units() {
     }
     // OCaml, asked once, gives each of them the same verdict.
     assert_eq!((accepted, refused), (476, 932));
+}
+
+/// The argument of a recursive use is compared expanded, through the
+/// abbreviations of other units too. The verdicts are OCaml's: today's
+/// checker does not expand it and refuses all of them (10.16).
+#[test]
+fn an_argument_is_compared_expanded() {
+    let library = Library::new(&EXPANSIONS);
+    let mut worker = library.worker();
+    for (accepted, program) in [
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Abb.first<'p, int>>>",
+        ),
+        (
+            false,
+            "type rec t<'p> = Abb.drop<int, t<Abb.first<int, 'p>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Abb.second<int, 'p>>>",
+        ),
+        (
+            false,
+            "type rec t<'p> = Abb.drop<int, t<Abb.second<'p, int>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Way.A.second<int, Way.A.first<'p, int>>>>",
+        ),
+        (
+            true,
+            "type rec t<'p, 'q> = Abb.drop<int, t<Abb.first<'p, 'q>, Abb.second<'p, 'q>>>",
+        ),
+        (
+            false,
+            "type rec t<'p, 'q> = Abb.drop<int, t<Abb.second<'p, 'q>, Abb.first<'p, 'q>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, u<Way.A.first<'p, int>>> and u<'q> = Abb.drop<int, t<'q>>",
+        ),
+        (false, "type rec t<'p> = Abb.drop<int, t<Abb.box<'p, int>>>"),
+    ] {
+        match (accepted, worker.judge(program)) {
+            (true, Verdict::Accepted(_)) | (false, Verdict::Rejected) => {}
+            (_, verdict) => panic!("{program}: {verdict:?}"),
+        }
+    }
 }
 
 #[test]
@@ -725,9 +776,6 @@ fn what_declines_has_its_name() {
     for (path, reason) in [
         // `module A: S`: the members are the module type's.
         ("Fun.A.t", Declined::AbstractModule),
-        ("Row.k<array<int>>", Declined::ForeignConstraint),
-        // Two parameters that are one variable (`'a as 'b`).
-        ("Row.same<int, int>", Declined::ForeignConstraint),
         ("Row.o", Declined::ObjectType),
         ("Row.v", Declined::PolyVariantType),
         // In the closure of the type named.
@@ -1447,4 +1495,67 @@ fn a_unit_that_names_types_leaves_nothing() {
         assert_eq!(state(&worker), expected, "{first}");
         worker.reset();
     }
+}
+
+/// Types of another unit whose parameters are no distinct variables: an
+/// abbreviation, a record, an abstract type, two parameters that are one, and
+/// each through a module alias. OCaml gives the same verdicts to the units
+/// over modules of the same names. (R5a-8)
+#[test]
+fn constrained_types_of_another_unit() {
+    let library = Library::new(&[
+        (
+            "Con",
+            "type k<'a> = int constraint 'a = array<'b>\n\
+             type elem<'a> = 'b constraint 'a = array<'b>\n\
+             type same<'a, 'b> = ('a as 'b)\n\
+             type box<'a> = {v: 'a} constraint 'a = array<'b>\n\
+             type abs<'a> constraint 'a = (int, 'b)\n\
+             type far<'a> = array<elem<'a>> constraint 'a = array<array<'b>>\n",
+        ),
+        ("Use", "module M = Con\ntype two<'a> = M.elem<array<'a>>\n"),
+    ]);
+    let mut worker = library.worker();
+    for (text, accepted) in [
+        ("type a = Con.k<array<int>>", true),
+        ("type a = Con.k<int>", false),
+        ("type rec a = {x: Con.elem<array<int>>, y: a}", true),
+        ("type a<'p> = (Con.elem<array<'p>> as 'x, 'p as 'x)", true),
+        ("type a = (Con.elem<array<int>> as 'x, int as 'x)", true),
+        ("type a = (Con.elem<array<int>> as 'x, string as 'x)", false),
+        ("type a = (Con.far<array<array<int>>> as 'x, array<array<int>> as 'x)", true),
+        ("type a = Con.far<array<int>>", false),
+        ("type a = Con.same<int, int>", true),
+        ("type a = Con.same<int, string>", false),
+        ("type a<'p> = Con.box<array<'p>>", true),
+        ("type a = Con.box<int>", false),
+        ("type a = Con.abs<(int, string)>", true),
+        ("type a = Con.abs<string>", false),
+        ("type a = Use.M.box<array<int>>", true),
+        ("type a = Use.M.box<int>", false),
+        ("type a = Use.M.abs<(int, string)>", true),
+        ("type a = Use.M.abs<string>", false),
+        (
+            "type a = (Use.M.box<array<int>> as 'x, Con.box<array<int>> as 'x)",
+            true,
+        ),
+        ("type a = (Use.two<int> as 'x, int as 'x)", true),
+        ("type a = (Use.two<int> as 'x, string as 'x)", false),
+        ("type rec a = Con.box<array<b>> and b = {x: a}", true),
+        ("type rec a = Con.elem<array<a>>", false),
+        ("type rec a = Con.k<array<a>>", true),
+        ("type rec a = Con.box<b> and b = int", false),
+    ] {
+        let new = worker.judge(text);
+        assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
+        let old = old_side(&library, text);
+        let agrees = agree(Stage::Properties, Refusals::OfAnySlice, &old, &new) == Agreement::Same;
+        assert!(agrees || shares(Stage::Properties, &old, &new), "{text}: {old:?} {new:?}");
+    }
+    // A member of the group that is an instance once the group is closed
+    // (step 18): OCaml accepts it, today's checker refuses it
+    // (docs/CHECKER_DEPARTURES.md, G-4).
+    let text = "type rec a = Con.box<b> and b = array<int>";
+    assert!(matches!(worker.judge(text), Verdict::Accepted(_)));
+    assert_eq!(old_side(&library, text), Verdict::Rejected);
 }

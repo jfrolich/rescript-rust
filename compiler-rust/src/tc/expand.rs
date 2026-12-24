@@ -90,14 +90,21 @@ pub const PLAIN_PARAMS: u8 = 2;
 /// predefined types; R5a-7, whose fixpoint reads it, writes it for a
 /// declaration of the unit.
 pub const IMMEDIATE_TYPE: u8 = 4;
+/// [`TypeInfo::reserved`]: the type is `M.t#row`, the abstract type a fixed
+/// row type `M.t` ends in (`is_constr_row ~allow_ident:false`,
+/// compiler/ml/btype.ml:218-223: a path through a module, so not a type of
+/// the unit being checked). [`TypeTable::row_owners`] has `M.t`. Set with
+/// [`TypeTable::set_row_owner`] by the slice that builds and reads fixed
+/// row types (R6b); no table has it before.
+pub const ROW_TYPE: u8 = 8;
 /// [`TypeInfo::reserved`]: the expansion of the type takes what it needs of
 /// the arguments by the type's [`Projected`] rows and unifies nothing
 /// ([`Checker::project`]). On an abbreviation without [`PLAIN_PARAMS`], once
 /// every use of it is known to be an instance of its declaration: an
 /// annotation makes its uses so (`Annot::unify_params`), and step 18 has
-/// checked those of its own group. Written by `Decls::install_projections`.
+/// checked those of its own group. Written by `Decls::install_projection`.
 /// (R5a-8)
-pub const PROJECTS: u8 = 8;
+pub const PROJECTS: u8 = 16;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -119,7 +126,8 @@ pub struct TypeInfo {
     pub arity: u16,
     pub flags: u8,
     /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`], bit 2
-    /// [`IMMEDIATE_TYPE`], bit 3 [`PROJECTS`]; the other bits are zero. The name is the
+    /// [`IMMEDIATE_TYPE`], bit 3 [`ROW_TYPE`], bit 4 [`PROJECTS`]; the others
+    /// are zero. The name is the
     /// one the field had while it held nothing: rows are built by it
     /// outside this module (benches/tc_kernel.rs).
     pub reserved: u8,
@@ -189,13 +197,12 @@ pub struct TypeTable {
     /// Per row of `rows`: the first of its `arity` bytes of `occurs`, or
     /// `NONE` for a type whose declaration the table does not have.
     pub variances: Vec<u32>,
-    /// One byte per parameter of a declared type: `Variance.get_upper`
-    /// (compiler/ml/types.ml:125: `(mem May_pos v, mem May_neg v)`) as
-    /// [`MAY_POS`] and [`MAY_NEG`]; 0 for a parameter the type does not
-    /// use. Not 0 is `Variance.(mem May_pos v || mem May_neg v)`
-    /// (compiler/ml/ctype.ml:1596). (Widened in the eleventh skeleton
-    /// turn from one bit to the two: subtyping reads each, ctype.ml:3684,
-    /// 3489; CHECKER_REWRITE 8.6, decision 121.)
+    /// One byte per parameter of a declared type: its `Variance.t`
+    /// (compiler/ml/types.ml:101-111; `decl_properties` names the bits).
+    /// [`MAY_POS`] and [`MAY_NEG`] are what `Variance.get_upper` reads (125),
+    /// and one of them is set when the type uses the parameter
+    /// (compiler/ml/ctype.ml:1596; CHECKER_REWRITE 8.6, decision 121; whole
+    /// since R5a-7: 10.17).
     pub occurs: Vec<u8>,
     /// Number of rows with a non-zero `scope`: when 0, lowering never tests a
     /// scope ([`Checker::lower`]).
@@ -212,11 +219,17 @@ pub struct TypeTable {
     /// parameters are all variables ([`TypeTable::constrained`]). Filled
     /// by the caller that owns the table (R5a). (R3h)
     pub constrained_bits: Vec<u32>,
+    /// `[M.t#row, M.t]` for each type with [`ROW_TYPE`], by the first.
+    pub row_owners: Vec<[u32; 2]>,
     /// Whether a recursive group is open: from `Decls::enter` to
     /// `Decls::install` an abbreviation of the group has a body that is no
     /// instance, but a node of the unit. Read by the occurrence test
     /// (`Checker::reaches`). (R5a-3)
     pub open_group: bool,
+    /// While a group is open: the last expansion and the number of nodes
+    /// after it, when no type below it holds itself. `Checker::subst_plain`
+    /// reads it when it expands that very type next.
+    pub acyclic: [u32; 2],
     /// The rows of the types with [`PROJECTS`], and by type index the first
     /// of a type's and how many; a type beyond the end has none. (R5a-8)
     pub projected: Vec<Projected>,
@@ -224,6 +237,37 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
+    /// O(1) amortized: `row` is the abstract type the fixed row type `owner`
+    /// ends in ([`ROW_TYPE`]). Called by ascending `row`, as types are
+    /// entered: a row type comes first in its group (compiler/ml/typedecl.ml:
+    /// 1490-1503).
+    pub fn set_row_owner(&mut self, row: u32, owner: u32) {
+        debug_assert!(self.row_owners.last().is_none_or(|last| last[0] < row));
+        self.rows[row as usize].reserved |= ROW_TYPE;
+        self.row_owners.push([row, owner]);
+    }
+
+    /// O(1) amortized: the row of [`TypeTable::constrained_bits`] of a type.
+    pub(super) fn set_constrained(&mut self, type_index: u32, bits: u32) {
+        let at = type_index as usize;
+        if at >= self.constrained_bits.len() {
+            self.constrained_bits.resize(at + 1, 0);
+        }
+        self.constrained_bits[at] = bits;
+    }
+
+    /// One load for a type without [`ROW_TYPE`], else a binary search: the
+    /// type whose row type `ty` is, or `NONE`.
+    pub fn row_owner(&self, ty: u32) -> u32 {
+        match self.rows.get(ty as usize) {
+            Some(row) if row.reserved & ROW_TYPE != 0 => {
+                let at = self.row_owners.binary_search_by_key(&ty, |pair| pair[0]).expect("an owner for each");
+                self.row_owners[at][1]
+            }
+            _ => NONE,
+        }
+    }
+
     /// O(paths + type declarations + strings of the segment), no hashing:
     /// one dense row per segment string ([`own_types`]), then one pass with a
     /// row per `paths` row; the rows of the unit's own type declarations
@@ -268,9 +312,7 @@ impl TypeTable {
                     let start = table.occurs.len() as u32;
                     let bytes =
                         &pools.variance[range.start as usize..(range.start + range.len) as usize];
-                    table
-                        .occurs
-                        .extend(bytes.iter().map(|&bits| bits & MAY_OCCUR));
+                    table.occurs.extend_from_slice(bytes);
                     start
                 }
                 _ => NONE,
@@ -421,7 +463,9 @@ impl TypeTable {
     #[inline]
     pub fn may_occur(&self, type_index: u32, parameter: u32) -> bool {
         match self.variances.get(type_index as usize) {
-            Some(&start) if start != NONE => self.occurs[(start + parameter) as usize] != 0,
+            Some(&start) if start != NONE => {
+                self.occurs[(start + parameter) as usize] & MAY_OCCUR != 0
+            }
             _ => true,
         }
     }
@@ -475,7 +519,7 @@ impl TypeTable {
 
     /// Forget the unit (`Checker::reset`): every pool cut back to the
     /// worker's predefined types, O(1) a pool. `scoped` counts rows of the
-    /// unit: no predefined type has a scope. (R5a-3)
+    /// unit: no predefined type has a scope, and none is a row type. (R5a-3)
     pub(super) fn reset(&mut self, prefix: &super::unify::Prefix) {
         let TypeTable {
             rows,
@@ -487,7 +531,9 @@ impl TypeTable {
             scoped,
             injective_bits,
             constrained_bits,
+            row_owners,
             open_group,
+            acyclic,
             projected,
             projected_of,
         } = self;
@@ -498,7 +544,9 @@ impl TypeTable {
         variances.truncate(prefix.variances as usize);
         occurs.truncate(prefix.occurs as usize);
         *scoped = 0;
+        row_owners.clear();
         *open_group = false;
+        *acyclic = [NONE, 0];
         // No predefined type has a parameter that is no variable.
         projected.clear();
         projected_of.clear();
@@ -1460,7 +1508,11 @@ impl Checker {
             debug_assert_eq!(copy, body, "the body of an equation is generic");
             return Ok(self.g.repr(copy));
         }
-        let stand_in = if self.types.open_group {
+        let open = self.types.open_group;
+        // An expansion of a type of which nothing holds itself: nothing in
+        // its arguments does, and no node was made or linked since.
+        let acyclic = open && self.types.acyclic == [ty.0, self.g.nodes.len() as u32];
+        let stand_in = if open {
             self.stand_in(manifest.body, node.level)
         } else {
             Ty(NONE)
@@ -1503,6 +1555,9 @@ impl Checker {
         }
         let mut speculation = None;
         let mut result = Ok(());
+        // The arguments do not have the structure of the parameters; and one
+        // was unified, which says nothing of a type that holds itself.
+        let (mut unfit, mut unified) = (false, false);
         for index in 0..node.arity() {
             #[cfg(test)]
             super::steps::tick();
@@ -1512,9 +1567,13 @@ impl Checker {
             if fresh {
                 // The occurrence test of `unify_var` (ctype.ml:2757) finds
                 // nothing in a new variable; but in an open group it expands
-                // a type that holds itself, which binds what that needs.
-                if self.types.open_group {
-                    self.occur(param, argument)?;
+                // a type that holds itself, which binds what that needs. Of
+                // uses nested n deep only the outermost is walked.
+                if open && !acyclic {
+                    result = self.occur(param, argument);
+                    if result.is_err() {
+                        break;
+                    }
                 }
                 self.g.link(param, argument);
                 if self.g.nodes[argument.0 as usize].level > node.level {
@@ -1524,12 +1583,29 @@ impl Checker {
                 if mode != ExpandMode::Unif && speculation.is_none() {
                     speculation = Some((self.g.speculate(), self.trace.len()));
                 }
-                // While a group is open an argument can hold the variable
-                // of a stub, which this binds (typedecl.ml:1588-1593).
-                if info.reserved & PROJECTS != 0 && !self.types.open_group {
-                    result = self.project(ty, base);
-                    break;
+                if info.reserved & PROJECTS != 0 {
+                    if !open {
+                        result = self.project(ty, base);
+                        break;
+                    }
+                    // An argument can hold the variable of a stub, which the
+                    // parameters bind (typedecl.ml:1588-1593): only what
+                    // has their structure as it stands is not unified.
+                    if !std::mem::replace(&mut unfit, true) && self.bind_fitting(node, base) {
+                        if !acyclic {
+                            // Not a parameter: those are the arguments now.
+                            let new = super::decl::variable(&mut self.g);
+                            for at in 0..node.arity() {
+                                #[cfg(test)]
+                                super::steps::tick();
+                                let argument = self.g.lists[(node.b + 1 + at) as usize];
+                                result = result.and_then(|()| self.occur(new, argument));
+                            }
+                        }
+                        break;
+                    }
                 }
+                unified = true;
                 result = self.unify(param, argument);
             }
             if result.is_err() {
@@ -1550,7 +1626,11 @@ impl Checker {
             (Ok(()), None) => {}
             (Err(Clash), None) => return Err(Clash),
         }
-        Ok(self.g.repr(body))
+        let body = self.g.repr(body);
+        if open && !unified {
+            self.types.acyclic = [body.0, self.g.nodes.len() as u32];
+        }
+        Ok(body)
     }
 
     /// The parameters of the instance at `base` of the manifest of `ty`, a use
@@ -1666,6 +1746,64 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// The types of the parameters of the instance at `base` of the manifest
+    /// of a constructor `node`, each linked to what its arguments have there, as [`Checker::unify_arguments`] does without the occurrence
+    /// test of a variable that is new. `false` when an argument has another
+    /// structure as it stands, or two nodes where the parameters have one:
+    /// what is linked then is what the unification starts with. 1 step a node
+    /// of the parameters, and one [`Checker::lower`] a variable. (R5a-8)
+    fn bind_fitting(&mut self, node: Node, base: u32) -> bool {
+        let manifest = self.types.manifests[self.types.info(node.a).manifest as usize];
+        let under = self.projected.len();
+        for index in (0..node.arity()).rev() {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = self.types.roots[(manifest.params + index) as usize];
+            let argument = self.g.lists[(node.b + 1 + index) as usize];
+            self.projected.extend([argument, Ty(base + (root.0 & !RELATIVE))]);
+        }
+        let mut fits = true;
+        while fits && self.projected.len() > under {
+            #[cfg(test)]
+            super::steps::tick();
+            let param = self.projected.pop().expect("a parameter");
+            let argument = self.projected.pop().expect("its argument");
+            let [param, argument] = [param, argument].map(|ty| self.g.repr(ty));
+            if param == argument {
+                continue;
+            }
+            let [left, right] = [argument, param].map(|ty| self.g.nodes[ty.0 as usize]);
+            if param.0 >= base && right.tag() == VAR {
+                self.g.link(param, argument);
+                fits = left.level <= node.level || self.lower(argument, node.level).is_ok();
+                continue;
+            }
+            let plain = match left.tag() {
+                TUPLE => true,
+                CONSTR => left.a == right.a && self.types.info(left.a).flags & (ABBREV | ALIAS) == 0,
+                _ => false,
+            };
+            let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
+            if !plain
+                || param.0 < base
+                || kind(left) != kind(right)
+                || left.head & EXTENDED != 0
+            {
+                fits = false;
+                continue;
+            }
+            // One node, as after a unification: the body has the argument's.
+            self.g.link(param, argument);
+            fits = left.level <= node.level || self.lower(argument, node.level).is_ok();
+            for index in (0..left.arity()).rev() {
+                let pair = [left, right].map(|node| self.child(node, index).expect("a child"));
+                self.projected.extend(pair);
+            }
+        }
+        self.projected.truncate(under);
+        fits
     }
 
     /// The parameters of the instance at `base` of the manifest of a

@@ -513,7 +513,7 @@ impl Names {
         binding: Option<Ident>,
         top: bool,
     ) -> Result<(), Unsupported> {
-        let form = walk::function_form(a, f, top)?;
+        let form = walk::function_form(a, f, top);
         self.charge(self.free[&f].len())?;
         let mut ids = self.free[&f].clone();
         if let Some(id) = binding {

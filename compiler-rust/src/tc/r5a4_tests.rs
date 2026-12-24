@@ -10,7 +10,7 @@ use super::expand::DATATYPE;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
-use super::r5a3_tests::{linear, run};
+use super::r5a3_tests::{STAGE, linear, run};
 use super::scope::{DEPRECATED, WarningKind};
 use crate::parse_arena::{LocIdx, ParseArena};
 
@@ -33,6 +33,10 @@ fn generated_records_agree_with_todays_checker() {
             refused: 321,
             refused_later: 0,
             excluded: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
+            unasked: 0,
             not_built: 0,
             declined: 51,
             mutual: 18,
@@ -62,6 +66,10 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
             refused: 297,
             refused_later: 0,
             excluded: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
+            unasked: 0,
             not_built: 0,
             declined: 33,
             mutual: 467,
@@ -378,7 +386,7 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                     assert_eq!(old, Verdict::Rejected, "{text}");
                 } else {
                     assert_eq!(
-                        agree(Stage::Shapes, Refusals::OfTheSlice, &old, &new),
+                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
                         Agreement::Same,
                         "{text}"
                     );
