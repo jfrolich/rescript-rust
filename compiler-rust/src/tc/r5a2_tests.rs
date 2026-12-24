@@ -361,9 +361,7 @@ fn abbreviation(w: &mut World, type_index: u32, params: &[Ty], body: Ty) {
 
 /// The declared parameters of a type without `PLAIN_PARAMS`.
 fn parameters(w: &mut World, type_index: u32, params: &[Ty]) {
-    w.st.params_of.resize(type_index as usize + 1, NONE);
-    w.st.params_of[type_index as usize] = w.st.params.len() as u32;
-    w.st.params.extend_from_slice(params);
+    w.st.declared.add(type_index, params);
 }
 
 fn world() -> World {
@@ -1084,7 +1082,7 @@ fn the_declared_parameters_are_instantiated_not_bound() {
     w.st.strs.reset();
     let (arena, root) = parse("sh<string, string>");
     translate(&mut w, &arena, root, Policy::Extensible).unwrap();
-    let declared = w.st.params[w.st.params_of[w.sh as usize] as usize];
+    let declared = w.st.declared.nodes[w.st.declared.of[w.sh as usize] as usize];
     let node = w.c.g.nodes[declared.0 as usize];
     assert_eq!((node.tag(), node.level), (VAR, GENERIC));
     let outer = w.c.g.level;

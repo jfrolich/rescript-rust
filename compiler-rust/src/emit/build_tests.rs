@@ -873,6 +873,15 @@ mod one_tree {
         ("a float", 2, |a, n| number(a, Number::Float(FloatLit { f: ["1.5", "1.50", "0."][n as usize].into() }))),
         ("a zero", 1, |a, n| number(a, Number::Float(FloatLit { f: ["0.", "0.0"][n as usize].into() }))),
         ("an integer", 2, |a, n| number(a, Number::Int { i: if n == 1 { 98 } else { 97 }, c: (n == 2).then_some(97) })),
+        ("a number with a comment", 2, |a, n| {
+            let number = int(a, 0);
+            a.with_expr_comment(number, [Some("A"), Some("B"), None][n as usize])
+        }),
+        ("a pure call", 1, |a, n| {
+            let call = call(a, 0);
+            a.with_expr_comment(call, (n == 0).then_some("@__PURE__"))
+        }),
+        ("an undefined", 1, |a, n| a.expr(ExprKind::Undefined { is_unit: n == 1 })),
         ("a bigint", 2, |a, n| {
             number(a, Number::BigInt(BigIntLit { positive: n != 1, value: if n == 2 { "3" } else { "2" }.into() }))
         }),
@@ -940,10 +949,10 @@ mod one_tree {
             let info = a.jsx_id(info);
             a.expr(ExprKind::Jsx(info))
         }),
-        ("a function", 4, |a, n| {
+        ("a function", 5, |a, n| {
             let body = does(a, u32::from(n == 1));
             let directive = (n == 2).then(|| a.str("\"use strict\""));
-            let info = FunInfo { directive, async_: n == 3, ..header(a, if n == 4 { &[8] } else { &[7] }, body) };
+            let info = FunInfo { directive, async_: n == 3, return_unit: n == 5, ..header(a, if n == 4 { &[8] } else { &[7] }, body) };
             literal(a, info)
         }),
         ("a method", 1, |a, n| {
@@ -983,16 +992,19 @@ mod one_tree {
             let of = a.for_of_id(ForOfInfo { label: None, ident, iterable, body });
             doing(a, StmtKind::ForOf(of))
         }),
-        ("a switch", 4, |a, n| {
+        ("a switch", 6, |a, n| {
             let (value, one, two, default) = (var(a, 1), does(a, 0), does(a, u32::from(n == 1)), a.empty_block());
-            let clauses = vec![(0, case(one, n != 2)), (if n == 3 { 5 } else { 4 }, case(two, true))];
+            let mut clauses = vec![(0, case(one, n != 2)), (if n == 3 { 5 } else { 4 }, case(two, true))];
+            clauses[1].1.comment = (n != 5).then(|| a.str(if n == 6 { "B" } else { "A" }));
             let info = a.int_switch_id(IntSwitchInfo { clauses, default: (n == 4).then_some(default) });
             doing(a, StmtKind::IntSwitch(value, info))
         }),
-        ("a switch over tags", 2, |a, n| {
+        ("a switch over tags", 3, |a, n| {
             let (value, one) = (var(a, 1), does(a, 0));
-            let tag_type = [SwitchCaseTag::String("a".into()), SwitchCaseTag::String("b".into()), SwitchCaseTag::Null][n as usize].clone();
-            let info = a.string_switch_id(StringSwitchInfo { clauses: vec![StringClauseInfo { tag_type, clause: case(one, true) }], default: None });
+            let tag_type = [SwitchCaseTag::String("a".into()), SwitchCaseTag::String("b".into()), SwitchCaseTag::Null, SwitchCaseTag::String("a".into())][n as usize].clone();
+            let mut clause = case(one, true);
+            clause.comment = (n == 3).then(|| a.str("A"));
+            let info = a.string_switch_id(StringSwitchInfo { clauses: vec![StringClauseInfo { tag_type, clause }], default: None });
             doing(a, StmtKind::StringSwitch(value, info))
         }),
         ("a rest", 2, |a, n| {
@@ -1070,6 +1082,21 @@ mod one_tree {
         let (plain, one, two) = (call(&mut a, 0), call(&mut a, 0), call(&mut a, 0));
         let (one, two) = (a.with_expr_comment(one, Some("x")), a.with_expr_comment(two, Some("x")));
         assert!(crate::js_ir::equal::same_expression(&a, one, two) && !crate::js_ir::equal::same_expression(&a, plain, one));
+    }
+
+    /// A pair of nodes is one step of an explicit stack: ten times the nodes
+    /// take ten times the pairs, and nothing recurses.
+    #[test]
+    fn a_chain_of_the_js_ir_costs_its_length() {
+        let steps = |n: usize| {
+            let mut a = JsArena::new();
+            let [x, y] = [0, 1].map(|_| (0..n).fold(var(&mut a, 1), |value, _| a.expr(ExprKind::JsNot(value))));
+            let (same, steps) = crate::js_ir::equal::same_expression_steps(&a, x, y);
+            assert!(same);
+            steps
+        };
+        let run = move || assert_eq!([steps(1_000), steps(10_000)], [1_001, 10_001]);
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(run).unwrap().join().unwrap();
     }
 
     /// The same on the builder, whose nodes have a span.

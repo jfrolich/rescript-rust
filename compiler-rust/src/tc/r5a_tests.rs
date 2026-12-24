@@ -516,9 +516,7 @@ fn declare_shared(w: &mut World, name: &str) -> u32 {
         a: NONE,
         b: serial,
     });
-    w.st.params_of.resize(type_index as usize + 1, NONE);
-    w.st.params_of[type_index as usize] = w.st.params.len() as u32;
-    w.st.params.extend_from_slice(&[shared, shared]);
+    w.st.declared.add(type_index, &[shared, shared]);
     let name = w.scopes.names.intern(name);
     let binder =
         w.scopes

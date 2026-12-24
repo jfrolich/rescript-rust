@@ -8845,7 +8845,11 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    printer in use, `Builder::is_one_tree` for the seal. Two located
    nodes are two, so with a source map `r.b === null || r.b === undefined` stays two
    tests; so do two functions that bind a variable, `1.50` and `1.5`, `'a'` and
-   `97`. The seal asks its caller about the ids it was given (`Unit::is_one`).
+   `97`, `/* A */0` and `0`. The seal asks its caller about the ids it was given
+   (`Unit::is_one`). The two must answer alike, both ways: what is one tree to the
+   printer in use only, the seal prints twice; what is one to the seal only, it
+   prints once, and a call is lost. What the first reads and no row holds is listed
+   in `emit/builder_equal.rs`; `one_tree` asks both about each such pair.
    The naming pass and the replay do not ask: they read both targets. Two that are
    one tree have the same free variables and binders, so the second reserves the
    names the first has reserved and changes no name, printed or not.

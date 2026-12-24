@@ -45,6 +45,14 @@ function float() {
   return f(f(1.5) == null);
 }
 
+function unit() {
+  return f(f(undefined) === null || f() === undefined);
+}
+
+function comment() {
+  return f(f(/* [] */0) === null || f(0) === undefined);
+}
+
 function char() {
   return f(f(/* 'a' */97) === null || f(97) === undefined);
 }
@@ -268,6 +276,8 @@ export {
   imported,
   floats,
   float,
+  unit,
+  comment,
   char,
   bigints,
   strings,
