@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
-use crate::ident::{Ident, IdentFlags};
+use crate::ident::Ident;
 use crate::lambda::LamLoc;
 use crate::lambda::LetKind;
 use crate::lambda::arena::{LamArena, Node, View};
@@ -2313,201 +2313,6 @@ fn charge_logical_record_fields(
     Some(())
 }
 
-/// Normalize a RawLambda for structural comparison.
-/// - Alias lets are substituted (variable replaced by its definition)
-/// - Other let-bound variables get sequential normalized names
-/// - Locations are cleared
-///
-/// Returns None if the lambda is too complex (functions, letrec, loops, etc.)
-///
-/// Equivalent to OCaml's `Lambda.make_key`.
-fn make_key<B: RawLambdaBuilder>(b: &B, e: RawLambda) -> Option<RawLambda> {
-    type KeyEnv = Vec<(Ident, RawLambda)>;
-    fn tr_rec<B: RawLambdaBuilder>(
-        b: &B,
-        env: &mut KeyEnv,
-        e: RawLambda,
-        count: &mut i32,
-        next_id: &mut i32,
-    ) -> Option<RawLambda> {
-        *count += 1;
-        if *count > MAX_RAW {
-            return None; // Too big
-        }
-        match b.node(e) {
-            Node::Var(id) => {
-                let id = b.get().ident(id);
-                match env.iter().rev().find(|(key, _)| key.same(&id)) {
-                    Some((_, replacement)) => Some(*replacement),
-                    None => Some(e),
-                }
-            }
-            Node::Const(_) | Node::GlobalModule(_) => Some(e),
-            Node::Apply { func, args, info } => {
-                let func = tr_rec(b, env, func, count, next_id)?;
-                let args = tr_recs(b, env, &b.list(args), count, next_id)?;
-                let payload = b.get().apply_payload(info).clone();
-                Some(b.apply(
-                    func,
-                    &args,
-                    crate::lambda::ApInfo {
-                        loc: LamLoc::NONE,
-                        ..payload.info
-                    },
-                ))
-            }
-            Node::Let {
-                kind,
-                id,
-                value,
-                body,
-            } => {
-                let x = b.get().ident(id);
-                if kind == LetKind::Alias {
-                    // Ignore aliases -> substitute
-                    let ex = tr_rec(b, env, value, count, next_id)?;
-                    env.push((x, ex));
-                    let result = tr_rec(b, env, body, count, next_id);
-                    env.pop();
-                    return result;
-                }
-                if matches!(kind, LetKind::Strict | LetKind::StrictOpt)
-                    && matches!(b.as_var(body), Some(v) if v.same(&x))
-                {
-                    // Llet (Strict|StrictOpt, x, ex, Lvar v) when v same x -> tr_rec ex
-                    return tr_rec(b, env, value, count, next_id);
-                }
-                // Because of side effects, keep other lets with normalized names
-                let ex_norm = tr_rec(b, env, value, count, next_id)?;
-                let y = Ident::new(x.name(), *next_id, IdentFlags::NONE);
-                *next_id += 1;
-                let y_var = b.var(y);
-                env.push((x, y_var));
-                let body_norm = tr_rec(b, env, body, count, next_id);
-                env.pop();
-                Some(b.let_(kind, y, ex_norm, body_norm?))
-            }
-            Node::Prim { args, info } => {
-                let primitive = b.get().prim_payload(info).primitive.clone();
-                let args = b.list(args);
-                charge_logical_record_fields(count, &primitive, args.len())?;
-                let args = tr_recs(b, env, &args, count, next_id)?;
-                Some(b.prim(primitive, &args, LamLoc::NONE))
-            }
-            Node::Switch { scrut, .. } => {
-                let (_, sw) = b.switch_parts(e).expect("switch node");
-                let scrut_norm = tr_rec(b, env, scrut, count, next_id)?;
-                let mut consts = Vec::with_capacity(sw.sw_consts.len());
-                for (tag, act) in sw.sw_consts {
-                    consts.push((tag, tr_rec(b, env, act, count, next_id)?));
-                }
-                let mut blocks = Vec::with_capacity(sw.sw_blocks.len());
-                for (tag, act) in sw.sw_blocks {
-                    blocks.push((tag, tr_rec(b, env, act, count, next_id)?));
-                }
-                let fail = match sw.sw_failaction {
-                    None => None,
-                    Some(fail) => Some(tr_rec(b, env, fail, count, next_id)?),
-                };
-                Some(b.switch(
-                    scrut_norm,
-                    RawLambdaSwitch {
-                        sw_consts_full: sw.sw_consts_full,
-                        sw_consts: consts,
-                        sw_blocks_full: sw.sw_blocks_full,
-                        sw_blocks: blocks,
-                        sw_failaction: fail,
-                        sw_dispatch: sw.sw_dispatch,
-                    },
-                ))
-            }
-            Node::StringSwitch { .. } => {
-                let (scrut, cases, default) = b.string_switch_parts(e).expect("string switch");
-                let scrut_norm = tr_rec(b, env, scrut, count, next_id)?;
-                let mut norm_cases = Vec::with_capacity(cases.len());
-                for (s, act) in cases {
-                    norm_cases.push((s, tr_rec(b, env, act, count, next_id)?));
-                }
-                let default = match default {
-                    None => None,
-                    Some(default) => Some(tr_rec(b, env, default, count, next_id)?),
-                };
-                Some(b.string_switch(scrut_norm, &norm_cases, default))
-            }
-            Node::StaticRaise { label, args } => {
-                let args = tr_recs(b, env, &b.list(args), count, next_id)?;
-                Some(b.static_raise(label, &args))
-            }
-            Node::StaticCatch {
-                body,
-                handler,
-                info,
-            } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let handler = tr_rec(b, env, handler, count, next_id)?;
-                Some(b.push(Node::StaticCatch {
-                    body,
-                    handler,
-                    info,
-                }))
-            }
-            Node::TryWith { body, id, handler } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let handler = tr_rec(b, env, handler, count, next_id)?;
-                Some(b.push(Node::TryWith { body, id, handler }))
-            }
-            Node::TryFinally { body, finally } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let finally = tr_rec(b, env, finally, count, next_id)?;
-                Some(b.try_finally(body, finally))
-            }
-            Node::If { cond, then_, else_ } => {
-                let cond = tr_rec(b, env, cond, count, next_id)?;
-                let then_ = tr_rec(b, env, then_, count, next_id)?;
-                let else_ = tr_rec(b, env, else_, count, next_id)?;
-                Some(b.if_raw(cond, then_, else_))
-            }
-            Node::Sequence(e1, e2) => {
-                let e1 = tr_rec(b, env, e1, count, next_id)?;
-                let e2 = tr_rec(b, env, e2, count, next_id)?;
-                Some(b.seq(e1, e2))
-            }
-            Node::Assign { id, value } => {
-                let value = tr_rec(b, env, value, count, next_id)?;
-                Some(b.push(Node::Assign { id, value }))
-            }
-            // OCaml `Lambda.make_key` after #8348:
-            // `Lbreak -> Lbreak | Lcontinue -> Lcontinue`.
-            Node::Break | Node::Continue => Some(e),
-            // Functions, letrec, loops are not simple
-            Node::LetRec { .. }
-            | Node::Function { .. }
-            | Node::For { .. }
-            | Node::ForOf { .. }
-            | Node::ForAwaitOf { .. }
-            | Node::While(..) => None,
-        }
-    }
-
-    fn tr_recs<B: RawLambdaBuilder>(
-        b: &B,
-        env: &mut KeyEnv,
-        es: &[RawLambda],
-        count: &mut i32,
-        next_id: &mut i32,
-    ) -> Option<Vec<RawLambda>> {
-        es.iter()
-            .map(|e| tr_rec(b, env, *e, count, next_id))
-            .collect()
-    }
-
-    // OCaml's `Lambda.make_key` extends a tiny identifier environment with
-    // `Ident.add` while capped by `max_raw = 32`
-    // (`compiler/ml/lambda.ml:432-466`). Use a stack of bindings here instead
-    // of cloning a hash table for every normalized `let`.
-    tr_rec(b, &mut Vec::new(), e, &mut 0, &mut 0)
-}
-
 /// Writes `e`'s `Lambda.make_key` to `out`; `None` when the term has no key.
 /// One pass over at most `MAX_RAW` nodes.
 fn write_key<B: RawLambdaBuilder>(b: &B, e: RawLambda, out: &mut KeyOut<'_>) -> Option<()> {
@@ -3224,17 +3029,52 @@ fn apply_catch_delayed<B: RawLambdaBuilder>(
 }
 
 // ============================================================================
-// raw_static_raise — The raw action's static-raise shape
+// as_exit_call: a jump to a static exit, with its arguments
 // ============================================================================
 
-/// `raw_action r` (`compiler/ml/matching.ml:479-482`) when it is a static
-/// raise: `make_key r`, or `r` itself when `make_key` fails.
-fn raw_static_raise<B: RawLambdaBuilder>(b: &B, l: RawLambda) -> Option<(i32, Vec<RawLambda>)> {
-    let raw = make_key(b, l).unwrap_or(l);
-    match b.node(raw) {
-        Node::StaticRaise { label, args } => Some((label, b.list(args))),
-        _ => None,
+/// What a jump under its alias bindings is to the handler of one exit.
+#[derive(Debug, PartialEq)]
+enum ExitCall {
+    /// It jumps to the handler, with these arguments.
+    ToHandler(Vec<RawLambda>),
+    /// It jumps to another exit.
+    Elsewhere,
+}
+
+/// The static raise `lam` is under its alias bindings, or `None`. The
+/// bindings are dropped with `lam`, so for the handler of `exit` they are
+/// substituted into the arguments, which keep their locations
+/// (matching.ml:2553 `as_exit_call`; a `make_key` has none). Cost: one step
+/// per binding, plus, for that handler and with a binding, the size of the
+/// bound values and the arguments as they stand: a substituted term is
+/// shared, not walked again.
+fn as_exit_call<B: RawLambdaBuilder>(b: &B, lam: RawLambda, exit: i32) -> Option<ExitCall> {
+    let mut end = lam;
+    let args = loop {
+        match b.node(end) {
+            Node::StaticRaise { label, args } if label == exit => break b.list(args),
+            Node::StaticRaise { .. } => return Some(ExitCall::Elsewhere),
+            Node::Let {
+                kind: LetKind::Alias,
+                body,
+                ..
+            } => end = body,
+            _ => return None,
+        }
+    };
+    let mut env = crate::fast_hash::AHashMap::default();
+    let mut lam = lam;
+    while let Node::Let {
+        id, value, body, ..
+    } = b.node(lam)
+    {
+        let id = b.get().ident(id);
+        let value = b.subst_terms(&env, value);
+        env.insert(id, value);
+        lam = body;
     }
+    let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
+    Some(ExitCall::ToHandler(args))
 }
 
 // ============================================================================
@@ -4263,6 +4103,9 @@ struct Split<'p, 'a, B: RawLambdaBuilder> {
     argo: &'a Option<Ident>,
     args: &'a MatchArgs,
     next_raise: &'a mut i32,
+    /// An or-pattern names the whole value, which no variable is bound to
+    /// (`argo`): the result is of no use (`split_precompile`).
+    cannot_flatten: bool,
 }
 
 impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
@@ -4757,6 +4600,7 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                                 argo: &argo,
                                 args: &arg_tail,
                                 next_raise: &mut *self.next_raise,
+                                cannot_flatten: false,
                             }
                             .split_or(var_cls, var_def);
 
@@ -4891,10 +4735,10 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                             orp,
                         );
 
-                        let new_body = match exploded {
-                            Ok(b) => b,
-                            Err(_) => panic!("do_cases_or: Cannot_flatten"),
-                        };
+                        let new_body = exploded.unwrap_or_else(|CannotFlatten| {
+                            self.cannot_flatten = true;
+                            Vec::new()
+                        });
 
                         let mat = vec![vec![*orp]];
                         let mut new_handlers = vec![(mat, or_num, vars, orpm)];
@@ -4938,7 +4782,9 @@ fn dont_precompile_var<'p>(
 }
 
 /// Top-level split_precompile.
-/// Equivalent to OCaml's `split_precompile`.
+/// Equivalent to OCaml's `split_precompile`. `CannotFlatten` when an
+/// or-pattern names the whole value and `argo` is `None`
+/// (matching.ml:695).
 pub fn split_precompile<'p, B: RawLambdaBuilder>(
     ctx_ref: Option<&TypeContext>,
     pa: &'p PatArena<'p>,
@@ -4946,17 +4792,21 @@ pub fn split_precompile<'p, B: RawLambdaBuilder>(
     argo: &Option<Ident>,
     pm: &PatternMatching<'p>,
     next_raise: &mut i32,
-) -> (PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>) {
-    let (info, nexts) = Split {
+) -> Result<(PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>), CannotFlatten> {
+    let mut split = Split {
         ctx_ref,
         pa,
         arena,
         argo,
         args: &pm.args,
         next_raise,
+        cannot_flatten: false,
+    };
+    let (info, nexts) = split.split_or(pm.cases.clone(), pm.default.clone());
+    if split.cannot_flatten {
+        return Err(CannotFlatten);
     }
-    .split_or(pm.cases.clone(), pm.default.clone());
-    (info.me, nexts)
+    Ok((info.me, nexts))
 }
 
 /// OCaml compiler/ml/matching.ml:814-846 accumulates rows with `::` and
@@ -8282,8 +8132,8 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                 match compile_fun(ctx_i, pm) {
                     Ok((handler_i, total_i)) => {
                         add_raised_exits(&*b.get(), raised, handler_i);
-                        match raw_static_raise(b, r) {
-                            Some((j, args)) if j == *i => {
+                        match as_exit_call(b, r, *i) {
+                            Some(ExitCall::ToHandler(args)) => {
                                 let body = vars
                                     .iter()
                                     .zip(args.iter())
@@ -8300,11 +8150,9 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                                     rem,
                                 )
                             }
-                            Some((_, args)) => {
-                                // OCaml `compiler/ml/matching.ml:2375-2388`
-                                // skips a handler when `raw_action r` is a
-                                // different static raise.
-                                drop(args);
+                            // matching.ml:2597: `r` jumps elsewhere, so
+                            // the handler is skipped.
+                            Some(ExitCall::Elsewhere) => {
                                 do_rec(cx, compile_fun, raised, (r, total_r), ctx, rem)
                             }
                             None => do_rec(
@@ -8715,6 +8563,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
                 argo: &argo,
                 args: &new_args,
                 next_raise: next_raise_count,
+                cannot_flatten: false,
             }
             .split_or(cases, default);
             let first_match = info.me;
@@ -9547,20 +9396,17 @@ fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
     }
 }
 
-/// Cannot_flatten exception — used by flatten_pattern.
-struct CannotFlattenExn;
-
 /// Flatten a pattern into its tuple components.
 /// Equivalent to OCaml's `flatten_pattern`.
 fn flatten_pattern<'p>(
     pa: &PatArena<'p>,
     size: usize,
     p: &'p Pattern,
-) -> Result<Vec<&'p Pattern>, CannotFlattenExn> {
+) -> Result<Vec<&'p Pattern>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_tuple(args) => Ok(pa.pats(*args).collect()),
         PatternDesc::Tpat_any => Ok(omegas(size)),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9571,7 +9417,7 @@ fn flatten_pat_line<'p>(
     size: usize,
     p: &'p Pattern,
     k: Vec<Vec<&'p Pattern>>,
-) -> Result<Vec<Vec<&'p Pattern>>, CannotFlattenExn> {
+) -> Result<Vec<Vec<&'p Pattern>>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_any => {
             let mut result = vec![omegas(size)];
@@ -9588,7 +9434,7 @@ fn flatten_pat_line<'p>(
             flatten_pat_line(pa, size, pa.pat(*p1), k)
         }
         PatternDesc::Tpat_alias(p, _, _) => flatten_pat_line(pa, size, pa.pat(*p), k),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9598,12 +9444,12 @@ fn flatten_cases<'p>(
     pa: &PatArena<'p>,
     size: usize,
     cases: &[Clause<'p>],
-) -> Result<Vec<Clause<'p>>, CannotFlattenExn> {
+) -> Result<Vec<Clause<'p>>, CannotFlatten> {
     cases
         .iter()
         .map(|(ps, action)| match ps.as_slice() {
             [p] => Ok((flatten_pattern(pa, size, p)?, action.clone())),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
         .collect()
 }
@@ -9614,12 +9460,12 @@ fn flatten_matrix<'p>(
     pa: &PatArena<'p>,
     size: usize,
     pss: &Matrix<'p>,
-) -> Result<Matrix<'p>, CannotFlattenExn> {
+) -> Result<Matrix<'p>, CannotFlatten> {
     pss.iter()
         .rev()
         .try_fold(Vec::new(), |r, ps| match ps.as_slice() {
             [p] => flatten_pat_line(pa, size, p, r),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
 }
 
@@ -9629,7 +9475,7 @@ fn flatten_def<'p>(
     pa: &PatArena<'p>,
     size: usize,
     def: &DefaultEnv<'p>,
-) -> Result<DefaultEnv<'p>, CannotFlattenExn> {
+) -> Result<DefaultEnv<'p>, CannotFlatten> {
     def.iter()
         .map(|(pss, i)| Ok((flatten_matrix(pa, size, pss)?, *i)))
         .collect()
@@ -9642,7 +9488,7 @@ fn flatten_pm<'p>(
     size: usize,
     args: MatchArgs,
     pm: &PatternMatching<'p>,
-) -> Result<PatternMatching<'p>, CannotFlattenExn> {
+) -> Result<PatternMatching<'p>, CannotFlatten> {
     Ok(PatternMatching {
         args,
         cases: flatten_cases(pa, size, &pm.cases)?,
@@ -9657,7 +9503,7 @@ fn flatten_precompiled<'p>(
     size: usize,
     args: &MatchArgs,
     pmh: PmHalfCompiled<'p>,
-) -> Result<PmHalfCompiled<'p>, CannotFlattenExn> {
+) -> Result<PmHalfCompiled<'p>, CannotFlatten> {
     match pmh {
         PmHalfCompiled::Pm(pm) => Ok(PmHalfCompiled::Pm(flatten_pm(pa, size, args.clone(), &pm)?)),
         PmHalfCompiled::PmOr(por) => {
@@ -9671,7 +9517,7 @@ fn flatten_precompiled<'p>(
                     let flat_mat = flatten_matrix(pa, size, &mat)?;
                     Ok((flat_mat, i, vars, pm))
                 })
-                .collect::<Result<_, CannotFlattenExn>>()?;
+                .collect::<Result<_, CannotFlatten>>()?;
             let flat_or_matrix = flatten_matrix(pa, size, &or_matrix)?;
             Ok(PmHalfCompiled::PmOr(PmOrCompiled {
                 body: flat_body,
@@ -9769,9 +9615,9 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
     };
 
     // Try flatten optimization first
-    let result = (|| -> Result<RawLambda, CannotFlattenExn> {
+    let result = (|| -> Result<RawLambda, CannotFlatten> {
         let (next, nexts) =
-            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count);
+            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count)?;
 
         let size = paraml.len();
 
@@ -9789,7 +9635,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
                 let flat = flatten_precompiled(pa, size, &args, pm)?;
                 Ok((e, flat))
             })
-            .collect::<Result<_, CannotFlattenExn>>()?;
+            .collect::<Result<_, CannotFlatten>>()?;
 
         let mut compile_fn = |partial: &Partial,
                               ctx: CtxId,
@@ -9809,7 +9655,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
             &flat_next,
             &flat_nexts,
         )
-        .map_err(|_| CannotFlattenExn)?;
+        .map_err(|_| CannotFlatten)?;
 
         let result = idl.iter().zip(paraml.iter()).rev().fold(
             match &partial {
@@ -9831,7 +9677,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
 
     match result {
         Ok(lam) => lam,
-        Err(CannotFlattenExn) => {
+        Err(CannotFlatten) => {
             // Fallback: compile without flattening
             match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm1, next_raise_count) {
                 Ok((lambda, total)) => match &partial {
@@ -9929,6 +9775,75 @@ mod tests {
                 right: Vec::new(),
             })
             .collect()
+    }
+
+    /// `alias x0 = arg; alias x1 = f(x0); ...; raise 7 (x_n)`, with a located
+    /// `f`, and its bindings.
+    fn aliased_raise(b: &RawArena, n: i32) -> super::RawLambda {
+        use super::*;
+        let ids: Vec<Ident> = (0..=n)
+            .map(|i| Ident::new("x", 100 + i, crate::ident::IdentFlags::NONE))
+            .collect();
+        let raise = b.static_raise(7, &[b.var(ids[n as usize])]);
+        (0..=n as usize).rev().fold(raise, |body, i| {
+            let read = b.var(if i == 0 {
+                Ident::new("arg", 1, crate::ident::IdentFlags::NONE)
+            } else {
+                ids[i - 1]
+            });
+            let value = b.prim(
+                crate::raw_lambda::Primitive::Pnot,
+                &[read],
+                crate::lambda::LamLoc::NONE,
+            );
+            b.let_(LetKind::Alias, ids[i], value, body)
+        })
+    }
+
+    #[test]
+    fn an_exit_call_is_seen_through_its_aliases() {
+        use super::*;
+        let b = &RawArena::new();
+        // Another handler's jump: nothing is built.
+        let raise = aliased_raise(b, 2);
+        let before = b.get().node_count();
+        assert_eq!(as_exit_call(b, raise, 8), Some(ExitCall::Elsewhere));
+        assert_eq!(b.get().node_count(), before);
+        // This handler's: `not (not (not arg))`, no alias left.
+        let Some(ExitCall::ToHandler(args)) = as_exit_call(b, raise, 7) else {
+            panic!("a jump to the handler")
+        };
+        let [mut arg] = args[..] else {
+            panic!("one argument")
+        };
+        for _ in 0..3 {
+            let Node::Prim { args, .. } = b.node(arg) else {
+                panic!("a bound value")
+            };
+            arg = b.list(args)[0];
+        }
+        assert_eq!(b.as_var(arg).unwrap().name(), "arg");
+        // A strict binding is no alias, and a value is no jump.
+        let x = Ident::create_local("x");
+        let strict = b.let_(LetKind::Strict, x, b.unit(), raise);
+        assert_eq!(as_exit_call(b, strict, 7), None);
+        assert_eq!(as_exit_call(b, b.unit(), 7), None);
+    }
+
+    /// Each binding is walked once: what an earlier one was replaced by is
+    /// shared, not walked again.
+    #[test]
+    fn an_exit_call_costs_the_same_per_alias() {
+        use super::*;
+        let made = [1_000, 10_000].map(|n| {
+            let b = &RawArena::new();
+            let raise = aliased_raise(b, n);
+            let before = b.get().node_count();
+            as_exit_call(b, raise, 7).expect("a jump");
+            b.get().node_count() - before
+        });
+        // One value rebuilt per alias, but for the first, which reads none.
+        assert_eq!(made, [1_000, 10_000]);
     }
 
     fn keys(jumps: &super::Jumps<'_>) -> Vec<(i32, usize)> {
@@ -10104,7 +10019,8 @@ mod tests {
         let mut next_raise = 0;
         let mut default_rows = Vec::new();
         let steps = row_comparisons(|| {
-            let (first, nexts) = split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
             let PmHalfCompiled::Pm(first) = first else {
                 panic!("the first group is a plain matching");
             };
@@ -10134,7 +10050,7 @@ mod tests {
             let mut next_raise = 0;
             let steps = row_comparisons(|| {
                 let (first, nexts) =
-                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
                 assert!(nexts.is_empty());
                 let PmHalfCompiled::Pm(first) = first else {
                     panic!("one plain matching");
@@ -10168,7 +10084,8 @@ mod tests {
         ) -> u64 {
             let before = WORK_LIST_STEPS.with(|steps| steps.get());
             let mut next_raise = 0;
-            let (first, nexts) = split_precompile(None, pa, arena, &None, pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, pa, arena, &None, pm, &mut next_raise).unwrap();
             assert!(nexts.is_empty());
             assert_eq!(next_raise, 0);
             let PmHalfCompiled::Pm(first) = first else {

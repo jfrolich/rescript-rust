@@ -6805,16 +6805,8 @@ mod tests {
     ///   nodes share (200-202) and a later instance links to the node,
     ///   as on the old side (`ctype::record_trace_expansions`,
     ///   types/ctype.rs). The new side expands no trace yet; owed by
-    ///   the design turn after R3s;
-    /// - 4,000,069: `a3` (a nullary abbreviation whose head, through
-    ///   `t0 := k<int>`, is a member) against a function type at a lower
-    ///   level. unify2 expands `a3` first, and `try_expand_head` adds
-    ///   the chain of `a3` to the set of the head (ctype.ml:1271-1276);
-    ///   `update_level` then refuses `a3` itself (587-589): the pair is
-    ///   `a3` and a variable, and `a3` keeps its level, as on the new
-    ///   side. The old side lowers `a3` and reports a node below it.
-    const EXPLAINED_INSTANCES_DIFFER: [u64; 5] =
-        [4_000_069, 8_000_098, 11_000_046, 17_000_064, 20_000_132];
+    ///   the design turn after R3s.
+    const EXPLAINED_INSTANCES_DIFFER: [u64; 4] = [8_000_098, 11_000_046, 17_000_064, 20_000_132];
 
     /// The acceptance test of R3s on generated cases (section 8.11;
     /// decisions 103 and 110): the fixed cases of
