@@ -146,14 +146,12 @@ impl<'a> Checker<'a> {
                         // attributes; the pattern is not mapped.
                         self.expr(vb.pvb_expr)?;
                         self.attributes(&vb.pvb_attributes)?;
-                        // bs_builtin_ppx.ml:590-601: an `@inline` string
-                        // binding reads the expression's semantic string.
-                        if find_inline_payload_expr(&vb.pvb_attributes, self.arena).is_some() {
+                        // bs_builtin_ppx.ml:526-539.
+                        if has_inline_attr(&vb.pvb_attributes, self.arena) {
                             let expr = self.arena.get_expr(vb.pvb_expr);
-                            inline_string_semantic(
-                                crate::ast_payload::unwrap_braces(self.arena, expr),
-                                self.arena,
-                            )?;
+                            if inline_const_of_expression(expr, self.arena)?.is_some() {
+                                self.attributes_inline_discards(&vb.pvb_attributes)?;
+                            }
                         }
                         Ok(())
                     }
@@ -223,6 +221,23 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `Bs_builtin_ppx.succeed`: a declaration `@inline` replaces by its
+    /// constant loses its attributes, so the ones the sweep checks are
+    /// reported here. OCaml marks the `@inline` itself used, which neither
+    /// check asks about. O(attributes).
+    fn attributes_inline_discards(&mut self, attrs: &[Attribute]) -> PpxResult<()> {
+        if attrs.len() == 1 {
+            return Ok(());
+        }
+        for attr in attrs {
+            if let Some(error) = check_removed_ocaml_attribute(attr, self.arena) {
+                return Err(error);
+            }
+            warn_unused_attribute(attr, self.arena, &mut self.warnings);
+        }
+        Ok(())
+    }
+
     /// `signature = List.map signature_item` (ast_mapper.ml:473).
     pub(super) fn signature(&mut self, items: &[SignatureItem]) -> PpxResult<()> {
         for item in items {
@@ -246,10 +261,12 @@ impl<'a> Checker<'a> {
             }
             SignatureItemDesc::Psig_value(vd) => {
                 self.attributes(&vd.pval_attributes)?;
-                // bs_builtin_ppx.ml:471-480: the semantic string of an
-                // `@inline` string payload.
-                if let Some(expr) = find_inline_payload_expr(&vd.pval_attributes, self.arena) {
-                    inline_string_semantic(expr, self.arena)?;
+                // bs_builtin_ppx.ml:471-486: the constant's declaration takes
+                // its place, and its type is not mapped.
+                if let Some(expr) = find_inline_payload_expr(&vd.pval_attributes, self.arena)
+                    && inline_const_of_expression(expr, self.arena)?.is_some()
+                {
+                    return self.attributes_inline_discards(&vd.pval_attributes);
                 }
                 self.value_description(vd)
             }
