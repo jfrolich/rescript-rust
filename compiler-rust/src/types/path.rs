@@ -337,6 +337,15 @@ impl Path {
         std::ptr::eq(self.0.class(), other.0.class())
     }
 
+    /// Whether the two are one interned path: names, flags and positions
+    /// agree too. [`Path::same`] and `==` compare a stamped identifier by its
+    /// stamp alone, so across two units they hold for `t#row/1001` and
+    /// `t/1001`. Cost: one pointer comparison.
+    #[inline]
+    pub(crate) fn identical(&self, other: &Path) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+
     /// Hash consistent with [`Path::same`] (and with `Hash`).
     #[inline]
     pub fn same_hash(&self) -> u64 {
