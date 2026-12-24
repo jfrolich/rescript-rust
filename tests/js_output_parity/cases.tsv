@@ -79,3 +79,7 @@ tests/js_output_parity/fixtures/function_body_source_map
 tests/js_output_parity/fixtures/runtime_tag_literals.res	
 tests/js_output_parity/fixtures/integer_tag_literals.res	
 tests/js_output_parity/fixtures/effect_values.res	
+tests/js_output_parity/fixtures/integer_constant_edges.res	
+tests/js_output_parity/fixtures/no_builtin_ppx_externals.res	-bs-no-builtin-ppx
+tests/js_output_parity/fixtures/no_builtin_ppx_externals_no_interface.res	-bs-no-builtin-ppx -bs-jsx 4
+tests/js_output_parity/fixtures/numeric_polyvar_names.res	
