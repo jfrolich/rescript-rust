@@ -25,6 +25,6 @@ module Functor: (
 }
 
 let firstClass: module(Clock)
-let local: unit => {"size": int}
+let local: array<int> => {"size": int}
 let unpacked: module(Clock) => float
 let results: (string, string, string, string, int, float, int, {..}, bool)

@@ -72,12 +72,12 @@ let firstClass = module(
   }: Clock
 )
 
-let local = () => {
+let local = xs => {
   module L = {
     @obj external make: (~size: int, ~kind: @as("k") _) => {"size": int} = ""
     @set_index external set: (array<int>, int, int) => unit = ""
   }
-  L.set([1], 0, 2)
+  L.set(xs, 0, 2)
   L.make(~size=1)
 }
 
