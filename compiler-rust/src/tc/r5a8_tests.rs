@@ -313,8 +313,7 @@ const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
         "type rec t0<'a> = array<'x> constraint 'a = t0<'x>",
         Refuses,
     ),
-    // The body names a variable that no parameter gives; today's checker
-    // accepts the first (CHECKER_DEPARTURES, G-7).
+    // The body names a variable that no parameter gives.
     (
         "type rec t0<'a> = option<'x> constraint 'a = t0<'x>",
         Refuses,

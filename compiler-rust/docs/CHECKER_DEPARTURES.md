@@ -29914,12 +29914,11 @@ errors of today's checker, which refuses what OCaml accepts.
   OCaml accepts it, as does the new checker; today's checker refuses it. The
   oracle counts such units with those of G-1 (`Tally::tied`).
 
-- **G-7, open: wrong programs accepted.** A variable of the body that only a
-  constraint on the declaration's own type names:
-  `type rec t0<'a> = array<'x> constraint 'a = t0<'x>`, and the same with
-  `option<'x>`. OCaml: "In this definition, a type variable cannot be deduced
-  from the type parameters", at the declaration. The new checker refuses them
-  (`USES_IN_CONSTRAINTS` in `r5a8_tests.rs`).
+- **G-7, fixed.** A variable of the body that only a constraint on the
+  declaration's own type names, `type rec t0<'a> = array<'x> constraint 'a =
+  t0<'x>`, was accepted. OCaml: "In this definition, a type variable cannot be
+  deduced from the type parameters". Fixture
+  `super_errors/fixtures/variance_not_deduced_own_abbreviation.res`.
 
 ### Accepted here and not by OCaml, and the other way round
 
