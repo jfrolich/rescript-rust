@@ -2197,9 +2197,19 @@ impl Checker {
     /// lookup a copied node. (R3s; decisions 101 and 107)
     pub fn copy_in(&mut self, root: Ty) -> Ty {
         let copied = self.copy(root);
+        self.join_copies();
+        copied
+    }
+
+    /// The second half of [`Checker::copy_in`], after a copy session of
+    /// either kind ([`Checker::copy`], [`Checker::instance_partial`]): the
+    /// copies of members join their sets. The forwarding row of the end of a
+    /// row `instance_partial` copied has
+    /// [`ROW_COPIED`](super::partial::ROW_COPIED).
+    pub(super) fn join_copies(&mut self) {
         // `Some env when Env.has_local_constraints env` (ctype.ml:771).
         if self.gadt & (GADT_MEMBER | GADT_LOCAL) != GADT_MEMBER | GADT_LOCAL {
-            return copied;
+            return;
         }
         // A source whose copy was added is marked: an outer scope that
         // holds it too adds nothing (`gadt_instance_level` answers the
@@ -2226,12 +2236,17 @@ impl Checker {
                     continue;
                 }
                 self.instance_marks[source.0 as usize] = generation;
-                let target = self.g.repr(Ty(forward.target));
+                let target = if forward.target & super::partial::ROW_COPIED == 0 {
+                    self.g.repr(Ty(forward.target))
+                } else if let Some(constructor) = self.copied_row_constructor(forward.target) {
+                    constructor
+                } else {
+                    continue;
+                };
                 self.push_instance(scope, target);
             }
             scope = row.parent;
         }
-        copied
     }
 
     /// `unify_var` (compiler/ml/ctype.ml:2748-2767): unify a variable that

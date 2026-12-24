@@ -85,6 +85,7 @@ pub mod canonical;
 // completed (CHECKER_REWRITE.md, "R3 as designed"). `expand` and `relate`
 // are complete; `rows` and `unify` still carry theirs.
 pub mod expand;
+pub mod partial;
 pub mod relate;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
