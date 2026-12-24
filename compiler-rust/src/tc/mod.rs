@@ -97,9 +97,10 @@ pub mod name_table;
 pub mod names;
 pub mod scope;
 
-// R5a skeleton: bodies are `todo!`. Each build slice removes the allowance
-// from the module it completes (CHECKER_REWRITE.md, "R5a as designed").
-#[allow(dead_code, unused_variables)]
+// R5a: type declarations and annotations (CHECKER_REWRITE.md, "R5a as
+// designed" and what follows it). Nothing calls them outside tests until
+// `check_unit` takes a unit (R5a-10), so they are dead code to a build.
+#[allow(dead_code)]
 pub(crate) mod decl;
 #[allow(dead_code)]
 pub(crate) mod walk;
@@ -129,3 +130,5 @@ mod decl_oracle;
 mod r5a_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a2_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a3_tests;

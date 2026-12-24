@@ -21,9 +21,9 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, IMPORTED, Key, MEMBER_DEPRECATED, NONE,
-    Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved, ResolvedKind,
-    Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
+    ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
+    NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
+    ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
 };
 use super::segment::{FUNCTOR_SCOPE, ModuleTypeRow, PathRow, Segment, SignatureKind};
 
@@ -546,6 +546,77 @@ impl Scopes {
         #[cfg(test)]
         super::steps::tick();
         self.binders.used[binder.0 as usize] |= bits;
+    }
+
+    /// The use of a type of this unit (`Env.mark_type_used`,
+    /// compiler/ml/env.ml:1222-1225, with the callbacks
+    /// `transl_type_decl` puts around it for a recursive group,
+    /// compiler/ml/typedecl.ml:1528-1548). Every use of a binder of kind
+    /// [`BinderKind::Type`] goes through here; [`Scopes::mark`] is for the
+    /// others.
+    ///
+    /// While a declaration of a recursive group is translated
+    /// ([`Scopes::declare`]), a use of a type of the SAME group is not a
+    /// use: it is recorded for the declaration (`slot := (name, td) ::
+    /// !slot`) and counts when that declaration is used. Any other use sets
+    /// `USED` and then marks what was recorded for the type, and what was
+    /// recorded for those (`List.iter mark_type_used (get_ref slot);
+    /// old_callback ()`). So a group that only names itself is unused, and
+    /// a declaration used from outside makes used what it names.
+    ///
+    /// Cost: 1 step, and for the first use of a type of a recursive group 1
+    /// step a use recorded for the types it reaches; each record is walked
+    /// once in a unit. (R5a-3)
+    pub fn mark_type(&mut self, binder: Binder) {
+        #[cfg(test)]
+        super::steps::tick();
+        // `NONE` is above every binder.
+        if binder.0 >= self.group {
+            let at = self.declaring as usize;
+            if at >= self.uses_of.len() {
+                self.uses_of.resize(at + 1, NONE);
+            }
+            let next = std::mem::replace(&mut self.uses_of[at], self.group_uses.len() as u32);
+            self.group_uses.push(GroupUse {
+                used: binder.0,
+                next,
+            });
+            return;
+        }
+        let mut binder = binder.0;
+        loop {
+            let used = &mut self.binders.used[binder as usize];
+            if *used & USED == 0 {
+                *used |= USED;
+                let mut row = self.uses_of.get(binder as usize).copied().unwrap_or(NONE);
+                while row != NONE {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let GroupUse { used, next } = self.group_uses[row as usize];
+                    self.marking.push(used);
+                    row = next;
+                }
+            }
+            match self.marking.pop() {
+                Some(next) => binder = next,
+                None => return,
+            }
+        }
+    }
+
+    /// O(1), no step: `current_slot := Some slot` of the recursive group
+    /// whose first binder is `group`, for the declaration with binder
+    /// `binder` (compiler/ml/typedecl.ml:1551). (R5a-3)
+    pub fn declare(&mut self, group: Binder, binder: Binder) {
+        self.group = group.0;
+        self.declaring = binder.0;
+    }
+
+    /// O(1), no step: `current_slot := None` (compiler/ml/typedecl.ml:
+    /// 1575). (R5a-3)
+    pub fn declared(&mut self) {
+        self.group = NONE;
+        self.declaring = NONE;
     }
 
     /// The walk chose `found` for a use of `key` at `loc`
