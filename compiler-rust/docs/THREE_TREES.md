@@ -8556,6 +8556,24 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = <C />
    ```
 
+8. *An assignment to an item of a literal.* OCaml builds the target with the
+   rule for reads, "an item of an array literal is that item"
+   (js_exp_make.ml:530, #3084), and does the same for an immutable literal of
+   two or more items that is bound to a variable
+   (js_pass_flatten_and_mark_dead.ml:270-289). It writes `x = 2` for the first
+   line, which assigns another variable, and `1 = 2` for the second, which does
+   not parse. The compiler in use and the new side write `[x][0] = 2`,
+   `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
+   somewhere from `t`. The rule is in the pass both sides run
+   (`Substitute::assignment_target`); T4e has to take it over.
+   `tests/build_tests/js_set_of_literal` runs the programs.
+
+   ```rescript
+   let f = x => { Array.set([x], 0, 2); x }
+   let g = () => Array.setUnsafe([1], 0, 2)
+   let h = x => { let t = (x, 1); setItem(t, 0, 5); (x, t) }
+   ```
+
 #### T6: accepted departures where OCaml's program runs
 
 Here OCaml's text is JavaScript and its program does what the source says, or
@@ -8597,6 +8615,19 @@ without a decision of its own; a difference that is in neither list is a defect.
    and no JavaScript in a module or in one. The printer in use writes `({ await:
    f() });` everywhere: it does not know the module format or the function there
    (`parentheses_ocaml_leaves_out`).
+
+6. *An assignment to an item of a literal whose program runs in OCaml.* Some
+   programs of 8 above do what was meant: `y = y` for `[y][0] = y`, and
+   `t_0 = 5` for an item with a variable of its own when `t` is only read item
+   by item. Whether OCaml's text is right there depends on what is read later,
+   so a rule that kept it would need the liveness of the variable. The compiler
+   in use and the new side write the literal, or `t[0] = 5`, always. A write to
+   anything but an item or a field of a literal, or of a variable bound to one,
+   has OCaml's text.
+
+   ```rescript
+   let f = y => { Array.setUnsafe([y], 0, y); y }
+   ```
 
 #### T6d: statements, functions, JSX and the program
 
