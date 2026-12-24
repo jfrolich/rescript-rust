@@ -246,3 +246,34 @@ let guards = (x, n) => {
   }
   a(9)
 }
+
+// The same in a value position.
+let guardedValue = x => {
+  let k = switch x {
+  | "a" =>
+    switch x {
+    | "i" => throw(Not_found)
+    | _ =>
+      a(1)
+      two()
+      5
+    }
+  | "b" => 2
+  | _ => 3
+  }
+  a(k + k)
+}
+
+// The same in the handler of a static catch.
+let guardedHandler = (x, n, s) => {
+  switch (x, n) {
+  | (A, 1) => a(1)
+  | (B, _) | (_, 3) =>
+    switch s {
+    | "i" => throw(Not_found)
+    | _ => a(7)
+    }
+  | _ => a(8)
+  }
+  a(9)
+}
