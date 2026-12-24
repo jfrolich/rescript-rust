@@ -186,11 +186,11 @@ fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
 /// Cost: that of [`unreached`], and one step per binding when it finds one.
 fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
     let unnamed = unreached(a, groups, last, &mut 0);
-    if unnamed.is_empty() {
+    if unnamed.left == 0 {
         return;
     }
     groups.retain_mut(|group| match *group {
-        Group::Single(_, id, _) => !unnamed.contains_key(&a.ident(id)),
+        Group::Single(_, id, _) => !unnamed.holds(a.ident(id)),
         Group::Nop(_) => true,
         Group::Recursive(ids, values) => {
             let values = a.list(values);
@@ -200,7 +200,7 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
                 .copied()
                 .zip(values.iter().copied());
             let kept: Vec<_> = bindings
-                .filter(|(id, _)| !unnamed.contains_key(id))
+                .filter(|(id, _)| !unnamed.holds(*id))
                 .collect();
             if kept.len() != values.len() && !kept.is_empty() {
                 let (ids, values) = a.bindings(&kept);
@@ -218,57 +218,109 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
 /// an effect. A simplified program has unreached bindings only in recursive
 /// groups, and where only they, an alias or a pure statement name them.
 ///
-/// Cost: one step per group, one insertion in a hash map per function, alias
-/// or `StrictOpt` binding, and one removal per export. A module that exports
-/// all of these is done then, no value read. Another one reads the values
-/// reached, one step per node (`steps`) and one lookup per variable, until each
+/// Cost: two steps per toplevel binding, one step per export, and the empty
+/// table: one entry per stamp between the lowest and the highest of the
+/// functions, aliases and `StrictOpt` bindings. A module that exports all of
+/// these is done then, no value read. Another one reads the values reached, one
+/// step per node (`steps`) and one read of the table per variable, until each
 /// binding was named: a module without an unreached binding stops at the first
 /// use of the last one, one with an unreached binding reads all.
-fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> AHashMap<Ident, Lam> {
-    let mut unnamed: AHashMap<Ident, Lam> = AHashMap::new();
-    let mut work = Vec::new();
+fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Unnamed {
+    let mut unnamed = Unnamed::between(a, groups);
+    if unnamed.values.is_empty() {
+        return unnamed;
+    }
+    let mut work = Vec::with_capacity(groups.len());
     for group in groups {
-        match *group {
-            Group::Single(LetKind::Alias | LetKind::StrictOpt, id, value) => {
-                unnamed.insert(a.ident(id), value);
+        if let Group::Nop(first) = *group {
+            if !no_side_effects(a, first) {
+                work.push(first);
             }
-            Group::Single(LetKind::Strict | LetKind::Variable, _, value) => work.push(value),
-            Group::Recursive(ids, values) => {
-                let values = a.list(values);
-                for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
-                    if matches!(a.node(*value), Node::Function { .. }) {
-                        unnamed.insert(*id, *value);
-                    } else {
-                        work.push(*value);
-                    }
-                }
-            }
-            Group::Nop(first) => {
-                if !no_side_effects(a, first) {
-                    work.push(first);
-                }
-            }
+            continue;
         }
+        group.bindings(a, |id, value, droppable| {
+            if droppable {
+                unnamed.add(id, value);
+            } else {
+                work.push(value);
+            }
+        });
     }
     // The exports before any value: most bindings are exported. A term that is
     // no program can end in a variable in place of the block.
     let mut export = |export| match a.node(export) {
-        Node::Var(id) => work.extend(unnamed.remove(&a.ident(id))),
+        Node::Var(id) => work.extend(unnamed.take(a.ident(id))),
         _ => work.push(export),
     };
     match a.node(last) {
         Node::Var(_) => export(last),
         _ => a.iter_children(last, export),
     }
-    while !unnamed.is_empty() {
+    while unnamed.left != 0 {
         let Some(lam) = work.pop() else { break };
         *steps += 1;
         if let Node::Var(id) | Node::Assign { id, .. } = a.node(lam) {
-            work.extend(unnamed.remove(&a.ident(id)));
+            work.extend(unnamed.take(a.ident(id)));
         }
         a.iter_children(lam, |child| work.push(child));
     }
     unnamed
+}
+
+/// Toplevel bindings that nothing named yet, each with its value, by stamp: a
+/// bound variable has one, and is that stamp (`Ident::same`).
+struct Unnamed {
+    /// The stamp of the first entry.
+    low: i32,
+    values: Vec<Option<Lam>>,
+    /// The entries that hold a value.
+    left: usize,
+}
+
+impl Unnamed {
+    /// The empty table for the droppable bindings of `groups`. One step per
+    /// binding, one per entry.
+    fn between(a: &LamArena, groups: &[Group]) -> Self {
+        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        for group in groups {
+            group.bindings(a, |id, _, droppable| {
+                if droppable {
+                    low = low.min(id.stamp());
+                    high = high.max(id.stamp());
+                }
+            });
+        }
+        let entries = if low > high { 0 } else { high.abs_diff(low) as usize + 1 };
+        Self { low, values: vec![None; entries], left: 0 }
+    }
+
+    /// The entry of `id`, which another variable of the program can be outside
+    /// of. O(1).
+    #[inline]
+    fn at(&self, id: Ident) -> usize {
+        id.stamp().wrapping_sub(self.low) as u32 as usize
+    }
+
+    /// O(1).
+    #[inline]
+    fn add(&mut self, id: Ident, value: Lam) {
+        let at = self.at(id);
+        self.left += usize::from(self.values[at].replace(value).is_none());
+    }
+
+    /// The value of `id` when this is the first time it is named. O(1).
+    #[inline]
+    fn take(&mut self, id: Ident) -> Option<Lam> {
+        let at = self.at(id);
+        let value = self.values.get_mut(at)?.take();
+        self.left -= usize::from(value.is_some());
+        value
+    }
+
+    /// O(1).
+    fn holds(&self, id: Ident) -> bool {
+        self.values.get(self.at(id)).is_some_and(Option::is_some)
+    }
 }
 
 /// A toplevel group (`Lam_group.t`).
@@ -276,6 +328,27 @@ enum Group {
     Single(LetKind, IdentId, Lam),
     Recursive(IdentId, LamList),
     Nop(Lam),
+}
+
+impl Group {
+    /// The variables the group binds, each with its value and whether the
+    /// binding goes when nothing names it: a function, an alias, a pure value
+    /// (lam_dce.ml:41-90). One step per binding.
+    #[inline]
+    fn bindings(&self, a: &LamArena, mut f: impl FnMut(Ident, Lam, bool)) {
+        match *self {
+            Group::Single(kind, id, value) => {
+                f(a.ident(id), value, matches!(kind, LetKind::Alias | LetKind::StrictOpt));
+            }
+            Group::Recursive(ids, values) => {
+                let values = a.list(values);
+                for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
+                    f(*id, *value, matches!(a.node(*value), Node::Function { .. }));
+                }
+            }
+            Group::Nop(_) => {}
+        }
+    }
 }
 
 /// `Lam_coercion.flatten` (lam_coercion.ml:174-184): the bindings and
@@ -982,7 +1055,7 @@ mod regression_tests {
                 let exports = if chained { &vars[..1] } else { &vars[..] };
                 let last = a.prim_raw(Primitive::Pmakearray, exports, LamLoc::NONE);
                 let mut steps = 0;
-                assert!(unreached(&a, &groups, last, &mut steps).is_empty());
+                assert_eq!(unreached(&a, &groups, last, &mut steps).left, 0);
                 assert_eq!(steps, if chained { 2 * (n as usize - 1) } else { 0 });
             }
         }

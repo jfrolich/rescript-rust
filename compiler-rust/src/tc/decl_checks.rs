@@ -54,7 +54,9 @@ pub struct Checks {
     uses: Vec<Use>,
     starts: Vec<u32>,
     /// The abbreviations of the group, each after every one it names.
-    order: Vec<u32>,
+    pub order: Vec<u32>,
+    /// Declarations met by [`Decls::same_parameters`] whose set is not done.
+    stack: Vec<u32>,
     /// By declaration of the group: where a walk over the uses is with it.
     /// 0 is not met; the walks say what the others are.
     states: Vec<u32>,
@@ -78,7 +80,7 @@ impl Checks {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             self.kept,
             self.heads,
             self.others,
@@ -87,6 +89,7 @@ impl Checks {
             self.uses,
             self.starts,
             self.order,
+            self.stack,
             self.states,
             self.path,
             self.labels,
@@ -107,6 +110,7 @@ impl Checks {
             uses,
             starts,
             order,
+            stack,
             states,
             path,
             labels,
@@ -120,6 +124,7 @@ impl Checks {
         uses.clear();
         starts.clear();
         order.clear();
+        stack.clear();
         states.clear();
         path.clear();
         labels.clear();
@@ -636,11 +641,11 @@ impl Decls {
     /// and each set is given to [`Decls::same_labels`]. 1 step a use and 2 a
     /// declaration, and that function's.
     fn same_parameters(&mut self, c: &mut Checker) -> Result<(), Stop> {
-        // A state is 0, the number of a declaration on `order` (the first
+        // A state is 0, the number of a declaration on `stack` (the first
         // met is 1), or `SET` for one whose set was done.
         self.checks.states.clear();
         self.checks.states.resize(self.group_len as usize, 0);
-        self.checks.order.clear();
+        self.checks.stack.clear();
         self.checks.path.clear();
         let slots = self.params.len() - self.rows[self.group as usize].params as usize;
         self.checks.labels.clear();
@@ -684,7 +689,7 @@ impl Decls {
     fn meet(&mut self, at: u32, met: &mut u32) {
         *met += 1;
         self.checks.states[at as usize] = *met;
-        self.checks.order.push(at);
+        self.checks.stack.push(at);
         self.checks.path.push([at, self.uses_of(at).start, *met]);
     }
 
@@ -695,7 +700,7 @@ impl Decls {
     }
 
     /// A set of abbreviations that reach each other, the last of
-    /// [`Checks::order`] from `root` on: each way from one of them back to
+    /// [`Checks::stack`] from `root` on: each way from one of them back to
     /// it has to give its own parameters. That is the same as this: every
     /// variable that is a parameter in the set can be given a position of
     /// `root`'s parameters, no two of one declaration the same, so that
@@ -712,8 +717,8 @@ impl Decls {
     /// [`Decls::position`] of the argument.
     fn same_labels(&mut self, c: &mut Checker, root: u32) -> Result<(), Stop> {
         const LABELLED: u32 = SET - 1;
-        let mut set = self.checks.order.len();
-        while self.checks.order[set - 1] != root {
+        let mut set = self.checks.stack.len();
+        while self.checks.stack[set - 1] != root {
             set -= 1;
         }
         set -= 1;
@@ -780,11 +785,11 @@ impl Decls {
                 }
             }
         }
-        for at in set..self.checks.order.len() {
-            let done = self.checks.order[at] as usize;
+        for at in set..self.checks.stack.len() {
+            let done = self.checks.stack[at] as usize;
             self.checks.states[done] = SET;
         }
-        self.checks.order.truncate(set);
+        self.checks.stack.truncate(set);
         Ok(())
     }
 
