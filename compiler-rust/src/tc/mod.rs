@@ -15,6 +15,8 @@ use std::convert::Infallible;
 #[repr(u8)]
 pub(crate) enum Declined {
     NotBuilt,
+    /// More than 65,535 parameters, or arguments of one constructor.
+    Arity,
     Expression,
     GadtConstructor,
     PrivateRow,
@@ -103,6 +105,7 @@ pub mod scope;
 #[allow(dead_code)]
 pub(crate) mod decl;
 pub(crate) mod decl_checks;
+pub(crate) mod decl_properties;
 #[allow(dead_code)]
 pub(crate) mod walk;
 
@@ -139,3 +142,5 @@ mod r5a4_tests;
 mod r5a5_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a6_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a7_tests;

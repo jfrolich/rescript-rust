@@ -10,7 +10,7 @@ use super::expand::DATATYPE;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
-use super::r5a3_tests::{linear, run};
+use super::r5a3_tests::{STAGE, linear, run};
 use super::scope::{DEPRECATED, WarningKind};
 use crate::parse_arena::{LocIdx, ParseArena};
 
@@ -383,7 +383,7 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                     assert_eq!(old, Verdict::Rejected, "{text}");
                 } else {
                     assert_eq!(
-                        agree(Stage::Shapes, Refusals::OfTheSlice, &old, &new),
+                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
                         Agreement::Same,
                         "{text}"
                     );

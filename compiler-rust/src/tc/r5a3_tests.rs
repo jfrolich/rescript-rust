@@ -26,7 +26,7 @@ use std::cell::RefCell;
 // ---------------------------------------------------------------------------
 
 /// What the slices built so far are judged by.
-pub(super) const STAGE: Stage = Stage::WellFounded;
+pub(super) const STAGE: Stage = Stage::Properties;
 
 /// Both checkers on the units of `seeds` at [`STAGE`], the new one as
 /// one worker reset between units; panics with the first difference.
@@ -649,7 +649,7 @@ fn fixed_programs_have_ocamls_answers() {
                     assert_eq!(old, Verdict::Rejected, "{text}");
                 } else {
                     assert_eq!(
-                        agree(Stage::Shapes, Refusals::OfTheSlice, &old, &new),
+                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
                         Agreement::Same,
                         "{text}"
                     );
@@ -758,7 +758,7 @@ fn predefined_types_agree_with_todays_checker() {
 // ---------------------------------------------------------------------------
 
 /// Parse a unit of one group and hand it to `body` with its arena.
-fn with_group<R>(
+pub(super) fn with_group<R>(
     text: &str,
     body: impl FnOnce(&crate::parse_arena::ParseArena, &[crate::parser::ast::TypeDeclaration]) -> R,
 ) -> R {
@@ -987,9 +987,10 @@ fn state(side: &NewSide) -> Vec<String> {
             c.types.rows, c.types.manifests, c.types.roots, c.types.open_group
         ),
         format!(
-            "{:?} {:?} {:?}",
-            c.types.occurs, c.types.injective_bits, c.types.constrained_bits
+            "{:?} {:?} {:?} {:?}",
+            c.types.variances, c.types.occurs, c.types.injective_bits, c.types.constrained_bits
         ),
+        side.decls.properties.contents(),
         format!(
             "{} {} {}",
             c.memo.live,
@@ -1063,7 +1064,7 @@ fn state(side: &NewSide) -> Vec<String> {
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     use Declined::{Expression, ObjectType, PolyType, RecordAttribute, VariantRuntime};
-    let first: [(&str, Option<Stop>); 31] = [
+    let first: [(&str, Option<Stop>); 34] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
             None,
@@ -1188,6 +1189,21 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
         ),
         (
             "type rec c<'p> = array<'p> and a<'p> = (b<'p, int> as 'x, array<'p> as 'x) and b<'q, 'r> = array<'q>",
+            Some(Stop::Error),
+        ),
+        // The properties of a checked group: a sign that is not satisfied,
+        // of the second declaration, after others were written; a type that
+        // is not immediate, of a group with one that is.
+        (
+            "type rec a<+'p> = {x: b<'p>} and b<+'q> = {mutable y: 'q, z: a<'q>}",
+            Some(Stop::Error),
+        ),
+        (
+            "type a = A | B\ntype rec b<-'p> = {x: array<b<'p>>} and c<+'p> = (b<'p>) => 'p",
+            Some(Stop::Error),
+        ),
+        (
+            "@immediate type a\ntype rec c = a\n@immediate and b = A | B(c)",
             Some(Stop::Error),
         ),
         // After installed groups, one with a parameter that is no variable.
