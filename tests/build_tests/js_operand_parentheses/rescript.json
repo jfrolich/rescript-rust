@@ -1,0 +1,14 @@
+{
+  "name": "js_operand_parentheses",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  },
+  "jsx": {
+    "version": 4,
+    "module": "React",
+    "preserve": true
+  }
+}

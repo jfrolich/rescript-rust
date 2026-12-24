@@ -58,6 +58,8 @@ cross-module optimization modes.
 - Empty and nearly empty function bodies, with and without a directive, `async`
   and `@this`, `while` on the integer 1, and the source map after them:
   `function_body_patterns.res`, `function_body_source_map/`.
+- Records, tuples, variants, exceptions and updates that are statements:
+  `unused_object_statements.res`.
 
 ## FFI And Imports
 
