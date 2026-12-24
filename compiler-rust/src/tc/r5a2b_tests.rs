@@ -11,7 +11,7 @@ use super::segment::{ExportKind, ModuleTypeRow};
 /// `Reex` declares the types of `Base` again through `include`, and has its
 /// module `Sub` as an alias ([`an_include_aliases_the_modules`]); the chain
 /// `Top.chain` to `Mid.chain` to `Base.pair` goes over three units.
-pub(super) const LIBRARY: [(&str, &str); 6] = [
+pub(super) const LIBRARY: [(&str, &str); 7] = [
     (
         "Base",
         "type t\ntype box<'a>\ntype num = int\ntype pair<'a, 'b> = ('a, 'b)\n\
@@ -21,19 +21,27 @@ pub(super) const LIBRARY: [(&str, &str); 6] = [
          type rec tree<'a> = Leaf | Node(tree<'a>, 'a, tree<'a>)\n\
          type fn<'a, 'b> = (~l: 'a, ~o: 'b=?, int) => option<'a>\n\
          type rec loop<'a> = Loop(knot<'a>) and knot<'a> = array<loop<'a>>\n\
-         module Sub = {\n  type t = string\n  type s<'a> = list<'a>\n  module Deep = {\n    type d<'a>\n    type e<'a, 'b> = s<d<'b>>\n  }\n}\n",
+         module Sub = {\n  type t = string\n  type s<'a> = list<'a>\n  type near<'a> = (t, s<'a>, box<'a>)\n  \
+         module Deep = {\n    type d<'a>\n    type e<'a, 'b> = s<d<'b>>\n    \
+         type up<'a> = (t, d<'a>, num)\n  }\n}\n",
     ),
     (
         "Mid",
         "module B = Base\nmodule D = Base.Sub.Deep\ntype t = Base.t\n\
          type chain<'a, 'b> = Base.swap<'b, 'a>\ntype both<'a> = B.pair<'a, B.Sub.t>\n\
-         type far<'a> = D.e<int, 'a>\ntype wrap<'a> = Base.sealed<Base.num>\n",
+         type far<'a> = D.e<int, 'a>\ntype wrap<'a> = Base.sealed<Base.num>\n\
+         module Inner = {\n  module K = Base\n  type u<'a> = (K.t, K.box<'a>, t)\n}\n",
     ),
     ("Reex", "include Base\n"),
     (
         "Top",
         "module M = Mid\nmodule R = Reex\ntype t = Mid.t\n\
          type chain<'a> = M.chain<'a, array<'a>>\ntype turn<'a, 'b> = M.B.fn<'b, M.both<'a>>\n",
+    ),
+    (
+        "Far",
+        "module T = Top\nmodule N = Top.M\nmodule I = Mid.Inner\nmodule S = Mid.B.Sub\n\
+         type last<'a> = N.both<I.u<'a>>\n",
     ),
     (
         "Fun",
@@ -67,7 +75,7 @@ const fn named(paths: &'static [&'static str], arity: u8, body: Option<fn() -> T
     Named { paths, arity, body }
 }
 
-const NAMED: [Named; 33] = [
+const NAMED: [Named; 37] = [
     named(&["Base.t", "Mid.B.t", "Top.M.B.t"], 0, None),
     named(&["Base.box", "Mid.B.box"], 1, None),
     named(&["Base.num", "Top.M.B.num"], 0, Some(|| T::Int)),
@@ -151,12 +159,12 @@ const NAMED: [Named; 33] = [
         Some(|| T::Named("Base.t", vec![])),
     ),
     named(
-        &["Mid.chain", "Top.M.chain"],
+        &["Mid.chain", "Top.M.chain", "Far.N.chain"],
         2,
         Some(|| T::Named("Base.swap", vec![var(1), var(0)])),
     ),
     named(
-        &["Mid.both", "Top.M.both"],
+        &["Mid.both", "Top.M.both", "Far.N.both", "Far.T.M.both"],
         1,
         Some(|| T::Named("Base.pair", vec![var(0), T::Named("Base.Sub.t", vec![])])),
     ),
@@ -196,6 +204,55 @@ const NAMED: [Named; 33] = [
         1,
         Some(|| T::Named("Base.tree", vec![var(0)])),
     ),
+    named(
+        &[
+            "Base.Sub.near",
+            "Mid.B.Sub.near",
+            "Far.S.near",
+            "Far.T.M.B.Sub.near",
+            "Reex.Sub.near",
+        ],
+        1,
+        Some(|| {
+            T::Tuple(vec![
+                T::Named("Base.Sub.t", vec![]),
+                T::Named("Base.Sub.s", vec![var(0)]),
+                T::Named("Base.box", vec![var(0)]),
+            ])
+        }),
+    ),
+    named(
+        &[
+            "Base.Sub.Deep.up",
+            "Mid.D.up",
+            "Far.S.Deep.up",
+            "Far.N.D.up",
+        ],
+        1,
+        Some(|| {
+            T::Tuple(vec![
+                T::Named("Base.Sub.t", vec![]),
+                T::Named("Base.Sub.Deep.d", vec![var(0)]),
+                T::Named("Base.num", vec![]),
+            ])
+        }),
+    ),
+    named(
+        &["Mid.Inner.u", "Far.I.u", "Top.M.Inner.u", "Far.N.Inner.u"],
+        1,
+        Some(|| {
+            T::Tuple(vec![
+                T::Named("Base.t", vec![]),
+                T::Named("Base.box", vec![var(0)]),
+                T::Named("Mid.t", vec![]),
+            ])
+        }),
+    ),
+    named(
+        &["Far.last"],
+        1,
+        Some(|| T::Named("Mid.both", vec![T::Named("Mid.Inner.u", vec![var(0)])])),
+    ),
     named(&["Top.t"], 0, Some(|| T::Named("Mid.t", vec![]))),
     named(
         &["Top.chain"],
@@ -209,55 +266,27 @@ const NAMED: [Named; 33] = [
     ),
 ];
 
-/// The module aliases of [`LIBRARY`], as its source has them.
-const ALIASES: [(&str, &str); 5] = [
-    ("Top.M", "Mid"),
-    ("Top.R", "Reex"),
-    ("Mid.B", "Base"),
-    ("Mid.D", "Base.Sub.Deep"),
-    ("Reex.Sub", "Base.Sub"),
-];
-
-/// The canonical text of today's checker with each path of the library as
-/// its declaration's own ([`ALIASES`], not the code under test), and without
-/// the positions `@n` of its components: OCaml keeps the path written, the
-/// new checker the declaration (CHECKER_REWRITE 10.18, decision 43).
-fn by_declaration(text: &str) -> String {
+/// The canonical text of today's checker without the positions `@n` it
+/// writes after the components of a path. The paths are compared as they are.
+fn without_positions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    while let Some(first) = chars.next() {
-        if !first.is_ascii_uppercase() {
-            out.push(first);
+    while let Some(next) = chars.next() {
+        let in_a_path = out.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
+        if next != '@' || !in_a_path {
+            out.push(next);
             continue;
         }
-        let mut path = String::from(first);
-        while let Some(&next) = chars.peek() {
-            if next == '@' {
-                chars.next();
-                while chars.peek().is_some_and(char::is_ascii_digit) {
-                    chars.next();
-                }
-            } else if next.is_ascii_alphanumeric() || matches!(next, '_' | '.') {
-                path.push(next);
-                chars.next();
-            } else {
-                break;
-            }
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
         }
-        while let Some((alias, target)) = ALIASES.iter().find(|(alias, _)| {
-            path.strip_prefix(alias)
-                .is_some_and(|rest| rest.starts_with('.'))
-        }) {
-            path.replace_range(..alias.len(), target);
-        }
-        out.push_str(&path);
     }
     out
 }
 
 fn old_side(library: &Library, text: &str) -> Verdict {
     match old_judge_in(&library.registry, text) {
-        Verdict::Accepted(signature) => Verdict::Accepted(by_declaration(&signature)),
+        Verdict::Accepted(signature) => Verdict::Accepted(without_positions(&signature)),
         other => other,
     }
 }
@@ -495,11 +524,6 @@ fn units_without_alias_paths_agree() {
 }
 
 /// One worker judges every seed, so the reset between units is judged too.
-///
-/// FAILS, and is right to: a path through a module alias has the type index
-/// of its declaration, and OCaml keeps it a spelling of its own that expands
-/// to the type (`expand_abbrev_gen`, compiler/ml/ctype.ml:1208-1213), so the
-/// printed type differs (CHECKER_REWRITE 10.18, "Open").
 #[test]
 fn units_over_the_library_agree() {
     let tally = judge_seeds(0..2_600, &generate_named);

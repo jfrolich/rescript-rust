@@ -9,27 +9,71 @@
 //! expansion never reads a segment, never looks a name up and never hashes.
 //!
 //! The identity of a type is the unit and the `type_declarations` row that
-//! declares it, not the path it was reached by. [`ForeignTypes::slots`] has
-//! one entry for each such row, which holds the type's index in this unit or
-//! `NONE`: two paths to one declaration are one type index, after two loads.
+//! declares it: ONE row, its DECLARATION ROW, however it is reached.
+//! [`ForeignTypes::slots`] has one entry for each such row, which holds the
+//! type's index in this unit or `NONE`.
+//!
+//! A path through a module alias is a SPELLING, with a row of its own, because
+//! OCaml keeps the path written and prints it (`expand_abbrev_gen`,
+//! compiler/ml/ctype.ml:1208-1213; `scrape_alias` and `prefix_idents`,
+//! compiler/ml/env.ml:1487-1555). Of a type without a manifest, or with a
+//! private one, it is an `expand::ALIAS` row that expands to the declaration
+//! row. An abbreviation expands at once to its body, in which what its own signature
+//! declares has the spelling's module before it: `Top.M.pair` is
+//! `(Top.M.t, Top.M.t)`, not `(Mid.t, Mid.t)`. Its row is an abbreviation with
+//! a manifest translated for that route.
 //!
 //! Nothing here is shared between workers. A segment is read and never
 //! written.
 
 use super::Declined;
 use super::decl::capture_manifest;
-use super::expand::{ABBREV, DATATYPE, IMMEDIATE_TYPE, MAY_OCCUR, PLAIN_PARAMS, PRIVATE, TypeInfo};
+use super::expand::{
+    ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, MAY_OCCUR, PLAIN_PARAMS, PRIVATE, TypeInfo,
+};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::names::{PathErrorKind, READ, TypeTarget};
-use super::scope::{Scopes, UnitSource};
+use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
+use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
     DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind, EXTENDED, ExtraDescriptor, Segment, TypeDecl,
 };
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;
+use crate::fast_hash::AHashMap;
 
-/// A type of another unit that this unit has a row for: 12 bytes, in the
+/// A module as a path through an alias spells it: 16 bytes. A chain through
+/// `parent`, from which the path can be printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Spelling {
+    /// The spelling before it, or `NONE` when no alias comes before it: the
+    /// path is then the module's own in its unit.
+    pub parent: u32,
+    /// The unit that declares the module, `NONE` for this one.
+    pub unit: u32,
+    /// Its `signature.modules` row, or its binder.
+    pub item: u32,
+    /// The signature that lists its members, in the unit that declares THEM
+    /// (`ForeignType::unit` of its types); `NONE` until a type is read from
+    /// it.
+    pub signature: u32,
+}
+
+/// The bit of a key's high half that says a unit and not a spelling.
+const ROOT_UNIT: u32 = 1 << 31;
+/// The bit of a key's low half that says a type and not a module.
+const TYPE_KEY: u32 = 1 << 31;
+
+/// A type and the spelling of the module it is read from (`NONE`: no alias
+/// on the way): what has one row. 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub target: TypeTarget,
+    pub spelling: u32,
+}
+
+/// A type of another unit that this unit has a row for: 16 bytes, in the
 /// order entered, which is the order of the type indices. What is not
 /// translated, its members above all, is read from the declaration this row
 /// names, by the slice that needs it (CHECKER_REWRITE 10.18, decision 47).
@@ -41,6 +85,8 @@ pub struct ForeignType {
     /// A row of its segment's `type_declarations`.
     pub declaration: u32,
     pub type_index: u32,
+    /// The spelling of its module, `NONE` for the declaration row.
+    pub spelling: u32,
 }
 
 /// The table of a worker: which declarations of the units it knows this unit
@@ -71,11 +117,21 @@ pub struct ForeignTypes {
     work: Vec<u32>,
     /// Scratch of the same: the parameters of the declaration.
     params: Vec<Ty>,
+    /// The modules this unit spelled through an alias.
+    pub spellings: Vec<Spelling>,
+    /// By [`module_key`] of a module: its spelling; by spelling and
+    /// declaration, with [`TYPE_KEY`]: the type index. A hash
+    /// map because no dense index of such pairs exists. Asked once a
+    /// component of a path that has an alias and never by an expansion. Its
+    /// keys are those of `spellings` and `rows`, which empty it.
+    spelled: AHashMap<u64, u32>,
+    /// Scratch of `Scopes::published_type`.
+    walk: PathWalk,
 }
 
 impl ForeignTypes {
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered), 1 step each; no pool is freed. `bases`, `slots` and
+    /// O(types entered + modules spelled), 1 step each; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
@@ -88,8 +144,25 @@ impl ForeignTypes {
             generation: _,
             work,
             params,
+            spellings,
+            spelled,
+            walk: _,
         } = self;
-        forget(bases, slots, rows, 0);
+        for row in rows.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            if row.spelling == NONE {
+                slots[(bases[row.unit as usize] + row.declaration) as usize] = NONE;
+            } else {
+                spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
+            }
+        }
+        for row in spellings.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            spelled.remove(&module_key(row.parent, row.unit, row.item));
+        }
+        debug_assert!(spelled.is_empty(), "the two lists have every key");
         work.clear();
         params.clear();
     }
@@ -104,15 +177,22 @@ impl ForeignTypes {
         self.predefined[at] = type_index;
     }
 
-    /// The type index of a target that has one in this unit, or `NONE`. O(1):
-    /// two loads and their bounds tests, no step.
-    pub fn known(&self, target: TypeTarget) -> u32 {
-        match target {
-            TypeTarget::Predefined(name) => self
-                .predefined
-                .get(name.0 as usize)
-                .copied()
-                .unwrap_or(NONE),
+    /// The type index of a predefined type, or `NONE`. O(1).
+    fn predefined(&self, name: Name) -> u32 {
+        let known = self.predefined.get(name.0 as usize);
+        known.copied().unwrap_or(NONE)
+    }
+
+    /// The type index of what has a row in this unit, or `NONE`. O(1): two
+    /// loads and their bounds tests, no step; one probe of `spelled` for a
+    /// path through an alias.
+    pub fn known(&self, named: Named) -> u32 {
+        match named.target {
+            TypeTarget::Predefined(name) => self.predefined(name),
+            TypeTarget::Declared { declaration, .. } if named.spelling != NONE => {
+                let key = key(named.spelling, declaration | TYPE_KEY);
+                self.spelled.get(&key).copied().unwrap_or(NONE)
+            }
             TypeTarget::Declared { unit, declaration } => match self.bases.get(unit as usize) {
                 Some(&base) if base != NONE => self.slots[(base + declaration) as usize],
                 _ => NONE,
@@ -120,18 +200,78 @@ impl ForeignTypes {
         }
     }
 
-    /// The type index of a target, entered in this unit when it has none:
-    /// its row, and the rows of the types its manifest names, and so on
-    /// through the abbreviations. The closure is entered now and not at an
-    /// expansion for two reasons: an expansion cannot say that the unit
-    /// declines, and it must not look a name up (CHECKER_REWRITE 10.18,
-    /// decision 43). A type that is no abbreviation is one row.
+    /// The spelling after one more module: `parent` itself (`NONE`) while no
+    /// module on the way was an alias. 1 step and one probe of `spelled` from
+    /// the first alias on, nothing before it.
+    fn spell(&mut self, parent: u32, step: ModuleStep) -> u32 {
+        if parent == NONE && !step.alias {
+            return NONE;
+        }
+        #[cfg(test)]
+        super::steps::tick();
+        let spellings = &mut self.spellings;
+        *self
+            .spelled
+            .entry(module_key(parent, step.unit, step.item))
+            .or_insert_with(|| {
+                spellings.push(Spelling {
+                    parent,
+                    unit: step.unit,
+                    item: step.item,
+                    signature: NONE,
+                });
+                spellings.len() as u32 - 1
+            })
+    }
+
+    /// The spelling of the last of `modules`, the modules of a path in order
+    /// (`Scopes::type_path`), or `NONE` when none is an alias: what a type
+    /// read from it is spelled with, and `scope::Open::root` of an open of
+    /// it. The path starts with the spelling of the open its first module was
+    /// found through. `open` is that of the last component when `modules` is
+    /// empty, as a type's own layer.
     ///
-    /// `Err` when some type of the closure is not built: the rows of the call
-    /// are forgotten (their type indices stay unused).
+    /// Cost: a load a module, [`ForeignTypes::spell`] from the first alias
+    /// on, and once a spelling one `Scopes::module_shape`.
+    pub fn module_spelling(
+        &mut self,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        modules: &[Found],
+        open: u32,
+    ) -> u32 {
+        let layer = modules.first().map_or(open, |module| module.layer);
+        let mut spelling = match layer {
+            NONE => NONE,
+            layer => scopes.opens[layer as usize].root,
+        };
+        for module in modules {
+            if let Some(step) = scopes.module_step(module.item) {
+                spelling = self.spell(spelling, step);
+            }
+        }
+        if spelling != NONE
+            && self.spellings[spelling as usize].signature == NONE
+            && let Some(module) = modules.last()
+            && let Ok(ModuleShape::Structure(table)) = scopes.module_shape(module.item, source)
+        {
+            self.spellings[spelling as usize].signature = scopes.signature_of(table);
+        }
+        spelling
+    }
+
+    /// The type index of a type, entered in this unit when it has none: its
+    /// row, and the rows of the types its manifest names, and so on through
+    /// the abbreviations. The closure is entered now and not at an expansion
+    /// for two reasons: an expansion cannot say that the unit declines, and
+    /// it must not look a name up (CHECKER_REWRITE 10.18, decision 43). A
+    /// type that is no abbreviation is one row, and one more for a spelling.
+    ///
+    /// `Err` when some type of the closure is not built. The unit declines
+    /// then, and [`ForeignTypes::reset`] takes the rows made back.
     ///
     /// Cost: 1 step, for a type this unit has. Else, for each type of the
-    /// closure, 2 steps and 1 a parameter, and for its manifest
+    /// closure, 1 step and 1 a parameter, and for its manifest
     /// [`ForeignTypes::translate`] and one pass of `TypeTable::mark_rows`.
     /// Nothing depends on how many types the other unit declares, but the
     /// first time a worker names a type of a unit, `slots` gets one entry for
@@ -142,23 +282,20 @@ impl ForeignTypes {
         c: &mut Checker,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
-        target: TypeTarget,
+        named: Named,
     ) -> Result<u32, Declined> {
         #[cfg(test)]
         super::steps::tick();
-        let known = self.known(target);
+        let known = self.known(named);
         if known != NONE {
             return Ok(known);
         }
-        let first = self.rows.len();
+        let mut at = self.rows.len();
         let first_row = c.types.rows.len();
-        let entered = self.enter_closure(c, scopes, source, target, first);
-        if entered.is_err() {
-            let ForeignTypes {
-                bases, slots, rows, ..
-            } = self;
-            forget(bases, slots, rows, first);
-            return entered;
+        let type_index = self.row(c, scopes, named)?;
+        while let Some(&row) = self.rows.get(at) {
+            self.translate(c, scopes, source, row)?;
+            at += 1;
         }
         c.types.mark_rows(
             first_row..c.types.rows.len(),
@@ -167,105 +304,52 @@ impl ForeignTypes {
             &c.g.template_pools,
             &c.extras.descriptors,
         );
-        entered
-    }
-
-    /// The rows of [`ForeignTypes::enter`], from `first` on, and their
-    /// manifests; its cost but for the pass over the templates.
-    fn enter_closure(
-        &mut self,
-        c: &mut Checker,
-        scopes: &mut Scopes,
-        source: &mut dyn UnitSource,
-        target: TypeTarget,
-        first: usize,
-    ) -> Result<u32, Declined> {
-        let type_index = self.row(c, scopes, target)?;
-        let mut at = first;
-        while let Some(&row) = self.rows.get(at) {
-            self.translate(c, scopes, source, row)?;
-            at += 1;
-        }
         Ok(type_index)
     }
 
-    /// The type index of a target, with a new row without a manifest when it
-    /// has none in this unit. What is read of the declaration: its arity, its
-    /// kind (`expand::DATATYPE`), `type_private`, whether it has a manifest,
-    /// `type_immediate`, `type_variance`, and that its parameters are
-    /// distinct variables. The unit is logged as read. `Err` for a predefined
-    /// name this compiler does not have and for a declaration with a
-    /// constraint.
+    /// The type index of a type, with a new row, still without its manifest,
+    /// when it has none in this unit; the unit is logged as read. `Err` for a
+    /// predefined name this compiler does not have and for a declaration with
+    /// a constraint.
     ///
-    /// Cost: 1 step a new row and 1 a parameter.
-    fn row(
-        &mut self,
-        c: &mut Checker,
-        scopes: &mut Scopes,
-        target: TypeTarget,
-    ) -> Result<u32, Declined> {
-        let known = self.known(target);
+    /// Cost: 1 step a new row, at most two of them (a spelling and its
+    /// declaration), and 1 a parameter.
+    fn row(&mut self, c: &mut Checker, scopes: &mut Scopes, named: Named) -> Result<u32, Declined> {
+        let known = self.known(named);
         if known != NONE {
             return Ok(known);
         }
-        let TypeTarget::Declared { unit, declaration } = target else {
+        let TypeTarget::Declared { unit, declaration } = named.target else {
             return Err(Declined::MissingType);
         };
-        #[cfg(test)]
-        super::steps::tick();
-        scopes.read_unit(unit, READ);
-        let segment = &*scopes.units[unit as usize].segment;
+        let segment = scopes.units[unit as usize].segment.clone();
         let decl = segment.type_declarations[declaration as usize];
-        if !plain_parameters(segment, decl) {
-            return Err(Declined::ForeignConstraint);
-        }
-        let type_index = c.types.rows.len() as u32;
-        let private = decl.flags & DECL_PRIVATE != 0;
-        let mut flags = 0;
-        if decl.kind != DeclarationKind::Abstract {
-            flags |= DATATYPE;
-        }
-        if decl.manifest != NONE {
-            // `Env.find_type_expansion` (compiler/ml/env.ml:900-914).
-            flags |= if private && decl.kind == DeclarationKind::Abstract {
-                PRIVATE
-            } else {
-                ABBREV
-            };
-        }
-        c.types.rows.push(TypeInfo {
-            manifest: NONE,
-            scope: 0,
-            newtype: NONE,
-            arity: decl.arity,
-            flags,
-            reserved: PLAIN_PARAMS
-                | if decl.flags & DECL_IMMEDIATE != 0 {
-                    IMMEDIATE_TYPE
-                } else {
-                    0
-                },
-        });
-        // The declarations of the unit in between have no variance yet.
-        c.types.variances.resize(type_index as usize, NONE);
-        c.types.variances.push(c.types.occurs.len() as u32);
-        let first = decl.variance as usize;
-        let variance = &segment.signature.variance[first..first + usize::from(decl.arity)];
-        let mut injective = 0;
-        for (parameter, &variance) in variance.iter().enumerate() {
-            c.types.occurs.push(variance & MAY_OCCUR);
-            if variance & super::decl::INJECTIVE != 0 {
-                injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
+        let type_index = if named.spelling == NONE || keeps_its_manifest(decl) {
+            scopes.read_unit(unit, READ);
+            if !plain_parameters(&segment, decl) {
+                return Err(Declined::ForeignConstraint);
             }
+            declaration_row(c, &segment, decl)
+        } else {
+            let own = Named {
+                spelling: NONE,
+                ..named
+            };
+            let target = self.row(c, scopes, own)?;
+            alias_row(c, target)
+        };
+        if named.spelling == NONE {
+            let slot = self.slot(unit, segment.type_declarations.len(), declaration);
+            self.slots[slot] = type_index;
+        } else {
+            let key = key(named.spelling, declaration | TYPE_KEY);
+            self.spelled.insert(key, type_index);
         }
-        c.types.injective_bits.resize(type_index as usize, 0);
-        c.types.injective_bits.push(injective);
-        let slot = self.slot(unit, segment.type_declarations.len(), declaration);
-        self.slots[slot] = type_index;
         self.rows.push(ForeignType {
             unit,
             declaration,
             type_index,
+            spelling: named.spelling,
         });
         Ok(type_index)
     }
@@ -310,7 +394,8 @@ impl ForeignTypes {
     ) -> Result<(), Declined> {
         let segment = &*scopes.units[row.unit as usize].segment;
         let decl = segment.type_declarations[row.declaration as usize];
-        if decl.manifest == NONE {
+        // The row of a spelling is an alias unless it is an abbreviation.
+        if decl.manifest == NONE || (row.spelling != NONE && !keeps_its_manifest(decl)) {
             return Ok(());
         }
         let root = segment.signature.roots[decl.manifest as usize];
@@ -335,7 +420,7 @@ impl ForeignTypes {
         while let Some(&relative) = self.work.get(at) {
             at += 1;
             let target = self.forward[relative as usize].target;
-            let node = self.fill(c, scopes, source, row.unit, template, relative)?;
+            let node = self.fill(c, scopes, source, row, template, relative)?;
             c.g.nodes[target as usize] = node;
         }
         let manifest = capture_manifest(c, &self.params, body, NONE);
@@ -378,8 +463,47 @@ impl ForeignTypes {
         Ok(made)
     }
 
+    /// The type index of what `paths` row `path` names in the manifest of
+    /// `row`. A path that starts in the signature that declares `row` has the
+    /// spelling of `row` before it, any other is as published
+    /// (`prefix_idents`, compiler/ml/env.ml:1506-1555: what an outer
+    /// signature declares was given its unit's path before). Its cost is
+    /// `Scopes::published_type`, [`ForeignTypes::spell`] a module from the
+    /// first alias on, and [`ForeignTypes::row`].
+    fn named_in(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        row: ForeignType,
+        path: u32,
+    ) -> Result<u32, Declined> {
+        let route = match row.spelling {
+            NONE => NONE,
+            spelling => self.spellings[spelling as usize].signature,
+        };
+        let found = scopes
+            .published_type(row.unit, path, route, &mut self.walk, source)
+            .map_err(|error| declined(error.kind))?;
+        let mut spelling = if found.from_route { row.spelling } else { NONE };
+        for at in 0..self.walk.steps.len() {
+            spelling = self.spell(spelling, self.walk.steps[at]);
+        }
+        if spelling != NONE && self.spellings[spelling as usize].signature == NONE {
+            self.spellings[spelling as usize].signature = found.signature;
+        }
+        self.row(
+            c,
+            scopes,
+            Named {
+                target: found.target,
+                spelling,
+            },
+        )
+    }
+
     /// The description of the node made for node `relative` of `template`, a
-    /// template of `unit`'s segment. [`ForeignTypes::translate`] states the
+    /// template of the segment of `row`'s unit. [`ForeignTypes::translate`] states the
     /// cost. The segment is indexed again after each call that reads names or
     /// other units: two loads.
     fn fill(
@@ -387,10 +511,11 @@ impl ForeignTypes {
         c: &mut Checker,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
-        unit: u32,
+        row: ForeignType,
         template: Template,
         relative: u32,
     ) -> Result<Node, Declined> {
+        let unit = row.unit;
         let segment = &*scopes.units[unit as usize].segment;
         let mut node = segment.template_nodes[(template.nodes + relative) as usize];
         node.level = GENERIC;
@@ -416,10 +541,7 @@ impl ForeignTypes {
                     c.g.lists.push(child);
                 }
                 if node.tag() == CONSTR {
-                    let target = scopes
-                        .published_type(unit, node.a, source)
-                        .map_err(|error| declined(error.kind))?;
-                    node.a = self.row(c, scopes, target)?;
+                    node.a = self.named_in(c, scopes, source, row, node.a)?;
                 }
             }
             ARROW => {
@@ -453,14 +575,104 @@ impl ForeignTypes {
     }
 }
 
-/// Take back the entries of the types from row `first` on, and the rows. 1
-/// step a type.
-fn forget(bases: &[u32], slots: &mut [u32], rows: &mut Vec<ForeignType>, first: usize) {
-    for row in rows.drain(first..) {
-        #[cfg(test)]
-        super::steps::tick();
-        slots[(bases[row.unit as usize] + row.declaration) as usize] = NONE;
+/// O(1): the key of a pair of `ForeignTypes::spelled`.
+fn key(parent: u32, item: u32) -> u64 {
+    u64::from(parent) << 32 | u64::from(item)
+}
+
+/// O(1): the key of a module: below a spelling its row alone, which is one of
+/// the unit whose signature the spelling lists; else its unit and row, or for
+/// a module of this unit `NONE` and its binder.
+fn module_key(parent: u32, unit: u32, item: u32) -> u64 {
+    match (parent, unit) {
+        (NONE, NONE) => key(NONE, item),
+        (NONE, unit) => key(ROOT_UNIT | unit, item),
+        (parent, _) => key(parent, item),
     }
+}
+
+/// Whether a declaration read through a module alias keeps its manifest:
+/// `strengthen` gives every other one, a type without a manifest and a
+/// private one that is no record and no variant, the declaration itself as a
+/// public manifest (compiler/ml/mtype.ml:54-71). O(1).
+fn keeps_its_manifest(decl: TypeDecl) -> bool {
+    let data = matches!(
+        decl.kind,
+        DeclarationKind::Record | DeclarationKind::Variant
+    );
+    decl.manifest != NONE && (decl.flags & DECL_PRIVATE == 0 || data)
+}
+
+/// A new row for a declaration, without its manifest: its type index. What is
+/// read of the declaration: its arity, its kind (`expand::DATATYPE`),
+/// `type_private`, whether it has a manifest, `type_immediate` and
+/// `type_variance`. 1 step.
+fn declaration_row(c: &mut Checker, segment: &Segment, decl: TypeDecl) -> u32 {
+    #[cfg(test)]
+    super::steps::tick();
+    let mut flags = 0;
+    if decl.kind != DeclarationKind::Abstract {
+        flags |= DATATYPE;
+    }
+    if decl.manifest != NONE {
+        // `Env.find_type_expansion` (compiler/ml/env.ml:1032-1048).
+        let private = decl.flags & DECL_PRIVATE != 0;
+        flags |= if private && decl.kind == DeclarationKind::Abstract {
+            PRIVATE
+        } else {
+            ABBREV
+        };
+    }
+    let immediate = decl.flags & DECL_IMMEDIATE != 0;
+    let info = TypeInfo {
+        manifest: NONE,
+        scope: 0,
+        newtype: NONE,
+        arity: decl.arity,
+        flags,
+        reserved: PLAIN_PARAMS | if immediate { IMMEDIATE_TYPE } else { 0 },
+    };
+    let occurs = c.types.occurs.len() as u32;
+    let first = decl.variance as usize;
+    let variance = &segment.signature.variance[first..first + usize::from(decl.arity)];
+    let mut injective = 0;
+    for (parameter, &variance) in variance.iter().enumerate() {
+        c.types.occurs.push(variance & MAY_OCCUR);
+        if variance & super::decl::INJECTIVE != 0 {
+            injective |= 1u32.checked_shl(parameter as u32).unwrap_or(0);
+        }
+    }
+    push_row(c, info, occurs, injective)
+}
+
+/// A new row for a spelling of the type `target`: `expand::ALIAS`, whose
+/// manifest is that type index. OCaml finds the declaration through the alias
+/// (`Env.find_type`), so what is asked of a type without expanding it, its
+/// kind, arity, variance and immediacy, is the declaration's. 1 step.
+fn alias_row(c: &mut Checker, target: u32) -> u32 {
+    #[cfg(test)]
+    super::steps::tick();
+    let of = c.types.rows[target as usize];
+    let info = TypeInfo {
+        manifest: target,
+        flags: ALIAS | of.flags & DATATYPE,
+        ..of
+    };
+    let occurs = c.types.variances[target as usize];
+    let injective = c.types.injective_bits[target as usize];
+    push_row(c, info, occurs, injective)
+}
+
+/// O(1) amortized: a row of `expand::TypeTable` with its variance; its type
+/// index. The declarations of the unit in between have no variance yet.
+fn push_row(c: &mut Checker, info: TypeInfo, occurs: u32, injective: u32) -> u32 {
+    let type_index = c.types.rows.len();
+    c.types.rows.push(info);
+    c.types.variances.resize(type_index, NONE);
+    c.types.variances.push(occurs);
+    c.types.injective_bits.resize(type_index, 0);
+    c.types.injective_bits.push(injective);
+    type_index as u32
 }
 
 /// Whether the parameters of a published declaration are pairwise distinct
@@ -527,7 +739,9 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<ForeignType>(), 12);
+        assert_eq!(std::mem::size_of::<ForeignType>(), 16);
+        assert_eq!(std::mem::size_of::<Spelling>(), 16);
+        assert_eq!(std::mem::size_of::<Named>(), 16);
         assert_eq!(std::mem::size_of::<TypeTarget>(), 12);
     }
 }

@@ -41,6 +41,10 @@ pub(crate) enum Declined {
     /// A type of another unit has a parameter that is no variable, or two
     /// that are one. (R5a-8)
     ForeignConstraint,
+    /// A type of this unit is named through an alias of a module of this
+    /// unit: its spelling needs the manifest of a declaration that is still a
+    /// graph here. (R6d, which builds the modules of a unit)
+    AliasedLocalType,
     /// The manifest of a type of another unit names a type that is not there.
     MissingType,
     /// A published alias has more components waiting than

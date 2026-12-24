@@ -10,12 +10,12 @@
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
 use super::super::expand::PLAIN_PARAMS;
-use super::super::foreign::{self, ForeignTypes};
+use super::super::foreign::{self, ForeignTypes, Named};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
 use super::super::names::{PathError, PathErrorKind};
 use super::super::scope::{
-    BinderKind, Found, Key, Namespace, Resolved, ResolvedKind, Scopes, UnitSource,
+    BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
@@ -242,6 +242,9 @@ pub struct Frame {
     pub next: u32,
     /// Where the results of its children start in [`AnnotState::values`].
     pub base: u32,
+    /// The type index of a constructor, as `find_type` found it; [`NONE`]
+    /// for any other node.
+    pub type_index: u32,
 }
 
 /// Why a path names no type: 8 bytes. The one fact kept of an error
@@ -473,7 +476,10 @@ impl Annot<'_> {
     ///   (`Env.lookup_type` marks it used; inside a recursive group the use
     ///   waits for the declaration it stands in).
     /// - *Type index.* The payload of the binder, or
-    ///   `ForeignTypes::enter` of another unit's declaration.
+    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   spelling of its module when the path goes through an alias. A type
+    ///   of this unit read through an alias declines
+    ///   (`Declined::AliasedLocalType`).
     ///
     /// A path that names nothing is `Stop::Error`, with its kind, the failing
     /// component and `loc` in [`AnnotState::unbound`]
@@ -483,11 +489,12 @@ impl Annot<'_> {
     /// Cost: 3 steps for one component, one in each of the three calls, plus
     /// the open layers. For n components n steps for the walk, n - 1 for the
     /// uses of the modules, one search each in a table of m members (log m),
-    /// 1 step an alias. For a type of another unit `ForeignTypes::enter`: 1
+    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
     /// step when this unit has it. (R5a-1, R5a-2b)
     pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
         let found = if let Longident::Lident(_) = lid {
+            self.st.modules.clear();
             match self.scopes.find(last) {
                 Some(found) => found,
                 None => {
@@ -511,14 +518,30 @@ impl Annot<'_> {
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
                 self.scopes.mark_type(binder);
+                if found.layer != NONE || !self.st.modules.is_empty() {
+                    let AnnotState {
+                        foreign, modules, ..
+                    } = &mut *self.st;
+                    let spelling =
+                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                    if spelling != NONE {
+                        return Err(Stop::Declined(Declined::AliasedLocalType));
+                    }
+                }
                 Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
             }
             ResolvedKind::Import(row) => {
-                let target = self.scopes.imported_type(row);
-                let type_index = self
-                    .st
-                    .foreign
-                    .enter(self.c, self.scopes, self.units, target)
+                let AnnotState {
+                    foreign, modules, ..
+                } = &mut *self.st;
+                let spelling =
+                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let named = Named {
+                    target: self.scopes.imported_type(row),
+                    spelling,
+                };
+                let type_index = foreign
+                    .enter(self.c, self.scopes, self.units, named)
                     .map_err(Stop::Declined)?;
                 Ok((found.item.0, type_index))
             }
@@ -908,11 +931,12 @@ impl Annot<'_> {
 
     /// Push the frame of a tuple, a constructor or an arrow whose children
     /// start at the top of [`AnnotState::values`]. Amortized O(1).
-    fn push_frame(&mut self, node: CoreTypeIdx) {
+    fn push_frame(&mut self, node: CoreTypeIdx, type_index: u32) {
         self.st.frames.push(Frame {
             node: node.0,
             next: 0,
             base: self.st.values.len() as u32,
+            type_index,
         });
     }
 
@@ -983,12 +1007,12 @@ impl Annot<'_> {
                     return Err(Stop::Error);
                 }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
-                self.push_frame(node);
+                self.push_frame(node, type_index);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_tuple(_) | CoreTypeDesc::Ptyp_arrow(_) => {
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
@@ -1018,7 +1042,7 @@ impl Annot<'_> {
                     }
                 };
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 self.st.values.push(var);
                 if new {
                     self.st.values.push(Ty(name.0));
@@ -1052,7 +1076,7 @@ impl Annot<'_> {
                     vars.univar_heads[at] = row as u32;
                 }
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
@@ -1061,19 +1085,6 @@ impl Annot<'_> {
         self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
         self.st.values.push(leaf);
         Ok(())
-    }
-
-    /// The type index of a constructor's frame, from its row's `Resolved`:
-    /// the payload of a binder, two loads; of a type of another unit the
-    /// entry of its declaration, which `find_type` has made. O(1).
-    fn type_index(&self, node: u32) -> Result<u32, Stop> {
-        match Resolved(self.st.rows[node as usize].resolved).kind() {
-            ResolvedKind::Binder(binder) => Ok(self.scopes.binders.payload[binder.0 as usize]),
-            ResolvedKind::Import(row) => {
-                Ok(self.st.foreign.known(self.scopes.imported_type(row)))
-            }
-            ResolvedKind::Unit(_) => Err(NOT_A_FRAME),
-        }
     }
 
     /// The child of `frame` to enter next, or `None` when it has none
@@ -1096,7 +1107,7 @@ impl Annot<'_> {
                 // One `_`: as many times as the type has parameters (the
                 // arity was checked when the node was entered).
                 [any] if matches!(arena.get_core_type(*any).ptyp_desc, CoreTypeDesc::Ptyp_any) => {
-                    let arity = usize::from(self.c.types.info(self.type_index(frame.node)?).arity);
+                    let arity = usize::from(self.c.types.info(frame.type_index).arity);
                     (next < arity).then_some(*any)
                 }
                 args => args.get(next).copied(),
@@ -1164,7 +1175,7 @@ impl Annot<'_> {
             // is made and then `Annot::unify_params` runs (typetexp.ml:
             // 373-389).
             CoreTypeDesc::Ptyp_constr(_) => {
-                let type_index = self.type_index(frame.node)?;
+                let type_index = frame.type_index;
                 let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
                 if plain {
                     for at in base..self.st.values.len() {
@@ -1457,7 +1468,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<UsedVar>(), 12);
         assert_eq!(std::mem::size_of::<Unbound>(), 8);
         assert_eq!(std::mem::size_of::<Annot<'_>>(), 48);
-        assert_eq!(std::mem::size_of::<Frame>(), 12);
+        assert_eq!(std::mem::size_of::<Frame>(), 16);
         assert_eq!(std::mem::size_of::<Policy>(), 1);
         // Passed by `&mut self`; the value a call passes down is the node
         // and the policy, 5 bytes.

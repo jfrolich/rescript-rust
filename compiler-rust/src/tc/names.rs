@@ -155,6 +155,39 @@ enum At {
     },
 }
 
+/// One module of a path, below its unit: 12 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleStep {
+    /// The unit that declares it, or [`NONE`] for a module of this unit.
+    pub unit: u32,
+    /// Its `signature.modules` row, or its [`Binder`].
+    pub item: u32,
+    /// It is an alias of another module.
+    pub alias: bool,
+}
+
+/// Scratch of [`Scopes::published_type`].
+#[derive(Default)]
+pub struct PathWalk {
+    /// The components after the first, as strings of the segment, last first.
+    names: Vec<u32>,
+    /// The modules the path went through, but for a whole unit.
+    pub steps: Vec<ModuleStep>,
+}
+
+/// What a published path names: 20 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedType {
+    pub target: TypeTarget,
+    /// The signature that declares the type, when the path has a module.
+    pub signature: u32,
+    /// The path names or goes through an item of the signature `route`, and
+    /// `PathWalk::steps` are the modules from there on: read through an
+    /// alias of that module, it has the alias's path before it
+    /// (`prefix_idents`, compiler/ml/env.ml:1506-1555).
+    pub from_route: bool,
+}
+
 /// O(1): the error `kind` about component `component` (a path longer
 /// than `u16::MAX` reports its last representable component).
 fn path_error(kind: PathErrorKind, component: usize) -> PathError {
@@ -564,64 +597,177 @@ impl Scopes {
     }
 
     /// What `paths` row `path` of `unit`'s segment names as a type: the
-    /// type a constructor node of a published template is of. An identifier
-    /// bound by a type item of the unit is that item's declaration, one
-    /// without a binder a predefined type; a member of a module is found as
-    /// [`Scopes::type_path`] finds it, so a path through an alias, the
-    /// unit's own name or another unit ends at the declaration itself. The
-    /// units read on the way are logged. [`PathErrorKind::Abstract`] and
-    /// [`PathErrorKind::Application`] as there; a member that is not there
-    /// is [`PathErrorKind::MissingAlias`].
+    /// type a constructor node of a published template is of, the modules
+    /// the path goes through left in `walk.steps`. An identifier bound by a
+    /// type item of the unit is that item's declaration, one without a
+    /// binder a predefined type; a longer path starts at an item of the
+    /// unit, the unit itself or another unit, and each component is read in
+    /// the table of the module before it, aliases followed. The units read
+    /// on the way are logged. `route` is the signature of the declaration
+    /// whose manifest has the path, or [`NONE`] when nobody asks
+    /// ([`PublishedType::from_route`]). [`PathErrorKind::Abstract`] and
+    /// [`PathErrorKind::Application`] as in [`Scopes::type_path`]; a member
+    /// that is not there is [`PathErrorKind::MissingAlias`].
     ///
-    /// Cost: 1 step, [`Scopes::module_shape`]'s for the module, one search,
-    /// and one probe of the name table a component: no index joins a
+    /// Cost: 1 step, and a component 1 step, one [`Scopes::module_shape`],
+    /// one search and one probe of the name table: no index joins a
     /// segment's strings and a worker's names (CHECKER_REWRITE 10.2,
     /// decision 9). Never called by an expansion. (R5a-2b)
     pub fn published_type(
         &mut self,
         unit: u32,
         path: u32,
+        route: u32,
+        walk: &mut PathWalk,
         source: &mut dyn UnitSource,
-    ) -> Result<TypeTarget, PathError> {
+    ) -> Result<PublishedType, PathError> {
         #[cfg(test)]
         super::steps::tick();
-        let segment = &self.units[unit as usize].segment;
+        walk.names.clear();
+        walk.steps.clear();
+        let segment = &*self.units[unit as usize].segment;
         let pools = &segment.signature;
-        let (parent, name) = match pools.paths[path as usize] {
-            PathRow::Ident(ident) => {
-                let ident = pools.identifiers[ident as usize];
-                if ident.scope == NONE {
-                    let name = self.names.find(segment.text(ident.name));
-                    return name.map(TypeTarget::Predefined).ok_or(MISSING);
+        let mut row = path;
+        let ident = loop {
+            match pools.paths[row as usize] {
+                PathRow::Ident(ident) => break pools.identifiers[ident as usize],
+                PathRow::Dot { parent, name, .. } => {
+                    walk.names.push(name);
+                    row = parent;
                 }
-                let item = pools.ordered_items.get(ident.scope as usize);
-                return match item {
-                    Some(item) if item.kind == SignatureKind::Type => Ok(TypeTarget::Declared {
-                        unit,
-                        declaration: item.declaration,
-                    }),
-                    _ => Err(UNSUPPORTED),
-                };
+                PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
             }
-            PathRow::Dot { parent, name, .. } => (parent, name),
-            PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
         };
-        let module = At::Path {
+        let item = pools.ordered_items.get(ident.scope as usize).copied();
+        let from_route = route != NONE && item.is_some() && {
+            let range = pools.signatures[route as usize];
+            (range.start..range.start + range.len).contains(&ident.scope)
+        };
+        let mut found = PublishedType {
+            target: TypeTarget::Predefined(Name(NONE)),
+            signature: NONE,
+            from_route,
+        };
+        if walk.names.is_empty() {
+            found.target = match item {
+                Some(item) if item.kind == SignatureKind::Type => TypeTarget::Declared {
+                    unit,
+                    declaration: item.declaration,
+                },
+                None if ident.scope == NONE => {
+                    let name = self.names.find(segment.text(ident.name));
+                    TypeTarget::Predefined(name.ok_or(MISSING)?)
+                }
+                _ => return Err(UNSUPPORTED),
+            };
+            return Ok(found);
+        }
+        let mut at = match item {
+            Some(item) if item.kind == SignatureKind::Module => {
+                walk.steps.push(self.declared_step(unit, item.declaration));
+                At::Declaration {
+                    unit,
+                    row: item.declaration,
+                    module_type: false,
+                }
+            }
+            Some(_) => return Err(UNSUPPORTED),
+            // The unit itself, another unit, or a functor's parameter.
+            None => self.path_root(
+                unit,
+                row,
+                false,
+                &mut [Pending { unit: 0, name: 0 }; PENDING],
+                &mut 0,
+                source,
+            )?,
+        };
+        let mut aliased = walk.steps.iter().any(|step| step.alias);
+        while let Some(name) = walk.names.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            let table = match self.follow(at, source)? {
+                ModuleShape::Structure(table) => table,
+                ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
+                ModuleShape::Functor => return Err(MISSING),
+            };
+            // The unit's own name is before the paths of its items: the walk
+            // is then at the signature `route` when it reads from its table
+            // and no alias has led elsewhere.
+            if self.signature_of(table) == route
+                && route != NONE
+                && self.imported_tables[(table.0 & !IMPORTED) as usize].unit == unit
+                && !aliased
+            {
+                found.from_route = true;
+                walk.steps.clear();
+            }
+            let last = walk.names.is_empty();
+            let ns = if last {
+                Namespace::Type
+            } else {
+                Namespace::Module
+            };
+            let text = self.units[unit as usize].segment.text(name);
+            let name = self.names.find(text).ok_or(MISSING)?;
+            let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
+            let item = self.row_item(table, row);
+            let ResolvedKind::Import(row) = item.kind() else {
+                return Err(UNSUPPORTED);
+            };
+            if last {
+                found.target = self.imported_type(row);
+                found.signature = self.signature_of(table);
+            } else {
+                let step = self.module_step(item);
+                aliased |= step.is_some_and(|step| step.alias);
+                walk.steps.extend(step);
+                at = At::Resolved(item);
+            }
+        }
+        Ok(found)
+    }
+
+    /// O(1): the signature an imported table lists, [`NONE`] for a table of
+    /// this unit. (R5a-2b)
+    pub fn signature_of(&self, table: TableId) -> u32 {
+        if table.0 & IMPORTED != 0 {
+            self.imported_signatures[(table.0 & !IMPORTED) as usize]
+        } else {
+            NONE
+        }
+    }
+
+    /// O(1): what the spelling of a path keeps of one module on it, `None`
+    /// for a whole unit. (R5a-2b)
+    pub fn module_step(&self, module: Resolved) -> Option<ModuleStep> {
+        match module.kind() {
+            ResolvedKind::Unit(_) => None,
+            ResolvedKind::Import(row) => {
+                let (_, item) = self.item(row);
+                let unit = self.imported_members[row as usize].origin & UNIT_MASK;
+                Some(self.declared_step(unit, item.payload))
+            }
+            ResolvedKind::Binder(binder) => Some(ModuleStep {
+                unit: NONE,
+                item: binder.0,
+                alias: self.binders.kind[binder.0 as usize] == BinderKind::ModuleAlias,
+            }),
+        }
+    }
+
+    /// O(1): [`Scopes::module_step`] of `modules` row `row` of `unit`.
+    fn declared_step(&self, unit: u32, row: u32) -> ModuleStep {
+        let pools = &self.units[unit as usize].segment.signature;
+        let module_type = pools.modules[row as usize].module_type;
+        ModuleStep {
             unit,
-            path: parent,
-            module_type: false,
-        };
-        let table = match self.follow(module, source)? {
-            ModuleShape::Structure(table) => table,
-            ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
-            ModuleShape::Functor => return Err(MISSING),
-        };
-        let text = self.units[unit as usize].segment.text(name);
-        let name = self.names.find(text).ok_or(MISSING)?;
-        let row = self.search(table, Key::new(name, Namespace::Type)).ok_or(MISSING)?;
-        match self.row_item(table, row).kind() {
-            ResolvedKind::Import(row) => Ok(self.imported_type(row)),
-            _ => Err(UNSUPPORTED),
+            item: row,
+            alias: module_type != NONE
+                && matches!(
+                    pools.module_types[module_type as usize],
+                    ModuleTypeRow::Alias { .. }
+                ),
         }
     }
 

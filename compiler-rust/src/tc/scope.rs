@@ -285,8 +285,10 @@ pub const OPEN_OVERRIDE: u32 = 2;
 pub struct Open {
     /// The location of the `open`, where its warnings are reported.
     pub loc: u32,
-    /// The opened path as the caller names it (a handle the reporter
-    /// prints); R4 stores it and never reads it.
+    /// The spelling of the opened path when it goes through a module alias
+    /// (`foreign::ForeignTypes::module_spelling`), else [`NONE`]: a name
+    /// found through the open has the opened path before it. R4 stores it;
+    /// the lookup of a type reads it (R5a-2b).
     pub root: u32,
     /// First [`ShadowNote`] of this open, or [`NONE`].
     pub shadowed: u32,
@@ -477,6 +479,9 @@ pub struct Scopes {
     /// By [`Name`]: the unit's index, [`NONE`] when never asked, [`MISSING`].
     pub unit_heads: Vec<u32>,
     pub imported_tables: Vec<Table>,
+    /// Parallel to `imported_tables`: the signature of the unit whose export
+    /// table it is (`Segment::children`). (R5a-2b)
+    pub imported_signatures: Vec<u32>,
     pub imported_members: Vec<Member>,
     /// `table_index[unit.tables + s]`: the imported [`TableId`] of export
     /// table `s` of the unit, or [`NONE`] while this worker has not
@@ -1028,6 +1033,7 @@ impl Scopes {
             names,
             units,
             imported_tables,
+            imported_signatures,
             imported_members,
             table_index,
             ..
@@ -1057,6 +1063,7 @@ impl Scopes {
             len: range.len,
             unit,
         });
+        imported_signatures.push(signature);
         table_index[slot] = id;
         TableId(id | IMPORTED)
     }

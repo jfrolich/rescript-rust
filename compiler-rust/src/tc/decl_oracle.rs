@@ -17,7 +17,7 @@ use super::decl::{
 use super::expand::TypeTable;
 use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::{Scopes, UnitSource};
+use super::scope::{Key, Scopes, UnitSource};
 use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -1745,6 +1745,24 @@ impl NewSide {
         assert_eq!(self.print(&instance, false), own);
     }
 
+    /// The path of a spelled module, from the unit it starts at.
+    fn write_spelling(&self, out: &mut String, spelling: u32) {
+        let row = self.st.foreign.spellings[spelling as usize];
+        if row.unit == NONE {
+            let key = Key(self.scopes.binders.key[row.item as usize]);
+            out.push_str(self.scopes.names.text(key.name()));
+            return;
+        }
+        let unit = &self.scopes.units[row.unit as usize];
+        if row.parent == NONE {
+            out.push_str(self.scopes.names.text(unit.name));
+            write_declared(out, &unit.segment, ExportKind::Module, row.item);
+        } else {
+            self.write_spelling(out, row.parent);
+            write_item(out, &unit.segment, ExportKind::Module, row.item);
+        }
+    }
+
     /// The types of a declaration as text, nodes and variables numbered in
     /// the order first met. `scheme` says they are the declaration's own
     /// nodes: every one is generic, and a variable's name is printed. An
@@ -1814,9 +1832,15 @@ impl NewSide {
                     Some(declared) => out.push_str(declared.name),
                     None => match self.st.foreign.rows.iter().find(|row| row.type_index == node.a) {
                         Some(row) => {
-                            let unit = &self.scopes.units[row.unit as usize];
-                            out.push_str(self.scopes.names.text(unit.name));
-                            write_declared(out, &unit.segment, row.declaration);
+                            if row.spelling == NONE {
+                                let unit = &self.scopes.units[row.unit as usize];
+                                out.push_str(self.scopes.names.text(unit.name));
+                                write_declared(out, &unit.segment, ExportKind::Type, row.declaration);
+                            } else {
+                                self.write_spelling(out, row.spelling);
+                                let segment = &self.scopes.units[row.unit as usize].segment;
+                                write_item(out, segment, ExportKind::Type, row.declaration);
+                            }
                         }
                         None => {
                             out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name));
@@ -1873,25 +1897,23 @@ impl NewSide {
     }
 }
 
-/// `.` and the path of a declaration in its published unit, found through the export tables: the module that declares it.
-fn write_declared(out: &mut String, segment: &Segment, declaration: u32) {
-    fn find(segment: &Segment, table: u32, declaration: u32, path: &mut Vec<u32>) -> bool {
+/// `.` and the path of an item in its published unit, found through the
+/// export tables: the modules that declare it.
+fn write_declared(out: &mut String, segment: &Segment, kind: ExportKind, payload: u32) {
+    fn find(segment: &Segment, table: u32, wanted: (ExportKind, u32), path: &mut Vec<u32>) -> bool {
         let range = segment.children[table as usize];
         let items = &segment.items[range.start as usize..(range.start + range.len) as usize];
         items.iter().any(|item| {
             path.push(item.name);
-            let found = match item.kind {
-                ExportKind::Type => item.payload == declaration,
-                ExportKind::Module => {
+            let found = (item.kind, item.payload) == wanted
+                || item.kind == ExportKind::Module && {
                     let pools = &segment.signature;
                     let module_type = pools.modules[item.payload as usize].module_type;
                     match pools.module_types[module_type as usize] {
-                        ModuleTypeRow::Signature(child) => find(segment, child, declaration, path),
+                        ModuleTypeRow::Signature(child) => find(segment, child, wanted, path),
                         _ => false,
                     }
-                }
-                _ => false,
-            };
+                };
             if !found {
                 path.pop();
             }
@@ -1899,11 +1921,19 @@ fn write_declared(out: &mut String, segment: &Segment, declaration: u32) {
         })
     }
     let mut path = Vec::new();
-    assert!(find(segment, 0, declaration, &mut path), "an exported type");
+    assert!(find(segment, 0, (kind, payload), &mut path), "an exported item");
     for name in path {
         out.push('.');
         out.push_str(segment.text(name));
     }
+}
+
+/// `.` and the name of an item of a published unit.
+fn write_item(out: &mut String, segment: &Segment, kind: ExportKind, payload: u32) {
+    let mut items = segment.items.iter();
+    let item = items.find(|item| (item.kind, item.payload) == (kind, payload));
+    out.push('.');
+    out.push_str(segment.text(item.expect("an exported item").name));
 }
 
 /// `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml) as
