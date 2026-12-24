@@ -730,7 +730,7 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
                         Regex => (b.json(&format!("/{held}/"), 0), format!("/{held}/")),
                         Directive => {
                             let directive = format!("'{held}'");
-                            let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY).unwrap();
+                            let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY);
                             b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
                             (literal, format!("() => {{\n  \"{held}\";\n}}"))
                         }
@@ -822,7 +822,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     let mut b = Builder::new(&allocator);
     let all = fun::METHOD | fun::ASYNC | fun::RETURN_UNIT;
     let body = effects(&mut b, 2);
-    let mut literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body).unwrap();
+    let mut literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body);
     let (row, id) = (literal.row, literal.expr.node_id());
     assert_eq!((row.payload, row.aux), (4, all | fun::DIRECTIVE));
     let body = b.literal_body(4);
@@ -833,7 +833,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     assert_eq!(text(&mut b, statement).unwrap(), format!("let v5 = async function{inside};"));
     b.clear();
     let body = effects(&mut b, 2);
-    let literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body).unwrap();
+    let literal = b.function(4, [6, 7, 8].into_iter(), all, Some("'use x'"), body);
     let mut statement = b.declare(5, 0, Some(literal));
     let (row, id) = (statement.row, statement.stmt.node_id());
     let body = b.literal_body(4);
@@ -850,9 +850,6 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
-    // Refused: a method without `this`.
-    let method = b.function(2, std::iter::empty(), fun::METHOD, None, List::EMPTY);
-    assert_eq!(method.err(), Some(Unsupported("method without this parameter")));
 }
 
 #[test]
@@ -938,7 +935,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
     let before = b.steps;
     match form {
         0 => {
-            b.function(b.nodes() as u32, 0..n as u32, 0, None, List::EMPTY).unwrap();
+            b.function(b.nodes() as u32, 0..n as u32, 0, None, List::EMPTY);
         }
         1 => {
             let (scrutinee, mark) = (b.reference(1, 0), b.stage_mark());
@@ -1089,7 +1086,7 @@ fn a_deep_nest_costs_its_levels() {
         let mut body = List::EMPTY;
         for level in 0..depth {
             let mark = b.stage_mark();
-            let literal = b.function(level, 0..2, 0, None, body).unwrap();
+            let literal = b.function(level, 0..2, 0, None, body);
             let statement = b.return_(literal);
             b.stage(statement);
             body = b.list(mark);

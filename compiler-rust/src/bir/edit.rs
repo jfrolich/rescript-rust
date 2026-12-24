@@ -886,15 +886,13 @@ impl Bir {
     ) -> (NodeFlags, super::tail_facts::LoopFacts) {
         use super::tail_facts::LoopFacts as L;
         let empty = L::default();
-        let own = match node.op() {
-            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT), empty),
+        match node.op() {
+            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT), empty),
             Op::Fun | Op::Var => return (NodeFlags::default(), empty),
-            Op::Break | Op::Continue => return (NodeFlags(NodeFlags::HAS_STATEMENT), L(L::JUMP)),
-            Op::Switch | Op::StrSwitch | Op::Catch | Op::Try | Op::TryFinally | Op::While
-            | Op::For | Op::ForOf | Op::ForAwaitOf | Op::Assign => true,
-            op if op as u8 <= Op::Continue as u8 => false,
+            Op::Break | Op::Continue => return (NodeFlags::default(), L(L::JUMP)),
+            op if op as u8 <= Op::Continue as u8 => {}
             _ => return (NodeFlags::default(), empty),
-        };
+        }
         let view = node.view(&self.lists);
         let loop_body = match view {
             View::While { body, .. }
@@ -908,13 +906,12 @@ impl Bir {
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => Some(scrutinee),
             _ => None,
         };
-        let both = NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
-        let mut facts = NodeFlags(if own { NodeFlags::HAS_STATEMENT } else { 0 });
+        let mut facts = NodeFlags::default();
         let mut loops = empty;
         for at in 0..view.child_count() {
             let child = view.child_at(at);
             let (flags, jumps) = child_facts(child);
-            facts.0 |= flags.0 & both;
+            facts.0 |= flags.0 & NodeFlags::HAS_EXIT;
             if let Some(body) = loop_body {
                 if body == child {
                     if jumps.0 & L::SWITCH_JUMP != 0 { loops.0 |= L::NEEDS_LABEL; }
@@ -953,7 +950,7 @@ impl Bir {
             let mut flags = old_flags;
             flags.0 &= !(NodeFlags::PURE | NodeFlags::NO_ALLOC);
             if old_node.op() != Op::Var && old_node.op() as u8 <= Op::Continue as u8 {
-                flags.0 = (flags.0 & !NodeFlags::CONTROL) | control.0;
+                flags.0 = (flags.0 & !NodeFlags::HAS_EXIT) | control.0;
             }
             if pure {
                 flags.0 |= NodeFlags::PURE;
@@ -1140,11 +1137,10 @@ impl Bir {
             self.adjust_counts(replacement, -i64::from(replacement_weight));
         }
         let parent = self.parents[target.index()];
-        // The two level-L control facts share their bits with level-J
-        // metadata: a change of either re-derives the parent, which reads
-        // them from its children.
+        // The level-L exit fact shares its bit with level-J metadata: a
+        // change re-derives the parent, which reads it from its children.
         let effect_bits = NodeFlags::PURE | NodeFlags::NO_ALLOC | NodeFlags::STRICT
-            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
+            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT;
         let effects_before = self.nodes[target.index()].flags().0 & effect_bits;
         self.release_nodes(target, Some(replacement), false);
         let content = self.nodes[replacement.index()];
@@ -1830,39 +1826,11 @@ mod tests {
         let root = b.new_node(View::Catch { body, handler, header }, 0);
         for flagged in [exit, seq, branch, closed, body, root] {
             assert!(has_exit_flag(&b, flagged));
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         for clear in [other, condition, else_, fun, handler] {
             assert!(!has_exit_flag(&b, clear));
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         valid(&b, root);
-    }
-
-    #[test]
-    fn has_statement_marks_statement_forms_without_exits() {
-        let mut b = Bir::default();
-        let v = b.new_var_id(Name::new("x"), 0);
-        let value = lit(&mut b);
-        let assign = b.new_node(View::Assign { var: v, value }, 0);
-        let first = lit(&mut b);
-        let seq = b.new_node(View::Seq { first, second: assign }, 0);
-        let condition = b.new_node(View::Break, 0);
-        let body = lit(&mut b);
-        let looped = b.new_node(View::While { condition, body }, 0);
-        let root = b.new_node(View::Seq { first: seq, second: looped }, 0);
-        for flagged in [assign, seq, condition, looped, root] {
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
-            assert!(!has_exit_flag(&b, flagged));
-        }
-        for clear in [value, first, body] {
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
-        }
-        valid(&b, root);
-        let mut flags = b.node(first).flags();
-        flags.0 |= NodeFlags::HAS_STATEMENT;
-        b.nodes[first.index()].set_flags(flags);
-        assert_eq!(b.validate(Some(root)), Err("stale statement-form flag".to_string()));
     }
 
     #[test]

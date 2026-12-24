@@ -42,6 +42,12 @@ static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Start a new build: stores filled by earlier builds are discarded on their
 /// next lease.
 pub fn begin_build() {
+    // It replaces the shared world under every other test of the process.
+    #[cfg(test)]
+    assert!(
+        std::env::var_os(tests::OWN_PROCESS).is_some(),
+        "a unit test begins a build in a process of its own"
+    );
     BUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -539,6 +545,26 @@ mod tests {
     use super::*;
     use crate::types::type_expr::GENERIC_LEVEL;
 
+    /// Set in the process [`in_own_process`] starts.
+    pub(super) const OWN_PROCESS: &str = "RESCRIPT_TEST_OWN_PROCESS";
+
+    /// Run `body`, the body of the test `name`, in a process that runs no
+    /// other test: the test starts this executable again with only itself.
+    fn in_own_process(name: &str, body: impl FnOnce()) {
+        if std::env::var_os(OWN_PROCESS).is_some() {
+            return body();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}{errors}");
+        assert!(text.contains("1 passed"), "no test is named {name}: {text}");
+    }
+
     #[test]
     fn store_lease_is_exclusive_and_reused() {
         // Isolate the worker slot from other unit tests on the harness thread.
@@ -561,16 +587,18 @@ mod tests {
 
     #[test]
     fn new_build_generation_discards_the_worker_store() {
-        std::thread::spawn(|| {
+        let name = concat!(
+            "types::thread_store::tests::",
+            "new_build_generation_discards_the_worker_store"
+        );
+        in_own_process(name, || {
             let lease = current();
             lease.alloc_type(TypeDesc::Tnil, GENERIC_LEVEL);
             drop(lease);
             assert_eq!(current().type_count(), 1);
             begin_build();
             assert_eq!(current().type_count(), 0);
-        })
-        .join()
-        .unwrap();
+        });
     }
 
     #[test]
