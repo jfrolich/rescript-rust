@@ -2596,7 +2596,14 @@ fn find_arity_mismatch(
         loop_(type_ctx, env, seen, impl_ret, sig_ret)
     }
 
-    loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty)
+    // The report prints both types as they are. OCaml looks for the mismatch
+    // after it has printed them (includemod.ml:544-580); an expansion here
+    // could put the constraint of the implementation's parameter in the
+    // argument of the signature's.
+    let snapshot = type_ctx.snapshot_type_state();
+    let mismatch = loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty);
+    type_ctx.restore_type_state(snapshot);
+    mismatch
 }
 
 fn value_descriptions(
