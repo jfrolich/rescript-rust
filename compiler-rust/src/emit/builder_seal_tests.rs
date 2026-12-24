@@ -55,7 +55,14 @@ const NAMES: [&str; 5] = ["a", "b", "f", "x", "self"];
 impl Random {
     fn new(seed: u64) -> Self {
         let at = At { awaits: true, ..At::default() };
-        Random { state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, a: JsArena::default(), scope: vec![], stamp: 1, at, preserve: seed % 4 == 0 }
+        Random {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            a: JsArena::default(),
+            scope: vec![],
+            stamp: 1,
+            at,
+            preserve: seed % 4 == 0,
+        }
     }
     fn below(&mut self, n: u32) -> u32 {
         self.state ^= self.state << 13;
@@ -87,7 +94,8 @@ impl Random {
         self.a.expr(ExprKind::Number(n))
     }
     fn call(&mut self, callee: Expr, args: &[Expr], full: bool) -> Expr {
-        let info = if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
+        let info =
+            if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
         let info = self.a.call_id(info);
         let args = self.a.expr_list(args);
         self.a.expr(ExprKind::Call(callee, args, info))
@@ -150,7 +158,8 @@ impl Random {
             }
             3 => {
                 let values = self.values(2, depth - 1);
-                let props: Vec<_> = values.into_iter().zip(["p", "q"]).map(|(value, name)| (PropName::Lit(self.a.str(name)), value)).collect();
+                let props: Vec<_> =
+                    values.into_iter().zip(["p", "q"]).map(|(value, name)| (PropName::Lit(self.a.str(name)), value)).collect();
                 ExprKind::Object(self.a.prop_list(&props))
             }
             4 => {
@@ -263,7 +272,10 @@ impl Random {
         let last = body.last().map(|last| self.a.sk(*last));
         // Flat statements have no sequence alone either.
         let sequence = body.len() == 1 && matches!(last, Some(StmtKind::Exp(e)) if matches!(self.a.ek(e), ExprKind::Seq(..)));
-        if sequence || !matches!(last, Some(StmtKind::If(..) | StmtKind::Return(_) | StmtKind::Exp(_) | StmtKind::Try(_))) || self.once_in(3) {
+        if sequence
+            || !matches!(last, Some(StmtKind::If(..) | StmtKind::Return(_) | StmtKind::Exp(_) | StmtKind::Try(_)))
+            || self.once_in(3)
+        {
             // Before `return undefined` alone the emitter's last statement and
             // OCaml's differ (`the_statement_before_a_dropped_return`).
             body.push(self.return_());
@@ -589,7 +601,13 @@ fn an_expression_statement_that_says_nothing_is_not_printed() {
         (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), 5), ""),
         (|b| b.string("text", 0), ""),
         (|b| b.json("[1]", 0).unwrap(), ""),
-        (|b| { let mark = b.mark(); b.template(std::iter::once("text"), mark, 0).unwrap() }, ""),
+        (
+            |b| {
+                let mark = b.mark();
+                b.template(std::iter::once("text"), mark, 0).unwrap()
+            },
+            "",
+        ),
         (|b| b.int(7), "7;"),
         (|b| b.undefined(false), "undefined;"),
         (|b| call(b, 5), "v5();"),
@@ -632,7 +650,15 @@ fn a_dead_declaration_is_its_value_when_that_has_an_effect() {
 #[test]
 fn a_while_has_a_semicolon_and_no_number_that_is_one() {
     prints("while (true) { v1(); } ;", |b, when| {
-        [when.over(b, |b| b.int(1), |b, test| { let inner = run(b, 1); let body = list(b, [inner]); b.while_(None, test, body) })]
+        [when.over(
+            b,
+            |b| b.int(1),
+            |b, test| {
+                let inner = run(b, 1);
+                let body = list(b, [inner]);
+                b.while_(None, test, body)
+            },
+        )]
     });
     prints("l1: while (v5) {} ; v2();", |b, when| {
         [when.over(b, |b| b.reference(5, 0), |b, test| b.while_(Some(1), test, List::EMPTY)), run(b, 2)]
@@ -705,7 +731,13 @@ fn the_last_return_of_a_function_goes_when_it_says_nothing() {
         (|b| b.int(7), ""),
         (|b| call(b, 5), "v5(); "),
         (|b| b.reference(5, 0), ""),
-        (|b| { let (first, second) = (call(b, 5), b.int(7)); b.seq(first, second) }, "v5(); "),
+        (
+            |b| {
+                let (first, second) = (call(b, 5), b.int(7));
+                b.seq(first, second)
+            },
+            "v5(); ",
+        ),
     ];
     for (value, text) in values {
         prints(&format!("function v9() {{ v1(); {text}}}"), |b, when| {
@@ -751,20 +783,47 @@ fn an_else_is_omitted_an_if_or_a_block() {
         let body = [if_else(b, []), run(b, 2)];
         [if_else(b, body)]
     });
-    prints("if (v5) { v1(); }", |b, when| [when.over(b, |b| b.reference(6, 0), |b, value| { let name = b.exp(value); if_else(b, [name]) })]);
-    prints("if (v5) { v1(); }", |b, _| { let empty = b.block(List::EMPTY); [if_else(b, [empty])] });
+    prints("if (v5) { v1(); }", |b, when| {
+        [when.over(
+            b,
+            |b| b.reference(6, 0),
+            |b, value| {
+                let name = b.exp(value);
+                if_else(b, [name])
+            },
+        )]
+    });
+    prints("if (v5) { v1(); }", |b, _| {
+        let empty = b.block(List::EMPTY);
+        [if_else(b, [empty])]
+    });
     let undefined: Value = |b| b.undefined(false);
     prints("function v9() { v2(); if (v5) { v1(); } }", |b, when| {
-        let body = [run(b, 2), when.over(b, undefined, |b, value| { let nothing = b.return_(value); if_else(b, [nothing]) })];
+        let body = [
+            run(b, 2),
+            when.over(b, undefined, |b, value| {
+                let nothing = b.return_(value);
+                if_else(b, [nothing])
+            }),
+        ];
         [within(b, 0, body)]
     });
     // Before another statement, and in the body of a loop at the end, it stays.
     prints("function v9() { if (v5) { v1(); } else { return; } v2(); }", |b, when| {
-        let body = [when.over(b, undefined, |b, value| { let nothing = b.return_(value); if_else(b, [nothing]) }), run(b, 2)];
+        let body = [
+            when.over(b, undefined, |b, value| {
+                let nothing = b.return_(value);
+                if_else(b, [nothing])
+            }),
+            run(b, 2),
+        ];
         [within(b, 0, body)]
     });
     prints("function v9() { while (v5) { if (v5) { v1(); } else { return; } } ; }", |b, when| {
-        let inner = when.over(b, undefined, |b, value| { let nothing = b.return_(value); if_else(b, [nothing]) });
+        let inner = when.over(b, undefined, |b, value| {
+            let nothing = b.return_(value);
+            if_else(b, [nothing])
+        });
         let (test, body) = (b.reference(5, 0), list(b, [inner]));
         let body = [b.while_(None, test, body)];
         [within(b, 0, body)]
@@ -829,13 +888,17 @@ fn a_function_that_only_calls_another_is_that_one() {
     }
     // As an operand, and the callee or an argument put there later.
     prints("v6(v5);", |b, when| {
-        let body = when.over(b, |b| b.reference(5, 0), |b, callee| {
-            let mark = b.mark();
-            let argument = b.reference(1, 0);
-            b.push(argument);
-            let value = b.call(callee, mark, 1, false);
-            b.return_(value)
-        });
+        let body = when.over(
+            b,
+            |b| b.reference(5, 0),
+            |b, callee| {
+                let mark = b.mark();
+                let argument = b.reference(1, 0);
+                b.push(argument);
+                let value = b.call(callee, mark, 1, false);
+                b.return_(value)
+            },
+        );
         let literal = function(b, 1..2, 0, [body]);
         let (callee, mark) = (b.reference(6, 0), b.mark());
         b.push(literal);
@@ -843,12 +906,16 @@ fn a_function_that_only_calls_another_is_that_one() {
         [b.exp(value)]
     });
     prints("let v9 = v5;", |b, when| {
-        let body = when.over(b, |b| b.reference(1, 0), |b, argument| {
-            let (callee, mark) = (b.reference(5, 0), b.mark());
-            b.push(argument);
-            let value = b.call(callee, mark, 1, false);
-            b.return_(value)
-        });
+        let body = when.over(
+            b,
+            |b| b.reference(1, 0),
+            |b, argument| {
+                let (callee, mark) = (b.reference(5, 0), b.mark());
+                b.push(argument);
+                let value = b.call(callee, mark, 1, false);
+                b.return_(value)
+            },
+        );
         let literal = function(b, 1..2, 0, [body]);
         [let_(b, 9, literal)]
     });
@@ -884,12 +951,8 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
         b.push(value);
         b.object(mark, [Key::Name(0)].into_iter(), |_| "a", 0).unwrap()
     };
-    let values: [(Value, &str); 4] = [
-        (|b| b.int(7), "7"),
-        (object, "({ a: 7 })"),
-        (|b| b.undefined(false), "{}"),
-        (|b| function(b, 0..0, 0, []), "(() => {})"),
-    ];
+    let values: [(Value, &str); 4] =
+        [(|b| b.int(7), "7"), (object, "({ a: 7 })"), (|b| b.undefined(false), "{}"), (|b| function(b, 0..0, 0, []), "(() => {})")];
     for (value, text) in values {
         prints(&format!("v6(() => {text});"), |b, when| {
             let body = when.over(b, value, |b, value| b.return_(value));
@@ -970,24 +1033,87 @@ fn chains_and_sequences_are_flat() {
             })]
         });
     }
+    // Neither chain nests before the one is put in the other.
+    prints("v1() | v2() | v3();", |b, when| {
+        [when.over(
+            b,
+            |b| {
+                let (l, r) = (call(b, 2), call(b, 3));
+                b.bin(BinOp::Bor, l, r).unwrap()
+            },
+            |b, inner| {
+                assert!(!inner.row.has(super::flag::SEAL));
+                let one = call(b, 1);
+                let value = b.bin(BinOp::Bor, one, inner).unwrap();
+                b.exp(value)
+            },
+        )]
+    });
     prints("v1() && (v2() || v3());", |b, when| {
-        [when.over(b, |b| { let (l, r) = (call(b, 2), call(b, 3)); b.bin(BinOp::Or, l, r).unwrap() }, |b, inner| {
-            let one = call(b, 1);
-            let value = b.bin(BinOp::And, one, inner).unwrap();
-            b.exp(value)
-        })]
+        [when.over(
+            b,
+            |b| {
+                let (l, r) = (call(b, 2), call(b, 3));
+                b.bin(BinOp::Or, l, r).unwrap()
+            },
+            |b, inner| {
+                let one = call(b, 1);
+                let value = b.bin(BinOp::And, one, inner).unwrap();
+                b.exp(value)
+            },
+        )]
     });
     // Under a `Some` that prints as its value.
     prints("v1() && v2() && v3();", |b, when| {
-        [when.over(b, |b| { let (l, r) = (call(b, 2), call(b, 3)); let value = b.bin(BinOp::And, l, r).unwrap(); b.optional(value, true) }, |b, inner| {
+        [when.over(
+            b,
+            |b| {
+                let (l, r) = (call(b, 2), call(b, 3));
+                let value = b.bin(BinOp::And, l, r).unwrap();
+                b.optional(value, true)
+            },
+            |b, inner| {
+                let one = call(b, 1);
+                let value = b.bin(BinOp::And, one, inner).unwrap();
+                b.exp(value)
+            },
+        )]
+    });
+    let pair: Value = |b| {
+        let (l, r) = (call(b, 2), call(b, 3));
+        b.seq(l, r)
+    };
+    prints("v1(), v2(), v3();", |b, when| {
+        [when.over(b, pair, |b, inner| {
             let one = call(b, 1);
-            let value = b.bin(BinOp::And, one, inner).unwrap();
+            let value = b.seq(one, inner);
             b.exp(value)
         })]
     });
-    let pair: Value = |b| { let (l, r) = (call(b, 2), call(b, 3)); b.seq(l, r) };
-    prints("v1(), v2(), v3();", |b, when| [when.over(b, pair, |b, inner| { let one = call(b, 1); let value = b.seq(one, inner); b.exp(value) })]);
-    prints("v2(), v3(), v1();", |b, when| [when.over(b, pair, |b, inner| { let one = call(b, 1); let value = b.seq(inner, one); b.exp(value) })]);
+    prints("v2(), v3(), v1();", |b, when| {
+        [when.over(b, pair, |b, inner| {
+            let one = call(b, 1);
+            let value = b.seq(inner, one);
+            b.exp(value)
+        })]
+    });
+}
+
+/// `oxc_codegen` writes a chain of `&&` that nests right without parentheses
+/// too, but one call deeper for each operand; one that nests left is a loop
+/// there. On a stack of 256 kB.
+#[test]
+fn a_long_chain_is_printed_without_recursion() {
+    let run = || {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let unit = shape(&mut b, "chains nested right", 10_000);
+        let statement = b.take(unit, 0);
+        let text = seal(&mut b, [statement]);
+        assert_eq!(text.matches("&&").count(), 10_000);
+        assert!(!text.contains("(v"));
+    };
+    std::thread::Builder::new().stack_size(256 << 10).spawn(run).unwrap().join().unwrap();
 }
 
 /// `js_dump.ml:631`: OCaml writes the call, and `delete(x)` is the operator.
@@ -1062,7 +1188,10 @@ fn an_element_stands_in_an_element() {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
             b.preserve = true;
-            let inner: Value = |b| { let one = b.int(1); element(b, one) };
+            let inner: Value = |b| {
+                let one = b.int(1);
+                element(b, one)
+            };
             let returned = when.over(&mut b, inner, |b, inner| {
                 let inner = if some { b.optional(inner, true) } else { inner };
                 let value = element(b, inner);
@@ -1147,9 +1276,15 @@ fn a_copy_binds_its_own_variables() {
         seal_with(b, statements, &Names(Names::new().0, vec![1, 54]))
     };
     let copied = text(&mut b, copy);
-    assert_eq!(copied, "function v53(v55) { let v54 = this; let v56 = v6(v54); return v56; } let v52 = v53; l2: for (let v50 = 0, v51 = v6.length; v50 <= v51; ++v50) { break l2; }");
+    assert_eq!(
+        copied,
+        "function v53(v55) { let v54 = this; let v56 = v6(v54); return v56; } let v52 = v53; l2: for (let v50 = 0, v51 = v6.length; v50 <= v51; ++v50) { break l2; }"
+    );
     let original = text(&mut b, unit);
-    assert_eq!(original, "function v9(v2) { let v1 = this; let v7 = v6(v1); return v7; } let v8 = v9; l0: for (let v5 = 0, v90 = v6.length; v5 <= v90; ++v5) { break l0; }");
+    assert_eq!(
+        original,
+        "function v9(v2) { let v1 = this; let v7 = v6(v1); return v7; } let v8 = v9; l0: for (let v5 = 0, v90 = v6.length; v5 <= v90; ++v5) { break l0; }"
+    );
 }
 
 /// What a release gives back, and what is left: no alias, no body, no hole.
@@ -1345,4 +1480,57 @@ fn the_seal_costs_its_parts_however_they_nest() {
         let each = (large - small) / 9_000;
         assert!((1..=9).contains(&each) && large.abs_diff(10 * small) <= 100, "{name}: {small}, {large}");
     }
+}
+
+/// What the legacy printer of this repository writes other than OCaml, whose
+/// text (made with the OCaml compiler, or read in `js_dump.ml` at the line
+/// named) is the builder's. A line here that fails was corrected in that
+/// printer: then the shape goes into [`Random`].
+#[test]
+fn where_the_legacy_printer_is_not_ocaml() {
+    fn both(make: impl FnOnce(&mut Random) -> Stmt) -> [String; 2] {
+        let resolver = ModulePathResolver::from_compile_options(None, None, Some(ModuleFormat::EsModule), None, None, None, false);
+        let mut random = Random::new(1);
+        let statement = make(&mut random);
+        let program = JsDepsProgram { program: JsProgram::new_in(vec![statement], vec![], random.a), modules: vec![], side_effect: None };
+        let options = FileOptions { debug: false, jsx_preserve: false, header: false };
+        let (text, _) = built(&program, &resolver, &[], options, None).unwrap();
+        [text, legacy_text(&program, &resolver, &[], options)].map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+    fn function(random: &mut Random, body: &[Stmt], directive: Option<&str>) -> Expr {
+        let (params, body) = (random.a.ident_list(&[]), random.a.stmt_list(body));
+        let directive = directive.map(|directive| random.a.str(directive));
+        let info = FunInfo { is_method: false, params, loop_params: None, body, return_unit: false, async_: false, directive };
+        let function = random.a.fun_id(info);
+        random.a.expr(ExprKind::Fun(function))
+    }
+    // `js_dump.ml:1299`.
+    let [builder, legacy] = both(|random| {
+        let (one, body) = (random.number(1), random.a.stmt_list(&[]));
+        random.a.stmt(StmtKind::While(None, one, body))
+    });
+    assert!(builder.contains("while (true)") && legacy.contains("while (1)"), "{builder}\n{legacy}");
+    // `js_dump.ml:468`.
+    let [builder, legacy] = both(|random| {
+        let undefined = random.undefined(false);
+        let body = [random.a.stmt(StmtKind::Return(undefined))];
+        let literal = function(random, &body, Some("'use x'"));
+        let call = random.global("g");
+        let call = random.call(call, &[literal], false);
+        random.a.stmt(StmtKind::Exp(call))
+    });
+    assert!(builder.contains("g(() => {})") && legacy.contains("use x"), "{builder}\n{legacy}");
+    // `js_dump.ml:1262`.
+    let [builder, legacy] = both(|random| {
+        let body = [random.a.stmt(StmtKind::Debugger), random.a.stmt(StmtKind::Debugger)];
+        let literal = function(random, &body, None);
+        let ident = random.bind(Bound::Value);
+        let decl =
+            VarDecl { ident, value: Some(literal), property: LetKind::Strict, ident_info: IdentInfo { used_stats: UsedStats::Used } };
+        let decl = random.a.var_id(decl);
+        let decl = random.a.stmt(StmtKind::Variable(decl));
+        let list = random.a.stmt_list(&[decl]);
+        random.a.stmt(StmtKind::Block(list))
+    });
+    assert!(builder.contains("function ") && legacy.contains("() =>"), "{builder}\n{legacy}");
 }

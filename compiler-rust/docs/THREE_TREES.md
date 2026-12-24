@@ -2867,7 +2867,7 @@ interface, revisited".)
 | T6b | `S`, `List`, the staging stack; expression, `return`, `throw`, declaration, `if`, block, `while`, `break`, `continue`, `debugger`, in the form the rules read | the same two | T6a | T6c, T6k | 300 |
 | T6c (done, see "T6c: the shaped literals") | Shaped literals: array, object, block with `Shape`, optional, spread, `await`, template, tagged template, JSON, flat call, record rest; `throw` of an exception block | `emit/builder_shape.rs` | T6a | T6b, T6k | 600 |
 | T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
-| T6e | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs` | T6d | T6g to T6j | 600 |
+| T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
@@ -3420,7 +3420,7 @@ changed lines without tests.
 
 | Slice | Files | Own | Depends on | May run beside | Lines | Default path |
 | --- | --- | --- | --- | --- | ---: | --- |
-| T6e (changed) | `emit/builder_seal.rs` | The print forms of "T6 design" (c), the descent below `HAS_FUN`, `SEAL` and `JSX`, `Builder::release`, `Builder::copy`. Not F1 to F8 | T6d | T6g to T6j, phase C | 450 | no |
+| T6e (changed; done) | `emit/builder_seal.rs`, `emit/builder_copy.rs` | The print forms of "T6 design" (c), the descent below `HAS_FUN`, `SEAL` and `JSX`, `Builder::release`, `Builder::copy`. Not F1 to F8 | T6d | T6g to T6j, phase C | 450 | no |
 | T6k | `bir/lower/js.rs`, `bir/j/rows.rs`, `emit/row.rs`; `bir/lower/prim_cmp.rs`, `prim_block.rs`; `State` | Every function of `Js` on `Rows`; `State<'a, B>` and the `impl` headers of every file of `bir/lower`; all of `prim_cmp.rs` and `prim_block.rs`; the 22 call expressions of their functions in `prim.rs`, `rec.rs` and `mod.rs` (wrapped, see "T6k: the skeleton") | - | phases A, B | 650 | no |
 | T6l | `bir/lower/js_stmt.rs`, `bir/j/rows_stmt.rs`; `assign.rs`, `loops.rs`, `try_.rs` | Every function of `JsStmt` on `Rows` that "T6l: the skeleton" names; the bound `B: JsStmt` of `State` and of every `impl` header; all of the three files | T6k | phases A, B | 600 | no |
 | T6m | `prim.rs`, `konst.rs`, `record.rs`, `import.rs` | All of the four files | T6l | T6n, T6o, T6p, T6w, T6q | 600 | no |
@@ -5211,8 +5211,8 @@ implementation keeps in a table indexed by it.
    before any row is removed), and `coerced_list` then takes every
    statement that remains out of every block by its index and releases
    the blocks; a block with a hole is given to no list and no
-   constructor, so no hole is printed. `Builder::release` (T6e) must
-   skip an empty statement.
+   constructor, so no hole is printed. `Builder::release` and
+   `Builder::copy` skip an empty statement (T6e, done).
 
    *The handle of a nested statement on the builder.* A statement
    inside a block is the node alone; its row is in the table
@@ -5384,7 +5384,7 @@ implementation keeps in a table indexed by it.
     | `external.rs`, `ten_thousand_spliced_elements_and_pushed_arguments_have_linear_counts` | the spliced array and the push loop of a named external without arity at 1,000, 2,000 and 10,000 | either loop made to cost more as it goes |
     | `js_stmt_tests.rs`, `a_statement_of_a_list_in_flight_is_read_where_it_is` (edited) | no heap allocation around the read | not broken: the body is one indexed read |
     | `builder_tests.rs`, `a_return_without_a_value_reads_no_expression` | `S::value` of a `return` without one | the test is of a node the builder does not make |
-    | `rows_tests.rs`, `a_release_and_a_leaf_leave_the_operand_stack_alone`; `builder_tests.rs`, `a_leaf_leaves_the_operand_stack_alone` | the sentence added to `Js::release` and the leaf constructors | the builder has no `release` until T6e |
+    | `rows_tests.rs`, `a_release_and_a_leaf_leave_the_operand_stack_alone`; `builder_tests.rs`, `a_leaf_leaves_the_operand_stack_alone` | the sentence added to `Js::release` and the leaf constructors | the builder's `release` (T6e) never reads the operand stack |
 
     The Lambda of the three block tests is built by hand: an alias the
     simplifier would remove, around the untagged match of the source
@@ -5504,9 +5504,9 @@ design turn that builds T6x-e3, e4 and f once and writes their prompts):
 7. Owed, the builder (test-only until T6v; none blocks T6x-e2):
    `size_of` tests for `Property`, `Pending` and the alias entry;
    `reserve` reserves neither `members` nor `aliases`; `realias`
-   removes from the middle of a vector (a shift of the entries after
-   it) without a step test; an alias entry outlives the release of its
-   declaration (T6e); and the push `declare` makes for every alias
+   removed from the middle of a vector (T6e: it marks the entry dead
+   instead); an alias entry outlives the release of its
+   declaration (T6e, done: a released declaration's entry is dead); and the push `declare` makes for every alias
    declaration is paid by every unit for a read no unit of the corpora
    makes, which T6v measures with the column of decision 8.
    State: still owed, by T6v. No build of the ninth turn needed one.
@@ -6921,7 +6921,7 @@ variable the lowering binds; every other `BinOp::Eq` writes a member
 or an index (`external.rs:221`, `444`, `465`; `prim_block.rs:200`;
 `prim.rs:342`, `674`). So no unit shows a global there today; the
 descent finds one all the same. What the seal prints for a marked
-target (`globalThis.name = value`) is T6e's.
+target (`globalThis.name = value`) is the seal's (T6e, `qualify_target`).
 
 Tests: `emit::builder`,
 `the_variable_an_assignment_writes_is_read_by_its_row`; `bir::j`,
@@ -7191,8 +7191,8 @@ appended again, on the builder a move each way).
   to T4g, unchanged, with its two tests against the order 1, 3, 4, 5,
   2, 6.
 - The seal's form of a marked assignment target (`globalThis.name =
-  value`, decision 19). `State:` owed to T6e, found in this turn; no
-  unit has one.
+  value`, decision 19). `State:` paid by T6e
+  (`a_hidden_global_is_a_member_of_global_this`); no unit has one.
 - The table of a unit's allocations in LOWERING_ALLOCATION_SCALING.md
   names `Scratch::marks` and `Scratch::next` and not `staged` and
   `held`. `State:` a record of T5 part B, stale since T6r-d2; the
@@ -7491,7 +7491,7 @@ the order 1, 3, 4, 5, 2, 6; it changes nothing in `Globals`.
   to T4g, with its two tests rewritten against the order 1, 3, 4, 5,
   2, 6 (the paragraph above).
 - The seal's form of a marked assignment target (`globalThis.name =
-  value`). `State:` owed to T6e, unchanged; no unit has one.
+  value`). `State:` paid by T6e; no unit has one.
 - A step before the naming in `Replay::statements` (T6u). `State:`
   nothing built; the walk of T6r-f takes and puts back one statement
   at a time, so the place is still there.
@@ -8219,7 +8219,7 @@ dropped or left on the stack, and only `Builder::clear` may follow.
    which few are left out, or most, and a run without entries costs
    nothing.
 3. *A `Shape` is never changed.* `throw` gives the block a new one, so a
-   copy of a block (T6e) may share its original's.
+   copy of a block (`Builder::copy`) shares its original's.
 4. *`Spread` and an identity `Some` are parenthesized expressions* with
    the row of their kind. `oxc_codegen` prints such a node as what is in
    it, wherever it stands (tests: under `**`, `new`, a member, a
@@ -8302,7 +8302,7 @@ node kept, and `Js::refill` is the constructor again with that id.
   binders; `oxc_codegen` decides the shorthand itself, from the printed
   names. Each constructor adds its arm to `each_operand` and to
   `substitute`.
-- *T6e.* A function that is an arrow's body under an identity `Some` needs
+- *T6e (done).* A function that is an arrow's body under an identity `Some` needs
   its `pife` bit, which codegen reads on the function node only.
   `Builder::copy` of a block keeps the `OPTIONAL` mark of its properties.
 - *T6f.* A `Spread` that is no element or argument has no form. Every
@@ -8360,6 +8360,15 @@ compiler from the source shown; `ext` and `later` are externals.
 
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
+   ```
+4. *An object of two fields that is not used, under a `Some`* (T6e). OCaml writes
+   `{ a: num(), b: num() };`, a block that does not parse. The builder and
+   today's emitter write it in parentheses. With one field OCaml's text is a
+   block with a label, which runs and does the same
+   (`an_object_that_is_not_used_is_no_block`).
+
+   ```rescript
+   let f = () => { ignore(Some({"a": num(), "b": num()})); num() }
    ```
 
 The tag `@as(0x1.8) A(int)` is not one of them: OCaml writes `TAG: 1.5`, and so
@@ -8488,8 +8497,8 @@ of `Build::with_indent`.
 test is built by the builder too. What today's emitter writes is compared as
 text and source map; what it refuses is compared with the legacy printer's
 text, after `reformat`. The corpus test makes 1,953 outputs of the sources of
-`tests/tests` and the runtime: 1,165 against today's emitter, 786 against the
-legacy printer, and 2 (a sequence in JSX) are compared with nothing. It
+`tests/tests` and the runtime: 1,165 against today's emitter, 788 against the
+legacy printer, the two with a sequence in JSX among them since T6e. It
 asserts the reasons, so a new one is seen. Not compared: the source map of an
 output today's emitter refuses to map, and CommonJS for `tests/tests`, whose
 reference build has none. `builder_program_tests.rs` builds each form directly
@@ -8524,9 +8533,8 @@ name must be an identifier, and an exported name is converted to one).
 
 **Found for later slices.**
 
-- *T6e.* The driver `Walk` of `builder_file_tests.rs` takes the seal's
-  decisions, in the order the seal can take them: it is what the seal's
-  output is compared with. A dropped statement is left out before `list`;
+- *T6e (done).* The driver `Walk` of `builder_file_tests.rs` took the seal's
+  decisions; it only builds now. A dropped statement is left out before `list`;
   `is_omitted_raw` says which raw literals are. A call of the global `delete`
   prints as `delete(x)`, which `reformat` writes `delete x`: the seal writes the
   operator. The flat sequence is the seal's too (finding 5). A function under an identity
@@ -8595,7 +8603,7 @@ expression, are read for JSX only.
 | Eta reduction | 378 | the body's one statement, the rows of the callee and the arguments, the parameters, `Unit::is_full_call` | the callee |
 | `function`, arrow, `{}`, expression or block | 468 | `aux` of the literal, the body's one statement | `write_method`, `write_arrow` |
 | `let self = this` | 455 | `Unit::this` | `write_method`, `write_declaration` |
-| Chain of `&&`, `\|\|`, `\|` | `js_op_util.ml:31` | the kind and operator of the right operand | the chain nested left |
+| Chain of `&&`, `\|\|`, `\|` | `js_op_util.ml:31` | the kind and operator of the right operand | the chain nested left. Only `\|` needs it for its text; for the others `oxc_codegen` recurses on a chain that nests right and loops over one that nests left |
 | Flat sequence | 598 | the kinds of the parts | one list |
 | Operator `delete`, `void`, `typeof`, `await` | 631 | the name of the callee | the operator |
 | `globalThis.name` | `js_pass_external_shadow.ml:29` | `var::QUALIFIED` | a member read, also as a target and in the tag of an element |
@@ -8632,6 +8640,111 @@ expression, are read for JSX only.
    statement, and a function that calls it is not reduced.
 4. *An assigned callee is not reduced.* OCaml does not ask; a call of a
    variable that is assigned has no known arity there, so it is never full.
+5. *The indentation of JSX is one string of the unit*, and each line break a
+   slice of its start. With a string for each element, elements nested 10,000
+   deep took 200 MB of the arena.
+
+**Release and copy** (`emit/builder_copy.rs`). Both read a tree before the
+seal, and neither recurses.
+
+- `release`, `release_statement` and `release_list` give the caller every
+  reference, binder and header at or below the tree, because the counts live in
+  the lowering's tables: once per reference *the lowering built*, so the one
+  test of `x === null || x === undefined` gives `x` twice, as `Bir::release`
+  counts two `Var` nodes. An imported value is not given: its row holds the
+  import, and `Bir` counts none. The bodies of the literals go with them, a
+  released declaration has no alias any more, the hole of a block and the
+  `break` of a case are passed over, and a released piece of raw JavaScript
+  has no hole in the text, which `raw::fill` allows. One step per node.
+- `copy` and `copy_list` list the nodes from the root down and ask for a fresh
+  variable, label and header for each one the tree binds, in the order of
+  `Bir::copy_subtree_with_scratch` (a node before its parts, its last part
+  first). Then they make the nodes from the end of that list, by the
+  constructors, so that the copies of a node's parts are on the builder's
+  stacks. The renaming is dense, by the id of the variable. Rows, spans and
+  the `OPTIONAL` mark are the original's; a block shares its `Shape`; the
+  `Error` field a `throw` adds is left out and added by the `throw` of the
+  copy. One step per node, and one per statement of a list. The scratch is a
+  field of the builder: nothing is allocated outside the arena once a tree as
+  large was copied.
+
+**What it costs.** Steps at 1,000 and 10,000 parts, on a stack of 256 kB and
+without an allocation in a warm builder
+(`the_seal_costs_its_parts_however_they_nest`):
+
+| Shape | 1,000 | 10,000 |
+| --- | ---: | ---: |
+| statements | 5,000 | 50,000 |
+| sequences nested left, and right | 3,007 | 30,007 |
+| chains nested left | 5 | 5 |
+| chains nested right | 1,006 | 10,006 |
+| `else if` | 5,006 | 50,006 |
+| blocks nested | 1,005 | 10,005 |
+| dead declarations that are their value | 5,000 | 50,000 |
+| functions nested, two statements each | 8,996 | 89,996 |
+| functions side by side | 9,000 | 90,000 |
+| no function: ten statements of the parts | 50 | 50 |
+| elements nested | 2,005 | 20,005 |
+| release of the nested functions | 5,997 | 59,997 |
+| copy of them | 6,996 | 69,996 |
+
+The row "no function" is what the flags pay: an expression without a flag costs
+one read, whatever is below it.
+
+**How it is tested.** Every file of a unit test and of the corpora goes
+through a copy whose original was released, then the seal; none is compared with
+nothing. The rest:
+
+- `builder_seal_tests.rs`, `random_units_print_as_the_legacy_printer_writes_them`:
+  10,000 random units of JS IR. The generator makes no shape the passes before the
+  printer remove and the legacy printer has no parentheses for: a sequence as
+  the value of a `return`, a function or an object as the operand of an
+  operator.
+- One test per decision there: with the operand it reads in the constructor,
+  and put there by `substitute`.
+- `the_seal_decides_as_the_ocaml_compiler_does`: two sources against the text of
+  the OCaml compiler, in `tests/fixtures/seal`.
+
+**Where the legacy printer of this repository differs from OCaml.** The seal
+follows OCaml; the corpora have none of these, and
+`where_the_legacy_printer_is_not_ocaml` holds each. They are defects of the default
+path, not of the builder:
+
+1. The directive of a function that only returns `undefined` is kept
+   (`js_dump.ml:468`).
+2. A function in a block at the top is `let f = () => ...`
+   (`js_dump.ml:1262`).
+3. `while (1)` stays as it is (`js_dump.ml:1299` writes `while (true)`).
+
+Today's emitter (`walk::function_body`) differs in the statement before a last
+`return undefined` ("Order", 2).
+
+**What stays in `build.rs` and `walk.rs` until T6f**: the functions listed as
+the seal's in "What moves out of `walk.rs`, `build.rs` and `program.rs`" (T6d).
+Nothing of them is called by the seal.
+
+**Found for later slices.**
+
+- *T6f.* `Unit` is five answers; `Build` has each of them. `is_full_call` and
+  `is_cons` are read by the ids the constructors are given (`info`), so the walk
+  of the JS IR must give each call and block its own. `Builder::seal` runs once
+  a unit, after the names. It refuses one thing: a position of the source map
+  on a node whose print form has no token for it (T6y).
+- *T6v.* `Js::release` maps `Released` to the counts of `Bir`, `Js::copy`
+  implements `Fresh`; `Fresh::variable` is asked for the hole of a raw piece
+  too. `Fresh::this` is there because the node of a method does not hold its
+  first parameter. `bir/lower/names.rs`, `eta_shape`, does not ask whether the
+  callee is assigned: when such a call is ever full, the names and the text
+  would not agree. `HAS_GLOBAL` is followed only when `below` marked a
+  reference of this unit; a copy keeps the mark.
+- *T6v.* A global that prints as `globalThis.name` as the bound of a range loop
+  stays a name to `for_range`, so the bound is read on each turn; OCaml
+  rewrites it first and computes it once. No unit has one.
+- *T6y.* The span of a node that is omitted, of a declaration that prints as its
+  value and of a function that prints as its callee is what `seal` refuses.
+- *T6s.* `walk::{prints_declaration, eta_target, function_form,
+  function_body, omitted_expression, else_omitted, else_if}` have no reader
+  after T6f but the naming pass.
 
 ### 11.5 Worker prompt for T4b
 

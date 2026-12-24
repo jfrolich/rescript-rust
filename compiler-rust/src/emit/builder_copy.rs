@@ -447,7 +447,18 @@ impl<'a> Builder<'a> {
         let mut items = ArenaVec::with_capacity_in(node.params.items.len(), &self.ast);
         items.extend(node.params.items.iter().map(|parameter| {
             let variable = self.scratch.variables.get(bound(&parameter.pattern).expect("a parameter"));
-            FormalParameter::new(SPAN, ArenaVec::new_in(&self.ast), self.pattern(variable), None, None, false, None, false, false, &self.ast)
+            FormalParameter::new(
+                SPAN,
+                ArenaVec::new_in(&self.ast),
+                self.pattern(variable),
+                None,
+                None,
+                false,
+                None,
+                false,
+                false,
+                &self.ast,
+            )
         }));
         let parameters = FormalParameters::new(SPAN, FormalParameterKind::FormalParameter, items, None, &self.ast);
         let body = node.body.clone_in(self.ast.allocator());
@@ -550,7 +561,11 @@ impl<'a> Builder<'a> {
                 let mut arguments = ArenaVec::with_capacity_in(node.arguments.len(), ast);
                 arguments.extend(node.arguments.iter().map(|argument| {
                     let copy = part(argument_value(argument));
-                    if argument.is_spread() { Argument::SpreadElement(super::builder_shape::spread(copy, ast)) } else { Argument::from(copy) }
+                    if argument.is_spread() {
+                        Argument::SpreadElement(super::builder_shape::spread(copy, ast))
+                    } else {
+                        Argument::from(copy)
+                    }
                 }));
                 Expression::new_new_expression(SPAN, callee, None, arguments, ast)
             }
@@ -560,7 +575,12 @@ impl<'a> Builder<'a> {
             Expression::ObjectExpression(node) => {
                 // With the room `with_stack` may need.
                 let mut properties = ArenaVec::with_capacity_in(node.properties.capacity(), ast);
-                properties.extend(node.properties.iter().take(node.properties.len() - trailing).map(|entry| copy_property(entry, part(property_value(entry)), ast)));
+                properties.extend(
+                    node.properties
+                        .iter()
+                        .take(node.properties.len() - trailing)
+                        .map(|entry| copy_property(entry, part(property_value(entry)), ast)),
+                );
                 Expression::new_object_expression(SPAN, properties, ast)
             }
             Expression::TemplateLiteral(node) => {
@@ -757,7 +777,11 @@ fn copy_elements<'a>(
 
 /// The entry `source` around the copy of its value. A field that is left out
 /// when it is `undefined` keeps its mark.
-fn copy_property<'a>(source: &ObjectPropertyKind<'a>, value: Expression<'a>, ast: &oxc_ast::builder::AstBuilder<'a>) -> ObjectPropertyKind<'a> {
+fn copy_property<'a>(
+    source: &ObjectPropertyKind<'a>,
+    value: Expression<'a>,
+    ast: &oxc_ast::builder::AstBuilder<'a>,
+) -> ObjectPropertyKind<'a> {
     match source {
         ObjectPropertyKind::SpreadProperty(_) => ObjectPropertyKind::SpreadProperty(super::builder_shape::spread(value, ast)),
         ObjectPropertyKind::ObjectProperty(node) => {

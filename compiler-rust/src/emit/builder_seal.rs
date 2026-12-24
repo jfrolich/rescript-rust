@@ -556,7 +556,12 @@ impl<'a> Builder<'a> {
         let callee = self.row(&node.callee);
         let callee_is_name = is_name(callee) && callee.kind != Kind::Named && (callee.kind != Kind::Var || callee.aux & var::ASSIGNED == 0);
         let (parameters, arguments) = (&function.params.items, &node.arguments);
-        if call.kind != Kind::Call || call.aux != 0 || !callee_is_name || arguments.len() != parameters.len() || !unit.is_full_call(call.payload) {
+        if call.kind != Kind::Call
+            || call.aux != 0
+            || !callee_is_name
+            || arguments.len() != parameters.len()
+            || !unit.is_full_call(call.payload)
+        {
             return None;
         }
         for (parameter, argument) in parameters.iter().zip(arguments) {
@@ -575,7 +580,14 @@ impl<'a> Builder<'a> {
 
     /// The print form of a function literal that is an expression
     /// (`js_dump.ml:378`, `pp_function`).
-    fn seal_function<'s>(&mut self, expr: &'s mut Expression<'a>, row: Row, indent: u32, unit: &impl Unit, walk: &mut Walk<'s, 'a>) -> Result<(), Unsupported> {
+    fn seal_function<'s>(
+        &mut self,
+        expr: &'s mut Expression<'a>,
+        row: Row,
+        indent: u32,
+        unit: &impl Unit,
+        walk: &mut Walk<'s, 'a>,
+    ) -> Result<(), Unsupported> {
         let body = self.literal_body(row.payload);
         if let Some(callee) = self.reduced(expr, body, unit) {
             unmapped(expr.span())?;
@@ -622,7 +634,14 @@ impl<'a> Builder<'a> {
 
     /// The form of `expr` and its operands to visit. The levels are those of
     /// `Build::expr_at`; indentation is read for JSX only.
-    fn seal_expression<'s>(&mut self, expr: &'s mut Expression<'a>, indent: u32, level: u8, unit: &impl Unit, walk: &mut Walk<'s, 'a>) -> Result<(), Unsupported> {
+    fn seal_expression<'s>(
+        &mut self,
+        expr: &'s mut Expression<'a>,
+        indent: u32,
+        level: u8,
+        unit: &impl Unit,
+        walk: &mut Walk<'s, 'a>,
+    ) -> Result<(), Unsupported> {
         let row = self.row(expr);
         // The body of a function literal says nothing in its row.
         let indent = if row.flags & (flag::JSX | flag::HAS_FUN) == 0 { indent } else { indent + self.own_indent(expr, row, level, unit) };
@@ -658,7 +677,9 @@ impl<'a> Builder<'a> {
                 walk.expression(self, &mut node.consequent, indent + 1, member | 3);
                 walk.expression(self, &mut node.alternate, indent + 1, member | 3);
             }
-            Expression::SequenceExpression(node) => node.expressions.iter_mut().for_each(|part| walk.expression(self, part, indent, member)),
+            Expression::SequenceExpression(node) => {
+                node.expressions.iter_mut().for_each(|part| walk.expression(self, part, indent, member))
+            }
             Expression::StaticMemberExpression(node) => {
                 let tag = row.kind == Kind::Dot && row.aux == 1;
                 walk.expression(self, &mut node.object, indent + u32::from(tag), 15 | if tag { member } else { MEMBER });
@@ -780,7 +801,9 @@ impl<'a> Builder<'a> {
             let id = right.node_id().index();
             let inner = self.rows[id];
             // `x == null` for `x === null || x === undefined` is one test.
-            let chain = inner.kind == Kind::Bin && inner.aux == row.aux && (matches!(right, Expression::LogicalExpression(_)) || row.aux == BinOp::Bor as u8);
+            let chain = inner.kind == Kind::Bin
+                && inner.aux == row.aux
+                && (matches!(right, Expression::LogicalExpression(_)) || row.aux == BinOp::Bor as u8);
             if !chain {
                 return;
             }
@@ -885,7 +908,8 @@ impl<'a> Builder<'a> {
             let mut parts = ArenaVec::with_capacity_in(arguments.len(), &self.ast);
             parts.extend(arguments.into_iter().map(Argument::into_expression));
             let flags = self.rows[id.index()].flags & INHERITED;
-            self.attach(Expression::new_sequence_expression(SPAN, parts, &self.ast), Row { flags, kind: Kind::Seq, aux: 0, payload: 0 }).expr
+            self.attach(Expression::new_sequence_expression(SPAN, parts, &self.ast), Row { flags, kind: Kind::Seq, aux: 0, payload: 0 })
+                .expr
         };
         *expr = match operator {
             Some(operator) => Expression::new_unary_expression(SPAN, operator, operand, &self.ast),
@@ -921,7 +945,14 @@ impl<'a> Builder<'a> {
     }
 
     /// An element as JSX or as its call, and its operands to visit.
-    fn seal_element<'s>(&mut self, expr: &'s mut Expression<'a>, indent: u32, level: u8, unit: &impl Unit, walk: &mut Walk<'s, 'a>) -> Result<(), Unsupported> {
+    fn seal_element<'s>(
+        &mut self,
+        expr: &'s mut Expression<'a>,
+        indent: u32,
+        level: u8,
+        unit: &impl Unit,
+        walk: &mut Walk<'s, 'a>,
+    ) -> Result<(), Unsupported> {
         self.element_form(expr, indent, unit);
         match expr {
             Expression::JSXElement(node) => self.element_operands(node, indent, walk),
@@ -935,7 +966,13 @@ impl<'a> Builder<'a> {
     /// A child of an element in JSX: an element of its own stands without
     /// braces, also under `Some`s that print as their value
     /// (`js_dump.ml:192`, `is_printable_jsx`).
-    fn seal_child<'s>(&mut self, child: &'s mut JSXChild<'a>, indent: u32, unit: &impl Unit, walk: &mut Walk<'s, 'a>) -> Result<(), Unsupported> {
+    fn seal_child<'s>(
+        &mut self,
+        child: &'s mut JSXChild<'a>,
+        indent: u32,
+        unit: &impl Unit,
+        walk: &mut Walk<'s, 'a>,
+    ) -> Result<(), Unsupported> {
         let JSXChild::ExpressionContainer(node) = &mut *child else { unreachable!("a child in its container") };
         let element = through_some_mut(self, node.expression.to_expression_mut());
         if self.row(element).kind == Kind::Jsx {
@@ -971,7 +1008,9 @@ impl<'a> Builder<'a> {
         for attribute in node.opening_element.attributes.iter_mut() {
             match attribute {
                 JSXAttributeItem::Attribute(node) => {
-                    let Some(JSXAttributeValue::ExpressionContainer(node)) = &mut node.value else { unreachable!("an attribute in its container") };
+                    let Some(JSXAttributeValue::ExpressionContainer(node)) = &mut node.value else {
+                        unreachable!("an attribute in its container")
+                    };
                     walk.expression(self, node.expression.to_expression_mut(), indent + 1, 0);
                 }
                 JSXAttributeItem::SpreadAttribute(node) => walk.expression(self, &mut node.argument, indent + 1, 3),

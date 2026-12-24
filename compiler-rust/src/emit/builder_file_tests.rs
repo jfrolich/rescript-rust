@@ -799,6 +799,29 @@ fn where_ocaml_writes_no_javascript_the_builder_does() {
     }
 }
 
+/// "Forms where OCaml's program does not run", 4: an object that is not used
+/// is a statement in parentheses, in today's emitter too. A call of `delete` is
+/// OCaml's text even where a member is read of it.
+#[test]
+fn an_object_that_is_not_used_is_no_block() {
+    use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    const NUM: &str = "external num: unit => int = \"num\"\nexternal ignore: 'a => unit = \"%ignore\"\n";
+    const REMOVE: &str = "type box = {content: int}\nexternal remove: 'a => box = \"delete\"\n";
+    for (source, expected) in [
+        (format!("{NUM}let f = () => {{ ignore(Some({{\"a\": num(), \"b\": num()}})); num() }}"), "({ a: num(), b: num() });"),
+        (format!("{REMOVE}let f = x => remove(x).content"), "return delete(x).content;"),
+    ] {
+        OUTCOMES.take();
+        let js_printer = PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default()));
+        let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
+        let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
+        assert!(text.split_whitespace().collect::<Vec<_>>().join(" ").contains(expected), "{text}");
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
+    }
+}
+
 /// Two sources that reach the decisions of the seal, against what the OCaml
 /// compiler itself writes of them (`tests/fixtures/seal`). [`compare`] says the
 /// builder's file is the one returned here.
