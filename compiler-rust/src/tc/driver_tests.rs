@@ -247,7 +247,7 @@ fn a_unit_does_not_find_what_it_was() {
         let error = compiled.unwrap_err();
         assert!(error.contains("Own can't be found"), "{error}");
         // Any other unit does.
-        assert_eq!(build.accepts("Case", text), true, "{text}");
+        assert!(build.accepts("Case", text), "{text}");
     }
     // A value, a module and an open are looked up by the same rule.
     for text in [
