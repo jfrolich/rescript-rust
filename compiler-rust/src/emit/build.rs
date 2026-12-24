@@ -2,7 +2,7 @@
 //! printer on the builder"): one constructor per node, from the leaves up, as
 //! the node is given. Every decision of the printed form is the builder's or
 //! the seal's; the text around the tree is `emit/program.rs`.
-use super::builder::{Builder, J, Kind, List, Mark, S, recycle, var};
+use super::builder::{Builder, J, List, Mark, S, recycle, var};
 use super::builder_jsx::Element;
 use super::builder_program::{Bound, Case, fun};
 use super::builder_seal::Unit;

@@ -1,6 +1,7 @@
 //! The walk of the JS IR into the builder (THREE_TREES 11.4, "The opt-in
 //! printer on the builder"), against the legacy printer; and the copy of a unit
 //! that every file of a test is printed from too.
+use super::super::builder::Kind;
 use super::super::builder_copy::{Fresh, Released};
 use super::*;
 use crate::js_ir::Number;
