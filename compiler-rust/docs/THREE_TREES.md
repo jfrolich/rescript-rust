@@ -2865,7 +2865,7 @@ interface, revisited".)
 | T6d (done, see "T6d: statements, functions, JSX and the program") | The other statements (range loop with its bound's variable, `for of`, the two switches, `try`, labels); function nodes (parameters, the method's `this`, `async`, directive); raw JavaScript; JSX with its indentation as a parameter; the program (directives, imports, exports, trailer) and the `Scoping` from the names | `emit/builder_program.rs`, `emit/builder_jsx.rs`, `emit/builder_file.rs` | T6b, T6c | T6g | 600 |
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
-| T6g (the rules done, see "T6g: the rules on operands"; the nullish test of two targets is open) | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
+| T6g (the rules done, see "T6g: the rules on operands") | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
@@ -8604,12 +8604,15 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    the row; the way back (`Js::refill`) is the constructor of that kind. A
    function literal and a JSX element are not taken apart: no caller does.
 
-*Open.* The seal's test of `x === null || y === undefined` needs another
-equality than `equal`. OCaml's is structural (`js_dump.ml:819`, `e1 = e2`): a
-function without parameters is equal to its like, one with parameters is not,
-because its identifiers differ, and with a source map two located nodes are not
-equal, so `r.b === null || r.b === undefined` stays two tests. The printer in use
-compares texts.
+8. *`x === null || y === undefined` has an equality of its own*, OCaml's
+   structural `=` (`js_dump.ml:819`), not `equal`: `js_ir/equal.rs` for the naming
+   pass and the printer in use, `Builder::is_one_tree` for the seal. Two located
+   nodes are two, so with a source map `r.b === null || r.b === undefined` stays two
+   tests; so do two functions that bind a variable, `1.50` and `1.5`, `'a'` and
+   `97`. The seal asks its caller about the ids it was given (`Unit::is_one`).
+   Whatever is one tree to the naming pass must be one to the seal, or the right
+   target prints without its names; the bound variable of a range and the hole of
+   raw JavaScript, which only the builder has, are therefore not compared.
 
 #### T6: forms where OCaml's program does not run
 
@@ -8964,7 +8967,6 @@ not proved.
 
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
-| nullish comparison target equality | `seal` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
 | source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
 | statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
@@ -9235,8 +9237,7 @@ names in the order they are printed: `prints_declaration`, `function_form` (with
 `else_omitted`, `else_if`, `nullish_target`, `block_elements`,
 `expression_comment` (with `pure_call`), `tail_effect`, `statement_children` (with
 `finish_binding`), `optional_argument`, `string_children`, `string_leaves`,
-`jsx_form`, `rest_declaration`. The walk itself reads `nullish_target` (its refusal,
-until T6g), `expression_comment`, `pure_call`, `string_children` and
+`jsx_form`, `rest_declaration`. The walk itself reads `expression_comment`, `pure_call`, `string_children` and
 `rest_declaration`. The classification of raw JavaScript is in `raw.rs`, the form of
 a member's name in `literal.rs`.
 

@@ -4,6 +4,7 @@
 mod build;
 pub(crate) mod builder;
 pub(crate) mod builder_copy;
+pub(crate) mod builder_equal;
 pub(crate) mod builder_file;
 pub(crate) mod builder_jsx;
 pub(crate) mod builder_program;
