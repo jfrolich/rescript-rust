@@ -115,3 +115,21 @@ let bound = (g, w) => {
   }
   y + y + z + z
 }
+
+// Two variables with one name are two targets.
+@val external show: int => unit = "show"
+let shadowed = () => {
+  let y = ref(0)
+  {
+    let z = y
+    let y = ref(1)
+    if v(3) == 3 {
+      z := v(1)
+    } else {
+      y := v(2)
+    }
+    show(z.contents)
+    show(y.contents)
+  }
+  show(y.contents)
+}

@@ -325,7 +325,7 @@ against it.
 | K7 | Return, in a function compiled as a self tail call loop | `compile_recursive_function_expr` (C:3989), `compile_tail_loop_return_output_inner` (C:4174), `compile_tail_loop_if_return_output` (C:4086), `try_compile_self_tailcall_block` (C:4558), `function_has_self_tailcall` (C:6772) | as K6; a self call becomes assignments and `continue` | `Ret::Named { loop_: Some(r), in_catch }`; no separate function (5.1) |
 | K8 | Return, in the body of a `try` | `with_try_body_context` (C:3543) (`try_body_depth`, C:417) | as K6; never a loop jump, never the cheap exit form | `Ret::InTry` |
 | K10 | Function body | `with_function_scope` (C:1997), `function_expr` (C:562); special cases `compile_eta_wrapped_runtime_alias` (X:443), `try_compile_identity_module_return_expr` (X:468) | a `JFun` | a fresh `Cx`: `Effect(Return(Named { loop_: None or the function's own record, in_catch: false }))`, empty jump stack, `switch_depth = 0`, no loop frames (`lam_compile.ml:2006-2032`) |
-| K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `continues_toplevel_spine` (C:1513) | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
+| K11 | Switch depth, loops, labels | `with_switch_depth` (C:1988), `push_loop` (C:2044), `pop_loop` (C:2050), `ensure_current_loop_label` (C:2059), `with_fresh_loop_label_counter` (C:2034), `enter_group` | `loop_N` labels and labelled `break`/`continue` | `Cx::switch_depth`, `Cx::loops`, the label schedule (4.5) |
 | K12 | Exits, explicit form | `flatten_nested_caches` (C:190), `compile_staticcatch_effect_output` (C:3378) and its three siblings, the four `compile_multi_staticcatch_effect_output` (C:3267) siblings, `emit_multi_staticcatch_prelude` (C:6441), `compile_exit_dispatch` (C:6528), `compile_static_raise_jump_output` (C:3173), `next_static_jump_exit_code` (C:6334) | `let exit = 0`, the handler parameters, the body, a dispatch on `exit` | a jump-stack entry with `order > 0`; one function for all continuations (4.1) |
 | K13 | Exits, cheap form (the handler follows the body) | `compile_fallthrough_staticcatch_return_output` (C:3463), `compile_fallthrough_static_raise_return_output` (C:3485), `with_fallthrough_return_handler` (C:3516) | the handler parameters, the body, the handler | a jump-stack entry with `order = -1` (`add_pseudo_jmp`) |
 | K14 | Exits, choice of the form | `compile_staticcatch_in_return` (C:3091), `staticcatch_takes_pseudo_jump` and the predicates in the index (before S3.5: `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump` and eighteen more, deleted there, 4.6) | a boolean | one test: the continuation is `Effect(Return(Named { in_catch: false, .. }))`, the flattened table has one handler, and the handler has no `HAS_EXIT` flag (4.1). No walk |
@@ -389,7 +389,7 @@ Every function name of the files below, by row.
 | H2 | `resolve_cmj_module_field_lambda_any` 1193, `resolve_cmj_module_field_lambda` 1211, `resolve_cmj_module_field_arity` 1222, `module_field_apply_target` 1243, `compile_external_field_apply` 1266 |
 | H8 | `try_statement` 1391, `compile_try_finally` 1400 |
 | H9 | `collect_record_spread_overrides` 1424, `try_compile_record_spread` 1450 |
-| K11 | `continues_toplevel_spine` 1513, `with_switch_depth` 1988, `with_fresh_loop_label_counter` 2034, `push_loop` 2044, `pop_loop` 2050, `ensure_current_loop_label` 2059 |
+| K11 | `enter_group`, `with_switch_depth` 1988, `with_fresh_loop_label_counter` 2034, `push_loop` 2044, `pop_loop` 2050, `ensure_current_loop_label` 2059 |
 | K1 | `compile_expr` 1529, `compile_short_circuit_expr` 2794, `compile_short_circuit_js` 2806 |
 | K3 | `compile_effect_block` 2541, `compile_effect_block_output` 2554, `compile_if_effect_output` 4761, `compile_switch_effect_block` 5800, `compile_switch_effect_block_inner` 5814, `compile_string_switch_effect_block` 5886, `compile_string_switch_effect_block_inner` 5895 |
 | H7 | `compile_for_loop` 2074, `compile_for_of` 2154, `lower_ocaml_for_range_direction` 6717 |
@@ -656,10 +656,9 @@ A `Seq` is free (1.5) when the head has no statements and the second part is
 free.
 
 **Top-level groups.** The legacy code lowers the whole unit as one expression
-and recognises the top-level spine while doing so: a `Let`, `LetRec` or `Seq`
-whose rest is another `Let`, `LetRec`, `Seq` or the export block, outside any
-loop (`continues_toplevel_spine` (C:1513)), lowers its binding or head with a fresh
-label counter. OCaml lowers a list of groups (`lam_compile_main.ml`). The new
+and carries the next top-level group along (`next_group`): the root, then the
+rest of each `Let`, `LetRec` or `Seq` on the spine. Each lowers its binding or
+head with a fresh label counter; a binding inside a function does not. OCaml lowers a list of groups (`lam_compile_main.ml`). The new
 lowering walks the spine in a loop of its own (no recursion on the spine,
 which is as long as the module) and lowers each group; the label schedule is
 per group (4.5). Heads of the top-level spine that are a variable, constant

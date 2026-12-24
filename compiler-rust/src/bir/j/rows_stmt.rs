@@ -50,7 +50,6 @@
 //! | `stmt_located` | T6o | `NodeFlags::JS_LOC_PRESENT` |
 //! | `stmt_id` | T6x-a | the `NodeId` of the row, as `Js::id` of an expression |
 //! | `is_empty_block` | T6n | an `SBlock` whose `statements` is empty |
-//! | `branch_last_kind` | T6n | of an `SIf`: `rows::kind_of` of the operation of the last entry of the `statements` of `then_`, or of `else_` when `otherwise`; `None` for no entry or no `else_` |
 //! | `copy_stmt` | T6o | `Bir::copy_subtree_with_scratch(s, &[], fresh, ..)` with the copy storage and the label vector of `Rows`, as `copy_fresh` |
 //! | `declared` | T6q | the `var` of `SDecl` or `SRest` |
 //! | `block_ids` | T6q | the ids of the `statements` of an `SBlock`, in order |
@@ -84,7 +83,6 @@
 //! | `set_literal_body_adopting` | T6u | the same for the `SBlock` that is the `body` of the `JFun` of the header |
 //! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SDecl`, `SRest`, `SForOf`, `SForAwaitOf`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
-//! | `if_blocks` | T6n | `Bir::new_node(View::SIf { condition, then_, else_: Some(else_) }, 0)` over the two blocks; one step |
 //! | `take_if` | T6n | of an `SIf`: `Bir::detach` of `condition`, `then_` and of `else_` when there is one, `Bir::release` of the statement; one step |
 //!
 //! Steps (`Js::steps`): one for every function that builds a statement or
@@ -322,12 +320,6 @@ impl JsStmt for Rows {
     #[inline]
     fn is_empty_block(&self, a: &Pools, s: &S) -> bool {
         matches!(a.view(s.0), View::SBlock { statements } if statements.is_empty())
-    }
-    fn branch_last_kind(&self, a: &Pools, s: &S, otherwise: bool) -> Option<Kind> {
-        let View::SIf { then_, else_, .. } = a.view(s.0) else { panic!("not an if statement") };
-        let block = if otherwise { else_? } else { then_ };
-        let View::SBlock { statements } = a.view(block) else { panic!("a branch is a block") };
-        statements.last().map(|&last| kind_of(a.node(last).op()))
     }
     fn copy_stmt(&mut self, a: &mut Pools, s: &S, fresh: &mut Vec<(VarId, VarId)>) -> S {
         S(self.copy_recording(a, s.0, fresh))
@@ -802,11 +794,6 @@ impl JsStmt for Rows {
     fn release_stmt(&mut self, a: &mut Pools, s: S) {
         self.steps += u64::from(a.release(s.0));
     }
-    #[inline]
-    fn if_blocks(&mut self, a: &mut Pools, test: E, yes: S, no: S) -> S {
-        self.steps += 1;
-        S(a.new_node(View::SIf { condition: test.0, then_: yes.0, else_: Some(no.0) }, 0))
-    }
     fn take_if(&mut self, a: &mut Pools, s: S) -> (E, S, Option<S>) {
         let View::SIf { condition, then_, else_ } = a.view(s.0) else { panic!("not an if statement") };
         self.steps += 1;
@@ -937,6 +924,16 @@ impl Rows {
 }
 
 impl Rows {
+    /// The kind of the last statement of a branch of an `SIf`, of the else
+    /// branch when `otherwise`. O(1).
+    #[cfg(test)]
+    pub(in crate::bir) fn branch_last_kind(&self, a: &Pools, s: &S, otherwise: bool) -> Option<Kind> {
+        let View::SIf { then_, else_, .. } = a.view(s.0) else { panic!("not an if statement") };
+        let block = if otherwise { else_? } else { then_ };
+        let View::SBlock { statements } = a.view(block) else { panic!("a branch is a block") };
+        statements.last().map(|&last| kind_of(a.node(last).op()))
+    }
+
     /// The block that is statement list `index` of the statement `s`
     /// ([`JsStmt::bodies`]): the row of a statement the caller holds, or
     /// of an operand of it. O(1). Panics when `index` is not below

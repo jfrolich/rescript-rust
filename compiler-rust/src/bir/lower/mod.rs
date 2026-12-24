@@ -590,6 +590,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     tries: Vec<try_::Plan<B::L>>,
     loops: Vec<loops::Plan<B::L, B::E>>,
     next_loop_label: u32,
+    /// The top-level group that is entered next, when `unit::lower` hands the
+    /// rest of the unit over in one piece.
+    next_group: Option<NodeId>,
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
@@ -757,6 +760,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             tries: Vec::new(),
             loops: Vec::new(),
             next_loop_label: 0,
+            next_group: None,
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),

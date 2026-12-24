@@ -6878,3 +6878,62 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
         );
     }
 }
+
+/// A chain of `if c { ignore(d ? 1 : 2) } else if ...` of `depth` levels in
+/// return position, as a tail loop when `looped`. The innermost branch is a
+/// call: of the function itself when `looped`. `labelled` puts a loop with a
+/// labelled `break` into each branch.
+fn nodes_compiled_of_a_returned_chain(depth: usize, looped: bool, labelled: bool) -> u64 {
+    use crate::lambda::arena::LamArena;
+    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    // The compiler descends by native recursion.
+    std::thread::Builder::new()
+        .stack_size(2 << 30)
+        .spawn(move || {
+            let mut a = LamArena::new();
+            let (f, x) = (Ident::create_local("f"), Ident::create_local("x"));
+            let info = || ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE };
+            let callee = a.var(if looped { f } else { x });
+            let argument = a.var(x);
+            let mut body = a.apply_raw(callee, &[argument], info());
+            let unit = a.const_(Constant::JsUndefined { is_unit: true });
+            for _ in 0..depth {
+                let (one, two) = (a.const_(Constant::int(1)), a.const_(Constant::int(2)));
+                let callee = a.var(x);
+                let test = a.apply_raw(callee, &[one], info());
+                let mut discarded = a.if_raw(test, one, two);
+                if labelled {
+                    let jump = a.break_();
+                    let scrutinee = a.var(x);
+                    let cases = [("a", jump), ("b", one), ("c", two)];
+                    let switch = a.string_switch(scrutinee, &cases, None);
+                    let test = a.var(x);
+                    discarded = a.while_(test, switch);
+                }
+                let then_ = a.seq_raw(discarded, unit);
+                let callee = a.var(x);
+                let test = a.apply_raw(callee, &[two], info());
+                body = a.if_raw(test, then_, body);
+            }
+            let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
+            let result = a.var(f);
+            let root = a.letrec(&[(f, function)], result);
+            let mut compiler = LambdaCompiler::new();
+            compiler.compile_expr(&mut a, root);
+            compiler.compiled_nodes
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_returned_conditional_chain_compiles_each_node_a_constant_number_of_times() {
+    for (looped, labelled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let nodes = |depth| nodes_compiled_of_a_returned_chain(depth, looped, labelled);
+        let (one, two, ten) = (nodes(1_000), nodes(2_000), nodes(10_000));
+        println!("looped {looped}, labelled {labelled}: {one} {two} {ten}");
+        assert_eq!(ten - one, 9 * (two - one), "looped {looped}, labelled {labelled}");
+        assert!(one < 60 * 1_000, "looped {looped}, labelled {labelled}: {one}");
+    }
+}

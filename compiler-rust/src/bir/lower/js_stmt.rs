@@ -260,12 +260,6 @@ pub trait JsStmt: Js {
     /// statement. O(1). (T6n: `cond.rs`, an empty block placed in a slot
     /// is noted for the `if` above it; T6o: the empty action of a switch.)
     fn is_empty_block(&self, a: &Pools, s: &Self::S) -> bool;
-    /// The kind of the last statement of the then-block of an `If`, or of
-    /// its else-block when `otherwise`; `None` when that block has no
-    /// statement or the `If` has no such block. O(1). Panics on a
-    /// statement that is not an `If`. (T6n: `cond.rs::merge_tail_guard`
-    /// reads whether a guard ends in a jump and has nothing in its else.)
-    fn branch_last_kind(&self, a: &Pools, s: &Self::S, otherwise: bool) -> Option<Kind>;
     /// The variable a `Declare` or a `Rest` binds; `None` for any other
     /// statement. O(1). (T6q: `export.rs`, the rows of the top level.)
     fn declared(&self, a: &Pools, s: &Self::S) -> Option<VarId>;
@@ -773,15 +767,10 @@ pub trait JsStmt: Js {
     /// `s` is not used: its references and sites are given back. One step
     /// per node released. (T6n: `cond.rs::release_run`, a discarded run.)
     fn release_stmt(&mut self, a: &mut Pools, s: Self::S);
-    /// `if (test) yes else no` over two block statements the caller holds,
-    /// as given: both are kept and the test is not rewritten (not J-S3).
-    /// O(1): the blocks are moved in, their statements are not read.
-    /// (T6n: `cond.rs`, the guard of a tail conditional.)
-    fn if_blocks(&mut self, a: &mut Pools, test: Self::E, yes: Self::S, no: Self::S) -> Self::S;
     /// An `If` taken apart: its test, its then-block and its else-block if
     /// it has one, each moved out; the statement is released. One step;
     /// O(1): no statement of a block is read. Panics on a statement that
-    /// is not an `If`. (T6n: `cond.rs::merge_tail_guard`.)
+    /// is not an `If`. (T6n: `splice.rs`.)
     fn take_if(&mut self, a: &mut Pools, s: Self::S) -> (Self::E, Self::S, Option<Self::S>);
 
     // ---- Rules of BACKEND_LOWERING 6 ----

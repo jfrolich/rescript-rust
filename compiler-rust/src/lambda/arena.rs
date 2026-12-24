@@ -528,6 +528,9 @@ pub struct LamArena {
     /// and the passes that ask which variables a term assigns then need no
     /// walk (see `lambda_traverse::arena_assigned_variables`).
     has_assign: bool,
+    /// Whether a `break` or `continue` was ever added, as `has_assign`: a loop
+    /// has a label only for one of them.
+    has_loop_jumps: bool,
     /// Whether an `import(...)` primitive was ever added, as `has_assign`
     /// (see `lam_compile_main::awaited_units`).
     has_import: bool,
@@ -585,6 +588,7 @@ impl LamArena {
             text: String::new(),
             catches: Vec::new(),
             has_assign: false,
+            has_loop_jumps: false,
             has_import: false,
         }
     }
@@ -593,6 +597,11 @@ impl LamArena {
     #[inline]
     pub fn may_assign(&self) -> bool {
         self.has_assign
+    }
+
+    /// Whether the arena may hold a `break` or `continue`. O(1).
+    pub(crate) fn has_loop_jumps(&self) -> bool {
+        self.has_loop_jumps
     }
 
     /// False when no term of this arena can contain an `import(...)`.
@@ -902,6 +911,7 @@ impl LamArena {
     pub fn push(&mut self, node: Node) -> Lam {
         let id = Lam(checked_u32(self.nodes.len()));
         self.has_assign |= matches!(node, Node::Assign { .. });
+        self.has_loop_jumps |= matches!(node, Node::Break | Node::Continue);
         self.nodes.push(node);
         id
     }

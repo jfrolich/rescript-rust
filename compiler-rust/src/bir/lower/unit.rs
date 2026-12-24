@@ -1,7 +1,7 @@
-//! N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+//! N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 use super::*;
 
-/// N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+/// N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 /// Consume top-level groups iteratively. No group in this slice creates loop
 /// labels; loop-bearing groups remain Unsupported before label allocation.
 /// Cost: `State::new` (O(N + V + F + G), stated there); the resolver and
@@ -58,6 +58,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             (Cx::value(), node, None)
         };
         state.next_loop_label = 0;
+        state.next_group = next.is_none().then_some(node);
         let probed = state.probe(cx, group)?;
         let mut out = state.realize(cx, probed);
         if next.is_some() {

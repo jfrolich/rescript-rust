@@ -7,6 +7,7 @@
 //! append nodes.
 
 use ahash::{AHashMap, AHashSet};
+use std::num::Wrapping;
 use std::sync::Arc;
 
 use crate::cmi::persistent_env::{CmjExportArity, CmjExportConstant};
@@ -404,6 +405,16 @@ fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArityInfo {
     }
 }
 
+/// The continuation of a lowering whose output is not used.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Discarded {
+    /// `NeedValue should_return` of a tail.
+    TailValue,
+    /// `NeedValue Not_tail`.
+    Value,
+    Assign,
+}
+
 struct SavedFunctionScope {
     switch_depth: i32,
     loop_stack: Vec<Option<String>>,
@@ -484,7 +495,17 @@ pub struct LambdaCompiler {
     /// Counter used to mint unique JS labels (`loop_0`, `loop_1`, ...)
     /// on demand; reset per top-level group. Mirrors OCaml's
     /// `loop_label_counter`.
-    pub(crate) loop_label_counter: i32,
+    /// It wraps around: what OCaml throws away can use up twice as many
+    /// labels for each level of a conditional.
+    pub(crate) loop_label_counter: Wrapping<u32>,
+    /// The top-level group that is compiled next: the rest of the unit.
+    next_group: Option<Lam>,
+    /// The labels that a lowering OCaml throws away uses up, for each branch
+    /// of a returned conditional that needs statements.
+    discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
+    /// The Lambda nodes compiled, each time one is compiled.
+    #[cfg(test)]
+    pub(crate) compiled_nodes: u64,
     diagnostic: Option<LambdaDiagnostic>,
     /// The unit to run the shadow rounds for before the Lambda passes
     /// (`RESCRIPT_BACKEND=check` only), and what they reported.
@@ -582,7 +603,11 @@ impl LambdaCompiler {
             try_body_depth: 0,
             switch_depth: 0,
             loop_stack: Vec::new(),
-            loop_label_counter: 0,
+            loop_label_counter: Wrapping(0),
+            next_group: None,
+            discarded_labels: AHashMap::new(),
+            #[cfg(test)]
+            compiled_nodes: 0,
             diagnostic: None,
             shadow_unit: None,
             shadow_error: None,
@@ -904,6 +929,7 @@ impl LambdaCompiler {
         crate::timing::measure(crate::timing::Phase::Codegen, || {
             let compiled = {
                 let _phase = info_span!("compiler.lambda_compile_expr").entered();
+                self.next_group = Some(root);
                 self.compile_expr(&mut a, root)
             };
             let j = std::mem::take(&mut self.j);
@@ -1720,28 +1746,23 @@ impl LambdaCompiler {
         })
     }
 
-    /// Whether `body` continues a top-level group spine: OCaml compiles each
-    /// `Single`/`Recursive`/`Nop` group with a fresh `loop_label_counter`
-    /// (`lam_compile_main.ml`), and a binding is top-level exactly when its
-    /// body is another group or the module-export block. Code in a loop, such
-    /// as a `while` condition, is never a top-level group.
-    fn continues_toplevel_spine(&self, a: &LamArena, body: Lam) -> bool {
-        if !self.loop_stack.is_empty() {
-            return false;
+    /// Whether `lam`, which has the rest `body`, is a top-level group. OCaml
+    /// compiles each with a fresh `loop_label_counter` (`Single`, `Recursive`
+    /// and `Nop` in `lam_compile_main.ml:31-68`); a binding inside a group, in
+    /// a function too, keeps the counter of the group. O(1).
+    fn enter_group(&mut self, lam: Lam, body: Lam) -> bool {
+        let top_level = self.next_group == Some(lam);
+        if top_level {
+            self.next_group = Some(body);
         }
-        match a.view(body) {
-            View::Let(..) | View::LetRec(..) | View::Sequence(..) => true,
-            View::Prim(primitive, _, _) => {
-                matches!(
-                    primitive,
-                    Primitive::Pmakeblock(TagInfo::ModuleExport(_), _)
-                )
-            }
-            _ => false,
-        }
+        top_level
     }
 
     pub(crate) fn compile_expr(&mut self, a: &mut LamArena, lam: Lam) -> Compiled {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
         match a.node(lam) {
             Node::Var(id) => Compiled {
                 prelude: vec![],
@@ -1825,13 +1846,7 @@ impl LambdaCompiler {
                     return compiled;
                 }
 
-                // Mirror OCaml's per-Single counter reset
-                // (`lam_compile_main.ml`): each top-level binding compiles
-                // its RHS with `loop_label_counter = ref 0`. Inner Llets
-                // inside an expression keep the surrounding counter (so
-                // the OCaml flow naturally inherits across function bodies
-                // within one Single group).
-                let binding = if self.continues_toplevel_spine(a, body) {
+                let binding = if self.enter_group(lam, body) {
                     self.with_fresh_loop_label_counter(|this| {
                         this.compile_let_binding_output(a, kind, &id, value)
                     })
@@ -1858,9 +1873,7 @@ impl LambdaCompiler {
             }
             Node::LetRec { ids, values, body } => {
                 let bindings = letrec_bindings(a, ids, values);
-                // Same as Llet: per-Recursive group, OCaml resets
-                // `loop_label_counter` (`lam_compile_main.ml:77`).
-                let recursive = if self.continues_toplevel_spine(a, body) {
+                let recursive = if self.enter_group(lam, body) {
                     self.with_fresh_loop_label_counter(|this| {
                         this.compile_recursive_bindings_output(a, &bindings)
                     })
@@ -2013,15 +2026,10 @@ impl LambdaCompiler {
                 }
             }
             Node::If { cond, then_, else_ } => {
-                self.compile_if_value(a, cond, then_, else_, Self::compile_expr)
+                self.compile_if_value(a, cond, then_, else_)
             }
             Node::Sequence(first, second) => {
-                // Mirror OCaml's per-Nop counter reset: a top-level
-                // sequence (its tail is itself a top-level construct)
-                // compiles its head with a fresh `loop_label_counter`,
-                // matching `Lam_compile_main.compile_lambda` for `Nop`
-                // groups (`lam_compile_main.ml:86`).
-                let head = if self.continues_toplevel_spine(a, second) {
+                let head = if self.enter_group(lam, second) {
                     self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first))
                 } else {
                     self.compile_effect_output(a, first)
@@ -2144,20 +2152,19 @@ impl LambdaCompiler {
     }
 
     /// `compile_ifthenelse` (lam_compile.ml:1579-1611) in a `NeedValue`
-    /// continuation; `value` compiles a branch in it. Cost: both branches as
-    /// values, and again as assignments when one of them needs statements.
+    /// continuation. Cost: both branches as values, and again as assignments
+    /// when one of them needs statements.
     fn compile_if_value(
         &mut self,
         a: &mut LamArena,
         cond: Lam,
         then_: Lam,
         else_: Lam,
-        value: fn(&mut Self, &mut LamArena, Lam) -> Compiled,
     ) -> Compiled {
         let cond = self.compile_expr(a, cond);
         let mut prelude = cond.prelude;
-        let then_value = value(self, a, then_);
-        let else_value = value(self, a, else_);
+        let then_value = self.compile_expr(a, then_);
+        let else_value = self.compile_expr(a, else_);
         if then_value.prelude.is_empty() && else_value.prelude.is_empty() {
             return Compiled {
                 prelude,
@@ -2178,53 +2185,131 @@ impl LambdaCompiler {
     }
 
     /// `compile_lambda {cxt with continuation = NeedValue should_return} lam`,
-    /// where `should_return` is a tail. It differs from [`Self::compile_expr`]
-    /// in one rule: a short circuit is a conditional
-    /// (lam_compile.ml:1257-1260 and 1296-1299), also at the end of a sequence
-    /// and in the branches of a conditional. Cost: that of `compile_expr`.
-    fn compile_tail_value(&mut self, a: &mut LamArena, lam: Lam) -> Compiled {
-        match a.node(lam) {
-            Node::If { cond, then_, else_ } => {
-                self.compile_if_value(a, cond, then_, else_, Self::compile_tail_value)
-            }
-            Node::Sequence(first, second) => {
-                let first = self.compile_effect_output(a, first);
-                let second = self.compile_tail_value(a, second);
-                self.append_effect_output(first, EffectOutput::new(second)).compiled
-            }
-            Node::Prim { args, info } => {
-                match short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args)) {
-                    Some((op, lhs, rhs)) => {
-                        let default = op.default_lambda(a);
-                        let (then_, else_) = match op {
-                            ShortCircuitOp::And => (rhs, default),
-                            ShortCircuitOp::Or => (default, rhs),
-                        };
-                        self.compile_if_value(a, lhs, then_, else_, Self::compile_tail_value)
-                    }
-                    None => self.compile_expr(a, lam),
+    /// where `should_return` is a tail, when that is an expression. `None` is
+    /// an output with statements, which every caller throws away: OCaml then
+    /// compiles `lam` again in another continuation (lam_compile.ml:1637-1643
+    /// and 1701-1711). The labels its loops used up stay used.
+    ///
+    /// It differs from [`Self::compile_expr`] in two rules: a short circuit is
+    /// a conditional (lam_compile.ml:1257-1260 and 1296-1299), and a call of
+    /// one of `targets` is the jump of a tail loop, a statement.
+    ///
+    /// Cost: that of `compile_expr` on the conditions and the parts that are
+    /// no conditional, once for each node: a `None` is remembered.
+    fn compile_tail_value(
+        &mut self,
+        a: &mut LamArena,
+        targets: &[Ident],
+        lam: Lam,
+    ) -> Option<Compiled> {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
+        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::TailValue)) {
+            self.loop_label_counter += labels;
+            return None;
+        }
+        let start = self.loop_label_counter;
+        let output = if let Some((cond, then_, else_)) = tail_conditional(a, lam) {
+            let cond_start = self.loop_label_counter;
+            let test = self.compile_expr(a, cond);
+            let labels = self.loop_label_counter - cond_start;
+            self.discarded_labels.insert((cond, Discarded::Value), labels);
+            let then_value = self.compile_tail_value(a, targets, then_);
+            let else_value = self.compile_tail_value(a, targets, else_);
+            match (then_value, else_value) {
+                (Some(then_), Some(else_)) => Some(Compiled {
+                    prelude: test.prelude,
+                    expr: JE::cond(test.expr, then_.expr, else_.expr, &mut self.j),
+                    finished: OutputFinished::False,
+                }),
+                _ => {
+                    let labels = self.assignment_labels(a, then_) + self.assignment_labels(a, else_);
+                    self.loop_label_counter += labels;
+                    None
                 }
             }
-            _ => self.compile_expr(a, lam),
+        } else if let Node::Sequence(first, second) = a.node(lam) {
+            let first = self.compile_effect_output(a, first);
+            match self.compile_tail_value(a, targets, second) {
+                Some(second) => {
+                    Some(self.append_effect_output(first, EffectOutput::new(second)).compiled)
+                }
+                // Nothing follows an output that is finished.
+                None if first.compiled.finished == OutputFinished::True => Some(first.compiled),
+                None => None,
+            }
+        } else if is_call_of(a, targets, lam) {
+            self.compile_expr(a, lam);
+            None
+        } else {
+            Some(self.compile_expr(a, lam))
+        };
+        let output = output.filter(|output| output.prelude.is_empty());
+        if output.is_none() {
+            let labels = self.loop_label_counter - start;
+            self.discarded_labels.insert((lam, Discarded::TailValue), labels);
         }
+        output
     }
 
-    /// The branches of a conditional in a return continuation, or
-    /// `return test ? then_ : else_` when neither needs statements
-    /// (lam_compile.ml:1637-1643 and 1701-1707). Cost: both branches as values.
+    /// The labels used up by the assignments OCaml makes of a branch after it
+    /// was no expression (lam_compile.ml:1591-1599). A unit without `break`
+    /// and `continue` has none, and nothing is compiled for it.
+    ///
+    /// Cost: one step for each nested conditional; the other branches are
+    /// compiled once and remembered.
+    fn assignment_labels(&mut self, a: &mut LamArena, lam: Lam) -> Wrapping<u32> {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
+        if !a.has_loop_jumps() {
+            return Wrapping(0);
+        }
+        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::Assign)) {
+            return labels;
+        }
+        let labels = if let Node::If { cond, then_, else_ } = a.node(lam) {
+            let test = match self.discarded_labels.get(&(cond, Discarded::Value)) {
+                Some(&labels) => labels,
+                None => self.labels_of(|this| {
+                    this.compile_expr(a, cond);
+                }),
+            };
+            test + self.assignment_labels(a, then_) + self.assignment_labels(a, else_)
+        } else {
+            self.labels_of(|this| {
+                let target = this.fresh_tmp_ident();
+                this.compile_assign_to_target_output(a, &target, lam);
+            })
+        };
+        self.discarded_labels.insert((lam, Discarded::Assign), labels);
+        labels
+    }
+
+    /// The labels `f` uses up, with the counter as it was. Cost: that of `f`.
+    fn labels_of(&mut self, f: impl FnOnce(&mut Self)) -> Wrapping<u32> {
+        let start = self.loop_label_counter;
+        f(self);
+        std::mem::replace(&mut self.loop_label_counter, start) - start
+    }
+
+    /// `return test ? then_ : else_` when both branches are expressions
+    /// (lam_compile.ml:1637-1643 and 1701-1707). Cost: that of
+    /// [`Self::compile_tail_value`] for both.
     fn compile_return_conditional(
         &mut self,
         a: &mut LamArena,
+        targets: &[Ident],
         test: Expr,
         then_: Lam,
         else_: Lam,
     ) -> Option<Stmt> {
-        let then_ = self.compile_tail_value(a, then_);
-        let else_ = self.compile_tail_value(a, else_);
-        if !then_.prelude.is_empty() || !else_.prelude.is_empty() {
-            return None;
-        }
-        let value = JE::cond(test, then_.expr, else_.expr, &mut self.j);
+        let then_value = self.compile_tail_value(a, targets, then_);
+        let else_value = self.compile_tail_value(a, targets, else_);
+        let value = JE::cond(test, then_value?.expr, else_value?.expr, &mut self.j);
         Some(JS::return_(value, &mut self.j))
     }
 
@@ -2275,7 +2360,7 @@ impl LambdaCompiler {
     /// from `loop_0`, so cross-group labels never collide and the JS
     /// labels reset between unrelated declarations.
     pub(crate) fn with_fresh_loop_label_counter<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = std::mem::replace(&mut self.loop_label_counter, 0);
+        let saved = std::mem::replace(&mut self.loop_label_counter, Wrapping(0));
         let result = f(self);
         self.loop_label_counter = saved;
         result
@@ -2308,8 +2393,9 @@ impl LambdaCompiler {
         if let Some(existing) = slot {
             return existing.clone();
         }
-        self.loop_label_counter = next_id + 1;
-        let label = format!("loop_{next_id}");
+        self.loop_label_counter = next_id + Wrapping(1);
+        // 31 bits, as in `bir/lower/label.rs`.
+        let label = format!("loop_{}", next_id.0 & (u32::MAX >> 1));
         *slot = Some(label.clone());
         label
     }
@@ -3195,6 +3281,10 @@ impl LambdaCompiler {
     /// `compile_lambda {cxt with continuation = EffectCall
     /// (Maybe_tail_is_return _)} lam`, with the output's `finished` flag.
     pub(crate) fn compile_return_output(&mut self, a: &mut LamArena, lam: Lam) -> BlockOutput {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
         let output = self.compile_return_output_inner(a, lam);
         BlockOutput {
             block: JS::unnest_block(output.block, &self.j),
@@ -3792,28 +3882,16 @@ impl LambdaCompiler {
     ) -> BlockOutput {
         let cond_compiled = self.compile_expr(a, cond);
         let mut block = cond_compiled.prelude;
-        // A branch with a self tail call is the loop jump in `NeedValue
-        // should_return` too, so it always has a block.
-        let self_calls = function_has_self_tailcall(a, &tail_loop.tail_targets, then_)
-            || function_has_self_tailcall(a, &tail_loop.tail_targets, else_);
-        if !self_calls
-            && let Some(statement) =
-                self.compile_return_conditional(a, cond_compiled.expr, then_, else_)
-        {
+        let targets = std::mem::take(&mut tail_loop.tail_targets);
+        let statement =
+            self.compile_return_conditional(a, &targets, cond_compiled.expr, then_, else_);
+        tail_loop.tail_targets = targets;
+        if let Some(statement) = statement {
             block.push(statement);
             return BlockOutput::finished(block);
         }
-        let label_start = self.loop_label_counter;
-        let mut then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
-        let mut else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
-        // The values of a branch with a self tail call are not compiled above.
-        // Preserve the label allocations of that discarded pass. O(branches)
-        // only when the first pass allocated a label; the ordinary
-        // self-tail-call path is O(1).
-        if self_calls && self.loop_label_counter != label_start {
-            then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
-            else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
-        }
+        let then_block = self.compile_tail_loop_return_block(a, then_, tail_loop);
+        let else_block = self.compile_tail_loop_return_block(a, else_, tail_loop);
 
         // Mirror OCaml's Lifthenelse compile (lam_compile.ml:1428-1436), which
         // calls `Js_output.output_as_block` on each compiled branch — that
@@ -3824,27 +3902,6 @@ impl LambdaCompiler {
         let then_block = JS::unnest_block(then_block, &self.j);
         let else_block = JS::unnest_block(else_block, &self.j);
         let cond_expr = cond_compiled.expr;
-        let cond_is_conjunction = matches!(self.j.ek(cond_expr), ExprKind::Bin(BinOp::And, _, _));
-        if cond_is_conjunction
-            && block_last_is_continue(&self.j, &then_block)
-            && block_last_is_non_continue_terminal(&self.j, &else_block)
-        {
-            // OCaml's tail-call path marks self tail-calls `output_finished=True`
-            // and `S.if_` rule 5/7 interactions keep the terminal fallback under
-            // a negative guard before the `continue` tail
-            // (compiler/core/lam_compile.ml:1582-1629,
-            // compiler/core/js_stmt_make.ml:247-250). Rust represents the same
-            // tail call directly as assignment statements plus `Continue`, so
-            // build that shape explicitly before the generic `Statement::if_`
-            // simplifier flips it back to a positive guard.
-            let cond = JE::not(cond_expr, &mut self.j);
-            let else_block = merge_terminal_guard_fallthrough_else(&mut self.j, else_block);
-            let then_ = self.j.stmt_list(&else_block);
-            let else_ = self.j.empty_block();
-            block.push(self.j.stmt(StmtKind::If(cond, then_, else_)));
-            block.extend(then_block);
-            return BlockOutput::make(block);
-        }
         block.push(JS::if_(cond_expr, &then_block, &else_block, &mut self.j));
         BlockOutput::make(block)
     }
@@ -4025,6 +4082,10 @@ impl LambdaCompiler {
         lam: Lam,
         tail_loop: &mut TailLoopState,
     ) -> BlockOutput {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
         let output = self.compile_tail_loop_return_output_inner(a, lam, tail_loop);
         BlockOutput {
             block: JS::unnest_block(output.block, &self.j),
@@ -4249,6 +4310,10 @@ impl LambdaCompiler {
     }
 
     fn compile_effect_output(&mut self, a: &mut LamArena, lam: Lam) -> EffectOutput {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
         EffectOutput::new(match a.node(lam) {
             Node::Let {
                 kind,
@@ -4704,7 +4769,7 @@ impl LambdaCompiler {
         let cond_compiled = self.compile_expr(a, cond);
         let mut block = cond_compiled.prelude;
         if let Some(statement) =
-            self.compile_return_conditional(a, cond_compiled.expr, then_, else_)
+            self.compile_return_conditional(a, &[], cond_compiled.expr, then_, else_)
         {
             block.push(statement);
             return BlockOutput::finished(block);
@@ -4757,6 +4822,10 @@ impl LambdaCompiler {
         result: &Ident,
         lam: Lam,
     ) -> BlockOutput {
+        #[cfg(test)]
+        {
+            self.compiled_nodes += 1;
+        }
         match a.node(lam) {
             Node::Let {
                 kind,
@@ -5871,48 +5940,32 @@ fn lower_ocaml_for_range_direction(
     }
 }
 
-fn block_last_is_continue(j: &JsArena, block: &[Stmt]) -> bool {
-    block
-        .last()
-        .is_some_and(|s| matches!(j.sk(*s), StmtKind::Continue(_)))
-}
-
-fn block_last_is_non_continue_terminal(j: &JsArena, block: &[Stmt]) -> bool {
-    block.last().is_some_and(|s| {
-        matches!(
-            j.sk(*s),
-            StmtKind::Return(_) | StmtKind::Throw(_) | StmtKind::Break(_)
-        )
-    })
-}
-
-fn merge_terminal_guard_fallthrough_else(j: &mut JsArena, block: Block) -> Block {
-    let [first, rest @ ..] = block.as_slice() else {
-        return block;
-    };
-    let StmtKind::If(cond, then_block, else_block) = j.sk(*first) else {
-        return block;
-    };
-    if !j.stmts(else_block).is_empty()
-        || !JS::block_last_is_terminal(j, j.stmts(then_block))
-        || !JS::block_last_is_terminal(j, rest)
-    {
-        return block;
+/// The parts of a conditional in a tail: an `if`, or a short circuit
+/// (lam_compile.ml:1257-1260 and 1296-1299). O(1).
+fn tail_conditional(a: &mut LamArena, lam: Lam) -> Option<(Lam, Lam, Lam)> {
+    match a.node(lam) {
+        Node::If { cond, then_, else_ } => Some((cond, then_, else_)),
+        Node::Prim { args, info } => {
+            let (op, lhs, rhs) = short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))?;
+            let default = op.default_lambda(a);
+            Some(match op {
+                ShortCircuitOp::And => (lhs, rhs, default),
+                ShortCircuitOp::Or => (lhs, default, rhs),
+            })
+        }
+        _ => None,
     }
+}
 
-    // OCaml's `S.if_` can preserve a terminal `if/else` when the branch reaches
-    // it as a block-wrapped statement (compiler/core/js_stmt_make.ml:247-250).
-    // Rust tail-loop lowering has already flattened that wrapper, so rebuild the
-    // same terminal fallback before placing it under the outer negative guard.
-    let rest = JS::list(rest, j);
-    vec![JS::new(StmtKind::If(cond, then_block, rest), j)]
+/// Whether `lam` calls one of `targets`. Cost: one step for each target.
+fn is_call_of(a: &LamArena, targets: &[Ident], lam: Lam) -> bool {
+    matches!(a.view(lam), View::Apply { func, .. }
+        if a.as_var(func).is_some_and(|id| targets.iter().any(|target| id.same(target))))
 }
 
 fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) -> bool {
     match a.view(lam) {
-        View::Apply { func, .. } => a
-            .as_var(func)
-            .is_some_and(|id| tail_targets.iter().any(|target| id.same(target))),
+        View::Apply { .. } => is_call_of(a, tail_targets, lam),
         View::Let(_, _, _, body) | View::LetRec(_, _, body) => {
             function_has_self_tailcall(a, tail_targets, body)
         }

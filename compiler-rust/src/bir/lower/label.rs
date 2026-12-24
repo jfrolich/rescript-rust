@@ -12,6 +12,12 @@ const R: usize = 3;
 const T: usize = 4;
 const D: usize = 5;
 
+/// Labels wrap around at 31 bits: a discarded pass can use up twice as many
+/// for each level of a conditional. `NONE` is never a sum. O(1).
+fn sum(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b) & (u32::MAX >> 1)
+}
+
 /// Internal allocations and the first request for the enclosing loop. An
 /// enclosing request is counted once across all passes, not once per pass.
 #[derive(Clone, Copy)]
@@ -27,16 +33,11 @@ impl Cost {
     /// O(1): compose events sharing one enclosing loop frame.
     fn then(self, next: Self) -> Self {
         Self {
-            internal: self
-                .internal
-                .checked_add(next.internal)
-                .expect("label count capacity"),
+            internal: sum(self.internal, next.internal),
             first: if self.first != NONE {
                 self.first
             } else if next.first != NONE {
-                self.internal
-                    .checked_add(next.first)
-                    .expect("label offset capacity")
+                sum(self.internal, next.first)
             } else {
                 NONE
             },
@@ -237,7 +238,7 @@ impl Schedule {
                     let k = Self::child_class(frame.kind, i, len, c, b.class as usize);
                     let mut cost = self.cost(b, k);
                     if frame.kind == Kind::Loop && i + 1 == len {
-                        cost.internal += u32::from(cost.first != NONE);
+                        cost.internal = sum(cost.internal, u32::from(cost.first != NONE));
                         cost.first = NONE;
                     }
                     total = total.then(cost);
@@ -276,9 +277,9 @@ impl Schedule {
             && edge.outer != 0
             && self.numbers[edge.outer as usize - 1].is_none();
         if new_request {
-            self.numbers[edge.outer as usize - 1] = Some(*counter + cost.first);
+            self.numbers[edge.outer as usize - 1] = Some(sum(*counter, cost.first));
         }
-        *counter += cost.internal + u32::from(new_request);
+        *counter = sum(*counter, sum(cost.internal, u32::from(new_request)));
     }
 
     /// O(retained events): render only retained paths. Skipped passes use the
@@ -364,18 +365,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => None,
         };
-        let group = cx.loops.0 == 0
-            && group_body.is_some_and(|body| match self.source.view(body) {
-                View::Let { .. } | View::LetRec { .. } | View::Seq { .. } => true,
-                View::Prim { primitive, .. } => matches!(
-                    self.arena.primitive(primitive).primitive,
-                    crate::lambda::lam_primitive::Primitive::Pmakeblock(
-                        crate::lambda::TagInfo::ModuleExport(_),
-                        _
-                    )
-                ),
-                _ => false,
-            });
+        let group = self.next_group == Some(node);
+        if group {
+            self.next_group = group_body;
+        }
         let kind = match self.source.view(node) {
             View::If { .. } => Kind::If,
             View::Prim { primitive, .. }
@@ -553,20 +546,37 @@ mod tests {
         a.while_(x, body)
     }
 
+    /// `let rec g = () => 0; { let result = labelled; labelled; 0 }`, or the same as the
+    /// body of a function: only the top-level groups number from 0.
     #[test]
-    fn top_level_group_counter_is_restored() {
-        let mut a = LamArena::new();
-        let first = labelled(&mut a);
-        let second = labelled(&mut a);
-        let zero = a.const_(Constant::int(0));
-        let body = a.seq_raw(second, zero);
-        let root = a.let_(
-            LetKind::Strict,
-            Ident::new("result", 4, IdentFlags::NONE),
-            first,
-            body,
-        );
-        super::super::oracle_tests::compare(a, root);
+    fn only_a_top_level_group_restarts_the_label_counter() {
+        use crate::lambda::{FunctionAttribute, LamLoc};
+        for in_function in [false, true] {
+            let mut a = LamArena::new();
+            let first = labelled(&mut a);
+            let second = labelled(&mut a);
+            let zero = a.const_(Constant::int(0));
+            let body = a.seq_raw(second, zero);
+            let result = Ident::new("result", 4, IdentFlags::NONE);
+            let mut root = a.let_(LetKind::Strict, result, first, body);
+            if in_function {
+                root = a.function_(0, &[], root, FunctionAttribute::default(), LamLoc::NONE);
+            }
+            let zero = a.const_(Constant::int(0));
+            let g = a.function_(0, &[], zero, FunctionAttribute::default(), LamLoc::NONE);
+            let root = a.letrec(&[(Ident::new("g", 5, IdentFlags::NONE), g)], root);
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            state.next_group = Some(node);
+            let output = state.probe(Cx::value(), node).unwrap();
+            let _ = state.realize(Cx::value(), output);
+            let labels: Vec<_> = state.loops.iter().map(|frame| {
+                state.arena.text(frame.label.expect("a labelled loop")).to_owned()
+            }).collect();
+            let expected = if in_function { ["loop_0", "loop_1"] } else { ["loop_0", "loop_0"] };
+            assert_eq!(labels, expected);
+        }
     }
 
     #[test]

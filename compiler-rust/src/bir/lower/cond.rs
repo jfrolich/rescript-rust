@@ -680,59 +680,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Unlike R5, do not discard unit returns or fold non-free return tails.
     /// A unit return exits the loop; falling through repeats it.
     fn tail_return_conditional(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) -> Probed<B> {
-        let conjunction = self.js.kind(&self.arena, B::of(&test)) == row::Kind::Bin
-            && self.js.aux(&self.arena, B::of(&test)) == BinOp::And as u8;
-        let continues = self.statements.last(yes).is_some_and(|s| self.js.stmt_kind(&self.arena, s) == row::Kind::Continue);
-        let terminal = self.statements.last(no).is_some_and(|s| matches!(self.js.stmt_kind(&self.arena, s), row::Kind::Return | row::Kind::Throw | row::Kind::Break));
-        if conjunction && continues && terminal {
-            let then_ = self.merge_tail_guard(no);
-            let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
-            let else_ = self.js.block_of(&mut self.arena, empty);
-            let condition = self.js.not(&mut self.arena, test);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-            let prelude = Span { start: parts.start, len: parts.head - parts.start };
-            if self.statements.first(prelude).is_some() { self.block_statement(parts.head); }
-        }
+        self.if_in_place(parts.head, test, yes, no);
+        let prelude = Span { start: parts.start, len: parts.head - parts.start };
+        if self.statements.first(prelude).is_some() { self.block_statement(parts.head); }
         self.unnest(parts.start);
         Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6 guard merge (legacy merge_terminal_guard_fallthrough_else): O(s)
-    /// consumed statements; inspect the leading guard and terminal endpoints.
-    fn merge_tail_guard(&mut self, run: Span) -> B::S {
-        let merge = match self.statements.first_single_slot(run) {
-            Some((slot, guard)) => {
-                let merges = self.js.stmt_kind(&self.arena, guard) == row::Kind::If
-                    && self.js.branch_last_kind(&self.arena, guard, true).is_none()
-                    && matches!(
-                        self.js.branch_last_kind(&self.arena, guard, false),
-                        Some(row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue)
-                    );
-                merges.then_some(slot)
-            }
-            None => None,
-        };
-        // The guard is not the last statement of the run: its slot holds one
-        // statement, so the slots tell.
-        let merge = merge.filter(|&slot| self.statements.last_slot(run) != Some(slot));
-        if let Some(slot) = merge {
-            let guard = self.statements.take(slot);
-            let (condition, then_, empty) = self.js.take_if(&mut self.arena, guard);
-            if let Some(empty) = empty {
-                self.js.release_stmt(&mut self.arena, empty);
-            }
-            let rest = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            let else_ = self.js.block_of(&mut self.arena, rest);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            let list = self.js.list(&mut self.arena, 1, std::iter::once(statement));
-            self.js.block_of(&mut self.arena, list)
-        } else {
-            let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            self.js.block_of(&mut self.arena, list)
-        }
     }
 
     /// Section 3.7 outside a return continuation: C:2918

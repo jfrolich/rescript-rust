@@ -290,8 +290,7 @@ impl<B: JsStmt> StatementStack<B> {
     /// B:1565 unnest_block replaces the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
-    /// statement is such a slot (`only` and `first_single_slot` give it),
-    /// and its statement is moved out of the hold. O(1): one write, two
+    /// statement is such a slot (`only` gives it), and its statement is moved out of the hold. O(1): one write, two
     /// for a hold. Panics on any other slot.
     pub(super) fn take(&mut self, slot: u32) -> B::S {
         match self.slots[slot as usize].replace(Slot::Dead(1)) {
@@ -326,16 +325,6 @@ impl<B: JsStmt> StatementStack<B> {
     /// the holes and dead ranges before it, one step each.
     pub(super) fn first_slot(&mut self, span: Span) -> Option<u32> {
         self.live(span.start as usize, span.end()).map(|at| at as u32)
-    }
-    /// First slot when it contains one statement, with that statement read
-    /// in place. O(leading holes/dead ranges), using the same bounded scan
-    /// as first; held multi-statement slots stay put.
-    pub(super) fn first_single_slot(&mut self, span: Span) -> Option<(u32, &B::S)> {
-        let at = self.live(span.start as usize, span.end())?;
-        if self.slot_len(at) != 1 {
-            return None;
-        }
-        Some((at as u32, self.slot_ref(at, 0)))
     }
     /// B:1575 simplify_if, `[statement]` patterns: the slot and the statement
     /// read in place when the run holds exactly one. Costs the holes and
@@ -372,12 +361,6 @@ impl<B: JsStmt> StatementStack<B> {
     pub(super) fn last(&mut self, span: Span) -> Option<&B::S> {
         let (at, index) = self.last_at(span)?;
         Some(self.slot_ref(at, index))
-    }
-    /// The slot of the last statement of a run, as `last` finds it. Cost:
-    /// O(1) on a trimmed run; otherwise one step per trailing hole or dead
-    /// range.
-    pub(super) fn last_slot(&mut self, span: Span) -> Option<u32> {
-        self.last_at(span).map(|(at, _)| at as u32)
     }
     /// K0: C:119 append. Pop the holes and dead ranges at the top, down to
     /// `floor`, so the run above `floor` ends in a statement or is empty.
@@ -938,8 +921,8 @@ mod tests {
         assert_eq!(stack.copied, 10_001);
         assert_eq!(stack.mark(), Span::default());
     }
-    /// A hold of one statement is a slot `only` and `first_single_slot`
-    /// give, and `take` moves it out, as a statement slot.
+    /// A hold of one statement is a slot `only` gives, and `take` moves it
+    /// out, as a statement slot.
     #[test]
     fn a_hold_of_one_statement_is_read_and_taken_as_a_slot_of_one() {
         let mut stack = StatementStack::<Rows>::default();
@@ -948,7 +931,6 @@ mod tests {
         stack.fill_held(slot, [Rows::stmt_from_node(NodeId(7))]);
         let run = stack.since(mark);
         assert_eq!(stack.only(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
-        assert_eq!(stack.first_single_slot(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
         assert_eq!(stack.head(slot).row(), NodeId(7));
         assert_eq!(stack.take(slot).row(), NodeId(7));
         assert!(!stack.has_statements(run));
@@ -1268,18 +1250,16 @@ mod tests {
             assert_eq!(run.len, n + 2);
             let before = stack.scanned;
             assert_eq!(stack.last(run).map(|statement| statement.row()), Some(NodeId(0)));
-            assert_eq!(stack.last_slot(run), Some(0));
             let read = stack.scanned - before;
             let before = stack.scanned;
             let trimmed = stack.trim(Span::default());
             assert_eq!(trimmed.len, 1);
             (read, stack.scanned - before)
         };
-        // Two reads of the end (`last`, `last_slot`), each one step for the
-        // dead slot and one for the range; the trim pops the dead slot and
-        // the range.
-        assert_eq!(crossed(1_000), (4, 2));
-        assert_eq!(crossed(10_000), (4, 2));
+        // Reading the end is one step for the dead slot and one for the
+        // range; the trim pops both.
+        assert_eq!(crossed(1_000), (2, 2));
+        assert_eq!(crossed(10_000), (2, 2));
     }
     #[test]
     fn append_finished_truncates_and_dummy_preserves() {
