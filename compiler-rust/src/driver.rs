@@ -12152,7 +12152,7 @@ pub fn typecheck_preprocessed_signature_in_process(
     let typed_module_type = crate::types::typedtree::ModuleType {
         mty_desc: crate::types::typedtree::ModuleTypeDesc::Tmty_signature(typed_signature),
         mty_type: crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(decl_signature)),
-        mty_env: crate::types::typedtree::EnvRef(0),
+        mty_env: crate::types::typedtree::EnvRef::NONE,
         mty_loc: crate::parse_arena::LocIdx(0),
         mty_attributes: crate::parser::ast::Attributes::new(),
     };

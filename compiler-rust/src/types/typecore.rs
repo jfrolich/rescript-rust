@@ -3186,7 +3186,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
                 ctyp_type: ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3221,7 +3221,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_var(Some(name_str)),
                 ctyp_type: ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3263,7 +3263,7 @@ fn transl_type_aux(
                         tctx.typed.push_core_type(typed_ret),
                     ),
                     ctyp_type: arrow,
-                    ctyp_env: EnvRef(0),
+                    ctyp_env: EnvRef::NONE,
                     ctyp_loc: loc,
                     ctyp_attributes: styp.ptyp_attributes.clone(),
                 },
@@ -3287,7 +3287,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_tuple(tctx.typed.push_core_types(typed_types)),
                 ctyp_type: tuple_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3392,7 +3392,7 @@ fn transl_type_aux(
                     tctx.typed.push_core_types(typed_args),
                 ),
                 ctyp_type: constr_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3476,7 +3476,7 @@ fn transl_type_aux(
                     name_str,
                 ),
                 ctyp_type: alias_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3583,7 +3583,7 @@ fn transl_type_aux(
                     tctx.typed.push_core_type(body_ctyp),
                 ),
                 ctyp_type: poly_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -3688,7 +3688,7 @@ fn transl_type_aux(
                                         tctx.typed.push_core_type(inner_ctyp),
                                     ),
                                     ctyp_type: poly_ty,
-                                    ctyp_env: EnvRef(0),
+                                    ctyp_env: EnvRef::NONE,
                                     ctyp_loc: field_ct.ptyp_loc,
                                     ctyp_attributes: Attributes::new(),
                                 };
@@ -3843,7 +3843,7 @@ fn transl_type_aux(
             let ctyp = TypedCoreType {
                 ctyp_desc: TypedCoreTypeDesc::Ttyp_object(typed_fields, *closed),
                 ctyp_type: obj_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -4136,7 +4136,7 @@ fn transl_type_aux(
                         .map(|v| v.iter().map(|s| s.to_string()).collect()),
                 ),
                 ctyp_type: variant_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -4251,7 +4251,7 @@ fn transl_type_aux(
                         .collect(),
                 }),
                 ctyp_type: package_ty,
-                ctyp_env: EnvRef(0),
+                ctyp_env: EnvRef::NONE,
                 ctyp_loc: loc,
                 ctyp_attributes: styp.ptyp_attributes.clone(),
             };
@@ -8420,7 +8420,7 @@ fn type_expect_full<'a>(
     // Typeopt.type_cannot_contain_undefined (translcore.ml:822) expand the
     // expression's type in it. Nodes built without an env get the one they
     // were typed in.
-    if typed.exp_env == EnvRef(0) {
+    if typed.exp_env == EnvRef::NONE {
         typed.exp_env = tctx.type_ctx.store_typed_env(env);
     }
     Ok(typed)
@@ -13764,7 +13764,7 @@ fn type_function_nary(
         },
         loc,
         exp_type,
-        EnvRef(0),
+        EnvRef::NONE,
     );
     Ok(tctx.typed.with_exp_attributes(node, attributes.to_vec().into()))
 }
@@ -17025,7 +17025,7 @@ fn type_open(
     Ok(prepend_exp_extra(
         &mut tctx.typed,
         typed_body,
-        crate::types::typedtree::ExpExtra::Texp_open(*override_flag, path, *lid, EnvRef(0)),
+        crate::types::typedtree::ExpExtra::Texp_open(*override_flag, path, *lid, EnvRef::NONE),
         loc,
         attributes.to_vec().into(),
     ))
@@ -17345,7 +17345,7 @@ fn type_object_get(
             ),
             loc,
             field_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -17413,7 +17413,7 @@ fn type_object_set(
             ),
             loc,
             unit_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -17524,7 +17524,7 @@ fn type_object_literal(
             ExpressionDesc::Texp_object_literal(fields),
             loc,
             exp_type,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -18321,7 +18321,7 @@ fn type_letmodule(
             ),
             loc,
             letmodule_ty,
-            EnvRef(0),
+            EnvRef::NONE,
         );
         tctx.typed
             .with_exp_attributes(typed_node, attributes.to_vec().into())
@@ -18926,7 +18926,7 @@ fn type_body_with_module_unpacks(
         ),
         mod_loc: unpack.loc_idx,
         mod_type: decl_mty,
-        mod_env: EnvRef(0),
+        mod_env: tctx.type_ctx.store_typed_env(env),
         mod_attributes: Attributes::new(),
     };
 

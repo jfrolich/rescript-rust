@@ -266,18 +266,18 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             extra: P(0),
             zero: P(0),
         };
-        pm.omega = pm.push(Desc::Any, None, EnvRef(0), LocIdx::none(), None);
+        pm.omega = pm.push(Desc::Any, None, EnvRef::NONE, LocIdx::none(), None);
         pm.extra = pm.push(
             Desc::Var(VarKind::Extra),
             None,
-            EnvRef(0),
+            EnvRef::NONE,
             LocIdx::none(),
             None,
         );
         pm.zero = pm.push(
             Desc::Constant(Cow::Owned(Constant::Int(0))),
             None,
-            EnvRef(0),
+            EnvRef::NONE,
             LocIdx::none(),
             None,
         );
@@ -1497,7 +1497,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             {
                 let ident = self.oracle.create_ident("*extension*");
                 let loc = lid.map_or(LocIdx::none(), |lid| lid.loc);
-                Ok(self.make_pat(Desc::Var(VarKind::Extension(ident, loc)), None, EnvRef(0)))
+                Ok(self.make_pat(Desc::Var(VarKind::Extension(ident, loc)), None, EnvRef::NONE))
             }
             Desc::Construct { .. } => {
                 if let Some(ext) = ext {
