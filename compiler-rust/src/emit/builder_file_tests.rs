@@ -153,6 +153,11 @@ fn where_the_builder_departs_from_ocaml_s_text() {
         ("let f = (x, y) => not(isTrue(pow(x, y)))", None, "return !(x ** y);"),
         ("let f = (x, y) => typeof(pow(x, y))", None, "return typeof (x ** y);"),
         // "Accepted departures where OCaml's program runs".
+        (
+            "@val external sql: taggedTemplate<int, int> = \"sql\"\nlet f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }",
+            None,
+            "for (let i = sql`p${use(1), num()}q`; i <= n; ++i) {",
+        ),
         ("let f = () => { ignore(Some({\"a\": num()})); num() }", Some(" { a: num() };"), "({ a: num() });"),
         ("let f = () => { ignore((Some(\"use strict\"), num())); num() }", Some(" \"use strict\";"), "(\"use strict\");"),
     ];
@@ -165,6 +170,38 @@ fn where_the_builder_departs_from_ocaml_s_text() {
             None => assert_eq!(reformatted(&text), reformatted(&legacy)),
         }
         assert!(reformatted(&text).is_ok(), "{text}");
+    }
+}
+
+/// A point or an exponent behind the prefix `0b` or `0o` passes the parser and
+/// is no number. Both printers and both lowerings (check mode) write OCaml's
+/// text ("Forms where OCaml's program does not run").
+#[test]
+fn a_float_behind_a_radix_prefix_is_ocaml_s_text() {
+    const SOURCE: &str = "let a = 0b1.5\nlet b = 0o1.5\nlet c = 0b1e3\nlet d = -0b1.5\n\
+        type t = | @as(0b1.5) A(int) | @as(2.5) B(int)\nlet e = A(1)\n\
+        let g = x => switch x { | A(_) => 1 | B(_) => 2 }\n\
+        type u = | @as(0o1.5) C | @as(3.5) D\nlet i = x => switch x { | C => 1 | D => 2 }\n\
+        @unboxed type v = | @as(0b1.5) E | S(string)\nlet j = x => switch x { | E => 1 | S(_) => 2 }\n\
+        let k = (0b1.5, 0b0.5)\n";
+    for backend in [crate::bir::shadow::BackendMode::Legacy, crate::bir::shadow::BackendMode::Check] {
+        let options = CompilerOptions { backend, ..CompilerOptions::default() };
+        for text in compiled(SOURCE, "Radix.res", &options) {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for expected in [
+                "let a = b1.5;",
+                "let b = o1.5;",
+                "let c = b1e3;",
+                "let d = -0b1.5;",
+                "let e = { TAG: b1.5, _0: 1 };",
+                "x.TAG === b1.5",
+                "x === o1.5",
+                "x === b1.5",
+            ] {
+                assert!(text.contains(expected), "{expected}\n{text}");
+            }
+            assert!(text.contains("[b1.5, b0.5]") || text.contains("[ b1.5, b0.5 ]"), "{text}");
+        }
     }
 }
 

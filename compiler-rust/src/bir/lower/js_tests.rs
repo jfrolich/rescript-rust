@@ -45,7 +45,7 @@ fn unit() -> Unit {
     let f = b.new_var_id(Name::new("f"), 3);
     let name = b.intern_text("name");
     let other = b.intern_text("other");
-    let float = b.intern_float("1.5").unwrap();
+    let float = b.intern_float("1.5");
     let digits = b.intern_text("+12");
     let bigint = b.intern_const(Constant::BigInt(digits));
     let call = b.js_info(JsPayload::Call(Default::default()));

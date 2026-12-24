@@ -86,7 +86,7 @@ pub(super) struct Names {
     free: HashMap<FunId, Vec<Ident>>,
     method_this: HashSet<FunId>,
     jsx_preserve: bool,
-    string_tasks: Vec<Expr>,
+    string_nodes: Vec<Expr>,
     steps: usize,
     budget: usize,
 }
@@ -101,10 +101,10 @@ impl Names {
         root: Expr,
         mut visit: impl FnMut(&mut Self, Expr) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
-        let mut scratch = std::mem::take(&mut self.string_tasks);
+        let mut scratch = std::mem::take(&mut self.string_nodes);
         let result = walk::string_leaves(a, root, &mut scratch, |e| visit(self, e));
         scratch.clear();
-        self.string_tasks = scratch;
+        self.string_nodes = scratch;
         result
     }
     fn charge(&mut self, n: usize) -> Result<(), Unsupported> {
