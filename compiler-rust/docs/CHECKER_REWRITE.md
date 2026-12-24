@@ -1366,7 +1366,7 @@ prompt in section 6.
 | R3 | `tc/unify.rs`, `tc/expand.rs`: unification with every case of `ctype.rs`, expansion and its memo, `moregeneral`, `equal`, subtyping; the simple-abbreviation memo and the copy-time nullary `find_repr` lookup in general copies and template instances | Nothing yet | 6,000 | differential property test: random graphs converted both ways, the same operations on both, canonical forms and failures equal; the `checker_identity_*` shapes as unit tests on the new graph | kernel operations with abbreviations added, reported | R1, R2 | no |
 | R4 | `tc/scope.rs`, `tc/names.rs`: binders, scopes, open layers over export tables, path resolution, usage bits, lookup-time warnings | `types/env_log.rs`, `types/env_log_tests.rs` (4,466 lines: the binding log P6 built and did not switch on) | 3,000 | step counts at 10,000 binders and 10,000 nested scopes; a differential test of lookups against `Env` on every identifier of both corpora in `both` mode | lookup by name at most 80 instructions, by binder at most 10, in the crate's bench | R2 | no |
 | R5a | `tc/decl.rs`, `tc/walk/typetexp.rs`: type declarations (records, variants, abbreviations, abstract, externals), annotations | Nothing yet | 4,000 | `both` mode on declaration-only units | - | R3, R4 | no |
-| R5b | `tc/walk/`: the core expression language on the success path, patterns, `tc/exhaust.rs`, `tc/rows.rs`; structures, aliases and opens in `tc/module.rs` | Nothing yet | 9,000 | step counts at 10,000 for sequences, applications, record fields, match cases | - | R5a | no |
+| R5b | `tc/walk/`: the core expression language on the success path, patterns, `tc/exhaust.rs`, `tc/rows.rs`; structures, aliases and opens in `tc/module.rs`. Four things of `tc/unit.rs` change for it (10.19, "What R5b changes") | Nothing yet | 9,000 | step counts at 10,000 for sequences, applications, record fields, match cases | - | R5a | no |
 | R5c | The driver takes the new road for units that are not declined; `to_old` for rows (typed tree for the backend); `RESCRIPT_CHECKER=new` works | The ratchet entries of every unit now covered | 2,500 | the oracle, first time on real units | type checking of the covered units of the test project at most 60% of the old checker's instructions for the same units, the bridge included | R5b | no |
 | R6a..R6f | One family each, each with its `Declined` reasons: (a) labelled and optional arguments, JSX; (b) polymorphic variants, objects, rows; (c) GADTs, existentials, locally abstract types; (d) functors, module types, `include`, first-class and recursive modules; (e) exceptions, `async`, dicts, unboxed and untagged variants, coercions; (f) interface files and signature inclusion (`tc/include.rs`) | The `Declined` variants of the family and their ratchet rows | 2,000 to 5,000 each | the oracle; the family's `super_errors` fixtures still fail (through the old checker) | the declined count of the family goes to 0 on both corpora; instructions per line of type checking reported | R5c | first of each kind no, then yes |
 | R6g | Derived items (3.9): `tc/derived.rs`, a port of `types/derived.rs::discharge` onto templates, member declarations and scopes, with the per-item fallback to the general form; the binding and obligation tables; `to_old` for them | `Declined::DerivedItem` and its ratchet rows | 1,200 | `RESCRIPT_DERIVED_PATH=check` builds `tests/ppx_spice` with no difference under `RESCRIPT_CHECKER=new`; the 14 fixtures of `tests/build_tests/super_errors_derived` give their expected files; the oracle | declined units with a plan go to 0 on every corpus; a discharge is at most 3 steps an obligation and 2 a skeleton node at 10,000 | R5c, and R6a for labelled arguments in skeletons | yes |
@@ -13376,11 +13376,11 @@ forward order (`type t<'b, 'a> = (('a as 'b), 'b, 'a)` keeps the name
 (`'\"1a". '\"1a" => int` in `r5a2_tests::FIELDS`).
 
 **Owed.** Two declarations of one name in a unit ("Multiple definition of
-the type name", typemod.ml): the item walk (R5b). An attribute on a
-parameter declines (`TypeAttribute`): R5b, which builds the warning scope
-it opens (10.5). The variance written on a parameter is not read, and a
-declaration of more than 65,535 parameters declines (`NotBuilt`:
-`TypeInfo::arity` is 16 bits): R5a-7 (done, 10.17).
+the type name", typemod.ml): done, 10.19, decision 64. A warning attribute
+on a parameter declines (`WarningAttribute`): R5b, which builds the warning
+scope it opens (10.5). The variance written on a parameter: done, 10.17. A
+declaration of more than 65,535 parameters declines (`Arity`:
+`TypeInfo::arity` is 16 bits).
 
 ### 10.14 R5a-4 as built
 
@@ -14257,7 +14257,22 @@ call. The numbers follow 10.17's.
     dependencies only, a unit can be compiled again under `watch`, and a name
     that no unit had can have one later. `Scopes::unit_by_name` now asks the
     source once a name and unit, and knows a segment it has read by its
-    identity, so nothing is imported twice. A new build has a new worker.
+    identity, so a segment is imported once. For that a unit has to be one
+    segment: the registry keeps the one of a unit compiled in the process, and
+    `Kept` in `tc/bridge/units.rs` those of the units loaded from a file, by the
+    file, for one build and thread. Without the second, such a unit was another
+    segment for each unit that named it, and the worker's tables grew by it. A
+    new build has a new worker.
+
+    One name is never asked: the unit's own (`Scopes::hide_unit`,
+    compiler/ml/env.ml:1094, 1134). The registry can have an entry of it, from
+    the last build under `watch` or from its interface, and OCaml's answer is
+    "The module or file Own can't be found." An `-open` of the unit itself is
+    passed over; one of a module in it is an error too (CHECKER_DEPARTURES,
+    L-1). Every other `-open` is
+    looked up as any path is, so a module of an earlier one, or of the Stdlib,
+    comes before a unit of the name (res_compmisc.ml:42-46, env.ml:1114-1136).
+    Today's checker had both wrong and has been repaired with this one.
 64. **A unit declares a type name once** (`Repeated_name`,
     compiler/ml/typemod.ml:1523 and, in a signature, 801): "Multiple definition
     of the type name t". No slice of a group could see it. One load a
@@ -14267,7 +14282,9 @@ call. The numbers follow 10.17's.
     dropped; on a decline or an error it has forgotten it already. After the
     first units a worker allocates nothing: 1,000 units on one worker, two of
     three of them stopped in the middle, are 0 allocations and leave every table as
-    long as it was.
+    long as it was. That is the worker. The driver's road to it is not free: for
+    a unit that names another it makes a type context and an environment, once,
+    and drops them with the answer. They are today's checker's and go with it.
 66. **Interfaces.** A `.resi` is a unit like any other: OCaml checks its groups
     with the same function (compiler/ml/typemod.ml:801). `let x: t` in one is
     `ValueDeclaration`. An implementation that has an interface declines as
@@ -14287,7 +14304,9 @@ call. The numbers follow 10.17's.
     units that were there declining for a reason fail it, and so does a reason
     a corpus did not have, whatever the unit; a new file alone does not, and it
     cannot hide a unit that was lost. A corpus outside the repository has counts
-    only. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    only. A unit that was checked to its end and is not any more fails it by its
+    name, also when another was gained; one that goes from a reason to another
+    counts for the second. `tc::tests::the_ratchet_knows_every_reason` compares the script's
     list with the enum.
 70. **An attribute declines where the checker reads it, and nowhere else.**
     Before, any attribute did, a doc comment (`res.doc`) too. The readers of
@@ -14376,6 +14395,13 @@ every unit that is named, once a build.
   44,000 and 29,000 a line. It is wall time, and the process waited for most
   of it, so this gives the order of size and is not to be compared with R5c's
   60%. For that R5b has to count the instructions around each of the two calls.
+- **Against the budget.** 5.3% of the application's lines are type declarations
+  (30,380 of 574,097 in 3,572 files, by a count over the text, blank lines and
+  comments left out of the first number only). The generated files have a blank
+  line in five, so 4,600 a line is 5,800 a line of a declaration, and that share
+  makes about 300 instructions a line of all code (280 to 350 by the spread of
+  the rounds). 7.1 allows 700, and counts `external`s and declarations of
+  modules, which are not in the 300; the bridge is in it.
 
 **Evidence.** Every file of the runtime library (Belt is in it) and of
 `tests/tests` gets the same verdict from both checkers. The generated groups of
@@ -14384,6 +14410,25 @@ generated files with items of every kind in every order stop at the first
 reason by a second definition written on the snippets: 2,954 at one the tree
 shows, 1,132 at one the walk meets, 1,035 at an error, and 6,879 are checked to
 the end.
+
+The road from the driver is held by `tc/driver_tests.rs`, which compiles units
+under `both` and reads what the new checker was asked and answered.
+
+**What R5b changes.** Four shapes that are right for a unit of types only:
+
+- `walk` goes over the groups. A `let`, an `open` or a module between two
+  groups changes what the later one sees, so it becomes one loop over the items
+  in source order, and `groups` a result of it. The scan before it can stay.
+- `named` and `generation` hold one set of type names a unit. OCaml has a set
+  for types, one for modules and one for module types, and new ones for each
+  structure and signature (`check_name`, compiler/ml/typemod.ml): key them by
+  structure and namespace before the first nested module.
+- `Unit::has_interface` says only that there is one. The inclusion (R6f) reads
+  the published interface, and since a unit does not find itself by its name, it
+  has to be a field of `Unit`.
+- Warnings go with the unit, and `both` compares accepted or refused only. A
+  warning made an error decides the verdict, so the rows have to come out of
+  `check_unit`.
 
 **Owed.** R5b: opens, structures, the warning scope. R5a-8: what decision 67
 says of constraints. R5c: the digest, and reading the answer.

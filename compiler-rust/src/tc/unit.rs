@@ -363,7 +363,8 @@ pub struct Opens<'a> {
 
 /// What [`Worker::check_unit`] is given. Passed by reference, once a unit.
 pub struct Unit<'a> {
-    /// Its module's name: an `-open` of it is skipped.
+    /// Its module's name: an `-open` of it is skipped, and no path starts with
+    /// it.
     pub name: &'a str,
     pub arena: &'a ParseArena,
     pub items: Items<'a>,
@@ -483,6 +484,8 @@ impl Worker {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit, &mut self.groups).map_err(Stop::Declined)?;
         self.scopes.enter();
+        let own = self.scopes.names.intern(unit.name);
+        self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
         self.scopes.enter();
         self.generation = match self.generation.checked_add(1) {
@@ -539,9 +542,10 @@ impl Worker {
 
     /// The modules a unit starts with, opened in the current scope.
     /// `Pervasives` and `Stdlib` are passed over when there is no such unit,
-    /// a module of an `-open` is an error then (`type_open_`,
-    /// compiler/core/res_compmisc.ml:42-46). One name interned a component and
-    /// [`Worker::open`] each.
+    /// a module of an `-open` is an error then. It is looked up as any path is
+    /// (`type_open_`, compiler/core/res_compmisc.ml:42-46): a module of an
+    /// earlier open comes before a unit of its name. One name interned a
+    /// component and [`Worker::open`] each.
     fn open_initial(&mut self, unit: &Unit<'_>, source: &mut dyn UnitSource) -> Result<(), Stop> {
         if !unit.opens.nopervasives {
             for name in ["Pervasives", "Stdlib"] {
@@ -549,11 +553,9 @@ impl Worker {
             }
         }
         for module in unit.opens.modules {
-            // A unit comes before a module of an opened one.
-            if module == unit.name || (!module.contains('.') && self.open_unit(module, source)?) {
-                continue;
+            if module != unit.name {
+                self.open_path(module, source)?;
             }
-            self.open_path(module, source)?;
         }
         Ok(())
     }
