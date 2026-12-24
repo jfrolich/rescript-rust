@@ -22,6 +22,9 @@ pub(super) struct Storage {
     asked: Vec<bool>,
     /// The same modules by name: a dynamic import has an import of its own.
     asked_names: std::collections::HashSet<Ident>,
+    /// Steps of `State::register` and `State::note_asked`.
+    #[cfg(test)]
+    steps: usize,
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
@@ -178,6 +181,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// unless a dynamic import did before. O(1), with a hash of the name only
     /// the first time.
     pub(super) fn note_asked(&mut self, module: ImportId) {
+        #[cfg(test)]
+        {
+            self.import_storage.steps += 1;
+        }
         let asked = &mut self.import_storage.asked;
         if asked.len() <= module.index() {
             asked.resize(self.arena.pools.j_modules.len(), false);
@@ -204,10 +211,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             .enumerate()
             .map(|(at, module)| (module.id, ImportId(at as u32)))
             .collect();
+        #[cfg(test)]
+        {
+            self.import_storage.steps += known.len();
+        }
         for module in modules {
             let import = *known.entry(module.id).or_insert_with(|| self.add_import_module(module.clone()));
             self.note_asked(import);
         }
+    }
+
+    /// Register the modules that the source names, after every module that was
+    /// asked for. Cost: `register`'s.
+    pub(super) fn register_mentioned(&mut self, modules: Option<&ahash::AHashSet<crate::js_ir::ModuleId>>) {
+        self.asked_modules = self.registered_modules.len();
+        self.register(modules.into_iter().flatten());
     }
 
     /// X: external_module_id / compile_import. O(1) amortized plus module
@@ -447,18 +465,24 @@ mod tests {
     /// The first to ask for a module decides whether its import is static
     /// (compiler/core/lam_compile_env.ml:86-100), a pass before the lowering
     /// included. The module is `M`, and `x` a member of it whose value is
-    /// dropped.
+    /// dropped, or the function of a call in a function that is dropped.
     #[test]
     fn the_first_to_ask_for_a_module_decides_how_it_is_imported() {
         use crate::lambda::lam_compat::FieldDbgInfo;
         let id = Ident::create_persistent("M");
         let of_passes = [crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false }];
-        for (member_first, registered, dynamic) in [(true, &[][..], false), (false, &[], true), (false, &of_passes, false), (true, &of_passes, false)] {
+        let orders = [(true, &[][..], false), (false, &[], true), (false, &of_passes, false), (true, &of_passes, false)];
+        for (called, (member_first, registered, dynamic)) in [false, true].into_iter().flat_map(|called| orders.map(|order| (called, order))) {
             let mut resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
             resolver.set_module_path_override("M", "./M.res.js".into());
             let mut a = LamArena::new();
             let module = a.global_module(id);
-            let member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
+            let mut member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
+            if called {
+                let argument = a.unit();
+                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+                member = a.function_(1, &[Ident::new("p", 7, crate::ident::IdentFlags::NONE)], call, Default::default(), LamLoc::NONE);
+            }
             let import = a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec!["y".into()] })), &[], LamLoc::NONE);
             let (first, second) = if member_first { (member, import) } else { (import, member) };
             let (again, end) = (a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec![] })), &[], LamLoc::NONE), a.unit());
@@ -468,9 +492,28 @@ mod tests {
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
             let found: Vec<_> = lowered.registered_modules.iter().map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
-            assert_eq!(found, [("M".to_owned(), dynamic)], "member_first={member_first} registered={}", registered.len());
+            assert_eq!(found, [("M".to_owned(), dynamic)], "called={called} member_first={member_first} registered={}", registered.len());
             assert_eq!(lowered.name_imports.len(), usize::from(!dynamic));
         }
+    }
+
+    #[test]
+    fn registering_a_module_takes_a_constant_number_of_steps() {
+        let steps = |n: usize| {
+            let mut a = LamArena::new();
+            let root = a.unit();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let mut state: State<'_> = State::new(input.into_imported());
+            let modules: Vec<_> = (0..n).map(|i| crate::js_ir::ModuleId {
+                id: Ident::create_persistent(&format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
+            }).collect();
+            state.register(&modules);
+            state.register(&modules);
+            assert_eq!(state.registered_modules.len(), n);
+            state.import_storage.steps
+        };
+        // Twice one step per module, and one per module known at the second.
+        assert_eq!((steps(1_000), steps(10_000)), (3_000, 30_000));
     }
 
     /// `let _ = module(M: T)`: the source names `M` and nothing asks for it, so

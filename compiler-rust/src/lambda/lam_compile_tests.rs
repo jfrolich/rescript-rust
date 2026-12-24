@@ -229,6 +229,25 @@ pub(super) fn resolver_with_checked_in_cmj() -> ModulePathResolver {
     )
 }
 
+/// js_output.ml:122: an output without statements and without a value that
+/// follows a value leaves that value as it is. Joined with the `undefined`
+/// that stands for no value it would become `f(), undefined`.
+#[test]
+fn an_output_without_a_value_leaves_the_value_before_it() {
+    let mut compiler = LambdaCompiler::new();
+    let f = JE::var(Ident::create_persistent("f"), &mut compiler.j);
+    let call = JE::call(f, &[], CallInfo::default(), &mut compiler.j);
+    let value = |expr| Compiled { prelude: vec![], expr, finished: OutputFinished::False };
+    let nothing = JE::undefined(false, &mut compiler.j);
+    let output = compiler.append_effect_output(
+        EffectOutput::new(value(call)),
+        EffectOutput::statements(value(nothing)),
+    );
+    assert_eq!(output.compiled.expr, call);
+    assert!(output.compiled.prelude.is_empty());
+    assert_eq!(output.value, EffectValue::Unread);
+}
+
 #[test]
 fn compile_raw_js_trims_outer_whitespace_before_js_ir_printing() {
     let mut compiler = LambdaCompiler::new();
@@ -6869,7 +6888,7 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
             &input,
             false,
             &mut |_, _| None,
-            &mut |_, _| None,
+            &mut |_: &_, _: &str| None,
             &[],
         );
         assert_eq!(

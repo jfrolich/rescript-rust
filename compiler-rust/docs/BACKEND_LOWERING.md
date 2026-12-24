@@ -874,15 +874,51 @@ result. An eligible body containing an unsupported construct returns that
 construct's reason. This function is in C, not X; X's similarly named
 `external_module_id` (X:581) handles JavaScript imports, not `.cmj` inlining.
 
-A module that was asked for is imported also when no reference to it is left, if
-it has an effect. `registered_modules` holds the modules in the order in which
-they were first asked for: by a pass that reads its exports, by the lowering of a
-member, by the first reference to an external module, or by `import`. The first
-entry decides whether the import is static (lam_compile_env.ml:51-160): `A.x`
-before `import(A.y)` keeps the static import, `A.x` after it does not. The
-modules that only the source names come last (`Options::mentioned`). Such an
-import shadows no global, since only a module the program reads does
-(js_pass_external_shadow.ml:60-75).
+**Where a module is asked for.** A module that was asked for is imported also
+when no reference to it is left, if it has an effect. The first entry decides
+whether the import is static (compiler/core/lam_compile_env.ml:51-160): `A.x`
+before `import(A.y)` keeps the static import, `A.x` after it does not. **So the
+places that ask, and the order in which the parts of an expression are lowered,
+decide what a program loads at start.** They also number the loop labels. Asking
+(`AskedModules::ask`, `ExternalArities::ask`, `note_asked`) registers the module;
+reading (`read`) does not, and is for a reader OCaml does not have.
+
+Every caller in OCaml of a function that fills `Lam_compile_env.cached_tbl`:
+
+| OCaml | In use | New lowering |
+|---|---|---|
+| `query_external_id_info`: `get_arity` in `collect_info`, three rounds, each after `simplify_exits` or `simplify_alias` (lam_pass_collect.ml:76, 82; lam_arity_analysis.ml:46, 62) | `lam_compile_main.rs`, `collect_info` with `Query::Ask`, three rounds; a fourth, for `alpha_conversion`, reads | `Options::registered` |
+| the same: `simplify_alias` at `M.f(..)`, inlined or not (lam_pass_remove_alias.ml:151) | the inline resolver, `lam_compile.rs` | `Options::registered` |
+| the same: `get_arity` of an export that is no variable (lam_coercion.ml:136) | `bind_exports`. OCaml goes from the last export to the first; all these entries are static, so their order decides nothing | `Options::registered` |
+| the same: a member `M.x` that is no flat `make` (lam_compile.ml:425) | `compile_module_field` in `lam_compile_const.rs` | `primitive_field` |
+| the same: a call `M.f(..)`, before its arguments (lam_compile.ml:462) | `compile_external_field_apply` | `application` |
+| the same: `get_arity` of the callee of any other call, after its arguments (`call_info_of_apply`, lam_compile.ml:97-109). It stops at the first branch without information | `ask_for_callee` | `ask_for_callee` |
+| the same: `get_arity` for the `.cmj` (lam_stats_export.ml:42, 49) | `cmj_export_arities` reads: the imports are fixed by then (lam_compile_main.ml:436) | - |
+| none: OCaml has no `alpha_conversion` | reads | - |
+| `register_ml_module ~dynamic_import:true` (lam_compile_primitive.ml:117) | `compile_import` | `compile_import` |
+| `add_js_module`, static: a call or value of an external, after its arguments (lam_compile_external_call.ml:34, 267, 277), the class of an `instanceof` test after the bodies it chooses between, a JSX callee | `external_module_id` | `external_module` in `import.rs` |
+| `add_js_module ~dynamic_import:true` (lam_compile_primitive.ml:138) | `compile_import` | `compile_import` |
+| `get_package_info_from_cmj` (js_name_of_module_id.ml:89) | nothing: `import` calls it for a module it has just registered, the printer after the imports are fixed | nothing |
+| `is_pure_module` (lam_compile_env.ml:149-152; lam_stats_export.ml:117) | nothing: it fills the table while the imports are being fixed, for modules already in it or named by the source | nothing |
+
+The order of the parts, where it is not the order of the source:
+
+| Construct | OCaml |
+|---|---|
+| a switch with one case and a default; two complete cases | the default or second case, then the first (lam_compile.ml:747, 756) |
+| any larger switch | the default, then the groups of cases (lam_compile.ml:793-796) |
+| `try .. catch .. finally` | the body, `finally`, the handler: optional arguments of `S.try_`, evaluated from right to left (lam_compile.ml:1524-1546) |
+| bindings of a recursive group; arguments of an exit | from the last to the first (lam_compile.ml:969, `fold_right`) |
+
+Everything else goes in source order, the two branches of an `if`, the start and
+the end of a `for` (lam_compile.ml:1399) and the two halves of a mixed variant
+switch included. `tests/js_output_parity/fixtures/compile_order.res` has a program
+per construct whose loop labels show the order.
+
+The modules that only the source names come last (`Options::mentioned`,
+lam_compile_env.ml:151-153). Such an import shadows no global, since only a
+module the program reads does (js_pass_external_shadow.ml:60-75). Check mode
+compares the modules asked for and the imports of both lowerings.
 
 **Cost obligations.** One source visit per argument, one linear spec assembly,
 one reverse summary for X11 and one generic sequencing pass. Count holds and

@@ -1162,11 +1162,14 @@ mod tests {
         let mut imported = import_lambda(&a, root).unwrap();
         crate::bir::shadow::mark_exports(&mut imported, &setup.exports);
         let mut arities = crate::bir::l::arity::Arities::default();
-        crate::bir::shadow::collect_arities(&mut imported, &mut arities, &mut |_, _| None);
+        crate::bir::shadow::collect_arities(&mut imported, &mut arities, &mut |_: &_, _: &str| None);
         let stamp = a.ident_stamp_bound();
         let mut meta = crate::lambda::lam_stats::LamStats::new(setup.exports.clone());
         meta.id_gen.set_current_stamp(stamp);
-        crate::lambda::lam_pass_collect::collect_info(&a, &mut meta, root);
+        crate::lambda::lam_pass_collect::collect_info(
+            &a, &mut meta, root,
+            crate::lambda::lam_pass_collect::Query::Read, &mut |_: &Ident, _: &str| None,
+        );
         let table = meta.ident_tbl.clone();
         let mut resolver = |module: &Ident, field: &str| {
             setup
@@ -1966,7 +1969,10 @@ mod tests {
         let root = a.import(&tree);
         let mut imported = import_lambda(&a, root).unwrap();
         let mut meta = crate::lambda::lam_stats::LamStats::new(vec![]);
-        crate::lambda::lam_pass_collect::collect_info(&a, &mut meta, root);
+        crate::lambda::lam_pass_collect::collect_info(
+            &a, &mut meta, root,
+            crate::lambda::lam_pass_collect::Query::Read, &mut |_: &Ident, _: &str| None,
+        );
         assert!(meta.ident_tbl.get(&m).is_none());
         assert!(meta.ident_tbl.get(&n).is_none());
         assert!(meta.ident_tbl.get(&h).is_none());

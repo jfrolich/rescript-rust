@@ -683,7 +683,7 @@ pub(crate) fn collect_arities(
     let root = imported.root;
     let engine = super::engine::Engine::new(&mut imported.arena);
     arities.collect(&engine, root, &mut |module, field| {
-        external_arity(&globals[module.index()], field)
+        external_arity.read(&globals[module.index()], field)
     });
 }
 
@@ -789,17 +789,12 @@ pub fn check_alias(
     let id_gen = meta.id_gen.clone();
     let mut legacy = arena.clone();
     let flat = crate::lambda::lam_pass_deep_flatten::deep_flatten(&mut legacy, root, &id_gen);
-    crate::lambda::lam_pass_collect::collect_info_with_external_arity(
-        &legacy,
-        &mut meta,
-        flat,
-        external_arity,
-    );
     let cut = crate::lambda::lam_pass_exits::simplify_exits(&mut legacy, flat, &id_gen);
-    crate::lambda::lam_pass_collect::collect_info_with_external_arity(
+    crate::lambda::lam_pass_collect::collect_info(
         &legacy,
         &mut meta,
         cut,
+        crate::lambda::lam_pass_collect::Query::Read,
         external_arity,
     );
     let table = meta.ident_tbl.clone();
@@ -811,8 +806,7 @@ pub fn check_alias(
         external_inline,
     );
 
-    // The Bir side: the rounds before the cut, with a collection for
-    // arities where the legacy pipeline has one.
+    // The Bir side: the rounds before the cut, then a collection for arities.
     mark_exports(&mut imported, &exports);
     let mut arities = super::l::arity::Arities::default();
     let mut stamp = stamp as u32;
@@ -829,8 +823,8 @@ pub fn check_alias(
                 return report(unit, STAGE, Some(reason.0), None);
             }
         }
-        collect_arities(&mut imported, &mut arities, external_arity);
     }
+    collect_arities(&mut imported, &mut arities, external_arity);
     let (stats, facts) = match run_alias(
         &mut imported,
         &exports,
@@ -996,6 +990,8 @@ pub(crate) struct LowerPair {
     pub stats: super::lower::SwitchStats,
     pub before: [crate::js_ir::arena::JsDepsProgram; 2],
     pub after: [crate::js_ir::arena::JsDepsProgram; 2],
+    /// The modules asked for, each once, in order.
+    pub asked: [Vec<crate::js_ir::ModuleId>; 2],
     pub locations: Option<std::sync::Arc<crate::lambda::LamLocTable>>,
 }
 
@@ -1022,6 +1018,8 @@ pub(crate) struct LowerCandidate {
     pub exports: Vec<crate::ident::Ident>,
     pub reservations: Vec<crate::ident::Ident>,
     pub registered_modules: Vec<crate::js_ir::ModuleId>,
+    /// How many of them, from the first, something asked for.
+    pub asked_modules: usize,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1147,6 +1145,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.coerced.exports,
         reservations: lowered.coerced.reservations,
+        asked_modules: lowered.asked_modules,
         registered_modules: lowered.registered_modules,
         stats,
         names,
@@ -1164,7 +1163,9 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
         }
         LowerCheck::Supported(pair) => {
-            let LowerPair { before, after, locations, stats } = *pair;
+            let LowerPair { before, after, asked, locations, stats } = *pair;
+            compare_modules(unit, "modules asked for", &asked[0], &asked[1])?;
+            compare_modules(unit, "imports", &after[0].modules, &after[1].modules)?;
             for (text, pair) in [("lower", before), ("lower+passes", after)] {
                 let print = |p| {
                     crate::js_ir::print_deps_program_with_directives_and_options(
@@ -1192,6 +1193,46 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
             write_report(unit, "lower", None, None, None, false, Some(stats))
         }
     }
+}
+
+/// The texts are printed without a resolver, which leaves the imports out, so
+/// the lists are compared: name, kind, static or dynamic, and order. An
+/// external module has an identifier of its own on each side. Cost: one step
+/// per module.
+fn compare_modules(
+    unit: &str,
+    what: &str,
+    expected: &[crate::js_ir::ModuleId],
+    actual: &[crate::js_ir::ModuleId],
+) -> anyhow::Result<()> {
+    let show = |modules: &[crate::js_ir::ModuleId]| -> Vec<String> {
+        modules
+            .iter()
+            .map(|module| {
+                let how = if module.dynamic_import { "dynamic" } else { "static" };
+                format!("{how} {} {:?}", module.id.name(), module.kind)
+            })
+            .collect()
+    };
+    let (expected, actual) = (show(expected), show(actual));
+    anyhow::ensure!(
+        expected == actual,
+        "{unit}: lower {what} mismatch: expected {expected:?}, got {actual:?}"
+    );
+    Ok(())
+}
+
+/// The first entry of each module, as `Lam_compile_env.cached_tbl` keeps it.
+/// Cost: one search per entry.
+pub(crate) fn first_entries(log: &[crate::js_ir::ModuleId]) -> Vec<crate::js_ir::ModuleId> {
+    let mut seen = std::collections::HashSet::new();
+    log.iter()
+        .filter(|module| {
+            let ml = matches!(module.kind, crate::js_ir::Kind::Ml).then(|| module.id.name());
+            seen.insert((ml, &module.kind))
+        })
+        .cloned()
+        .collect()
 }
 
 fn compare_lower_text(unit: &str, text: &str, expected: &str, actual: &str) -> anyhow::Result<()> {
@@ -1238,14 +1279,34 @@ mod lower_tests {
             let same = [empty.clone(), empty.clone()];
             let different = [empty.clone(), changed.clone()];
             let check = if after_changed {
-                LowerCheck::Supported(Box::new(LowerPair { before: same, after: different, locations: None, stats: Default::default() }))
+                LowerCheck::Supported(Box::new(LowerPair { before: same, after: different, asked: Default::default(), locations: None, stats: Default::default() }))
             } else {
-                LowerCheck::Supported(Box::new(LowerPair { before: different, after: same, locations: None, stats: Default::default() }))
+                LowerCheck::Supported(Box::new(LowerPair { before: different, after: same, asked: Default::default(), locations: None, stats: Default::default() }))
             };
             let text = if after_changed { "lower+passes" } else { "lower" };
             let error = check_lower(check, "Gate.res", false).unwrap_err().to_string();
             assert!(error.contains(&format!("Gate.res: {text} mismatch at line")));
         }
+    }
+    #[test]
+    fn a_difference_in_the_modules_is_an_error() {
+        use crate::js_ir::{Kind, ModuleId};
+        let module = |name: &str, dynamic_import| ModuleId {
+            id: crate::ident::Ident::create_persistent(name), kind: Kind::Ml, dynamic_import,
+        };
+        let both = [module("A", false), module("B", true)];
+        assert!(compare_modules("U", "imports", &both, &both).is_ok());
+        for other in [
+            vec![module("A", false)],
+            vec![module("A", true), module("B", true)],
+            vec![module("B", true), module("A", false)],
+            vec![module("A", false), module("C", true)],
+        ] {
+            assert!(compare_modules("U", "imports", &both, &other).is_err());
+        }
+        let log = [module("A", true), module("B", false), module("A", false), module("A", true)];
+        let first: Vec<_> = first_entries(&log).iter().map(|m| (m.id.name().to_owned(), m.dynamic_import)).collect();
+        assert_eq!(first, [("A".to_owned(), true), ("B".to_owned(), false)]);
     }
     #[test]
     fn shared_binder_is_the_explicit_bridge_fallback() {

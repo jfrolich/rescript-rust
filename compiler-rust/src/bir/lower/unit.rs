@@ -13,7 +13,7 @@ use super::*;
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
 pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
-    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, mentioned } = options;
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, ident_tbl, mentioned } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
@@ -25,6 +25,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
     state.check_div_by_zero = check_div_by_zero;
     state.arena.js_scope.as_mut().expect("lowering scope").names.jsx_preserve = jsx_preserve;
     state.locations = locations;
+    state.ident_tbl = ident_tbl;
     if locations.is_some() {
         state.source_functions = u32::try_from(state.arena.vars.funcs.len()).expect("function header count");
     }
@@ -79,7 +80,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
                     let value = out.value.take();
                     out = state.append_outputs(first, out, value);
                 }
-                state.register(mentioned.into_iter().flatten());
+                state.register_mentioned(mentioned);
                 return Ok(state.complete_unit(Probed::Out(out)));
             }
         }
@@ -94,7 +95,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             accumulated = Some(out);
             node = next;
         } else {
-            state.register(mentioned.into_iter().flatten());
+            state.register_mentioned(mentioned);
             return Ok(state.complete_unit(Probed::Out(out)));
         }
     }
