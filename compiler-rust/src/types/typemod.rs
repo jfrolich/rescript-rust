@@ -1364,7 +1364,7 @@ fn signature_value_kind(prim: crate::types::PrimitiveDescription) -> crate::type
 /// environment after it.
 type TypedStructureItem = (StructureItem, Vec<crate::types::decl::SignatureItem>, Env);
 
-/// The typed `external` item of a structure, exported (typemod.ml:1476-1523).
+/// The typed `external` item of a structure, exported (typemod.ml:1476).
 /// One with a relative path must not be inlined in other modules, so the
 /// module exports it as a value, through
 /// `include (struct external x: t = ... end: {let x: t})`. The include is made
@@ -1384,12 +1384,14 @@ fn export_external<'a>(
         return Ok((item, signature, new_env));
     }
     let loc = item.str_loc;
-    let value = ValueDescription { val_kind: ValueKind::ValReg, ..external.clone() };
-    let value_mty =
-        ModuleType::MtySignature(std::sync::Arc::new(vec![SignatureItem::SigValue(
-            *id,
-            value.clone(),
-        )]));
+    let value = ValueDescription {
+        val_kind: ValueKind::ValReg,
+        ..external.clone()
+    };
+    let value_mty = ModuleType::MtySignature(std::sync::Arc::new(vec![SignatureItem::SigValue(
+        *id,
+        value.clone(),
+    )]));
     // Rename the identifier, as an `include` does.
     let exported_id = tctx.type_ctx.create_ident(id.name());
     let structure_mty = ModuleType::MtySignature(std::sync::Arc::new(signature.clone()));
@@ -1426,7 +1428,15 @@ fn export_external<'a>(
         incl_attributes: Attributes::new(),
         incl_loc: loc,
     });
-    Ok((StructureItem { str_desc: include, str_loc: loc, str_env: EnvRef(0) }, signature, new_env))
+    Ok((
+        StructureItem {
+            str_desc: include,
+            str_loc: loc,
+            str_env: EnvRef(0),
+        },
+        signature,
+        new_env,
+    ))
 }
 
 /// The attributes of a value declaration in the order they are written: the

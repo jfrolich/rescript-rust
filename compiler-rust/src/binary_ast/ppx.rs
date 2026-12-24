@@ -1605,7 +1605,11 @@ pub fn check_resolved_attributes(
     arena: &ParseArena,
     warnings: &mut Vec<PpxWarning>,
 ) -> Option<PpxError> {
-    let mut sweep = UnusedAttributeSweep { warnings, stopped: false, error: None };
+    let mut sweep = UnusedAttributeSweep {
+        warnings,
+        stopped: false,
+        error: None,
+    };
     super::ast_iter::walk_value_description(&mut sweep, arena, vd);
     sweep.error
 }
@@ -4486,8 +4490,9 @@ fn validate_external_module_name(
     Ok(())
 }
 
-/// `External_ffi_types.check_decl`: validate a declaration. The checks mirror the historical per-runtime-shape
-/// checks exactly, including their asymmetries.
+/// `External_ffi_types.check_decl`: validate a declaration. The checks mirror
+/// the historical per-runtime-shape checks exactly, including their
+/// asymmetries.
 fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<()> {
     match &decl.module_ {
         Some(ModuleSource::ModuleItself) => {
@@ -4573,12 +4578,16 @@ fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<P
 
 /// `Ast_external.resolve` for the FFI external `vd`, which the built-in PPX has
 /// mapped when it runs: the declaration the type checker reads. An external it
-/// refuses keeps what is written. One call per external, O(its attributes and type).
+/// refuses keeps what is written. One call per external, O(its attributes and
+/// type).
 fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
     let warnings = match check_external(vd, arena) {
         Ok(warnings) => warnings,
         Err(refused) => {
-            return ValueDescription { pval_prim: Some(refused), ..vd.clone() };
+            return ValueDescription {
+                pval_prim: Some(refused),
+                ..vd.clone()
+            };
         }
     };
     let encoded = encode_external(vd, warnings, arena);
@@ -4810,9 +4819,9 @@ fn inline_const_of_expression(
                     crate::types::typecore::parse_bigint_literal(arena.get_string(*digits));
                 Some(InlineConst::ConstBigint { positive, digits })
             }
-            Constant::Float(digits, None) => {
-                Some(InlineConst::ConstFloat(arena.get_string(*digits).to_string()))
-            }
+            Constant::Float(digits, None) => Some(InlineConst::ConstFloat(
+                arena.get_string(*digits).to_string(),
+            )),
             _ => None,
         },
         ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
@@ -4860,9 +4869,15 @@ fn find_inline_payload_expr<'a>(
     attrs: &'a [Attribute],
     arena: &'a ParseArena,
 ) -> Option<&'a Expression> {
-    let (_, payload) = attrs.iter().find(|(name, _)| arena.get_string(name.txt) == "inline")?;
-    let [StructureItem { pstr_desc: StructureItemDesc::Pstr_eval(eval), .. }] =
-        payload_str_items(payload)?
+    let (_, payload) = attrs
+        .iter()
+        .find(|(name, _)| arena.get_string(name.txt) == "inline")?;
+    let [
+        StructureItem {
+            pstr_desc: StructureItemDesc::Pstr_eval(eval),
+            ..
+        },
+    ] = payload_str_items(payload)?
     else {
         return None;
     };
@@ -4876,7 +4891,12 @@ fn transform_inline_sig_value(
 ) -> Option<ValueDescription> {
     let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?;
     let constant = checked(inline_const_of_expression(expr, arena))?;
-    Some(inline_const_declaration(vd.pval_name, vd.pval_type, vd.pval_loc, constant))
+    Some(inline_const_declaration(
+        vd.pval_name,
+        vd.pval_type,
+        vd.pval_loc,
+        constant,
+    ))
 }
 
 /// The `Pexp_constant (Pconst_string _) | Pexp_template {source_segments =
@@ -4920,7 +4940,10 @@ fn transform_inline_binding(
             let bigint = arena.push_lident_static("bigint");
             arena.push_core_type(CoreType {
                 ptyp_desc: CoreTypeDesc::Ptyp_constr((
-                    Located { txt: bigint, loc: LocIdx::none() },
+                    Located {
+                        txt: bigint,
+                        loc: LocIdx::none(),
+                    },
                     crate::parse_arena::ArenaList::EMPTY,
                 )),
                 ptyp_loc: LocIdx::none(),
