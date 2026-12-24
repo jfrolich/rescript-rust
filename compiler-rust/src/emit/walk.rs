@@ -203,8 +203,9 @@ pub(super) fn member_form(name: &str) -> (&str, bool) {
 }
 
 /// Validate block shapes before either assigning names or building AST nodes.
-/// Keep shape-specific fallbacks here so naming cannot accept a block the
-/// builder rejects (or reject a block the builder can emit).
+/// Keep shape-specific fallbacks here so naming cannot reject a block the
+/// builder can emit. It accepts one the builder rejects: a tag that is no
+/// decimal float (`0b1.5`), for which the file falls back later.
 pub(super) fn block_supported(
     elements: &[Expr],
     tag: &crate::lambda::TagInfo,

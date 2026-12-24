@@ -8358,6 +8358,21 @@ compiler from the source shown; `ext` and `later` are externals.
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
    ```
+4. *A float with zeros in front that OCaml drops wrongly* (`js_number.ml`,
+   `transform`). It drops zeros up to a digit that is not zero or to the last one
+   before a point, does not expect an exponent, a separator or a sign there, and
+   writes the name `e1` for `0e1`, and `-007.5` and `00.5`, which do not parse in
+   strict code. Every printer writes the number that was meant: `0e1`, `-7.5`,
+   `0.5` (`normalize_float_literal_for_js`; the table of spellings is in
+   `a_float_is_ocaml_s_text_where_that_is_a_number`). The printer in use does
+   this too, so the comparison at the flip does not differ here; the one with
+   OCaml does.
+
+   ```rescript
+   let a = 0e1
+   let b = -007.5
+   let c = 0_00.5
+   ```
 
 #### T6d: statements, functions, JSX and the program
 
@@ -8499,7 +8514,7 @@ not proved.
 | JSX sequence container | `write_element` | two outputs of the corpus: `{(a, b)}` in kept JSX | T6e: `oxc_codegen` drops the parentheses, so it needs another form of the node |
 | non-string function directive | `function` | `@directive("use strict")` | T6e: OCaml writes the text as a statement, which raw JavaScript can hold |
 | source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | T6y |
-| float literal | `scalar`, `number` | none: a tag is made a number as a constant is (`0x1.8` is `1.5`), in every printer, and the parser refuses what is no number | T6f asserts it |
+| float literal | `scalar`, `number` | `@as(0b1.5) A(int)`, `let a = 0o1.5`, `0b1e3`: the parser lets a point or an exponent through behind the prefixes `0b` and `0o`, and OCaml writes `b1.5`. Check mode panics on them (`bir/lower/konst.rs`, `untagged.rs`, `variant.rs`: "valid ... float") | T6f, which decides what they are: no other printer is left after the flip |
 | standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
 | assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
 | non-decimal bigint | `number` | none: the parser refuses the literal, in a constant and in a tag | T6f asserts it |
