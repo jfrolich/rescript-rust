@@ -2688,7 +2688,7 @@ impl<'r> JsPrinter<'r> {
         let s = match n {
             Number::Float(f) => normalize_float_literal_for_js(&f.f),
             Number::Int { i, c: Some(c) } => {
-                format!("/* {} */{}", format_char_comment(*c), i)
+                format!("/* {} */{}", crate::string_literal::string_of_int_as_char(*c), i)
             }
             Number::Int { i, c: None } => format!("{}", i),
             Number::BigInt(b) => {
@@ -3226,20 +3226,6 @@ fn single_arrow_function_expr(a: &JsArena, body: &[Stmt]) -> Option<Expr> {
         },
         _ => None,
     }
-}
-
-fn format_char_comment(codepoint: i32) -> String {
-    let escaped = match char::from_u32(codepoint as u32) {
-        Some('\'') => "\\'".to_string(),
-        Some('\\') => "\\\\".to_string(),
-        Some('\n') => "\\n".to_string(),
-        Some('\t') => "\\t".to_string(),
-        Some('\r') => "\\r".to_string(),
-        Some('\u{8}') => "\\b".to_string(),
-        Some(c) => c.to_string(),
-        None => "?".to_string(),
-    };
-    format!("'{escaped}'")
 }
 
 /// The JavaScript text of the float literal `float_str` (js_number.ml,
