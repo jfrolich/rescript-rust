@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
-use crate::ident::{Ident, IdentFlags};
+use crate::ident::Ident;
 use crate::lambda::LamLoc;
 use crate::lambda::LetKind;
 use crate::lambda::arena::{LamArena, Node, View};
@@ -2275,201 +2275,6 @@ fn charge_logical_record_fields(
     Some(())
 }
 
-/// Normalize a RawLambda for structural comparison.
-/// - Alias lets are substituted (variable replaced by its definition)
-/// - Other let-bound variables get sequential normalized names
-/// - Locations are cleared
-///
-/// Returns None if the lambda is too complex (functions, letrec, loops, etc.)
-///
-/// Equivalent to OCaml's `Lambda.make_key`.
-fn make_key<B: RawLambdaBuilder>(b: &B, e: RawLambda) -> Option<RawLambda> {
-    type KeyEnv = Vec<(Ident, RawLambda)>;
-    fn tr_rec<B: RawLambdaBuilder>(
-        b: &B,
-        env: &mut KeyEnv,
-        e: RawLambda,
-        count: &mut i32,
-        next_id: &mut i32,
-    ) -> Option<RawLambda> {
-        *count += 1;
-        if *count > MAX_RAW {
-            return None; // Too big
-        }
-        match b.node(e) {
-            Node::Var(id) => {
-                let id = b.get().ident(id);
-                match env.iter().rev().find(|(key, _)| key.same(&id)) {
-                    Some((_, replacement)) => Some(*replacement),
-                    None => Some(e),
-                }
-            }
-            Node::Const(_) | Node::GlobalModule(_) => Some(e),
-            Node::Apply { func, args, info } => {
-                let func = tr_rec(b, env, func, count, next_id)?;
-                let args = tr_recs(b, env, &b.list(args), count, next_id)?;
-                let payload = b.get().apply_payload(info).clone();
-                Some(b.apply(
-                    func,
-                    &args,
-                    crate::lambda::ApInfo {
-                        loc: LamLoc::NONE,
-                        ..payload.info
-                    },
-                ))
-            }
-            Node::Let {
-                kind,
-                id,
-                value,
-                body,
-            } => {
-                let x = b.get().ident(id);
-                if kind == LetKind::Alias {
-                    // Ignore aliases -> substitute
-                    let ex = tr_rec(b, env, value, count, next_id)?;
-                    env.push((x, ex));
-                    let result = tr_rec(b, env, body, count, next_id);
-                    env.pop();
-                    return result;
-                }
-                if matches!(kind, LetKind::Strict | LetKind::StrictOpt)
-                    && matches!(b.as_var(body), Some(v) if v.same(&x))
-                {
-                    // Llet (Strict|StrictOpt, x, ex, Lvar v) when v same x -> tr_rec ex
-                    return tr_rec(b, env, value, count, next_id);
-                }
-                // Because of side effects, keep other lets with normalized names
-                let ex_norm = tr_rec(b, env, value, count, next_id)?;
-                let y = Ident::new(x.name(), *next_id, IdentFlags::NONE);
-                *next_id += 1;
-                let y_var = b.var(y);
-                env.push((x, y_var));
-                let body_norm = tr_rec(b, env, body, count, next_id);
-                env.pop();
-                Some(b.let_(kind, y, ex_norm, body_norm?))
-            }
-            Node::Prim { args, info } => {
-                let primitive = b.get().prim_payload(info).primitive.clone();
-                let args = b.list(args);
-                charge_logical_record_fields(count, &primitive, args.len())?;
-                let args = tr_recs(b, env, &args, count, next_id)?;
-                Some(b.prim(primitive, &args, LamLoc::NONE))
-            }
-            Node::Switch { scrut, .. } => {
-                let (_, sw) = b.switch_parts(e).expect("switch node");
-                let scrut_norm = tr_rec(b, env, scrut, count, next_id)?;
-                let mut consts = Vec::with_capacity(sw.sw_consts.len());
-                for (tag, act) in sw.sw_consts {
-                    consts.push((tag, tr_rec(b, env, act, count, next_id)?));
-                }
-                let mut blocks = Vec::with_capacity(sw.sw_blocks.len());
-                for (tag, act) in sw.sw_blocks {
-                    blocks.push((tag, tr_rec(b, env, act, count, next_id)?));
-                }
-                let fail = match sw.sw_failaction {
-                    None => None,
-                    Some(fail) => Some(tr_rec(b, env, fail, count, next_id)?),
-                };
-                Some(b.switch(
-                    scrut_norm,
-                    RawLambdaSwitch {
-                        sw_consts_full: sw.sw_consts_full,
-                        sw_consts: consts,
-                        sw_blocks_full: sw.sw_blocks_full,
-                        sw_blocks: blocks,
-                        sw_failaction: fail,
-                        sw_dispatch: sw.sw_dispatch,
-                    },
-                ))
-            }
-            Node::StringSwitch { .. } => {
-                let (scrut, cases, default) = b.string_switch_parts(e).expect("string switch");
-                let scrut_norm = tr_rec(b, env, scrut, count, next_id)?;
-                let mut norm_cases = Vec::with_capacity(cases.len());
-                for (s, act) in cases {
-                    norm_cases.push((s, tr_rec(b, env, act, count, next_id)?));
-                }
-                let default = match default {
-                    None => None,
-                    Some(default) => Some(tr_rec(b, env, default, count, next_id)?),
-                };
-                Some(b.string_switch(scrut_norm, &norm_cases, default))
-            }
-            Node::StaticRaise { label, args } => {
-                let args = tr_recs(b, env, &b.list(args), count, next_id)?;
-                Some(b.static_raise(label, &args))
-            }
-            Node::StaticCatch {
-                body,
-                handler,
-                info,
-            } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let handler = tr_rec(b, env, handler, count, next_id)?;
-                Some(b.push(Node::StaticCatch {
-                    body,
-                    handler,
-                    info,
-                }))
-            }
-            Node::TryWith { body, id, handler } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let handler = tr_rec(b, env, handler, count, next_id)?;
-                Some(b.push(Node::TryWith { body, id, handler }))
-            }
-            Node::TryFinally { body, finally } => {
-                let body = tr_rec(b, env, body, count, next_id)?;
-                let finally = tr_rec(b, env, finally, count, next_id)?;
-                Some(b.try_finally(body, finally))
-            }
-            Node::If { cond, then_, else_ } => {
-                let cond = tr_rec(b, env, cond, count, next_id)?;
-                let then_ = tr_rec(b, env, then_, count, next_id)?;
-                let else_ = tr_rec(b, env, else_, count, next_id)?;
-                Some(b.if_raw(cond, then_, else_))
-            }
-            Node::Sequence(e1, e2) => {
-                let e1 = tr_rec(b, env, e1, count, next_id)?;
-                let e2 = tr_rec(b, env, e2, count, next_id)?;
-                Some(b.seq(e1, e2))
-            }
-            Node::Assign { id, value } => {
-                let value = tr_rec(b, env, value, count, next_id)?;
-                Some(b.push(Node::Assign { id, value }))
-            }
-            // OCaml `Lambda.make_key` after #8348:
-            // `Lbreak -> Lbreak | Lcontinue -> Lcontinue`.
-            Node::Break | Node::Continue => Some(e),
-            // Functions, letrec, loops are not simple
-            Node::LetRec { .. }
-            | Node::Function { .. }
-            | Node::For { .. }
-            | Node::ForOf { .. }
-            | Node::ForAwaitOf { .. }
-            | Node::While(..) => None,
-        }
-    }
-
-    fn tr_recs<B: RawLambdaBuilder>(
-        b: &B,
-        env: &mut KeyEnv,
-        es: &[RawLambda],
-        count: &mut i32,
-        next_id: &mut i32,
-    ) -> Option<Vec<RawLambda>> {
-        es.iter()
-            .map(|e| tr_rec(b, env, *e, count, next_id))
-            .collect()
-    }
-
-    // OCaml's `Lambda.make_key` extends a tiny identifier environment with
-    // `Ident.add` while capped by `max_raw = 32`
-    // (`compiler/ml/lambda.ml:432-466`). Use a stack of bindings here instead
-    // of cloning a hash table for every normalized `let`.
-    tr_rec(b, &mut Vec::new(), e, &mut 0, &mut 0)
-}
-
 /// Writes `e`'s `Lambda.make_key` to `out`; `None` when the term has no key.
 /// One pass over at most `MAX_RAW` nodes.
 fn write_key<B: RawLambdaBuilder>(b: &B, e: RawLambda, out: &mut KeyOut<'_>) -> Option<()> {
@@ -3186,16 +2991,31 @@ fn apply_catch_delayed<B: RawLambdaBuilder>(
 }
 
 // ============================================================================
-// raw_static_raise — The raw action's static-raise shape
+// as_exit_call: a jump to a static exit, with its arguments
 // ============================================================================
 
-/// `raw_action r` (`compiler/ml/matching.ml:479-482`) when it is a static
-/// raise: `make_key r`, or `r` itself when `make_key` fails.
-fn raw_static_raise<B: RawLambdaBuilder>(b: &B, l: RawLambda) -> Option<(i32, Vec<RawLambda>)> {
-    let raw = make_key(b, l).unwrap_or(l);
-    match b.node(raw) {
-        Node::StaticRaise { label, args } => Some((label, b.list(args))),
-        _ => None,
+/// The static raise `lam` is under its alias bindings, or `None`. The
+/// bindings are dropped with `lam`, so they are substituted into the
+/// arguments, which keep their locations (matching.ml:2553 `as_exit_call`;
+/// a `make_key` has none). Cost: one step per binding, plus the size of the
+/// bound values and the arguments when there is a binding.
+fn as_exit_call<B: RawLambdaBuilder>(b: &B, mut lam: RawLambda) -> Option<(i32, Vec<RawLambda>)> {
+    let mut env = crate::fast_hash::AHashMap::default();
+    loop {
+        match b.node(lam) {
+            Node::StaticRaise { label, args } => {
+                let args = b.list(args);
+                let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
+                return Some((label, args));
+            }
+            Node::Let { kind: LetKind::Alias, id, value, body } => {
+                let id = b.get().ident(id);
+                let value = b.subst_terms(&env, value);
+                env.insert(id, value);
+                lam = body;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -8244,7 +8064,7 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                 match compile_fun(ctx_i, pm) {
                     Ok((handler_i, total_i)) => {
                         add_raised_exits(&*b.get(), raised, handler_i);
-                        match raw_static_raise(b, r) {
+                        match as_exit_call(b, r) {
                             Some((j, args)) if j == *i => {
                                 let body = vars
                                     .iter()
@@ -8263,9 +8083,8 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                                 )
                             }
                             Some((_, args)) => {
-                                // OCaml `compiler/ml/matching.ml:2375-2388`
-                                // skips a handler when `raw_action r` is a
-                                // different static raise.
+                                // matching.ml:2597: `r` jumps elsewhere, so
+                                // the handler is skipped.
                                 drop(args);
                                 do_rec(cx, compile_fun, raised, (r, total_r), ctx, rem)
                             }

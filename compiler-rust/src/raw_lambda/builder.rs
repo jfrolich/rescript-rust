@@ -230,6 +230,14 @@ pub trait RawLambdaBuilder {
         subst: &crate::fast_hash::AHashMap<Ident, Ident>,
         lam: RawLambda,
     ) -> RawLambda;
+    /// `lam` with each variable of `subst` replaced by its term
+    /// (`subst_lambda`, lambda_traverse.ml:259). O(1) when `subst` is empty,
+    /// else O(size of `lam`).
+    fn subst_terms(
+        &self,
+        subst: &crate::fast_hash::AHashMap<Ident, RawLambda>,
+        lam: RawLambda,
+    ) -> RawLambda;
     /// Add a default to a complete integer range switch on the same variable.
     /// Return `None` unless the existing switch covers exactly `lo..=hi`.
     fn switch_with_range_default(
@@ -435,6 +443,26 @@ impl RawLambdaBuilder for RawArena {
     #[inline]
     fn assign(&self, id: Ident, value: RawLambda) -> RawLambda {
         RawArena::assign(self, id, value)
+    }
+    fn subst_terms(
+        &self,
+        subst: &crate::fast_hash::AHashMap<Ident, RawLambda>,
+        lam: RawLambda,
+    ) -> RawLambda {
+        if subst.is_empty() {
+            return lam;
+        }
+        fn go(
+            a: &mut LamArena,
+            subst: &crate::fast_hash::AHashMap<Ident, RawLambda>,
+            lam: RawLambda,
+        ) -> RawLambda {
+            if let Some(id) = a.as_var(lam) {
+                return subst.get(&id).copied().unwrap_or(lam);
+            }
+            a.shallow_map_plain(lam, &mut |a, child| go(a, subst, child))
+        }
+        self.with_mut(|a| go(a, subst, lam))
     }
     fn subst_idents(
         &self,
