@@ -177,18 +177,56 @@ fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
     }
 }
 
-/// `Lam_dce.remove` (lam_dce.ml:41-90): drops the toplevel functions, aliases
-/// and other pure bindings that neither the exports `last` nor a group that
-/// has an effect reaches. An unused binding is gone by now; what is left are
-/// recursive groups, and what only they or a pure sequence head name.
+/// `Lam_dce.remove` (lam_dce.ml:41-90), called where OCaml calls it: on the
+/// groups of the coerced program (lam_coercion.ml:167), after the last Lambda
+/// pass and before the flat `make` aliases and the lowering. Drops the toplevel
+/// functions, aliases and other pure bindings that nothing reaches, see
+/// [`unreached`]; a statement stays, a pure one too (lam_dce.ml:82).
 ///
-/// Cost: one step per group. Only when a binding could go, one step per node
-/// of the values reached, until each such binding is.
+/// Cost: that of [`unreached`], and one step per binding when it finds one.
 fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
-    // The bindings that stay only if something names them, by their value.
+    let unnamed = unreached(a, groups, last, &mut 0);
+    if unnamed.is_empty() {
+        return;
+    }
+    groups.retain_mut(|group| match *group {
+        Group::Single(_, id, _) => !unnamed.contains_key(&a.ident(id)),
+        Group::Nop(_) => true,
+        Group::Recursive(ids, values) => {
+            let values = a.list(values);
+            let bindings = a.ident_run(ids, values.len()).iter().copied().zip(values.iter().copied());
+            let kept: Vec<_> = bindings.filter(|(id, _)| !unnamed.contains_key(id)).collect();
+            if kept.len() != values.len() && !kept.is_empty() {
+                let (ids, values) = a.bindings(&kept);
+                *group = Group::Recursive(ids, values);
+            }
+            !kept.is_empty()
+        }
+    });
+}
+
+/// `Lam_dce.transitive_closure` (lam_dce.ml:25-39) from the roots of `remove`:
+/// the bindings it does not visit, each with its value. The roots are the
+/// arguments of the export block `last`, the values of `Strict` and `Variable`
+/// bindings and of recursive ones that are no function, and the statements with
+/// an effect. A simplified program has unreached bindings only in recursive
+/// groups, and where only they, an alias or a pure statement name them.
+///
+/// Cost: one step per group, one insertion in a hash map per function, alias
+/// or `StrictOpt` binding, and one removal per export. A module that exports
+/// all of these is done then, no value read. Another one reads the values
+/// reached, one step per node (`steps`) and one lookup per variable, until each
+/// binding was named: a module without an unreached binding stops at the first
+/// use of the last one, one with an unreached binding reads all.
+fn unreached(
+    a: &LamArena,
+    groups: &[Group],
+    last: Lam,
+    steps: &mut usize,
+) -> AHashMap<Ident, Lam> {
     let mut unnamed: AHashMap<Ident, Lam> = AHashMap::new();
     let mut work = Vec::new();
-    for group in groups.iter() {
+    for group in groups {
         match *group {
             Group::Single(LetKind::Alias | LetKind::StrictOpt, id, value) => {
                 unnamed.insert(a.ident(id), value);
@@ -211,33 +249,20 @@ fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
             }
         }
     }
-    work.push(last);
+    // The exports before any value: most bindings are exported.
+    a.iter_children(last, |export| match a.node(export) {
+        Node::Var(id) => work.extend(unnamed.remove(&a.ident(id))),
+        _ => work.push(export),
+    });
     while !unnamed.is_empty() {
         let Some(lam) = work.pop() else { break };
-        if let Node::Var(id) | Node::Assign { id, .. } = a.node(lam)
-            && let Some(value) = unnamed.remove(&a.ident(id))
-        {
-            work.push(value);
+        *steps += 1;
+        if let Node::Var(id) | Node::Assign { id, .. } = a.node(lam) {
+            work.extend(unnamed.remove(&a.ident(id)));
         }
         a.iter_children(lam, |child| work.push(child));
     }
-    if unnamed.is_empty() {
-        return;
-    }
-    groups.retain_mut(|group| match *group {
-        Group::Single(_, id, _) => !unnamed.contains_key(&a.ident(id)),
-        Group::Nop(_) => true,
-        Group::Recursive(ids, values) => {
-            let values = a.list(values);
-            let bindings = a.ident_run(ids, values.len()).iter().copied().zip(values.iter().copied());
-            let kept: Vec<_> = bindings.filter(|(id, _)| !unnamed.contains_key(id)).collect();
-            if kept.len() != values.len() && !kept.is_empty() {
-                let (ids, values) = a.bindings(&kept);
-                *group = Group::Recursive(ids, values);
-            }
-            !kept.is_empty()
-        }
-    });
+    unnamed
 }
 
 /// A toplevel group (`Lam_group.t`).
@@ -836,9 +861,6 @@ mod regression_tests {
         let of_t = a.var(t);
         let (vf, va, vg) = (a.var(f), a.var(alias), a.var(g));
         let body = a.seq_raw(vf, va);
-        let function = |a: &mut LamArena, body| {
-            a.function_(0, &[], body, crate::lambda::FunctionAttribute::default(), LamLoc::NONE)
-        };
         let (ff, fg) = (function(&mut a, body), function(&mut a, vg));
         let ids = [t, alias].map(|id| a.let_(LetKind::Strict, id, one, one));
         let [t_id, alias_id] = ids.map(|lam| match a.node(lam) {
@@ -858,7 +880,13 @@ mod regression_tests {
             "g" => vg,
             _ => one,
         };
+        let last = a.prim_raw(Primitive::Pmakearray, &[last], LamLoc::NONE);
         remove_unreachable(&mut a, &mut groups, last);
+        names(&a, &groups)
+    }
+
+    /// The variables `groups` bind, in order.
+    fn names(a: &LamArena, groups: &[Group]) -> Vec<String> {
         groups
             .iter()
             .flat_map(|group| match *group {
@@ -871,6 +899,69 @@ mod regression_tests {
                 Group::Nop(_) => vec![],
             })
             .collect()
+    }
+
+    fn function(a: &mut LamArena, body: Lam) -> Lam {
+        a.function_(0, &[], body, crate::lambda::FunctionAttribute::default(), LamLoc::NONE)
+    }
+
+    fn single(a: &mut LamArena, kind: LetKind, id: Ident, value: Lam) -> Group {
+        let binding = a.let_(kind, id, value, value);
+        let Node::Let { id, .. } = a.node(binding) else { unreachable!() };
+        Group::Single(kind, id, value)
+    }
+
+    /// Nothing is exported and one statement assigns `s = () => b`: `s` stays
+    /// for the assignment, `b` for the function assigned, `h` for its alias
+    /// `b`, `e` for its effect and `j` for `e`. Only `dead` goes.
+    #[test]
+    fn what_an_assignment_an_alias_or_an_effect_names_stays() {
+        let mut a = LamArena::new();
+        let [s, h, b, j, e, dead] = [("s", 1), ("h", 2), ("b", 3), ("j", 4), ("e", 5), ("dead", 6)]
+            .map(|(name, stamp)| id(name, stamp));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let (vh, vb, vj) = (a.var(h), a.var(b), a.var(j));
+        let effect = a.prim_raw(Primitive::Praise, &[vj], LamLoc::NONE);
+        let mut groups = Vec::new();
+        for (kind, id, value) in [
+            (LetKind::StrictOpt, s, one),
+            (LetKind::StrictOpt, h, function(&mut a, one)),
+            (LetKind::Alias, b, vh),
+            (LetKind::StrictOpt, j, function(&mut a, one)),
+            (LetKind::Strict, e, effect),
+            (LetKind::StrictOpt, dead, function(&mut a, vh)),
+        ] {
+            groups.push(single(&mut a, kind, id, value));
+        }
+        let assigned = function(&mut a, vb);
+        groups.push(Group::Nop(a.assign(s, assigned)));
+        let last = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
+        remove_unreachable(&mut a, &mut groups, last);
+        assert_eq!(names(&a, &groups), ["s", "h", "b", "j", "e"]);
+    }
+
+    /// `n` functions, each with a body of two nodes: exported, none is read; one
+    /// that calls the next, each is read once, up to the last name.
+    #[test]
+    fn a_module_that_exports_its_functions_reads_no_value() {
+        for n in [1_000, 10_000] {
+            for chained in [false, true] {
+                let mut a = LamArena::new();
+                let ids: Vec<_> = (0..n).map(|i| id("f", i + 1)).collect();
+                let vars: Vec<_> = ids.iter().map(|id| a.var(*id)).collect();
+                let mut groups = Vec::new();
+                for i in 0..n as usize {
+                    let next = vars[(i + 1) % n as usize];
+                    let value = function(&mut a, next);
+                    groups.push(single(&mut a, LetKind::StrictOpt, ids[i], value));
+                }
+                let exports = if chained { &vars[..1] } else { &vars[..] };
+                let last = a.prim_raw(Primitive::Pmakearray, exports, LamLoc::NONE);
+                let mut steps = 0;
+                assert!(unreached(&a, &groups, last, &mut steps).is_empty());
+                assert_eq!(steps, if chained { 2 * (n as usize - 1) } else { 0 });
+            }
+        }
     }
 
     /// An awaited unit is found, also in a copy of the arena, and an arena
