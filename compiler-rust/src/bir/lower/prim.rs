@@ -694,24 +694,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         // C: primitive_uses_default_compilation / with_source_loc. Preserve
         // a child's existing location when a normalizer returns that child.
-        let located = match primitive {
-            Primitive::Pdebugger => false,
-            Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
-                !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
-            _ => true,
-        };
+        let of_module = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
+        let located = !of_module && !matches!(primitive, Primitive::Pdebugger);
         if located && !self.js.located(&self.arena, B::of(&value))
             && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
-        Ok(self.primitive_result(
-            cx,
-            self.statements.since(Span {
-                start: statements.start,
-                len: 0,
-            }),
-            value,
-        ))
+        let run = self.statements.since(Span { start: statements.start, len: 0 });
+        if of_module && !self.statements.has_statements(run) {
+            // compiler/core/lam_compile.ml:424-430 compile_external_field; the
+            // member of a local module keeps its value (1840-1842).
+            self.statements.remove_empty(run);
+            return Ok(self.probe_bare(cx, value));
+        }
+        Ok(self.primitive_result(cx, run, value))
     }
 
     /// C: declare_compiled, assign_compiled, return_compiled: conv after sequencing.

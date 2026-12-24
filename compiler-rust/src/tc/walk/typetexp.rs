@@ -10,9 +10,13 @@
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
 use super::super::expand::PLAIN_PARAMS;
+use super::super::foreign::{self, ForeignTypes, Named};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
-use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes};
+use super::super::names::{PathError, PathErrorKind};
+use super::super::scope::{
+    BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
+};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
 use super::super::{Declined, Stop};
@@ -238,6 +242,22 @@ pub struct Frame {
     pub next: u32,
     /// Where the results of its children start in [`AnnotState::values`].
     pub base: u32,
+    /// The type index of a constructor, as `find_type` found it; [`NONE`]
+    /// for any other node.
+    pub type_index: u32,
+}
+
+/// Why a path names no type: 8 bytes. The one fact kept of an error
+/// (CHECKER_REWRITE 10.2, decision 1): the reporter (R8c) prints the prefix
+/// of the path up to `error.component` at `loc`, and which component that is
+/// is known only here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Unbound {
+    pub error: PathError,
+    /// `lid.loc`, whatever the component (`narrow_unbound_lid_error`,
+    /// compiler/ml/typetexp.ml:65-85).
+    pub loc: u32,
 }
 
 /// What the translation of annotations keeps for a worker; the pools are
@@ -270,6 +290,15 @@ pub struct AnnotState {
     pub params_of: Vec<u32>,
     /// The generic parameter nodes `params_of` names.
     pub params: Vec<Ty>,
+    /// The types of other units the unit names. (R5a-2b)
+    pub foreign: ForeignTypes,
+    /// The components of the path being looked up, and the modules it goes
+    /// through: scratch of [`Annot::find_type`]. (R5a-2b)
+    pub path: Vec<Name>,
+    pub modules: Vec<Found>,
+    /// Written with the `Stop::Error` of a path that names nothing; `None`
+    /// for any other error. (R5a-2b)
+    pub unbound: Option<Unbound>,
 }
 
 impl AnnotState {
@@ -277,7 +306,8 @@ impl AnnotState {
     /// declared parameters of its types (no predefined type has a row: all
     /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
     /// `option` and `underscore` are the worker's. The pattern names every
-    /// field. O(1) a pool plus [`TypeVars::reset`]. (R5a-3)
+    /// field. O(1) a pool plus [`TypeVars::reset`] and
+    /// [`ForeignTypes::reset`]. (R5a-3)
     pub fn reset(&mut self) {
         let AnnotState {
             vars,
@@ -289,6 +319,10 @@ impl AnnotState {
             underscore: _,
             params_of,
             params,
+            foreign,
+            path,
+            modules,
+            unbound,
         } = self;
         vars.reset(0);
         strs.reset();
@@ -297,16 +331,22 @@ impl AnnotState {
         values.clear();
         params_of.clear();
         params.clear();
+        foreign.reset();
+        path.clear();
+        modules.clear();
+        *unbound = None;
     }
 }
 
-/// The translation of annotations, borrowed for an item: 40 bytes of
+/// The translation of annotations, borrowed for an item: 48 bytes of
 /// references, passed by `&mut self`.
 pub struct Annot<'a> {
     pub c: &'a mut Checker,
     pub scopes: &'a mut Scopes,
     pub arena: &'a ParseArena,
     pub st: &'a mut AnnotState,
+    /// Where a unit this worker has not read comes from. (R5a-2b)
+    pub units: &'a mut dyn UnitSource,
 }
 
 impl Annot<'_> {
@@ -378,10 +418,10 @@ impl Annot<'_> {
     ///
     /// Everything else stops with the `Declined` variant of
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
-    /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path of
-    /// more than one component (`TypePath`), an object, a polymorphic
-    /// variant, a package, an extension, and a node or a parameter with
-    /// an attribute (`TypeAttribute`).
+    /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path
+    /// [`Annot::find_type`] cannot follow or whose type it cannot enter, an
+    /// object, a polymorphic variant, a package, an extension, and a node or
+    /// a parameter with an attribute (`TypeAttribute`).
     ///
     /// On `Err` the two stacks are emptied, the graph's level is put back
     /// to what it was at entry (a binder raised it) and the universal
@@ -420,35 +460,152 @@ impl Annot<'_> {
         result
     }
 
-    /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107)
-    /// for a name of one component: `Scopes::find` in the type
-    /// namespace, then `Scopes::use_found` at `loc` (the open's usage,
-    /// the deprecation and shadowing warnings as rows of
-    /// `Scopes::warnings`), then `Scopes::mark_type` of the binder
-    /// (`Env.lookup_type` marks the type used; inside a recursive group the
-    /// use waits for the declaration it stands in). Answers the
-    /// `Resolved` and the type index (the binder's payload). No binding
-    /// is `Stop::Error` (`Unbound_type_constructor`); a resolution that
-    /// is not a type binder of this unit is `Declined::TypePath`
-    /// (R5a-2). O(1) plus the open layers: 3 steps, one in each of the
-    /// three calls. (R5a-1)
-    pub fn find_type(&mut self, name: Name, loc: u32) -> Result<(u32, u32), Stop> {
-        let key = Key::new(name, Namespace::Type);
-        let Some(found) = self.scopes.find(key) else {
-            return Err(Stop::Error);
+    /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107):
+    /// what the path names in the type namespace, its uses, and its type
+    /// index: `(Resolved, type index)`.
+    ///
+    /// - *Find.* A name of one component is `Scopes::find`. A longer path is
+    ///   `Scopes::type_path`: the first component a binder, a member of an
+    ///   open or a unit, each later one a search in the table of the module
+    ///   before it, aliases followed.
+    /// - *Use.* `Scopes::use_modules` of the modules on the way, then
+    ///   `Scopes::use_found` of the type, all at `loc` (the usage of an open,
+    ///   the deprecation of a module, then of the type, and the shadowing
+    ///   warnings, as rows of `Scopes::warnings`; the read of an imported
+    ///   type), then `Scopes::mark_type` of a type of this unit
+    ///   (`Env.lookup_type` marks it used; inside a recursive group the use
+    ///   waits for the declaration it stands in).
+    /// - *Type index.* The payload of the binder, or
+    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   spelling of its module when the path goes through an alias. A type
+    ///   of this unit read through an alias declines
+    ///   (`Declined::AliasedLocalType`).
+    ///
+    /// A path that names nothing is `Stop::Error`, with its kind, the failing
+    /// component and `loc` in [`AnnotState::unbound`]
+    /// (`narrow_unbound_lid_error`, 65-85). What the lookup or the type
+    /// needs that is not built declines (`foreign::declined`).
+    ///
+    /// Cost: 3 steps for one component, one in each of the three calls, plus
+    /// the open layers. For n components n steps for the walk, n - 1 for the
+    /// uses of the modules, one search each in a table of m members (log m),
+    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
+    /// step when this unit has it. (R5a-1, R5a-2b)
+    pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
+        let last = Key::new(self.component(lid)?, Namespace::Type);
+        let found = if let Longident::Lident(_) = lid {
+            self.st.modules.clear();
+            match self.scopes.find(last) {
+                Some(found) => found,
+                None => {
+                    return Err(self.unbound(
+                        PathError {
+                            kind: PathErrorKind::Unbound,
+                            component: 0,
+                        },
+                        loc,
+                    ));
+                }
+            }
+        } else {
+            self.find_path(lid, loc)?
         };
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
-        self.scopes.use_found(found, key, loc);
+        self.scopes.use_found(found, last, loc);
         match found.item.kind() {
             ResolvedKind::Binder(binder)
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
                 self.scopes.mark_type(binder);
+                if found.layer != NONE || !self.st.modules.is_empty() {
+                    let AnnotState {
+                        foreign, modules, ..
+                    } = &mut *self.st;
+                    let spelling =
+                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                    if spelling != NONE {
+                        return Err(Stop::Declined(Declined::AliasedLocalType));
+                    }
+                }
                 Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
             }
-            _ => Err(Stop::Declined(Declined::TypePath)),
+            ResolvedKind::Import(row) => {
+                let AnnotState {
+                    foreign, modules, ..
+                } = &mut *self.st;
+                let spelling =
+                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let named = Named {
+                    target: self.scopes.imported_type(row),
+                    spelling,
+                };
+                let type_index = foreign
+                    .enter(self.c, self.scopes, self.units, named)
+                    .map_err(Stop::Declined)?;
+                Ok((found.item.0, type_index))
+            }
+            _ => Err(NOT_A_FRAME),
         }
+    }
+
+    /// The [`Name`] of the last component of a path; a functor application
+    /// declines (`Declined::FunctorApplication`). O(1): one
+    /// [`StrNames::name`].
+    fn component(&mut self, lid: &Longident) -> Result<Name, Stop> {
+        match lid {
+            Longident::Lident(text) | Longident::Ldot(_, text) => {
+                Ok(self.st.strs.name(self.arena, &mut self.scopes.names, *text))
+            }
+            Longident::Lapply(..) => Err(Stop::Declined(Declined::FunctorApplication)),
+        }
+    }
+
+    /// The type a path of two or more components names, its modules used at
+    /// `loc`; the answer has no layer (the open the path starts in is used
+    /// with its first module). 1 step a component to spell the path into
+    /// [`AnnotState::path`], then `Scopes::type_path` and
+    /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
+    fn find_path(&mut self, lid: &Longident, loc: u32) -> Result<Found, Stop> {
+        self.st.path.clear();
+        let mut rest = lid;
+        loop {
+            let name = self.component(rest)?;
+            self.st.path.push(name);
+            match rest {
+                Longident::Ldot(prefix, _) => rest = prefix,
+                _ => break,
+            }
+        }
+        self.st.path.reverse();
+        let AnnotState { path, modules, .. } = &mut *self.st;
+        match self.scopes.type_path(path, modules, self.units) {
+            Ok(found) => {
+                self.scopes
+                    .use_modules(modules, &path[..path.len() - 1], loc);
+                Ok(Found {
+                    layer: NONE,
+                    ..found
+                })
+            }
+            Err(error) => Err(match error.kind {
+                PathErrorKind::Abstract
+                | PathErrorKind::Application
+                | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
+                PathErrorKind::Unbound
+                | PathErrorKind::UnboundModule
+                | PathErrorKind::Functor
+                | PathErrorKind::MissingAlias
+                | PathErrorKind::RecursiveModule => self.unbound(error, loc),
+            }),
+        }
+    }
+
+    /// `Stop::Error` for a path that names nothing, its [`Unbound`] row
+    /// written. O(1).
+    fn unbound(&mut self, error: PathError, loc: u32) -> Stop {
+        self.st.unbound = Some(Unbound { error, loc });
+        Stop::Error
     }
 
     /// The parameters of a constructor against its arguments, for a type
@@ -774,11 +931,12 @@ impl Annot<'_> {
 
     /// Push the frame of a tuple, a constructor or an arrow whose children
     /// start at the top of [`AnnotState::values`]. Amortized O(1).
-    fn push_frame(&mut self, node: CoreTypeIdx) {
+    fn push_frame(&mut self, node: CoreTypeIdx, type_index: u32) {
         self.st.frames.push(Frame {
             node: node.0,
             next: 0,
             base: self.st.values.len() as u32,
+            type_index,
         });
     }
 
@@ -837,11 +995,8 @@ impl Annot<'_> {
             }
             // typetexp.ml:358-371: the type found first, then the count.
             CoreTypeDesc::Ptyp_constr((lid, list)) => {
-                let Longident::Lident(text) = arena.get_longident(lid.txt) else {
-                    return Err(Stop::Declined(Declined::TypePath));
-                };
-                let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
-                let (resolved, type_index) = self.find_type(name, lid.loc.0)?;
+                let path = arena.get_longident(lid.txt);
+                let (resolved, type_index) = self.find_type(path, lid.loc.0)?;
                 let info = self.c.types.info(type_index);
                 let arity = u32::from(info.arity);
                 let args = arena.type_list(*list);
@@ -852,12 +1007,12 @@ impl Annot<'_> {
                     return Err(Stop::Error);
                 }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
-                self.push_frame(node);
+                self.push_frame(node, type_index);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_tuple(_) | CoreTypeDesc::Ptyp_arrow(_) => {
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
@@ -887,7 +1042,7 @@ impl Annot<'_> {
                     }
                 };
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 self.st.values.push(var);
                 if new {
                     self.st.values.push(Ty(name.0));
@@ -921,7 +1076,7 @@ impl Annot<'_> {
                     vars.univar_heads[at] = row as u32;
                 }
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
@@ -930,15 +1085,6 @@ impl Annot<'_> {
         self.set_row(node, CoreTypeRow { ty: leaf, resolved: NONE });
         self.st.values.push(leaf);
         Ok(())
-    }
-
-    /// The type index of a constructor's frame: the payload of the binder
-    /// its row's `Resolved` names. O(1): two loads.
-    fn type_index(&self, node: u32) -> Result<u32, Stop> {
-        match Resolved(self.st.rows[node as usize].resolved).kind() {
-            ResolvedKind::Binder(binder) => Ok(self.scopes.binders.payload[binder.0 as usize]),
-            _ => Err(NOT_A_FRAME),
-        }
     }
 
     /// The child of `frame` to enter next, or `None` when it has none
@@ -961,7 +1107,7 @@ impl Annot<'_> {
                 // One `_`: as many times as the type has parameters (the
                 // arity was checked when the node was entered).
                 [any] if matches!(arena.get_core_type(*any).ptyp_desc, CoreTypeDesc::Ptyp_any) => {
-                    let arity = usize::from(self.c.types.info(self.type_index(frame.node)?).arity);
+                    let arity = usize::from(self.c.types.info(frame.type_index).arity);
                     (next < arity).then_some(*any)
                 }
                 args => args.get(next).copied(),
@@ -1029,7 +1175,7 @@ impl Annot<'_> {
             // is made and then `Annot::unify_params` runs (typetexp.ml:
             // 373-389).
             CoreTypeDesc::Ptyp_constr(_) => {
-                let type_index = self.type_index(frame.node)?;
+                let type_index = frame.type_index;
                 let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
                 if plain {
                     for at in base..self.st.values.len() {
@@ -1320,7 +1466,9 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<CoreTypeRow>(), 8);
         assert_eq!(std::mem::size_of::<UsedVar>(), 12);
-        assert_eq!(std::mem::size_of::<Frame>(), 12);
+        assert_eq!(std::mem::size_of::<Unbound>(), 8);
+        assert_eq!(std::mem::size_of::<Annot<'_>>(), 48);
+        assert_eq!(std::mem::size_of::<Frame>(), 16);
         assert_eq!(std::mem::size_of::<Policy>(), 1);
         // Passed by `&mut self`; the value a call passes down is the node
         // and the policy, 5 bytes.

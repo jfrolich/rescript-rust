@@ -789,12 +789,15 @@ fn a_stub_expands_to_its_variable() {
                 scopes,
                 decls,
                 st,
+                units,
+                own_paths: _,
             } = &mut side;
             let mut annot = Annot {
                 c,
                 scopes,
                 arena,
                 st,
+                units,
             };
             decls.enter(&mut annot, true, group).unwrap();
             assert!(annot.c.types.open_group);
@@ -847,12 +850,15 @@ fn a_stub_expands_to_its_variable() {
             scopes,
             decls,
             st,
+            units,
+            own_paths: _,
         } = &mut side;
         let mut annot = Annot {
             c,
             scopes,
             arena,
             st,
+            units,
         };
         let bound = annot.scopes.log.len();
         decls.enter(&mut annot, false, group).unwrap();
@@ -953,7 +959,7 @@ fn unused_types_are_reported_as_ocaml_does() {
 
 /// Everything a worker holds that the check of a unit can read or gives:
 /// names as text, since a worker keeps the names of the units before.
-fn state(side: &NewSide) -> Vec<String> {
+pub(super) fn state(side: &NewSide) -> Vec<String> {
     let name = |name: u32| match name {
         NONE => "-",
         name => side.scopes.names.text(Name(name)),
@@ -1521,12 +1527,15 @@ pub(super) fn linear(
                     scopes,
                     decls,
                     st,
+                    units,
+                    own_paths: _,
                 } = &mut side;
                 let mut annot = Annot {
                     c,
                     scopes,
                     arena: &arena,
                     st,
+                    units,
                 };
                 result = decls.check_group(&mut annot, recursive, &types.1);
                 if result.is_err() {
