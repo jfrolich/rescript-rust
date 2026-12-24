@@ -61,6 +61,7 @@ pub mod lam_stats;
 pub mod lam_subst;
 pub mod lam_tag_info;
 pub mod lam_util;
+pub(crate) mod rec_groups;
 pub mod lambda_traverse;
 pub mod printlambda;
 pub mod sexp_lambda;
