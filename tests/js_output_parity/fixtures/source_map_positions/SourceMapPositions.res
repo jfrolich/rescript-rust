@@ -138,3 +138,13 @@ let variableOfLiteral = (f, y) => {
   let created = options(~a=[0, y]->Array.getUnsafe(1), ())
   (record, object, list, variant, created, () => [0, y]->Array.getUnsafe(1))
 }
+
+// The unused read of the second case leaves no position behind.
+let deadRead = (a: array<string>, f) => {
+  let r = switch a {
+  | [_, "a", "b"] => f(1)
+  | [_, _, _] => f(2)
+  | _ => 0
+  }
+  r + 1
+}

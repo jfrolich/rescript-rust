@@ -316,20 +316,18 @@ impl<'a> TailcallInlineState<'a> {
         }
         decl.ident_info.used_stats = status;
         match status {
-            // OCaml keeps the declaration and its next pass writes an empty
-            // block (js_pass_flatten_and_mark_dead.ml:183-184), which counts
-            // where the printer asks for a body of one statement.
-            UsedStats::DeadPure => {
-                let empty = j.empty_block();
-                j.rekind_stmt(stmt, StmtKind::Block(empty))
-            }
-            UsedStats::DeadNonPure => {
-                let kind = match decl.value {
-                    Some(value) => StmtKind::Exp(value),
-                    None => StmtKind::Block(j.empty_block()),
-                };
-                j.rekind_stmt(stmt, kind)
-            }
+            // js_pass_tailcall_inline.ml:189-192: an empty block, which counts
+            // where the printer asks for a body of one statement, or the value.
+            // Both are new statements, without the position of the declaration.
+            UsedStats::DeadPure => S::block(&[], j),
+            UsedStats::DeadNonPure => match decl.value {
+                Some(value) => S::exp(value, j),
+                // js_pass_flatten_and_mark_dead.ml:190 keeps the position.
+                None => {
+                    let empty = j.empty_block();
+                    j.rekind_stmt(stmt, StmtKind::Block(empty))
+                }
+            },
             _ => {
                 let v = j.var_id(decl);
                 j.rekind_stmt(stmt, StmtKind::Variable(v))
