@@ -1,7 +1,7 @@
 //! OCaml's `=` on two expressions of the builder, for the one print form that
 //! asks it: `x === null || y === undefined` is one test when `x = y`
 //! (compiler/core/js_dump.ml:819). `js_ir/equal.rs` is the same equality for
-//! the naming pass: what is one tree there is one here.
+//! the printer in use.
 use super::builder::{Builder, Kind, flag, num, recycle};
 use super::builder_copy::{Node, bound, each_list, rest_pattern, statements, unlabelled};
 use super::builder_program::{ends_case, fun, is_same_import};

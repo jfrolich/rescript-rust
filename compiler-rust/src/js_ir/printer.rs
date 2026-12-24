@@ -3894,10 +3894,22 @@ fn is_reserved_word(s: &str) -> bool {
 }
 
 pub(crate) fn is_js_keyword_or_global(s: &str) -> bool {
-    is_js_keyword(s)
+    is_reserved_word(s)
         || matches!(
             s,
-            "AggregateError"
+            "let"
+                | "await"
+                | "static"
+                | "yield"
+                | "implements"
+                | "interface"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "arguments"
+                | "eval"
+                | "AggregateError"
                 | "Array"
                 | "ArrayBuffer"
                 | "AsyncFunction"

@@ -22018,7 +22018,9 @@ where
                             ),
                             md_attributes: md.md_attributes.clone(),
                             md_loc: md.md_loc,
-                            md_path: md.md_path.as_ref().map(type_path),
+                            md_path: md
+                                .md_path
+                                .map(|path| *module_path(&std::sync::Arc::new(path))),
                         },
                         *rec_status,
                     )
@@ -22935,16 +22937,10 @@ impl Env {
             }
 
             if let PathView::Pdot(parent, submod_name, _) = path.view() {
-                // OCaml compiler/ml/env.ml:1573-1578 builds child component
-                // tables from the selected alias path. Rust can additionally
-                // see flattened backing paths such as `Layout__Types.Component`;
-                // keep those on the component-table lookup path below so normal
-                // compilation and typedtree dumping follow the same lazy order.
-                let flattened_alias_component_child =
-                    flattened_alias_component_parent(parent, pers_env.as_ref(), ctx);
-
-                if !flattened_alias_component_child
-                    && let Some((_, access_path, sub_md)) = lookup_module_in_resolved_path(
+                // The component table's declaration (env.ml:1440-1446
+                // `scrape_alias` through `find_module`): the parent's
+                // signature names a sibling by its bare identifier.
+                if let Some((_, access_path, sub_md)) = lookup_module_in_resolved_path(
                         parent,
                         submod_name.as_str(),
                         env,
@@ -26303,10 +26299,10 @@ pub(crate) fn mark_open_lid_use(
 /// Where the lookup of a module longident has arrived.
 enum ModuleLidTarget {
     /// A module declaration of the lookup environment. `name` is the path
-    /// whose `Path.name` reports it.
+    /// whose `Path.name` reports it, `path` the one the declaration is at.
     Local {
         name: Path,
-        md_type: crate::types::decl::ModuleType,
+        path: Path,
     },
     /// A module inside a persistent unit: `target` is rooted at the unit's
     /// persistent identifier (see [`persistent_path_components`]).
@@ -26331,11 +26327,11 @@ fn mark_module_lid_used(
     report: &mut ModuleDeprecationReport<'_>,
 ) -> Option<ModuleLidTarget> {
     use crate::types::context::ModuleDeprecation;
-    let (name, path_name, md) = match lid {
+    let (name, path_name, path, md) = match lid {
         Longident::Lident(idx) => {
             let name = arena.get_string(*idx);
             match env.find_module_with_path(arena.name(*idx)) {
-                Ok((path, md)) => (name, path, std::borrow::Cow::Borrowed(md)),
+                Ok((path, md)) => (name, path, path, std::borrow::Cow::Borrowed(md)),
                 // `find_pers_struct s` then `ps.ps_comps.deprecated`
                 // (env.ml:1043-1048).
                 Err(_) => {
@@ -26352,17 +26348,18 @@ fn mark_module_lid_used(
             match parent {
                 ModuleLidTarget::Local {
                     name: parent_name,
-                    md_type,
+                    path: parent,
                 } => {
                     let path_name = Path::pdot(parent_name, arena.name(*idx));
-                    match submodule_declaration(env, &md_type, name) {
-                        Some(md) => (name, path_name, std::borrow::Cow::Owned(md)),
-                        None => {
-                            let target = local_module_type_persistent_target(env, &md_type, 0)?;
+                    let path = Path::pdot(parent, arena.name(*idx));
+                    match env.lookup_module(&path) {
+                        Ok(md) => (name, path_name, path, md),
+                        Err(_) => {
+                            let unit = local_module_persistent_target(env, &parent)?;
                             return Some(persistent_module_target(
                                 report,
                                 path_name,
-                                Path::pdot(target, arena.name(*idx)),
+                                Path::pdot(unit, arena.name(*idx)),
                             ));
                         }
                     }
@@ -26399,10 +26396,7 @@ fn mark_module_lid_used(
     }
     Some(ModuleLidTarget::Local {
         name: path_name,
-        md_type: match md {
-            std::borrow::Cow::Borrowed(md) => md.md_type.clone(),
-            std::borrow::Cow::Owned(md) => md.md_type,
-        },
+        path,
     })
 }
 
@@ -26423,62 +26417,29 @@ fn persistent_module_target(
     ModuleLidTarget::Persistent { name, target }
 }
 
-/// The persistent module a local module type is an alias of, through local
-/// module type and alias indirections.
-fn local_module_type_persistent_target(
-    env: &Env,
-    mty: &crate::types::decl::ModuleType,
-    depth: usize,
-) -> Option<Path> {
-    use crate::types::decl::ModuleType;
-    if depth > 32 {
-        return None;
-    }
-    match mty {
-        ModuleType::MtyIdent(path) => {
-            let mty = env.lookup_modtype(path).ok()?.mtd_type.clone()?;
-            local_module_type_persistent_target(env, &mty, depth + 1)
+/// The module of another unit that the local module at `path` is an alias of,
+/// through local aliases. One lookup an alias followed, at most `MAX_ALIASES`:
+/// a cycle has no such module.
+fn local_module_persistent_target(env: &Env, path: &Path) -> Option<Path> {
+    const MAX_ALIASES: usize = 1_000;
+    let mut path = *path;
+    for _ in 0..MAX_ALIASES {
+        if persistent_path_components(&path).is_some() {
+            return Some(path);
         }
-        ModuleType::MtyAlias(_, path) => match persistent_path_components(path) {
-            Some(_) => Some(**path),
-            None => {
-                let mty = env.lookup_module(path).ok()?.md_type.clone();
-                local_module_type_persistent_target(env, &mty, depth + 1)
+        path = match (env.lookup_module(&path), path.view()) {
+            (Ok(md), _) => match &md.md_type {
+                crate::types::decl::ModuleType::MtyAlias(_, target) => **target,
+                _ => return None,
+            },
+            // A module of a local alias of another unit.
+            (Err(_), PathView::Pdot(parent, name, _)) => {
+                Path::pdot(local_module_persistent_target(env, parent)?, *name)
             }
-        },
-        _ => None,
+            (Err(_), _) => return None,
+        };
     }
-}
-
-/// The declaration of submodule `name` in the components of a local module
-/// type (`components_of_module_maker`, env.ml:1516-1578).
-///
-/// It follows module type names and aliases to the end, as the components
-/// do: an environment resolves each in finitely many steps. Cost: one lookup
-/// a name or alias followed, then one scan of the signature.
-fn submodule_declaration(
-    env: &Env,
-    mty: &crate::types::decl::ModuleType,
-    name: &str,
-) -> Option<crate::types::decl::ModuleDeclaration> {
-    use crate::types::decl::{ModuleType, SignatureItem};
-    match mty {
-        ModuleType::MtySignature(items) => items.iter().rev().find_map(|item| match item {
-            SignatureItem::SigModule(id, md, _) if id.name() == name => Some(md.clone()),
-            _ => None,
-        }),
-        ModuleType::MtyIdent(path) => {
-            let decl = env.lookup_modtype(path).ok()?;
-            let mty = decl.mtd_type.clone()?;
-            submodule_declaration(env, &mty, name)
-        }
-        ModuleType::MtyAlias(_, path) => {
-            let md = env.lookup_module(path).ok()?;
-            let mty = md.md_type.clone();
-            submodule_declaration(env, &mty, name)
-        }
-        _ => None,
-    }
+    None
 }
 
 fn mark_open_lid_use_inner(
@@ -26856,7 +26817,12 @@ fn build_module_components_from_parent_path(
             env.clone(),
             access_path,
             md,
-            Some((parent_access_path, parent_sig)),
+            // The items of `parent_sig` name outer ones by path.
+            Some(std::rc::Rc::new(crate::cmi::enclosing_names::EnclosingModule::new(
+                parent_access_path,
+                parent_sig,
+                None,
+            ))),
         );
         if let Some(components) =
             stored.with_local_components(pers_env, ctx, cache_mode, |child| child.clone())
@@ -26953,27 +26919,6 @@ fn build_functor_application_components(
         sig,
         ctx,
     ))
-}
-
-fn flattened_alias_component_parent(
-    parent: &Path,
-    pers_env: Option<&crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> bool {
-    // OCaml compiler/ml/env.ml:1440-1446 only scrapes explicit aliases.
-    // Skip the eager child lookup above only for component parents whose
-    // flattened backing relation was registered from that alias scrape, not
-    // from the spelling of the persistent head.
-    let head = parent.head();
-    if !head.is_persistent() {
-        return false;
-    }
-
-    let source_path = Path::pident(*head);
-    pers_env
-        .and_then(|pers| pers.qualified_alias_path_for_flattened_head(head.name()))
-        .is_some()
-        || ctx.has_component_paths_for_alias_source(&source_path)
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`
@@ -27909,7 +27854,6 @@ pub(crate) fn build_qualified_signature_for_access_path(
 
 fn lookup_pident_module_for_path<'a>(
     env: &'a Env,
-    module_path: &Path,
     id: &Ident,
 ) -> Option<&'a crate::types::decl::ModuleDeclaration> {
     // OCaml compiler/ml/env.ml:781-788 path lookup uses `IdTbl.find_same`
@@ -27920,7 +27864,7 @@ fn lookup_pident_module_for_path<'a>(
     if id.is_persistent() {
         env.lookup_module_ident_exact(id).ok()
     } else {
-        env.lookup_module(module_path)
+        env.find_module_same(id)
             .or_else(|_| env.find_module(id.name_atom()))
             .ok()
     }
@@ -27935,7 +27879,7 @@ fn build_module_signature_for_path(
 ) -> Option<(Path, crate::types::decl::Signature)> {
     let resolved = match module_path.view() {
         PathView::Pident(id) => {
-            if let Some(md) = lookup_pident_module_for_path(env, module_path, id) {
+            if let Some(md) = lookup_pident_module_for_path(env, id) {
                 let access_path = if id.is_persistent() {
                     // OCaml compiler/ml/env.ml:1000-1007 resolves an exact
                     // persistent unit through that unit's `ps_comps` before
@@ -28637,7 +28581,7 @@ fn lookup_type_decl_for_path_with_cache_mode(
                 // remain visible to variant disambiguation.
                 if self_manifest {
                     if let PathView::Pident(parent_id) = parent.view() {
-                        if let Some(md) = lookup_pident_module_for_path(env, parent, parent_id) {
+                        if let Some(md) = lookup_pident_module_for_path(env, parent_id) {
                             // Preserve local alias access paths. For bindings like
                             // `module Functions = WasmBindings__Functions`, deferring
                             // here falls through to the alias target's global
@@ -28717,7 +28661,7 @@ fn lookup_type_decl_for_path_with_cache_mode(
         // -> look up "Nullable" module in env -> if it's MtyAlias(Stdlib_Nullable)
         // -> resolve "Stdlib_Nullable.t" through its module components
         if let PathView::Pident(parent_id) = parent.view() {
-            if let Some(md) = lookup_pident_module_for_path(env, parent, parent_id) {
+            if let Some(md) = lookup_pident_module_for_path(env, parent_id) {
                 use crate::types::decl::ModuleType;
                 match &md.md_type {
                     ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
