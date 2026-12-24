@@ -1842,6 +1842,46 @@ fn a_substitution_of_every_field_is_linear() {
     }
 }
 
+/// A copy of a block keeps which fields are left out when they are
+/// `undefined`, and which were; the original is not touched by a substitution
+/// in the copy.
+#[test]
+fn a_copy_of_a_block_keeps_its_optional_fields() {
+    struct Same;
+    impl super::super::builder_copy::Fresh for Same {
+        fn variable(&mut self, source: u32) -> u32 {
+            source
+        }
+        fn label(&mut self, source: u32) -> u32 {
+            source
+        }
+        fn this(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn function(&mut self, source: u32, _: Option<u32>) -> u32 {
+            source
+        }
+    }
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let mark = b.mark();
+    let (first, second, third) = (b.reference(8, 0), b.undefined(false), b.int(1));
+    [first, second, third].into_iter().for_each(|value| b.push(value));
+    let original = b.block_literal(mark, &record_of(3), 0, 0).unwrap();
+    let copy = b.copy(&original.expr, &mut Same);
+    assert_eq!((copy.row, b.arity(&copy.expr)), (original.row, 3));
+    let mut statement = b.exp(copy);
+    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.undefined(false)), 1);
+    let copy = statement.value().unwrap();
+    assert!(matches!(b.operand(copy, 0), Operand::Undefined { unit: false }));
+    assert!(matches!(b.operand(copy, 1), Operand::Undefined { unit: false }));
+    assert!(matches!(b.operand(&original.expr, 0), Operand::Node(_)));
+    // One node each, the third field's and the block's.
+    let mut references = 0;
+    assert_eq!(b.release(original, |_| references += 1), 3);
+    assert_eq!(references, 1);
+}
+
 /// A literal of `n` parts, and what it has beside them: how many operands a
 /// part is, and how many operands there are that are no part.
 type Wide = for<'a, 'x> fn(&mut Builder<'a>, usize, &'x TagInfo) -> J<'a>;

@@ -799,6 +799,36 @@ fn where_ocaml_writes_no_javascript_the_builder_does() {
     }
 }
 
+/// Two sources that reach the decisions of the seal, against what the OCaml
+/// compiler itself writes of them (`tests/fixtures/seal`). [`compare`] says the
+/// builder's file is the one returned here.
+#[test]
+fn the_seal_decides_as_the_ocaml_compiler_does() {
+    use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+    use crate::emit::{PrinterMode, PrinterStats};
+    let sources = [
+        ("Seal", include_str!("../../tests/fixtures/seal/Seal.res"), include_str!("../../tests/fixtures/seal/Seal.ocaml.js")),
+        ("SealJsx", include_str!("../../tests/fixtures/seal/SealJsx.res"), include_str!("../../tests/fixtures/seal/SealJsx.ocaml.js")),
+    ];
+    for (name, source, ocaml) in sources {
+        let jsx = name == "SealJsx";
+        let options = CompilerOptions {
+            js_printer: PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())),
+            nopervasives: true,
+            output_module_format: Some(ModuleFormat::CommonJs),
+            jsx_version: jsx.then_some(4),
+            jsx_module: jsx.then(|| "Gen".into()),
+            jsx_preserve: jsx,
+            ..CompilerOptions::default()
+        };
+        OUTCOMES.take();
+        let written = compile_source_to_js_with_options(source, &format!("{name}.res"), &options).unwrap();
+        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
+        assert_eq!(reformatted(&written).unwrap(), reformatted(ocaml).unwrap(), "{name}");
+    }
+}
+
 /// The tag of an element decides between JSX and a call by how its name is
 /// spelled, and by whether it is read as a member or as the tag of a variant.
 #[test]
