@@ -1967,6 +1967,7 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = &self.decls.types[member.types()];
         let mut own = params.to_vec();
+        let mut bound = 0;
         let mut copies = Vec::new();
         let result = if kind == VARIANT {
             own.extend_from_slice(types);
@@ -1979,6 +1980,7 @@ impl NewSide {
                 && self.c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
             if poly {
                 // The body, then the bound variables.
+                bound = node.arity() as usize - 1;
                 own.extend_from_slice(&self.c.g.lists[node.b as usize..][..node.arity() as usize]);
             } else {
                 own.push(ty);
@@ -1996,11 +1998,16 @@ impl NewSide {
             instance.iter().all(|&ty| self.c.g.repr(ty).0 >= base),
             "every node is the instance's own"
         );
-        let own: Vec<String> = self
-            .print(&own, false)
-            .iter()
-            .map(|text| text.replace('!', "'"))
-            .collect();
+        // A universal variable the field does not bind stays one: it left
+        // its binder through an argument an abbreviation drops.
+        let mut own = self.print(&own, false);
+        let bound = own.split_off(own.len() - bound);
+        for text in &mut own {
+            for variable in &bound {
+                *text = with_variable(text, variable);
+            }
+        }
+        own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
         assert_eq!(self.print(&instance, false), own);
     }
 
@@ -2296,4 +2303,17 @@ mod tests {
         );
         assert!(stage_text(&signature, Stage::Properties).contains("  variance ["));
     }
+}
+
+/// `text` with the universal variable `variable` (`!3`) as a variable (`'3`).
+fn with_variable(text: &str, variable: &str) -> String {
+    let mut parts = text.split(variable);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let longer = part.starts_with(|next: char| next.is_ascii_digit());
+        out.push(if longer { '!' } else { '\'' });
+        out.push_str(&variable[1..]);
+        out.push_str(part);
+    }
+    out
 }

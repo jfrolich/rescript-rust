@@ -10,7 +10,7 @@ use super::decl_properties::*;
 use super::expand::{MAY_NEG, MAY_POS};
 use super::r5a3_tests::{linear, run, with_group};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Refuses},
+    Ocaml::{self, Accepts, Refuses, RefusesLater},
     answers,
 };
 use crate::parser::ast::Variance;
@@ -398,6 +398,20 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("@immediate type t = {x: int}", Refuses),
     ("@immediate type t = char", Refuses),
     ("@immediate type t = unknown", Refuses),
+    // A universal variable leaves its binder through a parameter that an
+    // earlier type drops (ctype.ml:1595-1602): an abbreviation is expanded in
+    // the check of the constraints, a variant is not (R5a-8).
+    (
+        "type t0<'p> = int\ntype t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}",
+        Accepts(&[
+            "'0:p | &0(int)",
+            " | record; m3: &0(poly[!0:u] &1(t0<!0:u>)); m1: @1",
+        ]),
+    ),
+    (
+        "type t0<'p> = A\ntype t1 = {m3: 'u. (t0<'u> as 'x), m1: 'x}",
+        RefusesLater,
+    ),
 ];
 
 #[test]
