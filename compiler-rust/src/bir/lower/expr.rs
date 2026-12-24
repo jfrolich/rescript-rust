@@ -345,7 +345,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.js.effect(&mut self.arena, value, |s| statement = Some(s));
         statement
     }
-    /// `effect_statement` at the top of the stack. Same cost.
+    /// `effect_statement` at the top of the stack. Cost: O(1), plus the nodes
+    /// released.
     pub(super) fn push_effect_value(&mut self, value: B::E) {
         if let Some(statement) = self.effect_statement(value) {
             self.statements.push(statement);
