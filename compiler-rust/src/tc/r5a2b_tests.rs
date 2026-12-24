@@ -546,6 +546,55 @@ fn a_group_uses_expansions_of_other_units() {
     assert_eq!((accepted, refused), (476, 932));
 }
 
+/// The argument of a recursive use is compared expanded, through the
+/// abbreviations of other units too. The verdicts are OCaml's: today's
+/// checker does not expand it and refuses all of them (10.16).
+#[test]
+fn an_argument_is_compared_expanded() {
+    let library = Library::new(&EXPANSIONS);
+    let mut worker = library.worker();
+    for (accepted, program) in [
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Abb.first<'p, int>>>",
+        ),
+        (
+            false,
+            "type rec t<'p> = Abb.drop<int, t<Abb.first<int, 'p>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Abb.second<int, 'p>>>",
+        ),
+        (
+            false,
+            "type rec t<'p> = Abb.drop<int, t<Abb.second<'p, int>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, t<Way.A.second<int, Way.A.first<'p, int>>>>",
+        ),
+        (
+            true,
+            "type rec t<'p, 'q> = Abb.drop<int, t<Abb.first<'p, 'q>, Abb.second<'p, 'q>>>",
+        ),
+        (
+            false,
+            "type rec t<'p, 'q> = Abb.drop<int, t<Abb.second<'p, 'q>, Abb.first<'p, 'q>>>",
+        ),
+        (
+            true,
+            "type rec t<'p> = Abb.drop<int, u<Way.A.first<'p, int>>> and u<'q> = Abb.drop<int, t<'q>>",
+        ),
+        (false, "type rec t<'p> = Abb.drop<int, t<Abb.box<'p, int>>>"),
+    ] {
+        match (accepted, worker.judge(program)) {
+            (true, Verdict::Accepted(_)) | (false, Verdict::Rejected) => {}
+            (_, verdict) => panic!("{program}: {verdict:?}"),
+        }
+    }
+}
+
 #[test]
 fn an_include_aliases_the_modules() {
     let library = Library::new(&LIBRARY);

@@ -6557,6 +6557,17 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 let [arg] = <[RawLambda; 1]>::try_from(args).expect("%ignore takes one argument");
                 rb.prim(Primitive::Pignore, &[arg], self.lam_loc(loc))
             }
+            // A method keeps its unit parameter, which stands for `this`:
+            // OCaml drops it in `E.ocaml_fun` (js_exp_make.ml:340-342), which
+            // a method does not go through (lam_compile.ml:1909-1930).
+            Primitive::PjsFnMethod => {
+                let [arg] = <[RawLambda; 1]>::try_from(args).expect("%unsafe_to_method takes one argument");
+                let method = match rb.function_attr(arg) {
+                    Some(attr) if attr.one_unit_arg => rb.with_function_attr(arg, |attr| attr.one_unit_arg = false),
+                    _ => arg,
+                };
+                rb.prim(Primitive::PjsFnMethod, &[method], self.lam_loc(loc))
+            }
             primitive => rb.prim_folded(primitive, &args, self.lam_loc(loc)),
         }
     }
