@@ -131,23 +131,6 @@ impl MemberRow {
     }
 }
 
-/// The scheme of the members of one declaration, written by
-/// [`Decls::install`] (CHECKER_REWRITE 10.14, decision 32). (R5a-4)
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct MemberScheme {
-    /// The template of the tuple `(parameters.., the types of every member
-    /// in order.., result)`: the root is its first node, so slot `i` of the
-    /// tuple is slot `i` of the template (`template::slots`), and a type
-    /// at `t` of [`Decls::types`] is slot `arity + t - the declaration's
-    /// first`.
-    pub template: Template,
-    /// The generic node of the declaration's type over its own parameters:
-    /// what every member's instance is a member of (`lbl_res`, `ty_res` of
-    /// compiler/ml/datarepr.ml:149, 290). Its `a` is the type index.
-    pub result: Ty,
-}
-
 /// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
 /// 1451, 1463): two declarations of one group have a constructor, or a
 /// label, of one name. A row, printed by nobody before the unit's end.
@@ -263,9 +246,18 @@ pub struct Decls {
     pub members: Vec<MemberRow>,
     /// The nodes of the types of every member, in order. (R5a-4)
     pub types: Vec<Ty>,
-    /// One row a record or a variant; that of one without members (`{}`)
-    /// is never filled, and no member names it. (R5a-4)
-    pub schemes: Vec<MemberScheme>,
+    /// The scheme of the members of one declaration, all of them together,
+    /// written by [`Decls::install`] (CHECKER_REWRITE 10.14, decision 32):
+    /// the template of the tuple `(parameters.., the types of every member
+    /// in order.., result)`, the result being the declaration's type over
+    /// its own parameters (`lbl_res`, `cstr_res` of compiler/ml/
+    /// datarepr.ml). The root is the template's first node, so slot `i` of
+    /// the tuple is slot `i` of the template (`template::slots`), and the
+    /// type at `t` of [`Decls::types`] is slot `arity + t - the
+    /// declaration's first`. One row a record or a variant; that of one
+    /// without members (`{}`) is never filled, and no member names it.
+    /// (R5a-4)
+    pub schemes: Vec<Template>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
     /// One byte a parameter: `Variance.t` as `types/variance.rs` has it.
@@ -704,10 +696,7 @@ impl Decls {
         let row = &mut self.rows[type_index as usize];
         row.kind = kind;
         row.members = self.members.len() as u32;
-        self.schemes.push(MemberScheme {
-            template: held(Ty(NONE)),
-            result: Ty(NONE),
-        });
+        self.schemes.push(held(Ty(NONE)));
         self.member_generation = match self.member_generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -941,7 +930,7 @@ impl Decls {
     ///
     /// The members of a declaration are generalized after its parameters
     /// and before its manifest, and captured ONCE, all of them with the
-    /// parameters ([`MemberScheme`]), so that a node two fields share is
+    /// parameters ([`Decls::schemes`]), so that a node two fields share is
     /// one node of the scheme and no field pays for the parameters again.
     ///
     /// Cost: 2 steps a declaration, 1 a node generalized, 1 a node and 1 a
@@ -1037,9 +1026,8 @@ impl Decls {
         c.g.lists.extend_from_slice(&self.types[self.types_of(row)]);
         c.g.lists.push(result);
         let root = tuple_from(&mut c.g, b);
-        let template = c.g.capture(root);
         let scheme = self.members[row.members as usize].scheme;
-        self.schemes[scheme as usize] = MemberScheme { template, result };
+        self.schemes[scheme as usize] = c.g.capture(root);
     }
 
     /// `expand::INHERITS` and `expand::OPEN_ROW` on the rows of the
@@ -1322,7 +1310,6 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 32);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
-        assert_eq!(std::mem::size_of::<MemberScheme>(), 20);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
     }
 

@@ -1372,7 +1372,7 @@ impl NewSide {
     /// canonical signature (`types/canonical_sig.rs`), for what the slices
     /// up to R5a-4 fill: its nodes are printed, and what an expansion
     /// ([`super::expand::Manifest`]) or a member's use
-    /// ([`super::decl::MemberScheme`]) will instantiate is instantiated and
+    /// ([`Decls::schemes`]) will instantiate is instantiated and
     /// must be the same types.
     fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
         let row = self.decls.row_of(type_index);
@@ -1412,7 +1412,7 @@ impl NewSide {
         if let Some(member) = members.first() {
             let scheme = self.decls.schemes[member.scheme as usize];
             let base = self.c.g.nodes.len() as u32;
-            let root = self.c.g.instance(scheme.template);
+            let root = self.c.g.instance(scheme);
             let root = self.c.g.nodes[root.0 as usize];
             assert_eq!(
                 (root.tag(), root.arity() as usize),

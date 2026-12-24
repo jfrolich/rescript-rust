@@ -11232,7 +11232,6 @@ Sizes are pinned by `decl::tests::sizes` and `walk::typetexp::tests::sizes`.
 |---|---:|---|---|
 | `DeclRow` | 32 | type declaration of the unit | `kind: u8` (abstract, record, variant, open), `flags: u8`, `arity: u16`, `params: u32` (first of `arity` nodes in `Decls::params`), `manifest: Ty` (the manifest's node, or none), `members: u32`, `member_len: u32` (rows of `Decls::members`), `name: Name`, `loc: u32`, `variance: u32` (first of `arity` bytes in `Decls::variance`) |
 | `MemberRow` | 16 | constructor, label | `name: Name`, `scheme: u32` (a row of `Decls::schemes`), `types: u32` (the first of its types in `Decls::types`), `flags: u32` (as `decl.rs` has it: `MEMBER_MUTABLE` bit 0, `MEMBER_OPEN_ROW` bit 1, the number of types from bit 8, `MEMBER_ARGS_SHIFT`, which is 1 for a label; no optional bit: an optional field declines in R5a). Its position is its index less `DeclRow::members` (10.14, decision 33) |
-| `MemberScheme` | 20 | declaration with members | `template: Template` (all members with the parameters, 10.14, decision 32), `result: Ty` (the generic node of the declaration's type) |
 | `Template` | 16 | scheme of the members of a declaration, of a manifest | the kernel's; the members' is ONE template of the tuple `(parameters.., the types of every member.., result)` (10.14, decision 32), a manifest's of `(parameters.., body)` (the form `expand::Manifest` already reads) |
 | `CoreTypeRow` | 8 | type annotation node | `ty: Ty`, `resolved: u32` (the `Resolved` of a constructor's path; none for every other node) |
 | `UsedVar` | 12 | type variable an item names | `name: Name`, `ty: Ty`, `loc: u32` |
@@ -13162,7 +13161,7 @@ compiler, each program a file of its own.
     What it asks of the reader: to instantiate one label is to
     instantiate the tuple. R5b, which reads labels, decides whether an
     access takes the slots of one member only; every slot's place is
-    known without a search (`MemberScheme::template`).
+    known without a search (`Decls::schemes`).
 33. **A member's position is not stored.** It is its index less
     `DeclRow::members`, and is all OCaml keeps of it (`lbl_pos`,
     datarepr.ml:260-280). The four bytes hold the first of the member's
