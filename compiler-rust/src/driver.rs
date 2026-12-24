@@ -567,7 +567,36 @@ where
         }
         Err(error) => log::debug!(target: "rescript_checker", "tc-failed {filename} {error}"),
     }
+    #[cfg(test)]
+    let answer = checker_probe::pass(answer);
     answer
+}
+
+/// What the new checker answered for the last unit of this thread, and an
+/// answer to give for the next one: how the tests of `tc::driver_tests` see
+/// that a compile asks it and compares.
+#[cfg(test)]
+pub(crate) mod checker_probe {
+    use std::cell::RefCell;
+    pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
+    thread_local! {
+        static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn pass(answer: Answer) -> Answer {
+        LAST.set(Some(answer.clone()));
+        NEXT.take().unwrap_or(answer)
+    }
+
+    /// The answer since the last call, `None` when the checker was not asked.
+    pub(crate) fn last() -> Option<Answer> {
+        LAST.take()
+    }
+
+    pub(crate) fn answer_next(answer: Answer) {
+        NEXT.set(Some(answer));
+    }
 }
 
 /// Under `Both`: a unit the new checker answered for has today's verdict. The
