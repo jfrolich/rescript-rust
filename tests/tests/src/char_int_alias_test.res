@@ -14,6 +14,32 @@ let mixed = x =>
   | _ => "other"
   }
 
+// `'a'` and `97` are one constant, in either spelling and at any depth.
+let bothSpellings = x =>
+  switch x {
+  | 'a' | 97 => 1
+  | 98 | 'b' => 2
+  | 'c' => 3
+  | _ => 4
+  }
+
+let pair = (x, y) =>
+  switch (x, y) {
+  | ('a', 1) => 1
+  | (97, 2) => 2
+  | (98, 2) => 3
+  | ('a', 3) => 4
+  | _ => 5
+  }
+
+let nested = x =>
+  switch x {
+  | Some((97, true)) => 1
+  | Some(('a', false)) => 2
+  | Some(('b' .. 'd' | 100, _)) => 3
+  | Some(_) | None => 4
+  }
+
 // A char range matches the int result of `codePointAt` directly.
 let isDigitAt = (s, i) =>
   switch String.codePointAt(s, i) {
@@ -59,6 +85,16 @@ describe(__MODULE__, () => {
     eq(__LOC__, mixed(103), "f-g")
     eq(__LOC__, mixed(104), "other")
     eq(__LOC__, mixed(-97), "other")
+  })
+
+  test("one constant in both spellings", () => {
+    eq(__LOC__, [97, 98, 99, 100]->Array.map(bothSpellings), [1, 2, 3, 4])
+    eq(__LOC__, [1, 2, 3, 4]->Array.map(y => pair(97, y)), [1, 2, 4, 5])
+    eq(__LOC__, pair('b', 2), 3)
+    eq(__LOC__, nested(Some(('a', true))), 1)
+    eq(__LOC__, nested(Some((97, false))), 2)
+    eq(__LOC__, nested(Some((100, false))), 3)
+    eq(__LOC__, nested(None), 4)
   })
 
   test("code points", () => {
