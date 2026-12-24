@@ -6398,34 +6398,6 @@ fn type_pattern_construct(
     })
 }
 
-fn variant_payload_type_from_expected(
-    ctx: &TypeContext,
-    env: &Env,
-    label: &str,
-    expected_ty: TypeExprRef,
-) -> Option<TypeExprRef> {
-    let expanded_expected = crate::types::ctype::expand_head(ctx, env, expected_ty);
-    let expected_desc = ctx.get_desc(ctx.repr(expanded_expected));
-    match &*expected_desc {
-        TypeDesc::Tvariant(row) => {
-            let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
-            row.row_fields
-                .iter()
-                .find(|(field_label, _)| field_label == label)
-                .and_then(
-                    |(_, field)| match crate::types::btype::row_field_repr(ctx, field) {
-                        crate::types::type_expr::RowField::Rpresent(Some(ty)) => Some(ty),
-                        crate::types::type_expr::RowField::Reither { types, .. } => {
-                            types.first().copied().filter(|_| types.len() == 1)
-                        }
-                        _ => None,
-                    },
-                )
-        }
-        _ => None,
-    }
-}
-
 /// Type check polymorphic variant pattern.
 #[allow(clippy::too_many_arguments)]
 fn type_pattern_variant(
@@ -6446,10 +6418,11 @@ fn type_pattern_variant(
     // Match OCaml typecore.ml Ppat_variant:
     // - always build a single-tag row with Reither
     // - use `constant = (arg is None)`
-    // - thread payload type into the row when present
-    let expected_payload_ty =
-        arg.and_then(|_| variant_payload_type_from_expected(ctx, env, label, expected_ty));
-    let arg_ty = arg.map(|_| expected_payload_ty.unwrap_or_else(|| ctx.new_var(None)));
+    // - the argument's type is a new variable, which the unification ties to
+    //   the expected one. Not in a counter-example, where `passive_variants`
+    //   keeps the two apart (ctype.ml:2659-2663): `#K(Str)` is one for
+    //   `[< #K(t<int>)]`.
+    let arg_ty = arg.map(|_| ctx.new_var(None));
     let mut row_arg_types = Vec::new();
     if let Some(ty) = arg_ty {
         row_arg_types.push(ty);
