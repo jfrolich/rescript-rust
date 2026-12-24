@@ -491,8 +491,8 @@ const BINDS: u32 = 1 << 31;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PolySlot {
-    /// `4 * call` plus one of [`MET`], [`BOUND`], [`SHARED`] and
-    /// [`HOLDER`] when `Checker::mark_holders` of the call met the node;
+    /// `4 * call` plus one of `MET`, `BOUND`, `SHARED` and
+    /// `HOLDER` when `Checker::mark_holders` of the call met the node;
     /// anything else is a row of an earlier call.
     pub stamp: u32,
     /// The first [`PolyEdge`] of its parents, or `NONE`. Read only while
@@ -508,7 +508,7 @@ pub struct PolySlot {
 
 /// One edge of the inverse graph of `Checker::mark_holders`
 /// (`inv_parents`, compiler/ml/ctype.ml:678-681): 8 bytes. `parent` has
-/// [`BINDS`] on the edge of a bound variable; `next` is the next edge of
+/// `BINDS` on the edge of a bound variable; `next` is the next edge of
 /// the same child or `NONE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -537,7 +537,7 @@ pub(super) struct FlatRow {
 }
 
 /// The tables and pools of [`Checker::instance_poly`] and of the question
-/// [`Checker::holds_univar`], kept between calls for their capacity and
+/// `Checker::holds_univar`, kept between calls for their capacity and
 /// empty for a unit that has no universal variable.
 #[derive(Default)]
 pub struct PolyCopy {

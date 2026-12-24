@@ -1504,7 +1504,7 @@ fn old_partial(ctx: &TypeContext, env: Option<&Env>, ty: TypeExprRef) -> TypeExp
                     };
                     let types = |field: &RowField| match crate::types::btype::row_field_repr(ctx, field) {
                         RowField::Rpresent(ty) => ty.into_iter().collect::<Vec<_>>(),
-                        RowField::Reither { types, .. } => types.iter().copied().collect(),
+                        RowField::Reither { types, .. } => types.to_vec(),
                         RowField::Rabsent => Vec::new(),
                     };
                     work.extend(types(field).into_iter().zip(types(other)));
