@@ -3085,6 +3085,11 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let root = a.seq_raw(first, pure);
     assert_eq!(effect_text(a, root), "f(); !x;");
     let mut a = LamArena::new();
+    let (first, pure, last) = (call(&mut a, "f", &[]), not_x(&mut a), call(&mut a, "g", &[]));
+    let head = a.seq_raw(first, pure);
+    let root = a.seq_raw(head, last);
+    assert_eq!(effect_text(a, root), "f(); !x; g();");
+    let mut a = LamArena::new();
     let root = not_x(&mut a);
     assert!(!effect_text(a, root).contains('!'));
 
