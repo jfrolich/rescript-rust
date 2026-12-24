@@ -874,6 +874,15 @@ result. An eligible body containing an unsupported construct returns that
 construct's reason. This function is in C, not X; X's similarly named
 `external_module_id` (X:581) handles JavaScript imports, not `.cmj` inlining.
 
+A module that was asked for is imported also when no reference to it is left, if
+it has an effect. `registered_modules` holds the modules in the order in which
+they were first asked for: by a pass that reads its exports, by the lowering of a
+member, by the first reference to an external module, or by `import`. The first
+entry decides whether the import is static (lam_compile_env.ml:51-160): `A.x`
+before `import(A.y)` keeps the static import, `A.x` after it does not. Such an
+import shadows no global, since only a module the program reads does
+(js_pass_external_shadow.ml:60-75).
+
 **Cost obligations.** One source visit per argument, one linear spec assembly,
 one reverse summary for X11 and one generic sequencing pass. Count holds and
 argument steps at 10,000 call arguments and 10,000 labelled object fields.
