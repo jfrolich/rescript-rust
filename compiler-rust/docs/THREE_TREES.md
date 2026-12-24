@@ -8566,6 +8566,19 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = <C />
    ```
 
+10. *A comparison of two integer constants, the left one negative.* OCaml reads
+    the left one as unsigned (`js_exp_make.ml:1524`), so for `-1` it writes
+    `false` for `< 1`, `<= 1` and `== -1`, and `true` for `> 1`, `>= 0` and
+    `!= -1`: another program. The Lambda passes fold most of these before and
+    are right, so it takes a constant that is read from a literal. The compiler
+    in use and the new side compare both as signed. With two constants that are
+    not negative the text is OCaml's
+    (`a_comparison_of_a_negative_constant_is_signed`).
+
+    ```rescript
+    let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
+    ```
+
 `where_the_builder_departs_from_ocaml_s_text` holds 6, 7 and 8 from source, but
 for the `@this` function and `await`, which `builder_seal_tests.rs` has.
 

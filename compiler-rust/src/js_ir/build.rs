@@ -658,10 +658,9 @@ pub mod exp {
         let (Some(left_int), Some(right_int)) = (int_of(j, left), int_of(j, right)) else {
             return None;
         };
-        // OCaml's Js_exp_make.int_comp compares the left literal via
-        // Ext_int.int32_unsigned_to_int and the right via Int32.to_int.
-        let left_int = (left_int as u32) as i64;
-        let right_int = right_int as i64;
+        // OCaml reads the left literal as unsigned (js_exp_make.ml:1524), so
+        // that `-1 < 1` is `false` (THREE_TREES 11.4, "forms where OCaml's
+        // program does not run").
         Some(match op {
             BinOp::Lt => left_int < right_int,
             BinOp::Le => left_int <= right_int,
