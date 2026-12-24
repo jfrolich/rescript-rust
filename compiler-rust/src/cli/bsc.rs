@@ -756,6 +756,13 @@ fn compile_in_process(
             fs::create_dir_all(parent)?;
         }
         fs::write(&output.path, &output.code)?;
+        // lam_compile_main.ml:497-508: a linked or hidden map is a file
+        // beside the output; without one, an older file is removed.
+        let map_path = PathBuf::from(format!("{}.map", output.path.display()));
+        match &output.source_map {
+            Some(source_map) => fs::write(map_path, source_map)?,
+            None => drop(fs::remove_file(map_path)),
+        }
     }
     print!(
         "{}",

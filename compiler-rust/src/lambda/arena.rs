@@ -1952,10 +1952,10 @@ impl LamArena {
     /// `Lam.if_`.
     pub fn if_(&mut self, cond: Lam, then_: Lam, else_: Lam) -> Lam {
         if let Some(constant) = self.as_const(cond) {
-            return if constant.eval_as_bool() {
-                then_
-            } else {
-                else_
+            return match constant.eval_as_bool() {
+                Some(true) => then_,
+                Some(false) => else_,
+                None => self.if_raw(cond, then_, else_),
             };
         }
         if self.is_assertfalse(else_) {
