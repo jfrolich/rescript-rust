@@ -27,7 +27,11 @@ use std::cell::RefCell;
 
 /// Both checkers on the units of `seeds` at `Stage::Shapes`, the new one as
 /// one worker reset between units; panics with the first difference.
-fn run(seeds: std::ops::Range<u64>, make: &dyn Fn(u64) -> Group, refusals: Refusals) -> Tally {
+pub(super) fn run(
+    seeds: std::ops::Range<u64>,
+    make: &dyn Fn(u64) -> Group,
+    refusals: Refusals,
+) -> Tally {
     let side = RefCell::new(NewSide::new());
     let judge = |text: &str| side.borrow_mut().judge(text);
     match first_difference(seeds, make, refusals, Stage::Shapes, &judge) {
@@ -59,16 +63,27 @@ fn generated_abbreviations_agree_with_todays_checker() {
 }
 
 /// The uniform seeds, most of which have a record or a variant: no
-/// difference among those the new side does not decline, the declines are
-/// `NotBuilt` and no other, and their number is bounded, so that a body
-/// which declines more fails here.
+/// difference among those the new side does not decline, and the tally is
+/// pinned, so that a body which declines more, or accepts what it should
+/// refuse, fails here.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let tally = run(0..2000, &generate, Refusals::OfAnySlice);
-    println!("uniform: {tally:?}");
-    assert!(tally.not_built <= 1700, "{tally:?}");
-    assert_eq!(tally.declined, 0);
-    assert!(tally.accepted >= 200 && tally.refused >= 40, "{tally:?}");
+    println!("uniform: {tally:?} judged {}", tally.judged());
+    // The seeds are fixed: a fault accepted for a later slice's moves a
+    // unit from `refused` to `refused_later`.
+    assert_eq!(
+        tally,
+        Tally {
+            accepted: 429,
+            refused: 74,
+            refused_later: 90,
+            not_built: 1407,
+            declined: 0,
+            mutual: 15,
+            mutual_accepted: 9,
+        }
+    );
 }
 
 /// The classes built to be refused in the steps of this slice: every seed
@@ -841,60 +856,56 @@ fn a_stub_expands_to_its_variable() {
 
 /// Warning 34 of the types of a unit (compiler/ml/typedecl.ml:1528-1548,
 /// compiler/ml/env.ml:1774-1788): the declarations, and OCaml's reports in
-/// its order. Where a cycle needs a record (R5a-4) the program OCaml and
-/// today's checker read is the second text; the new checker, which has no
-/// well-foundedness yet, reads the abbreviations.
-const USAGE: [(&str, Option<&str>, &[&str]); 12] = [
+/// its order.
+const USAGE: [(&str, &[&str]); 12] = [
     // All unused: every member.
     (
         "type rec a = array<b> and b = array<c> and c",
-        None,
         &["a", "b", "c"],
     ),
     // Used only by itself.
+    ("type rec a = {x: array<a>}", &["a"]),
     (
-        "type rec a = array<a>",
-        Some("type rec a = {x: array<a>}"),
-        &["a"],
-    ),
-    (
-        "type rec a = array<b> and b = array<a>",
-        Some("type rec a = {x: array<b>} and b = {y: array<a>}"),
+        "type rec a = {x: array<b>} and b = {y: array<a>}",
         &["a", "b"],
     ),
     // Used from outside: the type and what its declaration names.
     (
         "type rec a = array<b> and b = array<c> and c\ntype _u = a",
-        None,
         &[],
     ),
     (
         "type rec a = array<b> and b = array<c> and c\ntype _u = b",
-        None,
         &["a"],
     ),
-    ("type rec a = array<b> and b\ntype u = b", None, &["a", "u"]),
+    ("type rec a = array<b> and b\ntype u = b", &["a", "u"]),
     // A cycle marked from outside ends.
     (
-        "type rec a = array<c> and b = array<a> and c = array<b>\ntype _u = b",
-        Some("type rec a = {x: array<c>} and b = {y: array<a>} and c = {z: array<b>}\ntype _u = b"),
+        "type rec a = {x: array<c>} and b = {y: array<a>} and c = {z: array<b>}\ntype _u = b",
         &[],
     ),
     // `_u` inside the group is no use from outside, and never reported.
-    ("type rec a = array<b> and b and _u = a", None, &["a", "b"]),
+    ("type rec a = array<b> and b and _u = a", &["a", "b"]),
     // A later group that is itself unused still uses.
     (
         "type rec a = array<b> and b = array<c> and c\ntype a2 = a and d = int",
-        None,
         &["d", "a2"],
     ),
     // Not recursive: the later declaration is reported first.
-    ("type a = int and b = string", None, &["b", "a"]),
-    ("type z = int\ntype rec a = array<z>", None, &["a"]),
+    ("type a = int and b = string", &["b", "a"]),
+    ("type z = int\ntype rec a = array<z>", &["a"]),
     // Two uses from outside, two uses of one type inside.
+    ("type rec a = (b, b) and b\ntype _u = a\ntype _v = a", &[]),
+];
+
+/// The cycles of [`USAGE`] made of abbreviations only. OCaml refuses them in
+/// a step that is not built (`check_well_founded`, R5a-6), so its answer is
+/// that of the records of [`USAGE`]; the new checker reads these.
+const USAGE_OF_CYCLES: [(&str, &[&str]); 3] = [
+    ("type rec a = array<a>", &["a"]),
+    ("type rec a = array<b> and b = array<a>", &["a", "b"]),
     (
-        "type rec a = (b, b) and b\ntype _u = a\ntype _v = a",
-        None,
+        "type rec a = array<c> and b = array<a> and c = array<b>\ntype _u = b",
         &[],
     ),
 ];
@@ -902,7 +913,12 @@ const USAGE: [(&str, Option<&str>, &[&str]); 12] = [
 #[test]
 fn unused_types_are_reported_as_ocaml_does() {
     let mut side = NewSide::new();
-    for (text, record, expected) in USAGE {
+    let judged = USAGE
+        .into_iter()
+        .map(|(text, expected)| (text, expected, true));
+    let cycles = USAGE_OF_CYCLES.into_iter();
+    let cycles = cycles.map(|(text, expected)| (text, expected, false));
+    for (text, expected, both) in judged.chain(cycles) {
         side.check(text).expect(text);
         side.scopes.finish();
         let reported: Vec<&str> = side
@@ -919,10 +935,13 @@ fn unused_types_are_reported_as_ocaml_does() {
         assert_eq!(reported, expected, "{text}");
         side.decls
             .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        if !both {
+            continue;
+        }
         // Today's checker, in a module whose types nothing exports.
         let source = format!(
             "module M: {{\n  let x: int\n}} = {{\n{}\nlet x = 1\n}}\n",
-            record.unwrap_or(text)
+            text
         );
         let old = old_checker(&Program {
             deps: &[],
@@ -999,6 +1018,23 @@ fn state(side: &NewSide) -> Vec<String> {
                 .collect::<Vec<_>>()
         ),
         format!("{:?} {:?}", side.decls.params, side.decls.prefix),
+        format!("{:?}", side.decls.types),
+        side.decls
+            .members
+            .iter()
+            .map(|row| {
+                let name = side.scopes.names.text(row.name);
+                format!("{name} {:?} {} {}", row.result, row.types, row.flags)
+            })
+            .collect(),
+        side.decls
+            .warnings
+            .iter()
+            .map(|row| {
+                let name = side.scopes.names.text(row.name);
+                format!("{name} {} {} {} {}", row.at, row.loc, row.first, row.second)
+            })
+            .collect(),
         format!(
             "{} {} {}",
             side.scopes.binders.len(),
@@ -1037,15 +1073,15 @@ fn state(side: &NewSide) -> Vec<String> {
 /// `Scopes::mark_type`.
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
-    use Declined::{Expression, NotBuilt, ObjectType};
-    let first: [(&str, Option<Stop>); 15] = [
+    use Declined::{Expression, NotBuilt, ObjectType, PolyType, RecordAttribute};
+    let first: [(&str, Option<Stop>); 21] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
             None,
         ),
         // `enter`, before a row is made, in a second group.
         (
-            "type rec k<'a> = array<k2<'a>> and k2<'a>\ntype rec a = int and b = {x: int}",
+            "type rec k<'a> = array<k2<'a>> and k2<'a>\ntype rec a = int and b = B",
             Some(Stop::Declined(NotBuilt)),
         ),
         // Parameters of the second declaration.
@@ -1090,6 +1126,34 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             "type rec b = c and c = b and a = (b as 'x, c as 'x)",
             Some(Stop::Error),
         ),
+        // Labels: a name met twice, in the second record of a group whose
+        // first has it too; an error, and two declines, of a field after
+        // others were translated, one of them inside an open binder.
+        (
+            "type rec a = {x: int, y: b} and b = {y: a, x: int, y: int}",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = {x: 'p, mutable y: b<'p>} and b<'p> = {x: a<'p>, z: missing}",
+            Some(Stop::Error),
+        ),
+        (
+            "type rec a<'p> = {x: 'p, y: 'q. ('q, {\"o\": 'q}), z: b} and b = {x: int}",
+            Some(Stop::Declined(ObjectType)),
+        ),
+        (
+            "type rec a = {x: (c as 'x, int as 'x)} and b = {x: int, y: 'q. ('q as 'y) => 'y} and c = int",
+            Some(Stop::Declined(PolyType)),
+        ),
+        (
+            "type rec k = {x: int} and l = {y: k, x: k}\ntype rec a = {x: int} and b = {x: int, @as(\"k\") y: a}",
+            Some(Stop::Declined(RecordAttribute)),
+        ),
+        // After its labels: the manifest of a later declaration.
+        (
+            "type rec a = {x: int, y: b} and b = (int as 'x, string as 'x)",
+            Some(Stop::Error),
+        ),
         // After installed groups, one with a parameter that is no variable.
         (
             "type c<'a> = int as 'a\ntype rec l<'p> = array<'p> and m = l<int>\ntype w = m\ntype rec z = z",
@@ -1102,7 +1166,8 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     ];
     let second = "type rec a<'p> = (list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q> and u = a<int>\n\
                   type s<'a, 'b> = ('b as 'a, u, char)\ntype v<'q> = s<'q, 'q> and w<_, 'z> = array<'z>\n\
-                  type rec g<'p> = array<h<'p>> and h<'p> = (g<int>) => 'p\ntype y = h<string>\n";
+                  type rec g<'p> = array<h<'p>> and h<'p> = (g<int>) => 'p\ntype y = h<string>\n\
+                  type rec i<'p> = {x: 'p, y: j<int>, mutable z: 'q. 'q => 'p} and j<'p> = {y: i<'p>, w: (int as 'p)}\n";
     for mode in [Mode::Success, Mode::Explain] {
         let fresh = |side: &mut NewSide| {
             let signature = side.check(second).unwrap();
@@ -1384,7 +1449,12 @@ fn an_installed_group_has_its_final_rows() {
 
 /// The steps of a unit of `n` elements at 1,000 and 10,000, and its
 /// verdict: linear, counted, and at most `per_element` an element.
-fn linear(shape: &str, make: impl Fn(usize) -> String, accepted: bool, per_element: u64) {
+pub(super) fn linear(
+    shape: &str,
+    make: impl Fn(usize) -> String,
+    accepted: bool,
+    per_element: u64,
+) {
     let steps_at = |n: usize| {
         let mut side = NewSide::new();
         let text = make(n);

@@ -1,0 +1,1 @@
+- Checker rewrite R5a-4: the new checker translates, generalizes and installs record declarations (labels, `Duplicate_label`, warning 30 for labels, the array representation). It checks no unit of a build yet.
