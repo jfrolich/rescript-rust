@@ -10,7 +10,7 @@ use super::super::builder::{Builder, J, Kind, List, Mark, S, var};
 use super::super::builder_jsx::Element;
 use super::super::builder_program::{Bound, Case, fun};
 use super::super::builder_copy::{Fresh, Released};
-use super::super::builder_seal::{Unit, is_operator_name};
+use super::super::builder_seal::Unit;
 use super::super::builder_shape::{Key, Scalar};
 use super::super::naming::Names;
 use super::super::program::{FileOptions, emit};
@@ -164,11 +164,8 @@ impl<'a, 'r> Walk<'a, 'r> {
         Ok(match a.ek(e) {
             ExprKind::Var(id) => {
                 let (id, variable) = (a.ident(id), self.variable(&a.ident(id)));
-                let known = match id.is_js() {
-                    true if is_operator_name(id.name()) => var::GLOBAL | var::OPERATOR,
-                    true => var::GLOBAL,
-                    false => 0,
-                };
+                let operator = if crate::js_ir::printer::is_operator_name(a, e) { var::OPERATOR } else { 0 };
+                let known = operator | if id.is_js() { var::GLOBAL } else { 0 };
                 self.b.reference(variable, known)
             }
             ExprKind::Qualified(q) => {
@@ -635,9 +632,6 @@ struct Outcomes {
     /// Refused by today's emitter and compared with the legacy printer, text
     /// only, by the reason of the refusal.
     legacy: BTreeMap<&'static str, usize>,
-    /// Refused by today's emitter, and the legacy printer's text is no
-    /// JavaScript while the builder's is: the builder's texts.
-    mended: BTreeMap<&'static str, Vec<String>>,
     /// Refused by the builder too, or by [`Walk`] for it: compared with nothing.
     neither: BTreeMap<&'static str, usize>,
 }
@@ -669,9 +663,6 @@ pub(in crate::emit) fn reformatted(text: &str) -> std::result::Result<String, St
     reformat(text, ReformatOptions { split_file: true, drop_decoration_comments: true, ..Default::default() })
 }
 
-/// Why today's emitter refuses a range loop whose first value is a sequence.
-const RANGE: &str = "range initializer sequence without cached bound";
-
 /// Give a file of `emit::program` to the builder: the same text and the same
 /// source map. A file today's emitter refuses is compared with the legacy
 /// printer after `reformat`, without its source map, when the builder writes
@@ -695,11 +686,6 @@ pub(in crate::emit) fn compare(
     match built(program, resolver, directives, options, None) {
         Ok((text, _)) => {
             let (written, legacy) = (reformatted(&text), reformatted(&legacy_text(program, resolver, directives, options)));
-            // The legacy text of a range loop whose first value is a sequence
-            // is JavaScript when the sequence ends in a name: another program.
-            if written.is_ok() && (legacy.is_err() || reason == RANGE && written != legacy) {
-                return OUTCOMES.with_borrow_mut(|outcomes| outcomes.mended.entry(reason).or_default().push(text));
-            }
             assert_eq!(written, legacy, "{reason}: the builder's file is not the legacy printer's");
             OUTCOMES.with_borrow_mut(|outcomes| *outcomes.legacy.entry(reason).or_default() += 1);
         }
@@ -721,8 +707,8 @@ fn compare_statements(statements: Vec<Stmt>, a: JsArena, jsx_preserve: bool) -> 
 #[test]
 fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
     use crate::ident::IdentFlags;
-    use crate::js_ir::arena::{Clause, FieldPos, StringClauseInfo, StringSwitchInfo};
-    use crate::js_ir::{CallInfo, JsRawInfo};
+    use crate::js_ir::arena::{Clause, StringClauseInfo, StringSwitchInfo};
+    use crate::js_ir::JsRawInfo;
     use crate::lambda::SwitchCaseTag;
     fn raw(a: &mut JsArena, code: &str, is_stmt: bool) -> Expr {
         let raw = a.raw_id(JsRawInfo { code: code.into(), is_stmt });
@@ -736,8 +722,8 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
         for result in compare_statements(statements, a, preserve) {
             assert_eq!(result.err().map(|reason| reason.0), refused);
         }
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-        assert_eq!((emitter, mended, neither), (if refused.is_none() { 2 } else { 0 }, BTreeMap::new(), BTreeMap::new()));
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        assert_eq!((emitter, neither), (if refused.is_none() { 2 } else { 0 }, BTreeMap::new()));
         assert_eq!(legacy, refused.map(|reason| (reason, 2)).into_iter().collect());
     }
 
@@ -761,15 +747,6 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
         compared(statements, a, false, refused);
     }
 
-    // The operator `delete`, which the lowering calls as a function.
-    let mut a = JsArena::default();
-    let (callee, object, field) = (var(&mut a, "delete"), var(&mut a, "object"), a.str("field"));
-    let member = a.expr(ExprKind::StaticIndex(object, field, FieldPos::new(None)));
-    let (args, info) = (a.expr_list(&[member]), a.call_id(CallInfo::default()));
-    let call = a.expr(ExprKind::Call(callee, args, info));
-    let statements = vec![a.stmt(StmtKind::Exp(call))];
-    compared(statements, a, false, Some("delete call syntax"));
-
     // A bigint case with separators or zeros in front, which it writes too.
     for digits in ["1_000", "-1_000", "007", "0"] {
         let mut a = JsArena::default();
@@ -782,37 +759,36 @@ fn what_today_s_emitter_refuses_is_the_legacy_printer_s() {
     }
 }
 
-/// "Forms where OCaml's program does not run" (THREE_TREES), from source: the
-/// legacy printer writes OCaml's text, which does not parse, and the builder
-/// writes the program that was meant.
+/// "Forms where OCaml's program does not run" (THREE_TREES), 3 and 6: every
+/// printer writes the program that was meant.
 #[test]
-fn where_ocaml_writes_no_javascript_the_builder_does() {
+fn where_ocaml_writes_no_javascript_every_printer_does() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
     use crate::emit::{PrinterMode, PrinterStats};
-    for (source, ocaml, expected) in [
-        ("let f = (g, n) => for i in {g(); 1} to n { g() }", "let i = g(), 1;", "for (let i = (g(), 1); i <= n; ++i) {"),
-        ("let f = (g, n) => for i in {g(); n} to 3 { g() }", "let i = g(), n;", "for (let i = (g(), n); i <= 3; ++i) {"),
-        ("let f = (g, n) => for i in {g(); 9} downto 0 { n(i) }", "let i = g(), 9;", "for (let i = (g(), 9); i >= 0; --i) {"),
+    for (source, expected) in [
+        ("let f = (g, n) => for i in {g(); 1} to n { g() }", "for (let i = (g(), 1); i <= n; ++i) {"),
+        ("let f = (g, n) => for i in {g(); n} to 3 { g() }", "for (let i = (g(), n); i <= 3; ++i) {"),
+        ("let f = (g, n) => for i in {g(); 9} downto 0 { n(i) }", "for (let i = (g(), 9); i >= 0; --i) {"),
+        ("let f = (g, h) => h(() => Some({g(); 1}))", "return h(() => (g(), 1));"),
     ] {
         let compiled = |js_printer| {
             let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
             compile_source_to_js_with_options(source, "Form.res", &options).unwrap()
         };
         let legacy = compiled(PrinterMode::Legacy);
-        assert!(legacy.contains(ocaml), "{legacy}");
+        assert!(legacy.contains(expected), "{legacy}");
         OUTCOMES.take();
-        let stats = std::sync::Arc::new(PrinterStats::default());
-        assert_eq!(compiled(PrinterMode::Oxc(stats)), legacy, "today's emitter falls back");
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-        assert_eq!((emitter, legacy, neither), (0, BTreeMap::new(), BTreeMap::new()));
-        let [text] = mended[RANGE].as_slice() else { panic!("one output: {mended:?}") };
+        // The builder's text is compared with today's emitter there.
+        let text = compiled(PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())));
         assert!(text.contains(expected), "{text}");
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        assert_eq!((emitter, legacy, neither), (1, BTreeMap::new(), BTreeMap::new()));
     }
 }
 
-/// The forms of the last statement of a function, or of the function an
-/// argument is, that the design lists: what OCaml writes (the legacy printer
-/// writes it too), and what the builder and today's emitter write.
+/// The forms for which OCaml's text is not used, from source: all printers
+/// write the first ones alike, and the legacy printer writes OCaml's text for
+/// the others.
 #[test]
 fn where_the_builder_departs_from_ocaml_s_text() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
@@ -824,45 +800,72 @@ fn where_the_builder_departs_from_ocaml_s_text() {
         external typeof: 'a => string = \"%typeof\"\n";
     let forms = [
         // "Forms where OCaml's program does not run".
-        ("let f = () => use(() => Some({ignore(num()); num()}))", "use(() => num(), num());", "use(() => (num(), num()));"),
-        ("let f = () => { ignore(Some({\"a\": num(), \"b\": num()})); num() }", " { a: num(), b: num() };", "({ a: num(), b: num() });"),
-        ("let f = (x, y) => neg(pow(x, y))", "return - x ** y;", "return -(x ** y);"),
-        ("let f = (x, y) => subf(0., pow(x, y))", "return - x ** y;", "return -(x ** y);"),
-        ("let f = (x, y) => not(isTrue(pow(x, y)))", "return !x ** y;", "return !(x ** y);"),
-        ("let f = (x, y) => typeof(pow(x, y))", "return typeof x ** y;", "return typeof (x ** y);"),
+        ("let f = () => use(() => Some({ignore(num()); num()}))", None, "use(() => (num(), num()));"),
+        ("let f = () => { ignore(Some({\"a\": num(), \"b\": num()})); num() }", None, "({ a: num(), b: num() });"),
+        ("let f = (x, y) => neg(pow(x, y))", None, "return -(x ** y);"),
+        ("let f = (x, y) => subf(0., pow(x, y))", None, "return -(x ** y);"),
+        ("let f = (x, y) => not(isTrue(pow(x, y)))", None, "return !(x ** y);"),
+        ("let f = (x, y) => typeof(pow(x, y))", None, "return typeof (x ** y);"),
         // "Accepted departures where OCaml's program runs".
-        ("let f = () => { ignore(Some({\"a\": num()})); num() }", " { a: num() };", "({ a: num() });"),
-        ("let f = () => { ignore((Some(\"use strict\"), num())); num() }", " \"use strict\";", "(\"use strict\");"),
+        ("let f = () => { ignore(Some({\"a\": num()})); num() }", Some(" { a: num() };"), "({ a: num() });"),
+        ("let f = () => { ignore((Some(\"use strict\"), num())); num() }", Some(" \"use strict\";"), "(\"use strict\");"),
     ];
     for (source, ocaml, expected) in forms {
         let compiled = |js_printer| {
             let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
-            let text = compile_source_to_js_with_options(&format!("{EXTERNALS}{source}"), "Form.res", &options).unwrap();
-            text.split_whitespace().collect::<Vec<_>>().join(" ")
+            compile_source_to_js_with_options(&format!("{EXTERNALS}{source}"), "Form.res", &options).unwrap()
         };
+        let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let legacy = compiled(PrinterMode::Legacy);
-        assert!(legacy.contains(ocaml), "{legacy}");
         OUTCOMES.take();
         let text = compiled(PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())));
-        assert!(text.contains(expected), "{text}");
+        assert!(line(&text).contains(expected), "{text}");
+        match ocaml {
+            Some(ocaml) => assert!(line(&legacy).contains(ocaml), "{legacy}"),
+            None => assert_eq!(reformatted(&text), reformatted(&legacy)),
+        }
         assert!(reformatted(&text).is_ok(), "{text}");
         assert_eq!(OUTCOMES.take().emitter, 1, "the builder writes what is returned here");
     }
 }
 
-/// A call of `delete` is OCaml's text even where a member is read of it.
+/// A call of an external named as a prefix operator is that operator: it has
+/// parentheses where a member is read of it, where it is called, and on the
+/// left of a power. All printers write the same program.
 #[test]
-fn a_member_of_a_call_of_an_operator_is_ocaml_s_text() {
+fn a_call_of_an_operator_is_the_operator_everywhere() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
     use crate::emit::{PrinterMode, PrinterStats};
-    let source = "type box = {content: int}\nexternal remove: 'a => box = \"delete\"\nlet f = x => remove(x).content";
-    OUTCOMES.take();
-    let js_printer = PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default()));
-    let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
-    let text = compile_source_to_js_with_options(source, "Form.res", &options).unwrap();
-    assert!(text.contains("return delete(x).content;"), "{text}");
-    let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-    assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
+    const EXTERNALS: &str = "external pow: (float, float) => float = \"%pow\"\nexternal any: 'a => 'b = \"%identity\"\n\
+        @get external length: 'a => int = \"length\"\n";
+    for name in ["delete", "void", "typeof", "await"] {
+        let externals = format!("{EXTERNALS}external op: 'a => 'b = \"{name}\"\nexternal two: ('a, 'b) => 'c = \"{name}\"\n");
+        for (body, expected) in [
+            ("op(V)", "return OP x.y;"),
+            ("op(any(op(V)))", "return OP OP x.y;"),
+            ("two(V, 1)", "return OP (x.y, 1);"),
+            ("length(op(V))", "return (OP x.y).length;"),
+            ("any(op(V))(1)", "return (OP x.y)(1);"),
+            ("pow(op(V), 2.)", "return (OP x.y) ** 2;"),
+            ("pow(2., op(V))", "return 2 ** OP x.y;"),
+        ] {
+            // JavaScript deletes no variable, but a member.
+            let source = format!("{externals}let f = x => {}", body.replace('V', "x[\"y\"]"));
+            let compiled = |js_printer| {
+                let options = CompilerOptions { js_printer, nopervasives: true, ..CompilerOptions::default() };
+                let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
+                // The function to wait in, without the promises of the runtime.
+                text.replace("function f(x)", "async function f(x)")
+            };
+            OUTCOMES.take();
+            let text = compiled(PrinterMode::Oxc(std::sync::Arc::new(PrinterStats::default())));
+            let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+            assert_eq!((emitter, legacy.len(), neither.len()), (1, 0, 0), "compared once");
+            let expected = expected.replace("OP", name);
+            assert!(reformatted(&text).unwrap().contains(&expected), "{expected}\n{text}");
+            assert_eq!(reformatted(&text), reformatted(&compiled(PrinterMode::Legacy)), "{name}: {body}");
+        }
+    }
 }
 
 /// Two sources that reach the decisions of the seal, against what the OCaml
@@ -889,16 +892,18 @@ fn the_seal_decides_as_the_ocaml_compiler_does() {
         };
         OUTCOMES.take();
         let written = compile_source_to_js_with_options(source, &format!("{name}.res"), &options).unwrap();
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-        assert_eq!((emitter + legacy.values().sum::<usize>(), mended.len(), neither.len()), (1, 0, 0), "compared once");
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        // Today's emitter refuses a sequence in a container of kept JSX.
+        let refused = usize::from(jsx);
+        assert_eq!((emitter, legacy.len(), neither.len()), (1 - refused, refused, 0), "compared once");
         assert_eq!(reformatted(&written).unwrap(), reformatted(ocaml).unwrap(), "{name}");
     }
 }
 
 /// An imported component below a `@scope` that is no name cannot be a tag. OCaml
 /// takes a component directly below it for one and writes `<X["a-b"].c />`, which
-/// is no JavaScript; one name further down it writes the call, as the builder
-/// does for both ("Forms where OCaml's program does not run", 9).
+/// is no JavaScript; one name further down it writes the call, as every printer
+/// here does for both ("Forms where OCaml's program does not run", 7).
 #[test]
 fn a_component_below_a_scope_that_is_no_name_is_a_call() {
     use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
@@ -907,10 +912,10 @@ fn a_component_below_a_scope_that_is_no_name_is_a_call() {
         external component: componentLike<'p, element> => component<'p> = \"%identity\"\n\
         @module(\"react/jsx-runtime\") external jsx: (component<'p>, 'p) => element = \"jsx\" }\n\
         module JsxC = { type props = {} }\n";
-    for (scope, call, ocaml_has_it) in [
-        ("\"a-b\"", "JsxRuntime.jsx(X[\"a-b\"].c, {})", false),
-        ("(\"a-b\", \"d\")", "JsxRuntime.jsx(X[\"a-b\"].d.c, {})", false),
-        ("(\"d\", \"a-b\")", "JsxRuntime.jsx(X.d[\"a-b\"].c, {})", true),
+    for (scope, call) in [
+        ("\"a-b\"", "JsxRuntime.jsx(X[\"a-b\"].c, {})"),
+        ("(\"a-b\", \"d\")", "JsxRuntime.jsx(X[\"a-b\"].d.c, {})"),
+        ("(\"d\", \"a-b\")", "JsxRuntime.jsx(X.d[\"a-b\"].c, {})"),
     ] {
         let source = format!(
             "{REACT}module C = {{ type props = {{}}\n\
@@ -926,15 +931,9 @@ fn a_component_below_a_scope_that_is_no_name_is_a_call() {
         };
         OUTCOMES.take();
         let written = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
-        assert_eq!((legacy, neither), (BTreeMap::new(), BTreeMap::new()));
-        if ocaml_has_it {
-            assert_eq!(emitter, 1, "today's emitter writes OCaml's text, and the builder the same");
-            assert!(written.contains(call), "{written}");
-        } else {
-            let [text] = mended["JSX computed tag"].as_slice() else { panic!("one output: {mended:?}") };
-            assert!(text.contains(call), "{text}");
-        }
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
+        assert_eq!((emitter, legacy.len(), neither.len()), (1, 0, 0), "compared once");
+        assert!(written.contains(call), "{written}");
     }
 }
 
@@ -1051,16 +1050,15 @@ fn an_element_of_every_header_is_that_of_today_s_emitter() {
     // JSX: preserved, one of the names it can write (or none), and one of the
     // four lists of children it can hold. In two module formats.
     assert_eq!((kept, called), (2 * 5 * 4 * 8, 2 * (6 * 7 * 16 - 5 * 4 * 8)));
-    let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+    let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
     // The builder writes the key today's emitter refuses.
     assert_eq!((emitter, legacy), (kept + called, BTreeMap::from([("symbol JSX key", 2 * 7 * 16)])));
-    assert_eq!((mended, neither), (BTreeMap::new(), BTreeMap::new()));
+    assert_eq!(neither, BTreeMap::new());
 }
 
 /// The reasons today's emitter refuses outputs of the corpora.
-const REFUSED: [&str; 10] = [
+const REFUSED: [&str; 9] = [
     "JSX sequence container",
-    "delete call syntax",
     "raw literal expression statement elision",
     "source map: eta-reduced declaration",
     "source map: located compound expression",
@@ -1148,14 +1146,13 @@ fn the_outputs_of_the_corpora_are_those_of_the_other_printers() {
             }
         }
         let coverage = stats.snapshot();
-        let Outcomes { emitter, legacy, mended, neither } = OUTCOMES.take();
+        let Outcomes { emitter, legacy, neither } = OUTCOMES.take();
         println!("{emitter} with today's emitter, {legacy:?} with the legacy printer, {neither:?} with neither");
         assert_eq!(emitter, coverage.supported, "every file written is compared");
         assert!(emitter > 1_000);
         // Why today's emitter refuses an output: a new reason is looked at.
         assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
         assert_eq!(neither, BTreeMap::new(), "every output is compared");
-        assert_eq!(mended, BTreeMap::new(), "the legacy printer writes JavaScript for every program of the corpora");
         assert_eq!(coverage.unsupported.values().sum::<usize>(), outputs - emitter);
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();

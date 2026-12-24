@@ -43,12 +43,6 @@ pub(crate) trait Unit {
     fn is_cons(&self, info: u32) -> bool;
 }
 
-/// Whether a call of the global `name` is an operator in the text OCaml
-/// writes: `delete(x)`.
-pub(crate) fn is_operator_name(name: &str) -> bool {
-    matches!(name, "delete" | "void" | "typeof" | "await")
-}
-
 /// Where a list stands, as bits.
 mod place {
     /// The unit's own statements, and those of a block spliced among them.
@@ -784,10 +778,19 @@ impl<'a> Builder<'a> {
 
     /// Whether an expression statement of `expr` is in parentheses
     /// (`js_dump.ml:219`, `exp_need_paren`; a block literal does not get here,
-    /// rule F2). O(1).
+    /// rule F2), or is under a `Some` and would be no JavaScript without them.
+    /// One read per `Some`.
     fn is_grouped(&self, expr: &Expression<'a>) -> bool {
-        match (self.row(expr).kind, expr) {
-            (Kind::Fun | Kind::Object | Kind::Json, _) => true,
+        let mut value = expr;
+        while let (Row { kind: Kind::Optional, .. }, Expression::ParenthesizedExpression(node)) = (self.row(value), value) {
+            value = &node.expression;
+        }
+        let some = !std::ptr::eq(value, expr);
+        match (self.row(value).kind, value) {
+            (Kind::Fun, _) => !some || self.row(value).aux & fun::METHOD != 0,
+            (Kind::Object, Expression::ObjectExpression(node)) => !some || node.properties.len() > 1,
+            (Kind::Object | Kind::Json, _) => !some,
+            _ if some => false,
             (Kind::Call, Expression::CallExpression(node)) => self.row(&node.callee).kind == Kind::Raw,
             _ => false,
         }

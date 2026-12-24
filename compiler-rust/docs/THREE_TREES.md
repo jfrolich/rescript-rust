@@ -8447,8 +8447,9 @@ node kept, and `Js::refill` is the constructor again with that id.
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
-source. The new side writes the program that
-was meant, so the comparison at the flip differs in them. A difference that is
+source. The new side writes the program that was meant, so the comparison at the
+flip differs in 1 and 2; the printer in use writes the others as the new side
+does. A difference that is
 not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
@@ -8476,10 +8477,10 @@ compiler from the source shown; `ext` and `later` are externals.
    ```
 3. *A range loop whose first value is a sequence, before a bound that is not
    computed* (T6d). OCaml writes `for (let i = g(), 1; i <= n; ++i)`, which does
-   not parse; the builder writes `let i = (g(), 1)`: `g` runs once, before the
-   loop (`where_ocaml_writes_no_javascript_the_builder_does`). When the sequence
-   ends in a name, as in `{g(); n}`, OCaml's text does parse, and declares `n`
-   again: another program.
+   not parse. When the sequence ends in a name, as in `{g(); n}`, it does parse,
+   and declares `n` again: another program. Every printer writes `let i = (g(),
+   1)`: `g` runs once, before the loop
+   (`where_ocaml_writes_no_javascript_every_printer_does`).
 
    ```rescript
    let f = (g, n) => for i in {g(); 1} to n { g() }
@@ -8510,53 +8511,40 @@ compiler from the source shown; `ext` and `later` are externals.
    let b = -007.5
    let c = 0_00.5
    ```
-6. *An object of two or more fields, or a `@this` function, that is not used,
-   under a `Some`* (T6e). OCaml writes `{ a: num(), b: num() };`, a block that
-   does not parse, and `function () {...};`, a declaration without a name. The
-   builder and today's emitter write both in parentheses, as OCaml does without
-   the `Some` (`exp_need_paren` looks through one only for the body of an
-   arrow). Records, inline records, constructors and polymorphic variants with
-   a payload and record updates that have as many fields are the same. For one
-   field see below.
+6. *Parentheses OCaml leaves out.* js_dump.ml decides them from the kind of the
+   node or from a level that is not the one JavaScript has. Its text does not
+   parse, or parses as another program (marked †). Every printer writes the
+   parentheses (`parentheses_ocaml_leaves_out`,
+   `where_the_builder_departs_from_ocaml_s_text`,
+   `a_call_of_an_operator_is_the_operator_everywhere`), and
+   `tests/build_tests/js_operand_parentheses` runs the programs.
+
+   | Form | OCaml | Written |
+   | --- | --- | --- |
+   | A sequence under a `Some` that is all of an arrow's body, or of the source of a record rest † | `f(x => g(x), x)` | `f(x => (g(x), x))` |
+   | An object of two or more fields under a `Some` that is not used; also one whose field is no label (`class`, `"a-b"`), or holds such an object. Records, inline records, constructors, polymorphic variants and exceptions are objects | `{ a: f(), b: g() };` | `({ a: f(), b: g() });` |
+   | A statement that begins with such an object, or with a `@this` function: as the first part of a sequence, under a `Some`, or where a member is read of it or it is called | `function (x) {...}.toString();` | `(function (x) {...}.toString());` |
+   | A power below `-`, `~`, `!`, `typeof`, `await`, and `0. -. x ** y`: their operand is printed at the level of `**` (`js_op_util.ml:31`) | `- x ** y` | `- (x ** y)` |
+   | A minus below a minus, and a negative number there † | `-- x` | `- - x` |
+   | `typeof` on the left of a power, or where a member is read of it † | `typeof x ** y`, `typeof x.length` | `(typeof x) ** y`, `(typeof x).length` |
+   | A call of an external named `delete`, `void`, `typeof` or `await`, which is a prefix operator, on the left of a power, where a member is read of it, or called † | `void(x).length` | `(void(x)).length` |
+   | A test for a key, whose operands are printed as if they were alone and which is itself one of a tighter operator † | `"k" in c ? a : b`, `x < "k" in d` | `"k" in (c ? a : b)`, `x < ("k" in d)` |
+   | A test for a key in the head of a `for`, outside brackets, also as the body of an arrow | `for (let i = "k" in d ? 1 : 2; ...)` | `for (let i = ("k" in d) ? 1 : 2; ...)` |
+   | An arrow function as an operand, a condition, or the object of a member read, and a callee or the operand of `typeof` under a `Some` | `f === x => x` | `f === (x => x)` |
+   | A tag of a template that is an operator, an arrow function or a sequence | `` x => x`a` `` | `` (x => x)`a` `` |
+   | A sequence a `for ... of` runs over | `for (let x of f(), xs)` | `for (let x of (f(), xs))` |
 
    ```rescript
-   let f = () => { ignore(Some({"a": num(), "b": num()})); num() }
-   let g = () => { ignore((Some(@this (self: int) => use(self)), num())); num() }
+   let f = xs => xs->Array.filterMap(x => Some({log(x); x + 1}))
+   let g = (a, b, first) => Dict.has(first ? a : b, "k")
    ```
-7. *A sequence under a `Some` that is all of an arrow function's body* (T6e).
-   OCaml writes `use(() => g(), num())`. That parses, and passes two arguments:
-   its program runs and is another one. In an array it is two items, and a
-   parameter the second part reads is declared nowhere. The builder and today's
-   emitter write `use(() => (g(), num()))`.
-
-   ```rescript
-   let f = () => use(() => Some({g(); num()}))
-   ```
-   A function or an object that `%identity` makes the object of a member read, an
-   operand or a condition is similar: OCaml has parentheses for neither, and its
-   text mostly does not parse. `oxc_codegen` writes them.
-8. *A power below a prefix operator, or a prefix operator without parentheses of
-   its own on the left of one* (T6e). OCaml prints the operand of `!`, `~`,
-   `await`, `typeof` and of `0 - x` at level 13, which is the level of `**`
-   (`js_op_util.ml:31`): `- x ** y`, `!x ** y`, `~x ** y`, `typeof x ** y`,
-   `await x ** y`, and JavaScript refuses each. `typeof x` and a call of
-   `delete` or `void` have no level at all, so `typeof x ** y` is also what it
-   writes for the power of a `typeof`. The builder and today's emitter write
-   `-(x ** y)` and `(typeof x) ** y`. OCaml is right about `(- x) ** y`, `(!x) **
-   y`, `(-2) ** y`, `(await x) ** y`, and about the integers, whose power is
-   `x ** y | 0`.
-
-   ```rescript
-   let f = (x: float, y: float) => -(x ** y)
-   let g = (x: bigint, y: bigint) => ~~~(x ** y)
-   ```
-
-9. *An imported component below a `@scope` that is no JavaScript name, with JSX
+   An external named `await` that is called outside an async function does not
+   parse in any printer: the source has no function to wait in.
+7. *An imported component below a `@scope` that is no JavaScript name, with JSX
    kept* (T6e). OCaml takes every import for a name (`js_dump.ml:144`) and writes
    `<X["a-b"].c />`, which does not parse. For `@scope(("d", "a-b"))` it asks for
-   each name and writes `JsxRuntime.jsx(X.d["a-b"].c, {})`. The builder writes
-   the call for both (`a_component_below_a_scope_that_is_no_name_is_a_call`); the
-   legacy printer has OCaml's text.
+   each name and writes `JsxRuntime.jsx(X.d["a-b"].c, {})`. Every printer
+   writes the call for both (`a_component_below_a_scope_that_is_no_name_is_a_call`).
 
    ```rescript
    module C = {
@@ -8566,21 +8554,18 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = <C />
    ```
 
-10. *A comparison of two integer constants, the left one negative.* OCaml reads
-    the left one as unsigned (`js_exp_make.ml:1524`), so for `-1` it writes
-    `false` for `< 1`, `<= 1` and `== -1`, and `true` for `> 1`, `>= 0` and
-    `!= -1`: another program. The Lambda passes fold most of these before and
-    are right, so it takes a constant that is read from a literal. The compiler
-    in use and the new side compare both as signed. With two constants that are
-    not negative the text is OCaml's
-    (`a_comparison_of_a_negative_constant_is_signed`).
+8. *A comparison of two integer constants, the left one negative.* OCaml reads
+   the left one as unsigned (`js_exp_make.ml:1524`), so for `-1` it writes
+   `false` for `< 1`, `<= 1` and `== -1`, and `true` for `> 1`, `>= 0` and
+   `!= -1`: another program. The Lambda passes fold most of these before and
+   are right, so it takes a constant that is read from a literal. The compiler
+   in use and the new side compare both as signed. With two constants that are
+   not negative the text is OCaml's
+   (`a_comparison_of_a_negative_constant_is_signed`).
 
-    ```rescript
-    let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
-    ```
-
-`where_the_builder_departs_from_ocaml_s_text` holds 6, 7 and 8 from source, but
-for the `@this` function and `await`, which `builder_seal_tests.rs` has.
+   ```rescript
+   let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
+   ```
 
 #### T6: accepted departures where OCaml's program runs
 
@@ -8590,8 +8575,8 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 1. *An object of one field that is not used, under a `Some`* (T6e). OCaml writes
    `{ a: num() };`: a block with a label, which evaluates `num()` as the object
-   would. The builder and today's emitter write `({ a: num() });`. To write
-   OCaml's form takes a labelled statement, which is valid only for some values
+   would. The builder and today's emitter write `({ a: num() });`; the
+   printer in use has OCaml's text. To write that takes a labelled statement, which is valid only for some values
    of the field; the two programs do the same
    (`where_the_builder_departs_from_ocaml_s_text`).
 
@@ -8609,6 +8594,20 @@ without a decision of its own; a difference that is in neither list is a defect.
    ```rescript
    let f = () => { ignore((Some("use strict"), num())); num() }
    ```
+3. *An object as the key of a test for a key.* OCaml writes `{ a: f() } in d`
+   and every printer here `({ a: f() }) in d`. The parentheses are always right;
+   without them the text is right only where the object does not begin a
+   statement or an arrow's body, which the operand does not know. An object is a
+   key only through a cast (`parentheses_ocaml_leaves_out`).
+4. *A number or an object as the tag of a template.* OCaml writes ``1`a` ``, every
+   printer here ``(1)`a` ``. A tag is printed at the level of a callee, where a
+   number has parentheses because of its point; the program throws in either
+   text, and needs a cast (`parentheses_ocaml_leaves_out`).
+5. *An unused object under a `Some` whose one field is `await`, in CommonJS.*
+   OCaml writes `{ await: f() };`, a label in a script outside an async function
+   and no JavaScript in a module or in one. The printer in use writes `({ await:
+   f() });` everywhere: it does not know the module format or the function there
+   (`parentheses_ocaml_leaves_out`).
 
 #### T6d: statements, functions, JSX and the program
 
@@ -8936,9 +8935,9 @@ nothing. The rest:
 - `builder_seal_tests.rs`, `random_units_print_as_the_legacy_printer_writes_them`:
   10,000 random units of JS IR. The generator leaves out what the passes before
   the printer remove (a sequence as the value of a `return`), a function or an
-  object as an operand, 6, 7 and 8 of the forms where OCaml's program does not
-  run, a `<` after an element, which is no JavaScript, and `0 - (0 - x)`, which
-  no source gives without a `| 0` between the two. The strings that begin a body
+  object as an operand, an unused object of at most one field under a `Some`
+  ("accepted departures", 1), and a `<` after an element, which is no
+  JavaScript. The strings that begin a body
   are compared without their parentheses, and counted.
 - One test per decision there: with the operand it reads in the constructor,
   and put there by `substitute`.

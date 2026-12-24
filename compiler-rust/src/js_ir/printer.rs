@@ -16,7 +16,9 @@ use crate::ident::Ident;
 use crate::js_ir::source_map::SourceMapBuilder;
 use crate::lambda::LamLoc;
 use crate::lambda::SwitchCaseTag;
+use crate::lambda::TagInfo;
 use crate::name::Name;
+use crate::types::VariantBlock;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::borrow::Cow;
 
@@ -42,6 +44,25 @@ struct MangledNames {
     stamps: Vec<(i32, Name)>,
 }
 
+/// What `level` says besides the precedence of where an expression stands. The
+/// bits are for the expression itself and are read once, where it is printed:
+/// only an arm that prints an operand without brackets passes `HEAD` on.
+mod place {
+    /// In a declaration of a `for` head, not inside brackets: `in` would make
+    /// it a `for ... in`.
+    pub const HEAD: u8 = 0x80;
+    /// The operand of a prefix operator, printed at the level of `**`, which
+    /// JavaScript refuses there.
+    pub const PREFIX: u8 = 0x40;
+    /// Directly behind a `-`: another one would make `--`.
+    pub const MINUS: u8 = 0x20;
+    pub const ALL: u8 = HEAD | PREFIX | MINUS;
+}
+
+/// The level of a branch of a conditional. OCaml has 3, where an arrow function
+/// is an operand too (of `||`); no operator has 2.
+const BRANCH: u8 = 2;
+
 struct FunctionPrintContext<'a> {
     is_method: bool,
     params: &'a [Ident],
@@ -53,6 +74,11 @@ struct FunctionPrintContext<'a> {
     /// `function_reserved_idents` for this function, when the caller already
     /// computed it.
     reserved_idents: Option<&'a [Ident]>,
+    /// An operand, the object of a member read or a tag: an arrow function
+    /// has parentheses there. OCaml writes `f === x => x`, no JavaScript.
+    operand: bool,
+    /// [`place::HEAD`] for a body that is an expression, or 0.
+    head: u8,
 }
 
 /// A variable reference (`J.vident`): a local identifier or a module member.
@@ -699,26 +725,27 @@ impl<'r> JsPrinter<'r> {
                             this.write("let ");
                             this.write(&id_name);
                             this.write(" = ");
-                            this.print_expression(init_expr, 1);
+                            this.print_expression(init_expr, 1 | place::HEAD);
                             this.write(", ");
                             this.write(finish_name);
                             this.write(" = ");
-                            this.print_expression(end, 1);
+                            this.print_expression(end, 1 | place::HEAD);
                         }
                         // js_dump.ml: `Some ident_expression, (Number _ | Var _)`
-                        // prints the start at level 0.
+                        // prints the start at level 0, and `let i = a, n`
+                        // declares `n`.
                         (Some(init_expr), None) => {
                             this.write("let ");
                             this.write(&id_name);
                             this.write(" = ");
-                            this.print_expression(init_expr, 0);
+                            this.print_expression(init_expr, 1 | place::HEAD);
                         }
                         // js_dump.ml: `None, _` prints the finish at level 15.
                         (None, Some(finish_name)) => {
                             this.write("let ");
                             this.write(finish_name);
                             this.write(" = ");
-                            this.print_expression(end, 15);
+                            this.print_expression(end, this.free_level(end, 15) | place::HEAD);
                         }
                         (None, None) => {}
                     }
@@ -771,7 +798,8 @@ impl<'r> JsPrinter<'r> {
                     this.write("let ");
                     this.write(&id_name);
                     this.write(" of ");
-                    this.print_expression(info.iterable, 0);
+                    // OCaml prints it at level 0, and `of a, b` does not parse.
+                    this.print_expression(info.iterable, 1);
                 });
                 self.write(") ");
                 self.print_brace_block(a.stmts(info.body));
@@ -922,7 +950,7 @@ impl<'r> JsPrinter<'r> {
         if matches!(a.ek(expr), ExprKind::Var(_) | ExprKind::Qualified(_)) {
             return;
         }
-        let needs_paren = self.expr_needs_paren(expr);
+        let needs_paren = Self::statement_needs_paren(a, expr, &mut 0);
         if needs_paren {
             // OCaml js_dump.ml:1351-1353 wraps expression statements with
             // P.paren_group f 1, so multiline object/function bodies inherit
@@ -1072,6 +1100,8 @@ impl<'r> JsPrinter<'r> {
                     directive: info.directive.map(|d| a.text(d)),
                     function_ident: Some(&decl.ident),
                     reserved_idents: reserved_idents.as_deref(),
+                    operand: false,
+                    head: 0,
                 });
             } else {
                 self.print_expression(value, 1);
@@ -1166,6 +1196,8 @@ impl<'r> JsPrinter<'r> {
             directive,
             function_ident,
             reserved_idents,
+            operand,
+            head,
         } = context;
         let computed_reserved_idents;
         let reserved_idents = match reserved_idents {
@@ -1194,6 +1226,10 @@ impl<'r> JsPrinter<'r> {
         }
 
         let use_arrow = !is_method;
+        let parenthesized = operand && use_arrow;
+        if parenthesized {
+            self.write_char('(');
+        }
         self.with_reserved_ident_scope(reserved_idents, |this| {
             let (this_binding, param_names) =
                 this.method_params_and_binding(is_method, params, body);
@@ -1246,7 +1282,7 @@ impl<'r> JsPrinter<'r> {
                 if needs_paren {
                     this.write_char('(');
                 }
-                this.print_expression(expr, 0);
+                this.print_expression(expr, if needs_paren || parenthesized { 0 } else { head });
                 if needs_paren {
                     this.write_char(')');
                 }
@@ -1255,6 +1291,9 @@ impl<'r> JsPrinter<'r> {
 
             this.print_function_body_block(body, return_unit, directive, this_binding.as_ref());
         });
+        if parenthesized {
+            self.write_char(')');
+        }
     }
 
     pub(super) fn reserve_idents_in_current_scope(&mut self, idents: &[Ident]) {
@@ -1366,7 +1405,7 @@ impl<'r> JsPrinter<'r> {
         // A directive must be the first statement of the body, so it comes
         // before `let self = this`.
         if let Some(directive) = directive {
-            self.write(directive);
+            self.write_decoded_internal_string(directive);
             self.write_char(';');
             self.newline();
         }
@@ -1445,39 +1484,114 @@ impl<'r> JsPrinter<'r> {
         self.print_case_body(&clause.clause);
     }
 
-    /// Check if an expression needs parentheses when used as a statement
-    fn expr_needs_paren(&self, expr: Expr) -> bool {
-        let a = self.a;
-        match a.ek(expr) {
-            ExprKind::Call(func, _, _) => matches!(a.ek(func), ExprKind::RawJsCode(_)),
-            ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
-            ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
-            _ => false,
+    /// Whether an expression that is a statement needs parentheses: whether its
+    /// text begins as another statement does. OCaml (`exp_need_paren`) asks only
+    /// for the kind of the whole expression. The operand that begins it decides:
+    /// below a level that puts it in parentheses, none does.
+    ///
+    /// One step per node on the way to that operand, and the fields of an
+    /// object there up to the second that prints; `steps` counts both. The names
+    /// of nested labels are hashed, once each: only an unused object of one
+    /// field under a `Some` has any.
+    fn statement_needs_paren(a: &JsArena, expr: Expr, steps: &mut usize) -> bool {
+        // Most statements are a call of a name or of a member of one.
+        let mut at = expr;
+        let mut level = 0;
+        // The object of one field that is a block, and the names it is in.
+        let mut labels: HashSet<&str> = HashSet::default();
+        let mut under_some = false;
+        let mut whole = true;
+        loop {
+            *steps += 1;
+            (at, level) = match a.ek(at) {
+                ExprKind::Var(_) | ExprKind::Qualified(_) => return false,
+                ExprKind::Call(callee, ..) => match a.ek(callee) {
+                    ExprKind::Var(_) | ExprKind::Qualified(_) => return false,
+                    // The callee has parentheses of its own.
+                    ExprKind::Fun(_) => return false,
+                    ExprKind::RawJsCode(_) => return whole,
+                    _ => (callee, 15),
+                },
+                ExprKind::StaticIndex(object, ..)
+                | ExprKind::ArrayIndex(object, _)
+                | ExprKind::Length(object, _)
+                | ExprKind::CamlBlockTag(object, _)
+                | ExprKind::FlatCall(object, _)
+                | ExprKind::TaggedTemplate(object, ..) => (object, 15),
+                ExprKind::OptionalBlock(inner, true) => {
+                    under_some |= whole;
+                    at = inner;
+                    continue;
+                }
+                ExprKind::Fun(f) => return a.fun(f).is_method || whole && !under_some,
+                ExprKind::RawJsCode(info) => return whole && !under_some && !a.raw(info).is_stmt,
+                ExprKind::Seq(first, _) if level == 0 => (first, 0),
+                ExprKind::Cond(test, ..) if level <= 1 => (test, 3),
+                ExprKind::Bin(op, left, _) => {
+                    let (out, lft, _) = op_precedence(op);
+                    let shift = matches!(op, BinOp::Lsl | BinOp::Lsr | BinOp::Asr);
+                    if level > out || shift || is_zero(a, op, left) {
+                        return false;
+                    }
+                    (left, lft)
+                }
+                ExprKind::StringAppend(left, _) if level <= 11 => (left, 11),
+                ExprKind::IsNullOrUndefined(value) if level <= 8 => (value, 8),
+                ExprKind::In(key, _) if level <= 9 => (key, 9),
+                ExprKind::Object(_) | ExprKind::CamlBlock(..) if level <= 1 => {
+                    if !under_some {
+                        return is_object(a, at);
+                    }
+                    match labelled_field(a, at, steps) {
+                        Labelled::Empty => return false,
+                        Labelled::Tag => return false,
+                        Labelled::No => return is_object(a, at),
+                        Labelled::Field(label, _) if !labels.insert(label) => return true,
+                        // The field is a statement in its turn.
+                        Labelled::Field(_, value) => {
+                            at = value;
+                            level = 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => return false,
+            };
+            whole = false;
+            // What begins a longer text is no block with a label.
+            under_some = false;
         }
     }
 
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
-        match a.ek(expr) {
+        match a.ek(strip_some(a, expr)) {
+            // `Some({f(); x})`: OCaml writes `() => f(), x`, two arguments.
+            ExprKind::Seq(..) => true,
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
-            // An array record prints as an array literal, which needs no
-            // parentheses (compiler/core/js_dump.ml `exp_need_paren`).
-            ExprKind::CamlBlock(_, _, tag_info) => match a.tag(tag_info) {
-                crate::lambda::TagInfo::Record(record) => !record.array,
-                crate::lambda::TagInfo::Module(_)
-                | crate::lambda::TagInfo::PolyVar(_)
-                | crate::lambda::TagInfo::Extension
-                | crate::lambda::TagInfo::RecordExt { .. }
-                | crate::lambda::TagInfo::RecordInlined(_)
-                | crate::lambda::TagInfo::Constructor(_) => true,
-                crate::lambda::TagInfo::Tuple
-                | crate::lambda::TagInfo::ModuleExport(_)
-                | crate::lambda::TagInfo::Some
-                | crate::lambda::TagInfo::SomeNotNested => false,
-            },
-            ExprKind::OptionalBlock(inner, true) => self.arrow_expr_needs_paren(inner),
+            ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
             _ => false,
+        }
+    }
+
+    /// What is spread: an arrow function needs no parentheses there.
+    fn print_spread(&mut self, expr: Expr) {
+        let function = matches!(self.a.ek(strip_some(self.a, expr)), ExprKind::Fun(_));
+        self.print_expression(expr, if function { 1 } else { 13 });
+    }
+
+    /// The level of an expression that needs no parentheses where it stands,
+    /// for which OCaml has `level`: what JavaScript has at another level than
+    /// OCaml keeps OCaml's text, which is right there. O(1).
+    fn free_level(&self, expr: Expr, level: u8) -> u8 {
+        let a = self.a;
+        match a.ek(strip_some(a, expr)) {
+            ExprKind::Fun(_) => level.min(1),
+            ExprKind::In(..) if level <= 12 => level.min(1),
+            ExprKind::Typeof(_) => level.min(13),
+            ExprKind::Call(callee, ..) if is_operator_name(a, callee) => level.min(13),
+            _ => level,
         }
     }
 
@@ -1570,7 +1684,8 @@ impl<'r> JsPrinter<'r> {
         let a = self.a;
         self.paren_if(level > 15, |this| {
             this.paren_if(matches!(a.ek(jsx.callee), ExprKind::Fun(_)), |this| {
-                this.print_expression(jsx.callee, 15);
+                let function = matches!(a.ek(jsx.callee), ExprKind::Fun(_));
+                this.print_expression(jsx.callee, if function { 1 } else { 15 });
             });
             this.write_char('(');
             this.print_call_argument(jsx.tag, level);
@@ -1651,10 +1766,11 @@ impl<'r> JsPrinter<'r> {
     }
 
     /// `e == null`, which binds like `===` (js_dump.ml `Is_null_or_undefined`).
-    fn print_null_check(&mut self, e: Expr, level: u8) {
+    fn print_null_check(&mut self, e: Expr, level: u8, head: u8) {
         let (out, lft, _) = op_precedence(BinOp::EqEqEq);
+        let head = if level > out { 0 } else { head };
         self.paren_if(level > out, |this| {
-            this.print_expression(e, lft);
+            this.print_expression(e, lft | head);
             this.write(" == null");
         });
     }
@@ -1662,6 +1778,8 @@ impl<'r> JsPrinter<'r> {
     /// Print an expression description
     fn print_expression_desc(&mut self, desc: ExprKind, level: u8) {
         let a = self.a;
+        let (place, level) = (level & place::ALL, level & !place::ALL);
+        let head = place & place::HEAD;
         match desc {
             ExprKind::Null => {
                 self.write("null");
@@ -1684,7 +1802,7 @@ impl<'r> JsPrinter<'r> {
             }
 
             ExprKind::Number(n) => {
-                self.print_number(a.number(n), level);
+                self.print_number(a.number(n), level | place & place::MINUS);
             }
 
             ExprKind::Str(txt) => {
@@ -1745,14 +1863,17 @@ impl<'r> JsPrinter<'r> {
             }
 
             ExprKind::Cond(cond, then_, else_) => {
+                let parenthesized = level > 1;
+                // JavaScript allows `in` between the `?` and the `:`.
+                let head = if parenthesized { 0 } else { head };
                 let print_cond = |this: &mut Self| {
-                    this.print_expression(cond, 3);
+                    this.print_expression(cond, 3 | head);
                     this.write(" ? ");
-                    this.with_indent(1, |this| this.print_expression(then_, 3));
+                    this.with_indent(1, |this| this.print_expression(then_, BRANCH));
                     this.write(" : ");
-                    this.with_indent(1, |this| this.print_expression(else_, 3));
+                    this.with_indent(1, |this| this.print_expression(else_, BRANCH | head));
                 };
-                if level > 2 {
+                if parenthesized {
                     self.print_paren_vgroup(1, print_cond);
                 } else {
                     print_cond(self);
@@ -1765,16 +1886,24 @@ impl<'r> JsPrinter<'r> {
                 {
                     match a.number(n) {
                         Number::Int { i: 0, .. } => {
+                            // `-` before `-x` or `-1` is a decrement in
+                            // OCaml's text.
+                            if place & place::MINUS != 0 && level <= 13 {
+                                self.space();
+                            }
                             self.paren_if(level > 13, |this| {
                                 this.write_char('-');
-                                this.print_expression(right, 13);
+                                this.print_expression(right, 13 | place::PREFIX | place::MINUS);
                             });
                             return;
                         }
                         Number::Float(float) if float.f == "0." => {
+                            if place & place::MINUS != 0 && level <= 13 {
+                                self.space();
+                            }
                             self.paren_if(level > 13, |this| {
                                 this.write("- ");
-                                this.print_expression(right, 13);
+                                this.print_expression(right, 13 | place::PREFIX);
                             });
                             return;
                         }
@@ -1785,60 +1914,77 @@ impl<'r> JsPrinter<'r> {
                 if op == BinOp::Or
                     && let Some(target) = self.nullish_or_target(left, right)
                 {
-                    self.print_null_check(target, level);
+                    self.print_null_check(target, level, head);
                     return;
                 }
 
                 let (out, lft, rght) = op_precedence(op);
                 // OCaml keeps shift operators parenthesized even in low-precedence
                 // contexts to preserve the backend's conservative JS byte shape.
-                let needs_paren = level > out || matches!(op, BinOp::Lsl | BinOp::Lsr | BinOp::Asr);
+                let needs_paren = level > out
+                    || match op {
+                        BinOp::Lsl | BinOp::Lsr | BinOp::Asr => true,
+                        BinOp::Pow => place & place::PREFIX != 0,
+                        _ => false,
+                    };
+                let head = if needs_paren { 0 } else { head };
                 self.paren_if(needs_paren, |this| {
-                    this.print_expression(left, lft);
+                    this.print_expression(left, lft | head);
                     this.space();
                     this.write(op.to_js_string());
                     this.space();
-                    this.print_expression(right, rght);
+                    this.print_expression(right, rght | head);
                 });
             }
 
             ExprKind::JsNot(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write_char('!');
-                    this.print_expression(e, 13);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
             ExprKind::JsBnot(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write_char('~');
-                    this.print_expression(e, 13);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
-            ExprKind::Typeof(e) => {
-                self.write("typeof ");
+            // OCaml gives it no level, and `typeof x.length` is the type of the
+            // length.
+            ExprKind::Typeof(e) => self.paren_if(level > 13, |this| {
+                this.write("typeof ");
                 if matches!(a.ek(e), ExprKind::Fun(_)) {
-                    self.write_char('(');
-                    self.print_expression(e, 13);
-                    self.write_char(')');
+                    this.write_char('(');
+                    this.print_expression(e, 1);
+                    this.write_char(')');
                 } else {
-                    self.print_expression(e, 13);
+                    this.print_expression(e, 13 | place::PREFIX);
                 }
-            }
+            }),
 
+            // `in` binds as `<` does. OCaml has its operands at level 0 and
+            // itself at 12 (js_dump.ml `In`): `"k" in c ? a : b` for a test of
+            // `c ? a : b`. An object needs no parentheses on the right.
             ExprKind::In(prop, obj) => {
-                self.paren_if(level > 12, |this| {
-                    this.print_expression(prop, 0);
+                let (out, lft, rght) = op_precedence(BinOp::Lt);
+                self.paren_if(level > out || head != 0, |this| {
+                    this.print_expression(prop, lft);
                     this.write(" in ");
-                    this.print_expression(obj, 0);
+                    let object = matches!(
+                        a.ek(strip_some(a, obj)),
+                        ExprKind::Object(_) | ExprKind::CamlBlock(..)
+                    );
+                    this.print_expression(obj, if object { 1 } else { rght });
                 });
             }
 
             ExprKind::Call(func, args, _) => {
                 let args = a.exprs(args);
 
-                let needs_paren = level > 15;
+                // `delete(x)` prints as a call and is a prefix operator.
+                let needs_paren = level > 13 && (level > 15 || is_operator_name(a, func));
                 if needs_paren {
                     self.write_char('(');
                 }
@@ -1846,7 +1992,7 @@ impl<'r> JsPrinter<'r> {
                 // Wrap function expressions in parens
                 if matches!(a.ek(func), ExprKind::Fun(_)) {
                     self.write_char('(');
-                    self.print_expression(func, 15);
+                    self.print_expression(func, 1);
                     self.write_char(')');
                 } else {
                     self.print_expression(func, 15);
@@ -1953,7 +2099,7 @@ impl<'r> JsPrinter<'r> {
                 });
             }
 
-            ExprKind::IsNullOrUndefined(e) => self.print_null_check(e, level),
+            ExprKind::IsNullOrUndefined(e) => self.print_null_check(e, level, head),
 
             ExprKind::StringAppend(e1, e2) => {
                 let (out, lft, rght) = op_precedence(BinOp::Plus);
@@ -1975,6 +2121,8 @@ impl<'r> JsPrinter<'r> {
                     directive: info.directive.map(|d| a.text(d)),
                     function_ident: None,
                     reserved_idents: None,
+                    operand: level > BRANCH,
+                    head,
                 });
             }
 
@@ -1985,7 +2133,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Await(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write("await ");
-                    this.print_expression(e, 13);
+                    this.print_expression(e, 13 | place::PREFIX);
                 });
             }
 
@@ -2005,7 +2153,7 @@ impl<'r> JsPrinter<'r> {
                         this.write(", ");
                     }
                     this.write("...__rest}) => __rest)(");
-                    this.print_expression(source, 0);
+                    this.print_expression(source, 1);
                     this.write_char(')');
                 });
             }
@@ -2013,19 +2161,22 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Spread(e) => {
                 self.paren_if(level > 13, |this| {
                     this.write("...");
-                    this.print_expression(e, 13);
+                    this.print_spread(e);
                 });
             }
 
             ExprKind::TaggedTemplate(tag, strings, values) => {
                 let values = a.exprs(values);
-                self.print_expression(tag, level);
+                // OCaml prints the tag at the level around the template.
+                self.print_expression(tag, level.max(15));
                 self.write_char('`');
                 for (i, source) in a.tagged(strings).iter().enumerate() {
                     self.write_decoded_internal_string(source);
                     if i < values.len() {
                         self.write("${");
-                        self.print_expression(values[i], 0);
+                        // OCaml has the level around the template
+                        // (js_dump.ml:680).
+                        self.print_expression(values[i], self.free_level(values[i], level));
                         self.write_char('}');
                     }
                 }
@@ -2070,7 +2221,6 @@ impl<'r> JsPrinter<'r> {
         elements: &'r [Expr],
         tag_info: &'r crate::lambda::TagInfo,
     ) {
-        use crate::lambda::TagInfo;
         let a = self.a;
 
         if matches!(tag_info, TagInfo::Extension | TagInfo::RecordExt { .. }) {
@@ -2424,7 +2574,7 @@ impl<'r> JsPrinter<'r> {
         match name {
             PropName::Spread | PropName::RecordSpread => {
                 self.write("...");
-                self.print_expression(value, 13);
+                self.print_spread(value);
             }
             PropName::Lit(_) | PropName::Symbol => {
                 self.print_property_name(name);
@@ -2537,6 +2687,7 @@ impl<'r> JsPrinter<'r> {
 
     /// Print a number
     fn print_number(&mut self, n: &Number, level: u8) {
+        let (minus, level) = (level & place::MINUS != 0, level & !place::MINUS);
         let s = match n {
             Number::Float(f) => normalize_float_literal_for_js(&f.f),
             Number::Int { i, c: Some(c) } => {
@@ -2554,6 +2705,8 @@ impl<'r> JsPrinter<'r> {
 
         if needs_paren {
             self.write_char('(');
+        } else if minus && s.starts_with('-') {
+            self.space();
         }
         self.write(&s);
         if needs_paren {
@@ -2876,6 +3029,150 @@ fn variant_tag_to_switch(tag: &crate::types::VariantTag) -> Option<SwitchCaseTag
         crate::types::VariantLiteralTag::Null => Some(SwitchCaseTag::Null),
         crate::types::VariantLiteralTag::Undefined => Some(SwitchCaseTag::Undefined),
     }
+}
+
+/// Whether `left` and `op` print as a minus alone: `0 - x` is `-x`.
+fn is_zero(a: &JsArena, op: BinOp, left: Expr) -> bool {
+    op == BinOp::Minus
+        && match a.ek(left) {
+            ExprKind::Number(n) => match a.number(n) {
+                Number::Int { i, .. } => *i == 0,
+                Number::Float(float) => float.f == "0.",
+                Number::BigInt(_) => false,
+            },
+            _ => false,
+        }
+}
+
+/// Whether an object or a block prints as an object literal and not as an array
+/// (js_dump.ml `exp_need_paren`). O(1).
+fn is_object(a: &JsArena, expr: Expr) -> bool {
+    match a.ek(expr) {
+        ExprKind::Object(_) => true,
+        ExprKind::CamlBlock(_, _, tag) => match a.tag(tag) {
+            TagInfo::Record(record) => !record.array,
+            TagInfo::Module(_)
+            | TagInfo::PolyVar(_)
+            | TagInfo::Extension
+            | TagInfo::RecordExt { .. }
+            | TagInfo::RecordInlined(_)
+            | TagInfo::Constructor(_) => true,
+            TagInfo::Tuple | TagInfo::ModuleExport(_) | TagInfo::Some | TagInfo::SomeNotNested => {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+/// An object as the block its text is where a statement begins.
+enum Labelled<'a> {
+    /// `{}`.
+    Empty,
+    /// `{ a: f() }`: a label and a statement.
+    Field(&'a str, Expr),
+    /// One field that is a name or a constant: `{ RE_EXN_ID: A }`.
+    Tag,
+    /// Two fields, or one whose name is no label: no JavaScript.
+    No,
+}
+
+/// The block an object prints as. OCaml writes that for an unused object under
+/// a `Some`, and its text stays where it does the same. O(fields), one of
+/// `steps` each, up to the second that prints.
+fn labelled_field<'a>(a: &'a JsArena, expr: Expr, steps: &mut usize) -> Labelled<'a> {
+    let mut only = Labelled::Empty;
+    // Another field, or `false` when there is one already.
+    let mut field = |name: &'a str, value: Option<Expr>| {
+        *steps += 1;
+        let first = matches!(only, Labelled::Empty);
+        only = match value {
+            _ if !first || !is_label(name) => Labelled::No,
+            Some(value) => Labelled::Field(name, value),
+            None => Labelled::Tag,
+        };
+        !matches!(only, Labelled::No)
+    };
+    match a.ek(expr) {
+        ExprKind::Object(props) => {
+            for (name, value) in a.props(props) {
+                let name = match name {
+                    PropName::Lit(name) => a.text(*name),
+                    // No label.
+                    PropName::Spread | PropName::RecordSpread | PropName::Symbol => "",
+                };
+                if !field(name, Some(*value)) {
+                    break;
+                }
+            }
+        }
+        ExprKind::CamlBlock(elements, _, tag) => {
+            let elements = a.exprs(elements);
+            let mut record = |names: &'a [(String, bool)]| {
+                for (value, (name, optional)) in elements.iter().zip(names) {
+                    let omitted = *optional && is_undefined_literal(a, *value);
+                    if !omitted && !field(name, Some(*value)) {
+                        break;
+                    }
+                }
+            };
+            match a.tag(tag) {
+                TagInfo::Record(info) => record(&info.fields),
+                TagInfo::RecordInlined(info) => {
+                    record(&info.fields);
+                    if let VariantBlock::Tagged(tag) = &*info.runtime {
+                        field(tag.tag_name.as_deref().unwrap_or("TAG"), None);
+                    }
+                }
+                TagInfo::Module(names) => {
+                    for (value, name) in elements.iter().zip(names) {
+                        if !field(name, Some(*value)) {
+                            break;
+                        }
+                    }
+                }
+                TagInfo::Extension | TagInfo::RecordExt { .. } if elements.len() == 1 => {
+                    field("RE_EXN_ID", None);
+                }
+                // A tag and a payload.
+                _ => only = Labelled::No,
+            }
+        }
+        _ => unreachable!("not an object"),
+    }
+    only
+}
+
+/// Whether `name` is a label in a module and in a script. O(length).
+fn is_label(name: &str) -> bool {
+    property_access_uses_dot(name)
+        && name != "__proto__"
+        && !oxc_syntax::keyword::is_reserved_keyword(name)
+}
+
+/// What prints for `expr`: a `Some` whose value needs no box prints as the
+/// value. O(depth of the `Some`s).
+fn strip_some(a: &JsArena, mut expr: Expr) -> Expr {
+    while let ExprKind::OptionalBlock(inner, true) = a.ek(expr) {
+        expr = inner;
+    }
+    expr
+}
+
+/// Whether a call of `callee` is a prefix operator: an external with the name
+/// of one. O(1).
+pub(crate) fn is_operator_name(a: &JsArena, callee: Expr) -> bool {
+    let ExprKind::Var(id) = a.ek(callee) else {
+        return false;
+    };
+    let id = a.ident(id);
+    (id.stamp() == 0 || id.is_js()) && is_prefix_operator(id.name())
+}
+
+/// Whether a call of the global `name` is an operator in the text OCaml
+/// writes: `delete(x)`. O(1).
+pub(crate) fn is_prefix_operator(name: &str) -> bool {
+    matches!(name, "delete" | "void" | "typeof" | "await")
 }
 
 fn is_undefined_literal(a: &JsArena, expr: Expr) -> bool {
@@ -3717,9 +4014,24 @@ fn printed_ident_name(id: &Ident) -> Cow<'_, str> {
     }
 }
 
+/// Whether an imported value prints as a name and dots: the name of an
+/// external is an identifier, but the first name of its `@scope` is any string.
+/// OCaml asks this of the whole tag and not of what a member is read of
+/// (js_dump.ml:144), and writes `<X["a-b"].c />`, which is no JavaScript.
+pub(crate) fn is_dotted_import(kind: &Kind, member: &str) -> bool {
+    match kind {
+        Kind::Ml | Kind::Runtime | Kind::External { default: true, .. } => true,
+        Kind::External { .. } => property_access_uses_dot(member),
+    }
+}
+
 fn is_jsx_member_expression(a: &JsArena, e: Expr) -> bool {
     match a.ek(e) {
-        ExprKind::Var(_) | ExprKind::Qualified(_) => true,
+        ExprKind::Var(_) => true,
+        ExprKind::Qualified(q) => {
+            let (module, member) = a.qual(q);
+            member.is_none_or(|member| is_dotted_import(&module.kind, member))
+        }
         ExprKind::StaticIndex(obj, name, _) => {
             property_access_uses_dot(a.text(name)) && is_jsx_member_expression(a, obj)
         }
@@ -3743,10 +4055,7 @@ fn is_jsx_tag(a: &JsArena, tag: Expr) -> bool {
                 Some(_) if matches!(module.kind, Kind::External { default: true, .. }) => {
                     is_jsx_value_name(&printed_ident_name(&module.id))
                 }
-                Some(name) => match module.kind {
-                    Kind::Ml | Kind::Runtime => true,
-                    Kind::External { .. } => property_access_uses_dot(name),
-                },
+                Some(name) => is_dotted_import(&module.kind, name),
             }
         }
         ExprKind::StaticIndex(..) => is_jsx_member_expression(a, tag),
@@ -4282,6 +4591,356 @@ mod tests {
             &mut j,
         );
         assert_eq!(print_expr(&j, expr), "- x");
+    }
+
+    /// What JavaScript needs parentheses for and OCaml prints without: its text
+    /// for `changed` does not parse or is another program, and for `kept` it is
+    /// right. `tests/build_tests/js_operand_parentheses` runs these programs.
+    #[test]
+    fn parentheses_ocaml_leaves_out() {
+        use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+        const EXTERNALS: &str = r#"
+external g: unit => unit = "g"
+external num: unit => int = "num"
+external bool: unit => bool = "bool"
+external use: 'a => unit = "use"
+external any: 'a => 'b = "%identity"
+external ignore: 'a => unit = "%ignore"
+external pow: (float, float) => float = "%pow"
+external bigpow: (bigint, bigint) => bigint = "%pow"
+external bignot: bigint => bigint = "%bitnot_bigint"
+external neg: float => float = "%negfloat"
+external sub: (float, float) => float = "%subfloat"
+external not: bool => bool = "%boolnot"
+external typeof: 'a => string = "%typeof"
+external has: ('a, string) => bool = "%dict_has"
+external eq: ('a, 'a) => bool = "%eq"
+external void: 'a => float = "void"
+@get external length: 'a => int = "length"
+external subint: (int, int) => int = "%subint"
+external less: (int, int) => bool = "%lessthan"
+external isType: 'a => string = "typeof"
+@val external sql: taggedTemplate<'a, 'b> = "sql"
+type box = {content: int, other: int}
+type optional = {maybe: int, more?: int}
+type tag = taggedTemplate<int, int>
+type shape = Circle(int) | Inline({x: int}) | Dot
+exception Failed(int)
+"#;
+        let changed = [
+            (
+                "let f = () => use(x => Some({use(x); num()}))",
+                "x => (use(x), num())",
+            ),
+            (
+                "let f = () => [x => Some(Some({use(x); num()}))]",
+                "[x => Primitive_option.some((use(x), num()))]",
+            ),
+            (
+                "let f = () => { ignore(Some({\"a\": num(), \"b\": num()})); g() }",
+                "({ a: num(), b: num() });",
+            ),
+            (
+                "let f = () => { ignore(Some({content: num(), other: 1})); g() }",
+                "({ content: num(), other: 1 });",
+            ),
+            (
+                "let f = () => { ignore(Some(Circle(num()))); g() }",
+                "({ TAG: \"Circle\", _0: num() });",
+            ),
+            (
+                "let f = () => { ignore(Some(#circle(num()))); g() }",
+                "({ NAME: \"circle\", VAL: num() });",
+            ),
+            (
+                "let f = () => { ignore(Some({\"class\": num()})); g() }",
+                "({ class: num() });",
+            ),
+            (
+                "let f = () => { ignore(Some({\"a-b\": num()})); g() }",
+                "({ \"a-b\": num() });",
+            ),
+            (
+                "let f = () => { ignore(Some({\"a\": {\"a\": num()}})); g() }",
+                "({ a: { a: num() } });",
+            ),
+            (
+                "let f = () => { ignore(Some({\"a\": {\"b\": num(), \"c\": 1}})); g() }",
+                "({ a: { b: num(), c: 1 } });",
+            ),
+            (
+                "let f = () => { ignore(Some({ignore(Some({\"a\": num(), \"b\": 1})); num()})); g() }",
+                "({ a: num(), b: 1 }, num());",
+            ),
+            ("let f = (x, y) => neg(pow(x, y))", "return - (x ** y);"),
+            ("let f = (x, y) => sub(0., pow(x, y))", "return - (x ** y);"),
+            (
+                "let f = (x, y) => bignot(bigpow(x, y))",
+                "return ~(x ** y);",
+            ),
+            ("let f = (x, y) => not(any(pow(x, y)))", "return !(x ** y);"),
+            (
+                "let f = (x, y) => typeof(pow(x, y))",
+                "return typeof (x ** y);",
+            ),
+            (
+                "let f = (x, y) => pow(any(typeof(x)), y)",
+                "return (typeof x) ** y;",
+            ),
+            (
+                "let f = (x, y) => pow(void(x), y)",
+                "return (void(x)) ** y;",
+            ),
+            (
+                "let f = x => length(typeof(x))",
+                "return (typeof x).length;",
+            ),
+            (
+                "let f = (x, y) => has(bool() ? x : y, \"k\")",
+                "return \"k\" in ( bool() ? x : y );",
+            ),
+            (
+                "let f = (x, k) => has(x, bool() ? k : \"z\")",
+                "return ( bool() ? k : \"z\" ) in x;",
+            ),
+            (
+                "let f = h => eq(any(h), any(x => pow(x, x)))",
+                "return h === (x => x ** x);",
+            ),
+            (
+                "let f = h => eq(any(x => pow(x, x)), any(h))",
+                "return (x => x ** x) === h;",
+            ),
+            (
+                "let f = () => length(Some(x => pow(x, x)))",
+                "return (x => x ** x).length;",
+            ),
+            (
+                "let f = () => not(any(x => pow(x, x)))",
+                "return !(x => x ** x);",
+            ),
+            (
+                "let f = () => typeof(Some(x => pow(x, x)))",
+                "return typeof (x => x ** x);",
+            ),
+            (
+                "let f = xs => for x of {g(); xs} { use(x) }",
+                "for (let x of (g(), xs)) {",
+            ),
+            (
+                "let f = n => for i in {g(); n} to 3 { use(i) }",
+                "for (let i = (g(), n); i <= 3; ++i) {",
+            ),
+            // The operand that begins the statement decides.
+            (
+                r#"let f = () => { ignore(any(Some({ignore(Some({"a": num()})); num()}))); g() }"#,
+                "({ a: num() }, num());",
+            ),
+            (
+                r#"let f = () => { ignore(Some(Inline({x: num()}))); g() }"#,
+                r#"({ TAG: "Inline", x: num() });"#,
+            ),
+            (
+                r#"let f = () => { ignore(Some(Failed(num()))); g() }"#,
+                "({ RE_EXN_ID: Failed, _1: num() });",
+            ),
+            (
+                r#"let f = () => { ignore(Some({"__proto__": num()})); g() }"#,
+                r#"({ ["__proto__"]: num() });"#,
+            ),
+            // `in` in the head of a loop, outside brackets.
+            (
+                r#"let f = (d, n) => for i in has(d, "k") ? 1 : 2 to n { use(i) }"#,
+                r#"for (let i = ("k" in d) ? 1 : 2; i <= n; ++i) {"#,
+            ),
+            (
+                r#"let f = d => for i in 0 to has(d, "k") ? 1 : 2 { use(i) }"#,
+                r#"for (let i = 0, i_finish = ("k" in d) ? 1 : 2; i <= i_finish; ++i) {"#,
+            ),
+            (
+                r#"let f = d => for i in any(() => has(d, "k")) to 2 { use(i) }"#,
+                r#"for (let i = () => ("k" in d); i <= 2; ++i) {"#,
+            ),
+            // `--` is a decrement.
+            ("let f = x => subint(0, any(neg(x)))", "return - - x | 0;"),
+            ("let f = () => subint(0, any(-1.5))", "return - -1.5 | 0;"),
+            // The external `void` is an operator.
+            ("let f = x => length(void(x))", "return (void(x)).length;"),
+            ("let f = x => any(void(x))(1)", "return (void(x))(1);"),
+            (
+                "let f = x => length(isType(x))",
+                "return (typeof(x)).length;",
+            ),
+            (
+                "let f = x => length(sql`a${any(x)}`)",
+                "return sql`a${x}`.length;",
+            ),
+            // `<` binds as `in` does.
+            (
+                r#"let f = (x, y) => has(any(less(x, y)), "k")"#,
+                r#"return "k" in (x < y);"#,
+            ),
+            (
+                "let f = x => { let t: tag = any(1); t`a${x}` }",
+                "return (1)`a${x}`;",
+            ),
+        ];
+        let kept = [
+            (
+                "let f = () => { ignore(Some({\"a\": num()})); g() }",
+                "{ { a: num() }; g(); }",
+            ),
+            (
+                "let f = () => { ignore(Some({\"a\": {\"b\": num()}})); g() }",
+                "{ { a: { b: num() } }; g(); }",
+            ),
+            (
+                "let f = () => { ignore((Some(x => pow(x, x)), num())); g() }",
+                "{ x => x ** x; num(); g(); }",
+            ),
+            ("let f = (x, y) => pow(neg(x), y)", "return (- x) ** y;"),
+            ("let f = (x, y) => pow(x, neg(y))", "return x ** - y;"),
+            (
+                "let f = (x, y, z) => pow(x, pow(y, z))",
+                "return x ** y ** z;",
+            ),
+            (
+                "let f = x => has({\"a\": num(), \"b\": x}, \"a\")",
+                "return \"a\" in { a: num(), b: x };",
+            ),
+            (
+                "let f = (x, y) => use(bool() ? any(z => pow(z, x)) : y)",
+                "use(bool() ? z => z ** x : y);",
+            ),
+            (
+                r#"let f = () => { ignore(Some(({maybe: num()}: optional))); g() }"#,
+                "{ { maybe: num() }; g(); }",
+            ),
+            (
+                r#"let f = d => for i in any([has(d, "k")]) to 2 { use(i) }"#,
+                r#"for (let i = ["k" in d]; i <= 2; ++i) {"#,
+            ),
+            // OCaml has a value in a tagged template at the level around it.
+            (
+                "let f = (x, y) => length(sql`a${any(bool() ? x : y)}`)",
+                "return sql`a${( bool() ? x : y )}`.length;",
+            ),
+            (
+                "let f = () => length(sql`a${any(x => pow(x, x))}`)",
+                "return sql`a${x => x ** x}`.length;",
+            ),
+            (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
+        ];
+        for (source, expected) in changed.into_iter().chain(kept) {
+            let options = CompilerOptions {
+                nopervasives: true,
+                ..CompilerOptions::default()
+            };
+            let source = format!("{EXTERNALS}{source}");
+            let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+    }
+
+    /// Steps of the question whether a statement needs parentheses, in the nodes
+    /// it reads: linear, and without recursion on a small stack.
+    #[test]
+    fn a_statement_reads_what_begins_it_once() {
+        fn steps(depth: usize, make: impl Fn(&mut JsArena, Expr, usize) -> Expr) -> (bool, usize) {
+            let mut a = JsArena::new();
+            let x = Ident::create_local("x");
+            let mut value = JE::call(JE::var(x, &mut a), &[], CallInfo::default(), &mut a);
+            for at in 0..depth {
+                value = make(&mut a, value, at);
+            }
+            let mut steps = 0;
+            (
+                JsPrinter::statement_needs_paren(&a, value, &mut steps),
+                steps,
+            )
+        }
+        fn run() {
+            for depth in [1_000, 10_000] {
+                let labels = |a: &mut JsArena, value, at| {
+                    let name = a.str(&format!("a{at}"));
+                    let props = a.prop_list(&[(PropName::Lit(name), value)]);
+                    let object = JE::new(ExprKind::Object(props), a);
+                    JE::new(ExprKind::OptionalBlock(object, true), a)
+                };
+                assert_eq!(steps(depth, labels), (false, 3 * depth + 1), "labels");
+                let somes =
+                    |a: &mut JsArena, value, _| JE::new(ExprKind::OptionalBlock(value, true), a);
+                assert_eq!(steps(depth, somes), (false, depth + 1), "Somes");
+                let firsts = |a: &mut JsArena, value, _| JE::new(ExprKind::Seq(value, value), a);
+                assert_eq!(steps(depth, firsts), (false, depth + 1), "first parts");
+                let members =
+                    |a: &mut JsArena, value, _| JE::new(ExprKind::ArrayIndex(value, value), a);
+                assert_eq!(steps(depth, members), (false, depth + 1), "members");
+            }
+            // The second field that prints ends the question.
+            let wide = |a: &mut JsArena, value, _| {
+                let name = a.str("a");
+                let props = a.prop_list(&[(PropName::Lit(name), value); 10_000]);
+                let object = JE::new(ExprKind::Object(props), a);
+                JE::new(ExprKind::OptionalBlock(object, true), a)
+            };
+            assert_eq!(steps(1, wide), (true, 4), "fields");
+        }
+        let run = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(run);
+        run.unwrap().join().unwrap();
+    }
+
+    /// A sequence has parentheses as the source of a record rest that is an
+    /// argument.
+    #[test]
+    fn the_source_of_a_record_rest_is_one_argument() {
+        let mut j = JsArena::new();
+        let (x, y) = (Ident::create_local("x"), Ident::create_local("y"));
+        let (x, y) = (JE::var(x, &mut j), JE::var(y, &mut j));
+        let both = JE::new(ExprKind::Seq(x, y), &mut j);
+        let fields = j.rest_id(vec![]);
+        let rest = JE::new(ExprKind::RecordRest(fields, both), &mut j);
+        assert_eq!(print_expr(&j, rest), "(({...__rest}) => __rest)((x, y))");
+    }
+
+    /// A tag of kept JSX is a name and dots. OCaml writes the first two as an
+    /// element, `<X["a-b"].c />`, which is no JavaScript, and the third as here.
+    #[test]
+    fn a_component_below_a_scope_that_is_no_name_is_a_call() {
+        use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+        const REACT: &str = r#"
+module React = {
+  type element
+  type component<'p>
+  type componentLike<'p, 'r> = 'p => 'r
+  external component: componentLike<'p, element> => component<'p> = "%identity"
+  @module("react/jsx-runtime") external jsx: (component<'p>, 'p) => element = "jsx"
+}
+module JsxC = { type props = {} }
+"#;
+        for (scope, expected) in [
+            (r#""a-b""#, r#"JsxRuntime.jsx(X["a-b"].c, {})"#),
+            (r#"("a-b", "d")"#, r#"JsxRuntime.jsx(X["a-b"].d.c, {})"#),
+            (r#"("d", "a-b")"#, r#"JsxRuntime.jsx(X.d["a-b"].c, {})"#),
+            (r#""d""#, "<X.d.c />"),
+        ] {
+            let source = format!(
+                "{REACT}module C = {{ type props = {{}}\n@module(\"x\") @scope({scope}) \
+                 external make: React.component<props> = \"c\" }}\nlet e = <C />"
+            );
+            let options = CompilerOptions {
+                nopervasives: true,
+                jsx_version: Some(4),
+                jsx_module: Some("React".into()),
+                jsx_preserve: true,
+                ..CompilerOptions::default()
+            };
+            let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
     }
 
     #[test]

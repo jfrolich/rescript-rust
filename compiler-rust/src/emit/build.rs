@@ -983,8 +983,25 @@ impl<'a, 'r> Build<'a, 'r> {
                 self.sequence(e, &mut expressions)?;
                 Expression::new_sequence_expression(SPAN, expressions, &self.b)
             }
+            ExprKind::Call(f, args, _)
+                if let Some(name) = walk::operator_call(a, f, a.exprs(args)) =>
+            {
+                let mut operands = self.args(a.exprs(args), level)?;
+                let operand = if operands.len() == 1 {
+                    operands.pop().expect("one operand").into_expression()
+                } else {
+                    let mut parts = self.b.vec();
+                    parts.extend(operands.into_iter().map(Argument::into_expression));
+                    Expression::new_sequence_expression(SPAN, parts, &self.b)
+                };
+                match name {
+                    "delete" => self.unary(U::Delete, operand),
+                    "void" => self.unary(U::Void, operand),
+                    "typeof" => self.unary(U::Typeof, operand),
+                    _ => Expression::new_await_expression(SPAN, operand, &self.b),
+                }
+            }
             ExprKind::Call(f, args, _) => {
-                walk::call_supported(a, f)?;
                 let mut call = CallExpression::new(
                     SPAN,
                     self.expr_at(f, 15)?,
@@ -1378,7 +1395,6 @@ impl<'a, 'r> Build<'a, 'r> {
         use crate::js_ir::ForDirection;
         let a = self.arena;
         let f = a.for_range(id);
-        walk::range_supported(a, f)?;
         let name = self.names.get(&a.ident(f.ident));
         let finish = walk::finish_binding(a, f.end).then(|| self.names.finish(s));
         let mut declarations = self.b.vec();
