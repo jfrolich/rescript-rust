@@ -10,6 +10,7 @@ use ahash::{AHashMap, AHashSet};
 use crate::cmi::persistent_env::CmjExportArity;
 use crate::ident::Ident;
 use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
+use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
@@ -139,6 +140,7 @@ pub fn simplify_in_arena(
 fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
     let mut groups = Vec::new();
     let last = toplevel_groups(a, &mut groups, lam);
+    remove_unreachable(a, &mut groups, last);
     let mut result = bind_exports(a, meta, last);
     for group in groups.into_iter().rev() {
         result = match group {
@@ -148,6 +150,69 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
         };
     }
     result
+}
+
+/// `Lam_dce.remove` (lam_dce.ml:41-90): drops the toplevel functions, aliases
+/// and other pure bindings that neither the exports `last` nor a group that
+/// has an effect reaches. An unused binding is gone by now; what is left are
+/// recursive groups, and what only they or a pure sequence head name.
+///
+/// Cost: one step per group. Only when a binding could go, one step per node
+/// of the values reached, until each such binding is.
+fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
+    // The bindings that stay only if something names them, by their value.
+    let mut unnamed: AHashMap<Ident, Lam> = AHashMap::new();
+    let mut work = Vec::new();
+    for group in groups.iter() {
+        match *group {
+            Group::Single(LetKind::Alias | LetKind::StrictOpt, id, value) => {
+                unnamed.insert(a.ident(id), value);
+            }
+            Group::Single(LetKind::Strict | LetKind::Variable, _, value) => work.push(value),
+            Group::Recursive(ids, values) => {
+                let values = a.list(values);
+                for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
+                    if matches!(a.node(*value), Node::Function { .. }) {
+                        unnamed.insert(*id, *value);
+                    } else {
+                        work.push(*value);
+                    }
+                }
+            }
+            Group::Nop(first) => {
+                if !no_side_effects(a, first) {
+                    work.push(first);
+                }
+            }
+        }
+    }
+    work.push(last);
+    while !unnamed.is_empty() {
+        let Some(lam) = work.pop() else { break };
+        if let Node::Var(id) | Node::Assign { id, .. } = a.node(lam)
+            && let Some(value) = unnamed.remove(&a.ident(id))
+        {
+            work.push(value);
+        }
+        a.iter_children(lam, |child| work.push(child));
+    }
+    if unnamed.is_empty() {
+        return;
+    }
+    groups.retain_mut(|group| match *group {
+        Group::Single(_, id, _) => !unnamed.contains_key(&a.ident(id)),
+        Group::Nop(_) => true,
+        Group::Recursive(ids, values) => {
+            let values = a.list(values);
+            let bindings = a.ident_run(ids, values.len()).iter().copied().zip(values.iter().copied());
+            let kept: Vec<_> = bindings.filter(|(id, _)| !unnamed.contains_key(id)).collect();
+            if kept.len() != values.len() && !kept.is_empty() {
+                let (ids, values) = a.bindings(&kept);
+                *group = Group::Recursive(ids, values);
+            }
+            !kept.is_empty()
+        }
+    });
 }
 
 /// A toplevel group (`Lam_group.t`).
@@ -730,5 +795,61 @@ mod regression_tests {
                 .1
                 .is_empty()
         );
+    }
+
+    /// What `remove_unreachable` keeps of five groups when the exports read
+    /// `last`: `t` (strict), `a` (an alias of `t`), and the functions `f` and
+    /// `g` of one group, each calling itself, `f` also reading `a`; with
+    /// `effect`, a statement that calls `g`.
+    fn kept(last: &str, effect: bool) -> Vec<String> {
+        let mut a = LamArena::new();
+        let (t, alias, f, g) = (id("t", 1), id("a", 2), id("f", 3), id("g", 4));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let of_t = a.var(t);
+        let (vf, va, vg) = (a.var(f), a.var(alias), a.var(g));
+        let body = a.seq_raw(vf, va);
+        let function = |a: &mut LamArena, body| {
+            a.function_(0, &[], body, crate::lambda::FunctionAttribute::default(), LamLoc::NONE)
+        };
+        let (ff, fg) = (function(&mut a, body), function(&mut a, vg));
+        let ids = [t, alias].map(|id| a.let_(LetKind::Strict, id, one, one));
+        let [t_id, alias_id] = ids.map(|lam| match a.node(lam) {
+            Node::Let { id, .. } => id,
+            _ => unreachable!(),
+        });
+        let (ids, values) = a.bindings(&[(f, ff), (g, fg)]);
+        let call = a.prim_raw(Primitive::Praise, &[vg], LamLoc::NONE);
+        let mut groups = vec![
+            Group::Single(LetKind::Strict, t_id, one),
+            Group::Single(LetKind::Alias, alias_id, of_t),
+            Group::Recursive(ids, values),
+            Group::Nop(if effect { call } else { vg }),
+        ];
+        let last = match last {
+            "f" => vf,
+            "g" => vg,
+            _ => one,
+        };
+        remove_unreachable(&mut a, &mut groups, last);
+        groups
+            .iter()
+            .flat_map(|group| match *group {
+                Group::Single(_, id, _) => vec![a.ident(id).name().to_string()],
+                Group::Recursive(ids, values) => a
+                    .ident_run(ids, a.list(values).len())
+                    .iter()
+                    .map(|id| id.name().to_string())
+                    .collect(),
+                Group::Nop(_) => vec![],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_toplevel_binding_stays_when_an_export_or_an_effect_reaches_it() {
+        assert_eq!(kept("", false), ["t"], "a cycle and a pure statement reach nothing");
+        assert_eq!(kept("g", false), ["t", "g"], "half of a group");
+        assert_eq!(kept("f", false), ["t", "a", "f"], "through the value of a function");
+        assert_eq!(kept("", true), ["t", "g"], "through a statement with an effect");
     }
 }

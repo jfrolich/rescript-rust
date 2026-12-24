@@ -1157,13 +1157,15 @@ impl LamArena {
 
     /// A `let rec` group.
     pub fn letrec(&mut self, bindings: &[(Ident, Lam)], body: Lam) -> Lam {
+        let (ids, values) = self.bindings(bindings);
+        self.push(Node::LetRec { ids, values, body })
+    }
+
+    /// The binder run and the values of a `let rec`. One step per binding.
+    pub fn bindings(&mut self, bindings: &[(Ident, Lam)]) -> (IdentId, LamList) {
         let ids = self.add_idents_iter(bindings.iter().map(|(id, _)| *id));
         let values = self.add_list_iter(bindings.iter().map(|(_, v)| *v));
-        self.push(Node::LetRec {
-            ids: IdentId(ids.start),
-            values,
-            body,
-        })
+        (IdentId(ids.start), values)
     }
 
     /// A `let rec` group from an existing binder run and value list.

@@ -170,3 +170,34 @@ module Dropped = {
     k(n)
   }
 }
+
+// A toplevel binding that only dropped code names does not count as a use.
+type cell = {mutable u: int, w: pair}
+let _ = {
+  let t = (1, f(1))
+  let l = {u: 1, w: t}
+  ignore(l.w)
+}
+let _ = {
+  let t = (2, f(2))
+  let rec k = () => {
+    ignore(k())
+    t
+  }
+  1
+}
+let _ = {
+  let t = (3, f(3))
+  let k = () => t
+  let _ = (k, k)
+  1
+}
+include (
+  {
+    let t = (4, f(4))
+    let rec unused = n => n > 3 ? t : unused(n + 1)
+    and used = n => n > 3 ? n : used(n + 1)
+  }: {
+    let used: int => int
+  }
+)
