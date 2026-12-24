@@ -292,13 +292,13 @@ pub(crate) fn generate_wild(seed: u64) -> Group {
     })
 }
 
-/// 1 to 6 declarations of 0 to 2 parameters in groups, recursive or not.
-/// `body` gives a declaration, from the arities of the unit, the
-/// declarations it can name and its own arity.
-fn generate_unit(
-    mut rng: Rng,
-    body: &dyn Fn(&mut Rng, &[u8], &std::ops::Range<usize>, u8) -> Body,
-) -> Group {
+/// Gives a declaration, from the arities of the unit, the declarations it
+/// can name and its own arity.
+type DrawBody<'a> = dyn Fn(&mut Rng, &[u8], &std::ops::Range<usize>, u8) -> Body + 'a;
+
+/// 1 to 6 declarations of 0 to 2 parameters in groups, recursive or not,
+/// each drawn by `body`.
+fn generate_unit(mut rng: Rng, body: &DrawBody<'_>) -> Group {
     let count = 1 + rng.below(6) as usize;
     let arities: Vec<u8> = (0..count).map(|_| rng.below(3) as u8).collect();
     let starts: Vec<Starts> = (0..count)
