@@ -23330,16 +23330,10 @@ impl Env {
             }
 
             if let PathView::Pdot(parent, submod_name, _) = path.view() {
-                // OCaml compiler/ml/env.ml:1573-1578 builds child component
-                // tables from the selected alias path. Rust can additionally
-                // see flattened backing paths such as `Layout__Types.Component`;
-                // keep those on the component-table lookup path below so normal
-                // compilation and typedtree dumping follow the same lazy order.
-                let flattened_alias_component_child =
-                    flattened_alias_component_parent(parent, pers_env.as_ref(), ctx);
-
-                if !flattened_alias_component_child
-                    && let Some((_, access_path, sub_md)) = lookup_module_in_resolved_path(
+                // The component table's declaration (env.ml:1440-1446
+                // `scrape_alias` through `find_module`): the parent's
+                // signature names a sibling by its bare identifier.
+                if let Some((_, access_path, sub_md)) = lookup_module_in_resolved_path(
                         parent,
                         submod_name.as_str(),
                         env,
@@ -27318,27 +27312,6 @@ fn build_functor_application_components(
         sig,
         ctx,
     ))
-}
-
-fn flattened_alias_component_parent(
-    parent: &Path,
-    pers_env: Option<&crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> bool {
-    // OCaml compiler/ml/env.ml:1440-1446 only scrapes explicit aliases.
-    // Skip the eager child lookup above only for component parents whose
-    // flattened backing relation was registered from that alias scrape, not
-    // from the spelling of the persistent head.
-    let head = parent.head();
-    if !head.is_persistent() {
-        return false;
-    }
-
-    let source_path = Path::pident(*head);
-    pers_env
-        .and_then(|pers| pers.qualified_alias_path_for_flattened_head(head.name()))
-        .is_some()
-        || ctx.has_component_paths_for_alias_source(&source_path)
 }
 
 /// The world's view of unit `ps`, adopted by this compilation under `key`

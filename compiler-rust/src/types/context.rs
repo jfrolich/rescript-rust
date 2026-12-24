@@ -950,8 +950,6 @@ pub struct TypeContext {
     store_build_poisoned: Cell<bool>,
     /// Effects of the current store build on this compilation.
     store_build_effects: RefCell<Vec<StoreEffect>>,
-    /// Guards of the current store build (see `StorePiece::guards`).
-    store_build_guards: RefCell<Vec<(Path, bool)>>,
     /// Shared pieces whose effects this compilation has already applied.
     touched_store_pieces: RefCell<crate::fast_hash::AHashSet<u64>>,
     /// Component tables of store-resident modules whose build read state
@@ -1265,12 +1263,6 @@ pub(crate) enum StoreEffect {
 pub(crate) struct StorePiece {
     id: u64,
     effects: Vec<StoreEffect>,
-    /// Answers the build read from this compilation's alias-source table
-    /// (`has_component_paths_for_alias_source`): the alias source and
-    /// whether it had registered component paths. A compilation may reuse
-    /// the piece only when it gives the same answers
-    /// (`TypeContext::store_guards_hold`).
-    guards: Vec<(Path, bool)>,
 }
 
 pub(crate) fn store_debug_enabled() -> bool {
@@ -1281,12 +1273,11 @@ pub(crate) fn store_debug_enabled() -> bool {
 static NEXT_STORE_PIECE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
-    /// The piece of every store build with no effects and no guards (id 0;
+    /// The piece of every store build with no effects (id 0;
     /// built pieces count from 1). Pieces stay on their worker thread.
     static EMPTY_STORE_PIECE: Rc<StorePiece> = Rc::new(StorePiece {
         id: 0,
         effects: Vec::new(),
-        guards: Vec::new(),
     });
 }
 
@@ -1476,7 +1467,6 @@ impl TypeContext {
             store_build_abbrev_start: Cell::new(0),
             store_build_poisoned: Cell::new(false),
             store_build_effects: RefCell::new(Vec::new()),
-            store_build_guards: RefCell::new(Vec::new()),
             touched_store_pieces: RefCell::new(crate::fast_hash::AHashSet::new()),
             local_stored_components: RefCell::new(crate::fast_hash::AHashMap::new()),
             mutation_journal: RefCell::new(TypeMutationJournal::default()),
@@ -2190,40 +2180,6 @@ impl TypeContext {
             }
         }
         sources
-    }
-
-    /// Whether any component path has `alias_source` as its alias source.
-    ///
-    /// Inside a store build this is recorded as a guard of the piece being
-    /// built instead of poisoning it. Registrations are only ever added
-    /// (`register_component_alias_source`), and the build's own effects are
-    /// replayed before any later read, so a compilation that gives the same
-    /// answer before replaying the piece gives the same answer at every
-    /// point of the build: the piece is valid for it.
-    pub(crate) fn has_component_paths_for_alias_source(&self, alias_source: &Path) -> bool {
-        let nonempty = self.alias_source_has_component_paths(alias_source);
-        if self.in_store_build() {
-            self.store_build_guards
-                .borrow_mut()
-                .push((*alias_source, nonempty));
-        }
-        nonempty
-    }
-
-    fn alias_source_has_component_paths(&self, alias_source: &Path) -> bool {
-        self.component_paths_by_alias_source
-            .borrow()
-            .get(&SamePathKey(*alias_source))
-            .is_some_and(|paths| !paths.is_empty())
-    }
-
-    /// Whether this compilation answers every guard of `piece` as the build
-    /// that produced it did.
-    pub(crate) fn store_guards_hold(&self, piece: &StorePiece) -> bool {
-        piece
-            .guards
-            .iter()
-            .all(|(source, nonempty)| self.alias_source_has_component_paths(source) == *nonempty)
     }
 
     pub(crate) fn component_paths_for_alias_source(&self, alias_source: &Path) -> Vec<Path> {
@@ -5390,26 +5346,8 @@ impl TypeContext {
         &self,
         build: impl FnOnce() -> R,
     ) -> (R, Option<Rc<StorePiece>>) {
-        self.build_in_store_with_guards(false, build)
-    }
-
-    /// `build_in_store` for a caller that checks `store_guards_hold` before
-    /// reusing the result. Other callers treat a guarded build as private.
-    pub(crate) fn build_in_store_guarded<R>(
-        &self,
-        build: impl FnOnce() -> R,
-    ) -> (R, Option<Rc<StorePiece>>) {
-        self.build_in_store_with_guards(true, build)
-    }
-
-    fn build_in_store_with_guards<R>(
-        &self,
-        guarded: bool,
-        build: impl FnOnce() -> R,
-    ) -> (R, Option<Rc<StorePiece>>) {
         let depth = self.store_build_depth.get();
         let outer_effects = std::mem::take(&mut *self.store_build_effects.borrow_mut());
-        let outer_guards = std::mem::take(&mut *self.store_build_guards.borrow_mut());
         let outer_poisoned = self.store_build_poisoned.replace(false);
         if depth == 0 {
             self.store_build_type_start.set(self.store.type_count());
@@ -5432,19 +5370,12 @@ impl TypeContext {
             );
         }
         let effects = std::mem::replace(&mut *self.store_build_effects.borrow_mut(), outer_effects);
-        let guards = std::mem::replace(&mut *self.store_build_guards.borrow_mut(), outer_guards);
-        let mut poisoned = self.store_build_poisoned.replace(outer_poisoned);
-        if !guards.is_empty() && !guarded {
-            if !poisoned && store_debug_enabled() {
-                eprintln!("[store-poison] unguarded-alias-source-read");
-            }
-            poisoned = true;
-        }
+        let poisoned = self.store_build_poisoned.replace(outer_poisoned);
         if self.compiler_counters_enabled {
             crate::perf_counters::store_views::record_piece(
                 self,
                 poisoned,
-                effects.is_empty() && guards.is_empty(),
+                effects.is_empty(),
             );
         }
         if poisoned {
@@ -5455,24 +5386,15 @@ impl TypeContext {
             }
             return (result, None);
         }
-        if depth > 0 {
-            // The enclosing build holds this result, so it depends on the
-            // same answers.
-            self.store_build_guards
-                .borrow_mut()
-                .extend(guards.iter().cloned());
-        }
-        if effects.is_empty() && guards.is_empty() {
-            // Most builds have no effect on the compilation and read no
-            // guarded answer: touching, replaying or checking such a piece
-            // does nothing, so they all share one piece and the enclosing
-            // build need not record it.
+        if effects.is_empty() {
+            // Most builds have no effect on the compilation: touching or
+            // replaying such a piece does nothing, so they all share one
+            // piece and the enclosing build need not record it.
             return (result, Some(EMPTY_STORE_PIECE.with(Rc::clone)));
         }
         let piece = Rc::new(StorePiece {
             id: NEXT_STORE_PIECE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             effects,
-            guards,
         });
         self.touched_store_pieces.borrow_mut().insert(piece.id);
         if depth > 0 {
@@ -5486,16 +5408,13 @@ impl TypeContext {
     /// Note that this compilation is using shared store data built by `piece`:
     /// the first time, apply the effects that building it had.
     pub(crate) fn touch_store_piece(&self, piece: &Rc<StorePiece>) {
-        if piece.effects.is_empty() && piece.guards.is_empty() {
+        if piece.effects.is_empty() {
             return;
         }
         if self.in_store_build() {
             self.store_build_effects
                 .borrow_mut()
                 .push(StoreEffect::Piece(piece.clone()));
-            self.store_build_guards
-                .borrow_mut()
-                .extend(piece.guards.iter().cloned());
         }
         if self.touched_store_pieces.borrow().contains(&piece.id) {
             return;
