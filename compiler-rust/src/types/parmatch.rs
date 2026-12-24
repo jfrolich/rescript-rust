@@ -210,6 +210,22 @@ pub(crate) type Row = Vec<P>;
 /// Sub-pattern lists paired up for a comparison; small enough to stay inline.
 type PatArgs = smallvec::SmallVec<[P; 8]>;
 
+/// Where the sub-patterns of an imported pattern are looked up.
+pub(crate) trait PatSource<'a> {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern;
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx];
+}
+
+impl<'a> PatSource<'a> for &'a TypedArena {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern {
+        TypedArena::pattern(self, idx)
+    }
+
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx] {
+        TypedArena::pattern_list(self, list)
+    }
+}
+
 /// The arena and algorithms.
 pub(crate) struct Parmatch<'a, O: Oracle> {
     pub oracle: O,
@@ -251,6 +267,15 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             None,
         );
         pm
+    }
+
+    /// `satisfiable [[p]] [q]`, the last case of `le_pat` (parmatch.ml:1767):
+    /// whether `q` matches a value that `p` does not. The sub-patterns of
+    /// both are in `source`.
+    pub fn satisfiable_beside<S: PatSource<'a>>(&mut self, source: &S, p: &'a Pattern, q: &'a Pattern) -> bool {
+        let p = self.import_from(source, p);
+        let q = self.import_from(source, q);
+        self.satisfiable(&[vec![p]], &[q])
     }
 
     /// `irrefutable pat` (parmatch.ml:2260): `le_pat pat omega`.
@@ -317,23 +342,29 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     /// Import a typed-tree pattern.
     pub fn import(&mut self, pat: &'a Pattern) -> P {
         let ta = self.ta;
+        self.import_from(&ta, pat)
+    }
+
+    /// Import a pattern whose sub-patterns are in `ta`. Cost: one node per
+    /// pattern node.
+    fn import_from<S: PatSource<'a>>(&mut self, ta: &S, pat: &'a Pattern) -> P {
         let desc = match &pat.pat_desc {
             PatternDesc::Tpat_any => Desc::Any,
             PatternDesc::Tpat_var(_, _) => Desc::Var(VarKind::Source),
-            PatternDesc::Tpat_alias(inner, _, _) => Desc::Alias(self.import(ta.pattern(*inner))),
+            PatternDesc::Tpat_alias(inner, _, _) => Desc::Alias(self.import_from(ta, ta.pattern(*inner))),
             PatternDesc::Tpat_constant(c) => Desc::Constant(Cow::Borrowed(c)),
             PatternDesc::Tpat_interval(lo, hi) => Desc::Interval(lo.constant(), hi.constant()),
             PatternDesc::Tpat_tuple(items) => {
-                Desc::Tuple(ta.patterns(*items).map(|item| self.import(item)).collect())
+                Desc::Tuple(ta.pattern_list(*items).iter().map(|item| self.import_from(ta, ta.pattern(*item))).collect())
             }
             PatternDesc::Tpat_construct(lid, cstr, args) => Desc::Construct {
                 lid: Some(*lid),
                 cstr: std::sync::Arc::clone(cstr),
-                args: ta.patterns(*args).map(|arg| self.import(arg)).collect(),
+                args: ta.pattern_list(*args).iter().map(|arg| self.import_from(ta, ta.pattern(*arg))).collect(),
             },
             PatternDesc::Tpat_variant(label, arg, _) => Desc::Variant {
                 label: Cow::Borrowed(label.as_str()),
-                arg: arg.map(|arg| self.import(ta.pattern(arg))),
+                arg: arg.map(|arg| self.import_from(ta, ta.pattern(arg))),
             },
             PatternDesc::Tpat_record(fields, closed, rest) => Desc::Record {
                 fields: fields
@@ -341,7 +372,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     .map(|(lid, lbl, p, opt)| Field {
                         lid: Some(*lid),
                         lbl: Cow::Borrowed(lbl),
-                        pat: self.import(ta.pattern(*p)),
+                        pat: self.import_from(ta, ta.pattern(*p)),
                         opt: *opt,
                     })
                     .collect(),
@@ -349,13 +380,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 has_rest: rest.is_some(),
             },
             PatternDesc::Tpat_array(items) => {
-                Desc::Array(ta.patterns(*items).map(|item| self.import(item)).collect())
+                Desc::Array(ta.pattern_list(*items).iter().map(|item| self.import_from(ta, ta.pattern(*item))).collect())
             }
             // Callers lower dict patterns to records first (`Dict_pattern`).
             PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Parmatch.import: dict pattern"),
             PatternDesc::Tpat_or(left, right, _) => Desc::Or(
-                self.import(ta.pattern(*left)),
-                self.import(ta.pattern(*right)),
+                self.import_from(ta, ta.pattern(*left)),
+                self.import_from(ta, ta.pattern(*right)),
             ),
         };
         self.push(

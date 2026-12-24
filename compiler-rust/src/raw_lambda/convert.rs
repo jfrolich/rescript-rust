@@ -783,7 +783,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         // patterns of the cases.
         let arena = crate::raw_lambda::loc::LocArena::new(self.arena, &self.lam_locs, self.b);
         let env = full_matching::MatchEnv {
-            ctx_ref: self.type_ctx,
             pa,
             arena: &arena,
             next_raise_count: &mut self.next_static_raise,
@@ -833,9 +832,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         let loc = self.loc(loc);
         let arena = crate::raw_lambda::loc::LocArena::new(self.arena, &self.lam_locs, self.b);
         let store = full_matching::PatStore::default();
-        let pa = full_matching::PatArena::new(self.ta, &store);
+        let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
         let env = full_matching::MatchEnv {
-            ctx_ref: self.type_ctx,
             pa: &pa,
             arena: &arena,
             next_raise_count: &mut self.next_static_raise,
@@ -853,9 +851,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.sync_matching_stamps();
         let arena = crate::raw_lambda::loc::LocArena::new(self.arena, &self.lam_locs, self.b);
         let store = full_matching::PatStore::default();
-        let pa = full_matching::PatArena::new(self.ta, &store);
+        let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
         let env = full_matching::MatchEnv {
-            ctx_ref: self.type_ctx,
             pa: &pa,
             arena: &arena,
             next_raise_count: &mut self.next_static_raise,
@@ -873,7 +870,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         partial: Partial,
     ) -> RawLambda {
         let store = full_matching::PatStore::default();
-        let pa = full_matching::PatArena::new(self.ta, &store);
+        let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
         self.multiple_matching_of(&pa, loc, paraml, pat_act_list, partial)
     }
 
@@ -891,7 +888,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         let loc = self.loc(loc);
         let arena = crate::raw_lambda::loc::LocArena::new(self.arena, &self.lam_locs, self.b);
         let env = full_matching::MatchEnv {
-            ctx_ref: self.type_ctx,
             pa,
             arena: &arena,
             next_raise_count: &mut self.next_static_raise,
@@ -4962,9 +4958,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             _ if !crate::types::typecore::parmatch_irrefutable(
                                 self.ta,
                                 self.type_ctx,
-                                self.arena,
-                                self.env,
-                                &mut self.persistent_env,
                                 self.ta.pattern(binding.vb_pat),
                             ) =>
                             {
@@ -5645,7 +5638,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
 
         let scrut_lam = self.convert_expr_raw(scrut);
         let store = full_matching::PatStore::default();
-        let pa = full_matching::PatArena::new(self.ta, &store);
+        let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
         self.matching_of(&pa, loc, scrut_lam, pat_act_list, partial)
     }
 
@@ -5767,7 +5760,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 )
             };
             let store = full_matching::PatStore::default();
-            let pa = full_matching::PatArena::new(self.ta, &store);
+            let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
             self.compile_matching_with_synced_stamps(
                 &pa,
                 handler_fun,
@@ -6505,7 +6498,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                                 )
                             };
                             let store = full_matching::PatStore::default();
-                            let pa = full_matching::PatArena::new(self.ta, &store);
+                            let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
                             acc = self.compile_matching_with_synced_stamps(
                                 &pa,
                                 handler_fun,
