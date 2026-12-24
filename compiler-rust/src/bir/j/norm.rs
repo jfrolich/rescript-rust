@@ -601,62 +601,11 @@ fn single_value(b: &Bir, statements: &[NodeId], return_: bool) -> Option<NodeId>
         _ => None,
     }
 }
-fn same_assignment_target(b: &mut Bir, left: NodeId, right: NodeId) -> bool {
-    if matches!(b.view(left), View::Var { .. }) { return p::same_var(b, left, right); }
-    let mut work = std::mem::take(&mut b.j_equal_work);
-    let result = same_assignment_target_with_work(b, left, right, &mut work);
-    work.clear();
-    b.j_equal_work = work;
-    result
-}
-
-fn same_assignment_target_with_work(b: &Bir, left: NodeId, right: NodeId, work: &mut Vec<(NodeId, NodeId)>) -> bool {
-    work.clear();
-    work.push((left, right));
-    while let Some((l, r)) = work.pop() {
-        match (b.view(l), b.view(r)) {
-            (View::Var { .. }, View::Var { .. }) if p::same_var(b, l, r) => {}
-            (
-                View::JQualified {
-                    module: l,
-                    member: lm,
-                },
-                View::JQualified {
-                    module: r,
-                    member: rm,
-                },
-            ) if b.pools.j_modules[l.index()] == b.pools.j_modules[r.index()] && lm == rm => {}
-            (
-                View::JDot {
-                    object: l1,
-                    property: lp,
-                    position: li,
-                },
-                View::JDot {
-                    object: r1,
-                    property: rp,
-                    position: ri,
-                },
-            ) if b.node(l).aux() == 0 && b.node(r).aux() == 0 && lp == rp && li == ri => {
-                work.push((l1, r1))
-            }
-            (
-                View::JIndex {
-                    object: l,
-                    index: li,
-                },
-                View::JIndex {
-                    object: r,
-                    index: ri,
-                },
-            ) => {
-                work.push((li, ri));
-                work.push((l, r));
-            }
-            _ => return false,
-        }
-    }
-    true
+/// Whether both assignments write one local variable. An assignment to a
+/// field or to an array item stays in its branch, as in OCaml
+/// (compiler/core/js_stmt_make.ml:277-306). Cost: two node reads.
+fn same_assigned_variable(b: &Bir, left: NodeId, right: NodeId) -> bool {
+    matches!(b.view(left), View::Var { .. }) && p::same_var(b, left, right)
 }
 /// O(compared statements and their paired nodes), borrowing retained equality scratch.
 fn equal_statements(b: &mut Bir, left: crate::bir::ListId, right: crate::bir::ListId) -> bool {
@@ -887,7 +836,7 @@ pub fn js3_simplify_if(
             if let (Some((yl, yr)), Some((nl, nr))) =
                 (p::binary(b, y, BinOp::Eq), p::binary(b, n, BinOp::Eq))
             {
-                if same_assignment_target(b, yl, nl) {
+                if same_assigned_variable(b, yl, nl) {
                     retain_list(b, yes, &[yl, yr]);
                     retain_list(b, no, &[nr]);
                     let value = je7_cond(b, test, yr, nr);
