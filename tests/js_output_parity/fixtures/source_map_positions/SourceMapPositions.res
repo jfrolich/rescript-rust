@@ -140,10 +140,11 @@ let variableOfLiteral = (f, y) => {
 }
 
 // The unused read of the second case leaves no position behind.
-let deadRead = (a: array<string>, f) => {
+@val external roll: unit => int = "roll"
+let deadRead = (a: array<string>) => {
   let r = switch a {
-  | [_, "a", "b"] => f(1)
-  | [_, _, _] => f(2)
+  | [_, "a", "b"] => roll()
+  | [_, _, _] => roll()
   | _ => 0
   }
   r + 1
