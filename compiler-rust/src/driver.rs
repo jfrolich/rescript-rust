@@ -241,6 +241,16 @@ fn latin1_dump(bytes: Vec<u8>) -> String {
 pub type WarningLocations =
     std::sync::Arc<dyn Fn() -> Option<crate::parse_arena::ParseArena> + Send + Sync>;
 
+/// Whether `loc`, of a located compile, is a declaration of a unit that was
+/// checked without locations: it names a file but no position. Cost: O(1).
+fn is_unlocated_declaration(arena: &ParseArena, loc: LocIdx) -> bool {
+    if !arena.stores_locations() {
+        return false;
+    }
+    let start = arena.loc_start(loc);
+    start.line == 0 && !matches!(arena.get_string(start.file_name), "" | "_none_")
+}
+
 /// Place the warnings of a location-free compile in a located parse of the
 /// same source (`warning_locations` of the syntax that was checked),
 /// replacing each warning's location identity with the matching location
@@ -680,6 +690,10 @@ pub struct CompilerOptions {
     /// locations (the same frontend included). Warnings are then placed in
     /// that parse instead of compiling the unit a second time.
     pub warning_locations: Option<WarningLocations>,
+    /// The interfaces of other units may have been checked without locations,
+    /// and the build can check them again with locations. A warning at a
+    /// declaration of one of them then returns [`LocationRetry::Diagnostic`].
+    pub unlocated_interfaces: bool,
     /// Warning enable/disable specs from `-w` flags.
     pub warning_specs: Vec<String>,
     /// Warning-as-error specs from `-warn-error` flags.
@@ -958,6 +972,7 @@ impl Default for CompilerOptions {
             open_modules: Vec::new(),
             collect_unit_reads: false,
             warning_locations: None,
+            unlocated_interfaces: false,
             warning_specs: Vec::new(),
             warning_error_specs: Vec::new(),
             source_filename: None,
@@ -11236,6 +11251,12 @@ fn compile_until_js(
         ) {
             return Err(LocationRetry::Warning.into());
         }
+    }
+    // The declaration of another unit's external, for warning 102.
+    if options.unlocated_interfaces
+        && raw_warnings.iter().any(|warning| is_unlocated_declaration(arena, warning.loc))
+    {
+        return Err(LocationRetry::Diagnostic.into());
     }
     // Warnings of a location-free compile were placed in a located parse.
     let warning_arena = located_warnings.as_ref().unwrap_or(arena);
