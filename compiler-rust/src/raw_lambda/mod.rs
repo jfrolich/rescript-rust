@@ -349,7 +349,10 @@ impl RawArena {
         let shape = {
             let a = self.a.borrow();
             if let Some(c) = a.as_const(cond) {
-                Shape::Const(crate::raw_lambda::lower::lower_constant(c.clone()).eval_as_bool())
+                match crate::raw_lambda::lower::lower_constant(c.clone()).eval_as_bool() {
+                    Some(truth) => Shape::Const(truth),
+                    None => Shape::Plain,
+                }
             } else if is_assertfalse(&a, else_) {
                 Shape::Seq(cond, then_)
             } else if is_assertfalse(&a, then_) {

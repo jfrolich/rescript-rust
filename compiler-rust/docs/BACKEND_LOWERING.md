@@ -1116,23 +1116,29 @@ variable's `order` (B.4) is a creation sequence number and gaps are harmless.
 **Continuations** (`lam_compile.ml:936-952`): **V**: a fresh `tmp`, `let tmp`
 (kind `Strict` in the legacy code), the switch in `A(tmp)`, value `tmp`.
 **D**: `let id;` with the binding's kind, the switch in `A(id)`
-(`compile_switch_binding_block` (C:2750)); for a string switch the last statement
-`id = x` is folded into the declaration when it is last
-(`prepend_declaration_or_fold_final_assignment` (C:5070)). **A**, **E**, **R**:
-the switch in that continuation. A switch never probes.
+(`compile_switch_binding_block` (C:2750)). A string switch in **V** or **D**
+passes the declaration to the statement of its dispatch, after the statements
+of the scrutinee (`lam_compile.ml:1100-1111`). The declaration takes the value
+when an `if` merges its two branches (`js_stmt_make.ml:283-312`), and when a
+`switch` on a constant leaves one assignment (`js_stmt_make.ml:166-183`). It
+does not when the test of an `if` is constant: `S.if_` takes the branch before
+it looks at the declaration (`js_stmt_make.ml:255`), which is row R2's rule
+too. **A**, **E**, **R**: the switch in that continuation. A switch never probes.
 
-**Order.** Integer, string and named dispatch lower the scrutinee in **V**,
-then each grouped body once, then the default. Integer/named/untagged **V**
+**Order.** Integer, string and named dispatch lower the scrutinee in **V**.
+A printed `switch` then lowers the default before the grouped bodies
+(`lam_compile.ml:792-799`), which shows in the numbers of loop labels; a small
+form lowers its default last. Integer/named/untagged **V**
 allocate the result temporary before the scrutinee; string **V** allocates it
 afterward. Untagged emission follows the existing planner: actual switches
 lower the default before their clauses, while a single-typeof conditional
 lowers its clause before the default. A reused action is lowered once per
 in-switch state and its J output is copied for additional emitted occurrences.
 
-Direct integer and string wrappers enter switch context for the scrutinee and
-bodies, including small string forms. Named dispatch enters it only for the
-bodies of a general side switch; untagged dispatch only for actual switches
-in its plan. The explicit traversal carries these contexts without recursion.
+Only the bodies of a printed `switch` are in switch context
+(`lam_compile.ml:792`): not the scrutinee, and not the branches of a small form
+or of an untagged test. Several handlers of one catch table are the cases of a
+`switch` too (4.5). The explicit traversal carries these contexts without recursion.
 
 **Forms.** The header selects the representation. Small string/named forms
 also depend on completeness: direct string **E** treats cases as incomplete,
@@ -1181,12 +1187,6 @@ string switches (`compile_named_string_switch_assignment` (V:1248),
 `compile_named_string_switch_return_with_strategy` (V:1274),
 `compile_named_string_switch_effect_with_strategy` (V:1584)). In the new lowering
 each is one function taking `Cx`.
-
-Incidental, stays in the lowering: labels use `switch_depth > 0`. Direct
-integer/string wrappers include small forms, but named and untagged dispatch
-only enter the scopes described above. Loop/exit lowering remains the later
-slices' responsibility; this slice tests the dispatcher and nested unsupported
-reasons rather than claiming support for those bodies.
 
 Incidental, legacy only: `compile_hoisted_named_string_return_tail` (C:3918) and
 `should_hoist_grouped_named_string_return_tail` (C:3905) act only when a
@@ -1758,6 +1758,12 @@ label allocation in legacy general string switches. Both lowerers now visit
 the default first, as `compiler/core/lam_compile.ml:794-799` does, while
 emitting grouped cases before the default. The temporary conditional-label
 Unsupported arm has been removed.
+
+The handlers of a catch table with two or more entries are compiled by
+`compile_cases` (`lam_compile.ml:1224-1256`), so they are in switch context; one
+handler is an `if` and is not. `loop_needs_label` is a construction-time bound,
+"may need a label": it counts the handler of every catch and the branches of
+every string switch. `switch_loop_labels.res` holds the rules.
 
 ### 4.6 What S3.5 found in the legacy choice
 

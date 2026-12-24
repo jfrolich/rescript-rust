@@ -33,7 +33,8 @@ impl LoopFacts {
 }
 
 impl Bir {
-    /// O(1): read the construction-time label requirement; never walk a body.
+    /// O(1): whether the loop may need a label; never walk a body. A small
+    /// string switch and a single catch print an `if` and need none.
     pub fn loop_needs_label(&self, node: NodeId) -> bool {
         self.loop_facts.get(node.index()).is_some_and(|f| f.0 & LoopFacts::NEEDS_LABEL != 0)
     }

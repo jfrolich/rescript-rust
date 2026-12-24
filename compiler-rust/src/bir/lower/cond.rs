@@ -483,7 +483,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let value = self.js.var(&mut self.arena, target);
             return Probed::Out(self.output(parts.start, Some(value), Finished::False));
         }
-        let merged = self.merge_assignments(test, target, yes, no);
+        // `S.if_` takes the branch of a constant test before it looks at the
+        // declaration (compiler/core/js_stmt_make.ml:255).
+        let merged = if matches!(cont, Cont::Declare(..)) && self.is_constant_test(&test) {
+            Err((test, yes, no))
+        } else {
+            self.merge_assignments(test, target, yes, no)
+        };
         match (cont, merged) {
             // R2, C:5049 compile_declared_if_block.
             (Cont::Declare(kind, _), Ok(value)) => {
@@ -504,6 +510,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
         }
         Probed::Out(self.output(parts.start, None, Finished::False))
+    }
+
+    /// Whether `test` is `true` or `false`. O(1).
+    pub(super) fn is_constant_test(&self, test: &B::E) -> bool {
+        self.js.kind(&self.arena, B::of(test)) == row::Kind::Bool
     }
 
     /// Rows R2 and R3 before their result: the swap of C:6741
