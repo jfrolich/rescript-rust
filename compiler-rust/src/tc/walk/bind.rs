@@ -142,7 +142,7 @@ impl<'a> Walker<'a> {
         binding: &ValueBinding,
         body: Typed,
     ) -> Result<(), Stop> {
-        self.lower(body.ty)?;
+        self.lower(binding.pvb_expr, body.ty)?;
         let slot = base + 2 + at;
         let pat = self.w.values[slot];
         self.settle_pattern(binding.pvb_pat, pat, body.ty);

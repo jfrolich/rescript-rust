@@ -90,6 +90,11 @@ pub enum BinderKind {
     Let,
     /// A function parameter or a pattern variable. Payload: its type.
     Variable,
+    /// A variable that `as` binds in a pattern of a function or a match: its
+    /// warning is 26, that of a [`BinderKind::Variable`] 27 (compiler/ml/
+    /// typecore.ml:1961-1989). In a `let` both are [`BinderKind::Let`].
+    /// Payload: its type.
+    Alias,
     /// An `external`. Payload: its type.
     External,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
@@ -115,7 +120,10 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let | BinderKind::Variable | BinderKind::External => Namespace::Value,
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::External => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -449,6 +457,9 @@ pub struct GroupUse {
 
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
+/// `Scopes::armed` bit of an entry that is a row of `WalkState::delayed`: a
+/// match whose cases are checked at the end. A binder is below it. (R5b)
+pub const ARMED_MATCH: u32 = 1 << 30;
 
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].

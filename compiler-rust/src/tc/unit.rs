@@ -16,7 +16,7 @@ use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::scope::{Binder, Found, Key, Namespace, Resolved, Scopes, UnitSource};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
-use super::walk::{WalkState, Walker};
+use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -607,18 +607,29 @@ impl Worker {
             }
             let last = &mut self.js_names[name.0 as usize];
             if *last == self.generation {
-                return Err(Stop::Error);
+                return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
             if self.w.weak {
                 let scheme = self.scopes.binders.payload[binder];
                 let ty = self.w.schemes[scheme as usize].ty;
                 if !self.c.closed_schema(ty) {
-                    return Err(Stop::Error);
+                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
                 }
             }
         }
         Ok(())
+    }
+
+    /// The error `kind` of a value the unit exports. O(1).
+    #[cold]
+    fn refuse(&mut self, kind: ErrorKind, binder: usize) -> Stop {
+        self.w.error = Some(Error {
+            kind,
+            loc: self.scopes.binders.loc[binder],
+            a: binder as u32,
+        });
+        Stop::Error
     }
 
     /// The name of a value of the unit in JavaScript (`Ext_ident.convert`;

@@ -11,7 +11,7 @@ use super::{Declined, Stop, steps};
 fn generated_units_agree() {
     let mut side = NewSide::new();
     let (mut accepted, mut refused) = (0, 0);
-    for seed in 0..4_000 {
+    for seed in 0..5_000 {
         let unit = generate(seed);
         let text = source(&unit);
         let old = old_values(&text);
@@ -78,9 +78,9 @@ fn programs_have_their_verdict() {
             "let id = x => x\nlet w = id(id)\nlet a = w(1)\nlet b = w(\"\")",
             false,
         ),
-        // The variable may only occur where nothing is written: the result of a
-        // function that is never given is generalized.
-        ("let f = x => f0 => x\nlet w = f(1)", true),
+        // The parameter that is never given is one that may be written to.
+        ("let f = x => y => x\nlet w = f(1)", false),
+        ("let f = x => y => x\nlet w = f(1)\nlet a = w(2)", true),
         ("let f = (x, k) => k(x)\nlet w = f(1)", false),
         // Hidden by a later value of the name, it is no export.
         ("let id = x => x\nlet w = id(id)\nlet w = 1", true),

@@ -5,7 +5,7 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::scope::{BinderKind, Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
-use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, Loc, PexpFun};
 use crate::parser::longident::Longident;
@@ -34,8 +34,10 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::ForeignValue));
         };
         let key = Key::new(self.name(*text), Namespace::Value);
+        let Some(found) = self.annot.scopes.find(key) else {
+            return Err(self.refuse(ErrorKind::UnboundValue, lid.loc.0, key.name().0));
+        };
         let scopes = &mut *self.annot.scopes;
-        let found = scopes.find(key).ok_or(Stop::Error)?;
         let ResolvedKind::Binder(binder) = found.item.kind() else {
             return Err(Stop::Declined(Declined::ForeignValue));
         };
@@ -59,19 +61,28 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let arena = self.annot.arena;
+        let unknown = match constant {
+            Constant::Integer(_, Some('l')) => arena.integer_suffix_kept(),
+            Constant::Integer(_, suffix) => !matches!(suffix, None | Some('n')),
+            Constant::Float(_, suffix) => suffix.is_some(),
+            Constant::Char { .. } | Constant::String(_) => false,
+        };
+        if unknown {
+            let loc = self.location(node);
+            return Err(self.refuse(ErrorKind::UnknownLiteral, loc, NONE));
+        }
         let type_index = match constant {
-            Constant::Integer(_, Some('l')) if arena.integer_suffix_kept() => {
-                return Err(Stop::Error);
-            }
-            Constant::Integer(digits, None | Some('l')) => {
-                parse_ocaml_int_constant(arena.get_string(digits)).ok_or(Stop::Error)?;
+            Constant::Integer(_, Some('n')) => BIGINT,
+            Constant::Integer(digits, _) => {
+                if parse_ocaml_int_constant(arena.get_string(digits)).is_none() {
+                    let loc = self.location(node);
+                    return Err(self.refuse(ErrorKind::LiteralOverflow, loc, NONE));
+                }
                 INT
             }
-            Constant::Integer(_, Some('n')) => BIGINT,
-            Constant::Integer(_, Some(_)) | Constant::Float(_, Some(_)) => return Err(Stop::Error),
             Constant::Char { .. } => CHAR,
             Constant::String(_) => STRING,
-            Constant::Float(_, None) => FLOAT,
+            Constant::Float(..) => FLOAT,
         };
         self.predefined(node, type_index, walk)
     }
@@ -151,7 +162,7 @@ impl<'a> Walker<'a> {
             }
             Ty(NONE)
         } else {
-            self.commit_function(walk.expected, params.len() as u32)?
+            self.commit_function(node, walk.expected, params.len() as u32)?
         };
         self.annot.scopes.enter();
         for (at, param) in params.iter().enumerate() {
@@ -174,25 +185,24 @@ impl<'a> Walker<'a> {
     /// of the arity, that only lowers its parts to the current level, and they
     /// are taken as they are. Cost: one head expansion and the lowering, or
     /// `arity + 2` nodes and one unification; no step of its own.
-    fn commit_function(&mut self, expected: Ty, arity: u32) -> Result<Ty, Stop> {
+    fn commit_function(&mut self, owner: ExprIdx, expected: Ty, arity: u32) -> Result<Ty, Stop> {
         let head = self
             .annot
             .c
             .expand_head(expected, ExpandMode::Safe)
-            .map_err(|_clash| Stop::Error)?;
+            .map_err(|_clash| self.clash(owner))?;
         let node = self.annot.c.g.nodes[head.0 as usize];
         let shape = ARROW | arity << 8;
         if node.head == shape {
             let first = node.b as usize;
             let params = first..first + arity as usize;
-            if self.annot.c.g.params[params.clone()]
-                .iter()
-                .any(|param| param.label != NONE)
-            {
-                return Err(Stop::Error);
+            let labels = &self.annot.c.g.params[params.clone()];
+            if let Some(at) = labels.iter().position(|param| param.label != NONE) {
+                let loc = self.location(owner);
+                return Err(self.refuse(ErrorKind::AbstractWrongLabel, loc, at as u32));
             }
-            self.lower(expected)?;
-            self.lower(head)?;
+            self.lower(owner, expected)?;
+            self.lower(owner, head)?;
             self.w.values.push(head.0);
             for at in params {
                 self.w.values.push(self.annot.c.g.params[at].ty.0);
@@ -208,7 +218,7 @@ impl<'a> Walker<'a> {
         let result = variable(&mut self.annot.c.g);
         let arrow = self.arrow(slot + 1, result);
         self.w.values[slot] = arrow.0;
-        self.unify(arrow, expected)?;
+        self.unify_exp(owner, arrow, expected)?;
         Ok(result)
     }
 

@@ -14715,9 +14715,16 @@ its families to those above it. Whole units, and their share of the lines:
 85. **Undoing.** Two arms unify under a speculation: a field of polymorphic type is
     typed again without its type when it is expansive and the first
     attempt fails (4327-4357), and `for..of` falls back to an array (3440-3468). The
-    frame holds the token. The second attempt takes back scopes, warnings and the
-    armed checks; `Checker` does the rest. No program is known that only
-    the second attempt accepts; R5b-2 finds one or says why there is none.
+    frame holds the token. The second attempt takes back types only
+    (`Btype.backtrack`, 4344): the warnings, the armed checks and the uses of the first
+    stay. Only the second accepts this program:
+
+    ```rescript
+    type t<'a> = list<'b> constraint 'a = array<'b>
+    type r = {f: 'b. t<array<'b>>}
+    @val external mk: unit => list<'c> = "mk"
+    let x = {f: mk()}
+    ```
 86. **Expansive or not** (2036-2170) is one bit of `Typed`, joined as children answer,
     and no second walk. **`Rec_check`** (compiler/ml/rec_check.ml) is a walk of
     the bodies in OCaml, for a recursive `let` only. A body that is a function literal
@@ -14728,7 +14735,8 @@ its families to those above it. Whole units, and their share of the lines:
     (959-1061): by the head of the expected type when it is known, also for a member that
     is not in scope; else the first candidate. The candidates of a record are
     filtered by all its labels, once a type (1090-1130), with marks by member and no
-    hashing. Warnings 40, 41 and 42 and the shadowing of an open (9.7, decision
+    hashing. Warning 41 (40 and 42 do not exist here,
+    compiler/ext/warnings.ml) and the shadowing of an open (9.7, decision
     6) are decided here.
 88. **Patterns.** Typed on their own frames, `type_pat`'s continuations being
     states of a frame. A typed pattern is pushed once to the pool that
@@ -14784,8 +14792,9 @@ its families to those above it. Whole units, and their share of the lines:
     unified with `unit` when 109 is on (5188). So `Unit` gets the set it starts with. A
     use inside a recursive `let` waits for its binding (`current_slot`,
     5003-5060), which is `Scopes::mark_type`'s mechanism, for values too.
-    Delayed checks are one list of 12-byte rows in the order added (compiler/ml/
-    delayed_checks.ml): unused binder, open, cases, the result of `ignore`. They run
+    Delayed checks are one list in the order added (compiler/ml/
+    delayed_checks.ml), `Scopes::armed`, a word each: an unused binder, an open, a
+    match (a row of `WalkState::delayed`), the result of `ignore`. They run
     after the end of the unit under one speculation.
 90. **The end of a unit.** A value of the signature with a variable that is not
     generic is an error (`check_nongen_schemes`), and so are names that JavaScript
@@ -14807,6 +14816,12 @@ its families to those above it. Whole units, and their share of the lines:
     first gives back the speculations of the frames, innermost first,
     because `Checker::reset` takes no open one. Test: refused and declined in the middle
     of each kind of frame, then a unit that must answer as on a new worker.
+    `Walker::give_back` matches on the kind of each frame, without a rest.
+
+    The first error is kept: `WalkState::error`, its kind, OCaml's place and one word.
+    `Walker::unify_exp`, `unify_pat` and `lower` take the node whose clash they report
+    and read its location only on a clash. The oracles compare verdict, kind and place;
+    the text is R8c's.
 93. **`check_unit`** (the review of R5a-10). One loop over the items in source order;
     a group is a result of it. Names used once are kept by structure and
     namespace. `Unit` gets the published interface in place of the bool when R6f
@@ -14901,7 +14916,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `with_passive_variants` | 8.6, decision 34 | R5b-2 (`possible`) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warnings 40 to 42 | 9.3 | R5b-2 |
+| the choice by expected type, warning 41 | 9.3 | R5b-2 |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |

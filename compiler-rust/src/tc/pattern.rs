@@ -6,7 +6,7 @@ use super::graph::{NONE, Ty};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace};
 use super::walk::rows::PatRow;
-use super::walk::{Scheme, UNUSED, Walker};
+use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
 use crate::parse_arena::PatIdx;
 use crate::parser::ast::PatternDesc;
@@ -233,7 +233,7 @@ impl Walker<'_> {
                 .resize(self.annot.scopes.names.len() as usize, 0);
         }
         if self.w.named[at] == self.w.pattern_group {
-            return Err(Stop::Error);
+            return Err(self.refuse(ErrorKind::MultiplyBoundVariable, loc, name.0));
         }
         self.w.named[at] = self.w.pattern_group;
         let scheme = self.w.schemes.len() as u32;

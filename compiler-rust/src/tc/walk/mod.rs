@@ -12,7 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
-use super::exhaust::Case;
+use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
 use super::name_table::Name;
 use super::pattern::Pats;
@@ -22,7 +22,7 @@ use super::unify::GADT_MEMBER;
 use super::unit::changes_warnings;
 use super::{Declined, Stop};
 use crate::intern::StrIdx;
-use crate::parse_arena::ExprIdx;
+use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
 use rows::{ExprRow, Rows};
 use typetexp::Annot;
@@ -152,6 +152,43 @@ pub const UNUSED: u32 = NONE;
 /// [`Scheme::template`]: one use was copied; the next one captures.
 pub const COPIED: u32 = NONE - 1;
 
+/// Which error of a unit [`Error`] is: the constructor of `Typecore.error` or
+/// `Typemod.error`. A slice adds those its constructs raise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ErrorKind {
+    /// `a`: the last component of the path, a `Name`.
+    UnboundValue,
+    LiteralOverflow,
+    UnknownLiteral,
+    /// `a`: the `Name`.
+    MultiplyBoundVariable,
+    ExprTypeClash,
+    PatternTypeClash,
+    /// `loc` is the function's; OCaml's starts at the pattern of parameter
+    /// `a` instead (compiler/ml/typecore.ml:3957-3963).
+    AbstractWrongLabel,
+    ApplyNonFunction,
+    /// `a`: how many arguments the call has.
+    UncurriedArityMismatch,
+    /// `a`: the binder of the value.
+    NonGeneralizable,
+    /// `a`: the binder of the later value.
+    JsNameClash,
+}
+
+/// Why the walk refused the unit: 12 bytes. What the error says of the types
+/// is the reporter's (R8c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Error {
+    pub kind: ErrorKind,
+    /// Where OCaml reports it (a `locations` handle of the unit).
+    pub loc: u32,
+    /// By [`ErrorKind`], else [`NONE`].
+    pub a: u32,
+}
+
 /// What the walk keeps for a worker. The pools are emptied between units and
 /// keep their capacity.
 #[derive(Default)]
@@ -179,6 +216,12 @@ pub struct WalkState {
     /// is an error at the end of the unit, and the types declared after it
     /// have a scope (compiler/ml/typemod.ml:1696, 1051-1061).
     pub weak: bool,
+    /// The first error of the walk, written with its `Stop::Error`
+    /// ([`Walker::refuse`]).
+    pub error: Option<Error>,
+    /// The matches whose checks wait for the end of the unit, by the index in
+    /// their entry of `Scopes::armed`.
+    pub delayed: Vec<DelayedMatch>,
     /// The child asked for.
     next: Option<(ExprIdx, Walk)>,
     /// Make a variable for each expected type that is not known, as OCaml
@@ -203,6 +246,8 @@ impl WalkState {
             named: _,
             pattern_group: _,
             weak,
+            error,
+            delayed,
             next,
             #[cfg(test)]
                 always_expect: _,
@@ -217,6 +262,8 @@ impl WalkState {
         schemes.clear();
         templates.clear();
         *weak = false;
+        *error = None;
+        delayed.clear();
         *next = None;
     }
 }
@@ -243,7 +290,7 @@ impl<'a> Walker<'a> {
         let level = self.annot.c.g.level;
         let result = self.run(bottom, root, walk);
         if result.is_err() {
-            self.w.frames.truncate(bottom);
+            self.give_back(bottom);
             self.w.values.truncate(values);
             self.w.next = None;
             self.annot.c.g.level = level;
@@ -252,6 +299,25 @@ impl<'a> Walker<'a> {
         debug_assert_eq!(self.w.values.len(), values);
         debug_assert_eq!(self.annot.c.g.level, level);
         result
+    }
+
+    /// The unit stopped: the frames above `bottom` are taken off, the innermost
+    /// first, and what one holds that `unit::Worker::reset` cannot put back is
+    /// given back: a speculation (decision 92). O(frames).
+    fn give_back(&mut self, bottom: usize) {
+        while self.w.frames.len() > bottom {
+            let frame = self.w.frames.pop().expect("above the bottom");
+            match frame.kind {
+                FrameKind::Braces | FrameKind::Function | FrameKind::Apply | FrameKind::Let => {}
+            }
+        }
+    }
+
+    /// `Stop::Error` with its [`Error`], unless one was written before. O(1).
+    #[cold]
+    pub fn refuse(&mut self, kind: ErrorKind, loc: u32, a: u32) -> Stop {
+        self.w.error.get_or_insert(Error { kind, loc, a });
+        Stop::Error
     }
 
     /// The loop of [`Walker::expression`] over the frames above `bottom`.
@@ -298,7 +364,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         if walk.expected.0 != NONE {
             let expected = self.instance_of(walk.expected);
-            self.unify(typed.ty, expected)?;
+            self.unify_exp(node, typed.ty, expected)?;
         }
         Ok(self.done(node, typed, resolved))
     }
@@ -421,17 +487,51 @@ impl<'a> Walker<'a> {
         frame
     }
 
-    /// `unify env left right`, a clash being an error of the unit.
+    /// `unify_exp_types` (compiler/ml/typecore.ml:440-444): a clash is an error
+    /// at `node`, whose location is read only then.
     #[inline]
-    pub fn unify(&mut self, left: Ty, right: Ty) -> Result<(), Stop> {
-        self.annot.c.unify(left, right).map_err(|_clash| Stop::Error)
+    pub fn unify_exp(&mut self, node: ExprIdx, left: Ty, right: Ty) -> Result<(), Stop> {
+        match self.annot.c.unify(left, right) {
+            Ok(()) => Ok(()),
+            Err(_clash) => Err(self.clash(node)),
+        }
     }
 
-    /// `update_level` to the current level, a clash being an error of the unit.
+    /// `unify_pat_types` (compiler/ml/typecore.ml:435-437), as
+    /// [`Walker::unify_exp`].
     #[inline]
-    pub fn lower(&mut self, ty: Ty) -> Result<(), Stop> {
+    pub fn unify_pat(&mut self, node: PatIdx, left: Ty, right: Ty) -> Result<(), Stop> {
+        match self.annot.c.unify(left, right) {
+            Ok(()) => Ok(()),
+            Err(_clash) => {
+                let loc = self.annot.arena.get_pat(node).ppat_loc.0;
+                Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
+            }
+        }
+    }
+
+    /// A type of `node` lowered to the current level, which is what unifying it
+    /// with a new variable does; a type that would leave its scope is a clash at
+    /// `node`.
+    #[inline]
+    pub fn lower(&mut self, node: ExprIdx, ty: Ty) -> Result<(), Stop> {
         let level = self.annot.c.g.level;
-        self.annot.c.lower(ty, level).map_err(|_clash| Stop::Error)
+        match self.annot.c.lower(ty, level) {
+            Ok(()) => Ok(()),
+            Err(_clash) => Err(self.clash(node)),
+        }
+    }
+
+    /// `Expr_type_clash` at `node`. O(1).
+    #[cold]
+    pub fn clash(&mut self, node: ExprIdx) -> Stop {
+        let loc = self.location(node);
+        self.refuse(ErrorKind::ExprTypeClash, loc, NONE)
+    }
+
+    /// Where `node` stands (`exp_loc`). O(1).
+    pub fn location(&self, node: ExprIdx) -> u32 {
+        self.annot.arena.get_expanded_expr(node).pexp_loc.0
     }
 
     /// `instance env ty`: the type itself when its root is not generic, one
@@ -531,6 +631,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Frame>(), 32);
         assert_eq!(std::mem::size_of::<Flow>(), 12);
         assert_eq!(std::mem::size_of::<Scheme>(), 8);
+        assert_eq!(std::mem::size_of::<Error>(), 12);
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
     }

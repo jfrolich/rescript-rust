@@ -6,7 +6,7 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, NONE, Ty, VAR};
 use super::super::scope::{Warning, WarningKind};
 use super::super::{Declined, Stop};
-use super::{CALLEE, Flow, FrameKind, Typed, Walk, Walker};
+use super::{CALLEE, ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ExpressionDesc, PexpApply};
 
@@ -54,12 +54,20 @@ impl<'a> Walker<'a> {
         let args = arena.apply_args(apply.args);
         let base = open.base as usize;
         if open.state == 0 {
-            self.commit_callee(child.ty, args.iter().map(|&(_, argument)| argument))?;
+            self.commit_callee(
+                apply.funct,
+                child.ty,
+                args.iter().map(|&(_, argument)| argument),
+            )?;
         }
         if let Some(&(_, argument)) = args.get(open.state as usize) {
             self.w.frames[frame].state += 1;
             let expected = Ty(self.w.values[base + 2 + open.state as usize]);
             return Ok(self.child(argument, open.walk.expect(expected)));
+        }
+        // 4629-4631: known only now to be too few, after the arguments' errors.
+        if self.w.values.len() - (base + 2) != args.len() {
+            return Err(self.wrong_count(apply.funct, args.len()));
         }
         let callee = Ty(self.w.values[base]);
         let result = Ty(self.w.values[base + 1]);
@@ -67,7 +75,7 @@ impl<'a> Walker<'a> {
         self.annot.c.g.end_def();
         // `unify_var env (newvar ()) funct.exp_type` (2842): the variable is
         // new, so what remains is the lowering.
-        self.lower(callee)?;
+        self.lower(apply.funct, callee)?;
         let typed = Typed {
             ty: result,
             flags: 0,
@@ -79,13 +87,14 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typecore.ml:2826-2829, 4498-4540): a variable becomes an arrow of
     /// new variables, with warning 20 for each argument when the function
     /// returns anything at all, so nothing. Then the slots of the frame are
-    /// pushed. A type that is no arrow, and another number of parameters, are
+    /// pushed. A type that is no arrow, and more arguments than parameters, are
     /// `Stop::Error` (`Apply_non_function`, `Uncurried_arity_mismatch`).
     ///
     /// Cost: `Checker::lower_args`, a head expansion or two, and for a
     /// variable `args + 2` nodes and one unification; no step of its own.
     fn commit_callee(
         &mut self,
+        function: ExprIdx,
         callee: Ty,
         args: impl ExactSizeIterator<Item = ExprIdx>,
     ) -> Result<(), Stop> {
@@ -101,7 +110,7 @@ impl<'a> Walker<'a> {
             .annot
             .c
             .expand_head(callee, ExpandMode::Safe)
-            .map_err(|_clash| Stop::Error)?;
+            .map_err(|_clash| self.clash(function))?;
         let node = self.annot.c.g.nodes[head.0 as usize];
         if node.tag() == VAR {
             if node.level >= self.annot.c.g.level {
@@ -122,21 +131,31 @@ impl<'a> Walker<'a> {
             let result = variable(&mut self.annot.c.g);
             self.w.values[slot] = result.0;
             let arrow = self.arrow(slot + 1, result);
-            return self.unify(head, arrow);
+            return self.unify_exp(function, head, arrow);
         }
         if node.tag() != ARROW {
-            return Err(Stop::Error);
+            let loc = self.location(function);
+            return Err(self.refuse(ErrorKind::ApplyNonFunction, loc, NONE));
         }
         let params = node.b as usize..(node.b + node.arity()) as usize;
         let params = &self.annot.c.g.params[params];
         if params.iter().any(|param| param.label != NONE) {
             return Err(Stop::Declined(Declined::Labels));
         }
-        if node.arity() != count {
-            return Err(Stop::Error);
+        // 4531: too many are found before an argument is typed.
+        if count > node.arity() {
+            return Err(self.wrong_count(function, count as usize));
         }
         self.w.values[slot] = node.a;
         self.w.values.extend(params.iter().map(|param| param.ty.0));
         Ok(())
+    }
+
+    /// `Uncurried_arity_mismatch` at the function of a call with `count`
+    /// arguments. O(1).
+    #[cold]
+    fn wrong_count(&mut self, function: ExprIdx, count: usize) -> Stop {
+        let loc = self.location(function);
+        self.refuse(ErrorKind::UncurriedArityMismatch, loc, count as u32)
     }
 }
