@@ -126,21 +126,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         Ok(mark)
     }
 
-    /// Two strict nullish tests of one name are given as two: the naming pass
-    /// meets the name once, and the seal prints one test.
     fn bin(&mut self, op: BinOp, l: Expr, r: Expr) -> Result<J<'a>> {
-        if let Some(target) = walk::nullish_target(self.a, op, l, r)? {
-            let kept = self.expr(target)?;
-            if !matches!(kept.row.kind, Kind::Var | Kind::Qualified) {
-                // Two uses of one node, which the lowering does not make.
-                return Ok(self.b.is_nullish(kept));
-            }
-            let dropped = self.expr(target)?;
-            let (null, undefined) = (self.b.null(), self.b.undefined(false));
-            let left = self.b.bin(BinOp::EqEqEq, kept, null);
-            let right = self.b.bin(BinOp::EqEqEq, dropped, undefined);
-            return Ok(self.b.bin(op, left, right));
-        }
         let (l, r) = (self.expr(l)?, self.expr(r)?);
         Ok(self.b.bin(op, l, r))
     }
@@ -156,7 +142,6 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         while self.chain.len() > start
             && let Some((e, finish)) = self.chain.pop()
         {
-            walk::expression_comment(self.a, e)?;
             let value = match walk::string_children(self.a, e) {
                 Some(_) if finish => {
                     let right = self.values.pop().expect("the right part");
@@ -176,7 +161,6 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
 
     fn bare(&mut self, e: Expr) -> Result<J<'a>> {
         let a = self.a;
-        walk::expression_comment(a, e)?;
         Ok(match a.ek(e) {
             ExprKind::Var(id) => {
                 let id = a.ident(id);
