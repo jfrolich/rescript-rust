@@ -83,21 +83,38 @@ pub(crate) enum Arrow<'a> {
 }
 
 /// One piece of raw JavaScript. 48 bytes a piece in `Builder::raws`.
+#[derive(Clone, Copy)]
 pub(super) struct Raw<'a> {
     text: &'a str,
     /// The comment before a literal: what is printed of it as a statement.
     comment: Option<&'a str>,
     /// The lowering's id of the text.
     id: u32,
-    /// The variable whose name is the hole the text goes into.
+    /// The variable whose name is the hole the text goes into. Not read of a
+    /// piece of the seal's own, whose node holds the hole.
     pub(super) variable: u32,
+    /// The piece is no raw JavaScript of the source but text no tree has a
+    /// form for ([`Builder::own_piece`]), and what goes with its hole.
+    pub(super) own: Option<raw::Eats>,
     class: RawClass,
     /// Where the piece stands: an operand unless [`Builder::exp`] or
     /// [`Builder::write_arrow`] said otherwise.
     place: RawContext,
 }
 
+impl Raw<'_> {
+    /// The same text with the hole `variable`. O(1).
+    pub(super) fn named(self, variable: u32) -> Self {
+        Self { variable, ..self }
+    }
+}
+
 const BELL: u8 = 7;
+
+/// What the node of a directive says when its text is no string: the seal
+/// writes the text as a statement ([`Builder::open_directive`]). A directive's
+/// own text holds no line break.
+const UNQUOTED: &str = "\n";
 
 /// Whether a loop reads its bound on each turn, because it is a number or a
 /// name (OCaml `js_dump.ml:1387`, `ForRange`). O(1).
@@ -149,7 +166,7 @@ impl<'a> Builder<'a> {
     }
 
     /// [`Builder::binding`] as a pattern. O(1).
-    fn pattern(&self, variable: u32) -> BindingPattern<'a> {
+    pub(super) fn pattern(&self, variable: u32) -> BindingPattern<'a> {
         BindingPattern::BindingIdentifier(ArenaBox::new_in(self.binding(variable), &self.ast))
     }
 
@@ -441,7 +458,6 @@ impl<'a> Builder<'a> {
         fields: impl ExactSizeIterator<Item = (&'s str, Option<u32>)>,
         value: J<'a>,
     ) -> S<'a> {
-        let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Rest, value.row.flags) };
         let mut properties = ArenaVec::with_capacity_in(fields.len(), &self.ast);
         for (label, field) in fields {
             let binder = match field {
@@ -453,6 +469,12 @@ impl<'a> Builder<'a> {
             properties.push(BindingProperty::new(SPAN, key, binder, false, computed, &self.ast));
         }
         self.steps += properties.len() as u64;
+        self.rest_of(variable, kind, properties, value)
+    }
+
+    /// [`Builder::rest`] of the fields of its pattern. One step.
+    pub(super) fn rest_of(&mut self, variable: u32, kind: u8, properties: ArenaVec<'a, BindingProperty<'a>>, value: J<'a>) -> S<'a> {
+        let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Rest, value.row.flags) };
         let rest = BindingRestElement::new(SPAN, self.pattern(variable), &self.ast);
         let pattern = ObjectPattern::new(SPAN, properties, Some(ArenaBox::new_in(rest, &self.ast)), &self.ast);
         let pattern = BindingPattern::ObjectPattern(ArenaBox::new_in(pattern, &self.ast));
@@ -515,8 +537,8 @@ impl<'a> Builder<'a> {
     /// directive, and no statement: the print form is the seal's
     /// ([`Builder::write_arrow`], [`Builder::write_method`],
     /// [`Builder::write_declaration`]). The first parameter of a method is
-    /// `this`, which is not written. `Err` for a method without one and for a
-    /// directive that is no string.
+    /// `this`, which is not written. `Err` for a method without one. A
+    /// directive that is no string is kept for [`Builder::open_directive`].
     ///
     /// Until the print form is written the body stays the list in flight it
     /// was given as, in [`Builder::literals`] by header, so that the naming
@@ -552,10 +574,19 @@ impl<'a> Builder<'a> {
         let literal::Prologue { directives, empty: statements } = match directive {
             Some(text) => {
                 self.keep_verbatim(text);
-                literal::directive(text, &self.ast)?
+                // A text that is no string is kept: the seal writes it.
+                literal::directive(text, &self.ast).unwrap_or_else(|_| {
+                    let text = self.text_literal(text);
+                    let directive = Directive::new(SPAN, text, UNQUOTED, &self.ast);
+                    let mut directives = ArenaVec::with_capacity_in(1, &self.ast);
+                    directives.push(directive);
+                    literal::Prologue { directives, empty: ArenaVec::new_in(&self.ast) }
+                })
             }
             None => literal::Prologue { directives: ArenaVec::new_in(&self.ast), empty: ArenaVec::new_in(&self.ast) },
         };
+        // The parser numbers what it makes; an id here is a row's.
+        statements.iter().for_each(|empty| empty.set_node_id(NodeId::DUMMY));
         self.adopt_literal(header, body);
         let empty = FunctionBody::new(SPAN, directives, statements, &self.ast);
         let expr = Expression::new_arrow_function_expression(
@@ -570,6 +601,26 @@ impl<'a> Builder<'a> {
         let aux = form | if directive.is_some() { fun::DIRECTIVE } else { 0 };
         let flags = PURITY | flag::DELAY_SAFE | flag::HAS_FUN;
         Ok(self.attach(expr, Row { flags, kind: Kind::Fun, aux, payload: header }))
+    }
+
+    /// Write the directive of `literal`, whose row is `row`, as the statement
+    /// it is when its text is no string: `use strict;` for `@directive("use
+    /// strict")` (OCaml `js_dump.ml:1577`, `print_directive`, prints the text
+    /// and a `;`). To be called before the print form is written, which keeps
+    /// what stands in the body. O(length of the text).
+    pub(super) fn open_directive(&mut self, literal: &mut Expression<'a>, row: Row) {
+        if row.aux & fun::DIRECTIVE == 0 {
+            return;
+        }
+        let Expression::ArrowFunctionExpression(node) = literal else { panic!("not a function literal") };
+        let ArrowFunctionBody::FunctionBody(body) = &mut node.body else { panic!("a function literal written twice") };
+        if body.directives[0].directive.as_str() != UNQUOTED {
+            return;
+        }
+        let directive = body.directives.pop().expect("one directive");
+        let text = directive.expression.value.as_str().expect("the text of a directive");
+        let piece = self.own_piece(text, raw::Eats::Nothing);
+        body.statements.push(Statement::new_expression_statement(SPAN, piece, &self.ast));
     }
 
     /// The statements of `list` after those the directive of `body` left, and
@@ -629,11 +680,13 @@ impl<'a> Builder<'a> {
     /// statement of `list`.
     fn as_function(&mut self, literal: Expression<'a>, name: Option<BindingIdentifier<'a>>, this: Option<u32>, list: List) -> ArenaBox<'a, Function<'a>> {
         let Expression::ArrowFunctionExpression(node) = literal else { panic!("not a function literal") };
-        let ArrowFunctionExpression { r#async, params, body, .. } = node.unbox();
+        let ArrowFunctionExpression { r#async, params, body, pife, .. } = node.unbox();
         let ArrowFunctionBody::FunctionBody(mut body) = body else { panic!("a function literal written twice") };
         self.fill(&mut body, this, list);
         let kind = if name.is_some() { FunctionType::FunctionDeclaration } else { FunctionType::FunctionExpression };
-        Function::boxed(SPAN, kind, name, false, r#async, false, None, None, params, None, Some(body), &self.ast)
+        let mut function = Function::boxed(SPAN, kind, name, false, r#async, false, None, None, params, None, Some(body), &self.ast);
+        function.pife = pife;
+        function
     }
 
     /// The print form of a function literal as `function (...) { list }`: a
@@ -691,6 +744,7 @@ impl<'a> Builder<'a> {
             comment: comment.map(|comment| literal::arena_raw(&comment, allocator)),
             id,
             variable,
+            own: None,
             class,
             place: RawContext::Expression,
         });
@@ -713,7 +767,30 @@ impl<'a> Builder<'a> {
     /// control character), once more in a row than any text has it that is
     /// printed as it is written.
     pub(super) fn hole(&self) -> String {
-        char::from(BELL).to_string().repeat(self.bells as usize + 1)
+        let mut hole = String::new();
+        self.write_hole(&mut hole);
+        hole
+    }
+
+    /// [`Builder::hole`] at the end of `out`.
+    fn write_hole(&self, out: &mut String) {
+        out.extend(std::iter::repeat_n(char::from(BELL), self.bells as usize + 1));
+    }
+
+    /// Text of the print form that no tree says: an identifier without a row
+    /// whose name is the hole `text` goes into. The name is written here, so
+    /// nothing may be kept verbatim after it ([`Builder::keep_verbatim`]): only
+    /// the seal calls it. O(length of the name).
+    pub(super) fn own_piece(&mut self, text: &'a str, eats: raw::Eats) -> Expression<'a> {
+        use std::fmt::Write;
+        let index = self.raws.len();
+        self.raws.push(Raw { text, comment: None, id: 0, variable: u32::MAX, own: Some(eats), class: RawClass::Plain, place: RawContext::Expression });
+        let mut name = std::mem::take(&mut self.text);
+        name.clear();
+        self.write_hole(&mut name);
+        write!(name, "{index}$").expect("writing a String cannot fail");
+        self.text = name;
+        Expression::new_identifier(SPAN, self.ast.allocator().alloc_str(&self.text), &self.ast)
     }
 
     /// Say where the raw JavaScript of the row `row` stands; nothing for
@@ -731,14 +808,12 @@ impl<'a> Builder<'a> {
         self.raws[row.payload as usize].id
     }
 
-    /// Whether the expression statement `statement` prints nothing because it
-    /// is a raw literal without a comment (OCaml `js_dump.ml:1241`): the seal
+    /// Whether an expression statement of the row `value` prints nothing
+    /// because it is a raw literal without a comment (OCaml `js_dump.ml:1241`): the seal
     /// leaves it out. O(1).
-    pub fn is_omitted_raw(&self, statement: &S<'a>) -> bool {
-        let Some(value) = statement.value() else { return false };
-        let row = self.row(value);
-        statement.row.kind == Kind::Exp && row.kind == Kind::Raw && {
-            let raw = &self.raws[row.payload as usize];
+    pub(super) fn is_omitted_raw(&self, value: Row) -> bool {
+        value.kind == Kind::Raw && {
+            let raw = &self.raws[value.payload as usize];
             raw.class == RawClass::Literal && raw.comment.is_none()
         }
     }
@@ -756,12 +831,15 @@ impl<'a> Builder<'a> {
     /// stands where an expression does. O(1).
     pub(super) fn piece(&self, index: usize) -> Option<Result<raw::Piece<'a>, Unsupported>> {
         let raw = self.raws.get(index)?;
+        if let Some(eats) = raw.own {
+            return Some(Ok(raw::Piece { text: raw.text, before: "", after: "", eats }));
+        }
         let (text, wrapping) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
-            (raw.comment.unwrap_or(""), Ok(("", "", true)))
+            (raw.comment.unwrap_or(""), Ok(("", "", raw::Eats::Semicolon)))
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        Some(wrapping.map(|(before, after, remove_semicolon)| raw::Piece { text, before, after, remove_semicolon }))
+        Some(wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats }))
     }
 
     /// The imported module `variable`, or its value `member`, `import` the
