@@ -608,23 +608,28 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
-    /// a free branch whose value has no effect (E:15). O(1), plus J-M14 or
-    /// the nodes of a strict value released.
+    /// a free branch whose value has no effect (E:15). Cost: one step per
+    /// deferred part of the branch, which is consumed here, plus J-M14 or the
+    /// nodes of a strict value released.
     fn effect_run(&mut self, cx: Cx, branch: Probed<B>) -> Option<Span> {
         match branch {
             // B:1565 unnest_block has nothing to do here: no producer of an
             // effect output leaves one block as its only statement.
             Probed::Out(out) => Some(out.stmts),
             Probed::Free(free) => {
-                // The other branch has statements, so OCaml compiles this one
-                // again as an effect (compiler/core/lam_compile.ml:1663-1700).
-                // A value without effect pushes nothing.
+                // The other branch has statements. A branch whose value has no
+                // effect is dropped, and any other is compiled again as an
+                // effect (compiler/core/lam_compile.ml:1663-1700).
+                if self.free.is_strict(&self.js, &self.arena, &free) {
+                    let value = self.free_value(cx, free);
+                    self.js.release(&mut self.arena, value);
+                    return None;
+                }
                 let mark = self.statements.mark();
                 if let Some(value) = self.realize(cx, Probed::Free(free)).value {
                     self.push_effect_value(value);
                 }
-                let run = self.statements.trim(mark);
-                (run.len > 0).then_some(run)
+                Some(self.statements.trim(mark))
             }
         }
     }

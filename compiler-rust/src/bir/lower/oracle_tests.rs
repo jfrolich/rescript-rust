@@ -3194,6 +3194,65 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "f(); c(); h(g());");
 
+    // One with a pure test leaves nothing, not even the end of a comma.
+    let mut a = LamArena::new();
+    let (first, test, last) = (call(&mut a, "f", &[]), x(&mut a), call(&mut a, "g", &[]));
+    let (one, two) = (x(&mut a), x(&mut a));
+    let nothing = a.if_raw(test, one, two);
+    let tail = a.seq_raw(nothing, last);
+    let value = a.seq_raw(first, tail);
+    let root = call(&mut a, "h", &[value]);
+    assert_eq!(effect_text(a, root), "h((f(), g()));");
+
+    // Its empty block is a statement: a value without an effect before it is
+    // not the value of a loop's body (js_output.ml:131-137).
+    let mut a = LamArena::new();
+    let (first, test, one, two) = (not_x(&mut a), x(&mut a), x(&mut a), x(&mut a));
+    let nothing = a.if_raw(test, one, two);
+    let unit = a.const_(crate::lambda::lam_constant::Constant::JsUndefined { is_unit: true });
+    let nothing = a.seq_raw(nothing, unit);
+    let body = a.seq_raw(first, nothing);
+    let test = call(&mut a, "g", &[]);
+    let root = a.while_(test, body);
+    assert_eq!(effect_text(a, root), "while (g()) { };");
+
+    // Read for its value such a sequence is its unit, so a conditional of two
+    // is a value as well (lam_compile.ml:1645-1662).
+    let mut a = LamArena::new();
+    let (test, inner, one, two, last) =
+        (call(&mut a, "f", &[]), x(&mut a), x(&mut a), x(&mut a), call(&mut a, "g", &[]));
+    let nothing = a.if_raw(inner, one, two);
+    let unit = crate::lambda::lam_constant::Constant::JsUndefined { is_unit: true };
+    let (yes, no) = (a.const_(unit.clone()), a.const_(unit));
+    let yes = a.seq_raw(nothing, yes);
+    let first = a.if_raw(test, yes, no);
+    let value = a.seq_raw(first, last);
+    let root = call(&mut a, "h", &[value]);
+    assert_eq!(effect_text(a, root), "h((f(), g()));");
+
+    // A pure branch beside a statement is dropped, whatever it holds: no
+    // function stays (lam_compile.ml:1663-1700).
+    for flipped in [false, true] {
+        let mut a = LamArena::new();
+        let (test, inner) = (x(&mut a), x(&mut a));
+        let constant = x(&mut a);
+        let function = a.function_(0, &[], constant, Default::default(), LamLoc::NONE);
+        let one = x(&mut a);
+        let pure = a.if_raw(inner, function, one);
+        let bound = call(&mut a, "g", &[]);
+        let id = Ident::new("b", 77, IdentFlags::NONE);
+        let read = a.var(id);
+        let used = call(&mut a, "f", &[read, read]);
+        let statements = a.let_(LetKind::Strict, id, bound, used);
+        let root = if flipped {
+            a.if_raw(test, pure, statements)
+        } else {
+            a.if_raw(test, statements, pure)
+        };
+        let test = if flipped { "!x" } else { "x" };
+        assert_eq!(effect_text(a, root), format!("if ({test}) {{ let b = g(); f(b, b); }}"));
+    }
+
     // The branches of a conditional are read for their value first.
     let mut a = LamArena::new();
     let (test, first) = (call(&mut a, "c", &[]), call(&mut a, "f", &[]));

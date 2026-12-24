@@ -249,7 +249,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                             && !self.statements.has_statements(first.stmts) =>
                     {
                         self.statements.remove_empty(first.stmts);
-                        let Some(head) = head else { return Probed::Free(tail) };
+                        let Some(head) = head else {
+                            // The empty block of a pure conditional is a
+                            // statement (compiler/core/lam_compile.ml:1656).
+                            if first.finished != Finished::Dummy {
+                                self.free.after_empty_block(&tail);
+                            }
+                            return Probed::Free(tail);
+                        };
                         // Kept for its effect until the tail is known to have
                         // a value (`State::seq`).
                         if !keeps_value && self.js.has(&self.arena, B::of(&head), flag::STRICT) {
