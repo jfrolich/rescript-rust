@@ -156,13 +156,12 @@ pub struct TypeTable {
     /// Per row of `rows`: the first of its `arity` bytes of `occurs`, or
     /// `NONE` for a type whose declaration the table does not have.
     pub variances: Vec<u32>,
-    /// One byte per parameter of a declared type: `Variance.get_upper`
-    /// (compiler/ml/types.ml:125: `(mem May_pos v, mem May_neg v)`) as
-    /// [`MAY_POS`] and [`MAY_NEG`]; 0 for a parameter the type does not
-    /// use. Not 0 is `Variance.(mem May_pos v || mem May_neg v)`
-    /// (compiler/ml/ctype.ml:1596). (Widened in the eleventh skeleton
-    /// turn from one bit to the two: subtyping reads each, ctype.ml:3684,
-    /// 3489; CHECKER_REWRITE 8.6, decision 121.)
+    /// One byte per parameter of a declared type: its `Variance.t`
+    /// (compiler/ml/types.ml:101-111; `decl_properties` names the bits).
+    /// [`MAY_POS`] and [`MAY_NEG`] are what `Variance.get_upper` reads (125),
+    /// and one of them is set when the type uses the parameter
+    /// (compiler/ml/ctype.ml:1596; CHECKER_REWRITE 8.6, decision 121; whole
+    /// since R5a-7: 10.17).
     pub occurs: Vec<u8>,
     /// Number of rows with a non-zero `scope`: when 0, lowering never tests a
     /// scope ([`Checker::lower`]).
@@ -255,9 +254,7 @@ impl TypeTable {
                     let start = table.occurs.len() as u32;
                     let bytes =
                         &pools.variance[range.start as usize..(range.start + range.len) as usize];
-                    table
-                        .occurs
-                        .extend(bytes.iter().map(|&bits| bits & MAY_OCCUR));
+                    table.occurs.extend_from_slice(bytes);
                     start
                 }
                 _ => NONE,
@@ -408,7 +405,9 @@ impl TypeTable {
     #[inline]
     pub fn may_occur(&self, type_index: u32, parameter: u32) -> bool {
         match self.variances.get(type_index as usize) {
-            Some(&start) if start != NONE => self.occurs[(start + parameter) as usize] != 0,
+            Some(&start) if start != NONE => {
+                self.occurs[(start + parameter) as usize] & MAY_OCCUR != 0
+            }
             _ => true,
         }
     }
