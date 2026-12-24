@@ -15,11 +15,6 @@ module Parentheses = {
     ignore(p)
     1
   }
-  let option = n => {
-    let p = Some({a: f(n), b: 1})
-    ignore(p)
-    1
-  }
 }
 
 module PureOperands = {
@@ -150,4 +145,28 @@ let _ = {
     g(3)
     f(1)
   },
+}
+
+// A function body in which a declaration was dropped keeps its braces.
+module Dropped = {
+  let glo = (1, f(0))
+  let value = n => (w: int) => {
+    let p = (glo, w)
+    ignore((imported, p))
+    n
+  }
+  let unit = n => (w: int) => {
+    let p = () => n + w
+    ignore((imported, p))
+  }
+  let spliced = n => (w: int) => {
+    let k = x => {
+      let j = z => {
+        ignore(f(z))
+        z + w
+      }
+      j(x + 1)
+    }
+    k(n)
+  }
 }

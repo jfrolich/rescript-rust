@@ -8105,12 +8105,10 @@ call, and binds the call's arguments as they are
 function that is an *argument* of a spliced call is not spliced, unless a
 later splice maps the body around it again. B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
-for its next visit: argument literals not yet visited, and declarations of
-spliced functions that the next visit removes. The second kind is visible:
-the pass marks the declaration of a spliced function dead and leaves it in
-its list, where the printer writes an empty line, and removes it when the
-list is mapped again. D writes an empty block in the first case and nothing
-in the second. Each entry and each link is read once, so B is linear.
+for its next visit: argument literals not yet visited. A declaration that
+goes leaves an empty block, as in OCaml
+(`compiler/core/js_pass_flatten_and_mark_dead.ml:183-189`): the printer writes
+nothing for it, but a function body that holds one keeps its braces. Each entry and each link is read once, so B is linear.
 
 **What differs from the pass.** A function called *above* its declaration
 (only in a recursive group) is spliced there, and the pass then maps its old
