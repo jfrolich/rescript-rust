@@ -39,6 +39,7 @@
 //!   and only if something below it is edited.
 use super::*;
 use crate::fast_hash::AHashMap;
+use crate::lambda::rec_groups::Finished;
 use smallvec::SmallVec;
 
 /// A set of opcode classes. Sixteen classes; level J shares one.
@@ -244,6 +245,9 @@ pub struct Engine<'a> {
     bir: &'a mut Bir,
     worklist: Vec<NodeId>,
     summary: Vec<OpMask>,
+    /// The finished `let rec` groups of `deep_flatten`, by the slot of their
+    /// root. An entry ends when its slot is written.
+    finished_groups: Finished<NodeId>,
     purity_work: Vec<NodeId>,
     summaries_valid: bool,
     in_sweep: bool,
@@ -287,6 +291,7 @@ impl<'a> Engine<'a> {
             bir,
             worklist: Vec::new(),
             summary: Vec::new(),
+            finished_groups: Finished::new(),
             purity_work: Vec::new(),
             summaries_valid: false,
             in_sweep: false,
@@ -407,6 +412,14 @@ impl<'a> Engine<'a> {
             self.summary.resize(node.index() + 1, OpMask::ALL);
         }
         self.summary[node.index()] = mask;
+        if !self.finished_groups.is_empty() {
+            self.finished_groups.remove(&node);
+        }
+    }
+
+    /// The arena and the finished groups. O(1).
+    pub(crate) fn finished_groups(&mut self) -> (&Bir, &mut Finished<NodeId>) {
+        (self.bir, &mut self.finished_groups)
     }
 
     /// The classes that may occur at or below `node`.
@@ -824,7 +837,7 @@ impl<'a> Engine<'a> {
     /// are set with [`Engine::set_catch_params`] before the handler node is.
     /// Constant time.
     pub fn copy_catch_header(&mut self, source: u32) -> (u32, CatchId) {
-        let label = u32::try_from(self.bir.pools.next_label).expect("static label overflow");
+        let label = self.bir.fresh_label(source);
         self.stats.labels.push((label, source));
         (label, self.bir.catch_header(label, VarSpan::default()))
     }

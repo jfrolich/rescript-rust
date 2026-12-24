@@ -20,8 +20,13 @@ fn options() -> CompilerOptions {
 /// Compile `units`, those they name first; the warnings of each.
 fn compile(registry: &mut ModuleRegistry, units: &BTreeMap<String, Unit>, options: &CompilerOptions) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
+    let mut known = std::collections::BTreeSet::new();
     for name in in_order(units) {
         let unit = &units[&name];
+        // What an opened unit reads itself is compiled without the open.
+        let mut options = options.clone();
+        options.open_modules.retain(|open| known.contains(open));
+        let options = &options;
         let mut published = None;
         if let Some(text) = &unit.interface {
             let result = typecheck_interface_source_in_process(text, &format!("{name}.resi"), &name, options, registry);
@@ -46,6 +51,7 @@ fn compile(registry: &mut ModuleRegistry, units: &BTreeMap<String, Unit>, option
         if let Some(published) = published {
             let info = InMemoryModuleInfo::new(format!("{name}.res").into(), true, Default::default(), false);
             registry.register_module_arc(&name, published, info);
+            known.insert(name);
         }
     }
     out
@@ -58,6 +64,10 @@ fn assert_same(what: &str, counts: &Counts) {
     );
     let shown: Vec<&str> = counts.different.iter().take(20).map(String::as_str).collect();
     assert!(shown.is_empty(), "{what}: {} different\n{}", counts.different.len(), shown.join("\n"));
+}
+
+fn refused(units: &[(String, Option<String>)]) -> Vec<String> {
+    units.iter().filter(|unit| unit.1.is_none()).map(|unit| unit.0.clone()).collect()
 }
 
 /// Today's checker recurses in the depth of an expression.
@@ -87,7 +97,7 @@ fn corpora() {
         experimental_let_unwrap: true,
         ..options()
     };
-    compile(&mut registry, &units, &runtime);
+    assert_eq!(refused(&compile(&mut registry, &units, &runtime)), [""; 0]);
     let counts = shadow::take();
     assert_same("runtime", &counts);
     assert!(counts.partial > 600, "{}", counts.partial);
@@ -98,15 +108,20 @@ fn corpora() {
     compile(&mut registry, &units, &react);
     let mut units = BTreeMap::new();
     units_below(&repository().join("tests/tests/src"), &mut units);
-    let options = options();
-    compile(&mut registry, &units, &options);
+    let refused = refused(&compile(&mut registry, &units, &options()));
+    // A test of its interface, which is not read when the implementation is.
+    assert_eq!(refused.len(), 1, "{refused:?}");
     let counts = shadow::take();
     assert_same("tests", &counts);
     assert!(counts.partial > 1_000, "{}", counts.partial);
 }
 
 fn generated(seeds: std::ops::Range<u64>) -> BTreeMap<String, Unit> {
-    let unit = |text: String| Unit { implementation: Some(text), interface: None };
+    // As a file is read: a character a byte.
+    let unit = |text: String| Unit {
+        implementation: Some(crate::source_text::latin1_bytes_to_string(text.into_bytes())),
+        interface: None,
+    };
     let mut units: BTreeMap<String, Unit> =
         seeds.map(|seed| (format!("U{seed}"), unit(generate::unit(seed, 8)))).collect();
     units.insert("ExhaustTypes".to_string(), unit(generate::TYPES.to_string()));
@@ -136,8 +151,7 @@ fn generated_matches_have_todays_warnings() {
 
 fn generated_matches() {
     let warnings = compile(&mut registry_of_runtime(), &generated(0..200), &options());
-    let refused: Vec<_> = warnings.iter().filter(|unit| unit.1.is_none()).map(|unit| &unit.0).collect();
-    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(refused(&warnings), [""; 0]);
     let counts = shadow::take();
     assert_same("generated", &counts);
     for warning in ["4", "8", "11", "12", "25", "56", "57"] {
@@ -159,7 +173,8 @@ fn write_units() {
     let count: u64 = std::env::var("TC_COUNT").map_or(2_000, |count| count.parse().unwrap());
     let units = generated(0..count);
     for (name, unit) in &units {
-        std::fs::write(directory.join(format!("{name}.res")), unit.implementation.as_ref().unwrap()).unwrap();
+        let text: Vec<u8> = unit.implementation.as_ref().unwrap().chars().map(|byte| byte as u8).collect();
+        std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
     }
     for (name, warnings) in compile(&mut registry_of_runtime(), &units, &options()) {
         std::fs::write(directory.join(format!("{name}.new")), warnings.unwrap_or("refused".to_string())).unwrap();
