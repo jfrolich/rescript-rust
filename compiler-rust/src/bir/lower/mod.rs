@@ -156,6 +156,9 @@ pub trait Realizer<B: js::Js> {
     /// `seq` in effect position, where the tail may have pushed statements
     /// after `slot`.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B>;
+    /// `second`, used for its effect, after the empty block of a pure
+    /// conditional.
+    fn after_block(&mut self, second: Out<B>) -> Out<B>;
     /// An effect as a statement before its tail.
     fn effect(&mut self, first: B::E) -> Span;
     /// K6: C:5144 compile_if_return_output; combine lowered branches.
@@ -1297,19 +1300,43 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     fn hold(&mut self) -> u32 {
         self.statements.reserve()
     }
-    /// The head is a statement in `slot` when the tail is one, also one that
-    /// prints nothing (compiler/core/js_output.ml:131-137), else a comma with the tail's
-    /// value. O(1), plus the scan of a tail without statements.
+    /// compiler/core/js_output.ml:117-138 append_output of a value and the
+    /// output of its tail. The head is a statement in `slot` when the tail is
+    /// one, also an empty block, which leaves nothing of a head without
+    /// effect. Else it is a comma with the tail's value, or the value itself.
+    /// O(1), plus the scan of a tail without statements.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
         let run = self.statements.since(Span { start: slot, len: 0 });
-        let is_statement = second.value.is_none() && second.finished != Finished::Dummy;
-        if is_statement || self.statements.has_statements(run) {
+        if self.statements.has_statements(run) {
             self.hold_effect(slot, first);
             return Out { stmts: run, ..second };
+        }
+        if second.value.is_none() && second.finished == Finished::False {
+            if !self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+                self.hold_effect(slot, first);
+                return Out { stmts: run, ..second };
+            }
+            self.js.release(&mut self.arena, first);
+            self.statements.remove_empty(run);
+            return Out { stmts: self.statements.mark(), value: None, finished: Finished::Empty };
         }
         self.statements.remove_empty(run);
         let stmts = self.statements.mark();
         self.seq(cx, first, Out { stmts, ..second })
+    }
+    /// compiler/core/js_output.ml:117-138 append_output of `[Block []]` and
+    /// `second`: `dummy` leaves the block, everything else opens it. O(1),
+    /// plus the scan of an output without statements.
+    fn after_block(&mut self, second: Out<B>) -> Out<B> {
+        if second.value.is_some() || self.statements.has_statements(second.stmts) {
+            return second;
+        }
+        let finished = match second.finished {
+            Finished::True => Finished::True,
+            Finished::Dummy => Finished::False,
+            Finished::False | Finished::Empty => Finished::Empty,
+        };
+        Out { finished, ..second }
     }
     /// The head of a deferred sequence as a statement. O(1).
     fn effect(&mut self, first: B::E) -> Span {

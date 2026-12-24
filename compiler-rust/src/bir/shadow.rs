@@ -917,6 +917,38 @@ mod tests {
         }
     }
 
+    /// A switch of which nothing is left is the empty block of `S.if_`
+    /// (compiler/core/js_stmt_make.ml:256-260), and joins what stands before
+    /// it as that does (js_output.ml:117-138).
+    #[test]
+    fn an_unused_value_before_an_empty_switch_follows_append_output() {
+        const SWITCH: &str = "switch k {| A(_) => a | B(_) => c | C => a | D => c}";
+        for (unused, in_comma) in [
+            ("{let _ = g(); SWITCH}", false),
+            ("{let _ = g(); let _ = -a; SWITCH}", true),
+            ("{let _ = g(); let _ = q ? a : c; SWITCH}", true),
+            ("{let _ = g(); let _ = {let _ = -a; SWITCH}; c}", true),
+            ("{let _ = {let _ = SWITCH; c}; g()}", true),
+        ] {
+            let source = format!(
+                "type k = A(int) | B(int) | C | D\n\
+                 external neg: int => int = \"%negint\"\n\
+                 @val external g: unit => int = \"g\"\n\
+                 @val external h: int => unit = \"h\"\n\
+                 let f = (a: int, c: int, q, k) => h({{let _ = {}; 1}})",
+                unused.replace("SWITCH", SWITCH).replace("-a", "neg(a)")
+            );
+            let expected = if in_comma { "  h((g(), 1));\n" } else { "  g();\n  h(1);\n" };
+            for backend in [BackendMode::Legacy, BackendMode::Check] {
+                let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+                let output =
+                    crate::driver::compile_source_to_js_with_options(&source, "Switch.res", &options)
+                        .unwrap();
+                assert!(output.contains(expected), "{unused}\n{output}");
+            }
+        }
+    }
+
     /// compiler/core/lam_compile_env.ml:65-95 and 146-153: the module of an
     /// external is imported also when its value is dropped, and has a name in
     /// scope. Check mode compares the names of the lowering.

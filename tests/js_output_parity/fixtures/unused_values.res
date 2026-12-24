@@ -336,3 +336,151 @@ let pureAtTheEnd = (a, c) =>
     ignore(a + c)
     ignore(a > c ? a : c)
   }
+
+// A pure value and the empty block of a pure conditional leave neither a value
+// nor a statement, so an effect before them stays in the comma.
+let effectStaysAValue = (a, c) => {
+  if {
+    ignore({
+      ignore({
+        use(1)
+        -a
+      })
+      ignore(-c)
+      a > c ? a : c
+    })
+    bool()
+  } {
+    use(2)
+  }
+  use({
+    let _ = {
+      ignore([num()])
+      ignore({"k": a})
+      a > c ? a : c
+    }
+    ignore(c)
+    [a]
+  })
+}
+
+// So do two empty blocks, and a variable after a pure value.
+let emptyBlocksOpenEachOther = (a, c, q) => {
+  use({
+    ignore({
+      ignore(num())
+      ignore(q ? a : c)
+      a > c ? a : c
+    })
+    num()
+  })
+  use({
+    ignore({
+      ignore(num())
+      ignore({
+        ignore(-a)
+        q ? a : c
+      })
+      a
+    })
+    num()
+  })
+}
+
+// One empty block alone is a statement, also before a variable, and makes one
+// of the effect before it.
+let effectIsAStatement = (a, c, q) => {
+  use({
+    ignore({
+      use(1)
+      a > c ? a : c
+    })
+    num()
+  })
+  use({
+    ignore({
+      ignore(num())
+      ignore(q ? a : c)
+      a
+    })
+    num()
+  })
+  if {
+    ignore({
+      ignore({
+        ignore(-a)
+        num()
+      })
+      q ? a : c
+    })
+    bool()
+  } {
+    use(2)
+  }
+}
+
+// A switch of which nothing is left is an empty block as well.
+type kind = Line(int) | Box(int, int) | Point | Empty
+let nothing = (a, c, kind) =>
+  switch kind {
+  | Line(_) => a
+  | Box(_, _) => c
+  | Point => a
+  | Empty => -c
+  }
+let emptySwitchBlocks = (a: int, c: int, q, kind) => {
+  use({
+    ignore({
+      ignore(num())
+      switch kind {
+      | Line(_) => a
+      | Box(_, _) => c
+      | Point => a
+      | Empty => -c
+      }
+    })
+    num()
+  })
+  use({
+    ignore({
+      ignore(num())
+      ignore(-a)
+      switch kind {
+      | Line(_) => a
+      | Box(_, _) => c
+      | Point => a
+      | Empty => -c
+      }
+    })
+    num()
+  })
+  use({
+    ignore({
+      ignore(num())
+      ignore(q ? a : c)
+      switch kind {
+      | Line(_) => a
+      | Box(_, _) => c
+      | Point => a
+      | Empty => -c
+      }
+    })
+    num()
+  })
+  use({
+    ignore({
+      ignore(num())
+      ignore({
+        ignore(-a)
+        switch kind {
+        | Line(_) => a
+        | Box(_, _) => c
+        | Point => a
+        | Empty => -c
+        }
+      })
+      c
+    })
+    num()
+  })
+}
