@@ -29866,3 +29866,31 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
   100,000 a build overflows its stack after 1.3 s, before it unifies, with or without the
   bound, and neither compiler finishes in 1,200 s on a single file. Unit
   test `two_types_three_thousand_constructors_deep_unify`.
+
+## G — recursive type groups
+
+Found while the checks of a group were built in the new checker
+(CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
+errors of today's checker, which refuses what OCaml accepts. Neither is
+fixed: the new checker replaces it (R5c).
+
+- **G-1, open.** "The type abbreviation t is cyclic":
+
+  ```rescript
+  type un<'a, 'b> = ('a as 'b)
+  type s = int
+  type rec t = un<s, t>
+  ```
+
+  OCaml accepts it, and refuses `un<t, s>` as cyclic. The new checker
+  declines both (`TiedRecursion`).
+- **G-2, open.** "In the definition of t, type t<i<'a>> should be t<'a>":
+
+  ```rescript
+  type g<'a> = int
+  type i<'a> = 'a
+  type rec t<'a> = g<t<i<'a>>>
+  ```
+
+  OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
+  expands them, and accepts it; today's checker compares them as written.

@@ -96,7 +96,20 @@ pub struct Segment {
     pub signature: SignaturePools,
 }
 
+/// [`TypeDecl::flags`]: `type_private = Private`.
+pub(crate) const DECL_PRIVATE: u8 = 1;
+/// [`TypeDecl::flags`]: `type_immediate`.
+pub(crate) const DECL_IMMEDIATE: u8 = 2;
+
 impl Segment {
+    /// O(length), no allocation: string `index` of the string pool. Names are
+    /// written from Rust strings, so the bytes are UTF-8.
+    pub(crate) fn text(&self, index: u32) -> &str {
+        let range = self.signature.strings[index as usize];
+        let bytes = range.start as usize..(range.start + range.len) as usize;
+        std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
+    }
+
     /// O(1): source identity, without changing the instantiation representation.
     pub(crate) fn publication_node(&self, node: u32) -> u32 {
         let shared = self.nodes.len() as u32;

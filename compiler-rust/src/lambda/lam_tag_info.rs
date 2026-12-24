@@ -172,6 +172,16 @@ impl TagInfo {
         }))
     }
 
+    /// Whether the block holds only some fields of its record type; the
+    /// others are `undefined`. O(1).
+    pub fn is_sparse(&self) -> bool {
+        match self {
+            TagInfo::Record(r) => r.logical_field_count.is_some(),
+            TagInfo::RecordInlined(r) => r.logical_field_count.is_some(),
+            _ => false,
+        }
+    }
+
     /// Number of fields visible to OCaml-shape optimization decisions.
     pub fn logical_field_count(&self) -> usize {
         match self {

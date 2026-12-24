@@ -475,6 +475,14 @@ fn legacy_fact(a: &LamArena, kind: Option<&crate::lambda::lam_stats::IdKind>) ->
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Some(IdKind::SparseRecord(block)) => {
+            let (_, args, _) = a.as_prim(*block).expect("a sparse record is a block");
+            let elements = args.iter().map(|x| match crate::lambda::lam_pass_collect::element_of_lambda(a, *x) {
+                Element::Na => "na".to_string(),
+                Element::SimpleForm(l) => simple(l),
+            });
+            format!("sparse [{}]", elements.collect::<Vec<_>>().join(", "))
+        }
         Some(IdKind::FunctionId { lambda, arity }) => {
             let kind = match lambda {
                 Some((l, rec)) => match a.node(*l) {
@@ -557,6 +565,15 @@ fn bir_entry(
                 BoxedNullable::Both => "both",
             }
         ),
+        Entry::Sparse { start, tag } => {
+            let crate::lambda::lam_primitive::Primitive::Pmakeblock(tag, _) = &b.primitive(tag).primitive else {
+                unreachable!("a sparse record is a block")
+            };
+            let len = tag.record_fields().map_or(0, |fields| fields.len());
+            let elements: Vec<Elem> = table.elements(start, len as u32).to_vec();
+            let elements = elements.into_iter().map(simple).collect::<Result<Vec<_>, _>>()?;
+            format!("sparse [{}]", elements.join(", "))
+        }
         Entry::Block { start, len } => {
             let elements: Vec<Elem> = table.elements(start, len).to_vec();
             format!(
@@ -899,6 +916,41 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+
+    /// compiler/core/js_output.ml:131-137 opens the block of a guard after a
+    /// value: its last `throw` then ends the branch, which needs no `else`.
+    #[test]
+    fn an_unused_value_before_a_guard_does_not_hide_its_end() {
+        let source = "external throw: exn => 'a = \"%raise\"\n\
+            exception A\nlet f = (g, p, q) => {\n\
+            if p {g(1); if q {throw(A)} else {g(2); throw(A)}} else {g(3)}\n\
+            g(4)}";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Guard.res", &options)
+                    .unwrap();
+            assert!(output.contains("\n  g(3);\n  g(4);\n") && !output.contains("else"), "{output}");
+        }
+    }
+
+    /// compiler/core/lam_compile_env.ml:65-95 and 146-153: the module of an
+    /// external is imported also when its value is dropped, and has a name in
+    /// scope. Check mode compares the names of the lowering.
+    #[test]
+    fn an_unused_external_value_still_imports_its_module() {
+        let source = "@module(\"ext\") external ev: int = \"ev\"\n\
+            let f = () => {let _ = ev; 1}\n\
+            let g = \\\"Ext\" => \\\"Ext\"\n\
+            let \\\"Ext\" = 2";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Unused.res", &options)
+                    .unwrap();
+            assert!(output.contains("\"ext\"") && output.contains("let Ext$1 = 2"), "{output}");
+        }
+    }
 }
 
 /// Failure classification is preserved through the compiler's infallible IR API.
@@ -943,7 +995,7 @@ pub(crate) struct LowerCandidate {
     /// original identifiers whose names they reserve.
     pub exports: Vec<crate::ident::Ident>,
     pub reservations: Vec<crate::ident::Ident>,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    pub registered_modules: Vec<crate::js_ir::ModuleId>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1069,7 +1121,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.coerced.exports,
         reservations: lowered.coerced.reservations,
-        dynamic_imports: lowered.dynamic_imports,
+        registered_modules: lowered.registered_modules,
         stats,
         names,
     })

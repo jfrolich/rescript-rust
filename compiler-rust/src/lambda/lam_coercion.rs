@@ -275,9 +275,13 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
 
     let a: &JsArena = j;
     let equivalent_later = |stmt: &Stmt| match declaration(a, *stmt) {
-        Some((ident, Some(initializer), _)) => {
+        // One without a value is `undefined` (`S::variable`).
+        Some((ident, initializer, _)) => {
             later_exports.iter().any(|later| later.same(&ident))
-                && ocaml_eq_expression(a, initializer, value)
+                && match initializer {
+                    Some(initializer) => ocaml_eq_expression(a, initializer, value),
+                    None => matches!(a.ek(value), ExprKind::Undefined { .. }),
+                }
         }
         _ => false,
     };
@@ -336,53 +340,16 @@ pub(crate) fn same_reusable_export_value(a: &JsArena, left: Expr, right: Expr) -
     }
 }
 
+/// js_output.ml:64 `block_with_opt_expr`: the statement of a value used for
+/// its effect, or nothing for a pure one. The value stays whole: purity is
+/// not asked of the operands of a sequence, and `js_pass_flatten` splits it
+/// after `S.if_` has seen one statement. O(nodes of the value).
 pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: Expr) {
+    if js_expr_no_side_effects(j, expr) {
+        return;
+    }
     let expr = effect_value_without_unit(j, expr);
-    match j.ek(expr) {
-        ExprKind::Seq(left, right) => {
-            push_effect_expression(j, block, left);
-            push_effect_expression(j, block, right);
-        }
-        _ if js_expr_no_side_effects(j, expr) => {}
-        _ => block.push(S::exp(expr, j)),
-    }
-}
-
-/// What [`push_effect_expression`] would push, as one comma expression with
-/// the nesting of `expr`, or `None` when no part has an effect.
-///
-/// Cost: one step per part, on explicit stacks; a node is built only where a
-/// part below it is dropped.
-pub(crate) fn effect_parts(j: &mut JsArena, expr: Expr) -> Option<Expr> {
-    enum Work {
-        Read(Expr),
-        Join(Expr),
-    }
-    let mut work = smallvec::SmallVec::<[Work; 8]>::from_iter([Work::Read(expr)]);
-    let mut kept = smallvec::SmallVec::<[Option<Expr>; 8]>::new();
-    while let Some(next) = work.pop() {
-        match next {
-            Work::Read(expr) => {
-                let expr = effect_value_without_unit(j, expr);
-                if let ExprKind::Seq(left, right) = j.ek(expr) {
-                    work.extend([Work::Join(expr), Work::Read(right), Work::Read(left)]);
-                } else {
-                    kept.push((!js_expr_no_side_effects(j, expr)).then_some(expr));
-                }
-            }
-            Work::Join(expr) => {
-                let ExprKind::Seq(old_left, old_right) = j.ek(expr) else { unreachable!() };
-                let right = kept.pop().expect("the right part was read");
-                let left = kept.pop().expect("the left part was read");
-                kept.push(match (left, right) {
-                    (Some(left), Some(right)) if (left, right) == (old_left, old_right) => Some(expr),
-                    (Some(left), Some(right)) => Some(E::seq(left, right, j)),
-                    (left, right) => left.or(right),
-                });
-            }
-        }
-    }
-    kept.pop().flatten()
+    push_s_exp(j, block, expr);
 }
 
 /// Mirrors OCaml's `S.exp` (js_stmt_make.ml:45-53): keeps pure expressions as
@@ -390,9 +357,7 @@ pub(crate) fn effect_parts(j: &mut JsArena, expr: Expr) -> Option<Expr> {
 /// are silently dropped (along with the Number/Undefined side of a top-level
 /// `Seq`). Use this wherever OCaml would construct `S.exp e` — e.g. the
 /// empty-branches reduction inside `S.if_` (js_stmt_make.ml:242), and the
-/// all-empty switch collapses. `push_effect_expression` is more aggressive and
-/// strips every side-effect-free expression, which matches OCaml's
-/// `output_of_expression` (js_output.ml:42-52) but not `S.exp`.
+/// all-empty switch collapses.
 pub(crate) fn push_s_if_empty(j: &mut JsArena, block: &mut Block, cond: Expr) {
     if matches!(j.ek(cond), ExprKind::Bool(_))
         || crate::js_ir::build::expression_has_no_side_effects(j, cond)

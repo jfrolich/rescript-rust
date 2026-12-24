@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn a_conditional_in_return_position_does_not_fold_over_a_catch() {
-        // C: lambda_contains_statement_value_form keeps `if (c) { e;
+        // compiler/core/lam_compile.ml:1708-1716 keeps `if (c) { e;
         // return h }` where the branch is a catch, although its statements
         // are effects followed by one return.
         let mut a = LamArena::new();

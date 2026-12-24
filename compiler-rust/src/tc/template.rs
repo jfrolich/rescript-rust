@@ -368,11 +368,11 @@ pub struct Template {
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 #[repr(C)]
 pub(crate) struct TemplatePools {
-    lists: u32,
-    params: u32,
-    param_len: u32,
-    externals: u32,
-    external_len: u32,
+    pub(super) lists: u32,
+    pub(super) params: u32,
+    pub(super) param_len: u32,
+    pub(super) externals: u32,
+    pub(super) external_len: u32,
 }
 
 /// O(1): the list slots of `template` in `lists` (`Graph::template_lists`
@@ -385,7 +385,22 @@ pub(crate) fn slots<'a>(lists: &'a [Ty], pools: &[TemplatePools], template: Temp
     &lists[start..start + template.list_len as usize]
 }
 
-const RELATIVE: u32 = 1 << 30;
+/// O(1): the arrow parameters of `template` in `params`, as [`slots`] gives
+/// its list slots: the `b` of a stored arrow counts from the start of this
+/// slice. A zero-node template has none. (R5a-2b)
+pub(crate) fn parameters<'a>(
+    params: &'a [Param],
+    pools: &[TemplatePools],
+    template: Template,
+) -> &'a [Param] {
+    match pools.get(template.pools as usize) {
+        Some(row) => &params[row.params as usize..(row.params + row.param_len) as usize],
+        None => &[],
+    }
+}
+
+/// The bit of a reference to a node of the template itself.
+pub(crate) const RELATIVE: u32 = 1 << 30;
 
 impl Graph {
     /// O(1) plus representative links and amortized arena growth. Assign the

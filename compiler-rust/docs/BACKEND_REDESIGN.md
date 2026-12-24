@@ -343,7 +343,7 @@ Order dependence of the passes is the subject of section C.2.
 `lam_compile.ml` and `js_exp_make.ml`. One recursive walk of the simplified
 Lambda that builds a `JsArena`. Unlike OCaml, which threads a continuation
 value, the Rust code has one function per context
-(`compile_effect_block_inner`, `compile_return_output_inner`,
+(`compile_effect_output`, `compile_return_output_inner`,
 `compile_assign_to_target_output`, `compile_let_binding_output`,
 `compile_tail_loop_return_output_inner`, ...). The result of an expression is
 `Compiled { prelude, expr, finished }` and of a statement context
@@ -456,7 +456,6 @@ Other printer decisions (each a function in `printer.rs`):
 | Decision | Function |
 | --- | --- |
 | A dead pure declaration is not printed; a dead impure one prints its value as a statement | `statement_desc_prints_anything`, `print_variable_declaration`, `print_expression_statement_with_mark` |
-| `let x = undefined` prints `let x` | `print_variable_declaration` |
 | `function (a, b) { return g(a, b) }` prints `g` | `eta_reduce_function_body` |
 | Arrow or `function`; expression body or block; `{}` for a body that returns undefined; function declaration or `let` | `print_function_expression`, `print_function_declaration`, `single_arrow_function_expr` |
 | A unit function drops its final `return`, and an `else` that only returns undefined | `print_function_body`, `print_function_tail_statement`, `else_block_is_omitted_like_ocaml` |

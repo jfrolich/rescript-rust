@@ -328,7 +328,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Primitive::Parrayrefs => self.runtime("Primitive_array", "get", &mut values),
             Primitive::Parrayrefu => {
                 if values.len() == 2 {
-                    self.js.index(&mut self.arena, take(&mut values), take(&mut values))
+                    self.array_index(take(&mut values), take(&mut values))
                 } else {
                     for v in values.by_ref() {
                         self.js.release(&mut self.arena, v);
@@ -338,6 +338,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             Primitive::Parraysetu => {
                 if values.len() == 3 {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     let target = self.js.index(&mut self.arena, take(&mut values), take(&mut values));
                     let assignment = self.js.bin(&mut self.arena, BinOp::Eq, target, take(&mut values));
                     let unit = self.js.undefined(&mut self.arena, false);
@@ -694,24 +696,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         // C: primitive_uses_default_compilation / with_source_loc. Preserve
         // a child's existing location when a normalizer returns that child.
-        let located = match primitive {
-            Primitive::Pdebugger => false,
-            Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
-                !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
-            _ => true,
-        };
+        let of_module = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
+        let located = !of_module && !matches!(primitive, Primitive::Pdebugger);
         if located && !self.js.located(&self.arena, B::of(&value))
             && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
-        Ok(self.primitive_result(
-            cx,
-            self.statements.since(Span {
-                start: statements.start,
-                len: 0,
-            }),
-            value,
-        ))
+        let run = self.statements.since(Span { start: statements.start, len: 0 });
+        if of_module && !self.statements.has_statements(run) {
+            // compiler/core/lam_compile.ml:424-430 compile_external_field; the
+            // member of a local module keeps its value (1840-1842).
+            self.statements.remove_empty(run);
+            return Ok(self.probe_bare(cx, value));
+        }
+        Ok(self.primitive_result(cx, run, value))
     }
 
     /// C: declare_compiled, assign_compiled, return_compiled: conv after sequencing.

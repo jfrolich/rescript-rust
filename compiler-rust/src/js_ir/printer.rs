@@ -1086,31 +1086,29 @@ impl<'r> JsPrinter<'r> {
         self.write(&var_name);
 
         if let Some(value) = decl.value {
-            if !is_undefined_literal(a, value) {
-                self.write(" = ");
-                if let Some((_, info)) = fun {
-                    // OCaml reference: compiler/core/js_dump.ml:337-360 builds
-                    // `set_env` including `Name_non_top id`, then
-                    // compiler/core/js_dump.ml:411-414 prints the function in
-                    // `inner_cxt`.
-                    // That makes the function's own binding name reserved inside
-                    // the body, so body-local bindings with the same source name
-                    // get `$N` suffixes.
-                    self.print_function_expression(FunctionPrintContext {
-                        is_method: info.is_method,
-                        params: a.ident_slice(info.params),
-                        body: a.stmts(info.body),
-                        return_unit: info.return_unit,
-                        async_: info.async_,
-                        directive: info.directive.map(|d| a.text(d)),
-                        function_ident: Some(&decl.ident),
-                        reserved_idents: reserved_idents.as_deref(),
-                        operand: false,
-                        head: 0,
-                    });
-                } else {
-                    self.print_expression(value, 1);
-                }
+            self.write(" = ");
+            if let Some((_, info)) = fun {
+                // OCaml reference: compiler/core/js_dump.ml:337-360 builds
+                // `set_env` including `Name_non_top id`, then
+                // compiler/core/js_dump.ml:411-414 prints the function in
+                // `inner_cxt`.
+                // That makes the function's own binding name reserved inside
+                // the body, so body-local bindings with the same source name
+                // get `$N` suffixes.
+                self.print_function_expression(FunctionPrintContext {
+                    is_method: info.is_method,
+                    params: a.ident_slice(info.params),
+                    body: a.stmts(info.body),
+                    return_unit: info.return_unit,
+                    async_: info.async_,
+                    directive: info.directive.map(|d| a.text(d)),
+                    function_ident: Some(&decl.ident),
+                    reserved_idents: reserved_idents.as_deref(),
+                    operand: false,
+                    head: 0,
+                });
+            } else {
+                self.print_expression(value, 1);
             }
         }
 
@@ -1569,6 +1567,8 @@ impl<'r> JsPrinter<'r> {
         }
     }
 
+    /// js_dump.ml:219 `exp_need_paren ~arrow:true`: whether the body of an
+    /// arrow function needs parentheses. One step per `Some` around it.
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
         match a.ek(strip_some(a, expr)) {
@@ -1577,6 +1577,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
             ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
+            ExprKind::Call(callee, ..) => matches!(a.ek(callee), ExprKind::RawJsCode(_)),
             _ => false,
         }
     }
@@ -7760,6 +7761,52 @@ module JsxC = { type props = {} }
         );
 
         assert_eq!(print_expr(&j, expr), "{\n  RE_EXN_ID: \"Not_found\"\n}");
+    }
+
+    /// js_dump.ml:219 `exp_need_paren`: a block that prints as an object is
+    /// in parentheses as a statement, one that prints as an array is not.
+    #[test]
+    fn a_block_statement_that_prints_an_object_is_in_parentheses() {
+        let tags = [
+            (TagInfo::Extension, true),
+            (TagInfo::Module(vec!["value".to_string()]), true),
+            (TagInfo::Tuple, false),
+        ];
+        for (tag, parentheses) in tags {
+            let mut j = JsArena::new();
+            let items = JE::list(&[JE::string("a", &mut j)], &mut j);
+            let tag = j.tag_id(tag);
+            let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+            let mut printer = JsPrinter::with_capacity(&j, 0);
+            printer.print_expression_statement(block);
+            assert_eq!(printer.into_output().starts_with('('), parentheses);
+        }
+    }
+
+    /// js_dump.ml:219: a call of raw code is in parentheses as a statement and
+    /// as the body of an arrow. So is what a `Some` holds, for which OCaml
+    /// leaves them out in a statement and prints no JavaScript.
+    #[test]
+    fn some_and_a_call_of_raw_code_are_in_parentheses() {
+        let mut j = JsArena::new();
+        let items = JE::list(&[JE::string("a", &mut j), JE::string("b", &mut j)], &mut j);
+        let tag = j.tag_id(TagInfo::Extension);
+        let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+        let some = JE::new(ExprKind::OptionalBlock(block, true), &mut j);
+        let raw = j.raw_id(JsRawInfo { code: "f".to_string(), is_stmt: false });
+        let raw = JE::new(ExprKind::RawJsCode(raw), &mut j);
+        let call = JE::call(raw, &[], CallInfo::default(), &mut j);
+        let printer = JsPrinter::with_capacity(&j, 0);
+        for (expr, arrow, expected) in
+            [(some, true, true), (some, false, true), (call, true, true), (call, false, true)]
+        {
+            let parentheses = if arrow {
+                printer.arrow_expr_needs_paren(expr)
+            } else {
+                JsPrinter::statement_needs_paren(&j, expr, &mut 0)
+            };
+            assert_eq!(parentheses, expected, "arrow {arrow}");
+        }
     }
 
     #[test]

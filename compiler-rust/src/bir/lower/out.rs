@@ -239,35 +239,6 @@ impl<B: JsStmt> StatementStack<B> {
             }
         })
     }
-    /// C:5241 try_fold_effect_only_return_tail folds a run from its end:
-    /// the statements of a run moved out, last first; a slot or a hold that
-    /// gave its statements is left a hole, and the caller kills the run.
-    /// Cost: O(slots of the run + held statements), one step per slot and
-    /// per held statement, a dead range crossed in one, each statement
-    /// moved once.
-    pub(super) fn take_run_rev(&mut self, span: Span) -> impl Iterator<Item = B::S> + '_ {
-        let (start, mut at) = (span.start as usize, span.end());
-        let (mut inner_start, mut inner) = (0usize, 0usize);
-        std::iter::from_fn(move || loop {
-            if inner > inner_start {
-                inner -= 1;
-                return Some(self.held[inner].take().expect("held statement"));
-            }
-            if at <= start {
-                return None;
-            }
-            at -= 1;
-            match self.slots[at].take() {
-                Some(Slot::Statement(s)) => return Some(s),
-                Some(Slot::Held(span)) => (inner_start, inner) = (span.start as usize, span.end()),
-                other => {
-                    let range = Self::dead_end(&other);
-                    self.slots[at] = other;
-                    at = (at + 1).saturating_sub(range).max(start);
-                }
-            }
-        })
-    }
     /// The slots a read from the end crosses at `slot`: the length of the
     /// dead range that ends there, one for any other slot. O(1).
     fn dead_end(slot: &Option<Slot<B::S>>) -> usize {
@@ -311,7 +282,7 @@ impl<B: JsStmt> StatementStack<B> {
         }
         None
     }
-    /// B:1565 unnest_block and C:7612 compiled_from_effect_block replace the
+    /// B:1565 unnest_block replaces the
     /// only statement of an output: the statement of a slot that holds one,
     /// moved out; the slot becomes `Dead(1)`. A hold of exactly one
     /// statement is such a slot (`only` and `first_single_slot` give it),
@@ -681,6 +652,14 @@ pub struct FreeId(u32);
 pub enum Free<B: Js> {
     /// Already-lowered J expression.
     Leaf(B::E),
+    /// The leaf of a function, a variable, a constant or a member of another
+    /// module: no value at all where a value is used for its effect
+    /// (js_output.ml:42, `no_effects_const`).
+    Bare(B::E),
+    /// A `Bare` after the empty block of a pure conditional. Used for its
+    /// effect it is a statement that prints nothing
+    /// (compiler/core/js_output.ml:122); read for its value it is that value.
+    BareAfterBlock(B::E),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -757,6 +736,41 @@ impl<B: Js> FreePool<B> {
         self.nodes.push(Some(free));
         id
     }
+    /// The deferred `tail` follows the empty block of a pure conditional,
+    /// which only a `Bare` leaves as it is: any other tail has a value or
+    /// statements of its own. Cost: O(1).
+    pub(super) fn after_empty_block(&mut self, tail: &FreeId) {
+        let node = &mut self.nodes[tail.0 as usize];
+        *node = match node.take() {
+            Some(Free::Bare(value)) => Some(Free::BareAfterBlock(value)),
+            node => node,
+        };
+    }
+    /// Whether the value of a deferred expression has no effect
+    /// (compiler/core/js_analyzer.ml no_side_effect_expression): none of its
+    /// parts has one. Nothing is consumed. Cost: one step per deferred part,
+    /// each a flag read, up to the first with an effect.
+    pub(super) fn is_strict(&self, js: &B, a: &Pools, root: &FreeId) -> bool {
+        let strict = |value: &B::E| js.has(a, B::of(value), crate::emit::row::flag::STRICT);
+        let mut work = smallvec::SmallVec::<[u32; 8]>::from_iter([root.0]);
+        while let Some(id) = work.pop() {
+            let value = match self.nodes[id as usize].as_ref().expect("a live deferred value") {
+                Free::Leaf(value) | Free::Bare(value) | Free::BareAfterBlock(value) => value,
+                Free::Seq { first, second } => {
+                    work.push(second.0);
+                    first
+                }
+                Free::Cond { test, then_, else_ } => {
+                    work.extend([else_.0, then_.0]);
+                    test
+                }
+            };
+            if !strict(value) {
+                return false;
+            }
+        }
+        true
+    }
     /// K2/K6: C:4715 append_effect_output / C:5144 compile_if_return_output.
     /// Explicit postorder stack: each Free is consumed once, even at depth 10k.
     /// Cost: O(F + S + J): consumes F deferred occurrences with iterative postorder frames,
@@ -779,6 +793,14 @@ impl<B: Js> FreePool<B> {
                         .expect("Free realized twice")
                     {
                         Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
+                        Free::Bare(value) => outputs.push(emit.bare(cx, value)),
+                        Free::BareAfterBlock(value) => {
+                            let mut out = emit.bare(cx, value);
+                            if out.finished == Finished::Dummy {
+                                out.finished = Finished::False;
+                            }
+                            outputs.push(out);
+                        }
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
                             // head as a statement before the converted tail.
@@ -856,6 +878,9 @@ mod tests {
             self.visits.push(value.0);
             output(Span::default(), Some(value), Finished::False)
         }
+        fn bare(&mut self, cx: Cx, value: <Rows as Js>::E) -> Out<Rows> {
+            self.leaf(cx, value)
+        }
         fn seq(&mut self, _: Cx, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.visits.push(Rows::node(first).0);
             second
@@ -918,6 +943,7 @@ mod tests {
         let run = stack.since(mark);
         assert_eq!(stack.only(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
         assert_eq!(stack.first_single_slot(run).map(|(at, s)| (at, s.row())), Some((slot, NodeId(7))));
+        assert_eq!(stack.head(slot).row(), NodeId(7));
         assert_eq!(stack.take(slot).row(), NodeId(7));
         assert!(!stack.has_statements(run));
         assert_eq!(stack.only(run).map(|(at, _)| at), None);
@@ -1029,8 +1055,7 @@ mod tests {
         assert_eq!(scanned, (clauses + 1) as usize);
     }
     /// One slot that holds `n` statements between two plain slots, read in
-    /// place in order (`statement_refs`) and then taken last first
-    /// (`take_run_rev`): each read gives every statement of the hold once,
+    /// place in order (`statement_refs`) and then taken (`take_run`): each read gives every statement of the hold once,
     /// in its order, and allocates nothing, at 1,000 and at 10,000; a
     /// taken hold has nothing left to read. The iterators count no step:
     /// what the test pins is one item per held statement and no storage.
@@ -1054,12 +1079,12 @@ mod tests {
             });
             assert_eq!(read.count_total, 0, "{n}: {read:?}");
             let taken = allocation_counter::measure(|| {
-                let mut next = n + 2;
-                for statement in stack.take_run_rev(run) {
-                    next -= 1;
+                let mut next = 0;
+                for statement in stack.take_run(run) {
                     assert_eq!(Rows::stmt_node(statement), NodeId(next));
+                    next += 1;
                 }
-                assert_eq!(next, 0);
+                assert_eq!(next, n + 2);
             });
             assert_eq!(taken.count_total, 0, "{n}: {taken:?}");
             assert_eq!(stack.statement_refs(run).count(), 0);
@@ -1195,34 +1220,6 @@ mod tests {
             assert_eq!(stack.mark(), Span::default());
         }
     }
-    /// The same from the end of the run: `take_run_rev` crosses the dead
-    /// slot and gives the stand-in where the held statement stood.
-    #[test]
-    fn a_run_with_a_statement_taken_by_its_place_is_taken_from_its_end() {
-        let mut bir = Bir::default();
-        bir.begin_bulk();
-        let mut js = Rows::default();
-        let mut stack = StatementStack::<Rows>::default();
-        let hole = stack.reserve();
-        let held: Vec<_> = (0..3).map(|_| js.debugger(&mut bir)).collect();
-        let mut ids: Vec<u32> = held.iter().map(|s| js.stmt_id(&bir, s)).collect();
-        stack.fill_held(hole, held);
-        for _ in 0..2 {
-            let statement = js.debugger(&mut bir);
-            ids.push(js.stmt_id(&bir, &statement));
-            stack.push(statement);
-        }
-        let run = stack.since(Span::default());
-        let places: Vec<u32> = stack.placed_refs(run).map(|(place, _)| place).collect();
-        let stand_in = js.debugger(&mut bir);
-        ids[1] = js.stmt_id(&bir, &stand_in);
-        stack.take_placed(places[1], || stand_in);
-        stack.take_placed(places[3], || unreachable!("a slot needs no stand-in"));
-        ids.remove(3);
-        ids.reverse();
-        let given: Vec<u32> = stack.take_run_rev(run).map(|s| js.stmt_id(&bir, &s)).collect();
-        assert_eq!(given, ids);
-    }
     /// A place whose statement was taken is not taken again.
     #[test]
     #[should_panic(expected = "place 0 holds no statement")]
@@ -1243,8 +1240,7 @@ mod tests {
         stack.at_place(0);
     }
     /// A statement, a dead range of `n` slots and a dead slot above it: a
-    /// read from the end (`last`), a take from the end (`take_run_rev`) and
-    /// a trim each cross the range in one step, at 1,000 and at 10,000
+    /// read from the end (`last`) and a trim each cross the range in one step, at 1,000 and at 10,000
     /// slots. Walking the range slot by slot costs `n` and fails each.
     #[test]
     fn a_dead_range_of_ten_thousand_slots_is_crossed_from_its_end_in_one_step() {
@@ -1268,24 +1264,16 @@ mod tests {
             assert_eq!(stack.last(run).map(|statement| statement.row()), Some(NodeId(0)));
             assert_eq!(stack.last_slot(run), Some(0));
             let read = stack.scanned - before;
-            // The take puts the dead slots back as it found them.
-            let mut taken = 0;
-            for statement in stack.take_run_rev(run) {
-                assert_eq!(Rows::stmt_node(statement), NodeId(0));
-                taken += 1;
-            }
-            assert_eq!(taken, 1);
             let before = stack.scanned;
             let trimmed = stack.trim(Span::default());
-            // The hole the take left goes with the dead slots.
-            assert_eq!(trimmed.len, 0);
+            assert_eq!(trimmed.len, 1);
             (read, stack.scanned - before)
         };
         // Two reads of the end (`last`, `last_slot`), each one step for the
-        // dead slot and one for the range; the trim pops the dead slot, the
-        // range and the hole of the taken statement.
-        assert_eq!(crossed(1_000), (4, 3));
-        assert_eq!(crossed(10_000), (4, 3));
+        // dead slot and one for the range; the trim pops the dead slot and
+        // the range.
+        assert_eq!(crossed(1_000), (4, 2));
+        assert_eq!(crossed(10_000), (4, 2));
     }
     #[test]
     fn append_finished_truncates_and_dummy_preserves() {

@@ -15,7 +15,7 @@
 //! is read by an id.
 use super::js::{Js, Pools};
 use super::js_stmt::JsStmt;
-use crate::bir::{Bir, VarId};
+use crate::bir::{Bir, ImportId, VarId};
 use crate::emit::row::Kind;
 use crate::ident::Ident;
 use crate::name::Name;
@@ -220,7 +220,7 @@ impl Globals {
 /// Cost. A unit that references no JavaScript global: one read per
 /// variable (its site head). Otherwise also one read per variable (its
 /// home in the naming log) and, for one that has a home, one lookup of its
-/// printed name, and one read per import. In an active unit the same
+/// printed name, and at most three reads per import. In an active unit the same
 /// reads again, one write per variable (`of_var`) and one per referenced
 /// global variable. Nothing is
 /// allocated when the tables have their capacity. The walk's part is
@@ -229,7 +229,7 @@ impl Globals {
 /// descent asked for the references to globals; nothing in a unit that is
 /// not active. The tests of `oracle_tests.rs` assert that the steps are
 /// linear at 10,000 references and at 10,000 bindings.
-pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
+pub(crate) fn decide(bir: &mut Bir, idents: &[Ident], registered: &[ImportId]) {
     let Some(mut scope) = bir.js_scope.take() else { return };
     let mut globals = std::mem::take(&mut scope.globals);
     globals.names.clear();
@@ -266,7 +266,7 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
         }
     }
     if !globals.rows.is_empty() {
-        globals.active = bindings(bir, &scope, &mut globals, idents) || !globals.underscored.is_empty();
+        globals.active = bindings(bir, &scope, &mut globals, idents, registered) || !globals.underscored.is_empty();
         if globals.active {
             globals.of_var.resize(variables, 0);
             let bound = bound(bir, &scope, &mut globals, idents);
@@ -281,16 +281,16 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
     bir.js_scope = Some(scope);
 }
 
-/// Step 2: whether a variable with a binder or a live imported module
-/// prints with a referenced global's name; the rows an imported module
+/// Step 2: whether a variable with a binder, a live imported module or one
+/// of the `registered` ones, which are imported without a reference, prints with a referenced global's name; the rows an imported module
 /// binds are flagged. A variable has a binder when the naming log gave it
 /// a home (`Log::bind` where a binder is written, `Log::close` for a
 /// parameter): no binder node is read. A binder that was released since
 /// keeps its home, so the answer can be yes where nothing binds the name
 /// any more: the walk then counts no binding of it. One step and one
 /// lookup per variable with a home, up to the first that binds a row, and
-/// one step per import.
-fn bindings(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: &[Ident]) -> bool {
+/// at most three steps per import.
+fn bindings(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, idents: &[Ident], registered: &[ImportId]) -> bool {
     use crate::js_ir::printer::convert_ident_atom;
     let mut bound = false;
     for var in 0..bir.vars.len() {
@@ -299,9 +299,12 @@ fn bindings(bir: &Bir, scope: &super::scope::Scope, globals: &mut Globals, ident
             break;
         }
     }
-    for (import, module) in bir.pools.j_modules.iter().enumerate() {
+    let used = (0..bir.pools.j_modules.len()).filter(|&import| scope.import_uses.get(import).is_some_and(|&uses| uses > 0));
+    globals.steps += bir.pools.j_modules.len();
+    for import in used.chain(registered.iter().map(|import| import.index())) {
         globals.steps += 1;
-        if scope.import_uses.get(import).is_none_or(|uses| *uses == 0) || module.dynamic_import || module.id.is_js() {
+        let module = &bir.pools.j_modules[import];
+        if module.dynamic_import || module.id.is_js() {
             continue;
         }
         if let Some(&row) = globals.names.get(&convert_ident_atom(module.id.name_atom())) {

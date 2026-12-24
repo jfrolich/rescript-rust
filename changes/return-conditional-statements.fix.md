@@ -1,0 +1,1 @@
+- Keep both branches of an `if` in return position when one holds a conditional with constant arms, such as `ignore(f() ? 1 : 2)`, or when their calls are nested apart, as the OCaml compiler does.

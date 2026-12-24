@@ -37,12 +37,27 @@ const STORE_TYPE_ID_BASE: i32 = 1 << 30;
 /// that store and starts empty, so no store outlives the build that published
 /// the signatures it holds and long-running processes do not accumulate every
 /// republished graph.
-static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+///
+/// A unit test's thread counts builds of its own, as it has a world of its own
+/// (`types/world.rs`): a build one test begins ends no other test's.
+#[cfg(not(test))]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+    f(&BUILD_GENERATION)
+}
+
+#[cfg(test)]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    thread_local! {
+        static BUILD_GENERATION: AtomicU64 = const { AtomicU64::new(0) };
+    }
+    BUILD_GENERATION.with(f)
+}
 
 /// Start a new build: stores filled by earlier builds are discarded on their
 /// next lease.
 pub fn begin_build() {
-    BUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    with_generation(|generation| generation.fetch_add(1, Ordering::SeqCst));
 }
 
 /// Drop what this thread keeps for later compilations: its type store, its
@@ -75,7 +90,7 @@ pub fn release_shared_world() {
 /// Number of builds started with `begin_build` in this process (0 when none
 /// has, e.g. a standalone `bsc` run).
 pub fn build_generation() -> u64 {
-    BUILD_GENERATION.load(Ordering::SeqCst)
+    with_generation(|generation| generation.load(Ordering::SeqCst))
 }
 
 /// First binder stamp handed out to identifiers created while building shared
@@ -136,7 +151,7 @@ impl ThreadTypeStore {
         type_lists: super::type_expr::TypePayloadPool,
         scratch: bool,
     ) -> Self {
-        let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+        let generation = build_generation();
         ThreadTypeStore {
             scratch,
             types,
@@ -524,7 +539,7 @@ pub(crate) fn scratch() -> StoreLease {
 }
 
 pub(crate) fn current() -> StoreLease {
-    let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+    let generation = build_generation();
     let fresh = fresh_store_per_compilation();
     StoreLease(Some(THREAD_TYPE_STORE.with(
         |slot| match slot.borrow_mut().take() {

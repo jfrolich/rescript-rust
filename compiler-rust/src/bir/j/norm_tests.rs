@@ -815,7 +815,7 @@ fn jm13_checked_and_unchecked_division_and_modulo() {
 }
 #[test]
 fn jm14_statement_modes_and_sequence_boundaries() {
-    for mode in 0..3 {
+    for mode in 0..2 {
         for i in 0..12 {
             for j in 0..12 {
                 stmt_oracle(
@@ -832,8 +832,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                             0 => {
                                 crate::lambda::lam_coercion::push_effect_expression(a, &mut out, v)
                             }
-                            1 => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
-                            _ => crate::lambda::lam_coercion::push_s_if_empty(a, &mut out, v),
+                            _ => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
                         };
                         crate::js_ir::build::stmt::block(&out, a)
                     },
@@ -845,8 +844,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                         let mut out = vec![];
                         match mode {
                             0 => n::jm14_push_effect_expression(b, value, &mut out),
-                            1 => n::jm14_push_s_exp(b, value, &mut out),
-                            _ => n::jm14_push_s_if_empty(b, value, &mut out),
+                            _ => n::jm14_push_s_exp(b, value, &mut out),
                         };
                         n::js2_block(b, out)
                     },
@@ -2104,10 +2102,11 @@ fn jm11_direct_projection_matches_index_and_field_contract() {
                         vec![array(a, &[v], block)]
                     },
                     |a, v| {
-                        crate::lambda::js_exp_make::direct_projection_from_pure_literal(
-                            a, v[0], field, index,
-                        )
-                        .unwrap_or(v[0])
+                        let item = index.and_then(|index| match field {
+                            Some(field) => crate::lambda::js_exp_make::pure_record_field_item(a, v[0], field, index),
+                            None => crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index),
+                        });
+                        item.unwrap_or(v[0])
                     },
                     |b, v| n::jm11_projection(b, v[0], field, index).unwrap_or(v[0]),
                 );

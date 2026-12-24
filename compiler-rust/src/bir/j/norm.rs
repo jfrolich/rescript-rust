@@ -193,7 +193,6 @@ pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
         }
     }
     if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-        let (l, r) = (i64::from(l as u32), i64::from(r));
         let folded = match op {
             BinOp::Lt => Some(l < r),
             BinOp::Le => Some(l <= r),
@@ -1125,7 +1124,9 @@ pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         }
         _ => false,
     };
-    let value = if floats {
+    // js_exp_make.ml:1382.
+    let undefined = matches!((b.view(left), b.view(right)), (View::JUndefined, View::JUndefined));
+    let value = if floats || undefined {
         Some(true)
     } else {
         p::int_of(b, left)
@@ -1558,82 +1559,22 @@ pub fn effect_value_location(b: &mut Bir, value: NodeId) {
     }
 }
 
-/// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
-/// strictly pure values, and preserve assignment locations carried by unit pairs.
+/// J-M14, O:339 push_effect_expression (js_output.ml:64): nothing for a
+/// strictly pure value, else one statement of the whole value. A sequence is
+/// split by the flatten pass, after the rules of `if` have read it as one
+/// statement. An assignment keeps the location of its unit pair.
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
 }
-/// J-M14 with each statement given to `sink` as it is made, in order. One step per comma
-/// operand of `value`; the spine is held in the arena's `effect_work`.
+/// J-M14 with its one statement, if any, given to `sink`. Cost: O(1) plus
+/// [`jm14_s_exp`], or the nodes of a pure value released.
 pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    let mut work = std::mem::take(&mut b.effect_work);
-    work.push(value);
-    while let Some(value) = work.pop() {
-        if let View::JSeq { first, second } = b.view(value) {
-            keep_assignment_location(b, value, first, second);
-            p::retain(b, &[value], &[first, second]);
-            work.push(second);
-            work.push(first);
-        } else if super::facts::strictly_pure(b, value) {
-            discard_pure_effect(b, value);
-        } else {
-            sink(js1_exp(b, value));
-        }
+    if super::facts::strictly_pure(b, value) {
+        return discard_pure_effect(b, value);
     }
-    b.effect_work = work;
-}
-/// J-M14 as one comma expression with the nesting of `value`: the parts
-/// without effect are dropped. One step per part when all have one, which is
-/// read first and builds nothing; else a second step per part, and one node
-/// per pair that stays.
-pub fn jm14_effect_parts(b: &mut Bir, value: NodeId) -> Option<NodeId> {
-    let mut work = std::mem::take(&mut b.effect_work);
-    work.push(value);
-    let mut drops = false;
-    while let Some(part) = work.pop() {
-        if let View::JSeq { first, second } = b.view(part) {
-            work.extend([second, first]);
-        } else if super::facts::strictly_pure(b, part) {
-            drops = true;
-            work.clear();
-        }
-    }
-    b.effect_work = work;
-    if !drops {
-        return Some(value);
-    }
-    enum Work {
-        Read(NodeId),
-        Join,
-    }
-    let mut work = vec![Work::Read(value)];
-    let mut kept: Vec<Option<NodeId>> = vec![];
-    while let Some(next) = work.pop() {
-        match next {
-            Work::Read(value) => {
-                if let View::JSeq { first, second } = b.view(value) {
-                    keep_assignment_location(b, value, first, second);
-                    p::retain(b, &[value], &[first, second]);
-                    work.extend([Work::Join, Work::Read(second), Work::Read(first)]);
-                } else if super::facts::strictly_pure(b, value) {
-                    discard_pure_effect(b, value);
-                    kept.push(None);
-                } else {
-                    kept.push(Some(value));
-                }
-            }
-            Work::Join => {
-                let second = kept.pop().expect("the second part was read");
-                let first = kept.pop().expect("the first part was read");
-                kept.push(match (first, second) {
-                    (Some(first), Some(second)) => Some(p::seq(b, first, second)),
-                    (first, second) => first.or(second),
-                });
-            }
-        }
-    }
-    kept.pop().flatten()
+    effect_value_location(b, value);
+    jm14_s_exp(b, value, sink);
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.
 pub fn jm14_push_s_exp(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
@@ -1663,19 +1604,6 @@ pub fn jm14_s_exp(b: &mut Bir, mut value: NodeId, sink: &mut impl FnMut(NodeId))
         }
         sink(js1_exp(b, value));
         return;
-    }
-}
-/// J-M14, O:359 push_s_if_empty uses permissive PURE, not STRICT.
-pub fn jm14_push_s_if_empty(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
-    jm14_s_if_empty(b, value, &mut |statement| statements.push(statement));
-}
-/// [`jm14_push_s_if_empty`] that gives its one statement, if any, to
-/// `sink`. O(1) plus [`jm14_s_exp`].
-pub fn jm14_s_if_empty(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    if p::pure(b, value) {
-        b.release(value);
-    } else {
-        jm14_s_exp(b, value, sink);
     }
 }
 #[cfg(test)]
