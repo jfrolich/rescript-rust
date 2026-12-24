@@ -119,7 +119,7 @@ pub const NO_DECL: DeclRow = DeclRow {
 
 /// One constructor or label of a declaration of the unit. Its position in
 /// the declaration, which is all OCaml knows it by (`lbl_pos`, `position`,
-/// compiler/ml/datarepr.ml:155-180, 260-280), is its index less
+/// compiler/ml/datarepr.ml:160-161, 273), is its index less
 /// [`DeclRow::members`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -190,7 +190,7 @@ pub enum PredefinedArg {
     /// Its type over its own parameters: the tail of `list`.
     Itself,
     /// A variable that is no parameter: `Unknown` (compiler/ml/predef.ml:
-    /// 318-341), whose result is stated ([`MEMBER_RESULT`]).
+    /// 345-365), whose result is stated ([`MEMBER_RESULT`]).
     Existential,
 }
 use PredefinedArg::{Existential, Itself, Param};
@@ -713,14 +713,15 @@ impl Decls {
 
     /// Step 5: `transl_declaration` of declaration `at` of the group
     /// (compiler/ml/typedecl.ml:414-792, called at 1549-1557) for an
-    /// abstract type, an abbreviation, a record and a variant, in its order:
-    /// `reset_type_variables` and `begin_def` (420-421), the parameters
-    /// (422, `make_params` 165-170, [`Annot::transl_type_param`]), the
-    /// members ([`Decls::labels`], [`Decls::constructors`]), the manifest under the fixed policy
+    /// abstract type, an abbreviation, a record and a variant, in its
+    /// order: `reset_type_variables` and `begin_def` (420-421), the
+    /// parameters (422, `make_params` 165-170,
+    /// [`Annot::transl_type_param`]), the members ([`Decls::labels`],
+    /// [`Decls::constructors`]), the manifest under the fixed policy
     /// (732-738: `no_row` is true for all but a fixed type), `end_def`
-    /// (764), and for a manifest of a
-    /// recursive group [`Decls::cyclic_abbrev`] (773-778). Uses of the
-    /// group's own types are recorded for the declaration
+    /// (764), and for a manifest of a recursive group
+    /// [`Decls::cyclic_abbrev`] (773-778). Uses of the group's own types
+    /// are recorded for the declaration
     /// (`Scopes::declare`). An error of any of them is `Stop::Error`.
     ///
     /// A group that is not recursive skips `cyclic_abbrev`: its manifests
@@ -821,13 +822,13 @@ impl Decls {
         Ok(())
     }
 
-    /// The constructors of a variant (compiler/ml/typedecl.ml:482-639):
-    /// every name first (`Duplicate_constructor`, 482-489, at the
+    /// The constructors of a variant (compiler/ml/typedecl.ml:474-644):
+    /// every name first (`Duplicate_constructor`, 484-490, at the
     /// declaration's location, before any type is translated), a
     /// [`MemberRow`] a constructor on the way; then the arguments of each
     /// in order under the fixed policy (`make_constructor` without a
-    /// result, 315-318, and `transl_constructor_arguments env true`,
-    /// 238-241). No type of an argument is polymorphic: the grammar has no
+    /// result, 309-311, and `transl_constructor_arguments env true`,
+    /// 239-242). No type of an argument is polymorphic: the grammar has no
     /// binder there.
     ///
     /// The plain layout (step 16 of CHECKER_REWRITE 10.3) needs nothing

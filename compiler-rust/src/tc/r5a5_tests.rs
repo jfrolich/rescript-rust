@@ -492,7 +492,7 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
 }
 
 /// The members of the predefined variants are those of today's initial
-/// environment (compiler/ml/predef.ml:239-345), on a new worker and after a
+/// environment (compiler/ml/predef.ml:266-365), on a new worker and after a
 /// unit with members of its own.
 #[test]
 fn predefined_constructors_agree_with_todays_checker() {
