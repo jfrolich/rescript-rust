@@ -17,8 +17,8 @@ use super::template::Template;
 use super::unify::Checker;
 
 // Type indices of the hand-built declaration table.
-const INT: u32 = 0;
-const STRING: u32 = 1;
+pub(super) const INT: u32 = 0;
+pub(super) const STRING: u32 = 1;
 const UNIT: u32 = 2;
 /// `type myint = int`
 const MYINT: u32 = 3;
@@ -35,7 +35,7 @@ const R: u32 = 8;
 /// `type box<'a> = {value: 'a, count: myint}`
 const BOX: u32 = 9;
 /// `module M = { type t }`
-const T: u32 = 10;
+pub(super) const T: u32 = 10;
 /// `module N = M`: `N.t`
 const NT: u32 = 11;
 /// `type pa<'x> = ('x, int)`
@@ -44,7 +44,7 @@ const PA: u32 = 12;
 const PB: u32 = 13;
 const TYPES: usize = 14;
 
-fn var_at(c: &mut Checker, level: u32) -> Ty {
+pub(super) fn var_at(c: &mut Checker, level: u32) -> Ty {
     let serial = c.g.nodes.len() as u32;
     c.g.push(Node {
         head: VAR,
@@ -54,7 +54,7 @@ fn var_at(c: &mut Checker, level: u32) -> Ty {
     })
 }
 
-fn constr_at(c: &mut Checker, level: u32, ty: u32, args: &[Ty]) -> Ty {
+pub(super) fn constr_at(c: &mut Checker, level: u32, ty: u32, args: &[Ty]) -> Ty {
     let b = c.g.lists.len() as u32;
     c.g.lists.push(Ty(NONE));
     c.g.lists.extend_from_slice(args);
@@ -66,7 +66,7 @@ fn constr_at(c: &mut Checker, level: u32, ty: u32, args: &[Ty]) -> Ty {
     })
 }
 
-fn tuple_at(c: &mut Checker, level: u32, elements: &[Ty]) -> Ty {
+pub(super) fn tuple_at(c: &mut Checker, level: u32, elements: &[Ty]) -> Ty {
     let b = c.g.lists.len() as u32;
     c.g.lists.extend_from_slice(elements);
     c.g.push(Node {
@@ -77,7 +77,7 @@ fn tuple_at(c: &mut Checker, level: u32, elements: &[Ty]) -> Ty {
     })
 }
 
-fn arrow_at(c: &mut Checker, level: u32, params: &[Ty], result: Ty) -> Ty {
+pub(super) fn arrow_at(c: &mut Checker, level: u32, params: &[Ty], result: Ty) -> Ty {
     let b = c.g.params.len() as u32;
     for &ty in params {
         c.g.params.push(Param {
@@ -145,7 +145,7 @@ fn abbreviation(c: &mut Checker, type_index: u32, params: &[Ty], body: Ty) {
 }
 
 /// A checker at level 2 (inside one definition) with the declarations above.
-fn checker(mode: Mode) -> Checker {
+pub(super) fn checker(mode: Mode) -> Checker {
     let graph = Graph {
         mode,
         ..Graph::default()
@@ -1530,7 +1530,7 @@ use super::rows::{FieldRef, cell_mutable, cell_node, cell_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, Range};
 
 /// The index of a name, interned by text in the checker's name texts.
-fn name(c: &mut Checker, text: &str) -> u32 {
+pub(super) fn name(c: &mut Checker, text: &str) -> u32 {
     let names = &mut c.extras.names;
     if let Some(found) = (0..names.spans.len() as u32).find(|&at| names.text(at) == text.as_bytes()) {
         return found;
@@ -1542,7 +1542,7 @@ fn name(c: &mut Checker, text: &str) -> u32 {
 }
 
 /// An extended node at `level` with a new descriptor row and these slots.
-fn extended_at(c: &mut Checker, level: u32, descriptor: ExtraDescriptor, slots: &[Ty]) -> Ty {
+pub(super) fn extended_at(c: &mut Checker, level: u32, descriptor: ExtraDescriptor, slots: &[Ty]) -> Ty {
     let a = c.extras.descriptors.len() as u32;
     c.extras.descriptors.push(descriptor);
     let b = c.g.lists.len() as u32;
@@ -1556,11 +1556,11 @@ fn extended_at(c: &mut Checker, level: u32, descriptor: ExtraDescriptor, slots: 
 }
 
 /// A new mutability cell.
-fn cell(c: &mut Checker, mutable: bool) -> Ty {
+pub(super) fn cell(c: &mut Checker, mutable: bool) -> Ty {
     c.g.push(cell_node(mutable))
 }
 
-fn nil_at(c: &mut Checker, level: u32) -> Ty {
+pub(super) fn nil_at(c: &mut Checker, level: u32) -> Ty {
     extended_at(c, level, ExtraDescriptor::Nil, &[])
 }
 
@@ -1570,7 +1570,7 @@ fn poly_at(c: &mut Checker, level: u32, ty: Ty) -> Ty {
 }
 
 /// A field node `label: poly(ty;); rest` with the given cell.
-fn field_at(c: &mut Checker, level: u32, label: &str, cell: Ty, ty: Ty, rest: Ty) -> Ty {
+pub(super) fn field_at(c: &mut Checker, level: u32, label: &str, cell: Ty, ty: Ty, rest: Ty) -> Ty {
     let name = name(c, label);
     let typ = poly_at(c, level, ty);
     extended_at(c, level, ExtraDescriptor::Field { name, mutability: cell.0 }, &[typ, rest])
@@ -2079,7 +2079,7 @@ use super::segment::{RowFieldKind, RowFieldRow, VariantRow};
 
 /// One tag of a hand-built row.
 #[derive(Clone, Copy)]
-enum Tag {
+pub(super) enum Tag {
     /// `Rpresent`, with its argument or none.
     Present(Option<Ty>),
     Absent,
@@ -2091,7 +2091,7 @@ enum Tag {
 /// (tc/bridge/from_old.rs, `variant`): the slots are the tags' types in
 /// order, then `more`; each `Reither` field has the slot its reference
 /// will have (`Extras::from_segment`). `name` is a path index or `NONE`.
-fn variant_at(c: &mut Checker, level: u32, tags: &[(&str, Tag)], more: Ty, closed: bool, name: u32) -> Ty {
+pub(super) fn variant_at(c: &mut Checker, level: u32, tags: &[(&str, Tag)], more: Ty, closed: bool, name: u32) -> Ty {
     let start = c.extras.row_fields.len() as u32;
     let mut slots = Vec::new();
     for &(label, tag) in tags {
@@ -2135,7 +2135,7 @@ fn name_index(c: &mut Checker, text: &str) -> u32 {
 /// The row of `ty` as `row_repr` gives it (compiler/ml/btype.ml:126-135):
 /// every tag with its field read through its references, outermost node
 /// first; the last node's row; the representative of its `more`.
-fn read_row(c: &mut Checker, ty: Ty) -> (Vec<(String, FieldRepr)>, VariantRow, Ty) {
+pub(super) fn read_row(c: &mut Checker, ty: Ty) -> (Vec<(String, FieldRepr)>, VariantRow, Ty) {
     let mut at = c.g.repr(ty);
     let mut tags = Vec::new();
     loop {
@@ -2164,7 +2164,7 @@ fn read_row(c: &mut Checker, ty: Ty) -> (Vec<(String, FieldRepr)>, VariantRow, T
 /// a present tag, one with an argument, an absent one, a `Reither` one
 /// with its flags and how many types it has; `more` is `'` (a variable),
 /// `nil` or `t` (a constructor).
-fn shape(c: &mut Checker, ty: Ty) -> String {
+pub(super) fn shape(c: &mut Checker, ty: Ty) -> String {
     let (tags, row, more) = read_row(c, ty);
     let mut text = String::from("[");
     for flag in [(row.closed, "closed "), (row.fixed, "fixed ")] {
@@ -2743,7 +2743,7 @@ use super::rows::{PolyScope, partner_node};
 
 /// A universal variable with no name at `level` (`newty2 level (Tunivar
 /// None)`), with a descriptor row of its own, counted (`Extras::univar`).
-fn univar_at(c: &mut Checker, level: u32) -> Ty {
+pub(super) fn univar_at(c: &mut Checker, level: u32) -> Ty {
     let a = c.extras.univar(NONE);
     let b = c.g.lists.len() as u32;
     c.g.push(Node {
@@ -2756,7 +2756,7 @@ fn univar_at(c: &mut Checker, level: u32) -> Ty {
 
 /// `Tpoly (body, binders)` at `level`: slot 0 the body, then the bound
 /// variables (tc/segment.rs, `ExtraDescriptor::Poly`).
-fn poly_of(c: &mut Checker, level: u32, body: Ty, binders: &[Ty]) -> Ty {
+pub(super) fn poly_of(c: &mut Checker, level: u32, body: Ty, binders: &[Ty]) -> Ty {
     let mut slots = vec![body];
     slots.extend_from_slice(binders);
     extended_at(c, level, ExtraDescriptor::Poly, &slots)
@@ -5973,7 +5973,7 @@ fn the_occurrence_test_of_pattern_mode_at_ten_thousand_is_linear() {
 
 /// [`pattern_checker`] with the current level 3: the sources of the R3q
 /// tests are built at level 1 or generic, so a copy is told by its level.
-fn poly_checker() -> Checker {
+pub(super) fn poly_checker() -> Checker {
     let (mut c, _) = pattern_checker(Mode::Success);
     c.g.level = 3;
     c
@@ -5981,7 +5981,7 @@ fn poly_checker() -> Checker {
 
 /// The representative of slot `index` of the node `ty` resolves to (for
 /// a constructor, of its argument `index`).
-fn slot_of(c: &mut Checker, ty: Ty, index: u32) -> Ty {
+pub(super) fn slot_of(c: &mut Checker, ty: Ty, index: u32) -> Ty {
     let ty = c.g.repr(ty);
     let node = c.g.nodes[ty.0 as usize];
     let memo = u32::from(node.tag() == CONSTR);
@@ -5998,10 +5998,12 @@ fn head_of(c: &mut Checker, ty: Ty) -> (u32, u32, u32) {
 
 /// What every call of `instance_poly` leaves: no frame, no node on the
 /// way, no pair of a bound variable.
-fn assert_poly_left(c: &Checker) {
+pub(super) fn assert_poly_left(c: &Checker) {
     assert!(c.frames.is_empty());
     assert!(c.extras.poly.slots.iter().all(|slot| slot.copy.0 == NONE));
-    assert_eq!(c.extras.poly.depth, 0);
+    let poly = &c.extras.poly;
+    assert!(poly.entered.is_empty() && poly.asked == 0 && poly.free_trail.is_empty());
+    assert!(poly.free_at.iter().all(|&place| place == 0));
 }
 
 /// `copy_sep` copies a node below which a universal variable is free
@@ -6752,7 +6754,7 @@ use super::unify::{GADT_LOCAL, GADT_MEMBER, GADT_TRACING};
 /// reads (compiler/ml/typecore.ml:4819-4826), which is the level of the
 /// scope, the newtype level of the pattern and so the expansion level of
 /// its equations.
-const CASE: u32 = 5;
+pub(super) const CASE: u32 = 5;
 
 /// [`pattern_checker`] inside one case: a scope at [`CASE`], the equation
 /// `n0 := int` added by a pattern unification at that level, and the
@@ -10661,6 +10663,51 @@ fn a_member_that_is_a_variable_is_not_lowered_below_its_set() {
         c.add_instances(CASE, &[v]);
         assert!(c.unify(v, w).is_ok(), "{mode:?}");
         assert_eq!((c.g.repr(v), c.g.nodes[w.0 as usize].level), (w, CASE - 1));
+    }
+}
+
+/// The right one of two universal variables is lowered to the left one's
+/// level by `update_level !env t1.level t2` (compiler/ml/ctype.ml:2246),
+/// which refuses a member of an instance set above it (586-589), before the
+/// link: `u` at `CASE - 1`, `v` at `CASE + 1` a member of the case's set,
+/// both bound. The type around them does not refuse first: `unify2` lowers
+/// both sides to the lower ROOT level, and a child may be below its root.
+///
+/// - `u` against `v`: refused; no link, `v` keeps its level; in
+///   `Mode::Explain` the trace ends in `v` and a variable at `CASE - 1`.
+/// - `v` against `u`: accepted, `u` is not above `v`.
+/// - the same with `v` in no set: accepted, `v` was lowered.
+///
+/// Seen to be ACCEPTED with the plain write of the level.
+#[test]
+fn a_member_that_is_a_universal_variable_is_not_lowered_below_its_set() {
+    for mode in [Mode::Success, Mode::Explain] {
+        for (member, swapped) in [(true, false), (true, true), (false, false)] {
+            let mut c = case_checker(mode);
+            let (u, v) = (univar_at(&mut c, CASE - 1), univar_at(&mut c, CASE + 1));
+            let other = var_at(&mut c, CASE);
+            c.add_instances(CASE, &[if member { v } else { other }]);
+            let (first, second) = if swapped { (v, u) } else { (u, v) };
+            let (left, right) =
+                (poly_of(&mut c, CASE - 1, first, &[first]), poly_of(&mut c, CASE - 1, second, &[second]));
+            let (left, right) = (c.g.nodes[left.0 as usize], c.g.nodes[right.0 as usize]);
+            c.enter_poly(left, right).unwrap();
+            let result = c.unify(first, second);
+            let refused = member && !swapped;
+            assert_eq!(result.is_err(), refused, "{mode:?} {member} {swapped}");
+            if refused {
+                assert_eq!((c.g.repr(u), c.g.repr(v)), (u, v));
+                assert_eq!(c.g.nodes[v.0 as usize].level, CASE + 1);
+                if mode == Mode::Explain {
+                    let &[node, variable] = c.trace.last().expect("the pair of the refusal");
+                    let variable = c.g.nodes[variable.0 as usize];
+                    assert_eq!((node, variable.tag(), variable.level), (v, VAR, CASE - 1));
+                }
+            } else {
+                assert_eq!(c.g.repr(first), second);
+                assert_eq!(c.g.nodes[second.0 as usize].level, CASE - 1);
+            }
+        }
     }
 }
 
