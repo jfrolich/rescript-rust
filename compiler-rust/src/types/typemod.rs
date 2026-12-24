@@ -297,11 +297,27 @@ fn translate_fixed_row_type_declaration<'a>(
     arena: &'a ParseArena,
     row_id: Ident,
     row_name: String,
+    env: &Env,
     decl: &crate::parser::ast::TypeDeclaration,
     type_path: Option<Path>,
 ) -> TypeModResult<TypedTypeDeclaration> {
     let saved_type_variables = std::mem::take(&mut tctx.type_variables);
-    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params);
+    // typedecl.ml:385: a constraint's variables sit at the group's level.
+    tctx.reset_type_variables();
+    // typedecl.ml:1493-1503 keeps the constraints of the declaration: they
+    // decide what the row's parameters are.
+    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params).and_then(
+        |(typ_params, internal_type_params)| {
+            let mut constraints = Vec::with_capacity(decl.ptype_cstrs.len());
+            for (left, right, loc) in &decl.ptype_cstrs {
+                let (left, _) = transl_type(tctx, env, arena.get_core_type(*left))?;
+                let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
+                constraints.push((left, right, *loc));
+            }
+            unify_type_declaration_constraints(tctx, &constraints)?;
+            Ok((typ_params, internal_type_params))
+        },
+    );
     tctx.type_variables = saved_type_variables;
     let (typ_params, internal_type_params) = result?;
 
@@ -17951,6 +17967,7 @@ fn type_structure_item<'a>(
                     arena,
                     row_id.id,
                     row_id.name.clone(),
+                    &temp_env,
                     &decls[row_id.decl_idx],
                     None,
                 )?;
@@ -20405,6 +20422,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 arena,
                 row_id.id,
                 row_id.name.clone(),
+                &temp_env,
                 &decls[row_id.decl_idx],
                 Some(Path::pident(row_id.id)),
             )?;
