@@ -15,7 +15,7 @@ use crate::js_ir::arena::{
     Block, Clause, Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, JsProgram as Program,
     Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
-use crate::js_ir::build::{exp as JE, stmt as JS};
+use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName, UsedStats};
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
@@ -48,7 +48,7 @@ use crate::lambda::{LamLoc, LamLocTable};
 use tracing::info_span;
 
 use super::js_exp_make::{
-    int_expr, int_literal, js_expr_no_side_effects, js_seq, remove_pure_subexpression, to_int32,
+    int_expr, int_literal, js_seq, remove_pure_subexpression, to_int32,
 };
 #[cfg(test)]
 use super::js_stmt_make::{block_finishes_output, block_terminates};
@@ -1535,7 +1535,7 @@ impl LambdaCompiler {
             if len >= x_len {
                 let call = JE::call(func, &args[..x_len], full, j);
                 aux(id_gen, j, call, arities, args[x_len..].to_vec())
-            } else if args.iter().all(|arg| js_expr_no_side_effects(j, *arg)) {
+            } else if args.iter().all(|arg| expression_has_no_side_effects(j, *arg)) {
                 let missing = x_len - len;
                 let params: Vec<Ident> = (0..missing).map(|_| id_gen.create("param")).collect();
                 let mut full_args = args;
@@ -4360,7 +4360,7 @@ impl LambdaCompiler {
         let first_has_effect = match first.value {
             EffectValue::None => false,
             EffectValue::Effect => true,
-            EffectValue::Unread => !js_expr_no_side_effects(&self.j, first.compiled.expr),
+            EffectValue::Unread => !expression_has_no_side_effects(&self.j, first.compiled.expr),
         };
         if first_is_empty && second_is_empty {
             if !first_has_effect {
@@ -4462,7 +4462,7 @@ impl LambdaCompiler {
         }
 
         let mut branch = |is_value: bool, value: Expr, lam: Lam| {
-            if is_value && js_expr_no_side_effects(&self.j, value) {
+            if is_value && expression_has_no_side_effects(&self.j, value) {
                 None
             } else {
                 Some(self.compile_effect_block(a, lam))

@@ -269,7 +269,7 @@ fn oracle(t: &T) {
     );
     assert_eq!(
         j.row.has(flag::STRICT),
-        crate::lambda::js_exp_make::js_expr_no_side_effects(&a, e),
+        crate::js_ir::build::expression_has_no_side_effects(&a, e),
         "{text}: STRICT"
     );
     let value = sealed(&mut b, j).unwrap();
@@ -372,7 +372,7 @@ fn every_binary_operator_prints_as_the_legacy_printer_prints_it() {
 }
 
 #[test]
-fn the_strict_flag_of_a_division_follows_its_right_operand() {
+fn the_purity_of_a_division_follows_its_right_operand() {
     use BinOp::*;
     for op in [Div, Mod, Pow] {
         for right in [T::Int(0), T::Int(2), T::Float("0."), T::Float("2.5"), n("y")] {

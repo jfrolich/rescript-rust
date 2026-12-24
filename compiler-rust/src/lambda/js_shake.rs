@@ -11,14 +11,13 @@ use crate::js_ir::arena::{
     Block, Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, JsProgram as Program, Stmt,
     StmtKind, StmtList,
 };
-use crate::js_ir::build::exp as E;
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects};
 use crate::js_ir::op::{Kind, UsedStats};
 use crate::js_ir::walk::{
     Mapper, any_child, each_child, map_expression_children, map_statement_children,
 };
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::js_expr_no_side_effects;
 use super::lam_coercion::same_reusable_export_value;
 
 pub(crate) fn apply_js_shake_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -119,7 +118,7 @@ pub(crate) fn move_same_name_export_alias_to_export_tail(
     let blocked_by_later_function_capture = later_function_mentions_target;
     let blocked_by_qualified_binding_before_later_function =
         has_later_function_binding && qualified;
-    let blocked_by_effects = !js_expr_no_side_effects(a, replacement);
+    let blocked_by_effects = !expression_has_no_side_effects(a, replacement);
     let blocked_by_self_mention = expression_mentions_ident_anywhere(a, replacement, target);
     let blocked_by_prior_use = flattened[..index]
         .iter()
@@ -210,7 +209,7 @@ pub(crate) fn move_reused_same_name_export_binding_to_export_tail(
     if matches!(property, LetKind::Variable)
         || blocked_by_literal_binding
         || matches!(initializer_kind, TailMoveInitializerKind::Other)
-        || !js_expr_no_side_effects(a, replacement)
+        || !expression_has_no_side_effects(a, replacement)
         || flattened[..index]
             .iter()
             .any(|stmt| statement_mentions_ident_anywhere(a, *stmt, &reused))
@@ -643,7 +642,7 @@ fn statement_has_toplevel_effect(a: &JsArena, stmt: Stmt) -> bool {
         StmtKind::Variable(v) => a
             .var(v)
             .value
-            .is_some_and(|expr| !js_expr_no_side_effects(a, expr)),
+            .is_some_and(|expr| !expression_has_no_side_effects(a, expr)),
         _ => !js_statement_no_side_effects(a, stmt),
     }
 }
@@ -801,7 +800,7 @@ fn shake_program(program: &mut Program) {
                 required.contains(&decl.ident)
                     || decl
                         .value
-                        .is_some_and(|expr| !js_expr_no_side_effects(a, expr))
+                        .is_some_and(|expr| !expression_has_no_side_effects(a, expr))
             }
             _ => !js_statement_no_side_effects(a, *stmt),
         })
@@ -855,7 +854,7 @@ fn live_idents(a: &JsArena, block: &[Stmt], export_set: &HashSet<Ident>) -> Hash
                 if let Some(value) = decl.value {
                     let free = free_variables_of_expression(a, value);
                     deps.entry(decl.ident).or_default().extend(free);
-                    if !js_expr_no_side_effects(a, value) {
+                    if !expression_has_no_side_effects(a, value) {
                         mark(decl.ident, &mut live, &mut worklist);
                     }
                 }
@@ -1057,7 +1056,7 @@ fn js_block_no_side_effects(a: &JsArena, block: StmtList) -> bool {
 }
 
 fn js_statement_no_side_effects(a: &JsArena, stmt: Stmt) -> bool {
-    let expr = |e: Expr| js_expr_no_side_effects(a, e);
+    let expr = |e: Expr| expression_has_no_side_effects(a, e);
     let list = |b: StmtList| js_block_no_side_effects(a, b);
     match a.sk(stmt) {
         StmtKind::Throw(_)

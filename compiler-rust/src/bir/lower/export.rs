@@ -944,7 +944,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         true
     }
 
-    /// E:15 js_expr_no_side_effects and S:1053 js_statement_no_side_effects
+    /// B:102 expression_has_no_side_effects and S:1053 js_statement_no_side_effects
     /// as S:641 statement_has_toplevel_effect reads them. A declaration row
     /// is one read: a `let` with a value that is not strictly pure, and a
     /// rest declaration, have an effect. Any other row is one step and

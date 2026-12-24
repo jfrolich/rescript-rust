@@ -359,9 +359,7 @@ label, so there are two forms in practice, as in OCaml. A branch of a
 conditional is compiled two or three times and a recursive function up to
 twice; identifiers and loop label numbers are consumed by the compilations
 whose output is discarded, and the label numbers are visible in the output
-(BACKEND_LOWERING.md 3.6, 4.5). Two purity predicates are in use at level J
-(`js_ir::build::expression_has_no_side_effects` and
-`js_exp_make::js_expr_no_side_effects`).
+(BACKEND_LOWERING.md 3.6, 4.5).
 
 Before `compile_expr`, on the simplified Lambda:
 `drop_toplevel_pure_sequence_heads`, `lambda_traverse::arena_assigned_variables`

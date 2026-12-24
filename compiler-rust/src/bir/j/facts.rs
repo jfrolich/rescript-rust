@@ -2,13 +2,12 @@
 use crate::bir::{Bir, Constant, JsPayload, NodeFlags, NodeId, PropertyKey, View};
 use crate::js_ir::{BinOp, arena::FieldPos};
 
-/// B:102 expression_has_no_side_effects and E:15 js_expr_no_side_effects.
+/// B:102 expression_has_no_side_effects (js_analyzer.ml:105).
 /// Work is O(arity), with one cached fact read per immediate operand.
 /// `None` identifies a non-J node (Var is shared between L and J).
 pub(crate) fn purity(
     b: &Bir,
     id: NodeId,
-    strict: bool,
     child: impl Fn(NodeId) -> bool,
 ) -> Option<bool> {
     let view = b.view(id);
@@ -52,8 +51,7 @@ pub(crate) fn purity(
             let op = b.node(id).aux();
             op != BinOp::Eq as u16
                 && child(left)
-                && if strict
-                    && [BinOp::Pow, BinOp::Div, BinOp::Mod]
+                && if [BinOp::Pow, BinOp::Div, BinOp::Mod]
                         .iter()
                         .any(|x| *x as u16 == op)
                 {
