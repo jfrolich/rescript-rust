@@ -1551,7 +1551,7 @@ fn test_cond_merges_nested_alternate_to_keep_only_boolean_typeof_guard() {
 }
 
 #[test]
-fn test_bin_folds_relational_int_comparisons_like_ocaml() {
+fn test_bin_folds_relational_int_comparisons_as_signed() {
     let mut j = JsArena::new();
     let gt = JE::bin(
         BinOp::Gt,
@@ -1572,13 +1572,15 @@ fn test_bin_folds_relational_int_comparisons_like_ocaml() {
         &mut j,
     );
 
-    expect_dump!(dump::expr(&j, gt), "true");
-    expect_dump!(dump::expr(&j, lt), "false");
+    // OCaml gives the opposite: it reads the left constant as unsigned
+    // (js_exp_make.ml:1524), left from a range test it no longer writes.
+    expect_dump!(dump::expr(&j, gt), "false");
+    expect_dump!(dump::expr(&j, lt), "true");
     expect_dump!(dump::expr(&j, ge), "true");
 }
 
 #[test]
-fn test_cond_folds_after_relational_int_comparison_like_gpr_3877() {
+fn test_cond_folds_after_relational_int_comparison() {
     let mut j = JsArena::new();
     let expr = JE::cond(
         JE::bin(
@@ -1592,7 +1594,7 @@ fn test_cond_folds_after_relational_int_comparison_like_gpr_3877() {
         &mut j,
     );
 
-    expect_dump!(dump::expr(&j, expr), "\"then branch\"");
+    expect_dump!(dump::expr(&j, expr), "\"else branch\"");
 }
 
 #[test]
