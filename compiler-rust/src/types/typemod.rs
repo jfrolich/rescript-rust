@@ -2606,6 +2606,7 @@ fn nondep_sig(
                 let new_type = crate::types::ctype::nondep_type(ctx, env, mid, vd.val_type)?;
                 let mut new_vd = vd.clone();
                 new_vd.val_type = new_type;
+                new_vd.val_path = vd.val_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigValue(*id, new_vd));
             }
             SignatureItem::SigType(id, decl, rs) => {
@@ -2634,6 +2635,7 @@ fn nondep_sig(
                 let new_md_type = nondep_mty(ctx, env, mid, va, &md.md_type)?;
                 let mut new_md = md.clone();
                 new_md.md_type = new_md_type;
+                new_md.md_path = md.md_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigModule(*id, new_md, *rs));
             }
             SignatureItem::SigModtype(id, mtd) => {

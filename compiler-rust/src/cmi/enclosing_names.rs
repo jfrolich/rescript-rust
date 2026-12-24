@@ -28,8 +28,8 @@ use crate::fast_hash::{AHashMap, AHashSet};
 use crate::ident::Ident;
 use crate::name::Name;
 use crate::types::context::TypeContext;
-use crate::types::decl::{ModuleType, Signature, SignatureItem, signature_mut};
-use crate::types::path::{Path, PathView};
+use crate::types::decl::{ModuleType, Signature, SignatureItem, ValueKind, signature_mut};
+use crate::types::path::{NOPOS, Path, PathView};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typemod::{TypePathRewriteSites, rewrite_type_paths_in_place};
 
@@ -48,7 +48,7 @@ use crate::types::typemod::{TypePathRewriteSites, rewrite_type_paths_in_place};
 /// Cost: one step an item, and one a type node in the module types and
 /// functors it places names in, or in all of `sig` below a second module
 /// around it. A binder is hashed once, and only if there is a name to look
-/// up; a name bound around `sig` costs [`EnclosingModule::module_of`]. A unit
+/// up; a name bound around `sig` costs [`EnclosingModule::place`]. A unit
 /// without a nested signature costs one pass over its items. No recursion in
 /// the module depth.
 pub(crate) fn qualify_enclosing_names(
@@ -107,19 +107,21 @@ fn qualify_from(
                 }
                 names.bind(sig, Some(path));
                 work.push(Work::Leave(visible));
+                let mut next = 0;
                 for item in sig {
+                    let position = runtime_position(item, &mut next);
                     if placed {
-                        let module_of = &mut |id: &Ident| names.module_of(id, visible);
-                        qualify_declared(item, module_of);
+                        let place = &mut |id: &Ident| names.place(id, visible);
+                        qualify_declared(item, place);
                         if types_too {
-                            qualify_types(item, ctx, &mut types, module_of);
+                            qualify_types(item, ctx, &mut types, place);
                         }
                     }
                     match item {
                         SignatureItem::SigModule(id, module, _) => match &mut module.md_type {
                             ModuleType::MtySignature(nested) => work.push(Work::Module(
                                 signature_mut(nested),
-                                Path::pdot(path, id.name_atom()),
+                                Path::pdot_pos(path, id.name_atom(), position),
                             )),
                             module_type if placed => {
                                 work.push(Work::Body(module_type, visible));
@@ -136,10 +138,10 @@ fn qualify_from(
             }
             Work::Body(module_type, visible) => match module_type {
                 ModuleType::MtyIdent(path) => {
-                    qualify_in_place(path, &mut |id| names.module_of(id, visible));
+                    qualify_in_place(path, &mut |id| names.place(id, visible));
                 }
                 ModuleType::MtyAlias(_, path) => {
-                    if let Some(qualified) = qualify(path, &mut |id| names.module_of(id, visible)) {
+                    if let Some(qualified) = qualify(path, &mut |id| names.place(id, visible)) {
                         *path = Arc::new(qualified);
                     }
                 }
@@ -148,9 +150,9 @@ fn qualify_from(
                     work.push(Work::Leave(names.bound.len()));
                     names.bind(sig, None);
                     for item in sig {
-                        let module_of = &mut |id: &Ident| names.module_of(id, visible);
-                        qualify_declared(item, module_of);
-                        qualify_types(item, ctx, &mut types, module_of);
+                        let place = &mut |id: &Ident| names.place(id, visible);
+                        qualify_declared(item, place);
+                        qualify_types(item, ctx, &mut types, place);
                         let body = match item {
                             SignatureItem::SigModule(_, module, _) => Some(&mut module.md_type),
                             SignatureItem::SigModtype(_, declaration) => {
@@ -167,7 +169,7 @@ fn qualify_from(
                     result,
                 } => {
                     work.push(Work::Leave(names.bound.len()));
-                    names.bind_one(param, None);
+                    names.bind_one(param, None, NOPOS);
                     work.push(Work::Body(result, visible));
                     let param_type = param_type.as_mut();
                     work.extend(param_type.map(|param_type| Work::Body(param_type, visible)));
@@ -203,6 +205,8 @@ struct Binder {
     name: Name,
     /// The module that binds it; `None` in a module type or a functor.
     module: Option<Path>,
+    /// Its position in the block of that module.
+    position: i32,
     /// The binder with the same stamp `index` held before this one.
     shadowed: Option<u32>,
 }
@@ -219,22 +223,22 @@ struct Enclosing<'a> {
 }
 
 impl Enclosing<'_> {
-    fn bind_one(&mut self, id: &Ident, module: Option<Path>) {
+    fn bind_one(&mut self, id: &Ident, module: Option<Path>, position: i32) {
         self.bound.push(Binder {
             stamp: id.stamp(),
             name: id.name_atom(),
             module,
+            position,
             shadowed: None,
         });
     }
 
     fn bind(&mut self, sig: &Signature, module: Option<Path>) {
+        let mut next = 0;
         for item in sig {
-            if let SignatureItem::SigType(id, ..)
-            | SignatureItem::SigModule(id, ..)
-            | SignatureItem::SigModtype(id, _) = item
-            {
-                self.bind_one(id, module);
+            let position = runtime_position(item, &mut next);
+            if let Some(id) = binder_of(item) {
+                self.bind_one(id, module, position);
             }
         }
     }
@@ -254,9 +258,9 @@ impl Enclosing<'_> {
         self.indexed = self.indexed.min(bound);
     }
 
-    /// The module that binds `id`, if it is among the first `visible`
-    /// binders and nothing nearer binds the identifier.
-    fn module_of(&mut self, id: &Ident, visible: usize) -> Option<Path> {
+    /// The path of `id` in the module that binds it, if it is among the
+    /// first `visible` binders and nothing nearer binds the identifier.
+    fn place(&mut self, id: &Ident, visible: usize) -> Option<Path> {
         if id.stamp() <= crate::types::predef::PREDEF_STAMP_BARRIER {
             return None;
         }
@@ -265,27 +269,27 @@ impl Enclosing<'_> {
         }
         self.indexed = self.bound.len();
         let Some(&position) = self.index.get(&id.stamp()) else {
-            return self.around?.module_of(id);
+            return self.around?.place(id);
         };
         let binder = &self.bound[position as usize];
         if (position as usize) < visible && binder.name == id.name_atom() {
-            binder.module
+            Some(Path::pdot_pos(binder.module?, binder.name, binder.position))
         } else {
             None
         }
     }
 }
 
-/// `path` with its root placed in the module `module_of` gives for it.
-pub(crate) fn qualify(path: &Path, module_of: &mut impl FnMut(&Ident) -> Option<Path>) -> Option<Path> {
+/// `path` with the path `place` gives for its root.
+pub(crate) fn qualify(path: &Path, place: &mut impl FnMut(&Ident) -> Option<Path>) -> Option<Path> {
     match path.view() {
-        PathView::Pident(id) => Some(Path::pdot(module_of(id)?, id.name_atom())),
+        PathView::Pident(id) => place(id),
         PathView::Pdot(parent, name, pos) => {
-            Some(Path::pdot_pos(qualify(parent, module_of)?, *name, *pos))
+            Some(Path::pdot_pos(qualify(parent, place)?, *name, *pos))
         }
         PathView::Papply(function, argument) => {
-            let qualified_function = qualify(function, module_of);
-            let qualified_argument = qualify(argument, module_of);
+            let qualified_function = qualify(function, place);
+            let qualified_argument = qualify(argument, place);
             if qualified_function.is_none() && qualified_argument.is_none() {
                 return None;
             }
@@ -297,33 +301,33 @@ pub(crate) fn qualify(path: &Path, module_of: &mut impl FnMut(&Ident) -> Option<
     }
 }
 
-fn qualify_in_place(path: &mut Path, module_of: &mut impl FnMut(&Ident) -> Option<Path>) {
-    if let Some(qualified) = qualify(path, module_of) {
+fn qualify_in_place(path: &mut Path, place: &mut impl FnMut(&Ident) -> Option<Path>) {
+    if let Some(qualified) = qualify(path, place) {
         *path = qualified;
     }
 }
 
 /// [`qualify`] the path a declaration itself holds.
-fn qualify_declared(item: &mut SignatureItem, module_of: &mut impl FnMut(&Ident) -> Option<Path>) {
+fn qualify_declared(item: &mut SignatureItem, place: &mut impl FnMut(&Ident) -> Option<Path>) {
     match item {
         SignatureItem::SigValue(_, value) => {
             if let Some(path) = &mut value.val_path {
-                qualify_in_place(path, module_of);
+                qualify_in_place(path, place);
             }
         }
         SignatureItem::SigType(_, declaration, _) => {
             if let Some(path) = &declaration.type_path
-                && let Some(qualified) = qualify(path, module_of)
+                && let Some(qualified) = qualify(path, place)
             {
                 Arc::make_mut(declaration).type_path = Some(qualified);
             }
         }
         SignatureItem::SigTypext(_, constructor, _) => {
-            qualify_in_place(&mut constructor.ext_type_path, module_of);
+            qualify_in_place(&mut constructor.ext_type_path, place);
         }
         SignatureItem::SigModule(_, module, _) => {
             if let Some(path) = &mut module.md_path {
-                qualify_in_place(path, module_of);
+                qualify_in_place(path, place);
             }
         }
         SignatureItem::SigModtype(..) | SignatureItem::SigClass | SignatureItem::SigClassType => {}
@@ -336,7 +340,7 @@ fn qualify_types(
     item: &SignatureItem,
     ctx: &TypeContext,
     visited: &mut AHashSet<TypeExprRef>,
-    module_of: &mut impl FnMut(&Ident) -> Option<Path>,
+    place: &mut impl FnMut(&Ident) -> Option<Path>,
 ) {
     let sites = TypePathRewriteSites {
         package_path: true,
@@ -344,22 +348,71 @@ fn qualify_types(
     };
     for_each_item_type(item, &mut |ty| {
         rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut |path| {
-            qualify(path, module_of)
+            qualify(path, place)
         });
     });
 }
 
-/// The name of each type, module and module type `sig` binds, by stamp. One
-/// pass over its items; a persistent or predefined identifier is none of
-/// them.
-pub(crate) fn binders(sig: &[SignatureItem]) -> AHashMap<i32, Name> {
-    let bound = sig.iter().filter_map(|item| match item {
+/// The type, module or module type `item` binds.
+fn binder_of(item: &SignatureItem) -> Option<&Ident> {
+    match item {
         SignatureItem::SigType(id, ..)
         | SignatureItem::SigModule(id, ..)
-        | SignatureItem::SigModtype(id, _) => Some((id.stamp(), id.name_atom())),
+        | SignatureItem::SigModtype(id, _) => Some(id),
         _ => None,
-    });
-    bound.collect()
+    }
+}
+
+/// The position of `item` in the block of its module, as `prefix_idents`
+/// counts it (compiler/ml/env.ml:1506-1539): a primitive, a type and a module
+/// type have none. `next` is the first position free.
+fn runtime_position(item: &SignatureItem, next: &mut i32) -> i32 {
+    let has_one = match item {
+        SignatureItem::SigValue(_, value) => !matches!(value.val_kind, ValueKind::ValPrim(_)),
+        SignatureItem::SigTypext(..) | SignatureItem::SigModule(..) => true,
+        _ => false,
+    };
+    if !has_one {
+        return NOPOS;
+    }
+    *next += 1;
+    *next - 1
+}
+
+/// The path of the module or module type `id` in `module`, if an item of its
+/// `signature` binds the identifier. One pass over the items up to it.
+pub(crate) fn place_in_signature(id: &Ident, module: &Path, signature: &[SignatureItem]) -> Option<Path> {
+    let mut next = 0;
+    signature.iter().find_map(|item| {
+        let position = runtime_position(item, &mut next);
+        let binds = binder_of(item).is_some_and(|bound| bound.same(id));
+        binds.then(|| Path::pdot_pos(*module, id.name_atom(), position))
+    })
+}
+
+/// What a signature binds, by stamp: the name and the position of each type,
+/// module and module type.
+#[derive(Debug)]
+pub(crate) struct Binders(AHashMap<i32, (Name, i32)>);
+
+impl Binders {
+    /// One pass over the items; a persistent or predefined identifier is
+    /// none of them.
+    pub(crate) fn new(sig: &[SignatureItem]) -> Self {
+        let mut next = 0;
+        let bound = sig.iter().filter_map(|item| {
+            let position = runtime_position(item, &mut next);
+            binder_of(item).map(|id| (id.stamp(), (id.name_atom(), position)))
+        });
+        Binders(bound.collect())
+    }
+
+    /// The path of `id` in `module`, whose signature this is, if it binds
+    /// `id`. One probe.
+    pub(crate) fn place(&self, id: &Ident, module: &Path) -> Option<Path> {
+        let &(name, position) = self.0.get(&id.stamp())?;
+        (name == id.name_atom()).then(|| Path::pdot_pos(*module, name, position))
+    }
 }
 
 /// A module around a nested one, with the modules around it. Shared by the
@@ -370,8 +423,8 @@ pub(crate) struct EnclosingModule {
     /// The module's items, which name each other and outer ones by path.
     signature: Arc<Signature>,
     outer: Option<Rc<EnclosingModule>>,
-    /// The name of each binder of `signature` by stamp, made on first use.
-    binders: OnceCell<AHashMap<i32, Name>>,
+    /// The binders of `signature`, made on first use.
+    binders: OnceCell<Binders>,
 }
 
 impl EnclosingModule {
@@ -397,17 +450,17 @@ impl EnclosingModule {
         &self.signature
     }
 
-    /// The module that binds `id`. One probe a module out to it; the first
-    /// probe of a module is one pass over its items.
-    fn module_of(&self, id: &Ident) -> Option<Path> {
+    /// The path of `id` in the module that binds it. One probe a module out
+    /// to it; the first probe of a module is one pass over its items.
+    fn place(&self, id: &Ident) -> Option<Path> {
         if id.stamp() <= crate::types::predef::PREDEF_STAMP_BARRIER {
             return None;
         }
         let mut module = self;
         loop {
-            let binders = module.binders.get_or_init(|| binders(&module.signature));
-            if binders.get(&id.stamp()) == Some(&id.name_atom()) {
-                return Some(module.path);
+            let binders = (module.binders).get_or_init(|| Binders::new(&module.signature));
+            if let Some(placed) = binders.place(id, &module.path) {
+                return Some(placed);
             }
             module = module.outer.as_deref()?;
         }

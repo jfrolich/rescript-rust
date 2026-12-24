@@ -8334,9 +8334,9 @@ fn add_signature_to_env_with_options_inner(
                 // identifier is that item of `module_path`.
                 let mut place = |path: &Path| {
                     super::enclosing_names::qualify(path, &mut |id| {
-                        let binders = module_binders
-                            .get_or_insert_with(|| super::enclosing_names::binders(sig_items));
-                        (binders.get(&id.stamp()) == Some(&id.name_atom())).then_some(*module_path)
+                        module_binders
+                            .get_or_insert_with(|| super::enclosing_names::Binders::new(sig_items))
+                            .place(id, module_path)
                     })
                 };
                 match &mut md.md_type {

@@ -231,19 +231,15 @@ impl Around<'_> {
     /// compiler/ml/env.ml:1506-1555), or bound outside them all. One scan of
     /// each signature out to that one.
     fn place(&self, path: &Path) -> Path {
-        let bound_in = |id: &Ident| {
+        use crate::cmi::enclosing_names::{place_in_signature, qualify};
+        let mut place = |id: &Ident| {
             if id.is_persistent() {
                 return None;
             }
-            let binds = |item: &SignatureItem| {
-                matches!(item, SignatureItem::SigModule(bound, ..)
-                    | SignatureItem::SigModtype(bound, _) if bound.same(id))
-            };
-            let module = self.0.iter().rev();
-            let mut module = module.filter(|(_, signature)| signature.iter().any(binds));
-            module.next().map(|(module, _)| *module)
+            let mut around = self.0.iter().rev();
+            around.find_map(|(module, signature)| place_in_signature(id, module, signature))
         };
-        crate::cmi::enclosing_names::qualify(path, &mut |id| bound_in(id)).unwrap_or(*path)
+        qualify(path, &mut place).unwrap_or(*path)
     }
 }
 

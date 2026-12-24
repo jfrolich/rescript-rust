@@ -16058,7 +16058,9 @@ pub fn nondep_type_decl(
         type_attributes: decl.type_attributes.clone(),
         type_immediate: decl.type_immediate,
         type_representation: decl.type_representation,
-        type_path: decl.type_path,
+        // The path a declaration was read at names it no longer once the
+        // parameter is gone; the item is then its own name.
+        type_path: decl.type_path.filter(|path| !path.is_free(mid)),
         type_shape: decl.type_shape.clone(),
         type_inlined_types: decl.type_inlined_types.clone(),
     })
