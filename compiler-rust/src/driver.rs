@@ -9595,7 +9595,7 @@ pub fn typecheck_interface_source_in_process(
         registry,
     )?;
     if frontend.warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }
@@ -9682,7 +9682,7 @@ pub fn compile_source_in_process(
     // Like the direct compile: a frontend warning configured as an error fails
     // the compilation once type checking has reported its own diagnostics.
     if warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }
