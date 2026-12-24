@@ -1,0 +1,1 @@
+- Checker rewrite R5a-7: the new checker computes the variance of every type parameter and the immediacy of every type of a group, and refuses a `+`, a `-` or an `@immediate` that does not hold, in time linear in the group. It checks no unit of a build yet.
