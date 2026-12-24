@@ -800,7 +800,13 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
     match compile_source_in_process(text, "Case.res", "Case", &options, &registry, false, None) {
         Err(_) => Verdict::Rejected,
         Ok(compiled) => {
-            let unit = compiled.pers_struct.expect("published signature");
+            let mut unit = compiled.pers_struct.expect("published signature");
+            // Read into a context of its own. A shareable unit takes a page
+            // of the pool every test of the process shares, for good, and
+            // the pool has 65,536.
+            Arc::get_mut(&mut unit)
+                .expect("nothing else holds the unit")
+                .shareable = false;
             let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
             let old = internalize_pers_struct(unit, &ctx);
             Verdict::Accepted(crate::types::canonical_sig::canonical_signature(
