@@ -296,8 +296,10 @@ impl Projections {
     /// (`scope::Recursive`): the block itself or one before it, or a later
     /// one. The splice moves the statements of a function to its call, where
     /// they are after the block or in the function around the call, and the
-    /// naming log has the rows as the splice leaves them. A copied function
-    /// asks for the one it was copied from.
+    /// naming log has the rows as the splice leaves them. So does a function
+    /// made in a spliced one: the outermost function then has another parent
+    /// than the function that declares the block. A copied function asks for
+    /// the one it was copied from.
     ///
     /// Cost: one step per function between the reference and the declaration,
     /// each once per block: the free lists have an entry for each
@@ -322,7 +324,9 @@ impl Projections {
                 // of the function that declares the block.
                 break match self.climb.last() {
                     None => true,
-                    Some(&outermost) => !(made.rows.0..made.rows.1).contains(&log.source(outermost)),
+                    // `resolve` changes the parents of spliced functions
+                    // only: this one is what the lowering wrote.
+                    Some(&outermost) => log.rows[outermost as usize].parent != declared || !(made.rows.0..made.rows.1).contains(&log.source(outermost)),
                 };
             }
             let passed = self.passed[row as usize];

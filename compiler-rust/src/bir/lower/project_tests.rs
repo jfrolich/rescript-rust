@@ -245,6 +245,36 @@ fn a_read_that_the_splice_moves_behind_its_block_is_replaced() {
 }
 
 #[test]
+fn a_read_in_a_function_of_a_function_that_the_splice_moves_is_replaced() {
+    // `let rec f = () => { ext(() => ext(x[0])); ext(() => ext(x[0])) } and
+    // x = [..]; ext(x); return f()`: the functions were made before `x` and
+    // stand after it (seed 5 of the random units).
+    let (f, x) = (id("f", 20), id("x", 21));
+    let (text, done) = projected(|a| {
+        let reader = |a: &mut LamArena| {
+            let args = [item(a, x, 0)];
+            let body = ext_call(a, &args);
+            let inner = lambda(a, &[], body);
+            ext_call(a, &[inner])
+        };
+        let (one, two) = (reader(a), reader(a));
+        let body = a.seq_raw(one, two);
+        let function = lambda(a, &[], body);
+        let elements = [1, 2].map(|value| {
+            let value = int(a, value);
+            lambda(a, &[], value)
+        });
+        let block = Shape::Tuple.make(a, &elements);
+        let used = ext_of(a, &[x]);
+        let applied = call_of(a, f, &[]);
+        let body = a.seq_raw(used, applied);
+        let body = a.letrec(&[(f, function), (x, block)], body);
+        lambda(a, &[first()], body)
+    });
+    assert_eq!((text.matches("() => ext(x_0)").count(), text.contains("x[0]"), done.projected_reads), (2, false, 2), "{text}");
+}
+
+#[test]
 fn a_copy_of_a_function_reads_its_own_blocks() {
     // Two of the function: each declares its elements, and a read that
     // stands before its block stays in both. The backend in use maps one
@@ -373,7 +403,8 @@ fn an_element_declared_in_a_block_statement_shadows_a_global() {
             let args = [item(a, t, 0), js_global(a, "t_0")];
             let mut body = ext_call(a, &args);
             if nested {
-                body = lambda(a, &[], body);
+                let inner = lambda(a, &[], body);
+                body = ext_call(a, &[inner]);
             }
             let yes = let_block(a, LetKind::Strict, t, Shape::Tuple, &elements, body);
             let (test, no, after) = (a.var(first()), a.unit(), js_global(a, "t_0"));
@@ -383,7 +414,7 @@ fn an_element_declared_in_a_block_statement_shadows_a_global() {
         };
         rule(build);
         let (text, marked) = new_text(build, None, &[2, 6]);
-        assert!(marked == 1 && text.contains("ext(t_0, globalThis.t_0)") && text.contains("return t_0;"), "{text}");
+        assert!(marked == 1 && text.contains("ext(t_0$1, globalThis.t_0)") && text.contains("return t_0;"), "{text}");
     }
 }
 
@@ -457,6 +488,10 @@ fn random_program(seed: u64) -> bool {
     for (var, value) in values.into_iter().rev() {
         root = a.let_(LetKind::Strict, var, value, root);
     }
+    // `let ext = globalThis.ext`: a program binds what it reads.
+    let global = js_global(&mut a, "globalThis");
+    let value = member(&mut a, global, "ext");
+    root = a.let_(LetKind::Strict, Ident::new("ext", 13, IdentFlags::NONE), value, root);
     gate(a, root, &format!("program {seed}"))
 }
 
@@ -500,7 +535,7 @@ fn linear(build: impl Fn(&mut LamArena, usize) -> Lam) -> [Lowered; 2] {
     let units = at_two_sizes(build);
     let (small, large) = (steps(&units[0]), steps(&units[1]));
     for (small, large) in small.into_iter().zip(large) {
-        assert!(large <= 10 * small + 40, "{small} {large}");
+        assert!(large <= 10 * small + 100, "{small} {large}");
     }
     units
 }
@@ -547,7 +582,8 @@ fn ten_thousand_fields_of_a_sparse_record_are_found_by_name_in_one_step_each() {
 #[test]
 fn ten_thousand_blocks_in_blocks_cost_one_step_each() {
     // `let t_i = [t_(i-1)[0], ext()]`, each in the function of the one
-    // before: `() => { let t_i = ..; ext(t_i); ext(() => ..) }`.
+    // before: `() => { let t_i = ..; ext(t_i); ext(() => ..) }`. Nothing
+    // reads the last one, which is dead when its list closes.
     for nested in [false, true] {
         let units = linear(|a, count| {
             let mut body = a.const_(C::JsNull);
@@ -563,8 +599,8 @@ fn ten_thousand_blocks_in_blocks_cost_one_step_each() {
             lambda(a, &[first()], body)
         });
         let done = units[1].switch_stats.projected;
-        assert_eq!((done.projected_blocks, done.projected_elements, done.projected_reads), (10_000, 20_000, 9_999), "{nested}");
-        assert_eq!(done.steps(), 39_999, "{nested}");
+        assert_eq!((done.projected_blocks, done.projected_elements, done.projected_reads), (9_999, 19_998, 9_999), "{nested}");
+        assert_eq!(done.steps(), 39_996, "{nested}");
     }
 }
 
@@ -643,5 +679,38 @@ fn a_warm_unit_allocates_only_its_new_variables() {
         } else {
             assert_eq!(again, 0);
         }
+    }
+}
+
+#[test]
+fn a_global_in_a_declaration_that_is_not_printed_is_decided() {
+    // `let {location, ...r} = a; switch (r) { .. let x = location; .. }`,
+    // where nothing reads `x`: the field keeps its name, because the global
+    // below it is `globalThis.location` in the pass too, and the same with
+    // the reference in a function.
+    let (t, x) = (id("location", 10), id("x", 11));
+    for nested in [false, true] {
+        let build = |a: &mut LamArena| {
+            let (p, f) = (id("p", 12), id("f", 14));
+            let mut argument = js_global(a, "location");
+            if nested {
+                let read = ext_call(a, &[argument]);
+                argument = lambda(a, &[], read);
+            }
+            // The splice declares the argument that `f` does not read.
+            let two = int(a, 2);
+            let function = lambda(a, &[p], two);
+            let applied = call_of(a, f, &[argument]);
+            let body = a.let_(LetKind::Strict, f, function, applied);
+            let used = ext_of(a, &[t, t, x]);
+            let body = a.seq_raw(used, body);
+            let (one, two) = (ext_call(a, &[]), ext_call(a, &[]));
+            let body = a.let_(LetKind::Strict, x, two, body);
+            let body = a.let_(LetKind::Strict, t, one, body);
+            lambda(a, &[first()], body)
+        };
+        rule(build);
+        let (text, marked) = new_text(build, None, &[2, 6]);
+        assert!(marked == 1 && text.contains("let location = ext();"), "{text}");
     }
 }

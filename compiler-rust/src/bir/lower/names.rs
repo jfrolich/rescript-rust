@@ -254,11 +254,15 @@ impl Log {
 
     /// `resolve` of a home `settle` has read. Cost: O(1): that call left the
     /// path at one step.
+    /// The program for a variable nothing binds.
     fn standing(&self, mut home: u32) -> usize {
-        while self.rows[home as usize].flags & ScopeRow::MERGED != 0 {
-            home = self.rows[home as usize].parent;
+        while let Some(row) = self.rows.get(home as usize) {
+            if row.flags & ScopeRow::MERGED == 0 {
+                return home as usize;
+            }
+            home = row.parent;
         }
-        home as usize
+        ScopeId::PROGRAM.0 as usize
     }
 
     /// Give `var` the home `home`. O(1).
@@ -721,9 +725,6 @@ pub(crate) struct Scratch<B: JsStmt> {
     /// literal the names enter, the header with `UNNAMED` of one walked
     /// for the external-shadow decision alone.
     literals: Vec<u32>,
-    /// Per row of the log whether the names entered its function: not that
-    /// of a function in a declaration that is not printed.
-    entered: Vec<bool>,
     /// The reservation of the function being entered.
     reservation: Vec<Subject>,
     /// The spelling of a cached bound's base, reused.
@@ -737,7 +738,6 @@ impl<B: JsStmt> Default for Scratch<B> {
             held: Vec::new(),
             staged: Vec::new(),
             literals: Vec::new(),
-            entered: Vec::new(),
             reservation: Vec::new(),
             spelling: String::new(),
         }
@@ -956,14 +956,16 @@ pub(crate) fn replay<B: JsStmt>(
     if want != 0 {
         js.reserve_below(bir);
     }
-    scratch.entered.clear();
-    scratch.entered.resize(log.rows.len(), false);
-    scratch.entered[ScopeId::PROGRAM.0 as usize] = true;
+    // `settle` is done with its marks, which have an entry per row in a unit
+    // with a function.
+    let mut entered = std::mem::take(&mut log.seen);
+    entered.fill(0);
     let mut replay = Replay {
         js: &mut *js,
         bir: &mut *bir,
         idents,
         log: &log,
+        entered: &mut entered,
         globals: &mut globals,
         tables,
         scratch,
@@ -1000,7 +1002,7 @@ pub(crate) fn replay<B: JsStmt>(
             if referenced
                 && replay.printed.names[var].is_none()
                 && replay.subject(VarId(var as u32)).is_some_and(|s| s.stamp != 0)
-                && replay.scratch.entered[log.standing(scope.names.homes[var])]
+                && replay.has_entered(scope.names.homes[var])
             {
                 unnamed += 1;
             }
@@ -1010,6 +1012,7 @@ pub(crate) fn replay<B: JsStmt>(
     unnamed -= replay.eta_parameters;
     replay.done.unnamed_references = unnamed;
     let done = replay.done;
+    log.seen = entered;
     let scope = bir.js_scope.as_mut().expect("lowering scope");
     log.homes = std::mem::take(&mut scope.names.homes);
     scope.names = log;
@@ -1031,6 +1034,9 @@ struct Replay<'a, 'b, B: JsStmt> {
     bir: &'b mut Pools,
     idents: &'a [crate::ident::Ident],
     log: &'a Log,
+    /// Per row of the log 1 once the names entered its function: never that of
+    /// a function in a declaration that is not printed.
+    entered: &'b mut Vec<u32>,
     /// The tables of the external-shadow decision, taken out of the scope.
     globals: &'b mut super::globals::Globals,
     tables: &'b mut Tables,
@@ -1055,6 +1061,13 @@ struct Replay<'a, 'b, B: JsStmt> {
 }
 
 impl<B: JsStmt> Replay<'_, '_, B> {
+    /// Whether the names entered the function that `home` stands in. Cost:
+    /// O(1).
+    fn has_entered(&self, home: u32) -> bool {
+        let row = self.log.standing(home);
+        row == ScopeId::PROGRAM.0 as usize || self.entered.get(row).is_none_or(|entered| *entered == 1)
+    }
+
     /// The statements of the block `root` and everything below them, one
     /// frame per open list. Cost: one step and one move per statement of
     /// the lists, one `list` and one `set_body` (or literal write) per list,
@@ -1215,22 +1228,20 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             let status = super::project::status(&*self.js, self.bir, self.plan, &statement);
             self.js.set_status(self.bir, &mut statement, status);
         }
-        let quiet = self.quiet != 0;
+        let omitted = kind == Kind::Declare && self.declaration(&statement) == Declaration::Omit;
+        // Not printed: nothing in it is named. The references to globals are
+        // decided there too: the legacy pass rewrites them, and one that is
+        // left keeps its name from every variable of the unit.
+        if omitted && !self.globals.active {
+            self.scratch.staged.push(statement);
+            return;
+        }
+        // Below a literal the names do not enter nothing is named either.
+        let quiet = omitted || self.quiet != 0;
         match kind {
-            // Below a literal the names do not enter nothing is named; a
-            // declaration that is not printed is not walked there either.
-            _ if quiet => {
-                if kind == Kind::Declare && self.declaration(&statement) == Declaration::Omit {
-                    self.scratch.staged.push(statement);
-                    return;
-                }
-            }
+            _ if quiet => {}
             Kind::Declare => match self.declaration(&statement) {
-                // Not printed: nothing below it is named.
-                Declaration::Omit => {
-                    self.scratch.staged.push(statement);
-                    return;
-                }
+                Declaration::Omit => unreachable!("an omitted declaration names nothing"),
                 // Printed as its value: no binder; its literals are read.
                 Declaration::Effect => {}
                 // A function literal as the value names the binder with its
@@ -1394,7 +1405,9 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// `Tables::add` per parameter and for the binder, `Tables::enter`, one
     /// push.
     fn literal(&mut self, row: u32) -> bool {
-        self.scratch.entered[row as usize] = true;
+        if let Some(entered) = self.entered.get_mut(row as usize) {
+            *entered = 1;
+        }
         let info = self.log.rows[row as usize];
         let header = info.function;
         let held = self.scratch.held.last().expect("a held statement");
