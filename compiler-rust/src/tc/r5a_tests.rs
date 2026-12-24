@@ -108,7 +108,7 @@ fn external(annotation: &str) -> String {
 fn old_line(annotation: &str) -> Option<String> {
     let text = external(annotation);
     match super::decl_oracle::old_judge(&text) {
-        super::decl_oracle::Verdict::Rejected => None,
+        super::decl_oracle::Verdict::Rejected | super::decl_oracle::Verdict::Declined(_) => None,
         super::decl_oracle::Verdict::Accepted(signature) => Some(
             signature
                 .lines()
@@ -469,20 +469,21 @@ fn the_predefined_types_are_rows_and_binders() {
     assert_eq!(scopes.binders.len() as usize, super::decl::PREDEFINED.len());
     let mut w = world();
     assert_eq!(w.decls.first, super::decl::PREDEFINED.len() as u32);
-    for (index, (name, arity, datatype)) in super::decl::PREDEFINED.iter().enumerate() {
+    for (index, declared) in super::decl::PREDEFINED.iter().enumerate() {
+        let name = declared.name;
         let info = w.c.types.info(index as u32);
-        assert_eq!(info.arity, *arity, "{name}");
+        assert_eq!(usize::from(info.arity), declared.variance.len(), "{name}");
         assert_eq!(info.reserved & PREDEF, PREDEF, "{name}");
         assert_eq!(info.reserved & PLAIN_PARAMS, PLAIN_PARAMS, "{name}");
         assert_eq!(info.flags & LOCAL, LOCAL, "{name}");
-        assert_eq!(info.flags & DATATYPE != 0, *datatype, "{name}");
+        assert_eq!(info.flags & DATATYPE != 0, declared.datatype, "{name}");
         let key = Key::new(w.scopes.names.intern(name), Namespace::Type);
         let found = w.scopes.find(key).expect(name);
         let ResolvedKind::Binder(binder) = found.item.kind() else {
             panic!("a binder")
         };
         assert_eq!(w.scopes.binders.payload[binder.0 as usize], index as u32);
-        if *name == "option" {
+        if name == "option" {
             assert_eq!(w.st.option, index as u32);
         }
     }

@@ -31,6 +31,9 @@ How to read it.
   slices of K.6 (C1 to C3) and five of the eleven world slices of J.4 (W1 to
   W4 whole or nearly, W5 in part). The old mechanisms J.2 lists as "gone" are
   still there in 10 of 13 rows.
+- **That decision was reversed after this audit.** CHECKER_REWRITE builds a
+  new checker beside today's (`src/tc`), and it checks no unit yet. Its
+  state by slice is in section 1.6.
 - **The backend's new structures exist beside the old ones and none is on the
   default path.** The new lowering handles 1,453 of 1,454 units of the three
   in-repository corpora completely in check mode; every build still runs the
@@ -203,6 +206,14 @@ $ git show --shortstat 99abad390 -- compiler-rust/src   # C2, #199
   -1.86% with 8 workers (#208, and "W5 as built"). These were measured
   against different bases and are not added up here.
 
+### 1.6 The checker beside it (CHECKER_REWRITE)
+
+Added after the audit; the row is kept by the pull request that changes it.
+
+| Slice | End state in the document | Code today | Status | Pull requests |
+| --- | --- | --- | --- | --- |
+| R5a | Type declarations, externals and annotations in the new checker (10.7) | Annotations (R5a-1, R5a-2a); a group of abstract types and abbreviations entered, translated, closed, generalized, installed and reset (R5a-3, `src/tc/decl.rs`). `check_unit` in `src/tc/mod.rs` declines every unit | done in part, built beside: R5a-2b (types of other units) and R5a-4 to R5a-10 are not started | #430, #435, #436, #438, #444 |
+
 ## 2. BACKEND_REDESIGN.md and BACKEND_LOWERING.md
 
 ### 2.1 The ratchet file
@@ -349,7 +360,7 @@ Section 11 gives an `rg` end state per slice, run in `compiler-rust/src`.
 | T4c | `rg -n 'apply_js_tailcall_inline_pass' lambda/lam_compile.rs bir` shows it skipped for the new side only | not met: the pass runs on both sides | done in the counterexample form (THREE_TREES 11.4, "T4c design"). The inlining cannot run before the flatten and external-shadow passes: two tests assert both texts. What landed: the statuses and sites of step A decided where a run is copied (`bir/lower/close.rs`) and compared with the legacy pass in check mode: no difference in count, status or site on the runtime (878 declarations), tests/tests (8,429) and the application (144,584). After the lowering the new side still runs the six legacy passes | #246 |
 | T4g | the pass runs on the legacy side only: `rg -n 'apply_js_tailcall_inline_pass' lambda/lam_compile.rs bir` shows one call outside tests, before the gate's `before`; `rg 'lam_compile\|js_exp_make\|js_ir::build\|js_pass_' bir/lower bir/j` matches in tests and comments only | as stated | done (THREE_TREES 11.4, "T4g: the splice"): the lowering splices a function at its single tail call (`bir/lower/splice.rs`); the external-shadow decision and the names are taken on the spliced lists. Coverage per corpus unchanged, zero text differences, the naming log at zero. One form was found to differ from the backend in use, whose program and OCaml's both fail there: a function called above its declaration in a recursive group. The backend in use was corrected in three others (#446). `before` compares the names exactly | #442, #446 |
 | T5 | `rg 'fn replay' emit/naming.rs` has one hit | 1, compiled for tests only, built: the log, the replay and the comparison pass their tests | part A done: the external-shadow decision is taken by the lowering (`bir/lower/globals.rs`) and the new side of the gate runs no external-shadow pass; zero text differences in check mode on the runtime, tests/tests, the fixtures and the application; its hazard and `SForRangeExisting` now have tests. Part B stopped at step 4 of THREE_TREES 11.7: the lowering does not log yet, because of two design gaps (THREE_TREES 11.4, "T5 as built: part B"): one membership bit per variable misses the free variables of a function nested in a function, and the lowering has no statement node when a function's scope opens. instruction counts of a clean tests/tests build: default within noise against `be1b3a482e` (+0.048%) and the skeleton (+0.015%); check mode -0.204% against `be1b3a482e` | #251 |
-| T6 | `rg 'JSeq\|JBlockLit' bir/node.rs` is empty; `rg bridge_j .` is empty | 2; 35. `emit/builder.rs` (T6a, T6b) and `emit/builder_shape.rs` (T6c, the shaped literals) are compiled for tests only | designed (THREE_TREES 11.4, "T6 design" and "T6: the cut"); T6a, T6b and T6c are built. Nothing in the build calls them until T6f | - |
+| T6 | `rg 'JSeq\|JBlockLit' bir/node.rs` is empty; `rg bridge_j .` is empty | 2; 35. `emit/builder.rs` (T6a, T6b) and `emit/builder_shape.rs` (T6c, the shaped literals) and `emit/builder_{program,jsx,file}.rs` (T6d, the other statements, functions, raw JavaScript, JSX and the file) are compiled for tests only | designed (THREE_TREES 11.4, "T6 design" and "T6: the cut"); T6a to T6d are built. Nothing in the build calls them until T6f | - |
 | T7 | `rg 'fn transform_await' binary_ast/ppx.rs` is empty | **1**: the function remains for the awaited-module rewrite, its one caller (`create_await_module_expression`) | done as designed for the four node-local rows; the end-state check does not hold, and section 13 of the document says why. Measured in #206: +0.04% on `tests/tests`, +0.05% on the application for rows A to C | #206 |
 | T8 | `rg 'struct ExprRow' types/tables.rs` has one hit | `types/tables.rs` does not exist | not started | - |
 | T9 | `rg 'typedtree::Expression' raw_lambda` is empty | 0, but the row is not done: `raw_lambda/convert.rs` imports `Expression` in a `use crate::types::typedtree::{...}` list, which the pattern does not match; `bir/build.rs` does not exist | not started | - |

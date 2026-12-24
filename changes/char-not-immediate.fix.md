@@ -1,0 +1,1 @@
+- Refuse `@immediate type t = char`: `char` is not an immediate type.

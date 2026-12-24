@@ -1,19 +1,30 @@
 //! The R5a oracle of generated declaration groups (CHECKER_REWRITE.md
 //! 10.6): a seed gives the source text of one recursive group, both
 //! checkers get it, and a case agrees when both reject it or both accept
-//! it with the same canonical signature. The frame is here: the
-//! generator, today's checker as one judge, the shrinker and the
-//! self-test. R5a-3 adds the new checker as the other judge
-//! (`decl::Decls` through a parse of the same text); until then the only
-//! second judge is the deliberately wrong one of the self-test.
+//! it with the same canonical signature. Here are the generators, today's
+//! checker as one judge ([`old_judge`]), the new checker as the other
+//! ([`NewSide::judge`]: a parse of the same text and `decl::Decls`), the
+//! shrinker and the self-test of the frame. What the two answers of a seed
+//! say is counted, never dropped ([`Tally`]): a seed the new side declines
+//! is no agreement.
 //!
 //! Today's checker is driven as a build drives it for `rescript build
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
+use super::decl::{ABSTRACT, Decls, PREDEFINED};
+use super::expand::TypeTable;
+use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, TUPLE, Ty, VAR};
+use super::name_table::Name;
+use super::scope::Scopes;
+use super::unify::Checker;
+use super::walk::typetexp::{Annot, AnnotState};
+use super::{Declined, Stop};
 use crate::cmi::persistent_env::ModuleRegistry;
 use crate::cmi::portable_types::internalize_pers_struct;
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
+use crate::parser::ast::{RecFlag, StructureItemDesc};
+use crate::parser::{Parser, module};
 use crate::types::context::TypeContext;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -23,9 +34,22 @@ use std::sync::Arc;
 pub(crate) enum T {
     Int,
     Str,
+    Bool,
+    Unit,
+    Option(Box<T>),
+    List(Box<T>),
+    Result(Box<T>, Box<T>),
+    /// `ty as 'x<i>`.
+    As(Box<T>, u8),
+    /// `ty as 'p<i>`: parameter `i` of the declaration becomes the type.
+    AsParam(Box<T>, u8),
+    /// The variable `'x<i>`, which some alias of the declaration binds.
+    X(u8),
+    /// A name written as it stands: the faults of [`generate_fault`].
+    Raw(&'static str),
     /// Parameter `i` of the declaration it stands in.
     Var(u8),
-    /// Declaration `i` of the group, with its arguments.
+    /// Declaration `i` of the unit, with its arguments.
     Ref(usize, Vec<T>),
     Array(Box<T>),
     Tuple(Vec<T>),
@@ -47,9 +71,22 @@ pub(crate) enum Body {
 pub(crate) struct Decl {
     pub arity: u8,
     pub body: Body,
+    /// How it is introduced.
+    pub starts: Starts,
 }
 
-/// One recursive group: declaration `i` is named `t<i>`.
+/// The word before a declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Starts {
+    /// `and`: it belongs to the group of the declaration before it.
+    And,
+    /// `type`: the first of a group that is not recursive.
+    Type,
+    /// `type rec`.
+    Rec,
+}
+
+/// One unit of one or more groups: declaration `i` is named `t<i>`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Group(pub Vec<Decl>);
 
@@ -119,16 +156,246 @@ pub(crate) fn generate(seed: u64) -> Group {
                         .collect(),
                 ),
             };
-            Decl { arity, body }
+            Decl {
+                arity,
+                body,
+                starts: Starts::And,
+            }
         })
         .collect();
+    recursive(decls)
+}
+
+/// The declarations as one recursive group.
+fn recursive(mut decls: Vec<Decl>) -> Group {
+    decls[0].starts = Starts::Rec;
     Group(decls)
+}
+
+/// The types of [`generate_abbreviations`]: those of [`gen_type`] over the
+/// declarations `targets`, more predefined types, and aliases of two
+/// variables of the declaration's own and of its parameters, which is how a
+/// group is refused or has a parameter bound without a `constraint`, in the
+/// declaration or while the stubs are closed (compiler/ml/typedecl.ml:
+/// 1588-1593). A variable no alias binds is refused by the fixed policy
+/// (compiler/ml/typetexp.ml:721-722).
+fn gen_abbreviation(
+    rng: &mut Rng,
+    arities: &[u8],
+    targets: &std::ops::Range<usize>,
+    own: u8,
+    depth: u32,
+) -> T {
+    let choice = if depth >= 3 {
+        rng.below(7)
+    } else {
+        rng.below(20)
+    };
+    let inner = |rng: &mut Rng| Box::new(gen_abbreviation(rng, arities, targets, own, depth + 1));
+    match choice {
+        0 => T::Int,
+        1 => T::Str,
+        2 => T::Bool,
+        3 => T::Unit,
+        4 | 5 if own != 0 => T::Var(rng.below(u64::from(own)) as u8),
+        4 | 5 => T::Int,
+        6 => T::X(rng.below(2) as u8),
+        7..=11 if !targets.is_empty() => {
+            let target = targets.start + rng.below(targets.len() as u64) as usize;
+            T::Ref(target, (0..arities[target]).map(|_| *inner(rng)).collect())
+        }
+        7..=11 => T::Str,
+        12 => T::Array(inner(rng)),
+        13 => T::Option(inner(rng)),
+        14 => T::List(inner(rng)),
+        15 => T::Result(inner(rng), inner(rng)),
+        16 => T::Tuple(vec![*inner(rng), *inner(rng)]),
+        17 => T::Arrow(inner(rng), inner(rng)),
+        18 if own != 0 => {
+            let param = rng.below(u64::from(own)) as u8;
+            T::AsParam(inner(rng), param)
+        }
+        _ => T::As(inner(rng), rng.below(2) as u8),
+    }
+}
+
+/// The unit of a seed for the slice of abstract types and abbreviations: 1
+/// to 6 declarations of 0 to 2 parameters in 1 to 3 groups, recursive or
+/// not, one in five abstract. A declaration names those of the groups
+/// before its own and, in a recursive group, every one of its own.
+///
+/// A unit with a cycle has no alias: OCaml and today's checker overflow
+/// their stack on some that have both (`r5a3_tests::
+/// expansions_that_come_back_end`), so they judge none of them;
+/// [`generate_wild`] gives those.
+pub(crate) fn generate_abbreviations(seed: u64) -> Group {
+    let mut group = generate_wild(seed);
+    if cyclic(&group) {
+        without_aliases(&mut group);
+    }
+    group
+}
+
+/// [`generate_abbreviations`] with the aliases of a unit that has a cycle.
+pub(crate) fn generate_wild(seed: u64) -> Group {
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x5851F42D4C957F2D);
+    let count = 1 + rng.below(6) as usize;
+    let arities: Vec<u8> = (0..count).map(|_| rng.below(3) as u8).collect();
+    let starts: Vec<Starts> = (0..count)
+        .map(|index| match rng.below(6) {
+            0 => Starts::Type,
+            1 => Starts::Rec,
+            _ if index == 0 => {
+                if rng.below(3) == 0 {
+                    Starts::Type
+                } else {
+                    Starts::Rec
+                }
+            }
+            _ => Starts::And,
+        })
+        .collect();
+    let mut decls = Vec::new();
+    for index in 0..count {
+        let first = (0..=index)
+            .rev()
+            .find(|&at| starts[at] != Starts::And)
+            .unwrap_or(0);
+        let end = (index + 1..count)
+            .find(|&at| starts[at] != Starts::And)
+            .unwrap_or(count);
+        let targets = 0..if starts[first] == Starts::Rec {
+            end
+        } else {
+            first
+        };
+        let body = match rng.below(5) {
+            0 => Body::Abstract,
+            _ => Body::Abbreviation(gen_abbreviation(
+                &mut rng,
+                &arities,
+                &targets,
+                arities[index],
+                0,
+            )),
+        };
+        decls.push(Decl {
+            arity: arities[index],
+            body,
+            starts: starts[index],
+        });
+    }
+    Group(decls)
+}
+
+/// A unit of [`generate_abbreviations`] that both checkers must refuse in
+/// the steps R5a-3 builds: a declaration more, with one fault. A name no
+/// declaration has, a wrong number of arguments, `_` in a manifest, a
+/// variable whose name starts with `_`, or a parameter written twice
+/// (its body is in [`source`]: the parameters of a declaration of arity
+/// [`REPEATED`]). The unit it is added to has no cycle and no alias, so the
+/// fault is all there is to refuse.
+pub(crate) fn generate_fault(seed: u64) -> Group {
+    let mut at = seed;
+    let mut group = loop {
+        let mut group = generate_wild(at);
+        without_aliases(&mut group);
+        if !cyclic(&group) {
+            break group;
+        }
+        at += 1 << 32;
+    };
+    let (arity, fault) = match seed % 5 {
+        0 => (0, T::Raw("missing")),
+        1 => (0, T::Array(Box::new(T::Raw("int<int>")))),
+        2 => (0, T::Array(Box::new(T::Raw("_")))),
+        3 => (1, T::Tuple(vec![T::Var(0), T::Raw("'_a")])),
+        _ => (REPEATED, T::Var(0)),
+    };
+    let starts = if seed % 2 == 0 {
+        Starts::Rec
+    } else {
+        Starts::Type
+    };
+    group.0.push(Decl {
+        arity,
+        body: Body::Abbreviation(fault),
+        starts,
+    });
+    group
+}
+
+/// The arity [`source`] writes as two parameters of one name.
+const REPEATED: u8 = 255;
+
+fn without_aliases(group: &mut Group) {
+    for decl in &mut group.0 {
+        for ty in types_of(&mut decl.body) {
+            drop_aliases(ty);
+        }
+    }
+}
+
+/// Replace every alias by what it names, and the uses of its variable by
+/// `int`.
+fn drop_aliases(ty: &mut T) {
+    while let T::As(inner, _) | T::AsParam(inner, _) = ty {
+        *ty = std::mem::replace(inner, T::Int);
+    }
+    if let T::X(_) = ty {
+        *ty = T::Int;
+    }
+    parts(ty).into_iter().for_each(drop_aliases);
+}
+
+/// The types directly below a type.
+fn parts(ty: &mut T) -> Vec<&mut T> {
+    match ty {
+        T::Int | T::Str | T::Bool | T::Unit | T::Var(_) | T::X(_) | T::Raw(_) => Vec::new(),
+        T::Array(inner) | T::Option(inner) | T::List(inner) => vec![inner],
+        T::As(inner, _) | T::AsParam(inner, _) => vec![inner],
+        T::Result(left, right) | T::Arrow(left, right) => vec![left, right],
+        T::Tuple(types) | T::Ref(_, types) => types.iter_mut().collect(),
+    }
 }
 
 fn print_type(out: &mut String, ty: &T, parenthesize: bool) {
     match ty {
         T::Int => out.push_str("int"),
         T::Str => out.push_str("string"),
+        T::Bool => out.push_str("bool"),
+        T::Unit => out.push_str("unit"),
+        T::Raw(text) => out.push_str(text),
+        T::X(index) => {
+            let _ = write!(out, "'x{index}");
+        }
+        T::As(inner, index) => {
+            out.push('(');
+            print_type(out, inner, false);
+            let _ = write!(out, " as 'x{index})");
+        }
+        T::AsParam(inner, index) => {
+            out.push('(');
+            print_type(out, inner, false);
+            let _ = write!(out, " as 'p{index})");
+        }
+        T::Option(element) => {
+            out.push_str("option<");
+            print_type(out, element, false);
+            out.push('>');
+        }
+        T::List(element) => {
+            out.push_str("list<");
+            print_type(out, element, false);
+            out.push('>');
+        }
+        T::Result(ok, error) => {
+            out.push_str("result<");
+            print_type(out, ok, false);
+            out.push_str(", ");
+            print_type(out, error, false);
+            out.push('>');
+        }
         T::Var(index) => {
             let _ = write!(out, "'p{index}");
         }
@@ -180,9 +447,15 @@ fn print_type(out: &mut String, ty: &T, parenthesize: bool) {
 pub(crate) fn source(group: &Group) -> String {
     let mut out = String::new();
     for (index, decl) in group.0.iter().enumerate() {
-        out.push_str(if index == 0 { "type rec " } else { "and " });
+        out.push_str(match decl.starts {
+            Starts::And => "and ",
+            Starts::Type => "type ",
+            Starts::Rec => "type rec ",
+        });
         let _ = write!(out, "t{index}");
-        if decl.arity != 0 {
+        if decl.arity == REPEATED {
+            out.push_str("<'p0, 'p0>");
+        } else if decl.arity != 0 {
             out.push('<');
             for param in 0..decl.arity {
                 if param != 0 {
@@ -237,6 +510,8 @@ pub(crate) enum Verdict {
     /// The canonical signature of the unit.
     Accepted(String),
     Rejected,
+    /// The new side only: the group has something no slice builds yet.
+    Declined(Declined),
 }
 
 /// Today's checker on a source text.
@@ -264,20 +539,12 @@ pub(crate) fn old_judge(text: &str) -> Verdict {
 fn replace_refs(ty: &mut T, removed: usize) {
     match ty {
         T::Ref(target, _) if *target == removed => *ty = T::Int,
-        T::Ref(target, args) => {
-            if *target > removed {
-                *target -= 1;
-            }
-            args.iter_mut().for_each(|arg| replace_refs(arg, removed));
-        }
-        T::Array(element) => replace_refs(element, removed),
-        T::Tuple(elements) => elements.iter_mut().for_each(|e| replace_refs(e, removed)),
-        T::Arrow(param, result) => {
-            replace_refs(param, removed);
-            replace_refs(result, removed);
-        }
-        T::Int | T::Str | T::Var(_) => {}
+        T::Ref(target, _) if *target > removed => *target -= 1,
+        _ => {}
     }
+    parts(ty)
+        .into_iter()
+        .for_each(|part| replace_refs(part, removed));
 }
 
 fn types_of(body: &mut Body) -> Vec<&mut T> {
@@ -291,13 +558,19 @@ fn types_of(body: &mut Body) -> Vec<&mut T> {
 
 /// The smaller groups one step away: a declaration dropped (its uses
 /// become `int`), a member dropped, a member's or a manifest's type
-/// replaced by `int`.
+/// replaced by `int` or by a type directly below it.
 fn smaller(group: &Group) -> Vec<Group> {
     let mut out = Vec::new();
     for removed in 0..group.0.len() {
         if group.0.len() > 1 {
             let mut next = group.clone();
-            next.0.remove(removed);
+            let starts = next.0.remove(removed).starts;
+            // The declaration after the first of a group becomes the first.
+            if let Some(after) = next.0.get_mut(removed)
+                && after.starts == Starts::And
+            {
+                after.starts = starts;
+            }
             for decl in &mut next.0 {
                 for ty in types_of(&mut decl.body) {
                     replace_refs(ty, removed);
@@ -330,6 +603,14 @@ fn smaller(group: &Group) -> Vec<Group> {
                 *ty = T::Int;
                 out.push(next);
             }
+            // Or by one of the types directly below it.
+            let below = parts(types_of(&mut probe.0[removed].body).swap_remove(at)).len();
+            for part in 0..below {
+                let mut next = group.clone();
+                let ty = types_of(&mut next.0[removed].body).swap_remove(at);
+                *ty = parts(ty).swap_remove(part).clone();
+                out.push(next);
+            }
         }
     }
     out
@@ -337,7 +618,8 @@ fn smaller(group: &Group) -> Vec<Group> {
 
 /// The smallest group reached from `group` by steps of [`smaller`] on
 /// which `differs` still holds. Ends: every step removes a declaration or
-/// a member or turns a type that is not `int` into `int`.
+/// a member, turns a type that is not `int` into `int`, or replaces a type
+/// by a part of it.
 pub(crate) fn shrink(group: &Group, differs: &dyn Fn(&Group) -> bool) -> Group {
     let mut current = group.clone();
     'outer: loop {
@@ -351,13 +633,92 @@ pub(crate) fn shrink(group: &Group, differs: &dyn Fn(&Group) -> bool) -> Group {
     }
 }
 
+/// The arguments put for the parameters of an abbreviation's body.
+fn substitute(ty: &mut T, args: &[T]) {
+    if let T::Var(index) = ty {
+        *ty = args[*index as usize].clone();
+        return;
+    }
+    parts(ty)
+        .into_iter()
+        .for_each(|part| substitute(part, args));
+}
+
+/// A recursive group without a cycle whose last declaration ties a type of
+/// the group to its own expansion of 1 to 3 steps through one alias
+/// variable: `(t1<int> as 'x0, <the body of t1 at int> as 'x0)`, in either
+/// order, the arguments the declaration's parameters or types. While the
+/// group is translated the variable of `t1`'s stub becomes the expansion;
+/// `update_type` then unifies it with the type itself (compiler/ml/
+/// typedecl.ml:105-119, 1588-1593), and a type is always an instance of
+/// its own expansion: OCaml accepts every one. Today's checker keeps no
+/// stub variable and refuses them, so it does not judge this class
+/// (`r5a3_tests::OLD_DIFFERS_FROM_OCAML`).
+pub(crate) fn generate_expansion(seed: u64) -> Group {
+    let mut at = seed;
+    loop {
+        let mut group = generate_abbreviations(at);
+        at += 1 << 32;
+        without_aliases(&mut group);
+        // One group, so that every declaration is a stub.
+        for decl in &mut group.0 {
+            decl.starts = Starts::And;
+        }
+        group.0[0].starts = Starts::Rec;
+        let mut rng = Rng(at ^ 0x2545F4914F6CDD1D);
+        let named: Vec<usize> = (0..group.0.len())
+            .filter(|&index| matches!(group.0[index].body, Body::Abbreviation(_)))
+            .collect();
+        if cyclic(&group) || named.is_empty() {
+            continue;
+        }
+        let target = named[rng.below(named.len() as u64) as usize];
+        let args = (0..group.0[target].arity)
+            .map(|_| match rng.below(4) {
+                0 => T::Int,
+                1 => T::Array(Box::new(T::Var(0))),
+                other => T::Var(other as u8 - 2),
+            })
+            .collect();
+        let reference = T::Ref(target, args);
+        let mut expansion = reference.clone();
+        for _ in 0..1 + rng.below(3) {
+            let T::Ref(index, args) = &expansion else {
+                break;
+            };
+            let Body::Abbreviation(body) = &group.0[*index].body else {
+                break;
+            };
+            let mut body = body.clone();
+            substitute(&mut body, args);
+            expansion = body;
+        }
+        let mut pair = [reference, expansion].map(|ty| T::As(Box::new(ty), 0));
+        if rng.below(2) == 0 {
+            pair.reverse();
+        }
+        group.0.push(Decl {
+            arity: 2,
+            body: Body::Abbreviation(T::Tuple(pair.to_vec())),
+            starts: Starts::And,
+        });
+        return group;
+    }
+}
+
 /// Whether some abbreviation of the group reaches itself through the
 /// types of abbreviations (any position): the groups today's checker
 /// refuses among the generated ones.
 pub(crate) fn cyclic(group: &Group) -> bool {
     fn reaches(group: &Group, ty: &T, target: usize, seen: &mut Vec<usize>) -> bool {
         match ty {
-            T::Int | T::Str | T::Var(_) => false,
+            T::Int | T::Str | T::Bool | T::Unit | T::Var(_) | T::X(_) | T::Raw(_) => false,
+            T::Option(inner) | T::List(inner) | T::As(inner, _) | T::AsParam(inner, _) => {
+                reaches(group, inner, target, seen)
+            }
+            T::Result(left, right) => {
+                reaches(group, left, target, seen) || reaches(group, right, target, seen)
+            }
             T::Ref(index, args) => {
                 if *index == target {
                     return true;
@@ -387,27 +748,63 @@ pub(crate) fn cyclic(group: &Group) -> bool {
     })
 }
 
-/// A group whose abbreviations name each other by their HEAD, the
-/// cycle `Ctype.cyclic_abbrev` refuses inside `transl_declaration`
-/// (compiler/ml/typedecl.ml:773-778): `t0 = t1`, .., `t<n-1> = t0`, of
-/// 1 to 40 declarations, with one parameter passed along when the seed
-/// is odd. The uniform seeds almost never draw it (their two rejected
-/// groups among the first 60 are cycles through an arrow, which
-/// `check_well_founded` refuses, R5a-6).
+/// A group whose abbreviations name each other by their HEAD: `t0 = t1`,
+/// .., `t<n-1> = t0`, of 1 to 40 declarations, with one parameter passed
+/// along when the seed is odd. `Ctype.cyclic_abbrev` refuses the one of ONE
+/// member inside `transl_declaration` (compiler/ml/typedecl.ml:773-778);
+/// the others are `check_well_founded`'s (933-946, R5a-6): while the group
+/// is translated the expansion of another member is its stub's variable.
+/// The uniform seeds almost never draw either.
 pub(crate) fn generate_head_cycle(seed: u64) -> Group {
     let count = 1 + (seed / 2 % 40) as usize;
     let arity = (seed % 2) as u8;
-    Group(
+    recursive(
         (0..count)
             .map(|index| {
                 let args = (0..arity).map(T::Var).collect();
                 Decl {
                     arity,
                     body: Body::Abbreviation(T::Ref((index + 1) % count, args)),
+                    starts: Starts::And,
                 }
             })
             .collect(),
     )
+}
+
+/// A cycle of one member, which R5a-3 refuses: the last declaration of the
+/// unit is a recursive group of its own whose manifest's head is itself, at
+/// once, below an alias, or behind the abbreviation `t0<'p0> = 'p0` or a
+/// chain of up to 8 of them. The declaration has 0 to 2 parameters.
+pub(crate) fn generate_one_member_cycle(seed: u64) -> Group {
+    let arity = (seed % 3) as u8;
+    let links = (seed / 3 % 9) as usize;
+    let mut decls: Vec<Decl> = (0..links)
+        .map(|index| Decl {
+            arity: 1,
+            body: Body::Abbreviation(match index {
+                0 => T::Var(0),
+                _ => T::Ref(index - 1, vec![T::Var(0)]),
+            }),
+            starts: Starts::Type,
+        })
+        .collect();
+    let own = T::Ref(links, (0..arity).map(T::Var).collect());
+    let own = if seed % 2 == 0 {
+        own
+    } else {
+        T::As(Box::new(own), 0)
+    };
+    let body = match links {
+        0 => own,
+        _ => T::Ref(links - 1, vec![own]),
+    };
+    decls.push(Decl {
+        arity,
+        body: Body::Abbreviation(body),
+        starts: Starts::Rec,
+    });
+    Group(decls)
 }
 
 /// The slice whose bodies are being judged: what of a verdict is
@@ -416,7 +813,8 @@ pub(crate) fn generate_head_cycle(seed: u64) -> Group {
 pub(crate) enum Stage {
     /// R5a-3, R5a-4, R5a-5: kind, arity, parameters, manifest and
     /// members of an accepted group; a rejection is compared only for a
-    /// group of [`generate_head_cycle`].
+    /// class of seeds whose fault these slices find
+    /// ([`Refusals::OfTheSlice`]).
     Shapes,
     /// R5a-6: the same text, and every rejection.
     WellFounded,
@@ -431,7 +829,10 @@ pub(crate) enum Stage {
 /// [`Stage::Properties`] without what R5a-7 computes: the `variance`
 /// line of a declaration is dropped and its `params` line ends after
 /// the privacy word (`immediate=..` and the representation word are
-/// cut).
+/// cut); and without the `shape` line, which `Variant_layout.
+/// resolve_shapes` gives a declaration (step 8 of CHECKER_REWRITE 10.3,
+/// R5a-5): it is read from the manifest's own type, whose members decide
+/// it.
 pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     let items = match canonical.find("== items\n") {
         Some(at) => &canonical[at + "== items\n".len()..],
@@ -443,7 +844,7 @@ pub(crate) fn stage_text(canonical: &str, stage: Stage) -> String {
     let mut out = String::with_capacity(items.len());
     for line in items.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("variance [") {
+        if trimmed.starts_with("variance [") || trimmed.starts_with("shape ") {
             continue;
         }
         match (trimmed.starts_with("params ["), line.find(" immediate=")) {
@@ -462,15 +863,32 @@ pub(crate) enum Agreement {
     Differ,
     /// Today's checker refuses the group for a check the slice under
     /// test does not build: nothing is compared.
-    NotJudged,
+    RefusedLater,
+    /// The new side declined: nothing is compared, and nothing agrees.
+    Declined(Declined),
+}
+
+/// Whose fault a refusal of a class of seeds is, before
+/// [`Stage::WellFounded`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusals {
+    /// Not known: a group today's checker refuses and the new one accepts
+    /// is a later slice's ([`Agreement::RefusedLater`]).
+    OfAnySlice,
+    /// The class is built to be refused by the slices up to R5a-3: both
+    /// must refuse.
+    OfTheSlice,
 }
 
 /// Compare today's verdict with the new checker's for a group at a
-/// stage. `head_cycle` says the group came from [`generate_head_cycle`].
-pub(crate) fn agree(stage: Stage, head_cycle: bool, old: &Verdict, new: &Verdict) -> Agreement {
+/// stage. A refusal of the new side is always compared.
+pub(crate) fn agree(stage: Stage, refusals: Refusals, old: &Verdict, new: &Verdict) -> Agreement {
     match (old, new) {
-        (Verdict::Rejected, _) if stage == Stage::Shapes && !head_cycle => Agreement::NotJudged,
+        (_, Verdict::Declined(reason)) => Agreement::Declined(*reason),
         (Verdict::Rejected, Verdict::Rejected) => Agreement::Same,
+        (Verdict::Rejected, _) if stage == Stage::Shapes && refusals == Refusals::OfAnySlice => {
+            Agreement::RefusedLater
+        }
         (Verdict::Accepted(old), Verdict::Accepted(new))
             if stage_text(old, stage) == stage_text(new, stage) =>
         {
@@ -489,29 +907,287 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
+/// What the seeds of a run without a difference said; the five numbers add
+/// up to the seeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// Both accept with one text.
+    pub accepted: u32,
+    /// Both refuse.
+    pub refused: u32,
+    /// [`Agreement::RefusedLater`].
+    pub refused_later: u32,
+    /// Declined with `Declined::NotBuilt`: a record or a variant.
+    pub not_built: u32,
+    /// Declined for any other reason.
+    pub declined: u32,
+}
+
 /// Run `judge` beside today's checker on the groups `make` gives for
-/// `seeds`, at `stage`; the first difference is shrunk and returned.
+/// `seeds`, at `stage`: what they said, or the first difference, shrunk.
 pub(crate) fn first_difference(
     seeds: std::ops::Range<u64>,
     make: &dyn Fn(u64) -> Group,
-    head_cycle: bool,
+    refusals: Refusals,
     stage: Stage,
     judge: &dyn Fn(&str) -> Verdict,
-) -> Option<Difference> {
-    let differs = |group: &Group| {
+) -> Result<Tally, Box<Difference>> {
+    let judged = |group: &Group| {
         let text = source(group);
-        agree(stage, head_cycle, &old_judge(&text), &judge(&text)) == Agreement::Differ
+        let new = judge(&text);
+        // What the new side declines is compared with nothing: today's
+        // checker is not asked.
+        if let Verdict::Declined(reason) = new {
+            return (Agreement::Declined(reason), false);
+        }
+        let agreement = agree(stage, refusals, &old_judge(&text), &new);
+        (agreement, new == Verdict::Rejected)
     };
+    let mut tally = Tally::default();
     for seed in seeds {
         let group = make(seed);
-        if differs(&group) {
-            let group = shrink(&group, &differs);
-            let text = source(&group);
-            let (old, new) = (old_judge(&text), judge(&text));
-            return Some(Difference { seed, group, old, new });
+        match judged(&group) {
+            (Agreement::Same, false) => tally.accepted += 1,
+            (Agreement::Same, true) => tally.refused += 1,
+            (Agreement::RefusedLater, _) => tally.refused_later += 1,
+            (Agreement::Declined(Declined::NotBuilt), _) => tally.not_built += 1,
+            (Agreement::Declined(_), _) => tally.declined += 1,
+            (Agreement::Differ, _) => {
+                let group = shrink(&group, &|group| judged(group).0 == Agreement::Differ);
+                let text = source(&group);
+                let (old, new) = (old_judge(&text), judge(&text));
+                return Err(Box::new(Difference {
+                    seed,
+                    group,
+                    old,
+                    new,
+                }));
+            }
         }
     }
-    None
+    Ok(tally)
+}
+
+/// The new checker as a judge: one worker, whose predefined types were made
+/// once, judges unit after unit and is reset after each
+/// (`decl::Decls::reset`), as `check_unit` will use it.
+pub(crate) struct NewSide {
+    pub c: Checker,
+    pub scopes: Scopes,
+    pub decls: Decls,
+    pub st: AnnotState,
+}
+
+impl NewSide {
+    /// A worker between two units: the predefined types in scope 0.
+    pub fn new() -> NewSide {
+        let mut side = NewSide {
+            c: Checker::new(Graph::default(), TypeTable::default()),
+            scopes: Scopes::new(),
+            decls: Decls::default(),
+            st: AnnotState::default(),
+        };
+        side.scopes.enter();
+        side.decls
+            .predefine(&mut side.c, &mut side.scopes, &mut side.st);
+        side.scopes.freeze();
+        side
+    }
+
+    /// The groups of a unit of type declarations, in order, in a scope of
+    /// the unit: what it stopped for, or every declaration's lines of the
+    /// canonical signature. The worker is left as the unit left it.
+    pub fn check(&mut self, text: &str) -> Result<String, Stop> {
+        let mut parser = Parser::new("Case.res", text);
+        let structure = module::parse_structure(&mut parser);
+        assert!(!parser.has_errors(), "a program of a test parses: {text}");
+        let arena = parser.into_arena();
+        self.scopes.enter();
+        let mut out = String::new();
+        for item in &structure {
+            let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
+                return Err(Stop::Declined(Declined::Expression));
+            };
+            let (rec, group) = &**types;
+            let recursive = *rec == RecFlag::Recursive;
+            let NewSide {
+                c,
+                scopes,
+                decls,
+                st,
+            } = self;
+            let mut annot = Annot {
+                c,
+                scopes,
+                arena: &arena,
+                st,
+            };
+            decls.check_group(&mut annot, recursive, group)?;
+            for at in 0..self.decls.group_len {
+                let word = match (at, recursive) {
+                    (0, true) => "TrecFirst",
+                    (0, false) => "TrecNot",
+                    _ => "TrecNext",
+                };
+                self.declaration(&mut out, self.decls.group + at, word);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`NewSide::check`] as a verdict, and the worker reset.
+    pub fn judge(&mut self, text: &str) -> Verdict {
+        let verdict = match self.check(text) {
+            Ok(signature) => Verdict::Accepted(signature),
+            Err(Stop::Error) => Verdict::Rejected,
+            Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+        };
+        self.decls
+            .reset(&mut self.c, &mut self.scopes, &mut self.st);
+        verdict
+    }
+
+    /// The lines of one installed declaration in the syntax of today's
+    /// canonical signature (`types/canonical_sig.rs`), for what R5a-3
+    /// fills: its nodes are printed, and what an expansion will instantiate
+    /// ([`super::expand::Manifest`]) is instantiated and must be the same
+    /// type.
+    fn declaration(&mut self, out: &mut String, type_index: u32, word: &str) {
+        let row = self.decls.row_of(type_index);
+        let info = self.c.types.info(type_index);
+        assert_eq!(info.arity, row.arity);
+        let (first, arity) = (row.params as usize, usize::from(row.arity));
+        let params = self.decls.params[first..first + arity].to_vec();
+        let printed = self.print(&params, row.manifest, true);
+        if row.manifest.0 != NONE {
+            let manifest = self.c.types.manifests[info.manifest as usize];
+            let base = self.c.g.nodes.len() as u32;
+            self.c.g.instance(manifest.template);
+            let node = |reference: Ty| {
+                assert_ne!(
+                    reference.0 & (1 << 30),
+                    0,
+                    "a template of a generalized type is closed"
+                );
+                Ty(base + (reference.0 & !(1 << 30)))
+            };
+            let roots = manifest.params as usize;
+            let roots: Vec<Ty> = self.c.types.roots[roots..roots + arity]
+                .iter()
+                .map(|&root| node(root))
+                .collect();
+            assert_eq!(
+                self.print(&roots, node(manifest.body), false),
+                self.print(&params, row.manifest, false)
+            );
+        }
+        let name = self.scopes.names.text(row.name);
+        let _ = writeln!(out, "type {name} {word}");
+        let _ = writeln!(out, "  params [{}] arity={arity} Public", printed.0);
+        if row.manifest.0 != NONE {
+            let _ = writeln!(out, "  manifest {}", printed.1);
+        }
+        assert_eq!(
+            row.kind, ABSTRACT,
+            "the lines of a member are a later slice's"
+        );
+        out.push_str("  abstract\n");
+    }
+
+    /// The parameters and the manifest of a declaration as text, nodes and
+    /// variables numbered in the order first met. `scheme` says they are
+    /// the declaration's own nodes: every one is generic, and a variable's
+    /// name is printed. An instance has neither.
+    fn print(&mut self, params: &[Ty], manifest: Ty, scheme: bool) -> (String, String) {
+        let mut seen = (Vec::new(), Vec::new());
+        let mut roots = String::new();
+        for (at, &param) in params.iter().enumerate() {
+            roots.push_str(if at == 0 { "" } else { ", " });
+            self.write_type(&mut roots, param, scheme, &mut seen);
+        }
+        let mut body = String::new();
+        if manifest.0 != NONE {
+            self.write_type(&mut body, manifest, scheme, &mut seen);
+        }
+        (roots, body)
+    }
+
+    /// `Canonical::write_type` for the nodes an annotation of R5a makes.
+    fn write_type(
+        &mut self,
+        out: &mut String,
+        ty: Ty,
+        scheme: bool,
+        seen: &mut (Vec<Ty>, Vec<Ty>),
+    ) {
+        let ty = self.c.g.repr(ty);
+        let node = self.c.g.nodes[ty.0 as usize];
+        if scheme {
+            assert_eq!(node.level, GENERIC, "a declaration is generalized");
+        }
+        let numbers = if node.tag() == VAR {
+            &mut seen.0
+        } else {
+            &mut seen.1
+        };
+        let known = numbers.iter().position(|&other| other == ty);
+        let number = known.unwrap_or(numbers.len());
+        if known.is_none() {
+            numbers.push(ty);
+        }
+        if node.tag() == VAR {
+            let _ = write!(out, "'{number}");
+            if scheme && node.a != NONE {
+                let _ = write!(out, ":{}", self.scopes.names.text(Name(node.a)));
+            }
+            return;
+        }
+        if known.is_some() {
+            let _ = write!(out, "@{number}");
+            return;
+        }
+        let _ = write!(out, "&{number}(");
+        let (open, close, first) = match node.tag() {
+            CONSTR => {
+                match PREDEFINED.get(node.a as usize) {
+                    Some(declared) => out.push_str(declared.name),
+                    None => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
+                }
+                if node.arity() == 0 {
+                    ("", "", node.b + 1)
+                } else {
+                    ("<", ">", node.b + 1)
+                }
+            }
+            TUPLE => ("tuple(", ")", node.b),
+            ARROW => {
+                out.push('(');
+                for at in 0..node.arity() {
+                    out.push_str(if at == 0 { "" } else { ", " });
+                    let param = self.c.g.params[(node.b + at) as usize];
+                    if param.label != NONE {
+                        out.push(if param.label & 1 != 0 { '?' } else { '~' });
+                        out.push_str(self.scopes.names.text(Name(param.label >> 1)));
+                        out.push(':');
+                    }
+                    self.write_type(out, param.ty, scheme, seen);
+                }
+                out.push_str(") => ");
+                self.write_type(out, Ty(node.a), scheme, seen);
+                out.push(')');
+                return;
+            }
+            other => panic!("a node R5a does not make: tag {other}"),
+        };
+        out.push_str(open);
+        for at in 0..node.arity() {
+            out.push_str(if at == 0 { "" } else { ", " });
+            let child = self.c.g.lists[(first + at) as usize];
+            self.write_type(out, child, scheme, seen);
+        }
+        out.push_str(close);
+        out.push(')');
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +1216,7 @@ mod tests {
                     assert!(cyclic(&group), "{}", source(&group));
                 }
                 Verdict::Accepted(_) => accepted += 1,
+                Verdict::Declined(_) => unreachable!("today's checker declines nothing"),
             }
         }
         assert!(accepted > 0 && rejected > 0);
@@ -561,8 +1238,14 @@ mod tests {
             Verdict::Rejected => Verdict::Accepted(String::new()),
             accepted => accepted,
         };
-        let found = first_difference(0..60, &generate, false, Stage::WellFounded, &wrong)
-            .expect("a judge that accepts every group is reported");
+        let found = first_difference(
+            0..60,
+            &generate,
+            Refusals::OfAnySlice,
+            Stage::WellFounded,
+            &wrong,
+        )
+        .expect_err("a judge that accepts every group is reported");
         let text = source(&found.group);
         assert_eq!(found.old, Verdict::Rejected, "{text}");
         assert_eq!(found.new, Verdict::Accepted(String::new()));
@@ -573,14 +1256,38 @@ mod tests {
         // head cycle. The shrinker cannot shorten a head cycle (every
         // step of `smaller` puts `int` where a link of the cycle was, and
         // the group is then accepted), so the report is the seed's group.
-        assert!(first_difference(0..60, &generate, false, Stage::Shapes, &wrong).is_none());
-        let found = first_difference(9..10, &generate_head_cycle, true, Stage::Shapes, &wrong)
-            .expect("a head cycle that is accepted is reported");
+        assert!(
+            first_difference(
+                0..60,
+                &generate,
+                Refusals::OfAnySlice,
+                Stage::Shapes,
+                &wrong
+            )
+            .is_ok()
+        );
+        let found = first_difference(
+            9..10,
+            &generate_head_cycle,
+            Refusals::OfTheSlice,
+            Stage::Shapes,
+            &wrong,
+        )
+        .expect_err("a head cycle that is accepted is reported");
         assert_eq!(found.old, Verdict::Rejected);
         assert_eq!(found.group, generate_head_cycle(9));
         assert_eq!(found.group.0.len(), 5);
         // A right judge is not reported.
-        assert!(first_difference(0..20, &generate, false, Stage::Properties, &old_judge).is_none());
+        assert!(
+            first_difference(
+                0..20,
+                &generate,
+                Refusals::OfAnySlice,
+                Stage::Properties,
+                &old_judge
+            )
+            .is_ok()
+        );
     }
 
     /// The self-test, a wrong REJECT: a judge that refuses every group is
@@ -590,8 +1297,8 @@ mod tests {
     fn a_wrong_reject_is_reported() {
         let wrong = |_: &str| Verdict::Rejected;
         for stage in [Stage::Shapes, Stage::WellFounded, Stage::Properties] {
-            let found = first_difference(0..60, &generate, false, stage, &wrong)
-                .expect("a judge that refuses every group is reported");
+            let found = first_difference(0..60, &generate, Refusals::OfAnySlice, stage, &wrong)
+                .expect_err("a judge that refuses every group is reported");
             let text = source(&found.group);
             assert!(matches!(found.old, Verdict::Accepted(_)), "{text}");
             assert_eq!(found.new, Verdict::Rejected);
@@ -612,11 +1319,11 @@ mod tests {
                     assert!(signature.contains(from), "{signature}");
                     Verdict::Accepted(signature.replace(from, to))
                 }
-                Verdict::Rejected => Verdict::Rejected,
+                other => other,
             }
         };
         let reported = |stage, judge: &dyn Fn(&str) -> Verdict| {
-            first_difference(0..10, &generate, false, stage, judge).is_some()
+            first_difference(0..10, &generate, Refusals::OfAnySlice, stage, judge).is_err()
         };
         let arity = changed(" arity=", " arity=9");
         let variance = changed("variance [", "variance [Variance(0), ");
