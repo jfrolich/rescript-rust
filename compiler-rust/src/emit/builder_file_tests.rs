@@ -2,14 +2,14 @@
 //! (THREE_TREES 11.4, "T6d: statements, functions, JSX and the program").
 //!
 //! [`Walk`] builds a program of JS IR through the constructors of the builder,
-//! from the leaves up, and takes the decisions the seal will take (T6e): the
-//! form of a function, `else if`, what is left out, flat chains, the
-//! indentation of JSX. `emit::program::emit` gives every file of a unit test
+//! from the leaves up: one call per node, as it is given. The print forms are
+//! the seal's, `emit/builder_seal.rs`, which [`built`] runs. `emit::program::emit` gives every file of a unit test
 //! to [`compare`], written or refused, so each oracle test of `emit/` is a
 //! test of the builder too.
 use super::super::builder::{Builder, J, Kind, List, Mark, S, var};
 use super::super::builder_jsx::Element;
-use super::super::builder_program::{Arrow, Bound, Case, fun};
+use super::super::builder_program::{Bound, Case, fun};
+use super::super::builder_seal::{Unit, is_operator_name};
 use super::super::builder_shape::{Key, Scalar};
 use super::super::naming::Names;
 use super::super::program::{FileOptions, emit};
@@ -17,32 +17,51 @@ use super::super::sourcemap::{Options, Spans};
 use super::super::{Unsupported, walk};
 use super::{Export, File, Import};
 use crate::ident::Ident;
-use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, JsDepsProgram, JsProgram, JsxId, PropName, Stmt, StmtKind, StmtList};
+use crate::lambda::TagInfo;
+use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, JsDepsProgram, JsProgram, JsxId, PropName, Stmt, StmtKind, StmtList, StrId};
 use crate::js_ir::op::{BinOp, Kind as Module, MutableFlag};
-use crate::js_ir::{ModuleFormat, ModulePathResolver, printer};
+use crate::js_ir::{CallArity, CallKind, ModuleFormat, ModulePathResolver};
 use ahash::AHashMap;
 use js_reformat::{ReformatOptions, reformat};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Statement};
-use oxc_span::SPAN;
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, Unsupported>;
 
-/// The names of the variables a walk made, by index.
+/// What a walk made for the seal to read, each by its index.
 #[derive(Default)]
-struct Variables {
+struct Tables<'r> {
     index: AHashMap<Ident, u32>,
     printed: Vec<String>,
-    /// JSX can name the variable ([`Builder::write_element`]).
-    component: Vec<bool>,
+    labels: Vec<&'r str>,
+    full_calls: Vec<bool>,
+    list_cells: Vec<bool>,
+    /// By header.
+    this: Vec<Option<u32>>,
 }
 
-impl Variables {
-    fn add(&mut self, printed: &str, component: bool) -> u32 {
+impl Tables<'_> {
+    fn add(&mut self, printed: &str) -> u32 {
         self.printed.push(printed.into());
-        self.component.push(component);
         self.printed.len() as u32 - 1
+    }
+}
+
+impl Unit for Tables<'_> {
+    fn name(&self, variable: u32) -> &str {
+        &self.printed[variable as usize]
+    }
+    fn label(&self, label: u32) -> &str {
+        self.labels[label as usize]
+    }
+    fn is_full_call(&self, info: u32) -> bool {
+        self.full_calls[info as usize]
+    }
+    fn this(&self, header: u32) -> Option<u32> {
+        self.this[header as usize]
+    }
+    fn is_cons(&self, info: u32) -> bool {
+        self.list_cells[info as usize]
     }
 }
 
@@ -50,53 +69,27 @@ pub(crate) struct Walk<'a, 'r> {
     pub b: Builder<'a>,
     a: &'r JsArena,
     names: &'r Names,
-    variables: Variables,
-    headers: u32,
+    tables: Tables<'r>,
     spans: Option<&'r Spans>,
-    /// Levels of indentation around the node, and whether a call is the
-    /// target of a member read (`Build::jsx_indent`, `suppress_call_indent`).
-    indent: usize,
-    member_target: bool,
 }
 
 impl<'a, 'r> Walk<'a, 'r> {
     fn new(allocator: &'a Allocator, a: &'r JsArena, names: &'r Names, spans: Option<&'r Spans>) -> Self {
-        let b = Builder::new(allocator);
-        Walk { b, a, names, variables: Variables::default(), headers: 0, spans, indent: 0, member_target: false }
+        Walk { b: Builder::new(allocator), a, names, tables: Tables::default(), spans }
     }
 
+    /// A variable that is not printed has no name.
     fn variable(&mut self, id: &Ident) -> u32 {
-        if let Some(index) = self.variables.index.get(id) {
+        if let Some(index) = self.tables.index.get(id) {
             return *index;
         }
-        let spelled = if id.is_js() { id.name().to_string() } else { printer::convert_ident_name(id.name()) };
-        let index = self.variables.add(self.names.get(id), printer::is_jsx_value_name(&spelled));
-        self.variables.index.insert(*id, index);
+        let index = self.tables.add(if self.names.is_named(id) { self.names.get(id) } else { "" });
+        self.tables.index.insert(*id, index);
         index
     }
 
-    fn inner<T>(&mut self, levels: usize, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.indent += levels;
-        let result = f(self);
-        self.indent -= levels;
-        result
-    }
-
-    /// `Build::expr_at`.
-    fn expr(&mut self, e: Expr, level: u8) -> Result<J<'a>> {
-        let levels = match self.a.ek(e) {
-            ExprKind::Cond(..) => usize::from(level > 2),
-            ExprKind::CamlBlock(items, _, tag)
-                if self.a.exprs(items).len() == 2
-                    && matches!(self.a.tag(tag), crate::lambda::TagInfo::Constructor(c) if c.name == "::") =>
-            {
-                0
-            }
-            ExprKind::Array(..) | ExprKind::CamlBlock(..) => 1,
-            ExprKind::Object(props) => usize::from(!self.a.props(props).iter().all(|(key, _)| key.is_spread())),
-            _ => 0,
-        };
-        let mut value = self.inner(levels, |w| w.bare(e, level))?;
+    fn expr(&mut self, e: Expr) -> Result<J<'a>> {
+        let mut value = self.bare(e)?;
         if let Some(spans) = self.spans
             && spans.is_located(self.a.expr_loc(e))
         {
@@ -105,77 +98,41 @@ impl<'a, 'r> Walk<'a, 'r> {
         Ok(value)
     }
 
-    fn argument(&mut self, e: Expr, level: u8) -> Result<J<'a>> {
-        if let ExprKind::Spread(inner) = self.a.ek(e) {
-            let value = self.expr(inner, 3)?;
-            return Ok(self.b.spread(value));
-        }
-        let extra = !self.member_target && printer::call_argument_needs_extra_group_indent(self.a, e, level, self.indent);
-        self.inner(usize::from(extra), |w| w.expr(e, 0))
-    }
-
-    fn arguments(&mut self, list: &[Expr], level: u8) -> Result<Mark> {
+    /// The values of `list` as the operands of the next constructor.
+    fn operands(&mut self, list: impl IntoIterator<Item = Expr>) -> Result<Mark> {
         let mark = self.b.mark();
         for e in list {
-            let value = self.argument(*e, level)?;
+            let value = if let ExprKind::Spread(inner) = self.a.ek(e) {
+                let value = self.expr(inner)?;
+                self.b.spread(value)
+            } else {
+                self.expr(e)?
+            };
             self.b.push(value);
         }
         Ok(mark)
     }
 
-    fn target(&mut self, e: Expr) -> Result<J<'a>> {
-        let before = std::mem::replace(&mut self.member_target, true);
-        let value = self.expr(e, 15);
-        self.member_target = before;
-        value
-    }
-
-    fn leaves(&self, e: Expr, out: &mut Vec<Expr>) {
-        if let ExprKind::Seq(l, r) = self.a.ek(e) {
-            self.leaves(l, out);
-            self.leaves(r, out);
-        } else {
-            out.push(e);
-        }
-    }
-
     fn bin(&mut self, op: BinOp, l: Expr, r: Expr) -> Result<J<'a>> {
         if let Some(target) = walk::nullish_target(self.a, op, l, r)? {
-            let kept = self.expr(target, 3)?;
+            let kept = self.expr(target)?;
             if !matches!(kept.row.kind, Kind::Var | Kind::Qualified) {
                 // Two uses of one node, which the lowering does not make.
                 return Ok(self.b.is_nullish(kept));
             }
             // The spans of the two tests go with them.
             let spans = self.spans.take();
-            let dropped = self.expr(target, 3)?;
+            let dropped = self.expr(target)?;
             self.spans = spans;
             let (null, undefined) = (self.b.null(), self.b.undefined(false));
             let left = self.b.bin(BinOp::EqEqEq, kept, null)?;
             let right = self.b.bin(BinOp::EqEqEq, dropped, undefined)?;
             return self.b.bin(op, left, right);
-        } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor) {
-            // The seal's flat chain.
-            let mut pending = vec![r, l];
-            let mut chain = None;
-            while let Some(e) = pending.pop() {
-                if let Some((l, r)) = walk::chain_children(self.a, op, e)? {
-                    pending.extend([r, l]);
-                    continue;
-                }
-                let right = self.expr(e, 3)?;
-                chain = Some(match chain {
-                    None => right,
-                    Some(left) => self.b.bin(op, left, right)?,
-                });
-            }
-            return Ok(chain.expect("an operand"));
         }
         if op == BinOp::Eq {
             walk::assignment_target(self.a, l)?;
         }
-        let level = if op == BinOp::Eq { 0 } else { 3 };
-        let (l, r) = (self.expr(l, level)?, self.expr(r, level)?);
+        let (l, r) = (self.expr(l)?, self.expr(r)?);
         self.b.bin(op, l, r)
     }
 
@@ -192,19 +149,24 @@ impl<'a, 'r> Walk<'a, 'r> {
                     values.push(self.b.str_append(left, right));
                 }
                 Some((l, r)) => tasks.extend([(e, true), (r, false), (l, false)]),
-                None => values.push(self.expr(e, 3)?),
+                None => values.push(self.expr(e)?),
             }
         }
         Ok(values.pop().unwrap())
     }
 
-    fn bare(&mut self, e: Expr, level: u8) -> Result<J<'a>> {
+    fn bare(&mut self, e: Expr) -> Result<J<'a>> {
         let a = self.a;
         walk::expression_comment(a, e)?;
         Ok(match a.ek(e) {
             ExprKind::Var(id) => {
-                let variable = self.variable(&a.ident(id));
-                self.b.reference(variable, if a.ident(id).is_js() { var::GLOBAL } else { 0 })
+                let (id, variable) = (a.ident(id), self.variable(&a.ident(id)));
+                let known = match id.is_js() {
+                    true if is_operator_name(id.name()) => var::GLOBAL | var::OPERATOR,
+                    true => var::GLOBAL,
+                    false => 0,
+                };
+                self.b.reference(variable, known)
             }
             ExprKind::Qualified(q) => {
                 let (module, member) = a.qual(q);
@@ -219,182 +181,132 @@ impl<'a, 'r> Walk<'a, 'r> {
             ExprKind::Bin(op, l, r) => self.bin(op, l, r)?,
             ExprKind::StringAppend(..) => self.string_append(e)?,
             ExprKind::In(l, r) => {
-                let (l, r) = (self.expr(l, 0)?, self.expr(r, 0)?);
+                let (l, r) = (self.expr(l)?, self.expr(r)?);
                 self.b.in_(l, r)
             }
             ExprKind::IsNullOrUndefined(e) => {
-                let value = self.expr(e, 3)?;
+                let value = self.expr(e)?;
                 self.b.is_nullish(value)
             }
             ExprKind::JsNot(e) => {
-                let value = self.expr(e, 3)?;
+                let value = self.expr(e)?;
                 self.b.not(value)
             }
             ExprKind::JsBnot(e) => {
-                let value = self.expr(e, 3)?;
+                let value = self.expr(e)?;
                 self.b.bnot(value)
             }
             ExprKind::Typeof(e) => {
-                let value = self.expr(e, 3)?;
+                let value = self.expr(e)?;
                 self.b.typeof_(value)
             }
             ExprKind::Cond(test, yes, no) => {
-                let test = self.expr(test, 3)?;
-                let (yes, no) = self.inner(1, |w| Ok((w.expr(yes, 3)?, w.expr(no, 3)?)))?;
+                let (test, yes, no) = (self.expr(test)?, self.expr(yes)?, self.expr(no)?);
                 self.b.cond(test, yes, no)
             }
-            ExprKind::Seq(..) => {
-                let mut leaves = Vec::new();
-                self.leaves(e, &mut leaves);
-                let mut all = Vec::new();
-                for leaf in leaves {
-                    all.push(self.expr(leaf, 0)?);
-                }
-                // The seal's flat list.
-                let last = all.pop().unwrap();
-                let first = all.remove(0);
-                let mut sequence = self.b.seq(first, last);
-                let Expression::SequenceExpression(node) = &mut sequence.expr else { unreachable!() };
-                let last = node.expressions.pop().unwrap();
-                node.expressions.extend(all.into_iter().map(|value| value.expr));
-                node.expressions.push(last);
-                sequence
+            ExprKind::Seq(first, second) => {
+                let (first, second) = (self.expr(first)?, self.expr(second)?);
+                self.b.seq(first, second)
             }
-            ExprKind::Call(callee, args, _) => {
-                let callee = self.expr(callee, 15)?;
-                let mark = self.arguments(a.exprs(args), level)?;
-                self.b.call(callee, mark, 0, walk::pure_call(a, e))
+            ExprKind::Call(callee, args, info) => {
+                let info = a.call_info(info);
+                let full = matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full;
+                self.tables.full_calls.push(full);
+                let info = self.tables.full_calls.len() as u32 - 1;
+                let callee = self.expr(callee)?;
+                let mark = self.operands(a.exprs(args).iter().copied())?;
+                self.b.call(callee, mark, info, walk::pure_call(a, e))
             }
             ExprKind::New(callee, args) => {
-                let callee = self.expr(callee, 16)?;
-                let mark = self.arguments(args.map_or(&[], |args| a.exprs(args)), level)?;
+                let callee = self.expr(callee)?;
+                let mark = self.operands(args.map_or(&[][..], |args| a.exprs(args)).iter().copied())?;
                 self.b.new_(callee, mark)
             }
             ExprKind::StaticIndex(object, name, position) => {
-                let object = self.target(object)?;
+                let object = self.expr(object)?;
                 self.b.dot(object, a.text(name), position.get().map(|p| p as u32), false)
             }
             ExprKind::CamlBlockTag(object, name) => {
-                let object = self.inner(1, |w| w.expr(object, 15))?;
+                let object = self.expr(object)?;
                 self.b.dot(object, a.text(name), None, true)
             }
             ExprKind::Length(value, _) => {
-                let value = self.target(value)?;
+                let value = self.expr(value)?;
                 self.b.length(value)
             }
             ExprKind::ArrayIndex(object, index) => {
-                let object = self.inner(1, |w| w.expr(object, 15))?;
-                let index = self.inner(2, |w| w.expr(index, 0))?;
+                let (object, index) = (self.expr(object)?, self.expr(index)?);
                 self.b.index(object, index)
             }
             ExprKind::Array(items, mutability) => {
-                let mark = self.arguments(a.exprs(items), 0)?;
+                let mark = self.operands(a.exprs(items).iter().copied())?;
                 self.b.array(mark, u8::from(mutability == MutableFlag::Mutable))
             }
             ExprKind::Object(props) => {
                 let props = a.props(props);
-                let mark = self.b.mark();
-                for (_, value) in props {
-                    let value = self.expr(*value, 0)?;
-                    self.b.push(value);
-                }
+                let mark = self.operands(props.iter().map(|(_, value)| *value))?;
                 self.b.object(mark, keys(props), |at| name(a, props, at), 0)?
             }
             ExprKind::Fun(f) => self.function(f)?,
             ExprKind::Await(e) => {
-                let value = self.expr(e, 3)?;
+                let value = self.expr(e)?;
                 self.b.await_(value)
             }
             ExprKind::OptionalBlock(value, identity) => {
-                let value = self.expr(value, if identity { level } else { 0 })?;
+                let value = self.expr(value)?;
                 self.b.optional(value, identity)
             }
             ExprKind::CamlBlock(items, mutability, tag) => {
-                let mark = self.b.mark();
-                for item in a.exprs(items) {
-                    let value = if let ExprKind::Spread(inner) = a.ek(*item) {
-                        let value = self.expr(inner, 0)?;
-                        self.b.spread(value)
-                    } else {
-                        self.expr(*item, 0)?
-                    };
-                    self.b.push(value);
-                }
-                self.b.block_literal(mark, a.tag(tag), 0, u8::from(mutability == MutableFlag::Mutable))?
+                let tag = a.tag(tag);
+                self.tables.list_cells.push(matches!(tag, TagInfo::Constructor(c) if c.name == "::") && a.exprs(items).len() == 2);
+                let info = self.tables.list_cells.len() as u32 - 1;
+                let mark = self.operands(a.exprs(items).iter().copied())?;
+                self.b.block_literal(mark, tag, info, u8::from(mutability == MutableFlag::Mutable))?
             }
             ExprKind::RawJsCode(id) => {
                 if self.spans.is_some() {
                     return Err(Unsupported("source map: verbatim raw JavaScript"));
                 }
                 let info = a.raw(id);
-                let variable = self.variables.add("", false);
+                let variable = self.tables.add("");
                 self.b.raw(&info.code, 0, info.is_stmt, variable)
             }
-            ExprKind::Jsx(id) => self.jsx(id, level)?,
+            ExprKind::Jsx(id) => self.jsx(id)?,
             ExprKind::TemplateLiteral(segment) => {
                 let mark = self.b.mark();
                 self.b.template(std::iter::once(a.template(segment).source()), mark, 0)?
             }
             ExprKind::InterpolatedTemplate(segments, values) => {
-                let mark = self.arguments_plain(a.exprs(values))?;
+                let mark = self.operands(a.exprs(values).iter().copied())?;
                 self.b.template(a.segments(segments).iter().map(|s| s.source()), mark, 0)?
             }
             ExprKind::TaggedTemplate(tag, strings, values) => {
-                let tag = self.expr(tag, 0)?;
-                let mark = self.arguments_plain(a.exprs(values))?;
+                let tag = self.expr(tag)?;
+                let mark = self.operands(a.exprs(values).iter().copied())?;
                 self.b.tagged(tag, a.tagged(strings).iter().map(|s| s.as_str()), mark, 0)?
             }
             ExprKind::JsonLiteral(source) => self.b.json(a.text(source), 0)?,
             ExprKind::FlatCall(callee, args) => {
-                let (callee, args) = (self.expr(callee, 15)?, self.expr(args, 0)?);
+                let (callee, args) = (self.expr(callee)?, self.expr(args)?);
                 self.b.flat_call(callee, args)
             }
             ExprKind::Spread(_) => return Err(Unsupported("standalone spread")),
             ExprKind::RecordRest(fields, source) => {
-                let source = self.expr(source, 0)?;
+                let source = self.expr(source)?;
                 self.b.record_rest(source, a.rest(fields).iter().map(|field| field.label.as_str()), 0)
             }
         })
     }
 
-    fn arguments_plain(&mut self, values: &[Expr]) -> Result<Mark> {
-        let mark = self.b.mark();
-        for value in values {
-            let value = self.expr(*value, 0)?;
-            self.b.push(value);
-        }
-        Ok(mark)
-    }
-
-    fn jsx(&mut self, id: JsxId, level: u8) -> Result<J<'a>> {
+    fn jsx(&mut self, id: JsxId) -> Result<J<'a>> {
         let a = self.a;
-        let (jsx, form) = walk::jsx_form(a, id, self.b.preserve);
-        let runtime = matches!(form, walk::JsxForm::Runtime);
-        let extra = usize::from(runtime && level == 15 && self.indent == 0 && !self.member_target);
+        let jsx = a.jsx(id);
         let props = a.props(jsx.props);
         let children = jsx.children.map(|children| a.exprs(children));
-        let callee = self.expr(jsx.callee, 15)?;
-        let mark = self.b.mark();
-        let tag = if runtime { self.argument(jsx.tag, level)? } else { self.expr(jsx.tag, 0)? };
-        self.b.push(tag);
-        let bare = props.is_empty() && children.is_none();
-        if let Some(spread) = jsx.spread {
-            let spread = if runtime && bare { self.argument(spread, level)? } else { self.inner(1 + extra, |w| w.expr(spread, 3))? };
-            self.b.push(spread);
-        }
-        for (_, value) in props {
-            let value = self.inner(1 + extra, |w| w.expr(*value, 0))?;
-            self.b.push(value);
-        }
-        let array = children.is_some_and(|children| children.len() != 1 || jsx.multi);
-        for child in children.unwrap_or(&[]) {
-            let child = self.inner(1 + usize::from(runtime && array) + extra, |w| w.expr(*child, 0))?;
-            self.b.push(child);
-        }
-        if let Some(key) = jsx.key {
-            let key = if runtime { self.argument(key, level)? } else { self.inner(1, |w| w.expr(key, 0))? };
-            self.b.push(key);
-        }
+        let callee = self.expr(jsx.callee)?;
+        let values = props.iter().map(|(_, value)| *value);
+        let children_list = children.unwrap_or(&[]).iter().copied();
+        let mark = self.operands([jsx.tag].into_iter().chain(jsx.spread).chain(values).chain(children_list).chain(jsx.key))?;
         let element = Element {
             children: children.map(|children| children.len() as u32),
             spread: jsx.spread.is_some(),
@@ -402,127 +314,54 @@ impl<'a, 'r> Walk<'a, 'r> {
             multi: jsx.multi,
             fragment: jsx.fragment,
         };
-        let mut value = self.b.jsx(callee, mark, element, keys(props), |at| name(a, props, at), 0)?;
-        let component = &self.variables.component;
-        let written = self.b.write_element(&mut value.expr, self.indent, |variable| component[variable as usize])?;
-        assert_eq!(written, !runtime, "the element is JSX where today's emitter writes JSX");
-        Ok(value)
+        self.b.jsx(callee, mark, element, keys(props), |at| name(a, props, at), 0)
     }
 
-    /// The literal of `f` over `body`, and the header it has.
-    fn literal(&mut self, f: FunId, body: List) -> Result<(J<'a>, u32)> {
+    fn function(&mut self, f: FunId) -> Result<J<'a>> {
         let info = self.a.fun(f);
-        let parameters: Vec<u32> = self.a.ident_slice(info.params).iter().map(|id| self.variable_or_unused(id)).collect();
+        let parameters: Vec<u32> = self.a.ident_slice(info.params).iter().map(|id| self.variable(id)).collect();
+        let this = (info.is_method && self.names.method_this_used(f)).then(|| parameters[0]);
+        let body = self.block(self.a.stmts(info.body))?;
         let mut form = 0;
         for (is, bit) in [(info.is_method, fun::METHOD), (info.async_, fun::ASYNC), (info.return_unit, fun::RETURN_UNIT)] {
             form |= if is { bit } else { 0 };
         }
         let directive = info.directive.map(|directive| self.a.text(directive));
-        let header = self.headers;
-        self.headers += 1;
-        Ok((self.b.function(header, parameters.into_iter(), form, directive, body)?, header))
+        let header = self.tables.this.len() as u32;
+        self.tables.this.push(this);
+        self.b.function(header, parameters.into_iter(), form, directive, body)
     }
 
-    /// The `this` of a method whose body does not use it has no name.
-    fn variable_or_unused(&mut self, id: &Ident) -> u32 {
-        if self.names.is_named(id) { self.variable(id) } else { self.variables.add("", false) }
-    }
-
-    fn this(&mut self, f: FunId) -> Option<u32> {
-        let info = self.a.fun(f);
-        (info.is_method && self.names.method_this_used(f)).then(|| self.variable(&self.a.ident_slice(info.params)[0]))
-    }
-
-    fn body(&mut self, f: FunId) -> Result<List> {
-        let info = self.a.fun(f);
-        let body = walk::function_body(self.a, self.a.stmts(info.body));
-        self.inner(1, |w| {
-            let mark = w.b.stage_mark();
-            for (index, s) in body.iter().enumerate() {
-                w.statement(*s, false, (index + 1 == body.len()).then_some(info.return_unit))?;
-            }
-            Ok(w.b.list(mark))
-        })
-    }
-
-    /// `Build::function_expr`.
-    fn function(&mut self, f: FunId) -> Result<J<'a>> {
-        if self.spans.is_some() {
-            return Err(Unsupported("source map: transformed function body"));
-        }
-        let form = walk::function_form(self.a, f, false)?;
-        if let walk::FunctionForm::Eta(e) = form {
-            return self.expr(e, 0);
-        }
-        if let walk::FunctionForm::ArrowExpression(e) = form {
-            let value = self.expr(e, 0)?;
-            let (mut literal, _) = self.literal(f, List::EMPTY)?;
-            self.b.write_arrow(&mut literal.expr, Arrow::Value(value))?;
-            return Ok(literal);
-        }
-        let body = if matches!(form, walk::FunctionForm::ArrowEmpty) { List::EMPTY } else { self.body(f)? };
-        let (mut literal, header) = self.literal(f, body)?;
-        let body = self.b.literal_body(header);
-        if matches!(form, walk::FunctionForm::Method) {
-            let this = self.this(f);
-            self.b.write_method(&mut literal.expr, this, body)?;
-        } else {
-            self.b.write_arrow(&mut literal.expr, Arrow::Block(body))?;
-        }
-        Ok(literal)
-    }
-
-    fn block(&mut self, block: &[Stmt], top: bool) -> Result<List> {
+    fn block(&mut self, block: &[Stmt]) -> Result<List> {
         let mark = self.b.stage_mark();
         for s in block {
-            self.statement(*s, top, None)?;
+            let statement = self.statement(*s)?;
+            self.b.stage(statement);
         }
         Ok(self.b.list(mark))
     }
 
-    fn braces(&mut self, list: StmtList, levels: usize) -> Result<List> {
-        self.inner(levels, |w| w.block(w.a.stmts(list), false))
+    fn list(&mut self, list: StmtList) -> Result<List> {
+        self.block(self.a.stmts(list))
     }
 
-    fn effect(&mut self, e: Expr) -> Result<()> {
-        if !walk::omitted_expression(self.a, e) {
-            let value = self.expr(e, 0)?;
-            let statement = self.b.exp(value);
-            if !self.b.is_omitted_raw(&statement) {
-                self.b.stage(statement);
-            }
+    fn statement(&mut self, s: Stmt) -> Result<S<'a>> {
+        if self.a.stmt_comment(s).is_some() {
+            return Err(Unsupported("statement comment"));
         }
-        Ok(())
+        let mut statement = self.bare_statement(s)?;
+        if let Some(spans) = self.spans
+            && spans.is_located(self.a.stmt_loc(s))
+        {
+            self.b.locate_statement(&mut statement, spans.span(self.a.stmt_loc(s))?)?;
+        }
+        Ok(statement)
     }
 
-    fn statement(&mut self, s: Stmt, top: bool, tail: Option<bool>) -> Result<()> {
-        if self.spans.is_some() && matches!(self.a.sk(s), StmtKind::IntSwitch(..) | StmtKind::StringSwitch(..)) {
-            return Err(Unsupported("source map: switch clause markers"));
-        }
-        let mark = self.b.stage_mark();
-        self.bare_statement(s, top, tail)?;
-        let Some(spans) = self.spans else { return Ok(()) };
-        let loc = self.a.stmt_loc(s);
-        if spans.is_located(loc) {
-            let list = self.b.list(mark);
-            if list.len() != 1 {
-                return Err(Unsupported("source map: expanded or omitted statement"));
-            }
-            let mut statement = self.b.take(list, 0);
-            self.b.locate_statement(&mut statement, spans.span(loc)?)?;
-            self.b.stage(statement);
-        }
-        Ok(())
-    }
-
-    fn label(&mut self, label: Option<crate::js_ir::arena::StrId>, statement: &mut S<'a>) {
-        if let Some(label) = label {
-            let text = self.a.text(label);
-            self.b.write_label(&mut statement.stmt, |id| {
-                assert_eq!(id, LABEL);
-                text
-            });
-        }
+    fn label(&mut self, label: Option<StrId>) -> Option<u32> {
+        let label = self.a.text(label?);
+        self.tables.labels.push(label);
+        Some(self.tables.labels.len() as u32 - 1)
     }
 
     fn switch<'t>(
@@ -532,17 +371,17 @@ impl<'a, 'r> Walk<'a, 'r> {
         default: Option<StmtList>,
         string: bool,
     ) -> Result<S<'a>> {
-        let scrutinee = self.expr(scrutinee, 0)?;
+        let scrutinee = self.expr(scrutinee)?;
         let mark = self.b.stage_mark();
         let mut cases = Vec::new();
         for (test, clause) in clauses {
-            let body = self.braces(clause.body, 2)?;
+            let body = self.list(clause.body)?;
             let action = self.b.block(body);
             self.b.stage(action);
             cases.push(Case { test: Some(test), breaks: clause.should_break });
         }
         if let Some(default) = default {
-            let body = self.braces(default, 2)?;
+            let body = self.list(default)?;
             let action = self.b.block(body);
             self.b.stage(action);
             cases.push(Case { test: None, breaks: false });
@@ -551,121 +390,58 @@ impl<'a, 'r> Walk<'a, 'r> {
         self.b.switch(scrutinee, cases.into_iter(), actions, 0, string)
     }
 
-    fn bare_statement(&mut self, s: Stmt, top: bool, tail: Option<bool>) -> Result<()> {
+    fn bare_statement(&mut self, s: Stmt) -> Result<S<'a>> {
         let a = self.a;
-        if a.stmt_comment(s).is_some() {
-            return Err(Unsupported("statement comment"));
-        }
-        let statement = match a.sk(s) {
+        Ok(match a.sk(s) {
             StmtKind::Block(list) => {
-                for s in a.stmts(list) {
-                    self.statement(*s, false, None)?;
-                }
-                return Ok(());
+                let list = self.list(list)?;
+                self.b.block(list)
             }
             StmtKind::Variable(v) => {
                 let decl = a.var(v);
-                match walk::prints_declaration(decl) {
-                    walk::Declaration::Omit => return Ok(()),
-                    walk::Declaration::Effect(e) => return self.effect(e),
-                    walk::Declaration::Binding => {}
-                }
                 let variable = self.variable(&decl.ident);
+                let kind = (decl.ident_info.used_stats as u8) << 2;
                 if let Some((fields, source)) = walk::rest_declaration(a, decl) {
-                    let source = self.expr(source, 0)?;
+                    let source = self.expr(source)?;
                     let fields: Vec<_> = a
                         .rest(fields)
                         .iter()
                         .map(|field| (field.label.as_str(), field.ident.as_ref().map(|id| self.variable(id))))
                         .collect();
-                    let statement = self.b.rest(variable, 0, fields.into_iter(), source);
-                    self.b.stage(statement);
-                    return Ok(());
+                    return Ok(self.b.rest(variable, kind, fields.into_iter(), source));
                 }
-                if let Some(e) = decl.value
-                    && let ExprKind::Fun(f) = a.ek(e)
-                    && top
-                    && let walk::FunctionForm::Declaration = walk::function_form(a, f, top)?
-                {
-                    let body = self.body(f)?;
-                    let (mut literal, header) = self.literal(f, body)?;
-                    if let Some(spans) = self.spans {
-                        self.b.locate(&mut literal, spans.span(a.expr_loc(e))?)?;
-                    }
-                    let mut statement = self.b.declare(variable, 0, Some(literal));
-                    let (this, body) = (self.this(f), self.b.literal_body(header));
-                    self.b.write_declaration(&mut statement.stmt, this, body);
-                    self.b.stage(statement);
-                    return Ok(());
-                }
-                let value = decl.value.filter(|e| !walk::undefined(a, *e)).map(|e| self.expr(e, 0)).transpose()?;
-                self.b.declare(variable, 0, value)
+                let value = decl.value.map(|e| self.expr(e)).transpose()?;
+                self.b.declare(variable, kind, value)
             }
-            StmtKind::Exp(e) => return self.effect(e),
-            StmtKind::Return(e) if tail.is_some() && walk::undefined(a, e) => return Ok(()),
-            StmtKind::Return(e) if tail == Some(true) => {
-                return walk::tail_effect(a, e).map_or(Ok(()), |e| self.effect(e));
+            StmtKind::Exp(e) => {
+                let value = self.expr(e)?;
+                self.b.exp(value)
             }
             StmtKind::Return(e) => {
-                let value = self.expr(e, 0)?;
-                let mut statement = self.b.return_(value);
-                if walk::undefined(a, e)
-                    && let Statement::ReturnStatement(node) = &mut statement.stmt
-                {
-                    node.argument = None;
-                }
-                statement
+                let value = self.expr(e)?;
+                self.b.return_(value)
             }
             StmtKind::If(test, yes, no) => {
-                let test = self.inner(1, |w| w.expr(test, 0))?;
-                let yes = self.braces(yes, 1)?;
-                let no = a.stmts(no);
-                let omit = walk::else_omitted(a, no) || (tail.is_some() && matches!(no, [s] if walk::return_undefined(a, *s)));
-                let nested = if omit { None } else { walk::else_if(a, no) };
-                let otherwise = match nested {
-                    Some(s) => {
-                        let mark = self.b.stage_mark();
-                        self.statement(s, false, None)?;
-                        self.b.list(mark)
-                    }
-                    None if omit => List::EMPTY,
-                    None => self.inner(1, |w| w.block(no, false))?,
-                };
-                let mut statement = self.b.if_(test, yes, otherwise);
-                let Statement::IfStatement(node) = &mut statement.stmt else { unreachable!() };
-                if omit {
-                    node.alternate = None;
-                } else if nested.is_some()
-                    && let Some(Statement::BlockStatement(block)) = &mut node.alternate
-                {
-                    let inner = block.body.pop();
-                    node.alternate = inner;
-                }
-                statement
+                let (test, yes, no) = (self.expr(test)?, self.list(yes)?, self.list(no)?);
+                self.b.if_(test, yes, no)
             }
             StmtKind::Debugger => self.b.debugger(),
             StmtKind::While(label, test, body) => {
-                let test = self.inner(1, |w| w.expr(test, 0))?;
-                let body = self.braces(body, 1)?;
-                let mut statement = self.b.while_(label.map(|_| LABEL), test, body);
-                self.label(label, &mut statement);
-                self.b.stage(statement);
-                // The `;` after a `while` is the seal's.
-                let stmt = Statement::new_empty_statement(SPAN, &self.b.ast);
-                S { stmt, row: Builder::statement(Kind::Exp, 0) }
+                let (label, test, body) = (self.label(label), self.expr(test)?, self.list(body)?);
+                self.b.while_(label, test, body)
             }
             StmtKind::ForRange(id) => {
                 let info = a.for_range(id);
                 let variable = self.variable(&a.ident(info.ident));
-                let init = info.init.map(|e| self.expr(e, 0)).transpose()?;
-                let end = self.expr(info.end, 0)?;
+                let init = info.init.map(|e| self.expr(e)).transpose()?;
+                let end = self.expr(info.end)?;
                 let computed = walk::finish_binding(a, info.end);
                 let finish = if computed { self.names.finish(s) } else { "" };
-                let finish = self.variables.add(finish, false);
-                let body = self.braces(info.body, 1)?;
+                let finish = self.tables.add(finish);
+                let body = self.list(info.body)?;
                 let bound = Bound { end, direction: info.direction, finish };
-                let label = info.label.map(|_| LABEL);
-                let mut statement = match init {
+                let label = self.label(info.label);
+                let statement = match init {
                     Some(init) => self.b.for_range(label, variable, Some(init), bound, body),
                     None => {
                         let target = self.b.reference(variable, var::ASSIGNED);
@@ -673,18 +449,16 @@ impl<'a, 'r> Walk<'a, 'r> {
                     }
                 };
                 assert_eq!(self.b.finish_of(&statement), computed.then_some(finish));
-                self.label(info.label, &mut statement);
                 statement
             }
             StmtKind::ForOf(id) | StmtKind::ForAwaitOf(id) => {
                 let info = a.for_of(id);
                 let variable = self.variable(&a.ident(info.ident));
-                let iterable = self.inner(1, |w| w.expr(info.iterable, 0))?;
-                let body = self.braces(info.body, 1)?;
+                let iterable = self.expr(info.iterable)?;
+                let body = self.list(info.body)?;
                 let awaited = matches!(a.sk(s), StmtKind::ForAwaitOf(_));
-                let mut statement = self.b.for_of(info.label.map(|_| LABEL), variable, iterable, body, awaited);
-                self.label(info.label, &mut statement);
-                statement
+                let label = self.label(info.label);
+                self.b.for_of(label, variable, iterable, body, awaited)
             }
             StmtKind::IntSwitch(e, id) => {
                 let info = a.int_switch(id);
@@ -698,32 +472,29 @@ impl<'a, 'r> Walk<'a, 'r> {
             }
             StmtKind::Try(id) => {
                 let info = a.try_info(id);
-                let body = self.braces(info.body, 1)?;
+                let body = self.list(info.body)?;
                 let handler = match info.catch {
-                    Some((id, list)) => Some((self.variable(&a.ident(id)), self.braces(list, 1)?)),
+                    Some((id, list)) => Some((self.variable(&a.ident(id)), self.list(list)?)),
                     None => None,
                 };
-                let finaliser = info.finally.map(|list| self.braces(list, 1)).transpose()?;
+                let finaliser = info.finally.map(|list| self.list(list)).transpose()?;
                 self.b.try_(body, handler, finaliser)
             }
             StmtKind::Throw(e) => {
-                let value = self.expr(e, 0)?;
+                let value = self.expr(e)?;
                 self.b.throw(value)
             }
-            StmtKind::Break(label) | StmtKind::Continue(label) => {
-                let id = label.map(|_| LABEL);
-                let mut statement = if matches!(a.sk(s), StmtKind::Break(_)) { self.b.break_(id) } else { self.b.continue_(id) };
-                self.label(label, &mut statement);
-                statement
+            StmtKind::Break(label) => {
+                let label = self.label(label);
+                self.b.break_(label)
             }
-        };
-        self.b.stage(statement);
-        Ok(())
+            StmtKind::Continue(label) => {
+                let label = self.label(label);
+                self.b.continue_(label)
+            }
+        })
     }
 }
-
-/// The id every label of a walk is built with.
-const LABEL: u32 = 3;
 
 fn keys(props: &[(PropName, Expr)]) -> impl ExactSizeIterator<Item = Key> {
     props.iter().enumerate().map(|(at, (key, _))| match key {
@@ -775,7 +546,7 @@ pub(in crate::emit) fn built(
         };
         imports.push(Import { variable: walk.variable(&module.id), path, default, attributes });
     }
-    let body = walk.block(&p.block, true)?;
+    let body = walk.block(&p.block)?;
     let exports: Vec<_> = p.exports.iter().map(|id| Export { variable: walk.variable(id), name: id.name() }).collect();
     let file = File {
         directives,
@@ -786,8 +557,9 @@ pub(in crate::emit) fn built(
         side_effect: program.side_effect.as_deref(),
         empty,
     };
-    let Walk { mut b, variables, .. } = walk;
-    b.print(body, &file, variables.printed.iter().map(String::as_str), source_map.zip(spans.as_ref()))
+    let Walk { mut b, tables, .. } = walk;
+    let body = b.seal(body, &tables)?;
+    b.print(body, &file, tables.printed.iter().map(String::as_str), source_map.zip(spans.as_ref()))
 }
 
 /// What [`compare`] did in this thread.
@@ -801,7 +573,7 @@ struct Outcomes {
     /// Refused by today's emitter, and the legacy printer's text is no
     /// JavaScript while the builder's is: the builder's texts.
     mended: BTreeMap<&'static str, Vec<String>>,
-    /// Refused by the builder too, or by [`Walk`] for it.
+    /// Refused by the builder too, or by [`Walk`] for it: compared with nothing.
     neither: BTreeMap<&'static str, usize>,
 }
 
@@ -1088,8 +860,6 @@ const REFUSED: [&str; 10] = [
     "source map: transformed function body",
     "source map: verbatim raw JavaScript",
 ];
-/// Those the builder refuses too: nothing is compared.
-const NEITHER: [&str; 1] = ["JSX sequence container"];
 
 /// Every source of `tests/tests` and of the runtime in three outputs: an ES
 /// module with JSX kept, CommonJS (of the runtime), and an ES module with a
@@ -1174,7 +944,7 @@ fn the_outputs_of_the_corpora_are_those_of_the_other_printers() {
         assert!(emitter > 1_000);
         // Why today's emitter refuses an output: a new reason is looked at.
         assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
-        assert_eq!(neither.into_keys().collect::<Vec<_>>(), NEITHER);
+        assert_eq!(neither, BTreeMap::new(), "every output is compared");
         assert_eq!(mended, BTreeMap::new(), "the legacy printer writes JavaScript for every program of the corpora");
         assert_eq!(coverage.unsupported.values().sum::<usize>(), outputs - emitter);
     };

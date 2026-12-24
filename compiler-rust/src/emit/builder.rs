@@ -55,6 +55,7 @@
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
 use super::builder_program::{Raw, ends_case};
+use super::builder_seal::is_operator_name;
 use super::builder_shape::{self as shape, Omitted, Shape};
 use super::walk::RawContext;
 use super::{Unsupported, literal, walk};
@@ -98,6 +99,23 @@ pub(super) fn of_operand(operand: Row, kept: u16) -> u16 {
 /// hold for both. O(1).
 fn of_both(left: Row, right: Row, kept: u16) -> u16 {
     (left.flags & right.flags & kept) | ((left.flags | right.flags) & INHERITED)
+}
+
+/// Whether a `Bin` is of an operator whose chains print without parentheses,
+/// however they nest. O(1).
+pub(super) fn chains(row: Row) -> bool {
+    row.kind == Kind::Bin && [BinOp::And as u8, BinOp::Or as u8, BinOp::Bor as u8].contains(&row.aux)
+}
+
+/// Whether the node `parent` is not in print form over the operand `operand`:
+/// a chain of one operator (its right operand; a left one is reported too and
+/// costs a visit), also under a `Some` that prints as its value, and a
+/// sequence in a sequence. O(1).
+pub(super) fn nests(parent: Row, operand: Row) -> bool {
+    match parent.kind {
+        Kind::Bin if chains(parent) => operand.kind == Kind::Bin && operand.aux == parent.aux || operand.kind == Kind::Optional && operand.aux == 1,
+        kind => kind == Kind::Seq && operand.kind == Kind::Seq,
+    }
 }
 
 /// E:15 `js_expr_no_side_effects` of `**`, `/` and `%`: the right operand
@@ -243,9 +261,9 @@ pub(crate) struct Builder<'a> {
     /// Operands of the list constructors, pushed by the caller.
     pub(super) operands: Vec<J<'a>>,
     /// Statements staged for the next [`Builder::list`].
-    staged: Vec<S<'a>>,
+    pub(super) staged: Vec<S<'a>>,
     /// The statements of the lists in flight; `None` once taken.
-    pool: Vec<Option<S<'a>>>,
+    pub(super) pool: Vec<Option<S<'a>>>,
     /// Unit operations: one per node built and one per operand of a list.
     pub steps: u64,
     /// The text a constructor normalizes before it is copied into the arena:
@@ -281,7 +299,7 @@ pub(crate) struct Builder<'a> {
     /// the statement, variable of the reference), in the order they were
     /// made: sorted by id, since ids ascend. What [`Builder::alias_at`]
     /// reads.
-    aliases: Vec<(u32, u32)>,
+    pub(super) aliases: Vec<(u32, u32)>,
     /// The ids of the nodes from the statement [`Builder::substitute`]
     /// walks down to the node it has in hand, and the depth of each node
     /// it has still to read (beside its work stack). Empty between calls
@@ -295,13 +313,23 @@ pub(crate) struct Builder<'a> {
     /// written, so that the replay takes it and puts it back in O(1)
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
-    literals: Vec<List>,
+    pub(super) literals: Vec<List>,
     /// The allocation of the work stack of [`Builder::references`] and
     /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
     /// builder keeps the storage as words and each walk takes it as an
     /// empty vector of references ([`recycle`]). Always empty.
-    spare: Vec<usize>,
+    pub(super) spare: Vec<usize>,
+    /// The same for stacks whose entries are a reference with something
+    /// beside it, 16 bytes: the seal's, a copy's and a release's.
+    pub(super) tasks: Vec<[usize; 2]>,
+    /// A reference of the unit prints as `globalThis.name`
+    /// (`var::QUALIFIED`): only then does the seal look for them.
+    pub(super) qualified: bool,
+    /// The statements of blocks and the parts of sequences the seal has still
+    /// to put in the list around them. Empty between calls and kept.
+    pub(super) spliced: Vec<Statement<'a>>,
+    pub(super) parts: Vec<Expression<'a>>,
 }
 
 /// An empty vector of `U` over the allocation of `from`, which is cleared:
@@ -310,7 +338,7 @@ pub(crate) struct Builder<'a> {
 /// alignment (the standard library collects a mapped `Vec` iterator into
 /// the vector it came from); with other types the result is a new, empty
 /// vector. O(1).
-fn recycle<T, U>(mut from: Vec<T>) -> Vec<U> {
+pub(super) fn recycle<T, U>(mut from: Vec<T>) -> Vec<U> {
     from.clear();
     from.into_iter().map(|_| unreachable!("the vector is empty")).collect()
 }
@@ -376,6 +404,10 @@ impl<'a> Builder<'a> {
             depths: Vec::new(),
             literals: Vec::new(),
             spare: Vec::new(),
+            tasks: Vec::new(),
+            qualified: false,
+            spliced: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -398,6 +430,9 @@ impl<'a> Builder<'a> {
         self.omitted.clear();
         self.raws.clear();
         self.bells = 0;
+        self.qualified = false;
+        self.spliced.clear();
+        self.parts.clear();
         self.steps = 0;
     }
 
@@ -508,6 +543,9 @@ impl<'a> Builder<'a> {
         } else {
             flags |= flag::HAS_GLOBAL;
         }
+        if known & var::OPERATOR != 0 {
+            flags |= flag::SEAL;
+        }
         self.attach(expr, Row { flags, kind: Kind::Var, aux: known, payload: variable })
     }
 
@@ -516,9 +554,10 @@ impl<'a> Builder<'a> {
     /// stamp zero): B:164 reads it. O(length of the name): the name is
     /// copied into the arena.
     pub fn named(&mut self, name: &str, js: bool) -> J<'a> {
+        let operator = if is_operator_name(name) { flag::SEAL } else { 0 };
         let name = self.ast.allocator().alloc_str(name);
         let expr = Expression::new_identifier(SPAN, name, &self.ast);
-        let flags = flag::PURE | flag::STRICT | flag::SUBEXPR;
+        let flags = flag::PURE | flag::STRICT | flag::SUBEXPR | operator;
         self.attach(expr, Row { flags, kind: Kind::Named, aux: u8::from(js), payload: 0 })
     }
 
@@ -724,14 +763,11 @@ impl<'a> Builder<'a> {
             return Err(Unsupported("standalone spread"));
         }
         let mut flags = bin_flags(op, left.row, right.row);
+        let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
         // A chain the lowering built right-nested is not in print form.
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Bor)
-            && right.row.kind == Kind::Bin
-            && right.row.aux == op as u8
-        {
+        if nests(row(0), right.row) {
             flags |= flag::SEAL;
         }
-        let row = |flags| Row { flags, kind: Kind::Bin, aux: op as u8, payload: 0 };
         // `0 - x` prints `-x` (`walk::negation_form`).
         if op == BinOp::Minus
             && left.row.kind == Kind::Number
@@ -1690,11 +1726,15 @@ impl<'a> Builder<'a> {
     /// Give the rows of the nodes of `path` the flags a node holds when
     /// an operand holds them, of the row `brought` of an expression put
     /// below them ([`Builder::substitute`]); returns those flags. A node
-    /// of a printed form without a row of its own (id 0) is passed. O(1)
-    /// when the expression has none of the flags; else one store per
+    /// of a printed form without a row of its own (id 0) is passed. `SEAL`
+    /// starts here when the node above the expression is not in print form
+    /// over it, as in the node's constructor ([`nests`]). O(1)
+    /// when there is no flag to give; else one store per
     /// node of the path.
     fn inherit(&mut self, path: &[u32], brought: Row) -> u16 {
-        let flags = brought.flags & INHERITED;
+        let parent = path.iter().rev().find(|id| **id != 0).map(|id| self.rows[*id as usize]);
+        let seal = if parent.is_some_and(|parent| nests(parent, brought)) { flag::SEAL } else { 0 };
+        let flags = brought.flags & INHERITED | seal;
         if flags != 0 {
             for &id in path {
                 if id != 0 {
@@ -1719,7 +1759,7 @@ impl<'a> Builder<'a> {
     /// function: its parts are no operands, and its row's kind tells it.
     /// Panics on a node no constructor of the builder makes: the slice
     /// that adds a constructor adds its arm.
-    fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
+    pub(super) fn each_operand<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         match expr {
             Expression::UnaryExpression(node) => each(&node.argument),
             Expression::BinaryExpression(node) => {
@@ -1901,7 +1941,7 @@ impl<'a> Builder<'a> {
     /// `JsStmt::assign` from a variable (THREE_TREES 11.4, "T6r",
     /// decision 27, lists the sites); [`Builder::bin`] itself takes any
     /// identifier.
-    fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
+    pub(super) fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
         if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
             return None;
         }
@@ -1925,7 +1965,7 @@ impl<'a> Builder<'a> {
     /// gives it once, because its caller builds a set. O(1): two
     /// comparisons for a node that is no `||`, and the node's form (a
     /// `||` that is no such pair is a logical expression).
-    fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
+    pub(super) fn nullish_pair<'s>(expr: &'s Expression<'a>, row: Row) -> Option<&'s Expression<'a>> {
         if row.kind != Kind::Bin || row.aux != BinOp::Or as u8 {
             return None;
         }
@@ -2197,7 +2237,7 @@ impl<'a> Builder<'a> {
     /// range loop ([`Builder::each_of_range`]). Of a labelled loop those of
     /// the loop. O(1). Panics on a statement no constructor of the builder
     /// makes.
-    fn each_own<'s>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
+    pub(super) fn each_own<'s>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s Expression<'a>)) {
         let mut stmt = stmt;
         if let Statement::LabeledStatement(node) = stmt {
             stmt = &node.body;
@@ -2271,6 +2311,7 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Var => {
                     if visit(Below::Global(row.payload)) {
+                        self.qualified = true;
                         self.rows[id].aux |= var::QUALIFIED;
                     }
                 }
@@ -2282,6 +2323,7 @@ impl<'a> Builder<'a> {
                         read += 1;
                         let reference = self.rows[target as usize];
                         if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                            self.qualified = true;
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }
                     }

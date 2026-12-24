@@ -17,9 +17,9 @@ pub mod flag {
     pub const DUPLICABLE: u16 = 1 << 4;
     /// A function literal is at or below this node.
     pub const HAS_FUN: u16 = 1 << 5;
-    /// The seal has work at or below this node: a logical or `|` chain or a
-    /// sequence that is not in print form, or a function literal whose body
-    /// the flatten rules change.
+    /// The seal may have work at or below this node: a logical or `|` chain
+    /// or a sequence that is not in print form, or a call of a global that is
+    /// an operator.
     pub const SEAL: u16 = 1 << 6;
     /// A JSX element printed as JSX is at or below this node: the seal
     /// writes its indentation (THREE_TREES 11.4, "T6: the interface" (e)).
@@ -40,6 +40,9 @@ pub mod var {
     /// `globalThis.name`, because a binding around it prints with the
     /// global's name.
     pub const QUALIFIED: u8 = 1 << 2;
+    /// A JavaScript global a call of which is an operator (`delete`,
+    /// `emit/builder_seal.rs`, `is_operator_name`).
+    pub const OPERATOR: u8 = 1 << 3;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].

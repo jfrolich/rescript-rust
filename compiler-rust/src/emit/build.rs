@@ -1107,7 +1107,7 @@ impl<'a, 'r> Build<'a, 'r> {
             return Err(Unsupported("source map: verbatim raw JavaScript"));
         }
         let info = self.arena.raw(id);
-        let (before, after, remove_semicolon) = walk::raw_wrapping(info, context)?;
+        let (before, after, eats) = walk::raw_wrapping(info, context)?;
         let mut pieces = self.raw_pieces.borrow_mut();
         let mut token =
             oxc_allocator::StringBuilder::from_str_in(self.raw_prefix, self.b.allocator());
@@ -1117,7 +1117,7 @@ impl<'a, 'r> Build<'a, 'r> {
             text: literal::arena_raw(&info.code, self.b.allocator()),
             before,
             after,
-            remove_semicolon,
+            eats,
         });
         Ok(Expression::new_identifier(SPAN, token, &self.b))
     }

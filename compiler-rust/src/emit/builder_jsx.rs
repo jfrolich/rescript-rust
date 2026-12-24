@@ -9,6 +9,7 @@
 //! The props object and the array of children have no row. They hold operands,
 //! and [`each_part`] looks through them.
 use super::Unsupported;
+use super::raw::Eats;
 use super::builder::{Builder, INHERITED, J, Kind, Mark, Row, flag};
 use super::builder_shape::{self as shape, Key, argument_value, element_value, is_row, property_key, property_value, symbol_key};
 use crate::js_ir::printer;
@@ -73,12 +74,12 @@ pub(super) fn each_part_mut<'s, 'a>(value: &'s mut Expression<'a>, each: &mut im
     }
 }
 
-/// The value inside `Some`s that print as their value. O(their number).
-fn through_some<'s, 'a>(b: &Builder<'a>, mut value: &'s Expression<'a>) -> &'s Expression<'a> {
-    while let Expression::ParenthesizedExpression(node) = value
-        && b.row(value).kind == Kind::Optional
-    {
-        value = &node.expression;
+/// The value inside `Some`s that print as their value, to be changed. O(their
+/// number).
+pub(super) fn through_some_mut<'s, 'a>(b: &Builder<'a>, mut value: &'s mut Expression<'a>) -> &'s mut Expression<'a> {
+    while b.row(value).kind == Kind::Optional && matches!(value, Expression::ParenthesizedExpression(_)) {
+        let Expression::ParenthesizedExpression(node) = value else { unreachable!("just matched") };
+        value = &mut node.expression;
     }
     value
 }
@@ -177,15 +178,15 @@ impl<'a> Builder<'a> {
 
     /// Whether JSX can name `tag` (`printer::is_jsx_tag`): an intrinsic
     /// element, a variable or module `named` says is spelled as a component
-    /// is, or dotted members of one. `Err` for members of a value that itself
+    /// is, or dotted members of one. Panics for members of a value that itself
     /// is read by a string. One step per member, and the bytes of a string.
-    fn is_tag(&mut self, tag: &Expression<'a>, named: impl Fn(u32) -> bool) -> Result<bool, Unsupported> {
+    fn is_tag(&mut self, tag: &Expression<'a>, named: impl Fn(u32) -> bool) -> bool {
         let row = self.row(tag);
         let variable = |name: &IdentifierReference<'a>| match name.reference_id.get() {
             Some(id) => named(id.index() as u32),
             None => printer::is_jsx_value_name(&name.name),
         };
-        Ok(match (row.kind, tag) {
+        match (row.kind, tag) {
             (Kind::Str, Expression::StringLiteral(name)) => match name.value.as_bytes() {
                 [first, rest @ ..] => first.is_ascii_lowercase() && rest.iter().all(|c| printer::is_jsx_name_char(*c, true)),
                 [] => false,
@@ -198,14 +199,18 @@ impl<'a> Builder<'a> {
                         self.steps += 1;
                         tag = &node.object;
                     }
+                    // OCaml prints `<M["a-b"].c>` (`js_dump.ml:144`), which is
+                    // no JavaScript. The name of an external must be an
+                    // identifier, and one of a ReScript module is converted to
+                    // one (`js_export_name`).
                     (Row { kind: Kind::Qualified, .. }, Expression::ComputedMemberExpression(_)) => {
-                        return Err(Unsupported("JSX computed tag"));
+                        unreachable!("an imported component whose name is no identifier")
                     }
                     (row, _) => break matches!(row.kind, Kind::Var | Kind::Named | Kind::Qualified),
                 }
             },
             _ => false,
-        })
+        }
     }
 
     /// A tag [`Builder::is_tag`] accepts, as the name of an element, and once
@@ -249,44 +254,22 @@ impl<'a> Builder<'a> {
     /// `print_jsx`), its children on lines of their own under `indent` levels,
     /// when its header and its tag let it: `named` says whether a variable or
     /// module is spelled as a component is. Returns whether it is written;
-    /// else it stays the call it is, as does an expression that is no
-    /// element. The elements among its operands are written before it. The
-    /// callee, and the tag of `<>`, are dropped: JSX has no place for them.
+    /// else it stays the call it is. Its operands are
+    /// written after it, each in braces; the seal takes the braces of a child
+    /// that is an element. The callee, and the tag of `<>`, are dropped: JSX
+    /// has no place for them.
     ///
-    /// `Err` for a sequence as an attribute or a child, whose parentheses
-    /// `oxc_codegen` drops. One step per attribute and child, two or
+    /// One step per attribute and child, two or
     /// three per member of the tag, and the bytes of its name; one string of the indentation for all children.
-    pub fn write_element(&mut self, element: &mut Expression<'a>, indent: usize, named: impl Fn(u32) -> bool) -> Result<bool, Unsupported> {
+    pub fn write_element(&mut self, element: &mut Expression<'a>, indent: usize, named: impl Fn(u32) -> bool) -> bool {
         let row = self.row(element);
         if row.kind != Kind::Jsx || row.aux & jsx::PRESERVE == 0 {
-            return Ok(false);
+            return false;
         }
         let Expression::CallExpression(call) = &*element else { panic!("an element written twice") };
         let fragment = row.aux & jsx::FRAGMENT != 0;
-        if !fragment && !self.is_tag(argument_value(&call.arguments[0]), named)? {
-            return Ok(false);
-        }
-        let mut sequence = false;
-        let mut check = |value: &Expression<'a>| sequence |= self.row(through_some(self, value)).kind == Kind::Seq;
-        for argument in &call.arguments[1..] {
-            let value = argument_value(argument);
-            match value {
-                // The one operand JSX has parentheses for.
-                Expression::ObjectExpression(props) if !is_row(value) => {
-                    let spread = props.properties.first().is_some_and(ObjectPropertyKind::is_spread);
-                    let mut skip = spread;
-                    each_part(value, &mut |value| {
-                        if !std::mem::take(&mut skip) {
-                            check(value);
-                        }
-                    });
-                }
-                _ if std::ptr::eq(argument, &call.arguments[1]) => {}
-                key => check(key),
-            }
-        }
-        if sequence {
-            return Err(Unsupported("JSX sequence container"));
+        if !fragment && !self.is_tag(argument_value(&call.arguments[0]), named) {
+            return false;
         }
         let id = element.node_id();
         let taken = std::mem::replace(element, Expression::new_null_literal(SPAN, &self.ast));
@@ -342,16 +325,27 @@ impl<'a> Builder<'a> {
             Expression::new_jsx_element(SPAN, ArenaBox::new_in(opening, &self.ast), children, closing, &self.ast)
         };
         element.set_node_id(id);
-        Ok(true)
+        true
     }
 
-    /// `{value}` in JSX. O(1).
-    fn container(&self, value: Expression<'a>) -> ArenaBox<'a, JSXExpressionContainer<'a>> {
+    /// `{value}` in JSX (`js_dump.ml:1084`, at level one). A sequence stands
+    /// in parentheses, which `oxc_codegen` leaves out there: they are its first
+    /// and its last part, two pieces of text that eat the comma beside them.
+    /// O(1), and the parts of a sequence moved.
+    fn container(&mut self, mut value: Expression<'a>) -> ArenaBox<'a, JSXExpressionContainer<'a>> {
+        if let Expression::SequenceExpression(node) = through_some_mut(self, &mut value) {
+            let (open, close) = (self.own_piece("(", Eats::CommaAfter), self.own_piece(")", Eats::CommaBefore));
+            let mut parts = ArenaVec::with_capacity_in(node.expressions.len() + 2, &self.ast);
+            parts.push(open);
+            parts.extend(std::mem::replace(&mut node.expressions, ArenaVec::new_in(&self.ast)));
+            parts.push(close);
+            node.expressions = parts;
+        }
         ArenaBox::new_in(JSXExpressionContainer::new(SPAN, JSXExpression::from(value), &self.ast), &self.ast)
     }
 
     /// `name={value}`, also for a string. O(1).
-    fn attribute(&self, name: Ident<'a>, value: Expression<'a>) -> JSXAttributeItem<'a> {
+    fn attribute(&mut self, name: Ident<'a>, value: Expression<'a>) -> JSXAttributeItem<'a> {
         let name = JSXAttributeName::Identifier(ArenaBox::new_in(JSXIdentifier::new(SPAN, name, &self.ast), &self.ast));
         let value = JSXAttributeValue::ExpressionContainer(self.container(value));
         JSXAttributeItem::Attribute(ArenaBox::new_in(JSXAttribute::new(SPAN, name, Some(value), &self.ast), &self.ast))
@@ -370,42 +364,26 @@ impl<'a> Builder<'a> {
         self.text.push('\n');
         self.text.extend(std::iter::repeat_n("  ", indent + 1));
         let line = self.ast.allocator().alloc_str(&self.text);
-        let text = |line: &'a str| JSXChild::Text(ArenaBox::new_in(JSXText::new(SPAN, line, Some(line.into()), &self.ast), &self.ast));
-        let child = |mut value: Expression<'a>| {
-            let mut inner = &value;
-            while let Expression::ParenthesizedExpression(node) = inner {
-                inner = &node.expression;
-            }
-            if matches!(inner, Expression::JSXElement(_) | Expression::JSXFragment(_)) {
-                while let Expression::ParenthesizedExpression(node) = value {
-                    value = node.unbox().expression;
-                }
-            }
-            match value {
-                Expression::JSXElement(node) => JSXChild::Element(node),
-                Expression::JSXFragment(node) => JSXChild::Fragment(node),
-                value => JSXChild::ExpressionContainer(self.container(value)),
-            }
-        };
+        let text = |b: &Self, line: &'a str| JSXChild::Text(ArenaBox::new_in(JSXText::new(SPAN, line, Some(line.into()), &b.ast), &b.ast));
         let mut children;
         match value {
             Expression::ArrayExpression(node) if node.node_id.get() == NodeId::DUMMY => {
                 let elements = node.unbox().elements;
                 children = ArenaVec::with_capacity_in(2 * elements.len() + 1, &self.ast);
                 for element in elements {
-                    children.push(text(line));
-                    children.push(child(element.into_expression()));
+                    children.push(text(self, line));
+                    children.push(JSXChild::ExpressionContainer(self.container(element.into_expression())));
                 }
             }
             value => {
                 children = ArenaVec::with_capacity_in(3, &self.ast);
-                children.push(text(line));
-                children.push(child(value));
+                children.push(text(self, line));
+                children.push(JSXChild::ExpressionContainer(self.container(value)));
             }
         }
         let count = children.len() / 2;
         if attributes || count > 0 {
-            children.push(text(&line[..line.len() - 2]));
+            children.push(text(self, &line[..line.len() - 2]));
         }
         self.steps += count as u64;
         children

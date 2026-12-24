@@ -1,5 +1,6 @@
 //! Shared token-shape decisions. Unsupported decisions reject the entire module.
 use super::Unsupported;
+use super::raw::Eats;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
 use crate::js_ir::op::{BinOp, Number, UsedStats};
 use crate::js_ir::{CallArity, CallKind};
@@ -324,15 +325,15 @@ pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String
 }
 
 impl RawClass {
-    /// What stands before and after the text, and whether the `;` after it
-    /// goes. O(1).
+    /// What stands before and after the text, and what goes with its hole.
+    /// O(1).
     pub(super) fn wrapping(
         self,
         context: RawContext,
-    ) -> Result<(&'static str, &'static str, bool), Unsupported> {
+    ) -> Result<(&'static str, &'static str, Eats), Unsupported> {
         let grouped = match (self, context) {
-            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", false)),
-            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", true)),
+            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", Eats::Nothing)),
+            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", Eats::Semicolon)),
             (RawClass::Statement | RawClass::Comment, _) => {
                 return Err(Unsupported("raw statement in expression position"));
             }
@@ -346,9 +347,9 @@ impl RawClass {
         };
         let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
         Ok(match (grouped, outer) {
-            (false, false) => ("", "", false),
-            (true, true) => ("((", "))", false),
-            _ => ("(", ")", false),
+            (false, false) => ("", "", Eats::Nothing),
+            (true, true) => ("((", "))", Eats::Nothing),
+            _ => ("(", ")", Eats::Nothing),
         })
     }
 }
@@ -356,7 +357,7 @@ impl RawClass {
 pub(super) fn raw_wrapping(
     info: &crate::js_ir::JsRawInfo,
     context: RawContext,
-) -> Result<(&'static str, &'static str, bool), Unsupported> {
+) -> Result<(&'static str, &'static str, Eats), Unsupported> {
     raw_class(&info.code, info.is_stmt).0.wrapping(context)
 }
 

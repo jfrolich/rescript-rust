@@ -1012,23 +1012,31 @@ impl<'a> Builder<'a> {
         labels: impl ExactSizeIterator<Item = &'s str>,
         info: u32,
     ) -> J<'a> {
+        let mut fields = ArenaVec::with_capacity_in(labels.len(), &self.ast);
+        for label in labels {
+            let (key, computed) = property_key(label, &self.ast);
+            let unused = BindingIdentifier::new(SPAN, "", &self.ast);
+            let unused = BindingPattern::BindingIdentifier(ArenaBox::new_in(unused, &self.ast));
+            fields.push(BindingProperty::new(SPAN, key, unused, false, computed, &self.ast));
+        }
+        self.rest_call(value, fields, info)
+    }
+
+    /// [`Builder::record_rest`] of the fields of a pattern, each given a name
+    /// nobody reads. One step per field.
+    pub(super) fn rest_call(&mut self, value: J<'a>, mut fields: ArenaVec<'a, BindingProperty<'a>>, info: u32) -> J<'a> {
         use std::fmt::Write;
         let flags = of_operand(value.row, 0);
-        self.steps += labels.len() as u64;
+        self.steps += fields.len() as u64;
         let Self { ast, text, .. } = self;
         let binding = |name| {
             let binding = BindingIdentifier::new(SPAN, name, ast);
             BindingPattern::BindingIdentifier(ArenaBox::new_in(binding, ast))
         };
-        let mut fields = ArenaVec::with_capacity_in(labels.len(), ast);
-        for (index, label) in labels.enumerate() {
+        for (index, field) in fields.iter_mut().enumerate() {
             text.clear();
             write!(text, "__unused{index}").expect("writing a String cannot fail");
-            let unused = binding(ast.allocator().alloc_str(text));
-            let (key, computed) = property_key(label, ast);
-            fields.push(BindingProperty::new(
-                SPAN, key, unused, false, computed, ast,
-            ));
+            field.value = binding(ast.allocator().alloc_str(text));
         }
         let rest = BindingRestElement::new(SPAN, binding("__rest"), ast);
         let pattern = ObjectPattern::new(SPAN, fields, Some(ArenaBox::new_in(rest, ast)), ast);

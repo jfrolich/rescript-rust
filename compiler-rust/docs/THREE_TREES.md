@@ -8504,9 +8504,7 @@ not proved.
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
 | nullish comparison target equality | `bin` | `r.b === null \|\| s.c === undefined`, and the same member twice | T6g: `equal` says whether it is one test or two |
-| JSX sequence container | `write_element` | two outputs of the corpus: `{(a, b)}` in kept JSX | T6e: `oxc_codegen` drops the parentheses, so it needs another form of the node |
-| non-string function directive | `function` | `@directive("use strict")` | T6e: OCaml writes the text as a statement, which raw JavaScript can hold |
-| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `print` | most outputs with a source map | T6y |
+| source map: located compound expression, statement without start token, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print` | most outputs with a source map | T6y |
 | float literal | `scalar`, `number` | none: a tag is made a number as a constant is, `0x1.8` too, and the parser refuses what is no number | T6f asserts it |
 | standalone spread | constructors that take operands | none: the lowering makes a spread as an element or an argument | T6f asserts it |
 | assignment target; binary bitwise-not | `bin` | none: the lowering assigns to names and members, and `~` has one operand | T6f asserts it |
@@ -8516,12 +8514,13 @@ not proved.
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
 | method without this parameter | `function` | none: `@this` on `()` is an error | T6v |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
-| JSX computed tag | `write_element` | none: an external's name must be an identifier, and an exported name is converted to one | T6e asserts it |
 | source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
 | raw placeholder collision | `raw::fill` | none since decision 6 | T6f, with the prefix of `Build` |
 
 The refusals of `emit/build.rs` and the naming pass go with those files (T6f,
-T6s). The seal does not exist yet: T6e adds its own to this table, or none.
+T6s). T6e removed three: a sequence in a container of JSX and a directive that is
+no string are written, and a JSX tag JSX cannot name is asserted (an external's
+name must be an identifier, and an exported name is converted to one).
 
 **Found for later slices.**
 
@@ -8546,6 +8545,93 @@ T6s). The seal does not exist yet: T6e adds its own to this table, or none.
   `locate_statement` take one and refuse what has no token. `Js::raw` makes a
   variable for the piece (`new_var_id`), which the replay does not name; a
   variable that is printed without a name fails a debug assertion of `print`.
+
+#### T6e: the print forms
+
+`emit/builder_seal.rs`, compiled for tests only until T6f.
+`Builder::seal(list, unit) -> list` is one pass down a finished unit. It runs
+after the naming, which it reads through `Unit`: the printed name of a
+variable, the text of a label, whether a call is full, the `this` of a method,
+whether a block is a list cell. Each answer is O(1).
+
+**The walk.** One vector of tasks (16 bytes: a node and what is known of its
+place); nothing recurses. A node is changed first and its parts are visited
+after it, so no decision needs a parent. A list is arranged first (what
+stands in it), then each statement gets its own form.
+
+An expression is entered when its row has one of these flags, and passed over
+otherwise:
+
+| Flag | Why it is entered | Why the rest is passed over |
+| --- | --- | --- |
+| `HAS_FUN` | a function literal is below; its body is a list by header, so it is visited where the literal is found, once | no body, so no statement, is below |
+| `SEAL` | a chain or a sequence nests, or a call is of a global that is an operator | every chain is left-nested and every sequence flat |
+| `JSX` | an element of a unit that keeps JSX is below | nothing is indented |
+| `HAS_GLOBAL` | only when the naming marked a reference of the unit (`Builder::qualified`) | no reference prints as `globalThis.name` |
+
+`SEAL` and `JSX` say "may": a substitution sets `SEAL` where the constructor
+would have (`nests`, one function for both), and nothing clears a flag.
+
+**Known going down.** `top`: the list is the unit's, or that of a block
+spliced into it. `tail`: the list is a function's body, and the statement its
+last as the body was given. The levels of indentation, and the level of an
+expression, are read for JSX only.
+
+**The decisions.** Lines are of `compiler/core/js_dump.ml`.
+
+| Decision | OCaml | Reads | Writes |
+| --- | --- | --- | --- |
+| A block in a list | 1262 | the statement's kind | its statements in its place, `top` kept |
+| Dead declaration | 1175 | `aux` of the declaration | nothing, or its value as a statement; of a rest pattern the call that takes the fields out |
+| Expression statement not printed: a name, a string, a template without values, JSON, a raw literal without a comment | 1236, 1245, 1251 | the row of the value | nothing |
+| `;` after `while` | 1311 | the statement's kind | an empty statement |
+| `while (true)` for `while (1)` | 1299 | the integer in the row of the test | a boolean |
+| `return;` | 1488 | the row of the value | no argument |
+| `let x` for `let x = undefined` | A.7 | the row of the value | no initialiser |
+| Last `return` of a function | 1586 | `tail`, the row of the value, `RETURN_UNIT` | nothing, or the value as `js_stmt_make.ml:47` makes a statement of it |
+| `else` that only returns `undefined` | 1586 | `tail`, the one statement of the `else` | no `else` |
+| Omitted `else`, `else if` | 1274 | the number of statements, the kind of the one | no `else`; the inner `if` |
+| Function declaration | 1185 | `top`, the row of the value | `write_declaration` |
+| Eta reduction | 378 | the body's one statement, the rows of the callee and the arguments, the parameters, `Unit::is_full_call` | the callee |
+| `function`, arrow, `{}`, expression or block | 468 | `aux` of the literal, the body's one statement | `write_method`, `write_arrow` |
+| `let self = this` | 455 | `Unit::this` | `write_method`, `write_declaration` |
+| Chain of `&&`, `\|\|`, `\|` | `js_op_util.ml:31` | the kind and operator of the right operand | the chain nested left |
+| Flat sequence | 598 | the kinds of the parts | one list |
+| Operator `delete`, `void`, `typeof`, `await` | 631 | the name of the callee | the operator |
+| `globalThis.name` | `js_pass_external_shadow.ml:29` | `var::QUALIFIED` | a member read, also as a target and in the tag of an element |
+| JSX or a call | 192, 1084 | `aux` of the element, its tag | `write_element`; an element among children stands without braces |
+
+**Order.** Where one form decides another:
+
+1. An omitted `else` before `else if`: `else { return undefined }` at the end
+   of a function goes, and `if (a) {} else if (b) {}` keeps its inner `if`.
+2. The last `return undefined` before nothing else: the statement before it is
+   *not* at the end of the function. OCaml prints `[s; return undefined]` by
+   printing `s` as any statement, so an `else` of `s` that only returns stays.
+   Today's emitter (`walk::function_body`) takes `s` for the last. No unit of
+   the corpora has the shape.
+3. The body is read for `{}`, an expression or a block after eta reduction and
+   before its own statements are sealed: `() => { dead; }` is a block with
+   nothing in it, not `{}`.
+4. The parts of a unit value that do nothing go before the sequence is flat:
+   the rule reads the nesting the constructors gave.
+
+**Decisions of this slice.**
+
+1. *The two last refusals are written.* A sequence in a container of JSX has
+   its parentheses from two pieces of text, its first and its last part,
+   whose holes take the comma beside them (`raw::Eats`). `@directive("use
+   strict")` is the text and a `;`: a statement that is a piece. A function
+   whose body only returns `undefined` prints `{}` and *loses* its directive
+   (`js_dump.ml:468`); the legacy printer of this repository keeps it.
+2. *The names of operators are marked where the reference is made*
+   (`var::OPERATOR`, or the text of a `Named`): a leaf with `SEAL`. So a call
+   that is an operator is found without entering every global.
+3. *A reference that prints as `globalThis.name` is a member read to every
+   decision*, since OCaml rewrites it before it prints: it is printed as a
+   statement, and a function that calls it is not reduced.
+4. *An assigned callee is not reduced.* OCaml does not ask; a call of a
+   variable that is assigned has no known arity there, so it is never full.
 
 ### 11.5 Worker prompt for T4b
 
