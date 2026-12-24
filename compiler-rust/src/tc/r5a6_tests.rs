@@ -253,6 +253,24 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type g<'a> = int\ntype rec t<'a, 'b> = (array<'b> as 'a, g<t<array<int>, int>>)",
         Refuses,
     ),
+    (
+        "type g<'a> = int\ntype rec t<'c, 'd> = ('c as 'd, g<u<'c>>) and u<'a> = g<t<'a, 'a>>",
+        Accepts(&[
+            "'0:a | &0(int)",
+            "'0:c, '0:c | &0(tuple('0:c, &1(g<&2(u<'0:c>)>)))",
+            "'0:a | &0(g<&1(t<'0:a, '0:a>)>)",
+        ]),
+    ),
+    (
+        "type g<'a> = int\ntype rec t<'c, 'd> = ('c as 'd, g<u<'c, 'd>>) and u<'a, 'b> = g<t<'a, 'a>>",
+        Refuses,
+    ),
+    // `t<'a, 'b>` is no instance of `t`. OCaml says so ("Constraints are not
+    // satisfied in this type"); here the arguments of `u` differ already.
+    (
+        "type g<'a> = int\ntype rec u<'a, 'b> = g<t<'a, 'b>> and t<'c, 'd> = ('c as 'd, g<u<'c, 'd>>)",
+        Refuses,
+    ),
     // "A type variable is unbound in this type declaration" (1623): the
     // variable is a copy of `'r`, made when `b<'p, int>` was expanded.
     (

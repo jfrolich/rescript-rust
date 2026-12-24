@@ -13407,7 +13407,10 @@ The numbers follow 10.15's. "OCaml" is a compiler built from the current
     and `Decls::same_labels` gives each variable of each a position of the first
     one's parameters: two variables of a declaration never the same, and the
     argument of every use, expanded, the variable with the position of the
-    parameter it stands for.
+    parameter it stands for. That an argument is an instance of its
+    parameter, and that the arguments of two parameters that are one variable
+    are one, is step 18's to refuse (R5a-8): it is not asked here, though such
+    a unit can be refused here already.
     *Why this is the same.* If the positions exist, a use maps a position to
     itself, so every way back gives each parameter to itself. Conversely, let
     every way back do that. A way that comes back through one declaration
@@ -13495,7 +13498,7 @@ here are R5a-8's; there is no other unit on which the two differ.
 
 5,000 more rings with any number of second uses gave the same answers,
 except for 16 on which OCaml did not answer in 10 seconds. The generator
-draws one second use in a ring of more than 4 for that reason. The 49
+draws one second use in a ring of more than 4 for that reason. The 52
 programs of `r5a6_tests::PROGRAMS` have OCaml's verdict and its printed
 declarations.
 

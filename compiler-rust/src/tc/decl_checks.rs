@@ -629,9 +629,10 @@ impl Decls {
         Ok(())
     }
 
-    /// Of a declaration whose parameters have their labels: two that are one
-    /// variable have one label, two variables have two; its
-    /// [`Decls::positions`]. 3 steps a parameter.
+    /// Of a declaration whose parameters have their labels: two variables
+    /// have two; its [`Decls::positions`]. Two parameters that are one
+    /// variable get two labels only from arguments that are no instance of
+    /// them, which is step 18's to refuse (R5a-8). 2 steps a parameter.
     fn own_labels(&mut self, c: &mut Checker, at: u32) -> Result<u32, Stop> {
         let row = self.rows[(self.group + at) as usize];
         let base = self.rows[self.group as usize].params;
@@ -643,11 +644,7 @@ impl Decls {
             if c.g.nodes[param.0 as usize].tag() != VAR {
                 continue;
             }
-            let first = row.params + (*self.mark(c, param) - positions);
             let label = self.checks.labels[(slot - base) as usize];
-            if self.checks.labels[(first - base) as usize] != label {
-                return Err(Stop::Error);
-            }
             let owner = &mut self.checks.owners[label as usize];
             if owner[0] == at && owner[1] != param.0 {
                 return Err(Stop::Error);
