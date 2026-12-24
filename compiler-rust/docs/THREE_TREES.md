@@ -8576,10 +8576,7 @@ compiler from the source shown; `ext` and `later` are externals.
     line, which assigns another variable, and `1 = 2` for the second, which does
     not parse. The compiler in use and the new side write `[x][0] = 2`,
     `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
-    somewhere from `t`. Some of OCaml's programs of this form do run: `y = y`
-    for `[y][0] = y`, and `t_0 = 5` for an item with a variable of its own when
-    `t` is only read item by item. They are written as the others: the text
-    does not depend on what is read later. The rule is in the pass both sides run
+    somewhere from `t`. The rule is in the pass both sides run
     (`Substitute::assignment_target`); T4e has to take it over.
     `tests/build_tests/js_set_of_literal` runs the programs.
 
@@ -8618,6 +8615,19 @@ without a decision of its own; a difference that is in neither list is a defect.
 
    ```rescript
    let f = () => { ignore((Some("use strict"), num())); num() }
+   ```
+
+3. *An assignment to an item of a literal whose program runs in OCaml.* Some
+   programs of 10 above do what was meant: `y = y` for `[y][0] = y`, and
+   `t_0 = 5` for an item with a variable of its own when `t` is only read item
+   by item. Whether OCaml's text is right there depends on what is read later,
+   so a rule that kept it would need the liveness of the variable. The compiler
+   in use and the new side write the literal, or `t[0] = 5`, always. A write to
+   anything but an item or a field of a literal, or of a variable bound to one,
+   has OCaml's text.
+
+   ```rescript
+   let f = y => { Array.setUnsafe([y], 0, y); y }
    ```
 
 #### T6d: statements, functions, JSX and the program
