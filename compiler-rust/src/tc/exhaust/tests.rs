@@ -29,9 +29,17 @@ fn compile(registry: &mut ModuleRegistry, units: &BTreeMap<String, Unit>, option
         }
         if let Some(text) = &unit.implementation {
             shadow::switch(true);
-            let result = compile_source_in_process(text, &format!("{name}.res"), &name, options, registry, false, None);
+            let file = format!("{name}.res");
+            let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_source_in_process(text, &file, &name, options, registry, false, None)
+            }));
             shadow::switch(false);
-            let result = result.ok();
+            let result = compiled.unwrap_or_else(|payload| {
+                // `misc::fatal_error` prints nothing itself.
+                let message = payload.downcast_ref::<crate::misc::FatalError>();
+                panic!("{name} stops: {message:?}")
+            });
+            let result = result.inspect_err(|error| println!("{name} is refused: {error}")).ok();
             out.push((name.clone(), result.as_ref().map(|result| result.warnings.clone())));
             published = published.or(result.and_then(|result| result.pers_struct));
         }

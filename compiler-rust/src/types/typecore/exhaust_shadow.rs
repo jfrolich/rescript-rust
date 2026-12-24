@@ -120,8 +120,7 @@ impl<'t, 'c> Shadow<'t, 'c> {
         if let Some(at) = self.owners.iter().position(|owner| owner.path.same(&path)) {
             return at as u32;
         }
-        let found = lookup_type_decl_for_path(&path, env, &mut self.tctx.persistent_env, ctx);
-        eprintln!("DBG owner {} again {} found {}", path.name(), self.again, found.is_some_and(|d| matches!(d.type_kind, crate::types::TypeKind::TypeVariant(..))));
+        let ty = crate::types::ctype::expand_head(ctx, env, ty);
         let all = pm_variant_constructors(ctx, env, &mut self.tctx.persistent_env, ty);
         let runtime = all.iter().map(|cd| match cd.cstr_kind {
             ConstructorKind::Ordinary(reference) => reference.representation(ctx),
@@ -132,8 +131,23 @@ impl<'t, 'c> Shadow<'t, 'c> {
         self.owners.len() as u32 - 1
     }
 
+    fn owner_of_layout(&self, reference: crate::types::variant_runtime::ConstructorReference) -> Option<u32> {
+        let owner = self.owners.iter().position(|owner| {
+            owner.constructors.iter().any(|cd| {
+                matches!(&cd.cstr_kind, ConstructorKind::Ordinary(other) if other.variant == reference.variant)
+            })
+        });
+        owner.map(|owner| owner as u32)
+    }
+
     fn constructor_member(&mut self, cd: &Arc<ConstructorDescription>, ty: TypeExprRef, env: EnvRef) -> u32 {
         let (owner, position) = match &cd.cstr_kind {
+            // Typed again, its types are undone; its layout is not.
+            ConstructorKind::Ordinary(reference)
+                if self.again && let Some(owner) = self.owner_of_layout(*reference) =>
+            {
+                (owner, reference.position as u32)
+            }
             ConstructorKind::Ordinary(_) => {
                 let env = pm_pattern_env(self.tctx.type_ctx, env);
                 let owner = self.owner(if self.again { cd.cstr_res } else { ty }, &env);
@@ -320,7 +334,7 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 PatternDesc::Tpat_construct(lid(self), cd, out.push_pattern_list(&parts))
             }
             PatKind::Variant => {
-                let name = self.texts[row.a as usize].clone();
+                let name = self.tag_name(row.a).to_owned();
                 PatternDesc::Tpat_variant(name, parts.first().copied(), crate::types::typedtree::RowDescRef(0))
             }
             PatKind::Record => {
@@ -481,6 +495,9 @@ impl Host for Shadow<'_, '_> {
         &self.owners[owner as usize].constructors[position as usize].cstr_name
     }
     fn tag_name(&self, tag: u32) -> &str {
+        if tag == crate::tc::exhaust::matrix::SOME_OTHER_TAG {
+            return crate::types::parmatch::SOME_OTHER_TAG;
+        }
         &self.texts[tag as usize]
     }
     fn binder_name(&self, binder: u32) -> &str {

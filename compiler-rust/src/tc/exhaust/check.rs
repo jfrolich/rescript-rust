@@ -86,6 +86,7 @@ pub trait Host: Types {
     fn label_name(&self, member: u32) -> &str;
     fn constructor_at(&self, owner: u32, position: u32) -> &str;
     fn constructor_name(&self, member: u32) -> &str;
+    /// Also of [`SOME_OTHER_TAG`].
     fn tag_name(&self, tag: u32) -> &str;
     fn binder_name(&self, binder: u32) -> &str;
     /// Whether the row of a tag, a pattern of the pool, says it is absent.
