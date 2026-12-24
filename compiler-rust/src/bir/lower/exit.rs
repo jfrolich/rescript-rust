@@ -408,12 +408,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 value: Some(self.js.var(&mut self.arena, plan.target.expect("value catch result"))),
                 finished: Finished::False,
             },
-            // K2: C: compile_effect_output keeps `undefined` as the value.
-            Cont::Effect(Tail::No) => Out {
-                stmts,
-                value: Some(self.js.undefined(&mut self.arena, false)),
-                finished,
-            },
             _ => Out { stmts, value: None, finished },
         })
     }

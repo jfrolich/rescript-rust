@@ -153,15 +153,30 @@ pub(crate) struct Compiled {
 /// The output of an expression that is used for its effect.
 struct EffectOutput {
     compiled: Compiled,
-    /// The value is known to have an effect. When not set, it has to be read
-    /// to find out.
-    has_effect: bool,
+    value: EffectValue,
+}
+
+/// The `value` of a `Js_output.t` (compiler/core/js_output.ml:33-37) whose
+/// expression is used for its effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectValue {
+    /// `None`; the expression of the output means nothing.
+    None,
+    /// `Some`, not read: whether it has an effect is found out when asked.
+    Unread,
+    /// `Some`, known to have an effect.
+    Effect,
 }
 
 impl EffectOutput {
-    /// An output whose value was not read. O(1).
+    /// An output with a value that was not read. O(1).
     fn new(compiled: Compiled) -> Self {
-        Self { compiled, has_effect: false }
+        Self { compiled, value: EffectValue::Unread }
+    }
+
+    /// An output without a value. O(1).
+    fn statements(compiled: Compiled) -> Self {
+        Self { compiled, value: EffectValue::None }
     }
 }
 
@@ -4244,7 +4259,7 @@ impl LambdaCompiler {
 
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_effect_output(a, body);
-                let binding = EffectOutput::new(self.output_without_value(binding));
+                let binding = EffectOutput::statements(self.output_without_value(binding));
                 return self.append_effect_output(binding, body);
             }
             Node::LetRec { ids, values, body } => {
@@ -4252,12 +4267,12 @@ impl LambdaCompiler {
                 let bindings = letrec_bindings(a, ids, values);
                 let bindings = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_effect_output(a, body);
-                let bindings = EffectOutput::new(self.output_without_value(bindings));
+                let bindings = EffectOutput::statements(self.output_without_value(bindings));
                 return self.append_effect_output(bindings, body);
             }
             Node::Apply { func, args, info } => self.compile_apply_call(a, func, args, info),
             Node::If { cond, then_, else_ } => {
-                self.compile_if_effect_output(a, cond, then_, else_)
+                return self.compile_if_effect_output(a, cond, then_, else_);
             }
             Node::Sequence(first, second) => {
                 let first = self.compile_effect_output(a, first);
@@ -4269,13 +4284,13 @@ impl LambdaCompiler {
                 let body_block = self.compile_effect_block(a, body);
                 let handler_block = self.compile_effect_block(a, handler);
                 let block = vec![self.try_statement(body_block, &exn, handler_block)];
-                self.statements_output(block)
+                return EffectOutput::statements(self.statements_output(block));
             }
             Node::TryFinally { body, finally } => {
                 let block = vec![self.compile_try_finally(a, body, finally, |this, a, lam| {
                     this.compile_effect_block(a, lam)
                 })];
-                self.statements_output(block)
+                return EffectOutput::statements(self.statements_output(block));
             }
             Node::StaticCatch {
                 body,
@@ -4291,7 +4306,7 @@ impl LambdaCompiler {
                     // explicit-jump arm for an effect-value continuation.
                     let output =
                         self.compile_multi_staticcatch_effect_output(a, &handlers, flat_body);
-                    return EffectOutput::new(self.output_without_value(output));
+                    return EffectOutput::statements(self.output_without_value(output));
                 }
                 // OCaml's `Lsequence` compiles its head with
                 // `EffectCall Not_tail`; in `compile_staticcatch`
@@ -4300,36 +4315,32 @@ impl LambdaCompiler {
                 // instead of inlining the handler at every raise site.
                 let output =
                     self.compile_staticcatch_effect_output(a, label, &bindings, body, handler);
-                Compiled {
-                    prelude: output.block,
-                    expr: JE::undefined(false, &mut self.j),
-                    finished: output.finished,
-                }
+                return EffectOutput::statements(self.output_without_value(output));
             }
             Node::Switch {
                 scrut,
                 actions,
                 info,
-            } => Compiled {
-                prelude: self.compile_switch_effect_block(a, scrut, Sw { actions, info }),
-                expr: JE::undefined(false, &mut self.j),
-                finished: OutputFinished::False,
-            },
+            } => {
+                let block = self.compile_switch_effect_block(a, scrut, Sw { actions, info });
+                return self.switch_effect_output(block);
+            }
             Node::StringSwitch {
                 scrut,
                 actions,
                 info,
-            } => Compiled {
-                prelude: self.compile_string_switch_effect_block(a, scrut, StrSw { actions, info }),
-                expr: JE::undefined(false, &mut self.j),
-                finished: OutputFinished::False,
-            },
+            } => {
+                let block = self.compile_string_switch_effect_block(a, scrut, StrSw { actions, info });
+                return self.switch_effect_output(block);
+            }
             // `output_of_expression ~no_effects:no_effects_const`
             // (js_output.ml:42) of a function, a variable, a constant or a
             // member of another module: `dummy`.
-            Node::Function { .. } | Node::Var(_) | Node::Const(_) => self.compile_bare(a, lam),
+            Node::Function { .. } | Node::Var(_) | Node::Const(_) => {
+                return EffectOutput::statements(self.compile_bare(a, lam));
+            }
             Node::Prim { info, args } if self.is_bare_member(a, info, args) => {
-                self.compile_bare(a, lam)
+                return EffectOutput::statements(self.compile_bare(a, lam));
             }
             _ => {
                 // lam_compile_primitive.ml:30-36 `ensure_value_unit`: a store
@@ -4369,58 +4380,66 @@ impl LambdaCompiler {
         }
     }
 
-    /// `Js_output.append_output` (js_output.ml:118-138) of two compiled
-    /// outputs. In the last arm both blocks are opened, so the empty block
-    /// that `S.if_` leaves of a pure conditional is no statement.
+    /// `Js_output.append_output` (js_output.ml:117-138) of two compiled
+    /// outputs, arm by arm. In the last arm both blocks are opened. The empty
+    /// block that `S.if_` leaves of a pure conditional is a statement before
+    /// that: after an effect the effect is one too. After a value without
+    /// effect neither is left, and an effect before that stays a value.
     ///
     /// Cost: moving the statements of `second`, and the nodes of the value of
     /// `first` when it is not known to have an effect: a comma made here is,
     /// so a value is read once, however the sequence is nested.
     fn append_effect_output(&mut self, first: EffectOutput, second: EffectOutput) -> EffectOutput {
-        let EffectOutput { compiled: first, has_effect } = first;
-        if first.finished == OutputFinished::True {
-            return EffectOutput::new(Compiled {
-                prelude: first.prelude,
-                expr: JE::undefined(false, &mut self.j),
-                finished: OutputFinished::True,
-            });
+        if first.compiled.finished == OutputFinished::True {
+            return EffectOutput::statements(first.compiled);
+        }
+        let second_is_empty = second.compiled.prelude.is_empty();
+        if second_is_empty && second.compiled.finished == OutputFinished::Dummy {
+            return first;
+        }
+        let first_is_empty = first.compiled.prelude.is_empty();
+        if first_is_empty && first.value == EffectValue::None {
+            return second;
+        }
+        if first_is_empty && second_is_empty && second.value == EffectValue::None {
+            return first;
         }
 
-        if second.compiled.prelude.is_empty() && second.compiled.finished == OutputFinished::Dummy {
-            return EffectOutput { compiled: first, has_effect };
-        }
-
-        let first_is_pure = !has_effect && js_expr_no_side_effects(&self.j, first.expr);
-        if first.prelude.is_empty() {
-            if first_is_pure {
+        let first_has_effect = match first.value {
+            EffectValue::None => false,
+            EffectValue::Effect => true,
+            EffectValue::Unread => !js_expr_no_side_effects(&self.j, first.compiled.expr),
+        };
+        if first_is_empty && second_is_empty {
+            if !first_has_effect {
                 return second;
             }
-            if second.compiled.prelude.is_empty() {
-                return EffectOutput {
-                    compiled: Compiled {
-                        prelude: vec![],
-                        expr: js_seq(first.expr, second.compiled.expr, &mut self.j),
-                        finished: second.compiled.finished,
-                    },
-                    has_effect: true,
-                };
-            }
+            return EffectOutput {
+                compiled: Compiled {
+                    prelude: vec![],
+                    expr: js_seq(first.compiled.expr, second.compiled.expr, &mut self.j),
+                    finished: second.compiled.finished,
+                },
+                value: EffectValue::Effect,
+            };
         }
 
-        let EffectOutput { compiled: second, has_effect } = second;
-        let mut prelude = JS::unnest_block(first.prelude, &self.j);
-        if !first_is_pure {
-            push_effect_expression(&mut self.j, &mut prelude, first.expr);
+        let mut prelude = JS::unnest_block(first.compiled.prelude, &self.j);
+        if first_has_effect {
+            push_effect_expression(&mut self.j, &mut prelude, first.compiled.expr);
         }
-        prelude.extend(JS::unnest_block(second.prelude, &self.j));
-        EffectOutput {
-            compiled: Compiled {
-                prelude,
-                expr: second.expr,
-                finished: second.finished,
-            },
-            has_effect,
+        prelude.extend(JS::unnest_block(second.compiled.prelude, &self.j));
+        EffectOutput { compiled: Compiled { prelude, ..second.compiled }, value: second.value }
+    }
+
+    /// The output of a switch used for its effect. It is a statement in OCaml
+    /// also when nothing is left of it, the empty block of `S.if_`
+    /// (js_stmt_make.ml:256-260), which `push_s_if_empty` leaves out. O(1).
+    fn switch_effect_output(&mut self, mut block: Block) -> EffectOutput {
+        if block.is_empty() {
+            block.push(JS::block(&[], &mut self.j));
         }
+        EffectOutput::statements(self.statements_output(block))
     }
 
     /// `Js_output.make block`: an output without a value. O(1).
@@ -4461,7 +4480,7 @@ impl LambdaCompiler {
         cond: Lam,
         then_: Lam,
         else_: Lam,
-    ) -> Compiled {
+    ) -> EffectOutput {
         let cond_compiled = self.compile_expr(a, cond);
         let then_compiled = self.compile_expr(a, then_);
         let else_compiled = self.compile_expr(a, else_);
@@ -4480,14 +4499,14 @@ impl LambdaCompiler {
                     let value = JE::cond(cond, then_, else_, &mut self.j);
                     let mut output = self.statements_output(block);
                     output.expr = value;
-                    return output;
+                    return EffectOutput::new(output);
                 }
                 (Some(then_), None) => (cond, Some(then_)),
                 (None, Some(else_)) => (JE::not(cond, &mut self.j), Some(else_)),
             };
             let branch = value.map(|value| JS::exp(value, &mut self.j));
             block.push(JS::if_(cond, branch.as_slice(), &[], &mut self.j));
-            return self.statements_output(block);
+            return EffectOutput::statements(self.statements_output(block));
         }
 
         let mut branch = |is_value: bool, value: Expr, lam: Lam| {
@@ -4511,7 +4530,7 @@ impl LambdaCompiler {
             }
         };
         block.push(statement);
-        self.statements_output(block)
+        EffectOutput::statements(self.statements_output(block))
     }
 
     fn compile_if_assignment_block(

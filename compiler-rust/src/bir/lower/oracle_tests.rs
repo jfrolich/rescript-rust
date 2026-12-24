@@ -109,7 +109,9 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
                 OutputFinished::False => Finished::False,
                 OutputFinished::Dummy => Finished::Dummy,
             };
-            assert_eq!(lowered.finished, expected_finished);
+            // The legacy output says the same with an empty block list.
+            let finished = if lowered.finished == Finished::Empty { Finished::False } else { lowered.finished };
+            assert_eq!(finished, expected_finished);
             let mut block = compiled.prelude;
             block.push(compiler.j.stmt(StmtKind::Exp(compiled.expr)));
             let expected = JsDepsProgram {
@@ -3364,6 +3366,55 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let value = a.seq_raw(first, last);
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "h((f(), g()));");
+
+    // js_output.ml:117-138, arm by arm, on what prints nothing: a pure value,
+    // or an empty block, before an empty block leaves neither a value nor a
+    // statement, so an effect before them stays in the comma. An empty block
+    // alone, or before a variable, is a statement.
+    for (parts, expected) in [
+        ("e (p b)", "h((f(), g()));"),
+        ("e (b b)", "h((f(), g()));"),
+        ("e (b (p b))", "h((f(), g()));"),
+        ("e ((p b) d)", "h((f(), g()));"),
+        ("(e p) (p b)", "h((f(), !x, g()));"),
+        ("e b", "f(); h(g());"),
+        ("e (b d)", "f(); h(g());"),
+        ("e (d b)", "f(); h(g());"),
+        ("(e b) b", "f(); h(g());"),
+        ("(p b) e", "h((f(), g()));"),
+    ] {
+        fn build(a: &mut LamArena, text: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Lam {
+            let mut parts = vec![];
+            while let Some(part) = text.next() {
+                let var = |a: &mut LamArena| a.var(Ident::new("x", 1, IdentFlags::NONE));
+                parts.push(match part {
+                    '(' => build(a, text),
+                    ')' => break,
+                    'e' => {
+                        let callee = a.var(Ident::new("f", i32::from(b'f'), IdentFlags::NONE));
+                        a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE })
+                    }
+                    'p' => {
+                        let value = var(a);
+                        a.prim_raw(Primitive::Pnot, &[value], LamLoc::NONE)
+                    }
+                    'd' => var(a),
+                    'b' => {
+                        let (test, yes, no) = (var(a), var(a), var(a));
+                        a.if_raw(test, yes, no)
+                    }
+                    _ => continue,
+                });
+            }
+            parts.into_iter().reduce(|first, second| a.seq_raw(first, second)).expect("a part")
+        }
+        let mut a = LamArena::new();
+        let unused = build(&mut a, &mut parts.chars().peekable());
+        let last = call(&mut a, "g", &[]);
+        let value = a.seq_raw(unused, last);
+        let root = call(&mut a, "h", &[value]);
+        assert_eq!(effect_text(a, root), expected, "{parts}");
+    }
 
     // A pure branch beside a statement is dropped, whatever it holds: no
     // function stays (lam_compile.ml:1663-1700).
