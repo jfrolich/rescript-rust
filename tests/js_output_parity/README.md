@@ -149,6 +149,12 @@ Current focused coverage:
   through an inlined function, with no reference left; and the import of an
   external module that shadows no global once nothing reads it. A module that only
   the source names is imported, takes its name, and shadows no global either.
+  `Order*.res` have a static use and an `import` in two parts of one construct:
+  the part compiled first decides whether the import is static.
+- `reserved_names.res`: variables whose names JavaScript reserves.
+- `compile_order.res`: every construct with more than one part, each part with a
+  loop that needs a label. The numbers of the labels show the order in which the
+  parts are compiled.
 - `module_boundary_patterns/`: a multi-source fixture covering local module
   artifacts, `.resi` plus `.res` provider compilation, consumer imports, module
   aliases, abstract exported values, and cross-module optimization reads.

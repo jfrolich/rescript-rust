@@ -54,7 +54,7 @@ pub(super) struct Plan<E> {
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// C: compile_switch_*_block_inner. O(c + compared nodes), apart from
-    /// fingerprint indexing. General string switches queue their default first.
+    /// fingerprint indexing. The children come in the order of `switch_bodies`.
     pub(super) fn integer_switch(
         &mut self,
         cx: Cx,
@@ -614,8 +614,32 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C: compile_switch_*_block_inner: scrutinee V, then default/groups in
-    /// reference order (general string defaults precede grouped cases).
+    /// The bodies in the order OCaml compiles them, which numbers loop labels
+    /// and decides which question for a module is the first: the default, then
+    /// the cases, in a small switch from the last (lam_compile.ml:747, 756,
+    /// 793-796). O(number of groups).
+    pub(super) fn switch_bodies(&self, plan: &Plan<B::E>) -> impl Iterator<Item = NodeId> + '_ {
+        let bodies = self.grouped_bodies(&plan.groups);
+        let small = plan.form != Form::General;
+        let last = bodies.len().wrapping_sub(1);
+        plan.default.into_iter().chain(
+            (0..bodies.len()).map(move |at| bodies[if small { last - at } else { at }]),
+        )
+    }
+
+    /// The place of the body that is child `index` of the walk among the cases
+    /// from 1 on, the default after them: `switch_bodies` turned round. O(1).
+    fn switch_place(plan: &Plan<B::E>, index: usize) -> usize {
+        let cases = plan.groups.bodies.len as usize;
+        let at = match (plan.default, index) {
+            (Some(_), 1) => return cases + 1,
+            (Some(_), _) => index - 1,
+            (None, _) => index,
+        };
+        if plan.form == Form::General { at } else { cases + 1 - at }
+    }
+
+    /// C: compile_switch_*_block_inner: scrutinee V, then `switch_bodies`.
     /// O(number of groups); no body is offered to the traversal twice.
     pub(super) fn switch_children(&self, cx: Cx, frame: Switch, into: &mut Vec<(Cx, NodeId)>) {
         let plan = self.switch_plan(frame);
@@ -633,12 +657,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 + u32::from(plan.kind != Kind::Named || plan.form == Form::General),
             ..cx
         };
-        let bodies = self.grouped_bodies(&plan.groups);
-        if plan.kind == Kind::String && plan.form == Form::General {
-            into.extend(plan.default.iter().chain(bodies.iter()).map(|&n| (body_cx, n)));
-        } else {
-            into.extend(bodies.iter().chain(plan.default.iter()).map(|&n| (body_cx, n)));
-        }
+        into.extend(self.switch_bodies(plan).map(|n| (body_cx, n)));
     }
 
     /// C: compile_switch_value_block / return_case_needs_break. O(statements)
@@ -670,10 +689,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.push_effect_value(value);
             }
             let p = self.switch_plan(frame);
-            // O(1): default-first traversal still writes stable pooled case slots.
-            let index = if p.kind == Kind::String && p.form == Form::General && p.default.is_some() {
-                if index == 1 { p.groups.bodies.len as usize + 1 } else { index - 1 }
-            } else { index };
+            let index = Self::switch_place(p, index);
             let is_default = index > p.groups.bodies.len as usize;
             let source = if is_default {
                 p.default.unwrap()
@@ -739,7 +755,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut plan = self.switches[frame.0 as usize]
             .take()
             .expect("live switch frame");
-        // switch_child writes stable case slots even for default-first traversal.
+        // switch_child writes the slot of each case, whatever the order of the walk.
         while self.switches.last().is_some_and(Option::is_none) {
             self.switches.pop();
         }

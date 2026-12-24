@@ -1559,7 +1559,9 @@ impl LambdaCompiler {
     /// around an `Ltrywith` is one JS `try`/`catch`/`finally`. `compile`
     /// compiles the body in the try's continuation; with a finally block the
     /// catch handler gets the body's context, since it is not in tail position
-    /// either. The finally block is compiled in `EffectCall Not_tail`.
+    /// either. The finally block is compiled in `EffectCall Not_tail`, before
+    /// the handler: they are optional arguments of `S.try_`, which OCaml
+    /// evaluates from right to left (lam_compile.ml:1488-1507).
     fn compile_try_finally(
         &mut self,
         a: &mut LamArena,
@@ -4047,6 +4049,13 @@ impl LambdaCompiler {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut block = scrut_compiled.prelude;
         let fail = sw.fail(a);
+        // lam_compile.ml:793-796 compiles the default first.
+        let default_block = fail
+            .map(|fallback| {
+                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+            })
+            .filter(|body| !body.is_empty());
+
         let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
         let mut cases = Vec::with_capacity(grouped_cases.len());
         let mut group_start = 0;
@@ -4087,12 +4096,6 @@ impl LambdaCompiler {
             .into_iter()
             .map(|(key, clause, _)| (direct_switch_int(key), clause))
             .collect();
-
-        let default_block = fail
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -4143,6 +4146,13 @@ impl LambdaCompiler {
             return block;
         }
 
+        // lam_compile.ml:793-796 compiles the default first.
+        let default_block = default
+            .map(|fallback| {
+                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+            })
+            .filter(|body| !body.is_empty());
+
         // Match OCaml's generic string-switch case construction
         // (compiler/core/lam_compile.ml:792-794) and its shared
         // `compile_general_cases` break logic
@@ -4156,12 +4166,6 @@ impl LambdaCompiler {
             SwitchCaseTag::String,
             tail_loop,
         );
-
-        let default_block = default
-            .map(|fallback| {
-                self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-            })
-            .filter(|body| !body.is_empty());
 
         block.push(JS::string_switch(
             scrut_compiled.expr,
@@ -4930,6 +4934,11 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
+        // lam_compile.ml:793-796 compiles the default first.
+        let default_block = fail.map(|fallback| {
+            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+        });
+
         let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
         let mut cases = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
@@ -4940,10 +4949,6 @@ impl LambdaCompiler {
             };
             cases.push((direct_switch_int(tag), clause));
         }
-
-        let default_block = fail.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
-        });
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -4994,7 +4999,7 @@ impl LambdaCompiler {
             return block;
         }
 
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
+        // lam_compile.ml:793-796 compiles the default first.
         let default_block = default.map(|fallback| {
             self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
         });
@@ -5058,6 +5063,11 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
+        // lam_compile.ml:793-796 compiles the default first.
+        let default_block = fail
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
+            .filter(|body| !body.is_empty());
+
         let grouped_cases = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
         let mut cases = Vec::with_capacity(grouped_cases.len());
         let mut group_start = 0;
@@ -5096,10 +5106,6 @@ impl LambdaCompiler {
             .into_iter()
             .map(|(key, clause, _)| (direct_switch_int(key), clause))
             .collect();
-
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
-            .filter(|body| !body.is_empty());
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5145,7 +5151,7 @@ impl LambdaCompiler {
             return block;
         }
 
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
+        // lam_compile.ml:793-796 compiles the default first.
         let default_block = default
             .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
             .filter(|body| !body.is_empty());
@@ -5202,6 +5208,11 @@ impl LambdaCompiler {
         let mut block = scrut_compiled.prelude;
 
         let fail = sw.fail(a);
+        // lam_compile.ml:793-796 compiles the default first.
+        let default_block = fail
+            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
+            .filter(|body| !body.is_empty());
+
         let grouped = self.grouped_switch_cases(a, &sw.consts(a), fail, |_, _| true);
         let mut cases = Vec::with_capacity(grouped.len());
         for (tag, body, is_last) in grouped {
@@ -5212,10 +5223,6 @@ impl LambdaCompiler {
             };
             cases.push((direct_switch_int(tag), clause));
         }
-
-        let default_block = fail
-            .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
-            .filter(|body| !body.is_empty());
 
         block.push(JS::int_switch(
             scrut_compiled.expr,
@@ -5264,7 +5271,7 @@ impl LambdaCompiler {
             return block;
         }
 
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
+        // lam_compile.ml:793-796 compiles the default first.
         let default_block = default
             .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
             .filter(|body| !body.is_empty());
