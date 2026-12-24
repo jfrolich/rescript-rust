@@ -354,7 +354,7 @@ impl<S: Steps> Lowering<'_, S> {
                     ),
                     _ => {
                         let path = self.table.resolved(obligation).path();
-                        conv.translate_value_path_raw_in_env(self.env, &path, SrcLoc::from(loc))
+                        conv.translate_value_path_raw_in_env(self.env, &path)
                     }
                 };
                 (lam, None)

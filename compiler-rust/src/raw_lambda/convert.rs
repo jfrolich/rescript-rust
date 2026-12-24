@@ -1253,7 +1253,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 rb.prim(Primitive::PcreateExtension(name), &[], self.lam_loc(loc))
             }
             crate::types::typedtree::ExtensionConstructorKind::Text_rebind(path, _) => {
-                self.translate_extension_path_raw(env, path, SrcLoc::from(loc))
+                self.translate_extension_path_raw(env, path)
             }
         }
     }
@@ -2580,7 +2580,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             }
             crate::types::ConstructorKind::Extension(ref path) => {
                 let mut args_lam = Vec::with_capacity(args.len() + 1);
-                args_lam.push(self.translate_extension_path_raw(env, path, loc));
+                args_lam.push(self.translate_extension_path_raw(env, path));
                 args_lam.extend(args.iter().map(|arg| self.convert_expr_raw(arg)));
                 rb.prim(
                     Primitive::Pmakeblock(TagInfo::Extension, Mutable::Immutable),
@@ -2876,7 +2876,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         _ => return rb.unit(),
                     };
                     let mut args = Vec::with_capacity(elems.len() + 1);
-                    args.push(self.translate_extension_path_raw(env, &path, loc));
+                    args.push(self.translate_extension_path_raw(env, &path));
                     args.extend(elems);
                     rb.prim(
                         Primitive::Pmakeblock(
@@ -3437,7 +3437,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
-    fn translate_value_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
+    fn translate_value_path_raw(&mut self, path: &crate::types::Path) -> RawLambda {
         let normalized = self.normalize_value_path_in_env(self.env, path);
         self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
@@ -3446,7 +3446,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         let normalized = self.normalize_value_path_in_env(env, path);
         self.translate_normal_path_raw_in_env(env, &normalized)
@@ -3462,11 +3461,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: EnvRef,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         match self.type_ctx.get_typed_env(env) {
-            Some(env) => self.translate_value_path_raw_in_env(env.as_ref(), path, loc),
-            None => self.translate_value_path_raw(path, loc),
+            Some(env) => self.translate_value_path_raw_in_env(env.as_ref(), path),
+            None => self.translate_value_path_raw(path),
         }
     }
 
@@ -4949,13 +4947,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
                 ValueKind::ValReg => {
                     if let Some(env) = self.env_for_expr(expr) {
-                        self.translate_value_path_raw_in_env(
-                            env.as_ref(),
-                            path,
-                            SrcLoc::from(expr.exp_loc),
-                        )
+                        self.translate_value_path_raw_in_env(env.as_ref(), path)
                     } else {
-                        self.translate_value_path_raw(path, SrcLoc::from(expr.exp_loc))
+                        self.translate_value_path_raw(path)
                     }
                 }
             },
@@ -7199,7 +7193,6 @@ mod tests {
         let lowered = converter.translate_value_path_raw_in_env(
             &env,
             &crate::types::Path::pdot(crate::types::Path::pident(local_l), "length"),
-            SrcLoc::from(Location::none()),
         );
 
         let Lambda::Lprim(info) = rb.get().export(lowered) else {
@@ -7277,7 +7270,6 @@ mod tests {
                     crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
                     "length",
                 ),
-                SrcLoc::from(Location::none()),
             );
 
             let Lambda::Lprim(info) = rb.get().export(lowered) else {
@@ -7390,7 +7382,7 @@ mod tests {
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered =
-            converter.translate_value_path_raw_in_env(&env, &path, SrcLoc::from(Location::none()));
+            converter.translate_value_path_raw_in_env(&env, &path);
 
         let Lambda::Lprim(make_info) = rb.get().export(lowered) else {
             panic!("expected value path to lower to make field access");
@@ -7497,7 +7489,6 @@ mod tests {
                 "f1",
                 0,
             ),
-            SrcLoc::from(Location::none()),
         );
 
         let Lambda::Lprim(info) = rb.get().export(lowered) else {
