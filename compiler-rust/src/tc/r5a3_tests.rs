@@ -87,6 +87,7 @@ fn generated_groups_agree_with_todays_checker() {
             refused: 358,
             refused_later: 0,
             not_built: 0,
+            tied: 0,
             declined: 0,
             mutual: 129,
             mutual_accepted: 87,
@@ -169,7 +170,7 @@ fn expansions_that_come_back_end() {
     for seed in 0..5000 {
         match side.judge(&source(&generate_wild(seed))) {
             Verdict::Accepted(_) => accepted += 1,
-            Verdict::Rejected => {}
+            Verdict::Rejected | Verdict::Declined(Declined::TiedRecursion) => {}
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }

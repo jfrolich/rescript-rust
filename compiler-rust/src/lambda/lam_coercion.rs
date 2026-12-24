@@ -275,9 +275,13 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
 
     let a: &JsArena = j;
     let equivalent_later = |stmt: &Stmt| match declaration(a, *stmt) {
-        Some((ident, Some(initializer), _)) => {
+        // One without a value is `undefined` (`S::variable`).
+        Some((ident, initializer, _)) => {
             later_exports.iter().any(|later| later.same(&ident))
-                && ocaml_eq_expression(a, initializer, value)
+                && match initializer {
+                    Some(initializer) => ocaml_eq_expression(a, initializer, value),
+                    None => matches!(a.ek(value), ExprKind::Undefined { .. }),
+                }
         }
         _ => false,
     };

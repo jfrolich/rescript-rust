@@ -589,14 +589,21 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
+        annot.st.tied.clear();
         self.enter(annot, recursive, group)?;
         for (at, declaration) in group.iter().enumerate() {
-            self.translate(annot, recursive, at as u32, declaration)?;
+            let done = self.translate(annot, recursive, at as u32, declaration);
+            if recursive && done == Err(Stop::Error) {
+                // The clash can be of the arguments tied to each other.
+                self.tied_recursion(annot.c, annot.st)?;
+            }
+            done?;
         }
         // Step 7: `current_slot := None` (1575).
         annot.scopes.declared();
         self.duplicates(annot.scopes, group);
         if recursive {
+            self.tied_recursion(annot.c, annot.st)?;
             self.close_stubs(annot.c)?;
         } else {
             // Step 9: `newenv` (1582-1586).
