@@ -3159,7 +3159,8 @@ mod tests {
         assert_eq!(did(sealed), (3, [1, 0, 0, 0, 0, 0, 0], 0, 0));
         // `[f(), g()], h();`: a part that a rule makes several statements
         // of is ONE statement of the list, a block that keeps its braces
-        // (the pass splices one level): the group frame.
+        // (the pass splices one level): the group frame. Its statements are
+        // printed as those around it (js_dump.ml:1262).
         let (text, sealed) = seal_of(|u| {
             let (f, g, h) = (u.local("f"), u.local("g"), u.local("h"));
             let (a, b, c) = (u.call(f), u.call(g), u.call(h));
@@ -3167,7 +3168,7 @@ mod tests {
             let chain = u.seq(literal, c);
             vec![u.effect(chain)]
         });
-        assert_eq!(text, "f();\ng();\n\nh();\n\n");
+        assert_eq!(text, "f();\n\ng();\n\nh();\n\n");
         assert_eq!(did(sealed), (5, [1, 1, 0, 0, 0, 0, 0], 0, 1));
     }
 
