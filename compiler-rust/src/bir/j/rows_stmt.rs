@@ -91,7 +91,7 @@
 //! consumes; `list` one and one per statement; `take_at` one; `effect`
 //! one and one per statement given; `if_head` one (the
 //! runs count what they release and take). A reader counts nothing.
-use super::rows::{E, Rows, kind_of};
+use super::rows::{E, Rows, declared_literal, is_assignment_target, kind_of};
 use super::{norm, plain};
 use crate::bir::lower::js::{Js, Pools};
 use crate::bir::lower::js_stmt::{Below, IfHead, JsStmt, Range, Runs};
@@ -195,6 +195,10 @@ impl JsStmt for Rows {
             }
         })
     }
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: E) -> S {
+        self.steps += 1;
+        S(super::declare(a, kind, var, value.0))
+    }
     #[inline]
     fn return_(&mut self, a: &mut Pools, value: E) -> S {
         self.steps += 1;
@@ -265,7 +269,8 @@ impl JsStmt for Rows {
             "an action of a switch that is no block"
         );
         self.steps += 1 + self.len(a, actions) as u64;
-        S(a.switch_from_list(scrutinee.0, actions, header, u16::from(string)))
+        let switch = a.switch_from_list(scrutinee.0, actions, header, u16::from(string));
+        S(super::norm::js4_normalize(a, switch))
     }
     fn try_(&mut self, a: &mut Pools, body: ListId, handler: Option<(VarId, ListId)>, finaliser: Option<ListId>) -> S {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");
@@ -578,6 +583,39 @@ impl JsStmt for Rows {
         Self::write_block(a, block, body);
         self.steps += 1 + u64::from(a.adopt_block_list(block));
     }
+    fn declared_block<R>(&self, a: &Pools, var: VarId, read: impl for<'r> FnOnce(&Self, &'r Pools, NodeId) -> R) -> Option<R> {
+        let literal = declared_literal(a, a.vars.binder(var)?)?;
+        Some(read(self, a, literal))
+    }
+    fn name_elements(&mut self, a: &mut Pools, s: &mut S, mut named: impl FnMut(u32) -> Option<VarId>, out: &mut Vec<(VarId, E)>) {
+        let literal = declared_literal(a, s.0).expect("not the declaration of a block literal");
+        let count = a.view(literal).child_count();
+        let start = self.operands.len();
+        for index in 0..count {
+            let element = a.view(literal).child_at(index);
+            a.detach(element);
+            let operand = match named(index as u32) {
+                Some(var) => {
+                    out.push((var, E(element)));
+                    self.leaf(a, View::Var { var }, 0).0
+                }
+                None => {
+                    self.steps += 1;
+                    element
+                }
+            };
+            self.operands.push(operand);
+        }
+        let View::JBlockLit { info, .. } = a.view(literal) else { unreachable!("a block literal") };
+        let written = plain::node(a, View::JBlockLit { values: &self.operands[start..], info }, 0);
+        self.operands.truncate(start);
+        plain::copy_cold(a, literal, written);
+        a.replace_local(literal, written);
+    }
+    fn set_status(&mut self, a: &mut Pools, s: &mut S, status: crate::js_ir::op::UsedStats) {
+        assert!(matches!(a.node(s.0).op(), crate::bir::Op::SDecl | crate::bir::Op::SRest), "not a declaration");
+        a.set_declaration_status(s.0, status as u16);
+    }
     fn take_initialiser(&mut self, a: &mut Pools, s: &mut S) -> Option<E> {
         let View::SDecl { var, value } = a.view(s.0) else { panic!("not a declaration") };
         self.steps += 1;
@@ -661,11 +699,7 @@ impl JsStmt for Rows {
                     if a.node(node).aux() == 0 && let View::Var { var } = a.view(object) =>
                 {
                     let Some(field) = read(a, var, property) else { continue };
-                    if let Some(parent) = a.parents[node.index()]
-                        && let View::JBin { left, .. } = a.view(parent)
-                        && left == node
-                        && a.node(parent).aux() == crate::js_ir::BinOp::Eq as u16
-                    {
+                    if is_assignment_target(a, node) {
                         a.vars.flags[field.index()].0 |= crate::bir::VarFlags::ASSIGNED;
                     }
                     // The site stays in the function it was built in.

@@ -358,8 +358,7 @@ pub(super) enum JsxForm {
 }
 
 /// Legacy JSX meets tag, key, spread, props, children (never the runtime
-/// callee). Sequence containers remain unsupported: codegen drops their
-/// required parentheses, including explicit ParenthesizedExpression nodes.
+/// callee).
 pub(super) fn jsx_form(a: &JsArena, id: crate::js_ir::arena::JsxId, preserve: bool) -> (crate::js_ir::arena::JsxInfo, JsxForm) {
     let jsx = a.jsx(id);
     let form = if !crate::js_ir::printer::jsx_printable(a, &jsx, preserve) {

@@ -13732,7 +13732,7 @@ abbreviation with tied parameters, some of them with a member in it.
 | `generate_ring`, cycles of 1 to 40 | 2,500 | 1,152 | 1,254 | 0 | 94 |
 | `generate_hidden_ring`, recursion below a dropped argument | 2,500 | 2,030 | 377 | 0 | 93 |
 | `generate` | 2,000 | 1,642 | 358 | 0 | 0 |
-| `generate_abbreviations` | 2,000 | 881 | 1,113 | 6 | 0 |
+| `generate_abbreviations` | 2,000 | 880 | 1,113 | 7 | 0 |
 | `generate_records` | 800 | 428 | 288 | 33 | 51 |
 | `generate_mutual` | 500 | 170 | 261 | 36 | 33 |
 | `generate_variants` | 800 | 422 | 330 | 27 | 21 |

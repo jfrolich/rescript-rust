@@ -151,6 +151,8 @@ pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
     out.as_str()
 }
 
+/// The name a member is read by, without the quotes of an exotic one, and
+/// whether it is written behind a point. O(length of the name).
 pub(super) fn member_form(name: &str) -> (&str, bool) {
     let name = name
         .strip_prefix("\\\"")

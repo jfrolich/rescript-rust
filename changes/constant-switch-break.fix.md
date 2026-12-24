@@ -1,0 +1,1 @@
+- Fix a stray `break` after a `switch` on a constant: it was a syntax error at the top level and left the surrounding loop early inside one.

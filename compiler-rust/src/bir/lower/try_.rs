@@ -123,8 +123,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 .js
                 .var(&mut self.arena, target.expect("value temporary"));
             Some(var)
-        } else if matches!(cx.cont, Cont::Effect(Tail::No)) {
-            Some(self.js.undefined(&mut self.arena, false))
         } else {
             None
         };

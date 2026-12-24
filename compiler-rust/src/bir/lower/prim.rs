@@ -315,7 +315,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // P:642 / E:653 folds typeof before comparing the type name.
                 let typeof_ = self.js.typeof_(&mut self.arena, take(&mut values));
                 let object = self.js.string(&mut self.arena, "object");
-                self.js.bin(&mut self.arena, BinOp::EqEqEq, typeof_, object)
+                self.primitive_literal_comparison(crate::lambda::Comparison::Eq, typeof_, object, false)
             }
             // P: compile_primitive_js, indexing. Both string forms are checked.
             Primitive::Pstringrefs | Primitive::Pstringrefu => {

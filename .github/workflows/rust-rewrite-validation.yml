@@ -75,7 +75,12 @@ jobs:
       - name: Check compiler documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --manifest-path compiler-rust/Cargo.toml --all-features --no-deps
+        # rustdoc merges its search index into the one it finds. The cached
+        # target directory carried that from run to run, until rustdoc needed
+        # more memory than the runner has.
+        run: |
+          cargo clean --doc --manifest-path compiler-rust/Cargo.toml
+          cargo doc --locked --manifest-path compiler-rust/Cargo.toml --all-features --no-deps
 
       - uses: actions/cache/save@v5
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}

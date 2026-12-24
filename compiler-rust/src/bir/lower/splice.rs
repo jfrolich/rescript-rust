@@ -17,7 +17,8 @@
 //!   and a declaration that is gone leaves the list.
 use super::js::{Js, Pools};
 use super::js_stmt::JsStmt;
-use super::names::{ScopeId, ScopeRow};
+use super::names::ScopeId;
+use super::project::{Block, Element, Projections};
 use super::scope::{Decision, Scope, VarFacts};
 use super::seal::{self, Sealed};
 use super::walk::{self, Mode, Outcome, Pending, Rules, Stacks};
@@ -44,7 +45,8 @@ const CALL: u32 = 1 << 31;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Declaration {
     var: VarId,
-    /// The function literal of its value when that can be spliced.
+    /// The function literal of its value when that can be spliced; with
+    /// `Fate::Block` its row of `Projections::blocks`.
     callee: u32,
     fate: Fate,
 }
@@ -54,6 +56,9 @@ struct Declaration {
 enum Fate {
     /// It stays.
     Live,
+    /// It stays, and elements of its block literal are declared before it
+    /// (js_pass_flatten_and_mark_dead.ml:216-268). Live once they are.
+    Block,
     /// Dead with an effect: its value as a new statement, without the
     /// location of the declaration and without a trivial side of a sequence
     /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192).
@@ -208,8 +213,16 @@ pub(crate) struct Plan<B: JsStmt> {
     visits: Vec<Visit>,
     waiting: Vec<(Wait, u32)>,
     tasks: Vec<Task>,
-    /// Uses by origin, for a unit with copies.
+    /// Uses built, by origin, for a unit with copies.
     totals: Vec<u32>,
+    /// A variable of the unit prints as another.
+    copied: bool,
+    /// The variables of the unit when it was sealed.
+    pub(super) variables: u32,
+    /// The declarations of a block literal, and what their reads become.
+    pub(super) projections: Projections,
+    /// The elements taken out of one block literal.
+    named: Vec<(VarId, B::E)>,
     /// The statements of a list being rebuilt.
     list: Vec<B::S>,
     /// The entry of each statement entered and not left, `NONE` for one
@@ -245,6 +258,10 @@ impl<B: JsStmt> Default for Plan<B> {
             waiting: Vec::new(),
             tasks: Vec::new(),
             totals: Vec::new(),
+            copied: false,
+            variables: 0,
+            projections: Projections::default(),
+            named: Vec::new(),
             list: Vec::new(),
             entered: Default::default(),
             literals: Default::default(),
@@ -416,6 +433,15 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
             };
             let declaration = scope.facts[var.index()].declaration;
             self.plan.declarations[declaration as usize].fate = fate;
+            // An immutable block literal (`aux` 0): its reads can become its
+            // elements (`project.rs`).
+            let kind = js.stmt_aux(a, statement);
+            if fate == Fate::Live
+                && kind != LetKind::Variable as u8
+                && js.value_of(a, statement).is_some_and(|value| js.kind(a, value) == Kind::BlockLit && js.aux(a, value) == 0)
+            {
+                self.plan.projections.blocks.push(Block { var, alias: kind == LetKind::Alias as u8, first: 0, len: 0, own: 0 });
+            }
             if fate == Fate::Hole && valued {
                 js.own(a, statement);
                 self.plan.dead.extend(js.take_initialiser(a, statement));
@@ -507,6 +533,8 @@ pub(crate) fn seal<B: JsStmt>(
     plan.literals.clear();
     plan.lists.clear();
     plan.entered_literals = 0;
+    plan.projections.blocks.clear();
+    plan.variables = index(a.vars.len());
     plan.done = Spliced::default();
     a.js_scope.as_mut().expect("lowering scope").decisions.clear();
     let live = a.func_owners.iter().flatten().count();
@@ -540,7 +568,8 @@ impl<B: JsStmt> Plan<B> {
     /// decision and per tail call.
     fn count_copies(&mut self, a: &Pools, scope: &mut Scope) {
         let origins = &a.vars.j_origin;
-        if origins.iter().enumerate().any(|(var, origin)| origin.index() != var) {
+        self.copied = origins.iter().enumerate().any(|(var, origin)| origin.index() != var);
+        if self.copied {
             self.totals.clear();
             self.totals.resize(origins.len(), 0);
             for (uses, origin) in scope.uses.iter().zip(origins) {
@@ -572,6 +601,59 @@ impl<B: JsStmt> Plan<B> {
             }
         }
         scope.close_steps += self.calls.len() + scope.decisions.len();
+    }
+
+    /// Elements of the block `row`, the value of `var`, are declared before
+    /// it where its list is opened next. O(1).
+    pub(super) fn names_elements(&mut self, a: &Pools, var: VarId, row: u32) {
+        let declaration = a.js_scope.as_ref().expect("lowering scope").facts[var.index()].declaration;
+        let declaration = &mut self.declarations[declaration as usize];
+        (declaration.fate, declaration.callee) = (Fate::Block, row);
+        self.changes = true;
+    }
+
+    /// The variables of the elements that are still to be declared before the
+    /// declaration of `var`. Cost: O(1), one read per element of such a block.
+    pub(crate) fn undeclared(&self, a: &Pools, var: VarId) -> impl Iterator<Item = VarId> + '_ {
+        let declaration = a.js_scope.as_ref().expect("lowering scope").facts[var.index()].declaration;
+        let elements = match self.declarations.get(declaration as usize) {
+            Some(&Declaration { fate: Fate::Block, callee, .. }) => self.elements(callee),
+            _ => &[],
+        };
+        elements.iter().filter_map(|element| match element {
+            Element::Own(variable) => Some(*variable),
+            _ => None,
+        })
+    }
+
+    /// What the reads of the elements of the block `row` became. O(1).
+    fn elements(&self, row: u32) -> &[Element] {
+        let Block { first, len, .. } = self.projections.blocks[row as usize];
+        &self.projections.elements[first as usize..(first + len) as usize]
+    }
+
+    /// Put the elements with a variable of their own before the declaration
+    /// `statement`, the caller's own (js_pass_flatten_and_mark_dead.ml:216-268):
+    /// a variable is at home where that of the block is. One step per
+    /// element.
+    fn declare_elements(&mut self, js: &mut B, a: &mut Pools, statement: &mut B::S, out: &mut Vec<B::S>) {
+        let var = js.declared(a, statement).expect("a declaration declares");
+        let scope = a.js_scope.as_ref().expect("lowering scope");
+        let (row, home) = (scope.facts[var.index()].declaration as usize, scope.names.home(var));
+        let mut named = std::mem::take(&mut self.named);
+        let elements = self.elements(self.declarations[row].callee);
+        js.name_elements(a, statement, |index| match elements[index as usize] {
+            Element::Own(variable) => Some(variable),
+            _ => None,
+        }, &mut named);
+        for (variable, element) in named.drain(..) {
+            out.push(js.declare(a, LetKind::Strict, variable, Some(element)));
+            // The binder was written with no function open.
+            a.js_scope.as_mut().expect("lowering scope").names.set_home(variable, home);
+        }
+        self.named = named;
+        self.declarations[row].fate = Fate::Live;
+        self.declarations[row].callee = NONE;
     }
 
     /// Decide which tail call takes which function, and what becomes of
@@ -872,7 +954,8 @@ pub(crate) fn truth<'r, B: Js>(js: &B, a: &'r Pools, mut test: B::Ref<'r>, subst
 /// declaration that is gone leaves it, a dead one with an effect is its
 /// value, and the statements of the function spliced at the `return` that
 /// ends it take its place, after the declarations of the parameters that
-/// are not replaced; so again while the last statement is such a `return`.
+/// are not replaced, and the elements [`super::project`] gave a variable are
+/// declared before their block; so again while the last statement is such a `return`.
 /// Called where a walk opens a list. A second call finds nothing to do.
 ///
 /// Cost: one read per statement; for a list that changes one move per
@@ -910,6 +993,11 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
                 js.release_stmt(a, statement);
                 let value = seal::strip(js, a, value);
                 out.push(js.exp(a, value));
+                continue;
+            }
+            if fate == Fate::Block {
+                plan.declare_elements(js, a, &mut statement, &mut out);
+                out.push(statement);
                 continue;
             }
             if callee != NONE {
@@ -974,7 +1062,7 @@ impl<B: JsStmt> Plan<B> {
             return (Fate::Live, NONE);
         }
         let Declaration { fate, callee, .. } = self.declarations[declaration as usize];
-        (fate, if callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE })
+        (fate, if fate != Fate::Block && callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE })
     }
 
     /// The callee that is spliced at `statement`, `NONE` when none is. The
@@ -994,8 +1082,8 @@ impl<B: JsStmt> Plan<B> {
             if declaration == NONE {
                 return NONE;
             }
-            let callee = self.declarations[declaration as usize].callee;
-            return if callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE };
+            let Declaration { callee, fate, .. } = self.declarations[declaration as usize];
+            return if fate != Fate::Block && callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE };
         }
         let Some(header) = js.function_of(a, called) else { return NONE };
         self.of_header.get(header.index()).map_or(NONE, |&callee| callee.wrapping_sub(1))
@@ -1037,7 +1125,14 @@ impl<B: JsStmt> Plan<B> {
             }
             // The parameter stays at home where it was.
             let home = a.js_scope.as_ref().expect("lowering scope").names.home(parameter);
-            out.push(js.declare(a, LetKind::Variable, parameter, Some(argument)));
+            // The pass declares the parameter before it replaces the reads of
+            // blocks: an argument that is `undefined` by now is written.
+            let constant = a.js_scope.as_ref().expect("lowering scope").facts[parameter.index()].state & VarFacts::CONSTANT != 0;
+            out.push(if constant {
+                js.declare(a, LetKind::Variable, parameter, Some(argument))
+            } else {
+                js.declare_replaced(a, LetKind::Variable, parameter, argument)
+            });
             a.js_scope.as_mut().expect("lowering scope").names.set_home(parameter, home);
         }
         body
@@ -1069,17 +1164,20 @@ impl<B: JsStmt> Plan<B> {
             if callee.declaration == NONE {
                 self.of_header[callee.header.index()] = index as u32 + 1;
             } else if reached {
-                scope.sites[a.site_of(reference) as usize].row = ScopeRow::GONE;
+                scope.gone(VarId(self.calls[callee.call as usize].callee & !NAMED), a.site_of(reference));
             }
             let own = scope.names.scope(callee.header).expect("a function literal has a scope row");
             scope.names.merge(own, ScopeId(row));
             for at in 0..arguments {
                 let parameter = a.function_parameter(callee.header, at as usize);
                 let argument = arguments_end - arguments + at;
+                if matches!(self.substitution.arguments[argument as usize], Argument::Constant(_)) {
+                    scope.facts[parameter.index()].state |= VarFacts::CONSTANT;
+                }
                 if !a.vars.flags(parameter).contains(VarFlags::LOOP_PARAM) && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
                     self.substitution.of_var[parameter.index()] = argument + 1;
-                    if reached && let Argument::Var(_, reference) = self.substitution.arguments[argument as usize] {
-                        scope.sites[a.site_of(reference) as usize].row = ScopeRow::GONE;
+                    if reached && let Argument::Var(var, reference) = self.substitution.arguments[argument as usize] {
+                        scope.gone(var, a.site_of(reference));
                     }
                 }
             }

@@ -4,16 +4,95 @@ use super::*;
 use crate::lambda::{FunctionAttribute, LamLoc};
 
 /// A unit is a function of the seed: xorshift, no other state.
-struct Gen<'a> {
-    a: &'a mut LamArena,
+pub(super) struct Gen<'a> {
+    pub(super) a: &'a mut LamArena,
     seed: u64,
     stamp: i32,
     values: Vec<Ident>,
     mutable: Vec<Ident>,
+    /// The block literals in scope, with their type; made and read only when
+    /// `projections` is set, so the units without it stay what they are for
+    /// each seed.
+    blocks: Vec<(Ident, Shape)>,
+    projections: bool,
+    /// A recursive group with blocks was made.
+    grouped: bool,
     /// Functions in scope with their arity; one is used up to `uses` more
     /// times.
     functions: Vec<(Ident, usize, u32)>,
     fuel: i32,
+}
+
+/// The type of a block literal: how it is made and how it is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    Tuple,
+    Constructor,
+    Record,
+    /// Of four fields the first, the third and the fourth, or fewer of them,
+    /// are written.
+    Sparse,
+    Module,
+    Inlined,
+}
+impl Shape {
+    pub(super) const ALL: [Shape; 6] = [Shape::Tuple, Shape::Constructor, Shape::Record, Shape::Sparse, Shape::Module, Shape::Inlined];
+    const FIELDS: [&'static str; 4] = ["a", "location", "b-c", "d"];
+    fn written(self, count: usize) -> &'static [usize] {
+        if self == Shape::Sparse { &[0, 2, 3][..count.min(3)] } else { &[0, 1, 2, 3][..count] }
+    }
+    pub(super) fn tag(self, count: usize) -> crate::lambda::TagInfo {
+        use crate::lambda::TagInfo;
+        use crate::parser::ast::MutableFlag;
+        if self == Shape::Tuple { return TagInfo::Tuple }
+        let fields: Vec<_> = self.written(count).iter().map(|&at| (Self::FIELDS[at].to_string(), false)).collect();
+        match self {
+            Shape::Tuple => unreachable!(),
+            Shape::Constructor => TagInfo::constructor("C", 2),
+            Shape::Record => TagInfo::record(fields, MutableFlag::Immutable),
+            Shape::Sparse => {
+                let mut tag = TagInfo::record(fields, MutableFlag::Immutable);
+                let TagInfo::Record(record) = &mut tag else { unreachable!() };
+                record.logical_field_count = Some(4);
+                tag
+            }
+            Shape::Module => TagInfo::module(fields.into_iter().map(|(field, _)| field).collect()),
+            Shape::Inlined => {
+                let TagInfo::Constructor(tag) = TagInfo::constructor("I", 2) else { unreachable!() };
+                TagInfo::RecordInlined(Box::new(crate::lambda::lam_tag_info::RecordInlinedTag {
+                    name: "I".to_string(),
+                    num_nonconst: 2,
+                    fields,
+                    logical_field_count: None,
+                    mutable_flag: MutableFlag::Immutable,
+                    runtime: Box::new(crate::types::VariantBlock::Tagged(*tag.runtime)),
+                }))
+            }
+        }
+    }
+    /// The field at `index` of the type, read from `block`.
+    pub(super) fn read(self, a: &mut LamArena, block: Lam, index: usize) -> Lam {
+        use crate::lambda::{FieldDbgInfo, lam_primitive::Primitive};
+        // A tuple has no names, and can be wider.
+        let name = crate::name::Name::new(Self::FIELDS.get(index).unwrap_or(&""));
+        let field = match self {
+            Shape::Tuple => FieldDbgInfo::Tuple,
+            Shape::Constructor => FieldDbgInfo::Variant,
+            Shape::Record | Shape::Sparse => FieldDbgInfo::Record { name },
+            Shape::Module => FieldDbgInfo::Module { name },
+            Shape::Inlined => FieldDbgInfo::RecordInline { name },
+        };
+        a.prim_raw(Primitive::Pfield(index as i32, field), &[block], LamLoc::NONE)
+    }
+    pub(super) fn write(self, a: &mut LamArena, block: Lam, index: usize, value: Lam) -> Lam {
+        use crate::lambda::{SetFieldDbgInfo, lam_primitive::Primitive};
+        let name = crate::name::Name::new(Self::FIELDS[index]);
+        a.prim_raw(Primitive::Psetfield(index as i32, SetFieldDbgInfo::RecordSet(name)), &[block, value], LamLoc::NONE)
+    }
+    pub(super) fn make(self, a: &mut LamArena, elements: &[Lam]) -> Lam {
+        use crate::lambda::lam_primitive::{Mutable, Primitive};
+        a.prim_raw(Primitive::Pmakeblock(self.tag(elements.len()), Mutable::Immutable), elements, LamLoc::NONE)
+    }
 }
 
 impl Gen<'_> {
@@ -68,7 +147,111 @@ impl Gen<'_> {
         let (record, label) = (self.record(), self.label());
         member(self.a, record, label)
     }
+    /// A read of a block in scope, one in five of what a read gives.
+    fn projection(&mut self) -> Lam {
+        let at = self.next(self.blocks.len() as u64) as usize;
+        let (block, shape) = self.blocks[at];
+        let (index, block) = (self.next(4) as usize, self.a.var(block));
+        let read = shape.read(self.a, block, index);
+        if self.next(5) == 0 {
+            let (shape, index) = (Shape::ALL[self.next(6) as usize], self.next(4) as usize);
+            return shape.read(self.a, read, index);
+        }
+        read
+    }
+    /// An element of any class: what a read of it becomes, or what has to be
+    /// bound for it.
+    fn element(&mut self) -> Lam {
+        match self.next(12) {
+            0 => self.a.true_(),
+            1 => self.a.const_(C::string("text")),
+            2 => self.a.unit(),
+            3 => {
+                let name = ["t_0", "t_a", "t_location", "location"][self.next(4) as usize];
+                js_global(self.a, name)
+            }
+            4 => {
+                let module = self.a.global_module(Ident::create_persistent("M"));
+                self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Pfield(0, crate::lambda::FieldDbgInfo::Module { name: crate::name::Name::new("m") }), &[module], LamLoc::NONE)
+            }
+            5 | 6 => {
+                let (shape, count) = (Shape::ALL[self.next(6) as usize], 1 + self.next(3) as usize);
+                self.fuel -= 1;
+                let elements: Vec<_> = (0..count).map(|_| if self.fuel > 0 { self.element() } else { self.constant() }).collect();
+                shape.make(self.a, &elements[..count.min(shape.written(count).len())])
+            }
+            7 => {
+                let inner = self.atom();
+                self.a.prim_raw(crate::lambda::lam_primitive::Primitive::Psome, &[inner], LamLoc::NONE)
+            }
+            8 if self.fuel > 0 => self.effect(),
+            9 if self.fuel > 0 => self.function().0,
+            _ => self.atom(),
+        }
+    }
+    fn block_of(&mut self, shape: Shape, mut element: impl FnMut(&mut Self) -> Lam) -> Lam {
+        let count = shape.written(1 + self.next(4) as usize).len();
+        let elements: Vec<_> = (0..count).map(|_| element(self)).collect();
+        shape.make(self.a, &elements)
+    }
+    /// A block declared before the rest of the list, a block of a recursive
+    /// group, or a write to an element.
+    fn block_body(&mut self) -> Lam {
+        let marks = (self.blocks.len(), self.values.len());
+        let shape = Shape::ALL[self.next(6) as usize];
+        let id = self.id(&["t", "t", "location", "x"]);
+        let body = match self.next(8) {
+            0 if !self.blocks.is_empty() => {
+                let at = self.next(self.blocks.len() as u64) as usize;
+                let (block, shape) = self.blocks[at];
+                let (index, block, value) = (self.next(4) as usize, self.a.var(block), self.atom());
+                let write = shape.write(self.a, block, index, value);
+                let rest = self.body();
+                self.a.seq(write, rest)
+            }
+            1 | 2 => {
+                // `let rec f = () => .. and t = {..} and g = () => .. and u =
+                // {..}`, whose functions read both blocks.
+                let (f, g, second) = (self.id(&["f"]), self.id(&["g"]), self.id(&["t", "u"]));
+                let other = Shape::ALL[self.next(6) as usize];
+                self.blocks.extend([(id, shape), (second, other)]);
+                self.grouped = true;
+                let member = |this: &mut Self| {
+                    if this.next(3) == 0 { return this.constant() }
+                    let (one, two) = (this.projection(), this.effect());
+                    let body = ext_call(this.a, &[one]);
+                    let body = this.a.seq_raw(two, body);
+                    lambda(this.a, &[], body)
+                };
+                let function = |this: &mut Self| {
+                    let read = this.projection();
+                    let body = if this.next(2) == 0 { this.body() } else { ext_call(this.a, &[read]) };
+                    lambda(this.a, &[], body)
+                };
+                let (first, last) = (function(self), function(self));
+                let (one, two) = (self.block_of(shape, member), self.block_of(other, member));
+                self.functions.push((f, 0, 1));
+                let rest = self.body();
+                self.functions.pop();
+                self.a.letrec(&[(f, first), (id, one), (g, last), (second, two)], rest)
+            }
+            _ => {
+                let kind = [LetKind::Strict, LetKind::Strict, LetKind::StrictOpt, LetKind::Alias, LetKind::Variable][self.next(5) as usize];
+                let block = self.block_of(shape, Self::element);
+                self.blocks.push((id, shape));
+                if self.next(2) == 0 { self.values.push(id) }
+                let rest = self.body();
+                self.a.let_(kind, id, block, rest)
+            }
+        };
+        self.blocks.truncate(marks.0);
+        self.values.truncate(marks.1);
+        body
+    }
     fn atom(&mut self) -> Lam {
+        if !self.blocks.is_empty() && self.next(2) == 0 {
+            return self.projection();
+        }
         match self.next(11) {
             8.. => self.member(),
             0 | 1 => self.constant(),
@@ -247,6 +430,9 @@ impl Gen<'_> {
         if self.fuel <= 0 {
             return if self.next(2) == 0 { self.tail_call() } else { self.atom() };
         }
+        if self.projections && self.next(3) == 0 {
+            return self.block_body();
+        }
         let marks = (self.values.len(), self.mutable.len());
         let body = match self.next(39) {
             0..=6 => {
@@ -399,12 +585,19 @@ impl Gen<'_> {
     }
 }
 
-fn unit_from(a: &mut LamArena, seed: u64, fuel: i32) -> Lam {
-    let (p, q) = (Ident::new("a", 20, IdentFlags::NONE), Ident::new("b", 21, IdentFlags::NONE));
-    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: 1_000, values: vec![p, q], mutable: vec![], functions: vec![], fuel };
+/// The function of the seed: with block literals and reads of them when
+/// `projections` is set. Its variables have the stamps from `stamps` on.
+pub(super) fn unit_from(a: &mut LamArena, seed: u64, fuel: i32, projections: bool, stamps: i32) -> Lam {
+    made_from(a, seed, fuel, projections, stamps).0
+}
+/// The function of `unit_from`, and whether it has a recursive group with
+/// blocks.
+fn made_from(a: &mut LamArena, seed: u64, fuel: i32, projections: bool, stamps: i32) -> (Lam, bool) {
+    let (p, q) = (Ident::new("a", stamps + 20, IdentFlags::NONE), Ident::new("b", stamps + 21, IdentFlags::NONE));
+    let mut g = Gen { a, seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, stamp: stamps + 1_000, values: vec![p, q], mutable: vec![], blocks: vec![], projections, grouped: false, functions: vec![], fuel };
     for _ in 0..4 { g.next(2); }
     let body = g.body();
-    g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE)
+    (g.a.function_(2, &[p, q], body, Default::default(), LamLoc::NONE), g.grouped)
 }
 
 /// `let run = root`, exported, as a unit.
@@ -417,10 +610,13 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
 
 /// Whether the tail-call pass changed a random unit, whether the record-rest
 /// pass did, and whether the unit has the form of [`as_in_use`].
-struct Compared {
+pub(super) struct Compared {
     spliced: bool,
     rested: bool,
     dead_rest: bool,
+    /// What the rule of the block projections did, and whether a declaration
+    /// is dead at the end that was not when the lists were closed.
+    pub(super) projected: super::super::project::Projected,
 }
 
 /// Whether `new` is the text of the backend in use, `legacy(order)`: false
@@ -449,13 +645,18 @@ fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> Stri
 /// the second a copy that prints as the first. `None` for a unit with a
 /// value for its effect, which no source gives and the lowering drops; else
 /// what the passes did to it.
-fn random_unit(seed: u64, copied: bool) -> Option<Compared> {
-    let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32);
+pub(super) fn random_unit(seed: u64, copied: bool, projections: bool) -> Option<Compared> {
+    let build = |a: &mut LamArena| unit_from(a, seed, 2 + (seed % 12) as i32, projections, 0);
     let mut a = LamArena::new();
-    let root = build(&mut a);
+    let (root, grouped) = made_from(&mut a, seed, 2 + (seed % 12) as i32, projections, 0);
+    if copied && grouped {
+        // The backend in use writes a program that does not run
+        // (`a_copy_of_a_function_reads_its_own_blocks`).
+        return None;
+    }
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
     let legacy = |order: &[u8]| if copied { legacy_copied(build, order, &assignable) } else { legacy_text_assigning(build, order, &assignable) };
-    let new = |order: &[u8]| if copied { new_copied(build, order, &assignable) } else { new_text_assigning(build, None, order, &assignable).0 };
+    let new = |order: &[u8]| if copied { new_copied(build, order) } else { new_text(build, None, order).0 };
     let raw = legacy(&[1]);
     let value = |line: &str| !matches!(line, "continue" | "break") && line.chars().all(|c| c.is_alphanumeric() || c == '$');
     if raw.lines().any(|line| line.trim().strip_suffix(';').is_some_and(value)) {
@@ -463,18 +664,18 @@ fn random_unit(seed: u64, copied: bool) -> Option<Compared> {
     }
     let what = format!("seed {seed}, copied: {copied}");
     let before = new(&[]);
-    let as_before = as_in_use(&what, &before, &[1, 3, 4, 7], legacy);
-    let as_after = as_in_use(&what, &new(&[2, 5, 6]), &[1, 3, 4, 5, 2, 6], legacy);
+    let as_before = as_in_use(&what, &before, &[1, 3, 4, 5], legacy);
+    let as_after = as_in_use(&what, &new(&[2, 6]), &[1, 3, 4, 5, 2, 6], legacy);
     if !copied {
         let (unit, root) = unit_of_function(a, root);
         names_agree(unit, root, None, false);
     }
-    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: !(as_before && as_after) })
+    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: !(as_before && as_after), projected: lowered_by(build).switch_stats.projected })
 }
 
 /// `f; f;` for the function `build` gives, one literal the backend in use
 /// shares.
-fn legacy_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+pub(super) fn legacy_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let mut compiler = LambdaCompiler::new();
@@ -488,7 +689,7 @@ fn legacy_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable:
 
 /// `f; f;` with the second literal a copy, as the J normaliser copies a
 /// repeated pure function.
-fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
+pub(super) fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8]) -> String {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let input = bridge::import_lambda(&a, root).unwrap();
@@ -506,7 +707,7 @@ fn new_copied(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], assignable: &a
     if order.first() == Some(&2) {
         bridge_j::qualify(&mut program, &qualified);
     }
-    new_passes(program, order, assignable)
+    new_passes(program, order)
 }
 
 /// Two thousand random units: functions used once, twice or never, called at
@@ -527,13 +728,13 @@ fn random_units_print_as_the_backend_in_use_prints_them() {
     // A second range: `SPLICE_FROM`.
     let from = std::env::var("SPLICE_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0u64);
     for seed in from..from + seeds {
-        if let Some(unit) = random_unit(seed, false) {
+        if let Some(unit) = random_unit(seed, false, false) {
             changed += usize::from(unit.spliced);
             rested += usize::from(unit.rested);
             dead += usize::from(unit.dead_rest);
         }
         if seed % 8 == 0 {
-            random_unit(seed, true);
+            random_unit(seed, true, false);
         }
     }
     println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} with a dead rest that captures a read in the backend in use");
@@ -578,9 +779,13 @@ pub(super) fn call_of(a: &mut LamArena, callee: Ident, args: &[Lam]) -> Lam {
 
 /// What the splice did in the function `build` gives.
 fn spliced_by(build: impl Fn(&mut LamArena) -> Lam) -> super::super::splice::Spliced {
+    lowered_by(build).switch_stats.splice
+}
+/// The function `build` gives, lowered as a unit's value.
+pub(super) fn lowered_by(build: impl Fn(&mut LamArena) -> Lam) -> Lowered {
     let mut a = LamArena::new();
     let root = build(&mut a);
-    lowered_from(&a, root).switch_stats.splice
+    lowered_from(&a, root)
 }
 pub(super) fn lowered_from(a: &LamArena, root: Lam) -> Lowered {
     let input = bridge::import_lambda(a, root).unwrap();
@@ -597,9 +802,9 @@ pub(super) fn rule(build: impl Fn(&mut LamArena) -> Lam + Copy) -> (String, usiz
     let mut a = LamArena::new();
     let root = build(&mut a);
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, root);
-    let text = new_text_assigning(build, None, &[], &assignable).0;
-    assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 7], &assignable));
-    assert_eq!(new_text_assigning(build, None, &[2, 5, 6], &assignable).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
+    let text = new_text(build, None, &[]).0;
+    assert_eq!(text, legacy_text_assigning(build, &[1, 3, 4, 5], &assignable));
+    assert_eq!(new_text(build, None, &[2, 6]).0, legacy_text_assigning(build, &[1, 3, 4, 5, 2, 6], &assignable));
     let text = text.trim_start().split("\n\nexport").next().unwrap().to_string();
     (text, spliced_by(build).spliced)
 }
@@ -698,7 +903,7 @@ fn only_a_call_with_as_many_arguments_as_parameters_is_spliced() {
 #[test]
 fn an_argument_that_is_no_variable_or_constant_is_declared() {
     // `p` is declared; `q` is never read and its argument is declared too,
-    // for its effect.
+    // for its effect: dead, it prints as that.
     let (text, spliced) = rule(|a| with_f_of(a, |a, _, p, q| {
         let body = ext_of(a, &[p, p]);
         lambda(a, &[p, q], body)
@@ -706,14 +911,14 @@ fn an_argument_that_is_no_variable_or_constant_is_declared() {
         let (first, second) = (ext_call(a, &[]), ext_of(a, &[id("a", 1)]));
         call_of(a, f, &[first, second])
     }));
-    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let p = ext();\n  let q = ext(a);\n  return ext(p, p);\n}", 1));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let p = ext();\n  ext(a);\n  return ext(p, p);\n}", 1));
 }
 
 #[test]
 fn a_parameter_that_is_never_read_takes_the_use_of_its_argument() {
     // `let y = ext(); let f = (p, q) => ext(p); return f(1, y)`: `y` loses
-    // its last use after its status was read. Its declaration stays, and the
-    // later pass makes it the statement `ext()`.
+    // its last use after the seal read its status. Its declaration stays, and
+    // is dead with an effect at the end: the statement `ext()`.
     let y = id("y", 120);
     let build = |a: &mut LamArena| with_f_of(a, |a, _, p, q| {
         let body = ext_of(a, &[p]);
@@ -725,7 +930,7 @@ fn a_parameter_that_is_never_read_takes_the_use_of_its_argument() {
         a.let_(LetKind::Strict, y, value, applied)
     });
     let (text, spliced) = rule(build);
-    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let y = ext();\n  return ext(1);\n}", 1));
+    assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  ext();\n  return ext(1);\n}", 1));
 }
 
 /// `(a, b) => { let rec f = p => <body(f, p)>; return f(a) }`.
@@ -1047,7 +1252,7 @@ fn a_function_called_above_its_declaration_keeps_what_it_calls() {
     };
     let legacy = legacy_text(build, &[1, 3, 4, 5, 2, 6]);
     assert!(legacy.contains("() => m(x)") && !legacy.contains("let m = "), "{legacy}");
-    let (text, _) = new_text(build, None, &[2, 5, 6]);
+    let (text, _) = new_text(build, None, &[2, 6]);
     assert_eq!(spliced_by(build).spliced, 2);
     assert!(text.contains("() => m(x)") && text.contains("let m = "), "{text}");
 }
@@ -1085,7 +1290,7 @@ fn functions_that_splice_into_each_other_print_as_one() {
             lambda(a, &[id("a", 1), id("b", 2)], body)
         };
         let (text, spliced) = rule(build);
-        assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  let m = ext();\n  return ext(1, a, () => ext(1));\n}", 3), "{nested}");
+        assert_eq!((text.as_str(), spliced), ("function run(a, b) {\n  ext();\n  return ext(1, a, () => ext(1));\n}", 3), "{nested}");
     }
 }
 
@@ -1335,16 +1540,16 @@ fn the_splice_allocates_nothing_in_a_warm_unit() {
     assert_eq!(allocations[1][..3], [0; 3]);
 }
 
-/// The allocations of the seal, the decision, the substitution and the
-/// record rest of the unit `root`, twice with one storage. The unit's own
+/// The allocations of the seal, the decision, the substitution, the record
+/// rest and the block projections of the unit `root`, twice with one storage. The unit's own
 /// vectors are reserved but for the columns of its variables.
-pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 4]; 2] {
+pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 5]; 2] {
     use super::super::js_stmt::JsStmt;
-    use super::super::{names, rest, splice};
+    use super::super::{names, project, rest, splice};
     use crate::bir::NodeId;
     let mut storage = names::Storage::default();
     let mut js = crate::bir::j::rows::Rows::default();
-    let mut allocations = [[0; 4]; 2];
+    let mut allocations = [[0; 5]; 2];
     for count in &mut allocations {
         let input = bridge::import_lambda(a, root).unwrap();
         let source_root = input.root;
@@ -1383,6 +1588,10 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 4]; 2] {
             allocation_counter::measure(|| if has_rest {
                 let fresh = rest::Fresh { idents: &mut state.idents, next_order: &mut state.next_order };
                 rest::materialize(&mut js, &mut state.arena, &mut block, plan, rests, fresh, (walk, &mut scratch.staged));
+            }),
+            allocation_counter::measure(|| {
+                let fresh = rest::Fresh { idents: &mut state.idents, next_order: &mut state.next_order };
+                project::project(&mut js, &mut state.arena, plan, fresh);
             }),
         ].map(|info| info.count_total);
     }

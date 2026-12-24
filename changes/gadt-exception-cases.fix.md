@@ -1,0 +1,1 @@
+- A `switch` with an exception case, or a `try`, that matches a GADT constructor below the exception now refines and checks types as other cases do. Valid programs were refused, and an existential type could leave its case.

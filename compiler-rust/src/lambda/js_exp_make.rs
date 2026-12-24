@@ -643,17 +643,6 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-pub(crate) fn raw_typeof_comparison(
-    expr: Expr,
-    op: BinOp,
-    type_name: &str,
-    j: &mut JsArena,
-) -> Expr {
-    let typeof_expr = ocaml_typeof_expr(expr, j);
-    let name = E::string(type_name, j);
-    E::bin(op, typeof_expr, name, j)
-}
-
 pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
     if !js_expr_no_side_effects(a, target) {
         return None;
@@ -809,7 +798,8 @@ pub(crate) fn string_switch_iife(
 }
 
 pub(crate) fn is_type_object_expr(expr: Expr, j: &mut JsArena) -> Expr {
-    raw_typeof_comparison(expr, BinOp::EqEqEq, "object", j)
+    let (typeof_, object) = (ocaml_typeof_expr(expr, j), E::string("object", j));
+    E::string_equal(typeof_, object, j)
 }
 
 pub(crate) fn int_bnot(expr: Expr, j: &mut JsArena) -> Expr {

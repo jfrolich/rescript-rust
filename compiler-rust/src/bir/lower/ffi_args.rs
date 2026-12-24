@@ -846,9 +846,11 @@ mod tests {
             modules: vec![],
             side_effect: None,
         };
-        // The seal flattens the lowering's statements in the replay's
-        // walk: the legacy program is compared after its flatten pass.
+        // The seal flattens the lowering's statements in the replay's walk
+        // and the replay marks the dead declarations: the legacy program is
+        // compared after its passes for both.
         let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
+        let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(expected, &Default::default(), false);
         let print = |p: &JsDepsProgram| {
             crate::js_ir::print_deps_program_with_directives_and_options(
                 p,
