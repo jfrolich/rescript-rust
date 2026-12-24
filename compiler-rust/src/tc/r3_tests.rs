@@ -5998,10 +5998,12 @@ fn head_of(c: &mut Checker, ty: Ty) -> (u32, u32, u32) {
 
 /// What every call of `instance_poly` leaves: no frame, no node on the
 /// way, no pair of a bound variable.
-fn assert_poly_left(c: &Checker) {
+pub(super) fn assert_poly_left(c: &Checker) {
     assert!(c.frames.is_empty());
     assert!(c.extras.poly.slots.iter().all(|slot| slot.copy.0 == NONE));
-    assert_eq!(c.extras.poly.depth, 0);
+    let poly = &c.extras.poly;
+    assert!(poly.entered.is_empty() && poly.asked == 0 && poly.free_trail.is_empty());
+    assert!(poly.free_at.iter().all(|&place| place == 0));
 }
 
 /// `copy_sep` copies a node below which a universal variable is free
