@@ -5,5 +5,10 @@
     "module": "esmodule",
     "in-source": false,
     "suffix": ".mjs"
+  },
+  "jsx": {
+    "version": 4,
+    "module": "React",
+    "preserve": true
   }
 }

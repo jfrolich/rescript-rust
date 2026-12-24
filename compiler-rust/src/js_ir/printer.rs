@@ -3904,9 +3904,24 @@ fn printed_ident_name(id: &Ident) -> Cow<'_, str> {
     }
 }
 
+/// Whether an imported value prints as a name and dots: the name of an
+/// external is an identifier, but the first name of its `@scope` is any string.
+/// OCaml asks this of the whole tag and not of what a member is read of
+/// (js_dump.ml:144), and writes `<X["a-b"].c />`, which is no JavaScript.
+pub(crate) fn is_dotted_import(kind: &Kind, member: &str) -> bool {
+    match kind {
+        Kind::Ml | Kind::Runtime | Kind::External { default: true, .. } => true,
+        Kind::External { .. } => property_access_uses_dot(member),
+    }
+}
+
 fn is_jsx_member_expression(a: &JsArena, e: Expr) -> bool {
     match a.ek(e) {
-        ExprKind::Var(_) | ExprKind::Qualified(_) => true,
+        ExprKind::Var(_) => true,
+        ExprKind::Qualified(q) => {
+            let (module, member) = a.qual(q);
+            member.is_none_or(|member| is_dotted_import(&module.kind, member))
+        }
         ExprKind::StaticIndex(obj, name, _) => {
             property_access_uses_dot(a.text(name)) && is_jsx_member_expression(a, obj)
         }
@@ -3930,10 +3945,7 @@ fn is_jsx_tag(a: &JsArena, tag: Expr) -> bool {
                 Some(_) if matches!(module.kind, Kind::External { default: true, .. }) => {
                     is_jsx_value_name(&printed_ident_name(&module.id))
                 }
-                Some(name) => match module.kind {
-                    Kind::Ml | Kind::Runtime => true,
-                    Kind::External { .. } => property_access_uses_dot(name),
-                },
+                Some(name) => is_dotted_import(&module.kind, name),
             }
         }
         ExprKind::StaticIndex(..) => is_jsx_member_expression(a, tag),
@@ -4639,6 +4651,43 @@ type shape = Circle(int) | Dot
             let source = format!("{EXTERNALS}{source}");
             let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+    }
+
+    /// A tag of kept JSX is a name and dots. OCaml writes the first two as an
+    /// element, `<X["a-b"].c />`, which is no JavaScript, and the third as here.
+    #[test]
+    fn a_component_below_a_scope_that_is_no_name_is_a_call() {
+        use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
+        const REACT: &str = r#"
+module React = {
+  type element
+  type component<'p>
+  type componentLike<'p, 'r> = 'p => 'r
+  external component: componentLike<'p, element> => component<'p> = "%identity"
+  @module("react/jsx-runtime") external jsx: (component<'p>, 'p) => element = "jsx"
+}
+module JsxC = { type props = {} }
+"#;
+        for (scope, expected) in [
+            (r#""a-b""#, r#"JsxRuntime.jsx(X["a-b"].c, {})"#),
+            (r#"("a-b", "d")"#, r#"JsxRuntime.jsx(X["a-b"].d.c, {})"#),
+            (r#"("d", "a-b")"#, r#"JsxRuntime.jsx(X.d["a-b"].c, {})"#),
+            (r#""d""#, "<X.d.c />"),
+        ] {
+            let source = format!(
+                "{REACT}module C = {{ type props = {{}}\n@module(\"x\") @scope({scope}) \
+                 external make: React.component<props> = \"c\" }}\nlet e = <C />"
+            );
+            let options = CompilerOptions {
+                nopervasives: true,
+                jsx_version: Some(4),
+                jsx_module: Some("React".into()),
+                jsx_preserve: true,
+                ..CompilerOptions::default()
+            };
+            let text = compile_source_to_js_with_options(&source, "Form.res", &options).unwrap();
             assert!(text.contains(expected), "{expected}\n{text}");
         }
     }

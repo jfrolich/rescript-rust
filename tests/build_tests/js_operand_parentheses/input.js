@@ -7,6 +7,7 @@
 //   RESCRIPT_JS_PRINTER=oxc node input.js     the same for the opt-in printer
 
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setup } from "#dev/process";
@@ -25,11 +26,21 @@ Object.assign(globalThis, {
   see: value => void seen.push(value),
   num: () => ++calls,
   bool: () => answer,
+  /**
+   * @param {(props: object) => unknown} component
+   * @param {object} props
+   */
+  jsx: (component, props) => component(props),
 });
 
-const output = path.join(import.meta.dirname, "lib", "es6", "src", "Main.mjs");
-/** @type {Record<string, any>} */
-const main = await import(pathToFileURL(output).href);
+const lib = path.join(import.meta.dirname, "lib");
+/**
+ * @param {string} name
+ * @returns {Promise<Record<string, any>>}
+ */
+const load = name =>
+  import(pathToFileURL(path.join(lib, "es6", "src", name)).href);
+const main = await load("Main.mjs");
 
 /** @param {() => unknown} f */
 function effects(f) {
@@ -96,5 +107,23 @@ assert.equal(main.functionOrNot(false), undefined);
 
 assert.deepEqual(effects(() => main.loopOver([1, 2])).seen, ["start", 1, 2]);
 assert.deepEqual(effects(() => main.loopFrom(2)).seen, ["start", 2, 3]);
+
+// The package whose components Scoped.res names, below a scope with a dash.
+const scoped = path.join(lib, "node_modules", "scoped-components");
+fs.mkdirSync(scoped, { recursive: true });
+fs.writeFileSync(
+  path.join(scoped, "package.json"),
+  JSON.stringify({ type: "module", exports: "./index.js" }),
+);
+fs.writeFileSync(
+  path.join(scoped, "index.js"),
+  `const scope = { card: props => "card " + props.title };
+export { scope as "a-b" };
+export const d = { "a-b": { card: props => "deep " + props.title } };
+`,
+);
+const { card, deep } = await load("Scoped.mjs");
+assert.equal(card(), "card one");
+assert.equal(deep(), "deep two");
 
 await execClean();
