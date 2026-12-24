@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_parameter_structured_alias.res[0m:[2m5:14-20[0m
+
+  3 [2m│[0m 
+  4 [2m│[0m type rec ok = {y: t2<list<int>>, z: t2<l<int>>}
+  [1;31m5[0m [2m│[0m and t1 = {x: [1;31mt2<int>[0m}
+  6 [2m│[0m and t2<'p> = 'b constraint 'p = l<'b>
+  7 [2m│[0m 
+
+  Constraints are not satisfied in this type.
+  Type t2<int> should be an instance of t2<l<'a>>

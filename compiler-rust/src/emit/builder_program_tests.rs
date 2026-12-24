@@ -3,7 +3,7 @@
 //! `builder_file_tests.rs`; here is what a program of the JS IR does not
 //! show: a form an operand gets later, the walks, the marks and the costs.
 use super::super::builder::tests::replay::{Operands, effects, found, inherited_by, listed, referenced, up_to, walk};
-use super::super::builder::{Below, Builder, J, Kind, List, Row, S, flag, var};
+use super::super::builder::{Below, Builder, J, Kind, List, MISPLACED_SPREAD, Row, S, flag, var};
 use super::super::builder_file::File;
 use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
@@ -341,6 +341,29 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
         "((a + b));",
     ] {
         assert!(texts.iter().any(|text| text.starts_with(expected)), "{expected}: {texts:#?}");
+    }
+}
+
+/// JSX spreads one object, which `Element::spread` says, and no key or child.
+#[test]
+fn a_spread_among_the_keys_or_children_of_an_element_is_a_defect() {
+    for (spread_key, children) in [(true, None), (false, Some(1))] {
+        let build = move |misplaced: bool| {
+            std::panic::catch_unwind(move || {
+                let allocator = Allocator::default();
+                let mut b = Builder::new(&allocator);
+                let (callee, mark, tag, value) = (b.named("jsx", false), b.mark(), b.string("p", 0), b.reference(1, 0));
+                let value = if misplaced { b.spread(value) } else { value };
+                b.push(tag);
+                b.push(value);
+                let shape = Element { children, ..one_child(false, false) };
+                b.jsx(callee, mark, shape, spread_key.then_some(Key::Name(0)).into_iter(), |_| "a", 0);
+            })
+        };
+        assert!(build(false).is_ok());
+        let panic = build(true).expect_err("a defect");
+        let text = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
+        assert_eq!(text, Some(MISPLACED_SPREAD));
     }
 }
 
@@ -750,7 +773,7 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
 
 /// A variable that is printed has a name; one that is not needs none.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "a variable without a name is printed"))]
+#[should_panic(expected = "a variable without a name is printed")]
 fn a_variable_without_a_name_is_not_printed() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
