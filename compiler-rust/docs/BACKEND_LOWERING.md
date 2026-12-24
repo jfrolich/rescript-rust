@@ -646,8 +646,11 @@ The head is in **E** in every legacy pass, so it is lowered once and never
 probed. A structural head (a switch, a catch, a `try`, and a conditional
 unless both branches have an effect) is statements, also when that is one
 expression. An empty block, which J-S3 makes of a pure conditional, is none.
-Used for its effect it still is a statement, so it drops a pure head before it,
-also when only a unit follows (`Free::BareAfterBlock`).
+Used for its effect it still is a statement (`js_output.ml:117-138`): an effect
+before it becomes one too, also when only a unit follows (`Free::AfterBlock`).
+A head without effect before it, or another empty block, leaves neither a value
+nor a statement (`Finished::Empty`), and an effect before that stays a value.
+A switch of which nothing is left is such an empty block.
 
 A `Seq` is free (1.5) when the head has no statements and the second part is
 free.

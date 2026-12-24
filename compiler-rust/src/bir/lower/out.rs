@@ -12,6 +12,11 @@ pub enum Finished {
     False,
     /// Empty output identity.
     Dummy,
+    /// Ordinary fallthrough of an output without a value whose empty blocks
+    /// were opened (compiler/core/js_output.ml:131-137). Only without
+    /// statements does it differ from `False`, which is an empty block there:
+    /// an effect before `Empty` stays a value (js_output.ml:125).
+    Empty,
 }
 /// A contiguous run in StatementStack, including unfilled reserved slots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -656,10 +661,10 @@ pub enum Free<B: Js> {
     /// module: no value at all where a value is used for its effect
     /// (js_output.ml:42, `no_effects_const`).
     Bare(B::E),
-    /// A `Bare` after the empty block of a pure conditional. Used for its
-    /// effect it is a statement that prints nothing
-    /// (compiler/core/js_output.ml:122); read for its value it is that value.
-    BareAfterBlock(B::E),
+    /// A deferred expression after the empty block of a pure conditional,
+    /// which counts only where the whole is used for its effect
+    /// (`Realizer::after_block`).
+    AfterBlock(FreeId),
     /// Deferred conditional combination.
     Cond {
         /// J condition.
@@ -697,6 +702,7 @@ enum RealizeWork<B: Js> {
     Seq(B::E, Cx),
     EffectSeq(B::E, Cx, u32),
     After(Span),
+    AfterBlock,
     Cond(B::E, Cx),
 }
 impl<B: Js> Default for FreePool<B> {
@@ -736,16 +742,6 @@ impl<B: Js> FreePool<B> {
         self.nodes.push(Some(free));
         id
     }
-    /// The deferred `tail` follows the empty block of a pure conditional,
-    /// which only a `Bare` leaves as it is: any other tail has a value or
-    /// statements of its own. Cost: O(1).
-    pub(super) fn after_empty_block(&mut self, tail: &FreeId) {
-        let node = &mut self.nodes[tail.0 as usize];
-        *node = match node.take() {
-            Some(Free::Bare(value)) => Some(Free::BareAfterBlock(value)),
-            node => node,
-        };
-    }
     /// Whether the value of a deferred expression has no effect
     /// (compiler/core/js_analyzer.ml no_side_effect_expression): none of its
     /// parts has one. Nothing is consumed. Cost: one step per deferred part,
@@ -755,7 +751,11 @@ impl<B: Js> FreePool<B> {
         let mut work = smallvec::SmallVec::<[u32; 8]>::from_iter([root.0]);
         while let Some(id) = work.pop() {
             let value = match self.nodes[id as usize].as_ref().expect("a live deferred value") {
-                Free::Leaf(value) | Free::Bare(value) | Free::BareAfterBlock(value) => value,
+                Free::Leaf(value) | Free::Bare(value) => value,
+                Free::AfterBlock(tail) => {
+                    work.push(tail.0);
+                    continue;
+                }
                 Free::Seq { first, second } => {
                     work.push(second.0);
                     first
@@ -794,12 +794,11 @@ impl<B: Js> FreePool<B> {
                     {
                         Free::Leaf(value) => outputs.push(emit.leaf(cx, value)),
                         Free::Bare(value) => outputs.push(emit.bare(cx, value)),
-                        Free::BareAfterBlock(value) => {
-                            let mut out = emit.bare(cx, value);
-                            if out.finished == Finished::Dummy {
-                                out.finished = Finished::False;
+                        Free::AfterBlock(tail) => {
+                            if matches!(cx.cont, super::Cont::Effect(super::Tail::No)) {
+                                work.push(RealizeWork::AfterBlock);
                             }
-                            outputs.push(out);
+                            work.push(RealizeWork::Enter(tail, cx));
                         }
                         Free::Seq { first, second } => {
                             // 3.6: a comma where the value is kept; else the
@@ -834,6 +833,10 @@ impl<B: Js> FreePool<B> {
                 RealizeWork::EffectSeq(first, cx, slot) => {
                     let second = outputs.pop().expect("sequence child");
                     outputs.push(emit.effect_seq(cx, slot, first, second));
+                }
+                RealizeWork::AfterBlock => {
+                    let second = outputs.pop().expect("sequence child");
+                    outputs.push(emit.after_block(second));
                 }
                 RealizeWork::After(head) => {
                     let mut second = outputs.pop().expect("sequence child");
@@ -890,6 +893,9 @@ mod tests {
         }
         fn effect_seq(&mut self, cx: Cx, _: u32, first: <Rows as Js>::E, second: Out<Rows>) -> Out<Rows> {
             self.seq(cx, first, second)
+        }
+        fn after_block(&mut self, second: Out<Rows>) -> Out<Rows> {
+            second
         }
         fn effect(&mut self, first: <Rows as Js>::E) -> Span {
             self.visits.push(Rows::node(first).0);
