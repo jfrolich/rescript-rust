@@ -13,6 +13,7 @@
 use super::Unsupported;
 use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, is_strict_equality, is_zero, nests, recycle, var};
 use super::builder_jsx::through_some_mut;
+use super::builder_equal::Shared;
 use super::builder_program::{Arrow, fun};
 use super::builder_shape::{argument_value_mut, element_value_mut, is_row, property_value_mut};
 use super::raw::RawContext;
@@ -41,6 +42,9 @@ pub(crate) trait Unit {
     /// Whether the block of this tag information is a list cell, whose
     /// fields OCaml does not indent.
     fn is_cons(&self, info: u32) -> bool;
+    /// Whether two ids of the lowering stand for equal things, as OCaml's `=`
+    /// compares them.
+    fn is_one(&self, what: Shared, left: u32, right: u32) -> bool;
 }
 
 /// Where a list stands, as bits.
@@ -657,7 +661,7 @@ impl<'a> Builder<'a> {
             }
             // The module under it is no operand.
             Kind::Named | Kind::Qualified | Kind::Json => return Ok(()),
-            Kind::Bin if row.has(flag::SEAL) => self.seal_binary(expr, row)?,
+            Kind::Bin if row.has(flag::SEAL) => self.seal_binary(expr, row, unit)?,
             Kind::Seq if row.has(flag::SEAL) => self.flatten(expr),
             Kind::Call if row.has(flag::SEAL) => self.write_operator(expr, unit),
             _ => {}
@@ -798,9 +802,9 @@ impl<'a> Builder<'a> {
 
     /// The print form of a binary operation the constructor or a substitution
     /// marked. O(1), and what [`Builder::turn`] costs.
-    fn seal_binary(&mut self, expr: &mut Expression<'a>, row: Row) -> Result<(), Unsupported> {
+    fn seal_binary(&mut self, expr: &mut Expression<'a>, row: Row, unit: &impl Unit) -> Result<(), Unsupported> {
         if chains(row) {
-            if row.payload != TURNED && self.is_nullish_pair(expr)? {
+            if row.payload != TURNED && self.is_nullish_pair(expr, unit) {
                 let (test, _) = sides(expr);
                 let (target, _) = sides(test);
                 let target = std::mem::replace(target, Expression::new_null_literal(SPAN, &self.ast));
@@ -809,7 +813,8 @@ impl<'a> Builder<'a> {
                 self.rewrite(expr, test);
                 return Ok(());
             }
-            return self.turn(expr, row);
+            self.turn(expr, row, unit);
+            return Ok(());
         }
         if row.aux == BinOp::Minus as u8 {
             let (left, right) = sides(expr);
@@ -831,29 +836,15 @@ impl<'a> Builder<'a> {
 
     /// Whether the `||` of `expr` is `x === null || x === undefined`, in
     /// either order, which is one test (`js_dump.ml:811`, `when e1 = e2`).
-    /// `Err` when the two targets are no names, whose equality is not decided
-    /// here. O(1), and the depth of an imported value.
-    fn is_nullish_pair(&self, expr: &Expression<'a>) -> Result<bool, Unsupported> {
-        let Expression::LogicalExpression(node) = expr else { return Ok(false) };
-        let (Expression::BinaryExpression(l), Expression::BinaryExpression(r)) = (&node.left, &node.right) else { return Ok(false) };
+    /// O(1), and [`Builder::is_one_tree`] of the two targets.
+    fn is_nullish_pair(&mut self, expr: &Expression<'a>, unit: &impl Unit) -> bool {
+        let Expression::LogicalExpression(node) = expr else { return false };
+        let (Expression::BinaryExpression(l), Expression::BinaryExpression(r)) = (&node.left, &node.right) else { return false };
         if node.operator != LogicalOperator::Or || ![&node.left, &node.right].into_iter().all(|side| is_strict_equality(self.row(side))) {
-            return Ok(false);
+            return false;
         }
         let pair = (self.row(&l.right).kind, self.row(&r.right).kind);
-        if !matches!(pair, (Kind::Null, Kind::Undefined) | (Kind::Undefined, Kind::Null)) {
-            return Ok(false);
-        }
-        let (x, y) = (self.row(&l.left), self.row(&r.left));
-        let same = match (x.kind, y.kind) {
-            (Kind::Var, Kind::Var) => x.payload == y.payload,
-            (Kind::Named, Kind::Named) => matches!(
-                (&l.left, &r.left),
-                (Expression::Identifier(x), Expression::Identifier(y)) if x.name == y.name
-            ),
-            (Kind::Qualified, Kind::Qualified) => super::builder_program::is_same_import(&l.left, &r.left),
-            _ => false,
-        };
-        if same { Ok(true) } else { Err(Unsupported("nullish comparison target equality")) }
+        matches!(pair, (Kind::Null, Kind::Undefined) | (Kind::Undefined, Kind::Null)) && self.is_one_tree(&l.left, &r.left, unit)
     }
 
     /// Turn a chain of an operator until its right operand is none:
@@ -863,7 +854,7 @@ impl<'a> Builder<'a> {
     /// prints as its value is no node to OCaml. One step per turn: each puts
     /// one operator on the left for good, so a chain costs its length however
     /// it nests.
-    fn turn(&mut self, expr: &mut Expression<'a>, row: Row) -> Result<(), Unsupported> {
+    fn turn(&mut self, expr: &mut Expression<'a>, row: Row, unit: &impl Unit) {
         loop {
             let (left, right) = sides(expr);
             while self.row(right).kind == Kind::Optional
@@ -875,8 +866,8 @@ impl<'a> Builder<'a> {
             let id = right.node_id().index();
             let inner = self.rows[id];
             // `x == null` for `x === null || x === undefined` is one test.
-            if inner.kind != Kind::Bin || inner.aux != row.aux || self.is_nullish_pair(right)? {
-                return Ok(());
+            if inner.kind != Kind::Bin || inner.aux != row.aux || self.is_nullish_pair(right, unit) {
+                return;
             }
             self.steps += 1;
             let (second, third) = sides(right);

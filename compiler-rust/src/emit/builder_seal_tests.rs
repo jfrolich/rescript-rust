@@ -558,6 +558,9 @@ impl Unit for Names {
     fn is_cons(&self, _: u32) -> bool {
         false
     }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
+    }
 }
 
 const PURE_DEAD: u8 = (UsedStats::DeadPure as u8) << 2;
@@ -1413,7 +1416,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
         )]
     });
     // Two references until then: both are replaced, and one alone.
-    for (uses, text) in [(2, "v5 == null;"), (1, "")] {
+    for (uses, text) in [(2, "v5 == null;"), (1, "v40 === null || v5 === undefined;")] {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let (x, null) = (b.reference(LATER, 0), b.null());
@@ -1423,12 +1426,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
         let value = b.bin(BinOp::Or, left, right);
         let mut statement = b.exp(value);
         assert_eq!(b.substitute(&mut statement, LATER, uses, |b| b.reference(5, 0)), uses);
-        if uses == 2 {
-            assert_eq!(seal(&mut b, [statement]), text);
-        } else {
-            let unit = list(&mut b, [statement]);
-            assert!(b.seal(unit, &Names::new()).is_err(), "two names");
-        }
+        assert_eq!(seal(&mut b, [statement]), text);
     }
     // As an operand of a chain, on either side.
     prints("v1() || v5 == null || v2();", |b, when| {
@@ -1450,15 +1448,15 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
             b.exp(value)
         })]
     });
-    // Of two targets nobody has said to be one, or not.
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let (left, other, undefined) = (is_null(&mut b), b.reference(6, 0), b.undefined(false));
-    let right = test(&mut b, other, undefined);
-    let value = b.bin(BinOp::Or, left, right);
-    let statement = b.exp(value);
-    let unit = list(&mut b, [statement]);
-    assert_eq!(b.seal(unit, &Names::new()).err().map(|reason| reason.0), Some("nullish comparison target equality"));
+    // Of two names.
+    prints("v5 === null || v6 === undefined;", |b, when| {
+        [when.over(b, is_null, |b, left| {
+            let (other, undefined) = (b.reference(6, 0), b.undefined(false));
+            let right = test(b, other, undefined);
+            let value = b.bin(BinOp::Or, left, right);
+            b.exp(value)
+        })]
+    });
 }
 
 /// The parts of the nodes nothing is decided about are visited: the index an
