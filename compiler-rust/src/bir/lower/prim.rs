@@ -704,14 +704,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
-        Ok(self.primitive_result(
-            cx,
-            self.statements.since(Span {
-                start: statements.start,
-                len: 0,
-            }),
-            value,
-        ))
+        let run = self.statements.since(Span { start: statements.start, len: 0 });
+        if matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && !self.statements.has_statements(run)
+        {
+            self.statements.remove_empty(run);
+            return Ok(self.probe_member(cx, value));
+        }
+        Ok(self.primitive_result(cx, run, value))
     }
 
     /// C: declare_compiled, assign_compiled, return_compiled: conv after sequencing.

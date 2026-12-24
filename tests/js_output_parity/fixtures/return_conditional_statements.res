@@ -150,3 +150,73 @@ let pureTestEffect = (x, y) => {
   }
   a(9)
 }
+
+// A discarded variable, function or member of a module after a call has no
+// output at all.
+let discarded = n =>
+  if c() {
+    ignore({
+      b(2)
+      n
+    })
+  } else {
+    a(1)
+  }
+
+let discardedFunction = n =>
+  if c() {
+    ignore({
+      b(2)
+      x => x + n
+    })
+  } else {
+    a(1)
+  }
+
+let discardedMember = () =>
+  if c() {
+    ignore({
+      b(2)
+      List.length
+    })
+  } else {
+    a(1)
+  }
+
+// A sequence that ends in one has none either.
+let discardedNested = n =>
+  if c() {
+    {
+      b(2)
+
+      {
+        ignore(() => ignore(c() ? 1 : 2))
+      }
+    }
+
+    a(3)
+  } else {
+    b(2)
+
+    {
+      ignore(n)
+    }
+    a(3)
+  }
+
+let rec discardedInLoop = (x, n) =>
+  if n > 5 {
+    discardedInLoop(x, n - 1)
+  } else if x {
+    switch n {
+    | 1 | 2 => a(2)
+    | 3 =>
+      ignore({
+        b(2)
+        n
+      })
+    | _ => a(1)
+    }
+  } else {
+    b(2)
+  }

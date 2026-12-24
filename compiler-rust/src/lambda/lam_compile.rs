@@ -4405,32 +4405,13 @@ impl LambdaCompiler {
 
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body_compiled = self.compile_effect_output(a, body);
-                let mut prelude = binding.block;
-                if binding.finished == OutputFinished::True {
-                    return Compiled {
-                        prelude,
-                        expr: JE::undefined(false, &mut self.j),
-                        finished: OutputFinished::True,
-                    };
-                }
-                prelude.extend(body_compiled.prelude);
-                Compiled {
-                    prelude,
-                    expr: body_compiled.expr,
-                    finished: body_compiled.finished,
-                }
+                self.append_effect_body(binding, body_compiled)
             }
             Node::LetRec { ids, values, body } => {
                 let bindings = letrec_bindings(a, ids, values);
                 let bindings = self.compile_recursive_bindings_output(a, &bindings);
-                let mut body = self.compile_effect_output(a, body);
-                if bindings.finished == OutputFinished::True {
-                    let mut output = self.statements_output(bindings.block);
-                    output.finished = OutputFinished::True;
-                    return output;
-                }
-                body.prelude.splice(0..0, bindings.block);
-                body
+                let body = self.compile_effect_output(a, body);
+                self.append_effect_body(bindings, body)
             }
             Node::Apply { func, args, info } => self.compile_apply_call(a, func, args, info),
             Node::If { cond, then_, else_ } => {
@@ -4438,13 +4419,6 @@ impl LambdaCompiler {
             }
             Node::Sequence(first, second) => {
                 let first = self.compile_effect_output(a, first);
-                if !first.prelude.is_empty()
-                    && matches!(a.node(second), Node::Const(_) | Node::Var(_))
-                {
-                    // js_output.ml:46 and 121: the output of a constant or a
-                    // variable is `dummy`, which leaves the first part as is.
-                    return first;
-                }
                 let second = self.compile_effect_output(a, second);
                 self.append_effect_output(first, second)
             }
@@ -4518,8 +4492,51 @@ impl LambdaCompiler {
                 // location also as a part of a comma expression.
                 let mut compiled = self.compile_expr(a, lam);
                 compiled.expr = effect_value_without_unit(&mut self.j, compiled.expr);
+                if compiled.prelude.is_empty() && self.is_dummy_output(a, lam, compiled.expr) {
+                    compiled.expr = JE::undefined(false, &mut self.j);
+                    compiled.finished = OutputFinished::Dummy;
+                }
                 compiled
             }
+        }
+    }
+
+    /// Whether OCaml's output of `lam` in effect position is `dummy`
+    /// (js_output.ml:46): for a constant, a variable, a function
+    /// (lam_compile.ml:2015-2067) and the member of a module (424-430 and
+    /// 1829-1834), which `value` reads without a property access. Cost: two
+    /// node reads.
+    fn is_dummy_output(&self, a: &LamArena, lam: Lam, value: Expr) -> bool {
+        match a.node(lam) {
+            Node::Const(_) | Node::Var(_) | Node::Function { .. } => true,
+            Node::Prim { info, .. } => {
+                matches!(
+                    a.prim_payload(info).primitive,
+                    Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. })
+                ) && !matches!(self.j.ek(value), ExprKind::StaticIndex(..))
+            }
+            _ => false,
+        }
+    }
+
+    /// `Js_output.append_output` (js_output.ml:118-138) of a binding and the
+    /// output of its body. Cost: that of `BlockOutput::append`, one move per
+    /// statement of the body.
+    fn append_effect_body(&mut self, binding: BlockOutput, body: Compiled) -> Compiled {
+        let body_expr = body.expr;
+        let output = binding.append(BlockOutput {
+            block: body.prelude,
+            finished: body.finished,
+        });
+        let expr = if output.finished == OutputFinished::True {
+            JE::undefined(false, &mut self.j)
+        } else {
+            body_expr
+        };
+        Compiled {
+            prelude: output.block,
+            expr,
+            finished: output.finished,
         }
     }
 
@@ -4535,6 +4552,14 @@ impl LambdaCompiler {
         }
 
         let first_is_pure = js_expr_no_side_effects(&self.j, first.expr);
+        // js_output.ml:121: `dummy` leaves the first part as it is. A value
+        // without effects is dropped here and not where it is printed.
+        if second.prelude.is_empty()
+            && second.finished == OutputFinished::Dummy
+            && !(first.prelude.is_empty() && first_is_pure)
+        {
+            return first;
+        }
         if first.prelude.is_empty() {
             if first_is_pure {
                 return second;
