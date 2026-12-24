@@ -6133,7 +6133,7 @@ fn touch_manifest_cyclic_abbrev_check(
         }
         seen.push(current_repr);
         let Ok(Some(expanded)) =
-            crate::types::ctype::expand_abbrev_opt_once(ctx, env, current_repr)
+            crate::types::ctype::expand_abbrev_opt_once(ctx, env, current_repr, crate::types::ctype::Clash::Undo)
         else {
             if let crate::types::type_expr::TypeDesc::Tconstr { path, .. } =
                 &*ctx.get_desc(current_repr)
@@ -6583,7 +6583,7 @@ fn check_well_founded(
                         }
                         arg_exn
                     };
-                    match crate::types::ctype::expand_abbrev_opt_once(ctx, self.env, ty) {
+                    match crate::types::ctype::expand_abbrev_opt_once(ctx, self.env, ty, crate::types::ctype::Clash::Keep) {
                         Ok(Some(expanded)) => {
                             let ty0 = if parents.is_empty() { ty } else { ty0 };
                             self.check(ty0, &parents.update(ty), expanded)
@@ -6645,11 +6645,15 @@ fn check_well_founded(
         to_check,
         visited: im_rc::HashMap::new(),
     };
+    let snapshot = ctx.snapshot_type_state();
     match checker.check(ty, &WellFoundedParents::new(), ty) {
         Ok(()) => Ok(()),
         // "Will be detected by check_recursion" (typedecl.ml:990-992), or by
-        // `check_constraints`.
-        Err(Stop::Clash) => Ok(()),
+        // `check_constraints`: nothing of the walk is left.
+        Err(Stop::Clash) => {
+            ctx.restore_type_state(snapshot);
+            Ok(())
+        }
         Err(Stop::Error(error)) => Err(error),
     }
 }

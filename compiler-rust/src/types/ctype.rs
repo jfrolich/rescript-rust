@@ -640,7 +640,7 @@ fn unify_newtypes(
     }
     let expand_first = find_newtype_level(ctx, env, &p1) >= find_newtype_level(ctx, env, &p2);
     let expanded = if expand_first { t1 } else { t2 };
-    match try_expand_head_traced(ctx, env, expanded, ExpandHeadMode::Unify) {
+    match try_expand_head_traced(ctx, env, expanded, ExpandHeadMode::Unify, Clash::Keep) {
         Ok(Some(expansion)) => {
             let expansion = ctx.repr(expansion);
             Some(if expand_first {
@@ -2350,6 +2350,16 @@ thread_local! {
     static OCCUR_MARKS: std::cell::RefCell<OccurMarks> = std::cell::RefCell::new(OccurMarks::default());
 }
 
+/// Why the occurs check ends.
+enum OccurStop {
+    /// OCaml's `Occur`.
+    Occur,
+    /// `Unify` of an expansion: it leaves the check, because `occur_rec`
+    /// expands with `try_expand_once` and catches `Occur` only
+    /// (compiler/ml/ctype.ml:1397-1404).
+    Clash(Box<TypeError>),
+}
+
 pub(crate) fn occur_check(
     ctx: &TypeContext,
     env: Option<&Env>,
@@ -2364,10 +2374,10 @@ pub(crate) fn occur_check(
         visited: &mut Vec<TypeExprRef>,
         ty0: TypeExprRef,
         ty: TypeExprRef,
-    ) -> Result<(), ()> {
+    ) -> Result<(), OccurStop> {
         let ty = ctx.repr(ty);
         if ty == ty0 {
-            return Err(());
+            return Err(OccurStop::Occur);
         }
         let desc = ctx.get_desc(ty);
         match &*desc {
@@ -2377,7 +2387,7 @@ pub(crate) fn occur_check(
                     return Ok(());
                 }
                 let direct = if visited.contains(&ty) {
-                    Err(())
+                    Err(OccurStop::Occur)
                 } else {
                     visited.push(ty);
                     let mut children = Vec::new();
@@ -2388,18 +2398,17 @@ pub(crate) fn occur_check(
                     visited.pop();
                     result
                 };
-                match direct {
-                    Ok(()) => Ok(()),
-                    Err(()) => {
-                        // `try_expand_head try_expand_once env ty`, then retry.
-                        let expanded = env.and_then(|env| try_expand_head(ctx, env, ty));
-                        match expanded {
-                            Some(expanded) => {
-                                occur_rec(ctx, env, allow_recursive, visited, ty0, expanded)
-                            }
-                            None => Err(()),
-                        }
-                    }
+                let Err(OccurStop::Occur) = direct else {
+                    return direct;
+                };
+                // `try_expand_head try_expand_once env ty`, then retry.
+                let expanded = match env {
+                    Some(env) => try_expand_once(ctx, env, ty, Clash::Keep).map_err(OccurStop::Clash)?,
+                    None => None,
+                };
+                match expanded {
+                    Some(expanded) => occur_rec(ctx, env, allow_recursive, visited, ty0, expanded),
+                    None => Err(OccurStop::Occur),
                 }
             }
             TypeDesc::Tobject { .. } | TypeDesc::Tvariant(_) => Ok(()),
@@ -2496,8 +2505,10 @@ pub(crate) fn occur_check(
         return Ok(());
     }
     let mut visited = Vec::new();
-    occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty)
-        .map_err(|()| TypeError::Unify(vec![]))
+    occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty).map_err(|stop| match stop {
+        OccurStop::Occur => TypeError::Unify(vec![]),
+        OccurStop::Clash(error) => *error,
+    })
 }
 
 /// Match OCaml's `occur_univar` pass before linking a type variable.
@@ -4818,18 +4829,30 @@ enum ExpandHeadMode {
     Optimize,
 }
 
+impl ExpandHeadMode {
+    /// What a clash leaves in the loops that expand a head all the way:
+    /// `expand_head_unif` uses `try_expand_once`, `expand_head` and
+    /// `expand_head_opt` undo it (compiler/ml/ctype.ml:1254-1330).
+    fn head_clash(self) -> Clash {
+        match self {
+            Self::Unify => Clash::Keep,
+            Self::General | Self::Optimize => Clash::Undo,
+        }
+    }
+}
+
 /// The expansion of a head: `Ok(None)` is OCaml's `Cannot_expand`, `Err` its
 /// `Unify`, an argument that is no instance of the declaration's parameter.
 type Expansion = Result<Option<TypeExprRef>, Box<TypeError>>;
 
 /// OCaml `expand_abbrev_gen` (compiler/ml/ctype.ml:1187-1229) without its
-/// instance test. An `Err` has undone what it did, except for
-/// [`ExpandHeadMode::Unify`] ([`subst_with_memo`]).
+/// instance test. `clash` says what an `Err` leaves ([`subst_with_memo`]).
 fn try_expand_head_with_mode(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
+    clash: Clash,
 ) -> Expansion {
     let ty = ctx.repr(ty);
     let desc = ctx.borrow_desc(ty);
@@ -4847,7 +4870,6 @@ fn try_expand_head_with_mode(
             let path = *path;
             let orig_abbrev = *abbrev;
             let lookup_abbrev = proper_abbrevs(ctx, &path, ctx.type_list(args), *abbrev);
-
 
             let private_flag = match mode {
                 ExpandHeadMode::Optimize => PrivateFlag::Private,
@@ -4885,10 +4907,7 @@ fn try_expand_head_with_mode(
                             body: manifest,
                         },
                         ctx.type_list(args),
-                        match mode {
-                            ExpandHeadMode::Unify => Clash::Keep,
-                            ExpandHeadMode::General | ExpandHeadMode::Optimize => Clash::Undo,
-                        },
+                        clash,
                     )
                     .map(Some)
                 };
@@ -5202,14 +5221,15 @@ fn try_expand_head_traced(
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
+    clash: Clash,
 ) -> Result<Option<TypeExprRef>, NoExpansion> {
     if !ctx.trace_gadt_instances() {
-        return Ok(try_expand_head_with_mode(ctx, env, ty, mode)?);
+        return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?);
     }
     let ty = ctx.repr(ty);
     let (path, arity, abbrev) = match &*ctx.borrow_desc(ty) {
         TypeDesc::Tconstr { path, args, abbrev } => (*path, args.len(), *abbrev),
-        _ => return Ok(try_expand_head_with_mode(ctx, env, ty, mode)?),
+        _ => return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?),
     };
     // While tracing, `proper_abbrevs` gives the constructor's own memo.
     let private_flag = match mode {
@@ -5217,7 +5237,7 @@ fn try_expand_head_traced(
         ExpandHeadMode::General | ExpandHeadMode::Unify => PrivateFlag::Public,
     };
     if ctx.has_memorized_expansion(abbrev, private_flag, &path) {
-        return Ok(try_expand_head_with_mode(ctx, env, ty, mode)?);
+        return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?);
     }
     let level = ctx.get_level(ty);
     let set_level = gadt_instance_level(ctx, env, ty);
@@ -5237,7 +5257,7 @@ fn try_expand_head_traced(
         }
         None => set_level,
     };
-    let expanded = try_expand_head_with_mode(ctx, env, ty, mode)?;
+    let expanded = try_expand_head_with_mode(ctx, env, ty, mode, clash)?;
     if let (Some(instance_level), Some(expanded)) = (instance_level, expanded) {
         if equation.is_none() && level < instance_level {
             if abbrev != AbbrevMemoRef::nil() {
@@ -5275,14 +5295,25 @@ impl NoExpansion {
     }
 }
 
-/// OCaml `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `None` for a
-/// clash too.
-fn try_expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
+/// OCaml `try_expand_once` (compiler/ml/ctype.ml:1246-1250): `Ok(None)` for
+/// `Cannot_expand`, `Err` for a clash, which leaves what `clash` says. An
+/// ambiguous GADT instance has no expansion here.
+fn try_expand_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef, clash: Clash) -> Expansion {
     if expands_gadt_instances(ctx, env) {
-        try_expand_head_traced(ctx, env, ty, ExpandHeadMode::General).unwrap_or(None)
+        match try_expand_head_traced(ctx, env, ty, ExpandHeadMode::General, clash) {
+            Err(NoExpansion::Ambiguous(_)) => Ok(None),
+            Err(NoExpansion::Clash(error)) => Err(error),
+            Ok(expanded) => Ok(expanded),
+        }
     } else {
-        try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::General).unwrap_or(None)
+        try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::General, clash)
     }
+}
+
+/// OCaml `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `None` for a
+/// clash too, which leaves nothing.
+fn try_expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
+    try_expand_once(ctx, env, ty, Clash::Undo).unwrap_or(None)
 }
 
 /// Fully expand a type through all aliases until it can't be expanded further.
@@ -5293,17 +5324,20 @@ pub fn expand_head_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option
 }
 
 /// OCaml `try_expand_once_opt` (compiler/ml/ctype.ml:1318-1322): `Ok(None)`
-/// for `Cannot_expand`, `Err` for `Unify`.
+/// for `Cannot_expand`, `Err` for `Unify`. OCaml's is [`Clash::Keep`]; a
+/// caller that goes on after a clash, and has no snapshot of its own, passes
+/// [`Clash::Undo`].
 pub(crate) fn expand_abbrev_opt_once(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
+    clash: Clash,
 ) -> Result<Option<TypeExprRef>, Box<TypeError>> {
     let ty = ctx.repr(ty);
     // OCaml compiler/ml/ctype.ml:4165 calls `expand_abbrev_opt` from
     // `cyclic_abbrev`; ctype.ml:1464-1478 defines that as the Private
     // expansion path through `Env.find_type_expansion_opt`.
-    try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Optimize)
+    try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Optimize, clash)
         .map(|expanded| expanded.map(|expanded| ctx.repr(expanded)))
 }
 
@@ -5397,7 +5431,7 @@ pub(crate) fn cyclic_abbrev(ctx: &TypeContext, env: &Env, id: &Ident, ty: TypeEx
         {
             return true;
         }
-        match expand_abbrev_opt_once(ctx, env, ty) {
+        match expand_abbrev_opt_once(ctx, env, ty, Clash::Keep) {
             // `Unify _ -> true` (ctype.ml:4271).
             Err(_) => return true,
             Ok(Some(expanded)) => {
@@ -6597,7 +6631,7 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tconstr { path: p1, .. }, _) if generic_private_abbrev(ctx, env, p1) => {
-            match try_expand_head_with_mode(ctx, env, t1, ExpandHeadMode::Optimize).unwrap_or(None) {
+            match expand_abbrev_opt_once(ctx, env, t1, Clash::Undo).unwrap_or(None) {
                 Some(expanded) => subtype_rec(ctx, env, subtypes, trace, expanded, t2, cstrs),
                 None => {
                     push_subtype_cstr(cstrs, trace, t1, t2, None);
@@ -7603,7 +7637,7 @@ fn expand_head_plain(
         }
         seen[seen_len] = current;
         let seen_len = seen_len + 1;
-        match try_expand_head_with_mode(ctx, env, current, mode).map_err(|error| (current, error))? {
+        match try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash()).map_err(|error| (current, error))? {
             Some(expanded) => {
                 let expanded = ctx.repr(expanded);
                 if expanded == current {
@@ -7632,7 +7666,7 @@ fn expand_head_plain_past_seen(
     mode: ExpandHeadMode,
 ) -> Result<TypeExprRef, (TypeExprRef, Box<TypeError>)> {
     while let Some(expanded) =
-        try_expand_head_with_mode(ctx, env, current, mode).map_err(|error| (current, error))?
+        try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash()).map_err(|error| (current, error))?
     {
         let expanded = ctx.repr(expanded);
         if expanded == current {
@@ -7731,7 +7765,7 @@ fn expand_head_traced<const PROPAGATE: bool>(
             }
             seen[seen_len] = current;
             let seen_len = seen_len + 1;
-            match try_expand_head_traced(ctx, env, current, mode) {
+            match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
                 Ok(Some(expanded)) => {
                     let expanded = ctx.repr(expanded);
                     if expanded == current {
@@ -7775,7 +7809,7 @@ fn expand_head_traced_past_seen<const PROPAGATE: bool>(
     mode: ExpandHeadMode,
 ) -> Result<TypeExprRef, NoExpansion> {
     loop {
-        match try_expand_head_traced(ctx, env, current, mode) {
+        match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
             Ok(Some(expanded)) => {
                 let expanded = ctx.repr(expanded);
                 if expanded == current {
@@ -8171,9 +8205,8 @@ struct AbbrevDefinition<'a> {
 ///
 /// `Err` is OCaml's `Unify`: an argument that is no instance of a constrained
 /// parameter (ctype.ml:1129-1130), or a body that contains the type itself.
-/// With `Clash::Keep` the clash leaves what the unification did and the memo,
-/// as `try_expand_once` does; with `Clash::Undo` nothing of it is left
-/// (`try_expand_safe`, ctype.ml:1254-1260).
+/// `clash` says what the clash leaves: all of it, as `try_expand_once` does,
+/// or nothing (`try_expand_safe`, ctype.ml:1254-1260).
 fn subst_with_memo(
     ctx: &TypeContext,
     env: &Env,
@@ -8258,8 +8291,10 @@ fn subst_with_memo(
 
 /// What a clash in [`subst_with_memo`] leaves behind.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Clash {
+pub(crate) enum Clash {
+    /// What the unification did, and the memo.
     Keep,
+    /// Nothing.
     Undo,
 }
 
