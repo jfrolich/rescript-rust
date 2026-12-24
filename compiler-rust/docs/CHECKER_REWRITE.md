@@ -13278,7 +13278,11 @@ every argument in one copy session, as OCaml does (ctype.ml:978-979).
     compares them after each unit. `Decls::row_of` answers a row of kind
     `VARIANT` for them. `Unknown` states its result
     (predef.ml:345-365), so its argument is no parameter:
-    `MEMBER_RESULT` marks it. It is the only GADT constructor before R6c.
+    `MEMBER_RESULT` marks it. It is the only GADT constructor before R6c,
+    and until then a pattern that names a constructor with this mark
+    declines as `GadtConstructor`: `instance_constructor` has no
+    `in_pattern` arm (ctype.ml:951-977), which makes such an argument an
+    existential type. An expression that builds one needs nothing.
     `predefined_constructors_agree_with_todays_checker` compares all of
     them through a use of each.
 41. **The `shape` line needs nothing.** 10.6 took a declaration's shape
@@ -13333,6 +13337,10 @@ OCaml accepts**, for the cause of 10.13, decision 23; the smallest is
 
 **Owed.** Binding constructors in scope, their unused warnings, the call
 of `instance_constructor` at a use and the attribute OCaml adds to a variant
-shaped like `option` (datarepr.ml:194-215): R5b. GADT constructors: R6c.
+shaped like `option` (datarepr.ml:194-215): R5b. So are the nine predefined
+exceptions (`Not_found`, `Failure`, `JsExn` and the others of
+`common_initial_env`, compiler/ml/predef.ml), which are constructors in
+scope over the types built here. GADT constructors, and a pattern on
+`Unknown`: R6c.
 Runtime attributes, spreads and inline records: R6e. The checks of a
 generalized group: R5a-6 to R5a-8.

@@ -562,7 +562,7 @@ impl Checker {
     /// the generations and `path_clock`, with the tables they date (`marks`,
     /// `instance_marks`, `renaming`, `path_entries`: a row of an older
     /// generation is no row). `Graph::mode` stays the caller's. No
-    /// speculation may be open ([`Graph::clear_instances`] asserts it).
+    /// speculation may be open ([`Graph::reset`] asserts it).
     /// O(1) a pool, plus the entries of the pair sets the unit left (none
     /// outside pattern mode and relations). No pool is freed. (R5a-3)
     pub fn reset(&mut self, prefix: &Prefix) {

@@ -318,6 +318,11 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
+        ("type t<'a> = A('a) constraint 'a = int", Constraint),
+        (
+            "type rec s = S(t<int>) and t<'a> = A('a) constraint 'a = int",
+            Constraint,
+        ),
         ("@unboxed type t = A(int)", Unboxed),
         ("@tag(\"kind\") type t = A | B(int)", VariantRuntime),
     ] {
@@ -352,12 +357,16 @@ fn an_installed_variant_is_a_datatype() {
 }
 
 /// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
-/// declaration and of a constructor.
+/// declaration and of a constructor. One argument less is built, and its row
+/// has all of them: 65,535 is 255 in 8 bits.
 #[test]
 fn an_arity_of_more_than_sixteen_bits_is_not_built() {
     let constructor = |n: usize| format!("type t = A({})\n", list(n, ", ", |_| "int".to_string()));
     let mut side = NewSide::new();
     side.check_only(&constructor(65_535));
+    let row = side.decls.row_of(side.decls.group);
+    let member = side.decls.members[row.members as usize];
+    assert_eq!(member.types().len(), 65_535);
     side.decls
         .reset(&mut side.c, &mut side.scopes, &mut side.st);
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));

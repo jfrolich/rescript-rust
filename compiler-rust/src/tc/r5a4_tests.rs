@@ -431,6 +431,11 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
+        ("type t<'a> = {x: 'a} constraint 'a = int", Constraint),
+        (
+            "type rec s = {t: t<int>} and t<'a> = {x: 'a} constraint 'a = int",
+            Constraint,
+        ),
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
         ("@foo @tag(\"x\") type t = {x: int}", VariantRuntime),
