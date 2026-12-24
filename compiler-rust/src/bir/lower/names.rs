@@ -252,9 +252,8 @@ impl Log {
         ScopeId(self.homes[var.index()])
     }
 
-    /// `resolve` of a home `settle` has read. Cost: O(1): that call left the
-    /// path at one step.
-    /// The program for a variable nothing binds.
+    /// `resolve` of a home `settle` has read; the program for a variable
+    /// nothing binds. Cost: O(1): that call left the path at one step.
     fn standing(&self, mut home: u32) -> usize {
         while let Some(row) = self.rows.get(home as usize) {
             if row.flags & ScopeRow::MERGED == 0 {

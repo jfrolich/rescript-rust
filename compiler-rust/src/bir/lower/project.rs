@@ -121,7 +121,8 @@ const OUTSIDE: u8 = 2;
 /// bytes of its name. For a block of a recursive group the functions around
 /// each read, each once per block ([`stands_before`]); in a unit that
 /// preserves JSX the owners of each read, each once ([`in_tag`]), and one
-/// write per node. O(1) in a unit without such a declaration. Nothing is
+/// write per node. A unit with such a recursive block writes once per function
+/// of it. O(1) in a unit without such a declaration. Nothing is
 /// allocated once the storage has held a unit of this size, but the
 /// variables.
 pub(crate) fn project<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, mut fresh: Fresh<'_>) {
@@ -172,7 +173,6 @@ impl Projections {
         });
         let Some(Some(info)) = info else { return };
         let home = a.js_scope.as_ref().expect("lowering scope").names.home(var);
-        let captured = a.vars.flags(var).0 & VarFlags::CAPTURED;
         let mut own = 0;
         for index in first..self.elements.len() {
             if !matches!(self.elements[index], Element::Own(_)) {
@@ -181,7 +181,6 @@ impl Projections {
             own += 1;
             self.spell(a, fresh.name(a, var), info, index - first);
             let variable = fresh.variable(a, Name::new(&self.spelling));
-            a.vars.flags[variable.index()].0 |= captured;
             a.js_scope.as_mut().expect("lowering scope").names.set_home(variable, home);
             self.elements[index] = Element::Own(variable);
         }
@@ -213,8 +212,10 @@ impl Projections {
 
     /// The reads of the block `at`, among the references recorded before
     /// `last`. One that an assignment writes, `x[0] = v`, is a place and
-    /// stays, and so does every read of that position, wherever it stands: the
-    /// variable of the element, or its copy, is not what the block holds then
+    /// stays, and so does every read of that position that is left, wherever it
+    /// stands: the variable of the element, or its copy, is not what the block
+    /// holds then. A read that a pass on the Lambda term has folded is gone:
+    /// it is the element the block was built with
     /// (`Substitute::written`; OCaml writes `a = v`, THREE_TREES 11.4, "forms
     /// where OCaml's program does not run"). So the targets are found first.
     ///
