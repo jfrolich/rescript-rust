@@ -19,15 +19,14 @@ use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::{node::NodeId, operator::BinaryOperator};
 
-/// What a release takes out of the unit. 12 bytes.
+/// What a release takes out of the unit. A name the unit does not bind is not
+/// told, by a release or by a copy: nobody counts it. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Released {
     /// A reference to a variable, by its site.
     Var { variable: u32, site: u32 },
     /// A reference to an imported module or to a member of one, by its site.
     Import { import: u32, site: u32 },
-    /// A name the unit does not bind.
-    Named,
     /// A `Some(value)` that prints as a call.
     Wrapped,
     /// The variable a range loop declares, which the loop reads and writes
@@ -226,9 +225,8 @@ impl<'a> Builder<'a> {
                     self.scratch.dead.push(body);
                 }
                 Kind::Var => given(Released::Var { variable: row.payload, site }),
-                Kind::Named => given(Released::Named),
                 Kind::Qualified => given(Released::Import { import: self.imported[row.payload as usize].import, site }),
-                Kind::Json | Kind::Raw => {}
+                Kind::Named | Kind::Json | Kind::Raw => {}
                 _ => {
                     if row.kind == Kind::Optional && row.aux == 0 {
                         given(Released::Wrapped);
@@ -236,11 +234,11 @@ impl<'a> Builder<'a> {
                     if let Some(target) = self.written(expr, row) {
                         count += 1;
                         let (row, site) = self.rows.with_fact(target as usize);
-                        given(match row.kind {
-                            Kind::Var => Released::Var { variable: row.payload, site },
-                            Kind::Qualified => Released::Import { import: self.imported[row.payload as usize].import, site },
-                            _ => Released::Named,
-                        });
+                        match row.kind {
+                            Kind::Var => given(Released::Var { variable: row.payload, site }),
+                            Kind::Qualified => given(Released::Import { import: self.imported[row.payload as usize].import, site }),
+                            _ => {}
+                        }
                     }
                     Self::each_operand_node(expr, |part| work.push(part));
                 }

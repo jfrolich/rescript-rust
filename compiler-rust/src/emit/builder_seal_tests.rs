@@ -1911,8 +1911,7 @@ fn a_release_gives_back_what_the_tree_held() {
     // and its value.
     assert_eq!(b.release(literal, |released| given.push(released)), 7);
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Var { variable: 5, .. })).count(), 1);
-    assert_eq!(given.iter().filter(|given| matches!(given, Released::Named)).count(), 1);
-    assert_eq!((given.len(), given[0]), (3, Released::Function(0)));
+    assert_eq!((given.len(), given[0]), (2, Released::Function(0)));
 
     // A test for `null` and `undefined` is of two references.
     let (left, right, null, undefined) = (b.reference(5, 0), b.reference(5, 0), b.null(), b.undefined(false));

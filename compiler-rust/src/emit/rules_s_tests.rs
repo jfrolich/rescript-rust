@@ -327,14 +327,13 @@ fn new_text<'a>(b: &mut Builder<'a>, pool: &mut Pool, list: List) -> String {
     text(b, function)
 }
 
-/// The variables, names and functions `given` tells of, sorted.
+/// The variables and functions `given` tells of, sorted.
 fn told(given: &[Released]) -> Vec<u32> {
     let mut told: Vec<u32> = given
         .iter()
         .map(|given| match given {
             Released::Var { variable, .. } => *variable,
             Released::Binder(variable) => 1_000 + variable,
-            Released::Named => 2_000,
             Released::Function(_) => 3_000,
             Released::Import { import, .. } => 4_000 + import,
             Released::Wrapped | Released::Counter(_) => unreachable!("nothing here is one"),

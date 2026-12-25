@@ -115,13 +115,13 @@ impl Ground for Pool {
 }
 
 /// What is told when `reference` goes; the sites of a test are 0.
-fn as_released(reference: Reference) -> Released {
-    match reference {
+fn as_released(reference: Reference) -> Option<Released> {
+    Option::Some(match reference {
         Reference::Var { variable, .. } => Released::Var { variable, site: 0 },
         Reference::Import { import, .. } => Released::Import { import, site: 0 },
-        Reference::Named { .. } => Released::Named,
+        Reference::Named { .. } => return Option::None,
         Reference::Function(header) => Released::Function(header),
-    }
+    })
 }
 
 impl Fresh for Pool {
@@ -434,7 +434,7 @@ const _: () = assert!(fun::METHOD != 0);
 /// The references and function literals at or below `value`.
 fn references<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<Released> {
     let mut found = Vec::new();
-    b.references(value, |_, reference| found.push(as_released(reference)));
+    b.references(value, |_, reference| found.extend(as_released(reference)));
     found
 }
 
