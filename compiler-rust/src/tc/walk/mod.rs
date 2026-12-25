@@ -15,6 +15,7 @@ use super::decl::Decls;
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Speculation, Ty};
 use super::name_table::Name;
+use super::names::PathErrorKind;
 use super::pattern::Pats;
 use super::possible::Possible;
 use super::scope::Binder;
@@ -36,7 +37,9 @@ mod construct;
 mod expr;
 mod record;
 pub mod rows;
+pub mod rules;
 pub mod typetexp;
+pub mod value;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
 pub const RECORD_ALLOWED: u32 = 1;
@@ -103,7 +106,8 @@ pub const NONEXPANSIVE: u32 = 1;
 #[repr(C)]
 pub struct Typed {
     pub ty: Ty,
-    /// [`NONEXPANSIVE`].
+    /// [`NONEXPANSIVE`]; bits 8 to 15 are the rule of the value the node is
+    /// ([`rules`]).
     pub flags: u32,
 }
 
@@ -124,6 +128,8 @@ pub enum FrameKind {
     /// `e.l = e`.
     SetField,
     Switch,
+    /// `(e: t)`.
+    Constraint,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -176,6 +182,17 @@ pub enum ErrorKind {
     /// A module of a path (compiler/ml/typetexp.ml:65-85). `a`:
     /// which one and why, `names::PathError::word`.
     UnboundModule,
+    // Annotations (`Typetexp.error`).
+    /// `a`: `names::PathError::word`.
+    UnboundType,
+    TypeArityMismatch,
+    UnboundTypeVariable,
+    InvalidVariableName,
+    TypeMismatch,
+    AliasTypeMismatch,
+    CannotQuantify,
+    /// `@as(..) _` outside an external.
+    FixedArgument,
     LiteralOverflow,
     UnknownLiteral,
     /// `a`: the `Name`.
@@ -256,7 +273,13 @@ pub struct WalkState {
     pub matching: Matching,
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
+    /// By external of `exports`, in order: `prim_arity`, shifted by one, and
+    /// `prim_from_constructor` ([`value::arity`]).
+    pub arities: Vec<u32>,
     pub schemes: Vec<Scheme>,
+    /// By index into `schemes`: the rule of an external ([`rules`]). A scheme
+    /// beyond the end has none.
+    pub rules: Vec<u8>,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
     /// name. Kept for the worker with `pattern_group`, which only grows.
@@ -290,6 +313,15 @@ pub struct WalkState {
 }
 
 impl WalkState {
+    /// Give the last scheme its rule. Amortized O(1).
+    fn set_rule(&mut self, scheme: u32, rule: u8) {
+        debug_assert_eq!(scheme as usize + 1, self.schemes.len());
+        if rule != 0 {
+            self.rules.resize(scheme as usize, 0);
+            self.rules.push(rule);
+        }
+    }
+
     /// Forget the unit. O(1) a pool. The pattern names every field.
     pub fn reset(&mut self) {
         let WalkState {
@@ -301,7 +333,9 @@ impl WalkState {
             variables,
             matching: _,
             exports,
+            arities,
             schemes,
+            rules,
             templates,
             named: _,
             pattern_group: _,
@@ -323,7 +357,9 @@ impl WalkState {
         cases.clear();
         variables.clear();
         exports.clear();
+        arities.clear();
         schemes.clear();
+        rules.clear();
         templates.clear();
         *weak = false;
         *error = None;
@@ -381,7 +417,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::If
                 | FrameKind::Parts
                 | FrameKind::Field
-                | FrameKind::Switch => {}
+                | FrameKind::Switch
+                | FrameKind::Constraint => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -488,8 +525,10 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
-            | ExpressionDesc::Pexp_sequence(..)
-            | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
+            | ExpressionDesc::Pexp_sequence(..) => Declined::Expression,
+            ExpressionDesc::Pexp_constraint(parts) => {
+                return self.enter_constraint(node, parts.0, parts.1, walk);
+            }
             ExpressionDesc::Pexp_match((matched, _)) => {
                 return Ok(self.enter_switch(node, *matched, walk));
             }
@@ -560,6 +599,7 @@ impl<'a> Walker<'a> {
             FrameKind::Field => self.resume_field(child),
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
+            FrameKind::Constraint => self.resume_constraint(child),
         }
     }
 
@@ -601,7 +641,9 @@ impl<'a> Walker<'a> {
         match self.annot.c.unify(left, right) {
             Ok(()) => Ok(()),
             Err(_clash) => {
-                let loc = self.annot.arena.get_pat(node).ppat_loc.0;
+                // `pat_loc`: under an annotation that of the pattern in it.
+                let pat = self.w.rows.pats[node.0 as usize].pat;
+                let loc = self.w.pats.locs[pat as usize];
                 Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
             }
         }
@@ -619,9 +661,11 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `Expr_type_clash` at `node`. O(1).
+    /// `Expr_type_clash` at `node`: where the outermost annotation of it is, else
+    /// where it is itself (`proper_exp_loc`, compiler/ml/typecore.ml:2461-2467).
     #[cold]
     pub fn clash(&mut self, node: ExprIdx) -> Stop {
+        let node = self.unwrapped(node, false);
         let loc = self.location(node);
         self.refuse(ErrorKind::ExprTypeClash, loc, NONE)
     }
@@ -629,6 +673,49 @@ impl<'a> Walker<'a> {
     /// Where `node` stands (`exp_loc`). O(1).
     pub fn location(&self, node: ExprIdx) -> u32 {
         self.annot.arena.get_expanded_expr(node).pexp_loc.0
+    }
+
+    /// `exp_loc` of what `node` is typed to: braces and an annotation leave the
+    /// expression in them (compiler/ml/typecore.ml:2627, 3561).
+    #[cold]
+    pub fn typed_location(&self, node: ExprIdx) -> u32 {
+        self.location(self.unwrapped(node, true))
+    }
+
+    /// The expression in the braces around it, and with `annotations` in those
+    /// too. For an error only: O(those around it).
+    #[cold]
+    fn unwrapped(&self, mut node: ExprIdx, annotations: bool) -> ExprIdx {
+        loop {
+            node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
+                ExpressionDesc::Pexp_braces(braces) => braces.expr,
+                ExpressionDesc::Pexp_constraint(parts) if annotations => parts.0,
+                _ => return node,
+            };
+        }
+    }
+
+    /// The answer of an annotation, whose error becomes the unit's. One test.
+    #[inline]
+    pub fn annotated<T>(&mut self, answer: Result<T, Stop>) -> Result<T, Stop> {
+        match answer {
+            Err(Stop::Error) => Err(self.annotation_error()),
+            answer => answer,
+        }
+    }
+
+    /// The error [`Annot`] kept for its `Stop::Error`. O(1).
+    #[cold]
+    fn annotation_error(&mut self) -> Stop {
+        if let Some(unbound) = self.annot.st.unbound {
+            let kind = match unbound.error.kind {
+                PathErrorKind::Unbound => ErrorKind::UnboundType,
+                _ => ErrorKind::UnboundModule,
+            };
+            return self.refuse(kind, unbound.loc, unbound.error.word());
+        }
+        let error = self.annot.st.failed.expect("written with the error");
+        self.refuse(error.kind, error.loc, error.a)
     }
 
     /// `instance env ty`: the type itself when its root is not generic, one
@@ -646,6 +733,7 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typecore.ml:2676). A type that is not generic is itself. The
     /// first use of a generic one is a copy, 1 step a node; the second captures a
     /// template, and it and those after it are instances of that (decision 83).
+    /// No template is captured while a speculation is open: such a use is a copy.
     /// After a member entered a set of GADT instances a use is always a copy:
     /// the copy of a member is a member (compiler/ml/ctype.ml:747-760).
     pub fn use_scheme(&mut self, index: u32) -> Ty {
@@ -661,6 +749,9 @@ impl<'a> Walker<'a> {
                 self.w.schemes[index as usize].template = COPIED;
                 return c.copy(ty);
             }
+            // A template lives as long as the unit, what a speculation wrote
+            // does not: its external nodes would be those of the attempt.
+            COPIED if c.g.speculation_depth != 0 => return c.copy(ty),
             COPIED => {
                 let captured = c.g.capture(ty);
                 self.w.schemes[index as usize].template = self.w.templates.len() as u32;

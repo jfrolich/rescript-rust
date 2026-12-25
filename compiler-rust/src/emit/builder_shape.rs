@@ -505,27 +505,28 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// `Some(value)`: the value itself with `identity`, else
-    /// `Primitive_option.some(value)`, without an argument for the unit value
-    /// (OCaml `js_dump.ml:859`, whose call drops it as every call does).
-    /// O(1).
-    pub fn optional(&mut self, value: J<'a>, identity: bool) -> J<'a> {
+    /// `Some(value)`: the value itself without `module`, else
+    /// `module.some(value)`, without an argument for the unit value (OCaml
+    /// `js_dump.ml:859`, whose call drops it as every call does). `module` is
+    /// the variable of the import of `Primitive_option`. It is a variable and
+    /// no text because the import can be named otherwise, in a unit that has a
+    /// module of that name; the name is read when the unit is printed. O(1).
+    pub fn optional(&mut self, value: J<'a>, module: Option<u32>) -> J<'a> {
         let flags = of_operand(value.row, PURITY | flag::DELAY_SAFE);
         let row = Row {
             flags,
             kind: Kind::Optional,
-            aux: u8::from(identity),
+            aux: u8::from(module.is_none()),
             payload: 0,
         };
-        if identity {
-            return self.around(value, row);
-        }
+        let Some(module) = module else { return self.around(value, row) };
         let unit = value.row.kind == Kind::Undefined && value.row.aux == 1;
         let mut arguments = ArenaVec::with_capacity_in(usize::from(!unit), &self.ast);
         if !unit {
             arguments.push(Argument::from(value.expr));
         }
-        let some = member(identifier("Primitive_option", &self.ast), "some", &self.ast);
+        let module = Expression::Identifier(ArenaBox::new_in(self.occurrence(module), &self.ast));
+        let some = member(module, "some", &self.ast);
         let expr = Expression::new_call_expression(SPAN, some, None, arguments, false, &self.ast);
         self.attach(expr, row)
     }

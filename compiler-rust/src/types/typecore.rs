@@ -5657,6 +5657,10 @@ fn unify_pattern_types_gadt(
     }
 }
 
+/// `do_label` of `build_as_type` (typecore.ml:626-650): the type of one field
+/// in the type `record_ty` of an `as` variable. An immutable field the pattern
+/// takes apart has the type its pattern gives it; any other has its type in
+/// the matched value.
 fn refine_record_as_type_label(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5685,7 +5689,9 @@ fn refine_record_as_type_label(
         let (_poly_vars2, ty_arg2, ty_res2) =
             crate::types::ctype::instance_label(ctx, false, label_desc);
         unify_pattern_types(tctx, whole_pat.pat_loc, ty_arg, ty_arg2)?;
-        unify_pattern_types(tctx, whole_pat.pat_loc, record_ty, ty_res2)?;
+        // With the type of the pattern, not of the copy: a parameter of a
+        // field that is not taken apart stays the matched value's.
+        unify_pattern_types(tctx, whole_pat.pat_loc, whole_pat.pat_type, ty_res2)?;
     }
     Ok(())
 }
@@ -5736,13 +5742,11 @@ fn build_as_type(
                 Ok(ty_res)
             }
         }
-        PatternDesc::Tpat_record(fields, _closed, rest) => {
-            if fields.is_empty() && rest.is_some() {
+        PatternDesc::Tpat_record(fields, _closed, _rest) => {
+            let Some((_, first_label, _, _)) = fields.first() else {
                 return Ok(pat.pat_type);
-            }
-            let first_label = fields.first().map(|(_, lbl, _, _)| lbl);
-            if first_label.is_some_and(|lbl| lbl.lbl_private == crate::types::PrivateFlag::Private)
-            {
+            };
+            if first_label.lbl_private == crate::types::PrivateFlag::Private {
                 Ok(pat.pat_type)
             } else {
                 // OCaml build_as_type (typecore.ml:626-652): a fresh record
@@ -5755,7 +5759,6 @@ fn build_as_type(
                         (label_desc.lbl_pos, *field_pat)
                     })
                     .collect();
-                let first_label = first_label.expect("a record pattern with fields");
                 let family = ctx.label_family(first_label.lbl_all).unwrap_or_else(|| {
                     panic!(
                         "record pattern label `{}` carries no lbl_all array ({:?})",
@@ -22615,7 +22618,7 @@ impl Env {
                         .map(|key| {
                             (
                                 format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                scope_local_module_cache_key(&access_path_hint, self),
+                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
                             )
                         })
                         .unwrap_or_else(|| {
@@ -26076,15 +26079,10 @@ fn path_cache_key(path: &Path) -> Option<String> {
     Some(key)
 }
 
-fn module_path_requires_env_scoped_cache(env: &Env, module_path: &Path) -> bool {
-    env.module_path_requires_env_scoped_cache(module_path)
-}
-
-fn scope_local_module_cache_key(module_path: &Path, env: &Env) -> Option<super::env::ScopeId> {
-    module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id())
-}
-
-fn module_components_cache_key(
+/// The key of the components of `module_path` as looked up in `env`; `None`
+/// when they are not kept: below a functor application, and for a head that
+/// names no module here. One probe of the environment for a local head.
+pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
@@ -26106,16 +26104,13 @@ fn module_components_cache_key(
     if module_path.has_apply_prefix() {
         return None;
     }
-    let env_id = match module_path.view() {
-        // OCaml compiler/ml/path.ml:20-24 and env.ml:781-793 identify a local
-        // module path by its `Pident` stamp. Cloned Rust Env values can have
-        // different env ids while still pointing at the same local module
-        // identity, so do not env-scope this cache key for a stamped Pident.
-        PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0 => None,
-        // Component resolution reads only module-level bindings.
-        _ => module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id()),
+    let id = module_path.head();
+    let head = if id.is_persistent() || id.stamp() == 0 {
+        None
+    } else {
+        Some(env.module_binding(id)?)
     };
-    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, env_id))
+    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, head))
 }
 
 fn with_resolved_child_module_components<R>(
