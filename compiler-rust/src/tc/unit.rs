@@ -684,7 +684,7 @@ impl Worker {
             if self.w.weak {
                 let scheme = self.scopes.binders.payload[binder];
                 let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema(ty) {
+                if !self.c.closed_schema([ty]) {
                     return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
                 }
             }

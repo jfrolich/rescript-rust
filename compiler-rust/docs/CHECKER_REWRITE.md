@@ -14788,9 +14788,10 @@ its families to those above it. Whole units, and their share of the lines:
 85. **Undoing.** Two arms unify under a speculation: a field of polymorphic type is
     typed again without its type when it is expansive and the first
     attempt fails (4327-4357), and `for..of` falls back to an array (3440-3468). The
-    frame holds the token. The second attempt takes back types only
-    (`Btype.backtrack`, 4344): the warnings, the armed checks and the uses of the first
-    stay. Only the second accepts this program:
+    frame holds the token. The second attempt takes back what was written to a node
+    of a type (`Btype.backtrack`, 4344) and nothing else: "What an undone attempt
+    leaves", below the decisions, has the list. The warnings, the armed checks and the
+    uses of the first stay, as in OCaml. Only the second accepts this program:
 
     ```rescript
     type t<'a> = list<'b> constraint 'a = array<'b>
@@ -14882,7 +14883,10 @@ its families to those above it. Whole units, and their share of the lines:
     (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
     (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` is what is
-    left of R5b-1; `ForeignValue` is gone, a value of another unit being checked. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    left of R5b-1. `ForeignValue` is gone: a value of another unit is checked. That
+    let through every construct that asks a value for its path or its primitive, not
+    its type; they are rows of the table of what is owed, and until one is built its
+    use declines. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
     pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop
@@ -14991,6 +14995,22 @@ Three rows are above twice their estimate, and were profiled:
 
 Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
 
+*Decided on these figures.*
+
+- One string a text in the parser's arena is a candidate for after R8c, not before. It
+  is worth at most about 230 x 1.2 = 280 instructions a line of the application, less
+  the hash the parser would pay. The parser gives each occurrence its own `StrIdx`
+  on purpose, and both checkers and the `.ast` read it.
+- The price of a frame is not accepted as final. Constructs come first. When the
+  first units of the application are the meter's sources, one pass over the loop tries,
+  with a count for each: (a) a child that is an identifier or a constant typed where it
+  is asked for, without `next`, `enter` and `resume`; (b) the request handed over
+  by value, or only its node kept; (c) `Result<Flow, Stop>` in a register, the
+  error being in `WalkState` already; (d) the kinds of frame that can keep in
+  `Frame::state` the index for which `resume` reads the expression again. What the
+  meter confirms stays, what it does not is written here.
+- The nodes of a type are counted in the application's units before the copy is tuned.
+
 *Links* (`Graph::compress`): none comes from `Walker::lower` or `Walker::result`. 1.29
 links are made a line, all by unification: 0.86 when `Checker::bind_leaf` binds a
 variable, 0.29 between two equal types without parameters (`int` with `int`,
@@ -15067,7 +15087,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
 | `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; R5b-2; R6d |
 | `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
-| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | R5b-1: a run of `WalkState::delayed` a call, forced in order (`pattern_force`) |
+| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
 | a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |
@@ -15076,6 +15096,37 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | R5b-2 |
 | the predefined exceptions | 10.15 | R5b-6 |
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
+| what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
+| `%makeref` with one parameter in `Rec_check` | rec_check.ml:183, 211, 265 | R5b-1, with `let rec` |
+| `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
+| `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
+| an inline record that escapes | typecore.ml:2646 | R6e |
+
+**What an undone attempt leaves.** `Checker::restore` puts back what was written to a
+node, and forgets the memorized expansions when something was. No pool is cut: a node
+made in the attempt stays, as it was made. Everything else the attempt wrote is
+still there:
+
+| Written | Why it is right after the attempt |
+|---|---|
+| `Scheme::template`, `WalkState::templates` | It was not: the nodes a template does not copy are the attempt's. No template is captured while a speculation is open; `Graph::capture` asserts it |
+| `Scheme::template` as `COPIED` | Says that there was a use, not what it found |
+| schemes of values of other units | Made of new nodes, all generic, filled without the trail; no node of the unit is in one |
+| `ForeignTypes`: types, spellings, members | The same; the template of a manifest is of generic nodes only |
+| expansions kept in a node, for a name, for a node (`Memo`) | Forgotten by `restore`, as by `backtrack` (btype.ml:779); with nothing written there is nothing to forget |
+| visit marks, forwarding rows, pairs | Dated by a generation that only grows, or cleared by who uses them |
+| `Extras` | Rows are added and never changed |
+| sets of GADT instances | Not put back in OCaml either: references of the environment (env.ml), not logged |
+| named type variables (`TypeVars::declared`) | OCaml keeps them too: the table of typetexp.ml:209 is no part of a type. The node is the same, its binding undone |
+| `AnnotState::delayed` | Empty: the patterns that filled it forced it, before their bodies |
+| `Scopes::armed`, marks of use, warnings | Stay in OCaml (decision 100) |
+| the matched type of `WalkState::delayed` | It was not: a type without variables was kept itself, and undone it has variables again. It is copied now, as `Subst.for_saving` does (4908) |
+| `Pats`, `cases` | The rows of the first attempt stay for its delayed checks. OCaml's patterns are undone with the types too |
+| `Rows` | A row is written when its node is left, so the second attempt writes each again |
+| `variables`, `frames`, `values`, scopes | Given back by the frames of the attempt, which all ended |
+| `WalkState::weak` | Set by an item, and no item is in an expression |
+| `named`, `pattern_group` | The group only grows |
+| `WalkState::error` | The first attempt's, which stands for the second's (4354) |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15286,8 +15337,10 @@ answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
     time, with the expected type, so `n` operands nested to the right cost 2^n.
     Here it is typed once and unified. Only when that is a clash is it
     typed again, to find the place OCaml reports.
-108. **`ignore`** with one plain argument is a call but for warning 5: when the
-    argument's type is a variable, a delayed check looks again at the end.
+108. **`ignore`** with one plain argument is a call but for warning 5, which is an
+    error by default (bsc_warnings.ml:49) and so part of the verdict:
+    `let f = x => {let u = ignore(x); x(1)}` is refused. When the argument's type is a
+    variable, a delayed check looks again at the end.
 109. **JSX** needs one rule: after the arguments, an unboxed record as the
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.

@@ -321,6 +321,7 @@ fn a_use_of_a_deprecated_item_declines() {
         "type a = array<d>",
         "type a = {x: Old.Dm.t}",
         "external f: Old.d => int = \"%a\"",
+        "let f = (x: Old.d) => x",
         "@deprecated external own: int => int = \"%a\"\nlet a = own(1)",
     ] {
         let new = published_opening(&mut side, &opens, text);
