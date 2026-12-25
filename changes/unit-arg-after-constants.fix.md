@@ -1,0 +1,1 @@
+- Refuse a `unit` argument of a `@set`, `@get_index` or `@set_index` external also after arguments that are constants, as the OCaml compiler does.
