@@ -725,6 +725,10 @@ const INSTANCES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p([x]) => x | #q(y) => y | _ => 3 }", None),
     // Constrained, clash.
     ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p([\"s\"]) => 1 | #q(1) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:39-43"))),
+    // Constrained: the parameter in both tags, in none, and what a case binds.
+    ("type t<'a> = [#p('a) | #q('a) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p([\"s\"]) => 1 | #q([1]) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:39-45"))),
+    ("type t<'a> = [#p('b) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p(\"s\") => 1 | #q(1) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:37-41"))),
+    ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #q(\"s\") as x => x | y => y }", None),
     // Constrained, own clash.
     ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:25"))),
     // Constrained to a row.

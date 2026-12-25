@@ -9,7 +9,7 @@
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, VARIANT, variable};
 use super::exhaust::matrix::{RowIs, Tag};
 use super::exhaust::{Case, close_variants};
-use super::expand::{ABBREV, ExpandMode};
+use super::expand::{ABBREV, ALIAS, ExpandMode, OPEN_ROW};
 use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::pattern::{
@@ -22,6 +22,7 @@ use super::scope::{WarningKind, PATTERN};
 use super::segment::{
     EXTENDED, ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
 };
+use super::template::RELATIVE;
 use super::unify::{Checker, Clash};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
@@ -77,8 +78,8 @@ pub struct RowIndexes {
     wanted: Option<Node>,
 }
 
-/// One use `t<'a, ..>` of an abbreviation with new variables, generic, and the row
-/// it expands to. Nothing is unified with either.
+/// The use `t<..>` of an abbreviation with the parameters of its declaration,
+/// generic, and the row it expands to. Nothing is unified with either.
 #[derive(Clone, Copy)]
 struct Expanded {
     type_index: u32,
@@ -556,7 +557,7 @@ impl Checker {
         let node = self.g.nodes[ty.0 as usize];
         if node.tag() != CONSTR
             || node.arity() == 0
-            || self.types.info(node.a).flags & ABBREV == 0
+            || self.types.info(node.a).flags & (ABBREV | ALIAS) != ABBREV
             || self.find_expansion(ty, false).0 != NONE
         {
             return None;
@@ -625,22 +626,38 @@ impl Checker {
         }
     }
 
-    /// The [`Expanded`] of the type of `node`, kept in `indexes`. One expansion, its
-    /// generalization and its index.
+    /// The [`Expanded`] of the type of `node`, kept in `indexes`: the parameters and
+    /// the body of its declaration, copied together. Not the expansion of a use with
+    /// new variables: with a constraint that is no instance of the type, which
+    /// `Checker::project` counts on. One instance of the declaration, the expansions
+    /// below it, a generalization and the index.
     #[cold]
     fn expand_one_use(&mut self, indexes: &mut RowIndexes, node: Node) -> Expanded {
+        let info = self.types.info(node.a);
+        let manifest = self.types.manifests[info.manifest as usize];
         self.g.begin_def();
+        let level = self.g.level;
+        let base = self.g.nodes.len() as u32;
+        self.g.instance(manifest.template);
+        let cells = info.flags & OPEN_ROW != 0;
+        if self.memo.live != 0 || cells {
+            self.link_memorized(base as usize, NONE, cells);
+        }
+        let relocate = |reference: Ty| match reference.0 & RELATIVE {
+            0 => reference,
+            _ => Ty(base + (reference.0 & !RELATIVE)),
+        };
         let b = self.g.lists.len() as u32;
         self.g.lists.push(Ty(NONE));
-        for _ in 0..node.arity() {
+        for at in 0..node.arity() {
             #[cfg(test)]
             super::steps::tick();
-            let parameter = variable(&mut self.g);
-            self.g.lists.push(parameter);
+            let parameter = self.types.roots[(manifest.params + at) as usize];
+            self.g.lists.push(relocate(parameter));
         }
-        let of = Node { head: CONSTR | node.arity() << 8, level: self.g.level, a: node.a, b };
+        let of = Node { head: CONSTR | node.arity() << 8, level, a: node.a, b };
         let ty = self.g.push(of);
-        let row = self.variant_of(ty);
+        let row = self.variant_of(relocate(manifest.body));
         self.g.end_def();
         let mut known = Expanded { type_index: node.a, of, row: Ty(NONE) };
         if let Some(row) = row {

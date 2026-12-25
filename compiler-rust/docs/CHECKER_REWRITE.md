@@ -15952,7 +15952,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
      second is the last one declared, of `w`. Shared, it is of `u` and the match is accepted. (When `'a` is not generic, as below a field of a parameter,
      OCaml's instances are the type itself, and it accepts too.)
      So that n cases of n tags are not n expansions of n tags, an instance `t<..>` of an abbreviation stays what it is, a node: the tag is found in ONE expansion of
-     `t` with new variables, and its argument alone is copied, together with the parameters of that expansion, which are bound to the arguments of the instance as
+     `t`, its declaration, and its argument alone is copied, together with the parameters of that expansion, which are bound to the arguments of the instance as
      `subst` binds them (ctype.ml:1121-1132). That holds for a parameter written twice, for one a `constraint` gives a structure, and for abbreviations in between
      (`Checker::tag_of_use`). The instances are made one by their arguments, those the expansion has: `t<int>` and `t<string>` are one type when
      `t<'a> = [#p(int)]`; with a constrained parameter they are expanded (`Checker::unify_uses`). A generic row that is written without a name is still copied a case.
