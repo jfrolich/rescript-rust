@@ -645,6 +645,7 @@ pub(crate) mod checker_probe {
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn pass<'a, T>(
@@ -684,6 +685,15 @@ pub(crate) mod checker_probe {
     /// Whether the last unit was compiled from what the new checker made of it.
     pub(crate) fn compiled() -> bool {
         COMPILED.take()
+    }
+
+    /// How often today's checker began a unit on this thread since the last call.
+    pub(crate) fn attempts() -> u32 {
+        ATTEMPTS.take()
+    }
+
+    pub(super) fn count_attempt() {
+        ATTEMPTS.set(ATTEMPTS.get() + 1);
     }
 
     pub(super) fn set_compiled() {
@@ -10820,6 +10830,8 @@ where
             None => first,
         };
         crate::perf_counters::record_check_attempt();
+        #[cfg(test)]
+        checker_probe::count_attempt();
         let type_ctx = attempt_type_context(&unit, resume_scopes);
         // The environment setup and type checking of this attempt, binding
         // `$tctx` and `$typed`. A macro rather than a closure, so that a build

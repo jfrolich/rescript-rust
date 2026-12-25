@@ -7,7 +7,7 @@ use super::derived_tests::{Generator, OWNER, tagged_library};
 use super::r5c_fork_tests::{Road, Same, both, options};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
-use crate::driver::checker_probe::{compiled, unmark_general_forms};
+use crate::driver::checker_probe::{attempts, compiled, read, unmark_general_forms};
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
 
@@ -119,8 +119,8 @@ const FALLING: &[&str] = &[
     // Items without a plan, whose codecs the user wrote are in both encoders.
     "@spice type t<'a> = {v: 'a, w: array<'a>}",
     "@spice type rec t = {v: int, next: option<t>}",
-    "@spice type t = {@spice.codec((Spice.intToJson, Spice.intFromJson)) a: int}",
-    "@spice type t = {@spice.codec((x => {\n  let y = x\n  Spice.intToJson(y)\n}, Spice.intFromJson)) a: int}",
+    "@spice type t = {a: @spice.codec((Spice.intToJson, Spice.intFromJson)) int}",
+    "@spice type t = {a: @spice.codec((x => {\n  let y = x\n  Spice.intToJson(y)\n}, Spice.intFromJson)) int}",
 ];
 
 /// Offered again, such a unit is compiled from the rows of its general form; and while
@@ -161,6 +161,47 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
         );
         done.unwrap_or_else(|error| panic!("{text}: {error}"));
     }
+}
+
+/// The general form that the new checker asked for is given to today's when that one is
+/// declined too, so today's checker does not try the plan once more.
+#[test]
+fn a_plan_that_does_not_hold_is_not_tried_by_todays_checker() {
+    let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
+    // The unit has a plan for its one item, which does not hold.
+    let text = "@spice type rows = array<Owner.j>";
+    for (checker, expected) in [(CheckerChoice::Old, 2), (CheckerChoice::New, 1)] {
+        let options = deriving(checker);
+        attempts();
+        compile_source_in_process(text, "Case.res", "Case", &options, &library.registry, false, None)
+            .unwrap();
+        assert!(!compiled());
+        assert_eq!(attempts(), expected, "{checker:?}");
+    }
+}
+
+/// A type that only the annotation of a codec names, as the values have another path for
+/// it, is read by the unit: a build compiles it again when that type changes.
+#[test]
+fn a_type_that_only_a_plan_names_is_read() {
+    let last = "open Lib
+        module Spice = {
+          type decodeError = Spice.decodeError = {path: string, message: string, value: JSON.t}
+          let error = Spice.error
+          let intFromJson = Spice.intFromJson
+        }";
+    let library = Library::new(&[("Lib", RECORD_LIBRARY), ("Last", last)]);
+    let options = CompilerOptions {
+        open_modules: vec!["Lib".into(), "Last".into()],
+        ..deriving(CheckerChoice::Old)
+    };
+    let text = "@spice.decode type t = {x: int}";
+    match both(&library.registry, options, false, text) {
+        Ok(Same { road, error, answer }) => assert_eq!((road, error), (Road::New, None), "{answer:?}"),
+        Err(difference) => panic!("{difference}"),
+    }
+    let reads = format!("{:?}", read().1);
+    assert!(reads.contains("Last") && reads.contains("decodeError"), "{reads}");
 }
 
 /// The steps of a whole compile are linear in the obligations, of a plan that holds and of
