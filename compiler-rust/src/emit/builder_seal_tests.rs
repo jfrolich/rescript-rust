@@ -1,18 +1,18 @@
 //! The decisions of the seal (THREE_TREES 11.4, "T6e: the print forms").
-use super::super::builder::tests::{replay::up_to, statements::substitute_below};
+use super::super::builder::tests::{replay::up_to, statements::{substitute, substitute_below}};
 use super::super::builder::{Builder, J, List, S, var};
-use super::super::builder_copy::{Fresh, Node, Released};
+use super::super::builder_copy::{Fresh, Named, Node, Released};
 use super::super::builder_file::File;
 use super::super::builder_file::tests::{built, legacy_text, reformatted};
 use super::super::builder_jsx::Element;
-use super::super::builder_program::fun;
+use super::super::builder_program::{Imported, fun};
 use super::super::builder_shape::Key;
 use super::super::program::FileOptions;
 use super::{Task, Unit};
 use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::*;
 use crate::js_ir::op::{BinOp, IdentInfo, MutableFlag, Number, UsedStats};
-use crate::js_ir::{CallArity, CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
+use crate::js_ir::{CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
 use crate::lambda::SwitchCaseTag;
 use crate::lambda::lam_compat::LetKind;
 use oxc_allocator::Allocator;
@@ -93,7 +93,7 @@ impl Random {
     }
     fn call(&mut self, callee: Expr, args: &[Expr], full: bool) -> Expr {
         let info =
-            if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
+            if full { CallInfo { kind: CallKind::MlCall, ..CallInfo::default() } } else { CallInfo::default() };
         let info = self.a.call_id(info);
         let args = self.a.expr_list(args);
         self.a.expr(ExprKind::Call(callee, args, info))
@@ -642,7 +642,7 @@ fn seal<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>) ->
 
 fn seal_with<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>, names: &Names) -> String {
     let statements = list(b, statements);
-    let sealed = b.seal(statements, names).unwrap();
+    let sealed = b.seal(statements, names);
     let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
     text.trim_end().trim_end_matches("/* No side effect */").trim().split('\n').map(str::trim).collect::<Vec<_>>().join(" ")
 }
@@ -665,7 +665,7 @@ fn an_expression_statement_that_says_nothing_is_not_printed() {
     let values: [(Value, &str); 9] = [
         (|b| b.reference(5, 0), ""),
         (|b| b.named("name", true), ""),
-        (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), 5), ""),
+        (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), Imported { import: 5, member: 0 }, 0), ""),
         (|b| b.string("text", 0), ""),
         (|b| b.json("[1]", 0), ""),
         (
@@ -960,7 +960,7 @@ fn a_function_that_only_calls_another_is_that_one() {
     }
     let callees: [(Value, &str); 6] = [
         (|b| b.reference(5, 0), "let v9 = v5;"),
-        (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), 5), "let v9 = v3.make;"),
+        (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), Imported { import: 5, member: 0 }, 0), "let v9 = v3.make;"),
         // One that is assigned after its declaration too (`js_dump.ml:384`
         // does not ask); no parameter, and nothing that is no name.
         (|b| b.reference(5, var::ASSIGNED), "let v9 = v5;"),
@@ -1156,14 +1156,14 @@ fn a_function_that_is_a_statement_stands_in_parentheses() {
                 function(b, 1..2, fun::METHOD, body)
             };
             [when.over(b, method, |b, value| {
-                let value = if some { b.optional(value, true) } else { value };
+                let value = if some { b.optional(value, None) } else { value };
                 b.exp(value)
             })]
         });
     }
     prints("() => v1();", |b, when| {
         [when.over(b, arrow, |b, value| {
-            let some = b.optional(value, true);
+            let some = b.optional(value, None);
             b.exp(some)
         })]
     });
@@ -1425,7 +1425,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
         let right = test(&mut b, x, undefined);
         let value = b.bin(BinOp::Or, left, right);
         let mut statement = b.exp(value);
-        assert_eq!(b.substitute(&mut statement, LATER, uses, |b| b.reference(5, 0)), uses);
+        assert_eq!(substitute(&mut b, &mut statement, LATER, uses, |b| b.reference(5, 0)), uses);
         assert_eq!(seal(&mut b, [statement]), text);
     }
     // As an operand of a chain, on either side.
@@ -1561,7 +1561,7 @@ fn chains_and_sequences_are_flat() {
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
                 let value = b.bin(BinOp::Bor, l, r);
-                b.optional(value, true)
+                b.optional(value, None)
             },
             |b, inner| {
                 let one = call(b, 1);
@@ -1707,7 +1707,7 @@ fn an_element_stands_in_an_element() {
                 element(b, one)
             };
             let returned = when.over(&mut b, inner, |b, inner| {
-                let inner = if some { b.optional(inner, true) } else { inner };
+                let inner = if some { b.optional(inner, None) } else { inner };
                 let value = element(b, inner);
                 b.return_(value)
             });
@@ -1716,7 +1716,7 @@ fn an_element_stands_in_an_element() {
             let declared = let_(&mut b, 9, literal);
             let names = Names::new();
             let statements = list(&mut b, [declared]);
-            let sealed = b.seal(statements, &names).unwrap();
+            let sealed = b.seal(statements, &names);
             let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
             assert!(text.contains("  return <p>\n    <p>\n      {1}\n    </p>\n  </p>;\n"), "{text}");
         }
@@ -1731,15 +1731,43 @@ fn sizes() {
 }
 
 /// Fresh variables from 50 on, labels and headers after those of the unit.
+#[derive(Default)]
 struct Counter {
     variables: Vec<u32>,
     labels: Vec<u32>,
     headers: u32,
+    /// Each reference of the copy with its node; its place here is its site.
+    sites: Vec<(Named, u32)>,
+    wrapped: u32,
+    counters: Vec<u32>,
+    /// The copied literals that are open.
+    open: Vec<u32>,
+    /// Per fresh variable and per site the literal it was told in.
+    bound_in: Vec<Option<u32>>,
+    sites_in: Vec<(Named, Option<u32>)>,
 }
 
 impl Fresh for Counter {
+    fn enter(&mut self, header: u32) {
+        self.open.push(header);
+    }
+    fn leave(&mut self) {
+        self.open.pop().expect("an open literal");
+    }
+    fn site(&mut self, named: Named, id: u32) -> u32 {
+        self.sites.push((named, id));
+        self.sites_in.push((named, self.open.last().copied()));
+        self.sites.len() as u32 - 1
+    }
+    fn wrapped(&mut self) {
+        self.wrapped += 1;
+    }
+    fn counter(&mut self, variable: u32) {
+        self.counters.push(variable);
+    }
     fn variable(&mut self, source: u32) -> u32 {
         self.variables.push(source);
+        self.bound_in.push(self.open.last().copied());
         49 + self.variables.len() as u32
     }
     fn label(&mut self, source: u32) -> u32 {
@@ -1752,6 +1780,7 @@ impl Fresh for Counter {
     fn function(&mut self, _: u32, this: Option<u32>) -> u32 {
         assert!(this.is_none_or(|this| this >= 50));
         self.headers += 1;
+        self.open.push(self.headers - 1);
         self.headers - 1
     }
 }
@@ -1779,7 +1808,7 @@ fn a_copy_binds_its_own_variables() {
     let end = b.length(end);
     let third = b.for_range(Some(0), 5, Some(init), up_to(end), body);
     let unit = list(&mut b, [first, second, third]);
-    let mut fresh = Counter { variables: vec![], labels: vec![], headers: b.literals.len() as u32 };
+    let mut fresh = Counter { headers: b.literals.len() as u32, ..Default::default() };
     let copy = b.copy_list(unit, &mut fresh);
     // The last statement first, a node before its parts.
     assert_eq!(fresh.variables, [5, 90, 8, 9, 1, 2, 7]);
@@ -1799,6 +1828,43 @@ fn a_copy_binds_its_own_variables() {
         original,
         "function v9(v2) { let v1 = this; let v7 = v6(v1); return v7; } let v8 = v9; l0: for (let v5 = 0, v90 = v6.length; v5 <= v90; ++v5) { break l0; }"
     );
+}
+
+/// What a copy binds and refers to is told in the innermost literal of the copy
+/// around it, also behind a literal that is done and in one inside another.
+#[test]
+fn a_copy_tells_the_literal_of_each_reference() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let value = b.reference(7, 0);
+    let returned = b.return_(value);
+    let inner = function(&mut b, 3..4, 0, [returned]);
+    let value = b.reference(1, 0);
+    let first = let_(&mut b, 7, value);
+    let second = let_(&mut b, 8, inner);
+    let value = b.reference(8, 0);
+    let returned = b.return_(value);
+    let outer = function(&mut b, 2..3, 0, [first, second, returned]);
+    let before = b.reference(5, 0);
+    let before = let_(&mut b, 9, before);
+    let outer = let_(&mut b, 10, outer);
+    let after = b.reference(6, 0);
+    let after = let_(&mut b, 11, after);
+    let unit = list(&mut b, [before, outer, after]);
+    let made = b.literals.len() as u32;
+    let mut fresh = Counter { headers: made, ..Default::default() };
+    b.copy_list(unit, &mut fresh);
+    assert!(fresh.open.is_empty());
+    let (outer, inner) = (Some(made), Some(made + 1));
+    let bound: Vec<_> = fresh.variables.iter().copied().zip(fresh.bound_in).collect();
+    // A parameter is asked for before its literal.
+    assert_eq!(bound, [(11, None), (10, None), (2, None), (8, outer), (3, outer), (7, outer), (9, None)]);
+    let copy = |source: u32| 50 + bound.iter().position(|bound| bound.0 == source).unwrap() as u32;
+    let mut sites: Vec<_> = fresh.sites_in.iter().map(|(named, literal)| (*literal, *named)).collect();
+    sites.sort_by_key(|(literal, named)| (*literal, match named { Named::Var(variable) | Named::Import(variable) => *variable }));
+    let mut expected = [(None, 5), (None, 6), (outer, 1), (outer, copy(8)), (inner, copy(7))];
+    expected.sort_unstable();
+    assert_eq!(sites, expected.map(|(literal, variable)| (literal, Named::Var(variable))));
 }
 
 /// The span of what an assignment writes, a name or a member, is in the copy.
@@ -1822,7 +1888,7 @@ fn a_copy_keeps_the_span_of_an_assigned_target() {
         let (mut target, value) = (target(&mut b), b.int(7));
         *oxc_span::GetSpanMut::span_mut(&mut target.expr) = span;
         let value = b.bin(BinOp::Eq, target, value);
-        let copy = b.copy(&value.expr, &mut Counter { variables: vec![], labels: vec![], headers: 0 });
+        let copy = b.copy(&value.expr, &mut Counter::default());
         for made in [&value.expr, &copy.expr] {
             let oxc_ast::ast::Expression::AssignmentExpression(node) = made else { unreachable!() };
             assert_eq!(oxc_span::GetSpan::span(&node.left), span);
@@ -1845,8 +1911,7 @@ fn a_release_gives_back_what_the_tree_held() {
     // and its value.
     assert_eq!(b.release(literal, |released| given.push(released)), 7);
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Var { variable: 5, .. })).count(), 1);
-    assert_eq!(given.iter().filter(|given| matches!(given, Released::Named { .. })).count(), 1);
-    assert_eq!((given.len(), given[0]), (3, Released::Function(0)));
+    assert_eq!((given.len(), given[0]), (2, Released::Function(0)));
 
     // A test for `null` and `undefined` is of two references.
     let (left, right, null, undefined) = (b.reference(5, 0), b.reference(5, 0), b.null(), b.undefined(false));
@@ -1995,7 +2060,7 @@ fn the_seal_costs_its_parts_however_they_nest() {
                     // The table of bodies grows in the first copy.
                     b.reserve_literals(3 * n);
                     let before = b.steps;
-                    let mut fresh = Counter { variables: Vec::with_capacity(2 * n), labels: vec![], headers: b.literals.len() as u32 };
+                    let mut fresh = Counter { variables: Vec::with_capacity(2 * n), sites: Vec::with_capacity(8 * n), bound_in: Vec::with_capacity(2 * n), sites_in: Vec::with_capacity(8 * n), open: Vec::with_capacity(n), headers: b.literals.len() as u32, ..Default::default() };
                     let allocations = allocation_counter::measure(|| match name {
                         "release" => {
                             b.release_list(unit, |_| {});
@@ -2004,7 +2069,7 @@ fn the_seal_costs_its_parts_however_they_nest() {
                             b.copy_list(unit, &mut fresh);
                         }
                         _ => {
-                            b.seal(unit, &names).unwrap();
+                            b.seal(unit, &names);
                         }
                     });
                     cost = b.steps - before;

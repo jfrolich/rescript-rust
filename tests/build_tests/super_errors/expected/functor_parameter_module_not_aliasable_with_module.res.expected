@@ -1,0 +1,24 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/functor_parameter_module_not_aliasable_with_module.res[0m:[2m17:19-40[0m
+
+  15 [2m│[0m     module Q: module type of P.Al
+  16 [2m│[0m   }
+  [1;31m17[0m [2m│[0m   module type R = [1;31mT with module Q = P.Al[0m
+  18 [2m│[0m }
+  19 [2m│[0m 
+
+  In this `with' constraint, the new definition of Q
+  does not match its original definition in the constrained signature:
+  
+  Actual module type:
+    {
+      module In = P.In
+    }
+  
+  Expected module type:
+    P.U
+  
+  In module In:
+  
+  Module P.In cannot be aliased

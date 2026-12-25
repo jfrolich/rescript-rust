@@ -14,7 +14,7 @@ use super::decl::Decls;
 use super::foreign::ForeignTypes;
 use super::expand::{ABBREV, ALIAS, PLAIN_PARAMS, PRIVATE, PROJECTS, Projected};
 use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
-use super::segment::EXTENDED;
+use super::segment::{EXTENDED, ExtraDescriptor};
 use super::template::RELATIVE;
 use super::unify::{Checker, childless};
 use super::{Declined, Stop};
@@ -1214,6 +1214,10 @@ impl Decls {
             };
             progress = true;
             let node = node_of(c, at.node);
+            if let Some(reason) = c.unplaced(node) {
+                stopped = Err(Stop::Declined(reason));
+                break;
+            }
             self.checks.parts[part as usize].shape = at.node;
             // What is below a structure met before has its part there.
             let key = u64::from(self.place(c, at.env)) << 32 | u64::from(at.node);
@@ -1885,6 +1889,23 @@ impl Decls {
                 _ => {}
             }
         }
+        if c.breaks_cycles(node) {
+            // `rec_ok` (953-957): nothing is above what is below it, and what a
+            // use has only there makes no cycle, so no part is kept for it. A
+            // way back to the declaration can lead through it.
+            self.checks.marks[index] = walk.marks + LEFT;
+            if own {
+                self.checks.any_dropped = true;
+                let mut index = 0;
+                while let Some(child) = child_of(c, at.manifest, node, index) {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    self.checks.dropped.push(At { node: child, ..at });
+                    index += 1;
+                }
+            }
+            return Ok(());
+        }
         self.checks.marks[index] = walk.marks + ENTERED;
         self.checks.items.push(Item {
             at,
@@ -2116,6 +2137,11 @@ impl Decls {
                 }
                 *mark = walk + ENTERED;
                 self.checks.work.push(Ty(ty.0 | DONE));
+                // `rec_ok` (953-957): what is below is visited on its own.
+                if c.breaks_cycles(node) {
+                    self.push_below_row(c, node);
+                    continue;
+                }
                 match abbreviation(c, node) {
                     Some(index) if !self.in_group(index) => {
                         self.push_arguments(c, node, index, member);
@@ -2132,6 +2158,21 @@ impl Decls {
             next = self.checks.below.pop();
         }
         Ok(())
+    }
+
+    /// The types below an object or a variant join [`Checks::below`]. O(slots).
+    pub(super) fn push_below_row(&mut self, c: &Checker, node: Node) {
+        let below = &mut self.checks.below;
+        if c.extras.descriptors[node.a as usize] == ExtraDescriptor::Object {
+            below.push(c.g.lists[node.b as usize]);
+        } else {
+            c.each_row_type(node, |ty, _| below.push(ty));
+        }
+    }
+
+    /// The next type of [`Checks::below`]. O(1).
+    pub(super) fn next_below(&mut self) -> Option<Ty> {
+        self.checks.below.pop()
     }
 
     /// The arguments of a use of an abbreviation of an earlier group: those

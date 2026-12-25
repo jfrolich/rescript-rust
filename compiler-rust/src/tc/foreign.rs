@@ -40,14 +40,17 @@ use super::expand::{ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVA
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
+use super::rows::cell_node;
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
-    ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind, EXTENDED,
-    ExtraDescriptor, Segment, TypeDecl,
+    AttributePayloadRow, ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind,
+    EXTENDED, ExtraDescriptor, Range, RowFieldKind, Segment, SemanticStringValue, TypeDecl,
+    VariantRow,
 };
-use super::template::{Forward, RELATIVE, Template, parameters, slots};
+use super::template::{Child, Forward, RELATIVE, Template, child, parameters, slots};
 use super::unify::Checker;
 use crate::fast_hash::AHashMap;
+use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
 /// `parent`, from which the path can be printed.
@@ -276,11 +279,10 @@ struct ForeignValue {
 /// has entered.
 #[derive(Default)]
 pub struct ForeignTypes {
-    /// By unit of the worker: the first of its entries in `slots`, or `NONE`
-    /// while no annotation of any unit this worker checked named a type of
-    /// it. Kept for the worker, as `Scopes::units` is.
-    bases: Vec<u32>,
-    /// By `bases[unit] + declaration`: the type index in this unit, or
+    /// Where the entries of each unit in `slots` start. Kept for the worker, as
+    /// `Scopes::units` is.
+    bases: Bases,
+    /// By [`Bases::entry`] of a declaration: the type index in this unit, or
     /// `NONE`. The entries are kept for the worker, what they hold is the
     /// unit's: [`ForeignTypes::reset`] takes back what `rows` lists.
     slots: Vec<u32>,
@@ -345,7 +347,8 @@ impl ForeignTypes {
             #[cfg(test)]
             super::steps::tick();
             if row.spelling == NONE {
-                slots[(bases[row.unit as usize] + row.declaration) as usize] = NONE;
+                let at = bases.entry(row.unit, row.declaration);
+                slots[at.expect("a row has an entry") as usize] = NONE;
             } else {
                 spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
             }
@@ -464,10 +467,10 @@ impl ForeignTypes {
                 let key = key(named.spelling, declaration | TYPE_KEY);
                 self.spelled.get(&key).copied().unwrap_or(NONE)
             }
-            TypeTarget::Declared { unit, declaration } => match self.bases.get(unit as usize) {
-                Some(&base) if base != NONE => self.slots[(base + declaration) as usize],
-                _ => NONE,
-            },
+            TypeTarget::Declared { unit, declaration } => {
+                let at = self.bases.entry(unit, declaration);
+                at.map_or(NONE, |at| self.slots[at as usize])
+            }
         }
     }
 
@@ -600,9 +603,12 @@ impl ForeignTypes {
 
     /// The entry of the declaration of `row` in the worker's tables by
     /// declaration: the same for every spelling, and for the worker's whole
-    /// life. O(1). (R5b-2)
+    /// life. Every row has one, also that of a type which only an alias reaches
+    /// and which has its own manifest there (`Nullable.t`), so that
+    /// [`ForeignTypes::row`] made no declaration row for it. O(1). (R5b-2)
     pub fn slot_of(&self, row: ForeignType) -> usize {
-        (self.bases[row.unit as usize] + row.declaration) as usize
+        let at = self.bases.entry(row.unit, row.declaration);
+        at.expect("a row has an entry") as usize
     }
 
     /// A member of the type `row`, translated for this unit: its row, whose
@@ -660,6 +666,9 @@ impl ForeignTypes {
                     ..(constructor.attributes.start + constructor.attributes.len) as usize;
                 for attribute in &pools.attributes[attributes] {
                     flags |= attribute_flag(segment.text(attribute.name));
+                }
+                if flags & MEMBER_WARNS != 0 && !has_reason(segment, constructor.attributes) {
+                    flags &= !MEMBER_WARNS;
                 }
                 (
                     roots.start..roots.start + roots.len,
@@ -739,6 +748,7 @@ impl ForeignTypes {
         };
         let segment = scopes.units[unit as usize].segment.clone();
         let decl = segment.type_declarations[declaration as usize];
+        let slot = self.slot(unit, segment.type_declarations.len(), declaration);
         let type_index = if named.spelling == NONE || keeps_its_manifest(decl) {
             scopes.read_unit(unit, READ);
             declaration_row(c, &segment, decl)
@@ -751,7 +761,6 @@ impl ForeignTypes {
             alias_row(c, target)
         };
         if named.spelling == NONE {
-            let slot = self.slot(unit, segment.type_declarations.len(), declaration);
             self.slots[slot] = type_index;
         } else {
             let key = key(named.spelling, declaration | TYPE_KEY);
@@ -770,15 +779,13 @@ impl ForeignTypes {
     /// worker needs one of the unit: `declarations` entries, filled with
     /// `NONE`.
     fn slot(&mut self, unit: u32, declarations: usize, declaration: u32) -> usize {
-        let at = unit as usize;
-        if at >= self.bases.len() {
-            self.bases.resize(at + 1, NONE);
+        if let Some(at) = self.bases.entry(unit, declaration) {
+            return at as usize;
         }
-        if self.bases[at] == NONE {
-            self.bases[at] = self.slots.len() as u32;
-            self.slots.resize(self.slots.len() + declarations, NONE);
-        }
-        (self.bases[at] + declaration) as usize
+        let first = self.slots.len();
+        self.bases.set(unit, first as u32);
+        self.slots.resize(first + declarations, NONE);
+        first + declaration as usize
     }
 
     /// The manifest of a row, when its declaration has one, and its
@@ -855,6 +862,17 @@ impl ForeignTypes {
         }
         if body.0 == NONE {
             return Ok(());
+        }
+        // A private type whose row ends in its `t#row` expands like a public one
+        // (`has_constr_row`, compiler/ml/env.ml:1038-1042). (R6b)
+        if info.flags & PRIVATE != 0
+            && let Some(end) = c.row_rest(body)
+            && let end = c.g.nodes[end.0 as usize]
+            && end.tag() == CONSTR
+        {
+            c.types.set_row_owner(end.a, row.type_index);
+            let flags = &mut c.types.rows[row.type_index as usize].flags;
+            *flags = *flags & !PRIVATE | ABBREV;
         }
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
@@ -1001,14 +1019,12 @@ impl ForeignTypes {
                 node.b = self.forward[entry as usize].target;
             }
             _ if node.head & EXTENDED != 0
-                && !matches!(
+                && matches!(
                     segment.signature.descriptor_extras[node.a as usize],
-                    ExtraDescriptor::Poly | ExtraDescriptor::Univar(_)
+                    ExtraDescriptor::Package(_)
                 ) =>
             {
-                return Err(unbuilt_row(
-                    segment.signature.descriptor_extras[node.a as usize],
-                ));
+                return Err(Declined::PackageType);
             }
             CONSTR | TUPLE => {
                 let children = node.b + u32::from(node.tag() == CONSTR);
@@ -1022,30 +1038,50 @@ impl ForeignTypes {
                 }
                 for at in 0..node.arity() {
                     let child = slots[(children + at) as usize];
-                    let child = shared_node(segment, template, shared, child);
+                    let child = shared_node(segment, shared, child);
                     let child = self.reference(c, template, child);
                     c.g.lists.push(child);
                 }
                 if node.tag() == CONSTR {
                     node.a = self.named_in(c, scopes, source, origin, node.a)?;
                 } else if node.head & EXTENDED != 0 {
-                    // The type of a field `'a. t`, and a variable it binds: the
-                    // description is this unit's own (`Extras::univar`).
-                    node.a = match segment.signature.descriptor_extras[node.a as usize] {
-                        ExtraDescriptor::Univar(NONE) => c.extras.univar(NONE),
+                    // The description is this unit's own, with its names.
+                    let extra = match segment.signature.descriptor_extras[node.a as usize] {
                         ExtraDescriptor::Univar(name) => {
-                            let name = scopes.names.intern(segment.text(name));
-                            c.extras.univar(name.0)
+                            let name = match name {
+                                NONE => NONE,
+                                name => scopes.names.intern(segment.text(name)).0,
+                            };
+                            node.a = c.extras.univar(name);
+                            return Ok(node);
                         }
-                        poly => {
-                            c.extras.descriptors.push(poly);
-                            c.extras.descriptors.len() as u32 - 1
+                        ExtraDescriptor::Field { name, mutability } => {
+                            let text = segment.text(name);
+                            let name = scopes.names.intern(text).0;
+                            c.extras.names.add(name, text);
+                            // A cell a field: only an open row settles one, and
+                            // a declaration's is a private type's, never written.
+                            let mutable = segment.signature.mutabilities[mutability as usize];
+                            let mutability = c.g.push(cell_node(mutable)).0;
+                            ExtraDescriptor::Field { name, mutability }
+                        }
+                        ExtraDescriptor::Variant(published) => {
+                            let published = segment.signature.variants[published as usize];
+                            ExtraDescriptor::Variant(self.variant(c, scopes, source, origin, published, node)?)
+                        }
+                        extra @ (ExtraDescriptor::Object
+                        | ExtraDescriptor::Nil
+                        | ExtraDescriptor::Poly) => extra,
+                        ExtraDescriptor::Package(_) | ExtraDescriptor::Substitution => {
+                            unreachable!("a package declines above, and no `Tsubst` is published")
                         }
                     };
+                    node.a = c.extras.descriptors.len() as u32;
+                    c.extras.descriptors.push(extra);
                 }
             }
             ARROW => {
-                let result = shared_node(segment, template, shared, Ty(node.a));
+                let result = shared_node(segment, shared, Ty(node.a));
                 node.a = self.reference(c, template, result).0;
                 let first = node.b;
                 node.b = c.g.params.len() as u32;
@@ -1066,7 +1102,7 @@ impl ForeignTypes {
                             name.0 << 1 | label & 1
                         }
                     };
-                    let ty = shared_node(segment, template, shared, param.ty);
+                    let ty = shared_node(segment, shared, param.ty);
                     let ty = self.reference(c, template, ty);
                     c.g.params.push(Param {
                         ty,
@@ -1079,17 +1115,88 @@ impl ForeignTypes {
         }
         Ok(node)
     }
+
+    /// The row `published` of a manifest of `row`, for its variant `node`: its
+    /// tags with this unit's names, an `Either` one with the slot its reference
+    /// will have (`Extras::from_segment`), and the type it is named after. 1
+    /// step a tag, and [`ForeignTypes::named_in`].
+    fn variant(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        origin: Origin,
+        published: VariantRow,
+        node: Node,
+    ) -> Result<u32, Declined> {
+        let start = c.extras.row_fields.len() as u32;
+        let fields = published.fields;
+        let segment = &*scopes.units[origin.unit as usize].segment;
+        let mut link = node.arity();
+        for at in fields.start..fields.start + fields.len {
+            #[cfg(test)]
+            super::steps::tick();
+            let mut field = segment.signature.row_fields[at as usize];
+            let text = segment.text(field.name);
+            field.name = scopes.names.intern(text).0;
+            c.extras.names.add(field.name, text);
+            if matches!(field.kind, RowFieldKind::Either { .. }) {
+                field.link = link;
+                link += 1;
+            }
+            c.extras.row_fields.push(field);
+        }
+        let name = match published.name {
+            NONE => NONE,
+            path => self.named_in(c, scopes, source, origin, path)?,
+        };
+        c.extras.variants.push(VariantRow {
+            fields: Range { start, len: fields.len },
+            name,
+            ..published
+        });
+        Ok(c.extras.variants.len() as u32 - 1)
+    }
 }
 
 /// A child of a node, as [`ForeignTypes::reference`] takes it: a node of a
-/// template names one that its unit shares by its place among the template's
-/// externals, a shared node names it itself. O(1).
-fn shared_node(segment: &Segment, template: Template, parent: Option<u32>, child: Ty) -> Ty {
-    if parent.is_some() || child.0 & RELATIVE != 0 {
-        return child;
+/// template names one that its unit shares by its row of the segment's
+/// `template_externals`, a shared node names it itself. O(1).
+fn shared_node(segment: &Segment, parent: Option<u32>, ty: Ty) -> Ty {
+    match child(ty) {
+        Child::Shared(row) if parent.is_none() => row.node(&segment.template_externals),
+        _ => ty,
     }
-    let externals = segment.template_pools[template.pools as usize].externals;
-    segment.template_externals[(externals + child.0) as usize]
+}
+
+mod bases {
+    use super::NONE;
+
+    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, or
+    /// `NONE` while no unit this worker checked entered a type of it, by whatever
+    /// spelling. The field is this module's, so that nobody counts from an
+    /// absent base: `NONE + 11` is entry 10, the one of another declaration.
+    #[derive(Default)]
+    pub(super) struct Bases(Vec<u32>);
+
+    impl Bases {
+        /// The entry of a declaration, or `None` while its unit has none. O(1):
+        /// one load and its bounds test.
+        #[inline]
+        pub(super) fn entry(&self, unit: u32, declaration: u32) -> Option<u32> {
+            let base = self.0.get(unit as usize).copied().unwrap_or(NONE);
+            (base != NONE).then(|| base + declaration)
+        }
+
+        /// The entries of a unit that has none start at `first`. Amortized O(1).
+        pub(super) fn set(&mut self, unit: u32, first: u32) {
+            let at = unit as usize;
+            if at >= self.0.len() {
+                self.0.resize(at + 1, NONE);
+            }
+            self.0[at] = first;
+        }
+    }
 }
 
 impl ForeignType {
@@ -1105,6 +1212,25 @@ impl ForeignType {
             ConstructorArgumentsRow::Record(_) => 1,
         }
     }
+}
+
+/// Whether the `@deprecated` among `attributes` warns: a record without a
+/// `reason` does not (`deprecated_of_attrs_with_migrate`, compiler/ml/
+/// builtin_attributes.ml:68-112). O(attributes).
+fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
+    let pools = &segment.signature;
+    let range = attributes.start as usize..(attributes.start + attributes.len) as usize;
+    let found = pools.attributes[range]
+        .iter()
+        .find(|attribute| segment.text(attribute.name) == "deprecated");
+    found.is_some_and(
+        |attribute| match pools.attribute_payloads[attribute.payload as usize] {
+            AttributePayloadRow::Deprecated(row) => {
+                pools.deprecations[row as usize].reason != SemanticStringValue::Missing
+            }
+            _ => true,
+        },
+    )
 }
 
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).
@@ -1245,23 +1371,6 @@ fn plain_parameters(segment: &Segment, decl: TypeDecl) -> bool {
         above = relative + 1;
     }
     true
-}
-
-/// Why a type cannot be entered whose manifest has a node of a slice that is
-/// not built: the reason an annotation with the same node declines for. The
-/// kernel orders the fields of an object and the tags of a variant by their
-/// text, which it reads from a pool nothing fills in a unit yet (R6b). O(1).
-fn unbuilt_row(extra: ExtraDescriptor) -> Declined {
-    match extra {
-        ExtraDescriptor::Variant(_) => Declined::PolyVariantType,
-        ExtraDescriptor::Package(_) => Declined::PackageType,
-        ExtraDescriptor::Object
-        | ExtraDescriptor::Field { .. }
-        | ExtraDescriptor::Nil
-        | ExtraDescriptor::Univar(_)
-        | ExtraDescriptor::Poly
-        | ExtraDescriptor::Substitution => Declined::ObjectType,
-    }
 }
 
 /// The reason a path that does not end at a declaration declines for. In a

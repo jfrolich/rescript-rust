@@ -24,6 +24,7 @@
 use std::num::NonZeroU32;
 
 use crate::ident::Ident;
+use crate::lambda::lam_compat::{ArmConstructor, FieldRef};
 use crate::lambda::lam_tag_info::TagInfo;
 use crate::lambda::{LamLoc, SwitchCaseTag};
 
@@ -161,30 +162,75 @@ fn checked_u32(n: usize) -> u32 {
     u32::try_from(n).expect("JS arena exceeds u32 capacity")
 }
 
-/// `Option<i32>` field position of a static index, packed into four bytes.
-/// `i32::MIN` encodes `None`; positions are record field indices and are
-/// never negative.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `Option<i32>` field position of a static index with the constructor of an
+/// inline record, packed into four bytes. `i32::MIN` encodes `None`. From
+/// `1 << 30` on the bits below hold the constructor and, in the lowest
+/// `POSITION_BITS`, the position; any other number is the position alone. Two
+/// are equal when the positions are (see [`ArmConstructor`]).
+#[derive(Debug, Clone, Copy)]
 pub struct FieldPos(i32);
+
+impl PartialEq for FieldPos {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for FieldPos {}
 
 impl FieldPos {
     /// No known field position.
     pub const NONE: FieldPos = FieldPos(i32::MIN);
+    const PACKED: i32 = 1 << 30;
+    const POSITION_BITS: u32 = 30 - ArmConstructor::BITS;
 
-    /// Pack `pos`; panics on `i32::MIN`, which encodes `None`.
+    /// Pack `pos`; panics on `i32::MIN` and from `1 << 30` on.
     pub fn new(pos: Option<i32>) -> Self {
         match pos {
             Some(pos) => {
-                assert!(pos != i32::MIN, "field position out of range");
+                assert!(pos != i32::MIN && pos < Self::PACKED, "field position out of range");
                 FieldPos(pos)
             }
             None => FieldPos::NONE,
         }
     }
 
+    /// The position of `field`, with its constructor. A record of more fields
+    /// than `POSITION_BITS` count loses the constructor, so that it goes by
+    /// position.
+    pub fn of(field: FieldRef<'_>) -> Self {
+        let constructor = field.constructor.raw();
+        if constructor == 0 || !(0..1 << Self::POSITION_BITS).contains(&field.position) {
+            return Self::new(Some(field.position));
+        }
+        FieldPos(Self::PACKED | (constructor << Self::POSITION_BITS) as i32 | field.position)
+    }
+
     /// The position, if known.
     pub fn get(self) -> Option<i32> {
+        if self.0 >= Self::PACKED {
+            return Some(self.0 & ((1 << Self::POSITION_BITS) - 1));
+        }
         (self.0 != i32::MIN).then_some(self.0)
+    }
+
+    /// The field `name` here, if the position is known. O(1).
+    pub fn field(self, name: &str) -> Option<FieldRef<'_>> {
+        let constructor = match self.0 >= Self::PACKED {
+            true => ArmConstructor::from_raw(((self.0 & !Self::PACKED) >> Self::POSITION_BITS) as u32),
+            false => ArmConstructor::UNKNOWN,
+        };
+        Some(FieldRef { position: self.get()?, name: Some(name), constructor })
+    }
+
+    /// The four bytes, for [`FieldPos::from_bits`].
+    pub fn bits(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// The value with the four bytes `bits`.
+    pub fn from_bits(bits: u32) -> Self {
+        FieldPos(bits as i32)
     }
 }
 
@@ -847,6 +893,18 @@ impl JsArena {
         }))
     }
 
+    /// A second node with the parts of `e`. O(1).
+    pub(crate) fn copy_expr(&mut self, e: Expr) -> Expr {
+        let node = *self.exprs.get(e.index());
+        Expr::new(self.exprs.push(node))
+    }
+
+    /// A second node with the parts of `s`. O(1).
+    pub(crate) fn copy_stmt(&mut self, s: Stmt) -> Stmt {
+        let node = *self.stmts.get(s.index());
+        Stmt::new(self.stmts.push(node))
+    }
+
     /// `e` with replaced cold data.
     pub fn with_expr_cold(&mut self, e: Expr, cold: Cold) -> Expr {
         let node = *self.exprs.get(e.index());
@@ -1374,8 +1432,6 @@ pub struct JsProgram {
     pub exports: super::Exports,
     /// Set of exported identifiers
     pub export_set: ahash::AHashSet<Ident>,
-    /// Idents that occupy printed names without emitting statements.
-    pub name_reservations: Vec<Ident>,
 }
 
 #[cfg(test)]
@@ -1388,7 +1444,6 @@ impl JsProgram {
             block,
             exports,
             export_set,
-            name_reservations: Vec::new(),
         }
     }
 }
@@ -1477,6 +1532,30 @@ mod tests {
         let mut a = JsArena::new();
         a.var_id(decl(Ident::new("x$1", 4, IdentFlags::GLOBAL)));
         assert!(!a.may_use_js_name_of_renamed_local());
+    }
+
+    /// The constructor is read back with the position and takes no part in a
+    /// comparison. A position that leaves it no room stands alone.
+    #[test]
+    fn a_field_position_carries_a_constructor() {
+        let of = |constructor, position| FieldPos::of(FieldRef { position, name: None, constructor });
+        let field = |position: FieldPos| position.field("x").map(|field| (field.position, field.constructor.raw()));
+        let (a, b) = (ArmConstructor::new("A"), ArmConstructor::new("B"));
+        assert_ne!(a.raw(), b.raw());
+        for position in [0, 1, 1023] {
+            assert_eq!(field(of(a, position)), Some((position, a.raw())));
+            assert_eq!(of(a, position).get(), Some(position));
+            assert_eq!(FieldPos::from_bits(of(b, position).bits()).field("x").map(|field| field.constructor.raw()), Some(b.raw()));
+            assert_eq!(of(a, position), of(b, position));
+            assert_eq!(of(a, position), FieldPos::new(Some(position)));
+        }
+        assert_ne!(of(a, 0), of(a, 1));
+        assert_eq!(field(of(a, 1024)), Some((1024, 0)));
+        assert_eq!(field(of(ArmConstructor::UNKNOWN, 3)), Some((3, 0)));
+        assert_eq!(field(of(a, -1)), Some((-1, 0)));
+        assert_eq!(FieldPos::NONE.field("x").is_none(), FieldPos::NONE.get().is_none());
+        assert_eq!(std::mem::size_of::<crate::lambda::FieldDbgInfo>(), 16);
+        assert_eq!(std::mem::size_of::<crate::lambda::SetFieldDbgInfo>(), 16);
     }
 
     #[test]

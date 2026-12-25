@@ -38,7 +38,7 @@ use crate::types::type_expr::{
 use super::graph_hash::{
     ArgKind, GraphWalk, Node, Row, RowFieldView, TypeGraph, hash_path_by_name,
 };
-use super::persistent_env::PersStruct;
+use super::persistent_env::{PersStruct, UnitStamps};
 
 // ============================================================================
 // Portable type graph types
@@ -240,7 +240,7 @@ impl PortablePersStruct {
         }
         drop(decoded);
         let ps = internalize_pers_struct(self.clone(), ctx);
-        let (graph, _) = signature_builder::build(&ps, ctx, None, &PublicationStamps::new(ctx))
+        let (graph, _) = signature_builder::build(&ps, ctx, None, &PublicationStamps::new(ctx, ps.ps_stamps))
             .ok_or_else(|| format!("checker bridge cannot freeze published unit {}", self.ps_name))?;
         Ok(read(&graph))
     }
@@ -1114,13 +1114,14 @@ fn hash_module_type<G: TypeGraph>(
 
 /// Serialize a PersStruct's type graph into portable form while the TypeContext
 /// is still alive. All TypeExprRef values in the signature are replaced with
-/// indices into the returned PortableTypeGraph.
+/// indices into the returned PortableTypeGraph. The identifiers get published
+/// stamps, unless `ps.ps_stamps` says that they have them.
 pub fn serialize_pers_struct(
     ps: &PersStruct,
     ctx: &TypeContext,
     arena: Option<&ParseArena>,
 ) -> PortablePersStruct {
-    serialize_pers_struct_inner(ps, ctx, arena, true, &PublicationStamps::new(ctx))
+    serialize_pers_struct_inner(ps, ctx, arena, true, &PublicationStamps::new(ctx, ps.ps_stamps))
 }
 
 /// Publication computes hashes after the shared graph is built, not here.
@@ -1129,21 +1130,26 @@ pub(crate) fn serialize_for_publication(
     ctx: &TypeContext,
     arena: Option<&ParseArena>,
 ) -> PortablePersStruct {
-    serialize_pers_struct_inner(ps, ctx, arena, false, &PublicationStamps::new(ctx))
+    serialize_pers_struct_inner(ps, ctx, arena, false, &PublicationStamps::new(ctx, ps.ps_stamps))
 }
 
 /// Naming input shared by the direct builder and check-only oracle. Each
-/// store binder consumes one fresh compilation stamp, independent of which
-/// representation reads it. This is not a replay of store-building effects.
+/// store binder, and each one copied from a loaded unit, consumes one fresh
+/// compilation stamp, independent of which representation reads it. This is
+/// not a replay of store-building effects.
 struct PublicationStamps<'a> {
     ctx: &'a TypeContext,
+    unit: UnitStamps,
     assigned: std::cell::RefCell<AHashMap<i32, i32>>,
 }
 impl<'a> PublicationStamps<'a> {
-    fn new(ctx: &'a TypeContext) -> Self {
-        Self { ctx, assigned: Default::default() }
+    fn new(ctx: &'a TypeContext, unit: UnitStamps) -> Self {
+        Self { ctx, unit, assigned: Default::default() }
     }
     fn get(&self, stamp: i32) -> Option<i32> {
+        if self.unit == UnitStamps::Published && stamp < crate::ident::STORE_STAMP_BASE {
+            return None;
+        }
         Some(*self.assigned.borrow_mut().entry(stamp)
             .or_insert_with(|| self.ctx.published_binder_stamp()))
     }
@@ -1202,20 +1208,23 @@ fn serialize_pers_struct_inner(
     )
 }
 
-/// Apply the publication's deterministic store-binder mapping before
-/// either shared nodes or bytes are produced. Graph indices are untouched.
+/// Apply the publication's deterministic binder mapping before either shared
+/// nodes or bytes are produced. Graph indices are untouched.
 ///
 /// A stamp of the unit being compiled leaves that unit's range
-/// ([`crate::ident::UNIT_STAMP_OFFSET`]).
+/// ([`crate::ident::published_stamp`]). An item copied from a loaded unit
+/// (`module type S = module type of A.Sub`) has a stamp of that unit, which
+/// an own identifier would meet there: it gets a stamp of this unit first, as
+/// OCaml gives it when it loads the signature (`Subst.signature`,
+/// compiler/ml/env.ml:593, compiler/ml/subst.ml:322-364). At most one probe.
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET};
+    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET, published_stamp};
+    use crate::types::predef::PREDEF_STAMP_BARRIER;
     let mut stamp = id.stamp();
-    if stamp >= STORE_STAMP_BASE {
+    if stamp > PREDEF_STAMP_BARRIER && !(UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
         stamp = stamps(stamp).unwrap_or(stamp);
     }
-    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
-        stamp -= UNIT_STAMP_OFFSET;
-    }
+    stamp = published_stamp(stamp);
     if stamp != id.stamp() {
         *id = id.with_stamp(stamp);
     }
@@ -1241,9 +1250,11 @@ fn remap_saved_path(p: &mut Path, stamps: &dyn Fn(i32) -> Option<i32>) {
         }
     };
 }
-/// Give every identifier with a store stamp the stamp `stamps` maps it to,
-/// before either shared nodes or bytes are produced. Graph indices are
-/// untouched. `stamps` is asked only for stamps of the store range.
+/// Give every identifier with a store stamp or one of a loaded unit the stamp
+/// `stamps` maps it to, before either shared nodes or bytes are produced.
+/// Graph indices are untouched. `stamps` is asked for no stamp of the unit
+/// being compiled and for no predefined one. Once for each signature: what it
+/// writes looks like a stamp of a loaded unit.
 fn remap_saved_stamps(
     sig: &mut Signature,
     graph: &mut PortableTypeGraph,
@@ -2024,7 +2035,7 @@ fn publish_signature_attributed(
     ps: &PersStruct, ctx: &TypeContext, arena: Option<&ParseArena>,
     mode: SignaturePublicationMode, checked: bool,
 ) -> (Arc<PortablePersStruct>, Option<super::signature_check::Comparison>) {
-    let stamps = PublicationStamps::new(ctx);
+    let stamps = PublicationStamps::new(ctx, ps.ps_stamps);
     let Some((graph, raw)) = signature_builder::build(ps, ctx, arena, &stamps) else {
         let portable = serialize_for_publication(ps, ctx, arena);
         return if checked {
@@ -2218,6 +2229,7 @@ fn shared_pers_struct_at(
     let ps = PersStruct {
         ps_name: pps.ps_name.clone(),
         ps_sig: Arc::new(sig),
+        ps_stamps: UnitStamps::Published,
         ps_filename: pps.ps_filename.clone(),
         ps_deprecated: pps.ps_deprecated.clone(),
         ps_crcs: pps.ps_crcs.clone(),
@@ -2239,6 +2251,21 @@ pub(crate) fn import_checker_publication(
     signature_builder::promote(graph, unit, pool)
         .map(|published| published.signature)
         .ok_or_else(|| format!("checker bridge cannot publish rebuilt unit {unit}"))
+}
+
+/// The signature of a detached publication with nodes of its own in `ctx`, as a
+/// graph the pool has no room for is read: nothing of it outlives the
+/// compilation. Linear in the graph and the signature.
+pub(crate) fn import_private_publication(
+    graph: &super::shared_reader::PublishedGraph,
+    ctx: &TypeContext,
+) -> Signature {
+    let portable = graph.portable();
+    let intern = |name: &str| ctx.intern_cmi_longident_name(name);
+    let files = FileRemap::new(&portable.cmi_longident_names, &intern);
+    let map = |file| files.map(file);
+    let locs = ctx.import_portable_decl_locs(&portable.locations, &map);
+    internalize_signature(&portable.ps_sig, &portable.type_graph, &locs, ctx)
 }
 
 /// Load a PortablePersStruct for the current compilation.
@@ -2274,6 +2301,7 @@ pub fn internalize_pers_struct(pps: Arc<PortablePersStruct>, ctx: &TypeContext) 
                 }
                 return Some(Arc::new(PersStruct {
                     ps_name: pps.ps_name.clone(), ps_sig: graph.signature.clone(),
+                    ps_stamps: UnitStamps::Published,
                     ps_filename: pps.ps_filename.clone(),
                     ps_deprecated: pps.ps_deprecated.clone(), ps_crcs: pps.ps_crcs.clone(),
                     ps_alias_rewrites: Default::default(),
@@ -2311,6 +2339,7 @@ pub fn internalize_pers_struct(pps: Arc<PortablePersStruct>, ctx: &TypeContext) 
     Arc::new(PersStruct {
         ps_name: pps.ps_name.clone(),
         ps_sig: Arc::new(sig),
+        ps_stamps: UnitStamps::Published,
         ps_filename: pps.ps_filename.clone(),
         ps_deprecated: pps.ps_deprecated.clone(),
         ps_crcs: pps.ps_crcs.clone(),
@@ -3095,10 +3124,72 @@ mod identity_tests {
     }
 
     #[test]
+    fn a_copied_item_and_an_own_one_never_get_one_stamp() {
+        use crate::ident::{Ident, IdentFlags, UNIT_STAMP_OFFSET};
+        use crate::types::decl::RecStatus;
+        // `type e` of another unit with stamp 1005, and around a module whose
+        // own `type e` is the fifth identifier of this unit.
+        let copied = Ident::new("e", 1005, IdentFlags::NONE);
+        let own = Ident::new("e", UNIT_STAMP_OFFSET + 1005, IdentFlags::NONE);
+        let predefined = Ident::new("int", 1, IdentFlags::NONE);
+        let modtype = |id, mtd_type| {
+            SignatureItem::SigModtype(
+                id,
+                ModtypeDeclaration {
+                    mtd_type,
+                    mtd_attributes: vec![],
+                    mtd_loc: DeclLoc::none(),
+                },
+            )
+        };
+        let names = |id| ModuleType::MtyIdent(Path::pident(id));
+        let nested = vec![
+            modtype(own, Some(names(copied))),
+            modtype(predefined, Some(names(own))),
+        ];
+        let mut sig = vec![
+            modtype(copied, None),
+            SignatureItem::SigModule(
+                Ident::new("M", UNIT_STAMP_OFFSET + 1006, IdentFlags::NONE),
+                ModuleDeclaration {
+                    md_type: ModuleType::MtySignature(Arc::new(nested)),
+                    md_attributes: vec![],
+                    md_loc: DeclLoc::none(),
+                    md_path: None,
+                },
+                RecStatus::TrecNot,
+            ),
+        ];
+        let mut graph = PortableTypeGraph {
+            entries: vec![],
+            variant_layouts: vec![],
+            mutabilities: vec![],
+        };
+        remap_saved_stamps(&mut sig, &mut graph, &|stamp| {
+            assert_eq!(stamp, 1005);
+            Some(UNIT_STAMP_OFFSET + 1007)
+        });
+        let [SignatureItem::SigModtype(outer, _), SignatureItem::SigModule(_, module, _)] = &sig[..]
+        else {
+            panic!("two items")
+        };
+        let ModuleType::MtySignature(nested) = &module.md_type else { panic!("a signature") };
+        let [SignatureItem::SigModtype(inner, of_outer), SignatureItem::SigModtype(kept, of_inner)] =
+            &nested[..]
+        else {
+            panic!("two items")
+        };
+        assert_eq!((outer.stamp(), inner.stamp(), kept.stamp()), (1007, 1005, 1));
+        assert_eq!(of_outer.mtd_type, Some(names(*outer)));
+        assert_eq!(of_inner.mtd_type, Some(names(*inner)));
+    }
+
+    #[test]
     fn absent_raw_signature_stays_absent_without_eager_encoding() {
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
         let source = PersStruct {
             ps_name: "NoRaw".into(),
+            ps_stamps: UnitStamps::Compiled,
             ps_filename: "NoRaw.res".into(),
             ps_sig: Arc::new(vec![]),
             ps_deprecated: None,
@@ -3174,6 +3265,7 @@ mod identity_tests {
             &PersStruct {
                 ps_name: "Provider".into(),
                 ps_sig: Arc::new(vec![]),
+                ps_stamps: UnitStamps::Published,
                 ps_filename: "Provider.res".into(),
                 ps_deprecated: None,
                 ps_crcs: vec![],
@@ -3235,6 +3327,7 @@ mod identity_tests {
             })]);
             ctx.register_raw_module_sig("Binders", sig.clone());
             PersStruct {
+                ps_stamps: UnitStamps::Compiled,
                 ps_name: "Binders".into(), ps_filename: "Binders.res".into(), ps_sig: sig,
                 ps_deprecated: None, ps_crcs: vec![], ps_alias_rewrites: Default::default(), ps_view: Default::default(),
             }
@@ -3259,6 +3352,7 @@ mod identity_tests {
         let typ = ctx.new_type(TypeDesc::Ttuple(ctx.new_type_list(&[leaf, leaf])));
         let ps = PersStruct {
             ps_name: "Deferred".into(),
+            ps_stamps: UnitStamps::Compiled,
             ps_filename: "Deferred.res".into(),
             ps_sig: Arc::new(vec![SignatureItem::SigValue(
                 crate::ident::Ident::create_persistent("value"),
@@ -3327,6 +3421,7 @@ mod identity_tests {
             &PersStruct {
                 ps_name: "Published".into(),
                 ps_sig: Arc::new(vec![]),
+                ps_stamps: UnitStamps::Published,
                 ps_filename: "Published.res".into(),
                 ps_deprecated: None,
                 ps_crcs: vec![],
@@ -3362,6 +3457,7 @@ mod identity_tests {
             &PersStruct {
                 ps_name: "Leaf".into(),
                 ps_sig: Arc::new(vec![]),
+                ps_stamps: UnitStamps::Published,
                 ps_filename: "Leaf.res".into(),
                 ps_deprecated: None,
                 ps_crcs: vec![],

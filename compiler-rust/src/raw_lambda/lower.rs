@@ -13,7 +13,7 @@ use crate::lambda::lam_compat::{Comparison, FieldDbgInfo};
 use crate::lambda::lam_constant::{Constant, ConstructorRuntimeTag, PointerInfo};
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::lam_tag_info::TagInfo;
-use crate::lambda::{ApInfo, ApplyStatus, Lambda};
+use crate::lambda::{ApInfo, Lambda};
 use crate::raw_lambda::RawLambda;
 
 const EXCEPTION_ID_FIELD: &str = "RE_EXN_ID";
@@ -310,7 +310,6 @@ impl<T: ConstructorTrace> Lowering<'_, T> {
         let payload = self.a.apply_payload(info);
         let ap_info = ApInfo {
             loc: payload.info.loc,
-            status: ApplyStatus::Uncurry,
         };
         if T::ON {
             let result = self.a.apply(func, &args, ap_info.clone());
@@ -457,7 +456,6 @@ pub(crate) fn wrap_exn_raw(
         &[arg],
         ApInfo {
             loc,
-            status: ApplyStatus::Uncurry,
         },
     )
 }
@@ -482,7 +480,6 @@ pub(crate) fn wrap_exn(loc: LamLoc, arg: Lambda) -> Lambda {
         vec![arg],
         ApInfo {
             loc,
-            status: ApplyStatus::Uncurry,
         },
     )
 }
@@ -937,27 +934,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn lowers_apply_to_uncurry_status() {
-        let b = RawArena::new();
-        let func = Ident::create_local("f");
-        let arg = Ident::create_local("x");
-        let raw = b.apply(
-            b.var(func),
-            &[b.var(arg)],
-            ApInfo {
-                loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
-            },
-        );
-
-        let lowered = lower_to_lambda(b.into_inner(), raw);
-        let Lambda::Lapply(apply) = lowered else {
-            panic!("expected Lapply");
-        };
-        assert_eq!(apply.ap_info.status, ApplyStatus::Uncurry);
-    }
-
     /// `((a, b) => a + b)(1, 2)` is `3` when it is built, so matching sees the
     /// constant.
     #[test]
@@ -976,7 +952,6 @@ mod tests {
             &[int(1), int(2)],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             },
         );
         assert!(matches!(b.get().as_const(raw), Some(Constant::Int { i: 3, .. })));
@@ -1004,7 +979,6 @@ mod tests {
             &[b.var(lhs), b.var(rhs)],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             },
         );
 

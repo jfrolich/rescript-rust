@@ -13,8 +13,11 @@ pub struct ExprRow {
     pub ty: Ty,
     /// The scope the node stands in (`exp_env`).
     pub scope: u32,
-    /// The `Resolved` of an identifier, the member of a field or a
-    /// constructor; [`NONE`] for every other node.
+    /// The `Resolved` of an identifier; the member of a field or a
+    /// constructor; `cases::switch_row` of a match; of a record its first word
+    /// in [`Rows::fields`], and of `{}` its type index; of a function its first
+    /// entry in [`Rows::partial`] when a parameter's pattern can fail; [`NONE`]
+    /// for every other node.
     pub resolved: u32,
 }
 
@@ -42,8 +45,8 @@ const NO_PAT: PatRow = PatRow {
     resolved: NONE,
 };
 
-/// A call whose arguments are not one for each parameter in the order written:
-/// 12 bytes. Any other call has none: its arguments are those of the node.
+/// A call whose arguments are not one for each parameter in the order written, or
+/// of which one stands in a `Some`: 12 bytes. Any other call has none: its arguments are those of the node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct CallRow {
@@ -79,6 +82,15 @@ pub struct Rows {
     /// The entries of [`Rows::calls`]: an argument, [`DEFAULTED`] or [`OMITTED`],
     /// then the label of the parameter as `graph::Param` has it.
     pub call_args: Vec<u32>,
+    /// Two words for each field a record expression writes, in the order of the
+    /// declaration: its member, and its place among those written.
+    pub fields: Vec<u32>,
+    /// The parameters whose pattern does not match every value, a function's in
+    /// their order.
+    pub partial: Vec<PatIdx>,
+    /// A coercion or a pattern `...t` was typed, which the typed tree is not built
+    /// for yet (`bridge::rows::has_tree`); a row or an object shows in its type.
+    pub formless: bool,
 }
 
 impl Rows {
@@ -114,6 +126,14 @@ impl Rows {
         rows[at] = row;
     }
 
+    /// The row of a node that was left. O(1).
+    pub fn expr(&self, node: ExprIdx) -> ExprRow {
+        match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => self.shared[slot as usize],
+            None => self.exprs[node.0 as usize],
+        }
+    }
+
     /// Amortized O(1), no step.
     #[inline]
     pub fn set_pat(&mut self, node: PatIdx, row: PatRow) {
@@ -132,11 +152,17 @@ impl Rows {
             pats,
             calls,
             call_args,
+            fields,
+            partial,
+            formless,
         } = self;
         exprs.clear();
         shared.clear();
         pats.clear();
         calls.clear();
         call_args.clear();
+        fields.clear();
+        partial.clear();
+        *formless = false;
     }
 }

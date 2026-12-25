@@ -192,8 +192,9 @@ pub trait ProbeRules {
     /// is entered next is below the node given back, so no short circuit is
     /// passed over twice.
     fn source_node(&self, _cx: Cx, node: NodeId) -> NodeId { node }
-    /// O(1): observe source entry for symbolic label scheduling.
-    fn source_enter(&mut self, _cx: Cx, _node: NodeId) {}
+    /// O(1): observe source entry for symbolic label scheduling. `passed`:
+    /// `source_node` gave this node for a short circuit around it.
+    fn source_enter(&mut self, _cx: Cx, _node: NodeId, _passed: bool) {}
     /// O(arity): compose symbolic events after one completed lowering.
     fn source_leave(&mut self, _output: &Probed<Self::Js>) {}
     /// K1: C:1529 compile_expr; inspect and lower a source node exactly once.
@@ -277,8 +278,9 @@ impl<R, B: js::Js> SourceProbe<R, B> {
                 ProbeWork::EnterChild(..) => unreachable!("resolved child context"),
                 ProbeWork::Enter(cx, node) => {
                     self.steps += 1;
-                    let node = rules.source_node(cx, node);
-                    rules.source_enter(cx, node);
+                    let entered = node;
+                    let node = rules.source_node(cx, entered);
+                    rules.source_enter(cx, node, node != entered);
                     match rules.enter(cx, node)? {
                         ProbePlan::Ready(value) => { rules.source_leave(&value); values.push(value); },
                         ProbePlan::Children(resume) => {
@@ -407,14 +409,16 @@ pub(crate) struct Lowered {
     /// Read by the rule tests against the legacy output's flag.
     #[cfg(test)]
     pub finished: Finished,
-    /// The exports after coercion and the names they reserve (`export.rs`).
-    pub coerced: export::Coerced,
+    /// The exported identifiers, in export order (`export.rs`).
+    pub exports: Vec<Ident>,
     /// The modules of the program, in the order they are imported in
     /// (`State::modules`).
     pub modules: Vec<crate::bir::ImportId>,
     /// Those that something asked for, each once, in the order of the first
     /// request (`State::asked_modules`); for check mode.
     pub asked_modules: Vec<crate::bir::ImportId>,
+    /// The first error of the program (`State::report`).
+    pub error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -458,7 +462,7 @@ pub(crate) struct Options<'a> {
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
     /// What the passes before the lowering know of each identifier, for the
-    /// arity of a callee (`State::ask_for_callee`).
+    /// arity of a callee (`State::callee_arity`).
     pub ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
     /// The modules the source names (`required_modules`,
     /// compiler/core/lam_compile_main.ml:257-268).
@@ -510,10 +514,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     tail_assignments: Vec<B::S>,
     tail_name: String,
     call_reversed: Vec<NodeId>,
-    call_arities: Vec<i32>,
     /// A module/member pair has no canonical dense handle; individual component handles do not index their sparse Cartesian product.
-    call_arity_index: std::collections::HashMap<(crate::bir::ImportId, crate::bir::StrId), Option<call::AritySpan>>,
-    eta_arguments: Vec<B::E>,
+    call_arity_index: std::collections::HashMap<(crate::bir::ImportId, crate::bir::StrId), Option<i32>>,
     /// The storage of the naming log's replay (`replay_names`).
     names: names::Storage<B>,
     calls: Vec<Option<call::Plan>>,
@@ -578,9 +580,10 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     asked_modules: usize,
     /// What the passes know of each identifier (`Options::ident_tbl`).
     ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
-    /// The arity of each callee that is neither a variable, a call nor an
-    /// export (`ask_for_callee`). Hashed because almost no unit has one: a
-    /// dense table would cost every unit a row per node.
+    /// The arity of each callee that is neither a variable nor a member: a
+    /// call, a function or a branch (`State::callee_arity`). Hashed because
+    /// almost no unit has one: a dense table would cost every unit a row per
+    /// node.
     callee_arities: std::collections::HashMap<NodeId, crate::lambda::lam_arity::Arity>,
     callee_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
@@ -597,16 +600,21 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     inline_imports: usize,
     inline_reductions: usize,
     inline_scratch: crate::bir::l::beta::Scratch,
+    source_copy: call::SourceCopy,
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
     next_order: u32,
+    /// How many variables the unit has in Lambda: one from here on is made by the
+    /// lowering.
+    source_variables: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
     has_rest: bool,
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
+    error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     locations: Option<&'a mut crate::lambda::LamLocTable>,
     switch_locations: Vec<location::Fact>,
     location_work: Vec<(NodeId,bool)>,
@@ -641,10 +649,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
     catch_walk_steps: usize,
-    /// The variables of the export blocks, as the importer recorded them.
-    export_vars: Vec<u32>,
-    /// The tables of the export fold (`export.rs`).
-    coercion: export::Tables<B::E, B::S>,
+    /// The variable of each export, in export order, as the importer recorded
+    /// them (`export.rs`).
+    exported: Vec<VarId>,
 }
 impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:481 new, with the implementation `js` of the interface. Transfer cold pools, while source hot nodes/list operands
@@ -688,9 +695,9 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // Each imported apply header can produce one ordinary JS call payload.
         // Reserve that known count; primitives/inlining retain safe growth.
         arena.pools.js.reserve_exact(arena.pools.apply.len());
-        arena.func_owners.resize(arena.vars.funcs.len(), None);
+        arena.cover_headers();
         // Imported binders, export bindings and one result binding per switch.
-        let output_vars = input.arena.vars.len() + input.export_vars.len() + arena.pools.switches.len();
+        let output_vars = input.arena.vars.len() + input.exports.len() + arena.pools.switches.len();
         arena.capture_binders.reserve_exact(output_vars);
         arena.bulk_binders.reserve_exact(output_vars);
         arena.vars.j_origin.reserve_exact(output_vars);
@@ -706,6 +713,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            arena.vars.j_origin[i] = input.arena.vars.origin(var);
             // A variable of the input that is a JavaScript global has the
             // flag from here on, as one the lowering makes has it where it
             // is made: a reference to it is one the external-shadow
@@ -728,6 +736,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 dynamic_import: false,
             })
             .collect();
+        let source_variables = input.arena.vars.len() as u32;
         let next_order = (0..input.arena.vars.len())
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
@@ -741,7 +750,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             keep_unsealed: false,
             tail_arguments: 0, tail_parameters: 0, tail_sort_comparisons: 0, tail_body_statements: 0,
             tail_frames: Vec::new(), tail_functions: Vec::new(), tail_copies: Vec::new(),
-            tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arities: Vec::new(), call_arity_index: Default::default(), eta_arguments: Vec::new(), calls: Vec::new(), tail_order: Vec::new(),
+            tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arity_index: Default::default(), calls: Vec::new(), tail_order: Vec::new(),
             rec_members: Vec::new(), rec_steps: 0,
             switch_facts: vec![switch::Facts::default(); input.arena.nodes.len()],
             switches: Vec::new(), variants: Vec::new(), named_metadata, switch_spelling: String::new(), untagged: Vec::new(), untagged_storage, untagged_dispatch, switch_work: Vec::new(), switch_pairs: Vec::new(),
@@ -763,7 +772,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             external_values: Vec::new(),
             inline_globals: Vec::new(), inline_foreign: Vec::new(), inline_templates: Default::default(),
             inline_param_stats: Vec::new(), inline_engine: Default::default(), inline_imports: 0, inline_reductions: 0,
-            inline_scratch: Default::default(),
+            inline_scratch: Default::default(), source_copy: Default::default(),
             external_bindings: Vec::new(),
             module_constants: (0..arena.pools.j_modules.len()).map(|_| ModuleConstants::Unread).collect(),
             source: input.arena,
@@ -786,9 +795,11 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             direct: false,
             has_rest: false,
             next_order,
+            source_variables,
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,
+            error: None,
             locations: None,
             switch_locations: Vec::new(), location_work: Vec::new(), location_steps: 0,
             sequence_steps: 0,
@@ -808,8 +819,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             catch_work: Vec::new(),
             catch_flag_reads: 0,
             catch_walk_steps: 0,
-            export_vars: input.export_vars,
-            coercion: Default::default(),
+            exported: input.exports,
             names: names::Storage::default(),
         }
     }
@@ -886,28 +896,38 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.statements.append(first, second, value)
     }
 
-    /// N1: C:663 compile_deps_program_in_arena, the unit: the last value is
-    /// read for the exports (`export.rs`). Cost: that of `extract_exports`
-    /// and of `finish`.
+    /// `append_output` (compiler/core/js_output.ml:119) of the bindings
+    /// `first` and their body: behind finished bindings the value is
+    /// `undefined`. Cost: that of `append_outputs`.
+    fn append_body(&mut self, cx: Cx, first: Out<B>, mut body: Out<B>) -> Out<B> {
+        let value = body.value.take();
+        let finished = first.finished == Finished::True && matches!(cx.cont, Cont::Value(_));
+        let mut out = self.append_outputs(first, body, value);
+        if finished {
+            out.value = Some(self.js.undefined(&mut self.arena, false));
+        }
+        out
+    }
+
+    /// N1: C:663 compile_deps_program_in_arena, the unit: what its
+    /// last value does, then its exports (`export.rs`). Cost: that of
+    /// `end_value`, `export` and `finish`.
     fn complete_unit(mut self, probed: Probed<B>) -> Lowered {
         let out = self.realize(Cx::value(), probed);
-        let exports = self.extract_exports(out.value, out.finished);
-        let run = self.statements.since(Span {
-            start: out.stmts.start,
-            len: 0,
-        });
-        let (list, coerced) = match exports {
-            Some(exports) if !exports.is_empty() => {
-                let coerced = self.coerce_exports(run, exports, out.finished);
-                let list = self.coerced_list(run);
-                (list, coerced)
-            }
-            _ => (
-                self.statements.take_list(&mut self.js, &mut self.arena, run),
-                export::Coerced::default(),
-            ),
-        };
-        self.finish(list, out.finished, coerced)
+        self.end_value(out.value);
+        let start = Span { start: out.stmts.start, len: 0 };
+        let run = self.statements.since(start);
+        let exports = self.export(run, out.finished);
+        let run = self.statements.since(start);
+        let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
+        self.finish(list, out.finished, exports)
+    }
+
+    /// Report `error` at `loc`. OCaml stops at the first error, so a later one
+    /// is dropped; the lowering goes on and its program is not printed. The
+    /// source is lowered in the order OCaml compiles it. Cost: O(1).
+    fn report(&mut self, loc: crate::lambda::LamLoc, error: crate::lambda::lam_compile::ProgramError) {
+        self.error.get_or_insert((loc, error));
     }
 
     /// The output of one construct in `cx`, for the rule tests: the value is
@@ -935,19 +955,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             len: 0,
         });
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, export::Coerced::default())
+        self.finish(list, out.finished, Vec::new())
     }
 
     /// The root block over the top-level list in flight, which is consumed.
     /// One step per statement of the list and one write per catch of the
     /// unit.
-    fn finish(mut self, list: B::L, _finished: Finished, coerced: export::Coerced) -> Lowered {
-        #[cfg(test)]
-        let coerced = export::Coerced {
-            steps: self.coercion.steps,
-            site_visits: self.coercion.site_visits,
-            ..coerced
-        };
+    fn finish(mut self, list: B::L, _finished: Finished, exports: Vec<Ident>) -> Lowered {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.
@@ -959,7 +973,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         for header in &mut self.arena.pools.catches {
             header.uses = 0;
         }
-        self.arena.finish_bulk(root);
+        self.js.complete(&mut self.arena, &block);
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -994,11 +1008,20 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let mut modules = self.modules();
         let mut asked_modules = std::mem::take(&mut self.registered_modules);
         asked_modules.truncate(self.asked_modules);
+        // In a unit where a binding can print with the name of a global, which
+        // references are qualified, before the free lists are made of what
+        // each reads. Almost no unit is one (`Globals::active`).
+        let mut replayed = names::Replayed::default();
+        if self.arena.js_scope.as_ref().expect("lowering scope").globals.active {
+            let global_this = self.global_variable("globalThis");
+            let names::Storage { tables, scratch, plan, shake, .. } = &mut self.names;
+            replayed = names::qualify(&mut self.js, &mut self.arena, &mut block, (&self.idents[..], &shake.removed[..], global_this), (tables, scratch, plan));
+        }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
-        let replayed = self.replay_names(&mut block, &modules, &mut printed);
-        self.keep_first_named(root, &mut modules, &mut printed);
+        replayed += self.replay_names(&mut block, &modules, &mut printed);
+        self.keep_first_named(&block, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
@@ -1009,9 +1032,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             program: super::bridge_j::Imported::from_lowering(self.arena, root, self.idents),
             #[cfg(test)]
             finished: _finished,
-            coerced,
+            exports,
             modules,
             asked_modules,
+            error: self.error,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
@@ -1110,14 +1134,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         list.dedup_by(|import, first| {
             let same = is_same(*import, *first);
             if same {
-                // The source's entry is sorted first; a reference decides.
-                let two_kinds = modules[import.index()].kind != modules[first.index()].kind;
-                if two_kinds && is_referenced(*import) && !is_referenced(*first) {
-                    for printed in printed.iter_mut().filter(|printed| **printed == *first) {
-                        *printed = *import;
-                    }
-                    *first = *import;
-                } else if two_kinds && is_referenced(*import) {
+                // The source's entry is sorted first; when the program refers
+                // to the other, the first reference decides
+                // (`State::keep_first_named`).
+                if modules[import.index()].kind != modules[first.index()].kind && is_referenced(*import) {
                     shared.push([*first, *import]);
                 }
                 printed[import.index()] = *first;
@@ -1134,8 +1154,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// those of `modules` that are neither dynamic nor unresolved. The replay's
     /// storage is the
     /// state's (`names::Storage`), sized by `State::finish` once per
-    /// unit (`names::Storage::reserve`). Cost: one step per import, one per
-    /// reservation, and `names::replay`.
+    /// unit (`names::Storage::reserve`). Cost: one step per import, and
+    /// `names::replay`.
     fn replay_names(&mut self, root: &mut B::S, modules: &[crate::bir::ImportId], printed: &mut crate::emit::Printed) -> names::Replayed {
         let mut storage = std::mem::take(&mut self.names);
         let all = &self.arena.pools.j_modules;
@@ -1150,11 +1170,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         scope.globals.raw_names(&self.arena, &scope.uses, &self.idents);
         let raw = std::mem::take(&mut scope.globals.raw);
         self.arena.js_scope = Some(scope);
-        let names::Storage { tables, scratch, plan, imports, reservations, shake, .. } = &mut storage;
+        let names::Storage { tables, scratch, plan, imports, shake, .. } = &mut storage;
         let program = names::Program {
             imports,
-            reservations,
-            exports: &self.coercion.selected,
+            exports: &self.exported,
             raw: &raw,
             removed: &shake.removed,
         };
@@ -1183,7 +1202,8 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
         }
         node
     }
-    fn source_enter(&mut self, cx: Cx, node: NodeId) { self.label_enter(cx, node); }
+    /// O(1), as `label_enter`.
+    fn source_enter(&mut self, cx: Cx, node: NodeId, passed: bool) { self.label_enter(cx, node, passed); }
     /// O(arity), as `label_leave`.
     fn source_leave(&mut self, output: &Probed<B>) { self.label_leave(output); }
     type Resume = expr::Resume;
@@ -1257,6 +1277,10 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(cx.cont, Cont::Effect(Tail::Return(_)))
                     && let Some((and, InReturn::Default)) = self.short_in_return(node)
                 {
+                    if self.drops_labels() {
+                        let loops = self.loops.len() as u32;
+                        return Ok(ProbePlan::Children(expr::Resume::Dropped { operand: right, value: !and, loops }));
+                    }
                     let value = self.js.boolean(&mut self.arena, !and);
                     return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
                 }

@@ -170,20 +170,17 @@ impl<'a> Builder<'a> {
     /// `source_map` gives the spans the nodes were located with. A name is
     /// empty for a variable that is not printed, which a debug build asserts,
     /// and for the variable of raw JavaScript, whose name is chosen here: a
-    /// hole, by [`Builder::hole`]. `Err` for raw JavaScript that stands where it cannot, and for raw JavaScript in a file with a source
+    /// hole, by [`Builder::hole`]. `Err` for raw JavaScript in a file with a source
     /// map, whose columns it would move. O(size of the unit).
     pub(super) fn print<'n>(
         &mut self,
         body: List,
         file: &File<'_>,
         names: impl ExactSizeIterator<Item = &'n str>,
-        source_map: Option<(&sourcemap::Options<'_>, &sourcemap::Spans)>,
+        source_map: Option<&sourcemap::Options<'_>>,
         mut audit: Option<&mut Vec<raw::RawSegment>>,
     ) -> Result<(String, Option<String>), Unsupported> {
         let mut text = preamble(file.directives, file.header);
-        if source_map.is_some() && !self.raws.is_empty() {
-            return Err(Unsupported("source map: verbatim raw JavaScript"));
-        }
         let mut program = self.program(body, file, &mut text, audit.as_deref_mut());
         // Beside the imports, and what there is one of per export.
         let exports = if file.commonjs { file.exports.len() } else { usize::from(!file.exports.is_empty()) };
@@ -192,9 +189,18 @@ impl<'a> Builder<'a> {
             exports: exports > 0,
             side_effect: file.side_effect,
         };
-        if let Some((_, spans)) = source_map {
-            program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
-        }
+        let source_map = match source_map {
+            None => None,
+            Some(options) => {
+                let mut spans = sourcemap::Spans::new(options.locations.clone(), options.source);
+                super::start::place(&mut program, &mut spans, self);
+                if !spans.fits() {
+                    return Err(Unsupported("source map: span capacity"));
+                }
+                program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
+                Some((options, spans))
+            }
+        };
         let mark = self.hole();
         // A variable without a name is printed as a hole of none: the naming pass
         // and the seal decide apart what is printed, and this finds them at odds.
@@ -209,12 +215,12 @@ impl<'a> Builder<'a> {
         seen.clear();
         seen.resize(self.raws.len(), false);
         // A piece that is not seen was dropped with what it stood in.
-        let file = write(&program, scoping, text, tail, source_map, |code, text| {
+        let file = write(&program, scoping, text, tail, source_map, |code, text, moves| {
             assert!(!code.contains(&unnamed), "a variable without a name is printed");
-            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit)
+            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit, moves)
         });
         self.seen = seen;
-        file
+        Ok(file)
     }
 }
 

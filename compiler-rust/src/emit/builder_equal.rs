@@ -11,8 +11,10 @@
 //!   tag and mutability of a block, the keys of an object, the labels of a rest,
 //!   the text of a JSON literal, the first parameter of a method: asked of the
 //!   unit ([`Shared`]);
-//! - any other comment of an expression, one of a statement, the location of a
-//!   clause: the unit is refused before (`emit/walk.rs`, `emit/build.rs`);
+//! - any other comment of an expression, one of a statement: the unit is
+//!   refused before (`emit/walk.rs`, `emit/build.rs`);
+//! - a position: each located node has a span of its own, and the unit says
+//!   which hold one position (`sourcemap::holding`);
 //! - the kind of an imported module and whether its import is dynamic: an
 //!   identifier has one kind, and a dynamic import is a call.
 use super::builder::{Builder, Kind, blocks_of, flag, num, recycle};
@@ -148,7 +150,9 @@ impl<'a> Builder<'a> {
             _ => unreachable!("an assignment target no constructor of the builder makes"),
         };
         let (l, r) = (row(&left.left), row(&right.left));
-        (l.kind, l.payload) == (r.kind, r.payload)
+        l.kind == r.kind
+            // What a `Qualified` names is told by the names below.
+            && (l.kind == Kind::Qualified || l.payload == r.payload)
             && left.left.span() == right.left.span()
             && match (&left.left, &right.left) {
                 (AssignmentTargetIdentifier(left), AssignmentTargetIdentifier(right)) => {
@@ -194,6 +198,7 @@ impl<'a> Builder<'a> {
                                 (left, right) => left.is_none() && right.is_none(),
                             };
                             test && ends(left) == ends(right)
+                                && left.span == right.span
                         })
                         && unit.is_one(Shared::Clauses, l.payload, r.payload)
                 }

@@ -137,8 +137,6 @@ fn lowers_pjs_object_get_to_method_calls() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Uncurry,
         },
     }));
 
@@ -613,7 +611,7 @@ fn lowers_js_object_create_with_unknown_optional_field_to_conditional_assignment
 
     expect_dump!(
         dump::block(&compiler.j, &compiled.prelude),
-        "let[Variable] tmp = {}; If(NotEqEq(opt, undefined)) {Exp(Eq(tmp.alt, Call[BuiltinRuntime,full](Primitive_option.valFromOption<Runtime>; opt)))} else {}"
+        "let[Variable] tmp = {}; If(NotEqEq(opt, undefined)) {Exp(Eq(tmp.alt, Call[BuiltinRuntime](Primitive_option.valFromOption<Runtime>; opt)))} else {}"
     );
 }
 
@@ -643,7 +641,7 @@ fn lowers_js_object_create_with_nonduplicable_optional_field_after_object_temp_l
 
     expect_dump!(
         dump::block(&compiler.j, &compiled.prelude),
-        "let[Variable] tmp = {}; let[Strict] tmp#1 = Raw(\"computeOption()\"); If(NotEqEq(tmp#1, undefined)) {Exp(Eq(tmp.alt, Call[BuiltinRuntime,full](Primitive_option.valFromOption<Runtime>; tmp#1)))} else {}"
+        "let[Variable] tmp = {}; let[Strict] tmp#1 = Raw(\"computeOption()\"); If(NotEqEq(tmp#1, undefined)) {Exp(Eq(tmp.alt, Call[BuiltinRuntime](Primitive_option.valFromOption<Runtime>; tmp#1)))} else {}"
     );
 }
 
@@ -798,7 +796,7 @@ fn js_pass_pipeline_preserves_dict_has_in_operator_through_typeof() {
         side_effect: None,
     });
     let assignable = Default::default();
-    let deps = apply_js_tailcall_inline_pass(deps, &assignable);
+    let deps = apply_js_tailcall_inline_pass(deps, &assignable, &Default::default());
     let deps = apply_js_flatten_and_mark_dead_pass(deps, &assignable, false);
     let deps = apply_js_shake_pass(apply_external_shadow_pass(deps));
     let rendered = print_deps_program(&deps, None);
@@ -1442,7 +1440,7 @@ fn obj_polyvar_int_field_call_argument_is_bound() {
 /// inliner has asked for the module of every called member before that.
 #[test]
 fn a_called_member_asks_for_its_module_where_it_is_compiled() {
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo};
+    use crate::lambda::{ApInfo, FieldDbgInfo};
     use crate::lambda::lam_primitive::ImportSource;
     let id = Ident::create_persistent("M");
     for call_first in [true, false] {
@@ -1453,7 +1451,7 @@ fn a_called_member_asks_for_its_module_where_it_is_compiled() {
         let info = FieldDbgInfo::Module { name: "x".into() };
         let member = a.prim_raw(Primitive::Pfield(0, info), &[module], LamLoc::NONE);
         let unit = a.unit();
-        let info = ApInfo { loc: LamLoc::NONE, status: ApplyStatus::Na };
+        let info = ApInfo { loc: LamLoc::NONE };
         let call = a.apply_raw(member, &[unit], info);
         let source = ImportSource::ImportModule { module_: id, path: vec!["y".into()] };
         let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);

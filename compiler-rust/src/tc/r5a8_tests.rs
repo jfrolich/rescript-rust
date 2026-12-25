@@ -670,11 +670,10 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1979,
+            accepted: 1983,
             refused: 2986,
             refused_later: 0,
-            tied: 3,
-            shared: 1,
+            shared: 0,
             spelled: 3,
             // A parameter that holds itself, with new arguments each time:
             // parts without end (10.21, decision 74). OCaml and today's checker
@@ -724,7 +723,8 @@ fn constraints_are_linear() {
             )
         },
         true,
-        43,
+        // 1 of them the end of the unit: the use marked with the type `r`.
+        43 + 1,
     );
     linear(
         "n uses in n fields",
@@ -734,7 +734,8 @@ fn constraints_are_linear() {
         },
         true,
         // Two of them bind the label (`Decls::bind_members`).
-        50,
+        // 2 of them the end of the unit: the use and the label.
+        50 + 2,
     );
     linear(
         "n uses and one that fails",
@@ -753,7 +754,8 @@ fn constraints_are_linear() {
             format!("type rec r<{params}> = {{f: ({uses})}} and {C}")
         },
         true,
-        56,
+        // 1 of them the end of the unit: the use.
+        56 + 1,
     );
     linear(
         "uses nested n deep",
@@ -779,7 +781,8 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        134,
+        // 3 of them the end of the unit: the type and its use marked, the type asked.
+        134 + 3,
     );
     linear(
         "n later declarations",
@@ -794,8 +797,8 @@ fn constraints_are_linear() {
             )
         },
         true,
-        // One of them asks `Decls::leads_back`.
-        78,
+        // One asks `Decls::leads_back`, and 2 are the end of the unit.
+        77 + 2,
     );
     // The walk for the error of a refused group.
     linear(
@@ -860,7 +863,8 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        215,
+        // 3 of them the end of the unit, as for a group.
+        215 + 3,
     );
     const S: &str = "s<'q> = int constraint 'q = array<'r>";
     linear(

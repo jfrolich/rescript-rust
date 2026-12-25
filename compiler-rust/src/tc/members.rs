@@ -4,19 +4,20 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
-    RECORD, VARIANT,
+    Decls, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
+    OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::Named;
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
+use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
-    UNIT_MASK, Warning, WarningKind,
+    UNIT_MASK, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -52,6 +53,17 @@ pub struct Run {
     pub kind: u8,
     /// `type_private = Private`.
     pub private: bool,
+    /// `Record_unboxed`. A type of this unit declines with `Declined::Unboxed`.
+    pub unboxed: bool,
+}
+
+impl Run {
+    /// The row of the member at `position` in `Decls::members`. O(1). A type
+    /// without members has none: its `first` is no row to count from.
+    fn at(self, position: u32) -> u32 {
+        assert!(position < self.len, "a member of the type");
+        self.first + position
+    }
 }
 
 const NO_RUN: Run = Run {
@@ -60,6 +72,7 @@ const NO_RUN: Run = Run {
     row: NONE,
     kind: NOT_LOCAL,
     private: false,
+    unboxed: false,
 };
 
 /// The row of a member of another unit that no use has filled. Its name says
@@ -132,7 +145,7 @@ pub struct Members {
     pub binders: Vec<[u32; 2]>,
     /// By type index: the run of a type of another unit, once one of its
     /// members was asked for.
-    runs: Vec<Run>,
+    pub(super) runs: Vec<Run>,
     /// By type index: the index of a type of the unit, in `names`.
     indexes: Vec<Index>,
     names: Vec<[u32; 2]>,
@@ -156,9 +169,6 @@ pub struct Members {
     /// The labels of the record being chosen: names, and paths with places.
     written: Vec<Name>,
     written_at: Vec<Loc<LidentIdx>>,
-    /// Warning 41 is on: then every candidate of a name is read. By default it
-    /// is not (compiler/ext/bsc_warnings.ml:47). The unit's to set.
-    pub warn_ambiguous: bool,
     /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
     /// count and the type indices, and 1 when it is one warning for a record.
     pub ambiguous: Vec<u32>,
@@ -198,7 +208,6 @@ impl Members {
             copies,
             written,
             written_at,
-            warn_ambiguous,
             ambiguous,
         } = self;
         binders.truncate(first as usize);
@@ -213,7 +222,6 @@ impl Members {
         copies.clear();
         written.clear();
         written_at.clear();
-        *warn_ambiguous = false;
         ambiguous.clear();
     }
 
@@ -246,7 +254,9 @@ fn search(pairs: &[[u32; 2]], name: Name) -> Option<u32> {
 
 impl TypeTable {
     /// `expand_path` (compiler/ml/typecore.ml:810-819): the end of the chain of
-    /// manifests of a type, through private ones and re-exports. Two types
+    /// manifests of a type, through private ones and re-exports. It is
+    /// `expand_head` too of a type with members, which goes through a private
+    /// one of those (`find_type_expansion`, compiler/ml/env.ml:1036). Two types
     /// are one for the choice of a member when their ends are
     /// (`compare_type_path`, 821). Not while a group is open: its manifests are
     /// not captured yet.
@@ -278,6 +288,38 @@ impl TypeTable {
             }
             type_index = node.a;
         }
+    }
+}
+
+impl Decls {
+    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
+        }
+    }
+
+    /// The type a member in use belongs to and its position there, as
+    /// [`Walker::owner`], once the types are made. O(1): the result of a member is its
+    /// declaration's own node, and a use has made the run of the type.
+    pub fn place_of(&self, g: &Graph, member: u32) -> (u32, u32) {
+        let node = g.nodes[self.members[member as usize].result.0 as usize];
+        debug_assert_eq!(node.tag(), CONSTR);
+        let row = self.row_of(node.a);
+        let first = match row.kind {
+            NOT_LOCAL => self.uses.runs[node.a as usize].first,
+            _ => row.members,
+        };
+        (node.a, member - first)
     }
 }
 
@@ -329,15 +371,8 @@ impl<'a> Walker<'a> {
     /// one binary search of the unit's foreign types and a fill of 16 bytes a
     /// member, no step a member.
     pub fn members_of(&mut self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind != NOT_LOCAL {
-            return Run {
-                first: row.members,
-                len: row.member_len,
-                row: NONE,
-                kind: row.kind,
-                private: row.flags & super::decl::PRIVATE != 0,
-            };
+        if self.decls.row_of(owner).kind != NOT_LOCAL {
+            return self.known_members(owner);
         }
         let at = owner as usize;
         if let Some(&run) = self.decls.uses.runs.get(at)
@@ -366,6 +401,7 @@ impl<'a> Walker<'a> {
                 DeclarationKind::Open => OPEN,
             },
             private: declared.flags & DECL_PRIVATE != 0,
+            unboxed: declared.flags & DECL_UNBOXED != 0,
         };
         let runs = &mut self.decls.uses.runs;
         if at >= runs.len() {
@@ -375,12 +411,29 @@ impl<'a> Walker<'a> {
         run
     }
 
+    /// [`Decls::known_members`].
+    pub fn known_members(&self, owner: u32) -> Run {
+        self.decls.known_members(owner)
+    }
+
+    /// Whether a type is a variant of another unit declared `@unboxed`. O(1).
+    pub fn is_foreign_untagged(&self, owner: u32) -> bool {
+        let run = self.known_members(owner);
+        if run.row == NONE {
+            return false;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
+        // `TypeDecl::flags` tells it of a type that is no variant only.
+        let layout = segment.signature.type_details[row.declaration as usize].representation;
+        run.kind == VARIANT && segment.signature.layouts[layout as usize].unboxed
+    }
+
     /// The member of type `owner` at `position`, its row filled. O(1); the
     /// first time for a member of another unit `ForeignTypes::member`.
     pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
         let run = self.members_of(owner);
-        debug_assert!(position < run.len);
-        let at = run.first + position;
+        let at = run.at(position);
         if self.decls.members[at as usize].name.0 == NONE {
             let annot = &mut self.annot;
             let AnnotState {
@@ -408,14 +461,41 @@ impl<'a> Walker<'a> {
     pub fn owner(&mut self, member: u32) -> (u32, u32) {
         let result = self.decls.members[member as usize].result;
         let owner = self.node_of(result).a;
-        (owner, member - self.members_of(owner).first)
+        let run = self.members_of(owner);
+        let position = member.wrapping_sub(run.first);
+        assert!(position < run.len, "a member of its result");
+        (owner, position)
+    }
+
+    /// Which member of all it is: the type its declaration ends at
+    /// ([`TypeTable::end_of`]) and the position there. Each spelling of a type
+    /// (`M.t`, by an alias of `M`, a re-export) has a run of rows of its own, so
+    /// two rows can be one member and are never compared by their numbers.
+    /// O(manifests of the type).
+    pub fn identity(&mut self, member: u32) -> (u32, u32) {
+        let (owner, position) = self.owner(member);
+        let c = &mut *self.annot.c;
+        (c.types.end_of(&mut c.g, owner), position)
+    }
+
+    /// `lbl_pos`: which label of its record it is. It is [`Walker::identity`] for
+    /// the labels of one expression or pattern once each was unified with its
+    /// type, and all that OCaml compares (compiler/ml/typecore.ml:1233, 2440,
+    /// 3155). O(1).
+    pub fn label_position(&mut self, field: u32) -> u32 {
+        self.owner(field & !FIELD_OPTIONAL).1
     }
 
     /// How many arguments the constructor of `owner` at `position` has, used or
     /// not. O(1).
     pub fn arity(&mut self, owner: u32, position: u32) -> u32 {
         let run = self.members_of(owner);
-        let member = self.decls.members[(run.first + position) as usize];
+        self.arity_in(run, position)
+    }
+
+    /// [`Walker::arity`] of a member of `run`. O(1).
+    pub fn arity_in(&self, run: Run, position: u32) -> u32 {
+        let member = self.decls.members[run.at(position) as usize];
         if member.name.0 != NONE {
             return member.flags >> MEMBER_ARGS_SHIFT;
         }
@@ -428,7 +508,7 @@ impl<'a> Walker<'a> {
     /// `NameTable::intern` for one of another unit that is not.
     pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
-        let name = self.decls.members[(run.first + position) as usize].name;
+        let name = self.decls.members[run.at(position) as usize].name;
         if name.0 != NONE {
             return name;
         }
@@ -654,6 +734,7 @@ impl<'a> Walker<'a> {
                     | BinderKind::Variable
                     | BinderKind::Alias
                     | BinderKind::External
+                    | BinderKind::RelativeExternal
                     | BinderKind::Type
                     | BinderKind::Module
                     | BinderKind::ModuleAlias
@@ -833,9 +914,6 @@ impl<'a> Walker<'a> {
     /// is `scope::PATTERN` or `scope::POSITIVE`; `expected` can be `Ty(NONE)`.
     /// `loc` is the node's, where a deprecated constructor is reported
     /// (1559, 4691).
-    ///
-    /// Without a known type the first candidate is taken;
-    /// the others are read when warning 41 is on.
     pub fn constructor(
         &mut self,
         lid: &Loc<LidentIdx>,
@@ -843,54 +921,108 @@ impl<'a> Walker<'a> {
         usage: u8,
         loc: u32,
     ) -> Result<u32, Stop> {
+        let known = self.known_variant(expected)?;
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        self.choose_constructor(name, table, known, usage, [lid.loc.0, loc])
+    }
+
+    /// [`Walker::constructor`] of a name alone, written nowhere: a constructor of
+    /// the pattern `...t` at `loc` (compiler/ml/typecore.ml:762-780). (R6b)
+    pub fn constructor_named(
+        &mut self,
+        name: Name,
+        expected: Ty,
+        usage: u8,
+        loc: u32,
+    ) -> Result<u32, Stop> {
+        let known = self.known_variant(expected)?;
+        self.annot.st.modules.clear();
+        self.choose_constructor(name, None, known, usage, [loc, loc])
+    }
+
+    /// `extract_concrete_variant` (424-428) of the type expected, which can be
+    /// `Ty(NONE)`.
+    fn known_variant(&mut self, expected: Ty) -> Result<Option<Concrete>, Stop> {
         let known = match expected.0 {
             NONE => None,
             _ => self.concrete(expected),
         };
-        // `extract_concrete_variant` (424-428).
-        let known = match known {
+        Ok(match known {
             Some(known) => match self.members_of(known.declaration).kind {
                 VARIANT => Some(known),
                 OPEN => return Err(Stop::Declined(Declined::ExtensibleType)),
                 _ => None,
             },
             None => None,
-        };
-        let path = self.annot.arena.get_longident(lid.txt);
-        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        })
+    }
+
+    /// The end of [`Walker::constructor`]: the constructor `name` of the module
+    /// `table`, written at the first place, of the node at the second.
+    ///
+    /// Without a known type the first candidate is taken;
+    /// the others are read when warning 41 is on.
+    fn choose_constructor(
+        &mut self,
+        name: Name,
+        table: Option<TableId>,
+        known: Option<Concrete>,
+        usage: u8,
+        [written, loc]: [u32; 2],
+    ) -> Result<u32, Stop> {
         let key = Key::new(name, Namespace::Constructor);
         let (owner, position) = match known {
-            Some(known) => self.of_type(key, table, known, lid.loc.0)?,
-            None => self.first(key, table, lid.loc.0)?,
+            Some(known) => self.of_type(key, table, known, written)?,
+            None => self.first(key, table, written)?,
         };
+        self.used_constructor(owner, position, usage, loc)
+    }
+
+    /// The constructor chosen: its use and, at `loc`, its deprecation
+    /// ([`Walker::constructor`]). [`Walker::member`] and at most 1 step.
+    pub fn used_constructor(
+        &mut self,
+        owner: u32,
+        position: u32,
+        usage: u8,
+        loc: u32,
+    ) -> Result<u32, Stop> {
         let member = self.member(owner, position)?;
         if let Some(&[_, first]) = self.decls.uses.binders.get(owner as usize)
             && first != NONE
         {
             self.annot.scopes.mark(Binder(first + position), usage);
         }
-        if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
-            self.annot.scopes.warnings.push(Warning {
-                kind: WarningKind::DeprecatedMember,
-                loc,
-                a: member,
-                b: 0,
-            });
-        }
+        self.warn_deprecated(member, owner, loc);
         Ok(member)
+    }
+
+    /// `check_deprecated` of a constructor of `owner` (compiler/ml/typecore.ml:1559,
+    /// 4691). O(1).
+    pub fn warn_deprecated(&mut self, member: u32, owner: u32, loc: u32) {
+        if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
+            let scopes = &mut *self.annot.scopes;
+            scopes.warn(WarningKind::DeprecatedMember, loc, member, owner);
+        }
     }
 
     /// `disambiguate` without a known type (1018-1030) and no other labels to
     /// go by.
-    fn first(&mut self, key: Key, table: Option<TableId>, loc: u32) -> Result<(u32, u32), Stop> {
+    pub fn first(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        loc: u32,
+    ) -> Result<(u32, u32), Stop> {
         let mut candidates = self.annot.scopes.candidates_of(table, key);
         let Some(found) = self.annot.scopes.next_candidate(&mut candidates) else {
             return Err(self.unbound(key, loc));
         };
         let (owner, position) = self.resolve(found)?;
-        if self.decls.uses.warn_ambiguous {
+        if self.annot.scopes.warning_sets.on(41) {
             self.collect(found, &mut candidates);
-            let row = self.other_types(owner, 0, Fit::No)?;
+            let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
         }
         self.use_member(found, key, owner, loc)?;
@@ -902,14 +1034,20 @@ impl<'a> Walker<'a> {
     /// once, as a run of `Members::chosen` from the answer on; empty when there is
     /// one. Only when warning 41 is on. 1 step a candidate and type found
     /// before it, as in OCaml.
-    fn other_types(&mut self, owner: u32, written: usize, fit: Fit) -> Result<usize, Stop> {
+    fn other_types(
+        &mut self,
+        owner: u32,
+        written: usize,
+        closed: bool,
+        fit: Fit,
+    ) -> Result<usize, Stop> {
         let start = self.decls.uses.chosen.len();
         self.decls.uses.chosen.push(owner);
         let mut at = 1;
         while let Some(&found) = self.decls.uses.candidates.get(at) {
             at += 1;
             let (other, _) = self.resolve(found)?;
-            if fit != Fit::No && self.fit(other, written, fit == Fit::Whole)? < fit {
+            if fit != Fit::No && self.fit(other, written, closed)? < fit {
                 continue;
             }
             let end = self.decls.uses.chosen.len();
@@ -937,12 +1075,9 @@ impl<'a> Walker<'a> {
         uses.ambiguous.extend_from_slice(&uses.chosen[types..]);
         uses.ambiguous.push(u32::from(record));
         uses.chosen.truncate(types);
-        self.annot.scopes.warnings.push(Warning {
-            kind: WarningKind::AmbiguousName,
-            loc,
-            a,
-            b: 0,
-        });
+        self.annot
+            .scopes
+            .warn(WarningKind::AmbiguousName, loc, a, 0);
     }
 
     /// Whether the record `owner` has every label of the record being chosen
@@ -1043,12 +1178,14 @@ impl<'a> Walker<'a> {
             let key = Key::new(name, Namespace::Label);
             if let Some(owner) = fitting {
                 // The type that fits the first label is, for a label with the
-                // same qualifier, the innermost that fits too.
+                // same qualifier, the innermost that fits too. A path does not
+                // see what is opened.
                 let position = self.position(owner, name).expect("it has every label");
-                let (owner, position) = match self.opened(key, owner, place)? {
-                    Some(opened) => opened,
-                    None => (owner, position),
+                let opened = match qualifier {
+                    Some(_) => None,
+                    None => self.opened(key, owner, place)?,
                 };
+                let (owner, position) = opened.unwrap_or((owner, position));
                 let member = self.member(owner, position)?;
                 self.decls.uses.chosen.push(member);
                 continue;
@@ -1076,17 +1213,17 @@ impl<'a> Walker<'a> {
             };
             let (owner, position) = self.resolve(found)?;
             if fit == Fit::Whole {
-                if self.decls.uses.warn_ambiguous {
+                if self.annot.scopes.warning_sets.on(41) {
                     // The candidates before this one do not fit.
                     self.collect(found, &mut candidates);
-                    let types = self.other_types(owner, first, Fit::Whole)?;
+                    let types = self.other_types(owner, first, closed, Fit::Whole)?;
                     if self.decls.uses.chosen.len() > types {
                         let types = self.decls.uses.chosen.split_off(types);
                         ambiguous.push((name, types));
                     }
                 }
                 self.use_member(found, key, owner, place)?;
-                if uniform && !self.decls.uses.warn_ambiguous {
+                if uniform && !self.annot.scopes.warning_sets.on(41) {
                     fitting = Some(owner);
                 }
             }

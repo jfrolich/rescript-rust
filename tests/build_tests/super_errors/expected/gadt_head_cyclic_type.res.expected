@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/gadt_head_cyclic_type.res[0m:[2m8:5-8[0m
+
+   6 [2m┆[0m | x => 0
+   7 [2m┆[0m | Refl => 1
+   [1;31m8[0m [2m┆[0m | [1;31mRefl[0m => 2
+   9 [2m┆[0m }
+  10 [2m┆[0m 
+
+  This pattern matches values of type [1;31meq<'a, 'b>[0m
+  but a pattern was expected which matches values of type
+    [1;33meq<(option<'c> as 'c), option<'c>>[0m

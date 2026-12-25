@@ -1,0 +1,1 @@
+- Refuse `let rec x = {...x, a: 1}` and a spread of another value of the same group: the spread is read before it has a value, so its fields were missing at runtime.

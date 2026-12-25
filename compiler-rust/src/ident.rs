@@ -50,12 +50,39 @@ pub const STORE_STAMP_BASE: i32 = 1 << 29;
 /// Every unit numbers its identifiers from the same start, and the signature
 /// of a loaded unit names its own items by them. In a range of their own the
 /// identifiers of the unit being compiled are never the same as such a name
-/// (`Ident::same`), so no lookup by stamp in one unit answers for another. The
-/// range is above the published one, for a loaded identifier is older than
+/// (`Ident::same`), so no lookup by stamp in one unit answers for another. That
+/// holds until the unit is published, which takes the offset off: an identifier
+/// it copied from a loaded unit gets a stamp of this unit there
+/// (`cmi::portable_types::remap_saved_ident`).
+///
+/// Names copied from two units can have one stamp, also when the signature of
+/// one is inside that of the other. It would matter only for a name in the
+/// inner signature that means an item of the outer one. Neither unit wrote such
+/// a name; only the unit that publishes both can, with a signature or structure
+/// of its own, an `include`, a `with` constraint or the result of a functor, and
+/// each of these gives the copied items stamps of that unit.
+///
+/// The range is above the published one, for a loaded identifier is older than
 /// every type variable of the unit, and below `GENERIC_LEVEL`, with which
 /// levels taken from stamps are compared.
-/// `cmi::portable_types::remap_saved_ident` takes it off again.
+/// [`published_stamp`] takes it off again.
 pub const UNIT_STAMP_OFFSET: i32 = 50_000_000;
+
+/// `stamp` as other units and errors see it: one of the unit being compiled
+/// without [`UNIT_STAMP_OFFSET`], any other as it is. O(1).
+pub fn published_stamp(stamp: i32) -> i32 {
+    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
+        stamp - UNIT_STAMP_OFFSET
+    } else {
+        stamp
+    }
+}
+
+/// The stamp in the unit being compiled of an identifier it publishes with
+/// `stamp`: the inverse of [`published_stamp`] for a stamp the unit gave. O(1).
+pub fn unit_stamp(stamp: i32) -> i32 {
+    stamp + UNIT_STAMP_OFFSET
+}
 
 /// Flags for identifier properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -227,12 +254,13 @@ impl Ident {
         self.flags
     }
 
-    /// Create a unique toplevel name.
+    /// Create a unique toplevel name, which errors print to tell two types of
+    /// one name apart.
     ///
-    /// Format: `name/stamp`
+    /// Format: `name/stamp`, the stamp as [`published_stamp`] gives it.
     #[inline]
     pub fn unique_toplevel_name(&self) -> String {
-        format!("{}/{}", self.name, self.stamp)
+        format!("{}/{}", self.name, published_stamp(self.stamp))
     }
 
     /// Check if this is a persistent identifier (stamp = 0).
@@ -515,6 +543,13 @@ mod tests {
         let toplevel = id.unique_toplevel_name();
 
         assert!(toplevel.starts_with("foo/"));
+        // An error does not show the range of the unit being compiled.
+        assert_eq!(
+            id.with_stamp(UNIT_STAMP_OFFSET + 1001)
+                .unique_toplevel_name(),
+            "foo/1001"
+        );
+        assert_eq!(id.with_stamp(11).unique_toplevel_name(), "foo/11");
     }
 
     #[test]

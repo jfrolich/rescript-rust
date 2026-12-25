@@ -1,0 +1,1 @@
+- Write the name of an impure module in the last comment of a file as it is in the source when it is not ASCII.

@@ -13,17 +13,15 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, a sequence, an
-    /// annotation in an expression. (R5b-1)
+    /// An expression that stands alone, a default, a sequence. (R5b-1)
     Expression,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
-    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
-    Labels,
+    /// The value of a polymorphic field that would be typed again too often
+    /// (`walk::record::Repeats`).
+    RepeatedField,
     /// JSX, and a component. (R5b-3)
     Jsx,
-    /// A match whose cases must be checked. (R5b-4)
-    Exhaustiveness,
     /// A template, plain or tagged. (R5b-6)
     Template,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
@@ -36,10 +34,6 @@ pub enum Declined {
     Raw,
     /// `try`, `assert`, an exception pattern. (R5b-6)
     Try,
-    /// A polymorphic variant, built or matched. (R6b)
-    VariantExpression,
-    /// An object, a member of one read or written. (R6b)
-    ObjectExpression,
     /// `(e :> t)`. (R6b)
     Coercion,
     /// `(type t) => ..`. (R6c)
@@ -63,11 +57,10 @@ pub enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
-    /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
-    /// (R5a-9)
-    IntrinsicExternal,
-    /// `let x: t` of an interface. (R5a-9)
-    ValueDeclaration,
+    /// An operand of a unified operator that has no base type by itself and has
+    /// one when it is expected: not known to happen
+    /// (`Walker::resume_operator`).
+    CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,
@@ -106,23 +99,22 @@ pub enum Declined {
     ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `@deprecated` on a type: each use of it warns. (R5b)
-    DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
-    FfiExternal,
-    DerivedItem,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
 /// feature that is not built, or it has an error. Either way the unit
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
-/// 10.2, decision 1); nothing is kept for the error.
+/// 10.2, decision 1); nothing is kept for the error. `General`: the plan of a
+/// derived item does not hold, and the unit says something only with its derived
+/// items as syntax (10.26, decision 221).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Declined(Declined),
     Error,
+    General,
 }
 
 #[cfg(test)]
@@ -164,6 +156,8 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
+pub mod publication;
 pub mod publish;
 pub mod bridge;
 
@@ -207,12 +201,21 @@ pub(crate) mod foreign;
 pub(crate) mod members;
 #[allow(dead_code)]
 pub(crate) mod pattern;
+pub(crate) mod tag_pattern;
 #[allow(dead_code)]
 pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
+#[allow(dead_code)]
+pub(crate) mod module;
+pub mod warnings;
+mod report;
 mod generalize;
 pub mod unit;
+// R6g: derived items (CHECKER_REWRITE.md 10.26). What it leaves is read by the
+// bridge (R5c).
+#[allow(dead_code)]
+pub(crate) mod derived;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -223,6 +226,8 @@ pub(crate) mod scope_trace;
 #[cfg(debug_assertions)]
 pub(crate) mod scope_oracle;
 
+#[cfg(test)]
+mod derived_tests;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
@@ -241,6 +246,11 @@ mod member_oracle;
 mod member_tests;
 #[cfg(test)]
 mod driver_tests;
+// The bridge from a checked unit to today's lowering. (R5c)
+#[cfg(test)]
+mod r5c_tests;
+#[cfg(test)]
+mod r5c_fork_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
@@ -273,3 +283,13 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(all(test, debug_assertions))]
+mod r6b_oracle;
+#[cfg(all(test, debug_assertions))]
+mod r6b_tests;
+#[cfg(test)]
+mod r5a9_tests;
+#[cfg(test)]
+mod r6e_tests;
+#[cfg(test)]
+mod report_tests;

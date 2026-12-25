@@ -60,7 +60,6 @@ const EXTERNAL_ATTRS: &[&str] = &[
     "send",
     "new",
     "set_index",
-    "taggedTemplate",
 ];
 
 /// Error for `@deriving(accessors)` on a variant with an inline record argument.
@@ -1925,20 +1924,10 @@ fn build_arg_type_specs(typ: &CoreType, arena: &ParseArena) -> (Vec<Param>, usiz
 
 /// A `unit` argument is left out of the JS code, so property and index
 /// accesses would be missing their object, index or value
-/// (ast_external_process.ml, `reject_unit_arg`). The check is about the
-/// declared arguments, not the `unit` parameter `build_arg_type_specs`
-/// appends when every argument is a constant.
-fn reject_unit_arg(params: &[Param], attr: &str, loc: LocIdx) -> PpxResult<()> {
-    let declared = match params.split_last() {
-        Some((
-            Param {
-                arg_type: Attr::ExternUnit,
-                ..
-            },
-            rest,
-        )) if !rest.is_empty() && rest.iter().all(|p| matches!(p.arg_type, Attr::ArgCst(_))) => rest,
-        _ => params,
-    };
+/// (ast_external_process.ml, `reject_unit_arg`). `declared` is without the
+/// `unit` parameter `build_arg_type_specs` appends when every argument is a
+/// constant.
+fn reject_unit_arg(declared: &[Param], attr: &str, loc: LocIdx) -> PpxResult<()> {
     if declared.iter().any(|p| matches!(p.arg_type, Attr::ExternUnit)) {
         return Err(PpxError::at_loc(
             loc,
@@ -2488,6 +2477,7 @@ fn validate_external_attribute_errors(
     validate_non_obj_arg_type_errors(&args, desc.splice, vd.pval_loc, arena, warnings)?;
 
     let (params, arity) = build_arg_type_specs(&vd_type, arena);
+    let declared = &params[..args.len()];
 
     if desc.set_index && !external_desc_is_plain_set_index(&desc) {
         return Err(PpxError::at_loc(
@@ -2510,7 +2500,7 @@ fn validate_external_attribute_errors(
                 "Ill defined attribute @set_index (arity of 3)",
             ));
         }
-        reject_unit_arg(&params, "set_index", vd.pval_loc)?;
+        reject_unit_arg(declared, "set_index", vd.pval_loc)?;
     }
 
     if external_desc_is_plain_get_index(&desc) {
@@ -2520,7 +2510,7 @@ fn validate_external_attribute_errors(
                 format!("Ill defined attribute @get_index (arity expected 2 : while {arity})"),
             ));
         }
-        reject_unit_arg(&params, "get_index", vd.pval_loc)?;
+        reject_unit_arg(declared, "get_index", vd.pval_loc)?;
     }
 
     if !desc.mk_obj {
@@ -2550,7 +2540,9 @@ fn validate_external_attribute_errors(
         }
 
         if external_desc_is_plain_send(&desc) {
-            if arity == 0 {
+            // An ignored argument, which `arity` does not count, can be the
+            // object (ast_external_process.ml:834).
+            if args.is_empty() {
                 return Err(PpxError::at_loc(
                     vd.pval_loc,
                     "Ill defined attribute @send(the external needs to be a regular function call with at least one argument)",
@@ -2587,7 +2579,7 @@ fn validate_external_attribute_errors(
                     "Ill defined attribute @set (two args required)",
                 ));
             }
-            reject_unit_arg(&params, "set", vd.pval_loc)?;
+            reject_unit_arg(declared, "set", vd.pval_loc)?;
         } else if desc.set_name.is_some() {
             return Err(PpxError::at_loc(
                 vd.pval_loc,
@@ -2603,7 +2595,7 @@ fn validate_external_attribute_errors(
                 ));
             }
 
-            reject_unit_arg(&params, "get", vd.pval_loc)?;
+            reject_unit_arg(declared, "get", vd.pval_loc)?;
         } else if desc.get_name.is_some() {
             return Err(PpxError::at_loc(
                 vd.pval_loc,
@@ -8858,7 +8850,7 @@ fn is_config_attribute(attr: &Attribute, arena: &ParseArena) -> bool {
     arena.get_string(attr.0.txt) == "config"
 }
 
-fn is_builtin_rank0_type_name(name: &str) -> bool {
+pub(crate) fn is_builtin_rank0_type_name(name: &str) -> bool {
     matches!(
         name,
         "int" | "char" | "float" | "bool" | "unit" | "exn" | "string"

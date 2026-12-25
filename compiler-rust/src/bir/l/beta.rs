@@ -1251,7 +1251,7 @@ pub(crate) mod testing {
     use crate::lambda::lam_constant::Constant as C;
     use crate::lambda::lam_primitive::{Mutable, Primitive};
     use crate::lambda::lam_tag_info::TagInfo;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute};
+    use crate::lambda::{ApInfo, FunctionAttribute};
     use crate::name::Name;
 
     pub(crate) fn int(a: &mut LamArena, i: i32) -> Lam {
@@ -1263,7 +1263,6 @@ pub(crate) mod testing {
             args,
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Uncurry,
             },
         )
     }

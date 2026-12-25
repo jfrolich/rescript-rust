@@ -14,7 +14,8 @@
 
 use std::cmp::Ordering;
 
-use super::expand::ExpandMode;
+use super::decl::predefined_index;
+use super::expand::{DATATYPE, ExpandMode};
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
 use super::rows::{RES_ABSENT, RES_PRESENT, cell_mutable, cell_repr, each_field_types, either_flags, field_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, VariantRow};
@@ -244,10 +245,6 @@ impl Checker {
             }
             self.g.children(node, true);
         }
-        // `Subst` makes one copy of the variants over one row variable,
-        // whatever its level (subst.ml:183-189). The restore below undoes
-        // the links in the source.
-        self.merge_row_pairs(&[ty], true);
         let level = std::mem::replace(&mut self.g.level, GENERIC);
         let first = self.g.nodes.len();
         let copy = self.g.copy(ty);
@@ -299,7 +296,7 @@ impl Checker {
     /// the constructor `M.t<args>` at the generic level, with an empty memo
     /// and the ARGUMENTS THEMSELVES (`tl` is not substituted), else `None`.
     /// One step a field of an object, a node of a chain of variants.
-    fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
+    pub(super) fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
         let node = self.g.nodes[source.0 as usize];
         let mut end = match self.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Object => self.g.repr(self.g.lists[node.b as usize]),
@@ -756,7 +753,7 @@ impl Checker {
 
     /// O(1): whether `node` (a descriptor) is `Tnil`.
     #[inline]
-    fn is_nil(&self, node: Node) -> bool {
+    pub(super) fn is_nil(&self, node: Node) -> bool {
         node.head & EXTENDED != 0 && self.extras.descriptors[node.a as usize] == ExtraDescriptor::Nil
     }
 
@@ -1301,7 +1298,7 @@ impl Checker {
             self.extras.row_scratch.truncate(base);
             return Ok(());
         }
-        let (row1, row2) = (self.last_row(last1, left), self.last_row(last2, right));
+        let (row1, row2) = (self.last_row(last1, *left), self.last_row(last2, *right));
         let (more1, more2) = (self.g.nodes[rm1.0 as usize], self.g.nodes[rm2.0 as usize]);
         let may_inst = (more1.tag() == VAR && may_instantiate(inst_nongen, more1.level)) || self.is_nil(more1);
         let pairs = self.merge_rows(base, n1);
@@ -1587,7 +1584,7 @@ impl Checker {
         let (last1, rm1) = self.flatten_row(left);
         let n1 = self.extras.row_scratch.len() - base - n2;
         self.extras.row_scratch[base..].rotate_left(n2);
-        let (row1, row2) = (self.last_row(last1, left), self.last_row(last2, right));
+        let (row1, row2) = (self.last_row(last1, *left), self.last_row(last2, *right));
         let pairs = self.merge_rows(base, n1);
         let (r1, r2) = (base..base + n1 - pairs, base + n1 - pairs..base + n1 + n2 - 2 * pairs);
         let paired = r2.end..r2.end + 2 * pairs;
@@ -1723,6 +1720,7 @@ impl Checker {
         (out.quiet, out.held, out.dirty) = (0, NONE, false);
         self.subtype_trace.clear();
         self.subtyped.empty();
+        self.undecided = false;
         let base = self.subtyping.len();
         let link = self.subtype_link(out, NONE, left, right);
         self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Pair, dirty: false });
@@ -2118,7 +2116,7 @@ impl Checker {
     /// 9. R6e's arms go HERE (3707-4028: a private record or variant on
     ///    the right, `int` to `float`, a primitive and an unboxed
     ///    variant, two variants, two records): not built; such a pair
-    ///    goes on and ends in step 13.
+    ///    goes on, and step 13 sets [`Checker::undecided`] for it.
     /// 10. Two objects (4030-4034): when both field lists end in a
     ///     variable (`Checker::object_row`), `constrain`; otherwise
     ///     `Checker::subtype_fields`.
@@ -2223,8 +2221,28 @@ impl Checker {
                 _ => {}
             }
         }
+        self.undecided |= self.asks_declarations(d1, d2);
         self.constrain(out, link, t1, t2);
         Ok(())
+    }
+
+    /// Whether OCaml has an arm for this pair that reads the declarations of
+    /// its types and may accept it (compiler/ml/ctype.ml:3721-3726, 3728-4028,
+    /// 4039-4062): `int` and `float`; two constructors without arguments of
+    /// which one is a record or a variant; a polymorphic variant and a
+    /// constructor. One of a private record or variant on the right (3707) only
+    /// says why it is refused. O(1). (R6b, until R6e has the arms)
+    fn asks_declarations(&self, d1: Node, d2: Node) -> bool {
+        const INT: u32 = predefined_index("int");
+        const FLOAT: u32 = predefined_index("float");
+        if d2.tag() != CONSTR || d2.head & EXTENDED != 0 || d2.arity() != 0 {
+            return false;
+        }
+        if d1.tag() != CONSTR || d1.head & EXTENDED != 0 {
+            return self.is_variant(d1);
+        }
+        let datatype = |ty| self.types.info(ty).flags & DATATYPE != 0;
+        d1.arity() == 0 && ((d1.a, d2.a) == (INT, FLOAT) || datatype(d1.a) || datatype(d2.a))
     }
 
     /// `generic_abbrev env p` with `flag` [`super::expand::ABBREV`]
@@ -2253,7 +2271,7 @@ impl Checker {
     /// representative that ends the field list `fields`, through fields
     /// and objects. O(fields), one step a node; no write but path
     /// compression. (R3j)
-    fn object_row(&mut self, fields: Ty) -> Ty {
+    pub(super) fn object_row(&mut self, fields: Ty) -> Ty {
         let mut at = self.g.repr(fields);
         loop {
             let node = self.g.nodes[at.0 as usize];
@@ -2520,7 +2538,7 @@ impl Checker {
         let left = self.extras.row_scratch.len() - first;
         let d2 = self.open_row(t2);
         let (last2, more2) = self.flatten_row(d2);
-        let (closed1, closed2) = (self.last_row(last1, d1).closed, self.last_row(last2, d2).closed);
+        let (closed1, closed2) = (self.last_row(last1, *d1).closed, self.last_row(last2, *d2).closed);
         let pairs = self.merge_rows(first, left);
         let merged = self.extras.row_scratch.len();
         let r1 = left - pairs;
@@ -3114,7 +3132,7 @@ impl Checker {
                 let (last, _) = self.flatten_row(opened);
                 let end = self.extras.row_scratch.len();
                 // `static_row row` (btype.ml:162-170).
-                let mut fixed = self.last_row(last, opened).closed;
+                let mut fixed = self.last_row(last, *opened).closed;
                 for at in first..end {
                     #[cfg(test)]
                     super::steps::tick();
@@ -3367,8 +3385,8 @@ impl Checker {
         let opened = self.open_row(frame.ty);
         let (last, _) = self.flatten_row(opened);
         let end = self.extras.row_scratch.len();
-        let home = if last.0 == NONE { opened } else { self.g.nodes[last.0 as usize] };
-        let row = self.last_row(last, opened);
+        let home = if last.0 == NONE { *opened } else { self.g.nodes[last.0 as usize] };
+        let row = self.last_row(last, *opened);
         let (mut typed, mut kept) = (0, 0);
         for at in first..end {
             #[cfg(test)]

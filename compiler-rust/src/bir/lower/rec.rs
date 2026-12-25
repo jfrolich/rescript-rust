@@ -2,6 +2,7 @@
 use super::*;
 use crate::bir::Op;
 use crate::emit::row::Kind;
+use crate::lambda::lam_compat::{ArmConstructor, FieldRef};
 use crate::lambda::{lam_primitive::Primitive, TagInfo};
 
 /// A group's source handle and pooled member slice; no per-group allocation.
@@ -142,7 +143,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let field_value = self.js.pop();
                 let target = self.js.var(&mut self.arena, var);
                 let mut numbered = [0u8; 24];
-                let field = match tag {
+                let name = match tag {
                     TagInfo::Record(r) => r.fields[index].0.as_str(),
                     TagInfo::RecordInlined(r) => r.fields[index].0.as_str(),
                     TagInfo::Constructor(c) if c.name == "::" && index < 2 => if index == 0 { "hd" } else { "tl" },
@@ -155,7 +156,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     _ => unreachable!("self-init classification"),
                 };
-                let set = self.primitive_set_field(index as i32, field, target, field_value);
+                let constructor = match tag {
+                    TagInfo::RecordInlined(r) => ArmConstructor::new(&r.name),
+                    _ => ArmConstructor::UNKNOWN,
+                };
+                let field = FieldRef { position: index as i32, name: Some(name), constructor };
+                let set = self.primitive_set_field(field, target, field_value);
                 self.push_effect_value(set);
             }
             self.js.release(&mut self.arena, shell);
@@ -222,13 +228,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let Some(&Member { end, finished, .. }) = self.rec_members.get(group.base as usize) else {
             return body;
         };
-        let mut out = self.realize(cx, body);
+        let body = self.realize(cx, body);
         let prefix = Out { stmts: Span { start: group.start.start, len: end - group.start.start },
             value: None, finished };
-        let keep = matches!(cx.cont, Cont::Value(_)).then(|| out.value.take()).flatten();
-        let value = out.value.take();
-        out = self.append_outputs(prefix, out, value);
-        if keep.is_some() { out.value = keep; }
+        let out = self.append_body(cx, prefix, body);
         self.rec_members.truncate(group.base as usize);
         Probed::Out(out)
     }
@@ -237,7 +240,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 mod tests {
     use super::*;
     use crate::ident::IdentFlags;
-    use crate::lambda::{arena::LamArena, ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{arena::LamArena, ApInfo, FunctionAttribute, LamLoc};
     use crate::lambda::lam_constant::Constant;
 
     #[test]
@@ -256,7 +259,7 @@ mod tests {
             let mut bindings = Vec::new();
             for (name, callee) in if mutual { vec![(f, g), (g, f)] } else { vec![(f, f)] } {
                 let callee = a.var(callee);
-                let call = a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+                let call = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
                 let end = a.const_(Constant::JsNull);
                 let body = a.seq_raw(call, end);
                 let fun = a.function_(0, &[], body, FunctionAttribute::default(), LamLoc::NONE);

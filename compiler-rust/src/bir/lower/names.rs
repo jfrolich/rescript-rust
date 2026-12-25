@@ -30,6 +30,7 @@
 //! The lowering calls `open`, `close` and `adopt`, and `replay` when the
 //! unit is complete; check mode compares the names with the pass. The
 //! names are not printed yet.
+use super::globals::Globals;
 use super::js::{Found, Js, JsxHead, Pools};
 use super::js_stmt::{Below, JsStmt};
 use super::seal::Sealed;
@@ -82,7 +83,7 @@ impl FreeRef {
 pub(crate) struct ScopeRow {
     /// The header of the `JFun` (after a unit parameter was dropped and
     /// after the tail-call rewrite replaced the parameters). The node is
-    /// `Bir::func_owners[function]`; none when the literal was released.
+    /// `JsStmt::literal` of it; none when the literal was released.
     pub(crate) function: FuncId,
     /// Where the row's entries start in `Log::free`; they end where those
     /// of the next row start. Written by `settle`.
@@ -276,8 +277,8 @@ impl Log {
     }
 
     /// Whether the function of `row` is still there; the program is. O(1).
-    pub(crate) fn is_live(&self, bir: &Bir, row: ScopeId) -> bool {
-        row == ScopeId::PROGRAM || bir.func_owners[self.rows[row.0 as usize].function.index()].is_some()
+    pub(crate) fn is_live<B: JsStmt>(&self, js: &B, bir: &Bir, row: ScopeId) -> bool {
+        row == ScopeId::PROGRAM || js.literal(bir, self.rows[row.0 as usize].function).is_some()
     }
 
     /// The row of the function the statements of `row` stand in. Shortens
@@ -538,8 +539,8 @@ pub(crate) fn open(bir: &mut Bir) -> ScopeId {
 /// without the unit parameter was allocated), so that the function's
 /// parameters are the printed ones: they get this row as their home. Cost:
 /// one write per parameter and two for the row; `of_function` may grow.
-pub(crate) fn close(bir: &mut Pools, function: FuncId) -> ScopeId {
-    assert!(bir.func_owners[function.index()].is_some(), "close after the function literal is built");
+pub(crate) fn close<B: JsStmt>(js: &B, bir: &mut Pools, function: FuncId) -> ScopeId {
+    assert!(js.literal(bir, function).is_some(), "close after the function literal is built");
     let mut scope = bir.js_scope.take().expect("lowering scope");
     let log = &mut scope.names;
     let row = log.open.pop().expect("a function scope is open");
@@ -575,8 +576,7 @@ pub(crate) fn settle<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Ide
 
 /// An expression that was built before the innermost open scope opened
 /// moves into that scope's function: call it once per such expression,
-/// between `open` and `close` (the eta-expansion of a partial application,
-/// `apply_with_arity`: the callee and each remaining argument; the dispatch
+/// between `open` and `close` (the dispatch
 /// function of an external's argument, `external_dispatch`: the argument).
 /// Its references and function literals were recorded in the scope around,
 /// so each gets the innermost scope as its row or its parent (THREE_TREES
@@ -634,7 +634,7 @@ pub(crate) fn jsx_tag_named<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ide
 /// splice: the literal's node is never read. Cost:
 /// one step per parameter; the body is not read beyond its one statement.
 fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool {
-    use crate::js_ir::{CallArity, CallKind};
+    use crate::js_ir::CallKind;
     let attributes = bir.function_attributes(header);
     if bir.function(header).flags & crate::bir::FuncHeader::METHOD != 0 || attributes.async_ || attributes.directive.is_some() {
         return false;
@@ -665,19 +665,17 @@ fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool
         }
         let Some(info) = js.info_of(bir, value) else { return false };
         let crate::bir::JsPayload::Call(info) = bir.javascript(info) else { return false };
-        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full
+        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
     })
 }
 
 /// What the program scope names besides its statements, in the pass's order
 /// (`Names::collect`): the imported modules that are neither dynamic nor
-/// unresolved, then the reservations of export coercion, then the
-/// statements, then the exports. `raw` holds the spellings the pass skips
+/// unresolved, then the statements, then the exports. `raw` holds the spellings the pass skips
 /// when it picks a suffix (`Names::raw`: the name of every variable that is
 /// a JavaScript name, `js_ir::arena::is_raw_js_name`, and occurs).
 pub(crate) struct Program<'a> {
     pub(crate) imports: &'a [ImportId],
-    pub(crate) reservations: &'a [Subject],
     pub(crate) exports: &'a [VarId],
     pub(crate) raw: &'a [Name],
     /// The variables whose declarations the shake took out of the program's
@@ -754,7 +752,7 @@ impl<B: JsStmt> Default for Scratch<B> {
 
 /// The replay's storage, kept in the lowering's state beside its other
 /// pools: the naming tables, the walk's scratch, and the program's import
-/// and reservation lists. A second replay with the same storage allocates
+/// list. A second replay with the same storage allocates
 /// nothing.
 pub(crate) struct Storage<B: JsStmt> {
     pub(crate) tables: Tables,
@@ -770,15 +768,11 @@ pub(crate) struct Storage<B: JsStmt> {
     pub(crate) shake: super::shake::Shake<B>,
     /// The imports the program names, in the order of the module list.
     pub(crate) imports: Vec<ImportId>,
-    /// The reservations of export coercion as subjects, pushed where the
-    /// coercion makes them (`export.rs`, `State::reserve_name`): one list
-    /// instead of a list of variables and a list built from it.
-    pub(crate) reservations: Vec<Subject>,
 }
 impl<B: JsStmt> Default for Storage<B> {
     /// Empty tables and vectors. Cost: O(1), no allocation.
     fn default() -> Self {
-        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), rest: Default::default(), shake: Default::default(), imports: Vec::new(), reservations: Vec::new() }
+        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), rest: Default::default(), shake: Default::default(), imports: Vec::new() }
     }
 }
 impl<B: JsStmt> Storage<B> {
@@ -790,8 +784,7 @@ impl<B: JsStmt> Storage<B> {
     /// longer than the longest free list and its binder, one statement the
     /// seal has pending per node (a statement a rule makes holds a node
     /// that was there), one list entry per
-    /// import (the reservations of export coercion are pushed where the
-    /// coercion makes them, `State::reserve_name`); for the tables
+    /// import; for the tables
     /// (`Tables::size`) one group and one visible name per slot, and one
     /// saved row per entry of an environment on the stack or name first
     /// assigned in a scope (at most the free entries of the unit, one
@@ -849,6 +842,17 @@ pub(crate) struct Replayed {
     /// bound in a function that is printed: a use the pass would have named.
     pub(crate) unnamed_references: usize,
 }
+impl std::ops::AddAssign for Replayed {
+    /// The walks of one unit together. Cost: O(1).
+    fn add_assign(&mut self, other: Self) {
+        self.statements += other.statements;
+        self.scopes += other.scopes;
+        self.reserved += other.reserved;
+        self.descended += other.descended;
+        self.moves += other.moves;
+        self.unnamed_references += other.unnamed_references;
+    }
+}
 impl Replayed {
     /// All steps. Cost: O(1), three additions.
     pub(crate) fn steps(&self) -> usize {
@@ -856,13 +860,11 @@ impl Replayed {
     }
 }
 
-/// Assign the printed names of the unit whose root block is `root`, and
-/// take its external-shadow decision (`State::finish`, after
-/// `globals::decide` built the table of the referenced global names; the
-/// log and the table are the arena's).
+/// Assign the printed names of the unit whose root block is `root`
+/// (`State::finish`, after `settle`; the log is the arena's).
 ///
 /// The program, in the pass's order: the imports (`Tables::add_module`),
-/// the reservations, the statements of `root`, the exports. The walk keeps
+/// the statements of `root`, the exports. The walk keeps
 /// one frame per open list: each statement of a list is taken out
 /// (`JsStmt::take_at`), read, and staged; when the list is done its
 /// statements are made a list again (`JsStmt::list`) and put back where
@@ -878,7 +880,7 @@ impl Replayed {
 /// is its free list with the binder of its declaration merged in, in
 /// `Ident`'s order; for `ETA` the binder is named before the reservation;
 /// `Tables::reserve` each, the binder named, `Tables::enter`; unless `ETA`,
-/// the parameters (not the first one of a method without `FIRST_READ`) and
+/// the parameters (the first one of a method last, and only with `FIRST_READ`) and
 /// the body's list; `Tables::leave`.
 ///
 /// The function literals of a statement are found by one descent of its
@@ -901,24 +903,6 @@ impl Replayed {
 /// many literals no later statement can hold one (a header has one
 /// literal: `Bir::bind` and `Builder::function` assert it), so the rest
 /// of the unit is not descended.
-///
-/// The external-shadow decision (THREE_TREES 11.4, "T6r", decisions 10
-/// and 28 to 31), in a unit where a binding can print with a referenced
-/// global's name (`Globals::active`), is the legacy pass's walk
-/// (`js_pass_external_shadow.rs`, `Scope`): the bindings that cover the
-/// place the walk is at are counted per name, entered where their scope
-/// opens and left where it closes. A list: its declarations and those of
-/// the blocks spliced into it (`Globals::enter_list`), before its first
-/// statement. A function literal: its parameters, with its body's list.
-/// A loop: its variable, for the whole statement. A handler: its catch
-/// variable. A `switch`: the declarations of every case, for all its
-/// cases and not for its scrutinee. The descent is then asked for the
-/// references to globals too, and each is decided where it is found
-/// (`Globals::qualifies`). There every function literal is walked, also
-/// one the names do not enter (`Replay::unnamed_literal`). Cost, in such a
-/// unit only: one step per statement read where a list is entered, one
-/// per binding entered and left, and the descent in a unit without a
-/// function too.
 pub(crate) fn replay<B: JsStmt>(
     js: &mut B,
     bir: &mut Pools,
@@ -931,7 +915,6 @@ pub(crate) fn replay<B: JsStmt>(
     let mut log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
     // The homes stay: a parameter the splice declares is bound again.
     bir.js_scope.as_mut().expect("lowering scope").names.homes = std::mem::take(&mut log.homes);
-    let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
     let variables = bir.vars.len();
     let imports = bir.pools.j_modules.len();
     tables.begin(variables + imports, program.raw);
@@ -944,22 +927,18 @@ pub(crate) fn replay<B: JsStmt>(
     // is descended for a literal.
     let mut want = if log.rows.len() > 1 { flag::HAS_FUN } else { 0 };
     // The literals the descent can find: the closed rows a header names.
-    // When the last is found the descent has nothing left to look for. An
-    // active unit descends every statement for its references to globals.
-    // A row whose literal was released is not one of them. One read a row.
+    // When the last is found the descent has nothing left to look for. A row
+    // whose literal was released is not one of them. One read a row.
     let mut unfound = 0;
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & (ScopeRow::CLOSED | ScopeRow::MERGED) == ScopeRow::CLOSED
             && log.scope(info.function) == Some(ScopeId(row as u32))
-            && bir.func_owners.get(info.function.index()).copied().flatten().is_some()
+            && js.literal(bir, info.function).is_some()
         {
             unfound += 1;
         }
     }
-    if globals.active {
-        want |= flag::HAS_GLOBAL;
-        unfound = 0;
-    } else if unfound == 0 {
+    if unfound == 0 {
         want = 0;
     }
     if want != 0 {
@@ -975,7 +954,8 @@ pub(crate) fn replay<B: JsStmt>(
         idents,
         log: &log,
         entered: &mut entered,
-        globals: &mut globals,
+        globals: &mut Globals::default(),
+        deciding: false,
         tables,
         scratch,
         plan,
@@ -988,12 +968,6 @@ pub(crate) fn replay<B: JsStmt>(
     };
     for &import in program.imports {
         replay.name_import(import);
-    }
-    for &subject in program.reservations {
-        replay.tables.reserve(subject);
-        if subject.stamp != 0 && (subject.slot as usize) < variables {
-            replay.printed.names[subject.slot as usize] = Some(replay.tables.add(subject));
-        }
     }
     replay.statements(root, program.removed);
     for &var in program.exports {
@@ -1025,6 +999,66 @@ pub(crate) fn replay<B: JsStmt>(
     let scope = bir.js_scope.as_mut().expect("lowering scope");
     log.homes = std::mem::take(&mut scope.names.homes);
     scope.names = log;
+    done
+}
+
+/// The external-shadow decision (THREE_TREES 11.4, "T6r", decisions 10
+/// and 28 to 31) of the unit whose root block is `root`, in which a binding
+/// can print with a referenced global's name (`Globals::active`; no other unit
+/// is walked): `State::finish` calls it after the shake and before `settle`.
+/// A reference that is qualified reads `global_this`, a variable made for it,
+/// so that it reserves that name and not its own, as in OCaml, where the pass
+/// runs before the names are given (js_pass_external_shadow.ml).
+///
+/// It is the legacy pass's walk
+/// (`js_pass_external_shadow.rs`, `Scope`), made with the walk of the replay
+/// (`Replay`, which names nothing here): the bindings that cover the
+/// place the walk is at are counted per name, entered where their scope
+/// opens and left where it closes. A list: its declarations and those of
+/// the blocks spliced into it (`Globals::enter_list`), before its first
+/// statement. A function literal: its parameters, with its body's list.
+/// A loop: its variable, for the whole statement. A handler: its catch
+/// variable. A `switch`: the declarations of every case, for all its
+/// cases and not for its scrutinee. The descent is then asked for the
+/// references to globals too, and each is decided where it is found
+/// (`Globals::qualifies`). Every function literal is walked, also
+/// one the names do not enter (`Replay::unnamed_literal`). Cost: one step and
+/// one move per statement, one step per statement read where a list is
+/// entered, one per binding entered and left, one per node the descent reads
+/// and one per reference that is qualified. What the splice still has to do is
+/// done here, and the replay finds nothing left of it.
+pub(crate) fn qualify<B: JsStmt>(
+    js: &mut B,
+    bir: &mut Pools,
+    root: &mut B::S,
+    (idents, removed, global_this): (&[crate::ident::Ident], &[VarId], VarId),
+    (tables, scratch, plan): (&mut Tables, &mut Scratch<B>, &mut Plan<B>),
+) -> Replayed {
+    let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
+    js.reserve_below(bir);
+    let mut walk = Replay {
+        js,
+        bir: &mut *bir,
+        idents,
+        log: &Log::default(),
+        entered: &mut Vec::new(),
+        globals: &mut globals,
+        deciding: true,
+        tables,
+        scratch,
+        plan,
+        printed: &mut Printed::default(),
+        want: flag::HAS_FUN | flag::HAS_GLOBAL,
+        unfound: 0,
+        // Nothing is named.
+        quiet: 1,
+        eta_parameters: 0,
+        done: Replayed::default(),
+    };
+    walk.statements(root, removed);
+    let done = walk.done;
+    let scope = bir.js_scope.as_mut().expect("lowering scope");
+    globals.move_sites(scope, global_this);
     scope.globals = globals;
     done
 }
@@ -1047,18 +1081,21 @@ struct Replay<'a, 'b, B: JsStmt> {
     /// a function in a declaration that is not printed.
     entered: &'b mut Vec<u32>,
     /// The tables of the external-shadow decision, taken out of the scope.
-    globals: &'b mut super::globals::Globals,
+    globals: &'b mut Globals,
+    /// This walk takes the external-shadow decision (`qualify`) and names
+    /// nothing.
+    deciding: bool,
     tables: &'b mut Tables,
     scratch: &'b mut Scratch<B>,
     /// The splice, whose statements are put in the lists as they open.
     plan: &'b mut Plan<B>,
     printed: &'b mut Printed,
     /// What the descent of a statement is asked for: `flag::HAS_FUN` while
-    /// a literal with a closed row is still to be found, `flag::HAS_GLOBAL`
-    /// in an active unit, nothing otherwise.
+    /// a literal with a closed row is still to be found, that and
+    /// `flag::HAS_GLOBAL` where the walk decides, nothing otherwise.
     want: u16,
-    /// The closed rows whose literal the descent has not found yet, in a
-    /// unit that is not active.
+    /// The closed rows whose literal the descent has not found yet, where the
+    /// walk names.
     unfound: u32,
     /// The open `QUIET` frames: not zero below a literal the names do not
     /// enter.
@@ -1093,7 +1130,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.literals.clear();
         let list = self.js.body(self.bir, root, 0);
         self.open(list, false, ScopeId::NONE.0);
-        if self.globals.active {
+        if self.deciding {
             for &var in removed {
                 self.globals.enter(var);
             }
@@ -1109,7 +1146,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 continue;
             }
             self.scratch.frames.pop();
-            if self.globals.active {
+            if self.deciding {
                 self.globals.close();
             }
             if frame.leave == QUIET {
@@ -1135,7 +1172,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// O(1), one push, two in an active unit.
     fn open(&mut self, list: B::L, changed: bool, leave: u32) {
         self.scratch.frames.push(Frame { list, at: 0, leave, staged: index(self.scratch.staged.len()), changed });
-        if self.globals.active {
+        if self.deciding {
             self.globals.open();
         }
     }
@@ -1197,14 +1234,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 {
                     self.name(var);
                 }
-                if self.globals.active && kind == Kind::Switch && body == 0 {
+                if self.deciding && kind == Kind::Switch && body == 0 {
                     self.enter_cases();
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
                 let list = self.js.body(self.bir, &mut held.statement, body);
                 let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
                 self.open(list, changed, ScopeId::NONE.0);
-                if self.globals.active {
+                if self.deciding {
                     // A catch variable covers its handler. The
                     // declarations of a list cover it; those of a block
                     // statement were entered with the list it stands in,
@@ -1219,7 +1256,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 return;
             }
             let Held { statement, first, .. } = self.scratch.held.pop().expect("a held statement");
-            if self.globals.active {
+            if self.deciding {
                 self.globals.close();
             }
             self.scratch.literals.truncate(first as usize);
@@ -1295,11 +1332,11 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             _ => {}
         }
-        let active = self.globals.active;
+        let deciding = self.deciding;
         // A loop's variable covers the whole statement, its own
         // expressions included.
         let cover = self.globals.mark();
-        if active
+        if deciding
             && matches!(kind, Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf)
             && let Some(var) = self.js.binder(self.bir, &statement)
         {
@@ -1328,17 +1365,17 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 }
                 false
             }
-            Below::Global(var) => globals.qualifies(var),
+            Below::Global(var, site) => globals.qualifies(var, site),
         });
         let literals = index(self.scratch.literals.len() - first);
         self.done.descended += read as usize;
         self.done.scopes += named as usize;
-        if active {
+        if deciding {
             // What the decision costs here: the descent is asked for the
             // references to globals in every statement.
             self.globals.steps += read as usize;
         }
-        if closed != 0 && !active {
+        if closed != 0 && !deciding {
             // A header has one literal, so a row is found once and the
             // count cannot pass zero.
             self.unfound = self.unfound.checked_sub(closed).expect("a function literal found twice");
@@ -1348,13 +1385,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
         let bodies = self.js.bodies(self.bir, &statement);
         if literals == 0 && bodies == 0 {
-            if active {
+            if deciding {
                 self.globals.leave(cover);
             }
             self.scratch.staged.push(statement);
             return;
         }
-        if active {
+        if deciding {
             // The statement's bindings start at `cover`: `open` would
             // start them after the loop variable.
             self.globals.open_at(cover);
@@ -1469,25 +1506,18 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             } else {
                 self.js.set_literal_body(self.bir, header, list);
             }
-            // The body is one call of its parameters: only a reference to a
-            // global is left to read.
-            if self.globals.active {
-                self.unnamed_literal(header);
-            }
-            return self.globals.active;
+            return false;
         }
         let function = self.bir.function(info.function);
         let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
-        for i in 0..function.params.len() {
-            if i == 0 && method && info.flags & ScopeRow::FIRST_READ == 0 {
-                continue;
-            }
+        for i in usize::from(method)..function.params.len() {
             self.name(self.bir.function_parameter(info.function, i));
         }
-        self.open(list, changed, row);
-        if self.globals.active {
-            self.enter_function(header, list);
+        // `this` is named after the arguments (js_dump.ml:443-456).
+        if method && info.flags & ScopeRow::FIRST_READ != 0 {
+            self.name(self.bir.function_parameter(info.function, 0));
         }
+        self.open(list, changed, row);
         true
     }
 
@@ -1501,7 +1531,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
         self.open(list, changed, QUIET);
         self.quiet += 1;
-        if self.globals.active {
+        if self.deciding {
             self.enter_function(header, list);
         }
     }
@@ -1598,14 +1628,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
 /// list per function literal, a copy included), as identifiers, for the
 /// comparison with the pass (`emit::naming::compare_with_pass`). Check mode
 /// only. Cost: one step per row and per entry; allocates the result.
-pub(crate) fn free_lists(bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
+pub(crate) fn free_lists<B: JsStmt>(js: &B, bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
     let log = &bir.js_scope.as_ref().expect("lowering scope").names;
     let mut lists = crate::emit::FreeLists::default();
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & ScopeRow::CLOSED == 0 {
             continue;
         }
-        if bir.func_owners.get(info.function.index()).copied().flatten().is_none() {
+        if js.literal(bir, info.function).is_none() {
             continue;
         }
         for &entry in log.free(ScopeId(row as u32)) {
@@ -1647,7 +1677,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ScopeRow>(), 16);
         assert_eq!(std::mem::size_of::<Entry>(), 12);
         assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 20);
-        assert_eq!(std::mem::size_of::<Program<'_>>(), 80);
+        assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
         assert_eq!(std::mem::size_of::<Declaration>(), 1);
@@ -1673,8 +1703,8 @@ mod tests {
         assert_eq!((log.steps, log.adopted_nodes), (0, 0));
         let scratch: Scratch<Rows> = Scratch::default();
         assert!(scratch.literals.is_empty() && scratch.staged.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
-        assert_eq!(program.imports.len() + program.reservations.len() + program.exports.len() + program.raw.len(), 0);
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
+        assert_eq!(program.imports.len() + program.exports.len() + program.raw.len(), 0);
         assert_eq!(Replayed::default().steps(), 0);
     }
 
@@ -1783,7 +1813,7 @@ mod tests {
         fn function(&mut self, header: FuncId, statements: &[NodeId]) -> (NodeId, ScopeId) {
             let body = self.block(statements);
             let function = self.b.new_node(View::JFun { body, header }, 0);
-            (function, close(&mut self.b, header))
+            (function, close(&Rows::default(), &mut self.b, header))
         }
         fn log(&self) -> &Log {
             &self.b.js_scope.as_ref().unwrap().names
@@ -1802,7 +1832,7 @@ mod tests {
         fn names(&mut self, statements: &[NodeId], raw: &[&str]) -> (Vec<Option<String>>, Replayed) {
             let root = self.block(statements);
             let raw: Vec<Name> = raw.iter().map(|name| Name::new(name)).collect();
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &raw, removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &raw, removed: &[] };
             let mut printed = Printed::default();
             let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             (printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(), replayed)
@@ -1811,22 +1841,14 @@ mod tests {
         /// The unit whose top-level statements are `statements`, replayed
         /// and compared with the naming pass on the same tree
         /// (`emit::naming::compare_with_pass` on the exported program, its
-        /// module list `imports`, its reservations and exports those of
-        /// `reservations` and `exports`): every name, every cached bound
+        /// module list `imports`, its exports those of `exports`): every name, every cached bound
         /// and every free list agree, and no reference is left unnamed. Returns the names by variable and the
         /// cached bounds.
-        fn agrees(mut self, statements: &[NodeId], imports: &[ImportId], reservations: &[VarId], exports: &[VarId]) -> (Vec<Option<String>>, Vec<String>) {
+        fn agrees(mut self, statements: &[NodeId], imports: &[ImportId], exports: &[VarId]) -> (Vec<Option<String>>, Vec<String>) {
             use crate::js_ir::ModulePathResolver;
             let root = self.block(statements);
             self.b.finish_bulk(root);
-            let subjects: Vec<Subject> = reservations
-                .iter()
-                .map(|&var| {
-                    let ident = self.idents[var.index()];
-                    Subject { slot: var.0, stamp: ident.stamp(), name: ident.name_atom() }
-                })
-                .collect();
-            let program = Program { imports, reservations: &subjects, exports, raw: &[], removed: &[] };
+            let program = Program { imports, exports, raw: &[], removed: &[] };
             let mut printed = Printed::default();
             // The statuses of the top level are written by the shake, which
             // removes nothing here.
@@ -1836,17 +1858,16 @@ mod tests {
             let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             let idents: Vec<Ident> = (0..self.b.vars.len()).map(|var| self.idents[self.b.vars.j_origin[var].index()]).collect();
             let modules: Vec<Ident> = self.b.pools.j_modules.iter().map(|module| module.id).collect();
-            let free = free_lists(&self.b, &self.idents);
+            let free = free_lists(&Rows::default(), &self.b, &self.idents);
             let module_list: Vec<_> = imports.iter().map(|import| self.b.pools.j_modules[import.index()].clone()).collect();
             let export_idents = exports.iter().map(|var| self.idents[var.index()]).collect();
-            let reservation_idents = reservations.iter().map(|var| self.idents[var.index()]).collect();
             let mut resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
             for module in &modules {
                 resolver.set_module_path_override(module.name(), format!("./{}.js", module.name()));
             }
             let imported = crate::bir::bridge_j::Imported::from_lowering(self.b, root, self.idents);
             let exported = crate::bir::bridge_j::export_lowered(&imported).expect("the tree exports").program;
-            let mut js = crate::lambda::lam_compile::LambdaCompiler::bir_coerced_program(exported.program.arena, exported.program.block, export_idents, reservation_idents);
+            let mut js = crate::lambda::lam_compile::LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, export_idents);
             js.modules = module_list;
             println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false));
             let stats = crate::emit::compare_with_pass(&printed, &idents, &modules, &free, &js, &resolver, false).expect("the pass supports the unit");
@@ -1899,7 +1920,7 @@ mod tests {
                 let mut js = export_js(imported).expect("the tree exports");
                 if flatten {
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(js);
-                    js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default());
+                    js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default(), &Default::default());
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(js, &Default::default(), false);
                 }
                 let text = crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false);
@@ -1909,7 +1930,7 @@ mod tests {
             let imported = Imported::from_lowering(self.b, root, self.idents);
             let expected = print(&imported, true);
             let Imported { arena: mut b, idents, .. } = imported;
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
             let mut idents = idents;
             let (mut plan, sealed) = splice(&mut b, root);
             let mut next_order = idents.len() as u32 + 1;
@@ -1930,7 +1951,7 @@ mod tests {
         fn sealed_deep(mut self, statements: &[NodeId]) -> (usize, Sealed, Replayed) {
             let root = self.block(statements);
             self.b.finish_bulk(root);
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
             let (mut plan, sealed) = splice(&mut self.b, root);
             settle(&Rows::default(), &mut self.b, &self.idents);
             let replayed = super::replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default(), &mut plan), &mut Printed::default());
@@ -1964,7 +1985,7 @@ mod tests {
         let body = u.block(&[declare_inner]);
         let range = u.b.new_node(View::SForRange { var: i, parts: &[init, end, body], label: None }, 0);
         let declare_later = u.declare_read(later, &[]);
-        let (names, finishes) = u.agrees(&[declare_n, range, declare_later], &[], &[], &[n, later]);
+        let (names, finishes) = u.agrees(&[declare_n, range, declare_later], &[], &[n, later]);
         assert_eq!((name(&names, i), name(&names, inner), name(&names, later)), (Some("i"), Some("i$1"), Some("i_finish$1")));
         assert_eq!(finishes, ["i_finish"]);
     }
@@ -1987,7 +2008,7 @@ mod tests {
         };
         let of = u.b.new_node(view, 0);
         let declare_later = u.declare_read(later, &[]);
-        let (names, finishes) = u.agrees(&[declare_xs, of, declare_later], &[], &[], &[xs, later]);
+        let (names, finishes) = u.agrees(&[declare_xs, of, declare_later], &[], &[xs, later]);
         assert!(finishes.is_empty());
         [x, inner, later].map(|var| names[var.index()].clone())
     }
@@ -2020,7 +2041,7 @@ mod tests {
             let body = u.block(&[]);
             let range = u.b.new_node(View::SForRangeExisting { variable, parts: &[end, body], label: None }, 0);
             let declare_later = u.declare_read(later, &[]);
-            let (names, finishes) = u.agrees(&[declare_i, declare_n, range, declare_later], &[], &[], &[i]);
+            let (names, finishes) = u.agrees(&[declare_i, declare_n, range, declare_later], &[], &[i]);
             assert_eq!(name(&names, later), Some(if cached { "i_finish$1" } else { "i_finish" }));
             assert_eq!(finishes.len(), usize::from(cached));
         }
@@ -2040,7 +2061,7 @@ mod tests {
         let declare_third = u.declare_read(third, &[]);
         let finally = u.block(&[declare_third]);
         let attempt = u.b.new_node(View::STry { parts: &[body, handler, finally], exception: Some(caught) }, 0);
-        let (names, _) = u.agrees(&[attempt], &[], &[], &[]);
+        let (names, _) = u.agrees(&[attempt], &[], &[]);
         assert_eq!(
             (name(&names, first), name(&names, caught), name(&names, second), name(&names, third)),
             (Some("e"), Some("e$1"), Some("e$2"), Some("e$3"))
@@ -2061,35 +2082,33 @@ mod tests {
         let argument = u.b.new_node(View::Var { var: p }, 0);
         let info = u.b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
             kind: crate::js_ir::CallKind::MlCall,
-            arity: crate::js_ir::CallArity::Full,
             ..Default::default()
         }));
         let call = u.b.new_node(View::JCall { callee, args: &[argument], info }, 0);
         let result = u.ret(call);
         let (function, _) = u.function(header, &[result]);
         let declare_f = u.declare(f, function);
-        let (names, _) = u.agrees(&[declare_g, declare_f], &[], &[], &[f]);
+        let (names, _) = u.agrees(&[declare_g, declare_f], &[], &[f]);
         assert_eq!((name(&names, g), name(&names, f), name(&names, p)), (Some("g"), Some("f"), None));
     }
 
     #[test]
-    fn the_replay_names_the_imports_the_reservations_and_the_exports_of_the_program() {
+    fn the_replay_names_the_imports_and_the_exports_of_the_program() {
         // The program's order (`Names::collect`): the imported modules, the
-        // reservations of export coercion, the statements, the exports. A
-        // local `M1` declared in the program takes a suffix after the
-        // import; the reserved export `x` has its name before the
-        // statement that declares another `x`; an export without a
+        // statements, the exports. A local `M1` declared in the program
+        // takes a suffix after the import; the export `x` takes one after
+        // the statement that declares another `x`; an export without a
         // declaration in the list is named last.
         let mut u = Unit::new();
-        let (shadow, reserved, other, exported) = (u.local("M1"), u.local("x"), u.local("x"), u.local("late"));
+        let (shadow, last, other, exported) = (u.local("M1"), u.local("x"), u.local("x"), u.local("late"));
         let module = u.b.new_node(View::JQualified { module: ImportId(1), member: None }, 0);
         let declare_shadow = u.declare(shadow, module);
         let declare_other = u.declare_read(other, &[]);
-        let declare_reserved = u.declare_read(reserved, &[other, exported]);
-        let (names, _) = u.agrees(&[declare_shadow, declare_other, declare_reserved], &[ImportId(1)], &[reserved], &[reserved, exported]);
+        let declare_last = u.declare_read(last, &[other, exported]);
+        let (names, _) = u.agrees(&[declare_shadow, declare_other, declare_last], &[ImportId(1)], &[last, exported]);
         assert_eq!(
-            (name(&names, shadow), name(&names, reserved), name(&names, other), name(&names, exported)),
-            (Some("M1$1"), Some("x"), Some("x$1"), Some("late"))
+            (name(&names, shadow), name(&names, last), name(&names, other), name(&names, exported)),
+            (Some("M1$1"), Some("x$1"), Some("x"), Some("late"))
         );
     }
 
@@ -2119,7 +2138,7 @@ mod tests {
             };
             let declare_dead = u.b.new_node(View::SDecl { var: dead, value: Some(value) }, LetKind::Strict as u16);
             let declare_later = u.declare_read(later, &[]);
-            let (names, _) = u.agrees(&[declare_f, declare_dead, declare_later], &[], &[], &[]);
+            let (names, _) = u.agrees(&[declare_f, declare_dead, declare_later], &[], &[]);
             assert_eq!(name(&names, dead), None);
             assert_eq!(name(&names, inner), (status == UsedStats::DeadNonPure).then_some("v"));
             assert_eq!(name(&names, later), Some("v"));
@@ -2139,7 +2158,7 @@ mod tests {
         let declare_no = u.declare_read(no, &[]);
         let else_ = u.block(&[declare_no]);
         let branch = u.b.new_node(View::SIf { condition, then_, else_: Some(else_) }, 0);
-        let (names, _) = u.agrees(&[declare_c, branch], &[], &[], &[]);
+        let (names, _) = u.agrees(&[declare_c, branch], &[], &[]);
         assert_eq!((name(&names, yes), name(&names, no)), (Some("v"), Some("v$1")));
     }
 
@@ -2167,7 +2186,7 @@ mod tests {
             dispatch: crate::lambda::SwitchDispatch::Direct,
         });
         let switch = u.b.new_node(View::SSwitch { scrutinee, actions: &[default], header }, 0);
-        let (names, _) = u.agrees(&[declare_c, loop_, switch], &[], &[], &[]);
+        let (names, _) = u.agrees(&[declare_c, loop_, switch], &[], &[]);
         assert_eq!((name(&names, looped), name(&names, chosen)), (Some("v"), Some("v$1")));
     }
 
@@ -2228,7 +2247,7 @@ mod tests {
         // `f` (nothing free), then `g` (`v`).
         let (mut u, _, _, [v, _]) = nested(true);
         settle(&Rows::default(), &mut u.b, &u.idents);
-        let lists = free_lists(&u.b, &u.idents);
+        let lists = free_lists(&Rows::default(), &u.b, &u.idents);
         assert_eq!(lists.idents, [u.idents[v.index()]]);
         assert_eq!(lists.ends, [0, 1]);
     }
@@ -2826,10 +2845,10 @@ mod tests {
     }
 
     /// `let f = param => { return param' => [[param], param'] }`, where
-    /// `[param]` was built before the inner scope opened (the eta-expansion
-    /// of a partial application, `apply_with_arity`): the unit, its
-    /// statement, the rows of `f` and the expansion, `param` and `param'`.
-    fn partial_application() -> (Unit, NodeId, [ScopeId; 2], [VarId; 2]) {
+    /// `[param]` was built before the inner scope opened (as the
+    /// argument of an external's dispatch function): the unit, its
+    /// statement, the rows of `f` and the inner function, `param` and `param'`.
+    fn moved_argument() -> (Unit, NodeId, [ScopeId; 2], [VarId; 2]) {
         let mut u = Unit::new();
         let (f, outer_param) = (u.local("f"), u.local("param"));
         let outer = u.header(Some(outer_param), 1);
@@ -2842,8 +2861,8 @@ mod tests {
         let own = u.b.new_node(View::Var { var: fresh }, 0);
         let call = u.b.new_node(View::JArray { values: &[moved, own] }, 0);
         let result = u.ret(call);
-        let (expansion, inner_scope) = u.function(inner, &[result]);
-        let result = u.ret(expansion);
+        let (literal, inner_scope) = u.function(inner, &[result]);
+        let result = u.ret(literal);
         let (f_value, outer_scope) = u.function(outer, &[result]);
         let declare_f = u.declare(f, f_value);
         (u, declare_f, [outer_scope, inner_scope], [outer_param, fresh])
@@ -2852,8 +2871,8 @@ mod tests {
     #[test]
     fn an_expression_built_before_the_scope_opened_is_adopted() {
         // G10: the sites of `[param]` are before the scope's range; without
-        // `adopt` the expansion's free list is empty.
-        let (mut u, _, [outer, inner], [outer_param, fresh]) = partial_application();
+        // `adopt` the inner function's free list is empty.
+        let (mut u, _, [outer, inner], [outer_param, fresh]) = moved_argument();
         assert_eq!(u.free(inner), [FreeRef::var(outer_param)]);
         assert_eq!(u.free(outer), []);
         assert_eq!((u.log().home(outer_param), u.log().home(fresh)), (outer, inner));
@@ -2865,7 +2884,7 @@ mod tests {
     fn the_fresh_parameter_of_a_partial_application_does_not_take_the_name_of_an_adopted_local() {
         // `emit::naming`,
         // `a_function_inherits_the_names_of_what_an_expression_moved_into_it_reads`.
-        let (mut u, statement, _, [outer_param, fresh]) = partial_application();
+        let (mut u, statement, _, [outer_param, fresh]) = moved_argument();
         let (names, replayed) = u.names(&[statement], &[]);
         assert_eq!((name(&names, outer_param), name(&names, fresh)), (Some("param"), Some("param$1")));
         assert_eq!(replayed.unnamed_references, 0);
@@ -3075,7 +3094,7 @@ mod tests {
         // inherited group allocate nothing once the tables are warm.
         let (mut u, statements) = functions(10_000);
         let root = u.block(&statements);
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
         let lists = u.b.lists.storage_shape().0;
@@ -3176,7 +3195,7 @@ mod tests {
             nested = guarded(&mut u, v, Some(nested));
         }
         let root = u.block(&[nested]);
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
         let first = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);

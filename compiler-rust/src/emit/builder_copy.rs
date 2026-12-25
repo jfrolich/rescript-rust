@@ -10,6 +10,7 @@
 //! on the builder's stacks when the node is made.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, List, Mark, Row, S, block_at, blocks_of, recycle};
+use super::entry::{Entries, Place};
 use super::builder_program::{Bound, fun};
 use super::builder_shape::{argument_value, element_value, is_row, property_value};
 use crate::js_ir::ForDirection;
@@ -18,18 +19,34 @@ use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::{node::NodeId, operator::BinaryOperator};
 
-/// What a release takes out of the unit. 12 bytes.
+/// What a release takes out of the unit. A name the unit does not bind is not
+/// told, by a release or by a copy: nobody counts it. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Released {
-    /// A reference to a variable, by the id of its node.
-    Var { variable: u32, id: u32 },
-    /// A name the unit does not bind.
-    Named { id: u32 },
+    /// A reference to a variable, by its site.
+    Var { variable: u32, site: u32 },
+    /// A reference to an imported module or to a member of one, by its site.
+    Import { import: u32, site: u32 },
+    /// A `Some(value)` that prints as a call.
+    Wrapped,
+    /// The variable a range loop declares, which the loop reads and writes
+    /// (`js_record_iter.ml:171`); [`Released::Binder`] is told too when the
+    /// loop has a first value.
+    Counter(u32),
     /// The binder of a variable. The parameters of a function literal are not
     /// told: they are its header's.
     Binder(u32),
     /// A function literal, by its header.
     Function(u32),
+}
+
+/// What a reference in a copy names. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// A variable; for one the tree binds, the fresh one.
+    Var(u32),
+    /// An imported module, or a member of one.
+    Import(u32),
 }
 
 /// Where a copy gets what it may not share with its original. Each is asked
@@ -46,8 +63,22 @@ pub(crate) trait Fresh {
     /// node does not hold, when it is a variable of the unit.
     fn this(&self, source: u32) -> Option<u32>;
     /// A header for the copy of the literal of `source`, asked for after the
-    /// variables of its parameters, `this` that of a method's first.
+    /// variables of its parameters, `this` that of a method's first. What is
+    /// asked for from here to [`Fresh::leave`] is bound in that literal.
     fn function(&mut self, source: u32, this: Option<u32>) -> u32;
+    /// The sites told from here to [`Fresh::leave`] stand in the copied
+    /// literal of `header`, which [`Fresh::function`] made.
+    fn enter(&mut self, header: u32);
+    /// The innermost literal of [`Fresh::function`] or [`Fresh::enter`] is done.
+    fn leave(&mut self);
+    /// Node `id` of the copy is a reference to `named`: its site, which the
+    /// node keeps. This and what follows is told once everything the tree binds
+    /// was asked for.
+    fn site(&mut self, named: Named, id: u32) -> u32;
+    /// The copy has a [`Released::Wrapped`].
+    fn wrapped(&mut self);
+    /// The copy has a [`Released::Counter`], the fresh variable `variable`.
+    fn counter(&mut self, variable: u32);
 }
 
 /// A node to read. 16 bytes.
@@ -55,6 +86,9 @@ pub(crate) trait Fresh {
 pub(super) enum Node<'s, 'a> {
     Expression(&'s Expression<'a>),
     Statement(&'s Statement<'a>),
+    /// In the list of a copy, behind the body of the literal of this header:
+    /// where that body ends.
+    End(u32),
 }
 
 /// The fresh ids of one copy, dense by the source's. Kept between copies with
@@ -68,7 +102,7 @@ struct Renaming {
 impl Scratch<'_> {
     /// The storage for a builder of another arena: nothing is in it. O(1).
     pub(super) fn emptied<'b>(self) -> Scratch<'b> {
-        Scratch { pool: recycle(self.pool), dead: self.dead, order: self.order, variables: self.variables, labels: self.labels, functions: self.functions }
+        Scratch { base: 0, pool: recycle(self.pool), dead: self.dead, order: self.order, variables: self.variables, labels: self.labels, functions: self.functions }
     }
 }
 
@@ -104,6 +138,9 @@ pub(super) struct Scratch<'a> {
     /// The statements of the lists a copy makes, while the pool of its source
     /// is read.
     pool: Vec<Option<S<'a>>>,
+    /// While a copy is made, the statements of the source: the body of a copied
+    /// literal is told as it stands behind them. 0 else.
+    base: u32,
     variables: Renaming,
     labels: Renaming,
     functions: Renaming,
@@ -168,6 +205,7 @@ impl<'a> Builder<'a> {
             count += 1;
             let expr = match node {
                 Node::Expression(expr) => expr,
+                Node::End(_) => unreachable!("a node of a copy's list"),
                 Node::Statement(stmt) => {
                     self.release_binders(stmt, given);
                     Self::each_own(stmt, |value| work.push(Node::Expression(value)));
@@ -179,21 +217,28 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
-            let id = expr.node_id().index() as u32;
-            let row = self.rows[id as usize];
+            let (row, site) = self.rows.with_fact(expr.node_id().index());
             match row.kind {
                 Kind::Fun => {
                     given(Released::Function(row.payload));
                     let body = self.literal_body(row.payload);
                     self.scratch.dead.push(body);
                 }
-                Kind::Var => given(Released::Var { variable: row.payload, id }),
-                Kind::Named => given(Released::Named { id }),
-                Kind::Json | Kind::Qualified | Kind::Raw => {}
+                Kind::Var => given(Released::Var { variable: row.payload, site }),
+                Kind::Qualified => given(Released::Import { import: self.imported[row.payload as usize].import, site }),
+                Kind::Named | Kind::Json | Kind::Raw => {}
                 _ => {
-                    if let Some(target) = self.assigned(expr, row) {
+                    if row.kind == Kind::Optional && row.aux == 0 {
+                        given(Released::Wrapped);
+                    }
+                    if let Some(target) = self.written(expr, row) {
                         count += 1;
-                        given(Released::Var { variable: self.rows[target as usize].payload, id: target });
+                        let (row, site) = self.rows.with_fact(target as usize);
+                        match row.kind {
+                            Kind::Var => given(Released::Var { variable: row.payload, site }),
+                            Kind::Qualified => given(Released::Import { import: self.imported[row.payload as usize].import, site }),
+                            _ => {}
+                        }
                     }
                     Self::each_operand_node(expr, |part| work.push(part));
                 }
@@ -217,6 +262,7 @@ impl<'a> Builder<'a> {
                 blocks_of(stmt).for_each(|at| in_flight(pool, lists[at as usize]).for_each(&mut each));
             }
             Node::Expression(expr) => Self::each_operand_node(expr, each),
+            Node::End(_) => {}
         }
     }
 
@@ -240,7 +286,13 @@ impl<'a> Builder<'a> {
             Kind::Declare => {
                 given(Released::Binder(row.payload));
             }
-            Kind::Rest | Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf => given(Released::Binder(row.payload)),
+            Kind::Rest | Kind::ForOf | Kind::ForAwaitOf => given(Released::Binder(row.payload)),
+            Kind::ForRange => {
+                if declares_counter(stmt) {
+                    given(Released::Binder(row.payload));
+                }
+                given(Released::Counter(row.payload));
+            }
             Kind::Try if row.payload != 0 => given(Released::Binder(row.payload - 1)),
             _ => {}
         }
@@ -248,6 +300,29 @@ impl<'a> Builder<'a> {
             rest_pattern(stmt).properties.iter().filter_map(|field| bound(&field.value)).for_each(|field| given(Released::Binder(field)));
         }
     }
+}
+
+/// The id of a copy of the member read `source` an assignment writes, over the
+/// copy `object`: with a row of its own, as any other read has. O(1).
+fn written_member(rows: &mut Entries, source: NodeId, object: &Expression<'_>) -> NodeId {
+    let (row, fact) = rows.with_fact(source.index());
+    let id = rows.len();
+    rows.push(row, fact);
+    rows.put(object.node_id().index(), Some((Place::Object, id as u32)));
+    NodeId::from_usize(id)
+}
+
+/// Whether the range loop `stmt` declares the variable it counts in: it has a
+/// first value. Without one a declaration before the loop does. O(1).
+fn declares_counter(stmt: &Statement<'_>) -> bool {
+    let Statement::ForStatement(node) = unlabelled(stmt) else { unreachable!("a range loop") };
+    let Some(Expression::BinaryExpression(test)) = &node.test else { unreachable!("the test of a range loop") };
+    let Expression::Identifier(counter) = &test.left else { unreachable!("the variable of a range loop") };
+    let Some(ForStatementInit::VariableDeclaration(init)) = &node.init else { return false };
+    // Without a first value it can declare the bound.
+    let BindingPattern::BindingIdentifier(first) = &init.declarations[0].id else { unreachable!("a binder of one variable") };
+    let of = |reference: &IdentifierReference<'_>| reference.reference_id.get().map(|id| id.index());
+    first.symbol_id.get().map(|id| id.index()) == of(counter)
 }
 
 pub(super) fn rest_pattern<'s, 'a>(stmt: &'s Statement<'a>) -> &'s ObjectPattern<'a> {
@@ -264,7 +339,8 @@ impl<'a> Builder<'a> {
     /// to any other variable is as in `e`. The rows are the originals', and a
     /// block shares its `Shape`, which is never changed. `e` stays whole.
     ///
-    /// One step per node made, and one per statement of a list; the text of a
+    /// One step per node made, and one per statement of a list; one entry more
+    /// of the list of nodes per function literal, which counts no step; the text of a
     /// literal and of a name is copied in the arena. Outside the arena it
     /// allocates only for a tree larger than any copied before. A JSON
     /// literal is copied by recursion on its nesting ([`Builder::copy_leaf`]).
@@ -286,6 +362,7 @@ impl<'a> Builder<'a> {
         let (mark, lists) = (self.stage_mark(), self.nested.len());
         let mut source = std::mem::replace(&mut self.pool, std::mem::take(&mut self.scratch.pool));
         let base = source.len() as u32;
+        self.scratch.base = base;
         let result = {
             let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
             let mut order: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.scratch.order));
@@ -293,12 +370,17 @@ impl<'a> Builder<'a> {
             work.extend(in_flight(&source, list));
             while let Some(node) = work.pop() {
                 order.push(node);
+                if let Node::End(_) = node {
+                    fresh.leave();
+                    continue;
+                }
                 self.freshen(node, fresh);
                 if let Node::Expression(expr) = node
                     && let row = self.row(expr)
                     && matches!(row.kind, Kind::Fun | Kind::Json | Kind::Qualified)
                 {
                     if row.kind == Kind::Fun {
+                        work.push(Node::End(row.payload));
                         work.extend(in_flight(&source, self.body_of(row.payload)));
                     }
                     continue;
@@ -307,12 +389,17 @@ impl<'a> Builder<'a> {
             }
             for node in order.iter().rev() {
                 match node {
+                    // From the end of the list a body is met before its literal.
+                    Node::End(header) => fresh.enter(self.scratch.functions.get(*header)),
                     Node::Expression(expr) => {
-                        let copy = self.copy_expression(expr, base);
+                        if self.row(expr).kind == Kind::Fun {
+                            fresh.leave();
+                        }
+                        let copy = self.copy_expression(expr, base, fresh);
                         self.operands.push(copy);
                     }
                     Node::Statement(stmt) => {
-                        let copy = self.copy_statement(stmt);
+                        let copy = self.copy_statement(stmt, fresh);
                         self.staged.push(copy);
                     }
                 }
@@ -324,6 +411,7 @@ impl<'a> Builder<'a> {
         for list in &mut self.nested[lists..] {
             *list = list.after(base);
         }
+        self.scratch.base = 0;
         source.append(&mut self.pool);
         self.scratch.pool = std::mem::replace(&mut self.pool, source);
         self.scratch.variables.clear();
@@ -332,11 +420,43 @@ impl<'a> Builder<'a> {
         result
     }
 
+    /// That every node of `list` and of the function literals in it says what it
+    /// stands in, and no more ([`Builder::assert_places`]): what the rules that
+    /// moved a node had to leave. One read per node; no allocation in a warm
+    /// builder.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_placed(&mut self, list: List) {
+        let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
+        work.extend(self.in_flight(list));
+        while let Some(node) = work.pop() {
+            if let Node::Expression(expr) = node {
+                let row = self.row(expr);
+                self.assert_places(expr, row);
+                match row.kind {
+                    Kind::Fun => {
+                        work.extend(self.in_flight(self.body_of(row.payload)));
+                        continue;
+                    }
+                    Kind::Json | Kind::Qualified => continue,
+                    _ => {}
+                }
+            }
+            self.parts(node, |part| work.push(part));
+        }
+        self.tasks = recycle(work);
+    }
+
     /// The list of the function literal of `header`, which stays its body.
     pub(super) fn body_of(&self, header: u32) -> List {
         let body = self.literals[header as usize];
         assert!(body != List::TAKEN, "a copy of a function literal whose body is out");
         body
+    }
+
+    /// The statements of the function literal of `header`, also of one the copy
+    /// in hand has just made.
+    pub(super) fn body_in_flight<'s>(&'s self, header: u32) -> impl Iterator<Item = Node<'s, 'a>> {
+        self.in_flight(self.body_of(header).before(self.scratch.base))
     }
 
     /// The statements of `list`, which stay in flight.
@@ -376,9 +496,11 @@ impl<'a> Builder<'a> {
                 return;
             }
             Node::Statement(stmt) => stmt,
+            Node::End(_) => return,
         };
         let row = rows[stmt.node_id().index()];
         match row.kind {
+            Kind::ForRange if !declares_counter(stmt) => {}
             Kind::Declare | Kind::Rest | Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf => variable(row.payload),
             Kind::Try if row.payload != 0 => variable(row.payload - 1),
             _ => {}
@@ -399,16 +521,22 @@ impl<'a> Builder<'a> {
 
     /// The node of `src` made of the copies of its operands, the last of the
     /// operand stack. One step.
-    fn copy_expression(&mut self, src: &Expression<'a>, base: u32) -> J<'a> {
-        let mut row = self.row(src);
+    fn copy_expression(&mut self, src: &Expression<'a>, base: u32, fresh: &mut impl Fresh) -> J<'a> {
+        let (mut row, mut fact) = self.rows.with_fact(src.node_id().index());
+        let id = self.next_id();
         let span = src.span();
         let mut expr = match row.kind {
             Kind::Var => {
                 row.payload = self.scratch.variables.get(row.payload);
+                fact = fresh.site(Named::Var(row.payload), id);
                 Expression::Identifier(ArenaBox::new_in(self.occurrence(row.payload), &self.ast))
             }
-            Kind::Named | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined | Kind::Json | Kind::Qualified => {
-                return self.copy_leaf(src);
+            Kind::Qualified => {
+                let site = fresh.site(Named::Import(self.imported[row.payload as usize].import), id);
+                return self.copy_leaf(src, site);
+            }
+            Kind::Named | Kind::Number | Kind::Str | Kind::Bool | Kind::Null | Kind::Undefined | Kind::Json => {
+                return self.copy_leaf(src, 0);
             }
             Kind::Raw => {
                 let raw = self.raws[row.payload as usize];
@@ -429,11 +557,16 @@ impl<'a> Builder<'a> {
                 let bare = self.unstacked(row);
                 let trailing = usize::from(bare.is_some());
                 row = bare.unwrap_or(row);
-                self.copy_node(src, trailing)
+                let copy = self.copy_node(src, trailing, fresh);
+                if row.kind == Kind::Optional && row.aux == 0 {
+                    fresh.wrapped();
+                }
+                self.put_operands(&copy, row);
+                copy
             }
         };
         *expr.span_mut() = span;
-        self.attach(expr, row)
+        self.attach_with(expr, row, fact)
     }
 
     /// The arrow function of a literal with its parameters and its directive.
@@ -463,25 +596,26 @@ impl<'a> Builder<'a> {
     /// The node of `src`, of a kind with operands. What the print form adds
     /// beside the operands has no row and is copied as it is, but for the last
     /// `trailing` properties of an object, which are left out.
-    fn copy_node(&mut self, src: &Expression<'a>, trailing: usize) -> Expression<'a> {
+    fn copy_node(&mut self, src: &Expression<'a>, trailing: usize, fresh: &mut impl Fresh) -> Expression<'a> {
         let mut count = 0;
         Self::each_operand(src, |operand| count += usize::from(is_row(operand)));
         let from = self.operands.len() - count;
         // The name an assignment writes has a row and is no operand.
         let written = match src {
             Expression::AssignmentExpression(node) => match &node.left {
-                AssignmentTarget::AssignmentTargetIdentifier(target) => Some(self.copy_target(target)),
+                AssignmentTarget::AssignmentTargetIdentifier(target) => Some(self.copy_target(target, fresh)),
                 _ => None,
             },
             _ => None,
         };
-        let Self { ast, operands, .. } = self;
+        let Self { ast, operands, rows, steps, .. } = self;
         let ast = &*ast;
         let allocator = ast.allocator();
         let mut operands = operands.drain(from..);
         let mut part = |src: &Expression<'a>| match is_row(src) {
             true => operands.next().expect("the copy of an operand").expr,
-            false => src.clone_in(allocator),
+            // With the variable of a name in it, the module of a `Some`.
+            false => src.clone_in_with_semantic_ids(allocator),
         };
         match src {
             Expression::UnaryExpression(node) => Expression::new_unary_expression(SPAN, node.operator, part(&node.argument), ast),
@@ -513,14 +647,18 @@ impl<'a> Builder<'a> {
                 let target = match &node.left {
                     AssignmentTarget::StaticMemberExpression(target) => {
                         let object = part(&target.object);
+                        let id = written_member(rows, target.node_id.get(), &object);
                         let read = StaticMemberExpression::new(target.span, object, target.property.clone_in(allocator), false, ast);
-                        read.node_id.set(target.node_id.get());
+                        read.node_id.set(id);
+                        *steps += 1;
                         AssignmentTarget::StaticMemberExpression(ArenaBox::new_in(read, ast))
                     }
                     AssignmentTarget::ComputedMemberExpression(target) => {
                         let object = part(&target.object);
+                        let id = written_member(rows, target.node_id.get(), &object);
                         let read = ComputedMemberExpression::new(target.span, object, part(&target.expression), false, ast);
-                        read.node_id.set(target.node_id.get());
+                        read.node_id.set(id);
+                        *steps += 1;
                         AssignmentTarget::ComputedMemberExpression(ArenaBox::new_in(read, ast))
                     }
                     _ => written.expect("the name written"),
@@ -576,15 +714,20 @@ impl<'a> Builder<'a> {
     }
 
     /// The identifier an assignment writes, with a row of its own. One step.
-    fn copy_target(&mut self, target: &IdentifierReference<'a>) -> AssignmentTarget<'a> {
+    fn copy_target(&mut self, target: &IdentifierReference<'a>, fresh: &mut impl Fresh) -> AssignmentTarget<'a> {
         let mut row = self.rows[target.node_id.get().index()];
+        let (id, mut site) = (self.next_id(), 0);
         let copy = if row.kind == Kind::Var {
             row.payload = self.scratch.variables.get(row.payload);
+            site = fresh.site(Named::Var(row.payload), id);
             self.occurrence(row.payload)
         } else {
+            if row.kind == Kind::Qualified {
+                site = fresh.site(Named::Import(self.imported[row.payload as usize].import), id);
+            }
             self.again(target)
         };
-        let copy = self.attach(Expression::Identifier(ArenaBox::new_in(copy, &self.ast)), row);
+        let copy = self.attach_with(Expression::Identifier(ArenaBox::new_in(copy, &self.ast)), row, site);
         let Expression::Identifier(mut copy) = copy.expr else { unreachable!("just made") };
         copy.span = target.span;
         AssignmentTarget::AssignmentTargetIdentifier(copy)
@@ -609,7 +752,7 @@ impl<'a> Builder<'a> {
 
     /// The statement `src` made again by its constructor, from the copies of
     /// its expressions and of its statements.
-    fn copy_statement(&mut self, src: &Statement<'a>) -> S<'a> {
+    fn copy_statement(&mut self, src: &Statement<'a>, fresh: &mut impl Fresh) -> S<'a> {
         let row = self.statement_row(src);
         let variable = |b: &Self| b.scratch.variables.get(row.payload);
         let label = match src {
@@ -668,11 +811,13 @@ impl<'a> Builder<'a> {
                 let finish = self.scratch.variables.get(self.rows[test.node_id.get().index()].payload);
                 let (body, end) = (self.list_like(src, 0), self.last_operand());
                 let bound = Bound { end, direction, finish };
-                let first = self.last_operand();
                 if row.kind == Kind::ForRange {
-                    self.for_range(label, variable(self), Some(first), bound, body)
+                    fresh.counter(variable(self));
+                    let first = declares_counter(src).then(|| self.last_operand());
+                    self.for_range(label, variable(self), first, bound, body)
                 } else {
-                    self.for_range_existing(label, first, bound, body).expect("the target is the identifier it was")
+                    let first = self.last_operand();
+                    self.for_range_existing(label, first, bound, body)
                 }
             }
             Statement::TryStatement(node) => {
@@ -716,7 +861,7 @@ impl<'a> Builder<'a> {
         for (case, at) in node.cases.iter().zip(blocks_of(src)) {
             let len = self.nested_at(at).len();
             let test = case.test.clone_in(self.ast.allocator());
-            let copy = SwitchCase::new(SPAN, test, case.consequent.clone_in(self.ast.allocator()), &self.ast);
+            let copy = SwitchCase::new(case.span, test, case.consequent.clone_in(self.ast.allocator()), &self.ast);
             copy.node_id.set(NodeId::from_usize(self.nested.len()));
             self.nested.push(all.part(from, len));
             cases.push(copy);

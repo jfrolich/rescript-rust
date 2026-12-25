@@ -402,6 +402,40 @@ pub(crate) fn parameters<'a>(
 /// The bit of a reference to a node of the template itself.
 pub(crate) const RELATIVE: u32 = 1 << 30;
 
+/// What a list slot, a parameter or the result of an arrow names in a template
+/// node. The one reading of such a reference: a root of a scheme or of a
+/// manifest without [`RELATIVE`] is a shared node itself and is not read here.
+pub(crate) enum Child {
+    /// A node of the template, counted from its first.
+    Own(u32),
+    /// A node that is not the template's.
+    Shared(External),
+}
+
+/// A row of `template_externals`, counted from the first of the graph or the
+/// segment and not from the template's own first. Only [`External::node`] and
+/// the instance read the number.
+#[derive(Clone, Copy)]
+pub(crate) struct External(u32);
+
+/// O(1), no memory read.
+#[inline(always)]
+pub(crate) fn child(ty: Ty) -> Child {
+    if ty.0 & RELATIVE != 0 {
+        Child::Own(ty.0 & !RELATIVE)
+    } else {
+        Child::Shared(External(ty.0))
+    }
+}
+
+impl External {
+    /// O(1): the shared node, of all the `template_externals`.
+    #[inline(always)]
+    pub(crate) fn node(self, externals: &[Ty]) -> Ty {
+        externals[self.0 as usize]
+    }
+}
+
 impl Graph {
     /// O(1) plus representative links and amortized arena growth. Assign the
     /// relative reference at first encounter, preserving source sharing.
@@ -437,7 +471,9 @@ impl Graph {
     /// O(generic nodes + edges + representative links), one node step per
     /// captured node and one per list/parameter slot. One queue, no recursion.
     /// Captures the scheme's generic structure by value; callers must capture
-    /// again after changing it or generalizing an external reference. Also
+    /// again after changing it or generalizing an external reference. While a
+    /// speculation is open the scheme has no external reference: what is
+    /// resolved here would outlive the undoing. Also
     /// initializes rows for nodes made since the last copy/capture; each row
     /// is initialized at most once per unit, so their total cost is linear
     /// in nodes made, not the number of template instances.
@@ -445,6 +481,7 @@ impl Graph {
         self.forward.resize(self.nodes.len(), Forward::default());
         let root = self.repr(root);
         if self.nodes[root.0 as usize].level != GENERIC {
+            debug_assert_eq!(self.speculation_depth, 0, "an external may be undone");
             return Template {
                 nodes: root.0,
                 node_len: 0,
@@ -510,6 +547,10 @@ impl Graph {
             }
             self.template_nodes[target as usize] = node;
         }
+        debug_assert!(
+            self.speculation_depth == 0 || self.template_externals.len() as u32 == externals,
+            "an external may be undone"
+        );
         let pools = self.template_pools.len() as u32;
         self.template_pools.push(TemplatePools {
             lists,
@@ -607,8 +648,9 @@ impl Graph {
         let at = |ty: Ty| {
             if ty.0 == NONE {
                 ty
-            } else if EXTERNALS && ty.0 & RELATIVE == 0 {
-                instance_externals[(ty.0 - pools.externals) as usize]
+            } else if EXTERNALS && let Child::Shared(row) = child(ty) {
+                // `instance_externals` starts at the template's first row.
+                instance_externals[(row.0 - pools.externals) as usize]
             } else {
                 Ty(base + (ty.0 & !RELATIVE))
             }

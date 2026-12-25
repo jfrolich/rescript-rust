@@ -37,18 +37,22 @@ pub(crate) struct VarFacts {
     /// The row of its declaration in the splice's plan, `u32::MAX` without
     /// one.
     pub(crate) declaration: u32,
-    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`; from `RECURSIVE_SHIFT` on the row of
+    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`, `TWICE`; from `RECURSIVE_SHIFT` on the row of
     /// `Scope::recursive` plus one, zero for none.
     pub(crate) state: u32,
 }
 impl VarFacts {
-    /// The unit exports the variable (written once per export, after the
-    /// coercion; read through the variable's origin).
+    /// The unit exports the variable (written once per export, at the
+    /// end of the unit; read through the variable's origin).
     pub(crate) const EXPORTED: u32 = 1;
     /// A `return` that ends a list calls it.
     pub(crate) const TAIL_CALLED: u32 = 2;
     /// A parameter of a spliced function that is given a constant.
     pub(crate) const CONSTANT: u32 = 4;
+    /// One of two variables that OCaml declares as one, twice in one scope
+    /// (`default_beside_fallback`). As a function it is not spliced: OCaml
+    /// counts the uses of both.
+    pub(crate) const TWICE: u32 = 8;
     const RECURSIVE_SHIFT: u32 = 8;
     /// The row of `Scope::recursive` of a member of a recursive group that is
     /// no function. O(1).
@@ -278,6 +282,20 @@ impl Scope {
             let uses = &mut self.uses[var.index()];
             uses.remaining = uses.remaining.checked_sub(1).expect("an uncounted JS use is gone");
         }
+    }
+
+    /// The reference to the global `var` recorded at `site` prints as a member
+    /// of `globalThis`: it reads that variable from now on, in the function it
+    /// stands in. Cost: O(1), one push.
+    pub(super) fn reads_global_this(&mut self, var: VarId, site: u32, global_this: VarId) {
+        let Site { node, row, .. } = self.sites[site as usize];
+        debug_assert!(node != NodeId(u32::MAX) && row != super::names::ScopeRow::GONE, "a reference that is gone is qualified");
+        self.gone(var, site);
+        let index = u32::try_from(self.sites.len()).expect("site capacity");
+        let head = &mut self.site_heads[global_this.index()];
+        self.sites.push(Site { node, next: *head, row });
+        *head = index + 1;
+        self.uses[global_this.index()].remaining += 1;
     }
 
     /// Release the reference to `var` recorded at `site`. Cost: O(1).

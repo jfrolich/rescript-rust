@@ -90,71 +90,6 @@ fn a_statement_of_a_block_is_read_by_its_index_where_it_is() {
     assert_eq!(reads[..3], reads[3..]);
 }
 
-/// A statement of a block lent with the implementation and the pools is
-/// changed in place as trunk changed it at its row, and the lend counts no
-/// step.
-#[test]
-fn a_statement_of_a_block_is_lent_to_an_edit_where_it_is() {
-    let (mut left, mut right) = (unit(), unit());
-    let (mut r, mut t) = (Rows::default(), Rows::default());
-    let mut ours = block(&mut r, &mut left, 5);
-    let theirs = block(&mut t, &mut right, 5);
-    let steps = r.steps();
-    let kind = r.lend_block_stmt(&mut left.b, &mut ours, 3, |js, a, s| {
-        js.locate_stmt(a, s, LamLoc::NONE);
-        js.stmt_kind(a, s)
-    });
-    assert_eq!(r.steps(), steps);
-    let mut statement = S(rows(&right.b, &theirs)[3]);
-    t.locate_stmt(&mut right.b, &mut statement, LamLoc::NONE);
-    assert_eq!(kind, t.stmt_kind(&right.b, &statement));
-    assert_eq!(left.b.dump(), right.b.dump());
-    r.release_stmt(&mut left.b, ours);
-    t.release_stmt(&mut right.b, theirs);
-}
-
-/// A statement taken out of a block by its index and released leaves the
-/// arena as trunk's `release_row` left it (`Bir::detach` and
-/// `Bir::release` of the row); the statements after it keep their
-/// indexes; the take counts one step; the block is released with its hole.
-#[test]
-fn a_statement_taken_out_of_a_block_leaves_a_hole() {
-    let (mut left, mut right) = (unit(), unit());
-    let (mut r, t) = (Rows::default(), Rows::default());
-    let mut ours = block(&mut r, &mut left, 5);
-    let theirs = block(&mut Rows::default(), &mut right, 5);
-    let before = rows(&left.b, &ours);
-    let steps = r.steps();
-    let taken = r.take_block_stmt(&mut left.b, &mut ours, 2);
-    assert_eq!(r.steps(), steps + 1);
-    assert_eq!(taken.0, before[2]);
-    r.release_stmt(&mut left.b, taken);
-    let row = rows(&right.b, &theirs)[2];
-    right.b.detach(row);
-    right.b.release(row);
-    assert_eq!(left.b.dump(), right.b.dump());
-    assert_eq!(r.block_len(&left.b, &ours), 5);
-    for index in [3, 4] {
-        let id = r.with_block_stmt(&left.b, &ours, index, |s| r.stmt_id(&left.b, s));
-        assert_eq!(id, before[index as usize].0);
-    }
-    r.release_stmt(&mut left.b, ours);
-    right.b.release(NodeId(t.stmt_id(&right.b, &theirs)));
-    assert_eq!(left.b.dump(), right.b.dump());
-}
-
-/// A hole is not read: the two readers and a second take panic on it.
-#[test]
-#[should_panic(expected = "a statement taken out of its block")]
-fn a_hole_of_a_block_is_not_read() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let mut b = block(&mut r, &mut u, 3);
-    let taken = r.take_block_stmt(&mut u.b, &mut b, 1);
-    r.release_stmt(&mut u.b, taken);
-    r.with_block_stmt(&u.b, &b, 1, |_| ());
-}
-
 /// `let t = x.name.name...`, `depth` reads deep, for a fresh variable `t`.
 fn declaration(r: &mut Rows, u: &mut Unit, depth: u32) -> S {
     let value = chain(r, u, depth);
@@ -189,263 +124,6 @@ fn the_value_of_a_statement_in_hand_is_copied_without_a_function_of_its_own() {
     assert_eq!(left.b.dump(), right.b.dump());
     r.release(&mut left.b, copy);
     t.release(&mut right.b, trunk);
-}
-
-/// `f(x, x, ..)` with `uses` references to `x` as arguments, after `pad`
-/// arguments that refer to `f`, as an expression statement.
-fn call(r: &mut Rows, u: &mut Unit, pad: u32, uses: u32) -> S {
-    let a = &mut u.b;
-    let info = a.js_info(JsPayload::Call(Default::default()));
-    let callee = r.var(a, u.f);
-    let mark = r.mark();
-    for _ in 0..pad {
-        let value = r.var(a, u.f);
-        r.push(value);
-    }
-    for _ in 0..uses {
-        let value = r.var(a, u.x);
-        r.push(value);
-    }
-    let call = r.call(a, callee, mark, info);
-    r.exp(a, call)
-}
-
-/// The references a substitution finds, replaced by trunk's code: each
-/// site of `x` that stands in the statement, from the last recorded, is
-/// written over with a fresh reference to `f` (`Bir::replace`).
-fn replace_at_sites(r: &mut Rows, u: &mut Unit) -> u32 {
-    let scope = u.b.js_scope.as_ref().expect("sites");
-    let mut at = scope.site_heads[u.x.index()];
-    let mut nodes = Vec::new();
-    while at != 0 {
-        let site = scope.sites[at as usize - 1];
-        at = site.next;
-        if site.node != NodeId(u32::MAX) {
-            nodes.push(site.node);
-        }
-    }
-    for &node in &nodes {
-        let copy: E = r.var(&mut u.b, u.f);
-        u.b.replace(node, copy.0);
-    }
-    nodes.len() as u32
-}
-
-/// `substitute` replaces the references trunk replaced at their sites and
-/// leaves the same arena; it returns their number; its steps are one a
-/// node read, linear from 1,000 to 10,000 references, and it stops at the
-/// last reference it was asked for.
-#[test]
-fn the_references_to_a_variable_in_a_statement_are_replaced_where_they_are() {
-    let mut counts = [0; 2];
-    for (at, uses) in [1_000u32, 10_000].into_iter().enumerate() {
-        let (mut left, mut right) = (unit(), unit());
-        let (mut r, mut t) = (Rows::default(), Rows::default());
-        let mut ours = call(&mut r, &mut left, 3, uses);
-        let theirs = call(&mut t, &mut right, 3, uses);
-        let id = r.stmt_id(&left.b, &ours);
-        let before = r.steps();
-        let f = left.f;
-        let replaced = r.substitute(&mut left.b, &mut ours, left.x, uses, |js, a| js.var(a, f));
-        counts[at] = r.steps() - before;
-        assert_eq!(replaced, uses);
-        assert_eq!(r.stmt_id(&left.b, &ours), id);
-        assert_eq!(replace_at_sites(&mut t, &mut right), uses);
-        assert_eq!(left.b.dump(), right.b.dump());
-        assert_eq!(left.b.js_scope.as_ref().unwrap().uses[left.x.index()].remaining, 0);
-        r.release_stmt(&mut left.b, ours);
-        t.release_stmt(&mut right.b, theirs);
-    }
-    // The statement and the call, then per reference its node and the
-    // reference `make` builds; the callee and the padding are not reached.
-    assert_eq!(counts[1] - 2, 10 * (counts[0] - 2));
-    // Asked for fewer than there are, it stops there and leaves the rest.
-    let mut u = unit();
-    let mut r = Rows::default();
-    let mut s = call(&mut r, &mut u, 0, 5);
-    let f = u.f;
-    assert_eq!(r.substitute(&mut u.b, &mut s, u.x, 2, |js, a| js.var(a, f)), 2);
-    assert_eq!(u.b.js_scope.as_ref().unwrap().uses[u.x.index()].remaining, 3);
-    // Asked for none, it reads nothing.
-    let before = r.steps();
-    assert_eq!(r.substitute(&mut u.b, &mut s, u.x, 0, |js, a| js.var(a, f)), 0);
-    assert_eq!(r.steps(), before);
-    r.release_stmt(&mut u.b, s);
-}
-
-/// `f(x, x.name, function () { return f(x, x); }, x);`: references to `x`
-/// at two depths and inside a function literal. The references inside the
-/// literal are built first, so the order of the sites (newest first: the
-/// last argument, the object of the read, the first argument, then the
-/// two of the literal) is not the order of the walk (the last argument,
-/// the two of the literal, the object, the first argument).
-fn nested(r: &mut Rows, u: &mut Unit) -> S {
-    let a = &mut u.b;
-    let header = a.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
-    let info = a.js_info(JsPayload::Call(Default::default()));
-    let callee = r.var(a, u.f);
-    let mark = r.mark();
-    for _ in 0..2 {
-        let value = r.var(a, u.x);
-        r.push(value);
-    }
-    let inner = r.call(a, callee, mark, info);
-    let returned = r.return_(a, inner);
-    let body = r.list(a, 1, std::iter::once(returned));
-    let function = r.function(a, header, body);
-    let info = a.js_info(JsPayload::Call(Default::default()));
-    let callee = r.var(a, u.f);
-    let mark = r.mark();
-    let first = r.var(a, u.x);
-    r.push(first);
-    let object = r.var(a, u.x);
-    let read = r.dot(a, object, u.name, crate::js_ir::arena::FieldPos::NONE, false);
-    r.push(read);
-    r.push(function);
-    let last = r.var(a, u.x);
-    r.push(last);
-    let call = r.call(a, callee, mark, info);
-    r.exp(a, call)
-}
-
-/// THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where its rows are",
-/// decision 16: where the order of the walk and the order of the sites
-/// differ, `substitute` still leaves the arena trunk's replacement at the
-/// sites leaves: every node at the same id, the same counts. What differs
-/// is the site each copy got (a copy is a new `Var`, recorded when it is
-/// made, so the copies' sites are in the order they were made): the two
-/// site tables hold the same nodes for `f`, in another order.
-#[test]
-fn a_substitution_at_two_depths_and_inside_a_function_is_trunks_but_for_the_order_of_the_new_sites() {
-    let (mut left, mut right) = (unit(), unit());
-    let (mut r, mut t) = (Rows::default(), Rows::default());
-    let mut ours = nested(&mut r, &mut left);
-    let theirs = nested(&mut t, &mut right);
-    let f = left.f;
-    assert_eq!(r.substitute(&mut left.b, &mut ours, left.x, 5, |js, a| js.var(a, f)), 5);
-    assert_eq!(replace_at_sites(&mut t, &mut right), 5);
-    assert_eq!(left.b.dump(), right.b.dump());
-    let sites = |u: &Unit, var: VarId| {
-        let scope = u.b.js_scope.as_ref().expect("sites");
-        let (mut at, mut nodes) = (scope.site_heads[var.index()], Vec::new());
-        while at != 0 {
-            let site = scope.sites[at as usize - 1];
-            at = site.next;
-            if site.node != NodeId(u32::MAX) {
-                nodes.push(site.node);
-            }
-        }
-        nodes
-    };
-    assert!(sites(&left, left.x).is_empty() && sites(&right, right.x).is_empty());
-    let (ours_f, mut theirs_f) = (sites(&left, left.f), sites(&right, right.f));
-    assert_eq!(ours_f.len(), 7);
-    // The same nodes; the five copies in the order each side made them.
-    assert_ne!(ours_f, theirs_f, "the walk and the sites agree on this shape: the test shows nothing");
-    let mut sorted = ours_f.clone();
-    sorted.sort();
-    theirs_f.sort();
-    assert_eq!(sorted, theirs_f);
-    let scope = |u: &Unit| u.b.js_scope.as_ref().unwrap().uses[u.f.index()];
-    assert_eq!(scope(&left), scope(&right));
-    r.release_stmt(&mut left.b, ours);
-    t.release_stmt(&mut right.b, theirs);
-}
-
-/// A call that is asked for fewer references than the statement holds
-/// stops at the last it was asked for: its steps depend on what it was
-/// asked for and not on what is left. With `asked` of `uses` references
-/// in a flat call the walk reads the statement, the call and `asked`
-/// arguments, and `make` builds `asked` references: asked for 100 it costs
-/// the same with 1,000 and with 10,000 references, and each further
-/// reference asked for costs two steps.
-#[test]
-fn a_substitution_that_stops_with_references_left_reads_no_further() {
-    let steps = |uses: u32, asked: u32| {
-        let mut u = unit();
-        let mut r = Rows::default();
-        let mut s = call(&mut r, &mut u, 3, uses);
-        let f = u.f;
-        let before = r.steps();
-        assert_eq!(r.substitute(&mut u.b, &mut s, u.x, asked, |js, a| js.var(a, f)), asked);
-        let steps = r.steps() - before;
-        assert_eq!(u.b.js_scope.as_ref().unwrap().uses[u.x.index()].remaining, uses - asked);
-        r.release_stmt(&mut u.b, s);
-        steps
-    };
-    assert_eq!(steps(10_000, 100), steps(1_000, 100));
-    assert_eq!(steps(10_000, 1_000) - steps(10_000, 100), 2 * 900);
-    assert_eq!(steps(10_000, 10_000) - steps(10_000, 1_000), 2 * 9_000);
-}
-
-/// The stated cost: one call reads the nodes of the statement up to its
-/// last reference, so a reference behind n other nodes costs n, at 1,000
-/// and at 10,000, and a variable that is not there costs the statement.
-#[test]
-fn a_substitution_reads_the_statement_up_to_the_last_reference() {
-    let mut counts = [0; 2];
-    for (at, pad) in [1_000u32, 10_000].into_iter().enumerate() {
-        let mut u = unit();
-        let mut r = Rows::default();
-        // The walk reads the arguments from the last: the one reference
-        // comes first in the call and is read last.
-        let a = &mut u.b;
-        let callee = r.var(a, u.f);
-        let mark = r.mark();
-        let value = r.var(a, u.x);
-        r.push(value);
-        for _ in 0..pad {
-            let value = r.var(a, u.f);
-            r.push(value);
-        }
-        let info = a.js_info(JsPayload::Call(Default::default()));
-        let value = r.call(a, callee, mark, info);
-        let mut s = r.exp(a, value);
-        let f = u.f;
-        let before = r.steps();
-        assert_eq!(r.substitute(&mut u.b, &mut s, u.x, 1, |js, a| js.var(a, f)), 1);
-        counts[at] = r.steps() - before;
-        r.release_stmt(&mut u.b, s);
-    }
-    assert_eq!(counts[1] - counts[0], 9_000);
-}
-
-/// What replaces a reference is a chain the implementation copies with its
-/// own work stack while the walk's is in use.
-#[test]
-fn a_substitution_by_a_copied_chain_keeps_the_walk() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let master = chain(&mut r, &mut u, 4);
-    let mut s = call(&mut r, &mut u, 2, 3);
-    let replaced = r.substitute(&mut u.b, &mut s, u.x, 3, |js, a| js.copy_members(a, Rows::of(&master), |_| {}));
-    assert_eq!(replaced, 3);
-    // The master's own leaf is the one reference to `x` left.
-    assert_eq!(u.b.js_scope.as_ref().unwrap().uses[u.x.index()].remaining, 4);
-    let value = r.value_of(&u.b, &s).expect("the call");
-    for index in 3..6 {
-        assert_eq!(r.kind(&u.b, r.operand(&u.b, value, index)), Kind::Dot);
-    }
-    r.release_stmt(&mut u.b, s);
-    r.release(&mut u.b, master);
-}
-
-/// The alias of a declaration is read through its id: the variable of an
-/// initialiser that is a reference, and nothing for any other statement.
-#[test]
-fn the_variable_a_declaration_aliases_is_read_through_its_id() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let alias = declaration(&mut r, &mut u, 0);
-    let member = declaration(&mut r, &mut u, 1);
-    let t = u.b.new_var_id(Name::new("t"), 4);
-    let bare = r.declare(&mut u.b, LetKind::Strict, t, None);
-    let x = r.var(&mut u.b, u.x);
-    let statement = r.exp(&mut u.b, x);
-    assert_eq!(r.alias_at(&u.b, r.stmt_id(&u.b, &alias)), Some(u.x));
-    for other in [&member, &bare, &statement] {
-        assert_eq!(r.alias_at(&u.b, r.stmt_id(&u.b, other)), None);
-    }
 }
 
 /// The statements of THREE_TREES 11.4, "T6r: the naming replay behind the
@@ -982,14 +660,24 @@ mod replay {
     }
 
     /// What `below` gives for `s` with `want`, qualifying the globals of
-    /// `qualify`, and the nodes it read.
+    /// `qualify`, and the nodes it read. The site given with a global is that of a
+    /// reference to it; 0 stands for it in what is returned.
     fn found(r: &mut Rows, u: &mut Unit, s: &mut S, want: u16, qualify: &[VarId]) -> (Vec<Below>, u32) {
         let mut found = Vec::new();
         let steps = r.steps();
         let read = r.below(&mut u.b, s, want, |below| {
             found.push(below);
-            matches!(below, Below::Global(var) if qualify.contains(&var))
+            matches!(below, Below::Global(var, _) if qualify.contains(&var))
         });
+        for below in &mut found {
+            if let Below::Global(var, site) = below {
+                if let Some(scope) = &u.b.js_scope {
+                    let node = scope.sites[*site as usize].node;
+                    assert!(matches!(u.b.view(node), View::Var { var: read } if read == *var), "the site of another reference");
+                }
+                *site = 0;
+            }
+        }
         assert_eq!(r.steps(), steps, "a reader counts no step");
         assert!(r.work.is_empty());
         (found, read)
@@ -997,7 +685,7 @@ mod replay {
 
     #[test]
     fn the_literals_and_the_global_references_of_a_statement_are_found_in_operand_order() {
-        assert_eq!(std::mem::size_of::<Below>(), 8);
+        assert_eq!(std::mem::size_of::<Below>(), 12);
         let mut u = unit();
         let mut r = Rows::default();
         let (g, h) = (global(&mut u), global(&mut u));
@@ -1022,7 +710,7 @@ mod replay {
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         assert_eq!(
             found(&mut r, &mut u, &mut statement, both, &[]),
-            (vec![Below::Global(g), Below::Function(a), Below::Global(h), Below::Function(b)], nodes)
+            (vec![Below::Global(g, 0), Below::Function(a), Below::Global(h, 0), Below::Function(b)], nodes)
         );
         assert_eq!(
             found(&mut r, &mut u, &mut statement, flag::HAS_FUN, &[]),
@@ -1033,7 +721,7 @@ mod replay {
         // the same descent is not.
         assert_eq!(
             found(&mut r, &mut u, &mut statement, flag::HAS_GLOBAL, &[h]),
-            (vec![Below::Global(g), Below::Global(h)], nodes)
+            (vec![Below::Global(g, 0), Below::Global(h, 0)], nodes)
         );
         assert!(!u.b.global_qualified(NodeId(first_id)) && u.b.global_qualified(NodeId(right_id)));
         // Nothing wanted: nothing read.
@@ -1083,7 +771,7 @@ mod replay {
         for (mut statement, own) in statements {
             let kind = r.stmt_kind(&u.b, &statement);
             let (given, read) = found(&mut r, &mut u, &mut statement, both, &[]);
-            assert_eq!(given, vec![Below::Global(g); own], "{kind:?}");
+            assert_eq!(given, vec![Below::Global(g, 0); own], "{kind:?}");
             assert_eq!(read as usize, own, "{kind:?}: its own expressions and no statement");
         }
         // A `switch`: its scrutinee, and no action.
@@ -1104,7 +792,7 @@ mod replay {
         });
         let scrutinee = r.var(&mut u.b, g);
         let mut statement = r.switch(&mut u.b, scrutinee, actions, header, false);
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[]), (vec![Below::Global(g)], 1));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[]), (vec![Below::Global(g, 0)], 1));
     }
 
     /// `(x, (x, ... (x, last)))`: `depth` sequences nested in their second
@@ -1192,6 +880,199 @@ mod replay {
         assert_eq!(r.work, [NodeId(7)]);
     }
 
+    use crate::bir::ImportId;
+    use crate::bir::lower::js::Found;
+    use crate::bir::lower::js_stmt::Import;
+
+    /// `if (x) { f; g(() => { x; }); } else { M1; }`: the references of the
+    /// condition and of both lists and the literal, but not what the literal
+    /// holds. The work stack keeps what it held.
+    #[test]
+    fn the_references_of_a_statement_are_those_of_its_lists_and_of_no_function() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let m = module(&mut u, 1);
+        let g = fresh(&mut u);
+        let test = r.var(&mut u.b, u.x);
+        let f = r.var(&mut u.b, u.f);
+        let imported = r.qualified(&mut u.b, m, None);
+        let callee = r.var(&mut u.b, g);
+        let ids = [&test, &f, &callee, &imported].map(|value| r.id(&u.b, Rows::of(value)));
+        let (literal, header) = function(&mut r, &mut u, None);
+        let value = call(&mut r, &mut u, callee, vec![literal]);
+        let (first, second) = (r.exp(&mut u.b, f), r.exp(&mut u.b, value));
+        let yes = r.list(&mut u.b, 2, [first, second].into_iter());
+        let other = r.exp(&mut u.b, imported);
+        let no = r.list(&mut u.b, 1, std::iter::once(other));
+        let statement = r.if_plain(&mut u.b, test, yes, no);
+        r.work.push(NodeId(7));
+        let steps = r.steps();
+        let mut found = Vec::new();
+        let read = r.references_in(&u.b, &statement, |at| found.push(at));
+        let expected = [
+            Found::Var { var: u.x, id: ids[0] },
+            Found::Var { var: u.f, id: ids[1] },
+            Found::Var { var: g, id: ids[2] },
+            Found::Module { module: m, id: ids[3] },
+            Found::Function(header),
+        ];
+        // The order of the visits is the implementation's.
+        assert_eq!(found.len(), expected.len());
+        assert!(expected.iter().all(|at| found.contains(at)), "{found:?}");
+        // The `if`, its blocks, the condition; two statements, `f`, the call
+        // with its callee and literal; a statement and `M1`.
+        assert_eq!(read, 4 + 6 + 2);
+        assert_eq!((r.steps(), &r.work[..]), (steps, &[NodeId(7)][..]));
+    }
+
+    #[test]
+    fn the_references_of_a_statement_cost_one_read_a_node_at_any_depth() {
+        for depth in [1_000u32, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let last = r.var(&mut u.b, u.f);
+            let value = nested(&mut r, &mut u, depth, last);
+            let statement = r.exp(&mut u.b, value);
+            let mut found = 0;
+            let read = r.references_in(&u.b, &statement, |_| found += 1);
+            assert_eq!((found, read), (depth + 1, 2 * depth + 2));
+            let again = allocation_counter::measure(|| {
+                r.references_in(&u.b, &statement, |_| {});
+            });
+            assert_eq!(again.count_total, 0, "{again:?}");
+        }
+    }
+
+    /// The entry of an imported module `M<stamp>`.
+    fn module(u: &mut Unit, stamp: i32) -> ImportId {
+        u.b.pools.j_modules.push(crate::js_ir::ModuleId {
+            id: crate::ident::Ident::new("M", stamp, crate::ident::IdentFlags::NONE),
+            kind: crate::js_ir::Kind::Ml,
+            dynamic_import: false,
+        });
+        ImportId(u.b.pools.j_modules.len() as u32 - 1)
+    }
+
+    /// What `imports` gives for `s`, up to the first `stop`, and the nodes
+    /// it read.
+    fn imported(r: &mut Rows, u: &Unit, s: &S, stop: Option<Import>) -> (Vec<Import>, u32) {
+        let mut found = Vec::new();
+        let steps = r.steps();
+        let read = r.imports(&u.b, s, |import| {
+            found.push(import);
+            Some(import) == stop
+        });
+        assert_eq!(r.steps(), steps, "a reader counts no step");
+        (found, read)
+    }
+
+    /// `{ M1(Some(x), () => { M2; }); if (M3) { M4; } else { M5; } M1; }`
+    /// is given in the order of print, the body of the literal where the
+    /// literal stands and the lists after the condition. `Some(x)` that
+    /// prints as `x` is no import. A visitor that has seen enough ends the
+    /// walk, and what the work stack held stays.
+    #[test]
+    fn the_imports_of_a_statement_are_found_in_the_order_of_print() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let m: Vec<ImportId> = (1..=5).map(|stamp| module(&mut u, stamp)).collect();
+        let listed = |r: &mut Rows, u: &mut Unit, module: ImportId| {
+            let value = r.qualified(&mut u.b, module, None);
+            let statement = r.exp(&mut u.b, value);
+            r.list(&mut u.b, 1, std::iter::once(statement))
+        };
+        let callee = r.qualified(&mut u.b, m[0], None);
+        let x = r.var(&mut u.b, u.x);
+        let wrapped = r.optional(&mut u.b, x, false);
+        let x = r.var(&mut u.b, u.x);
+        let identity = r.optional(&mut u.b, x, true);
+        let header = u.b.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+        let body = listed(&mut r, &mut u, m[1]);
+        let function = r.function(&mut u.b, header, body);
+        let value = call(&mut r, &mut u, callee, vec![wrapped, identity, function]);
+        let first = r.exp(&mut u.b, value);
+        let test = r.qualified(&mut u.b, m[2], None);
+        let (yes, no) = (listed(&mut r, &mut u, m[3]), listed(&mut r, &mut u, m[4]));
+        let second = r.if_plain(&mut u.b, test, yes, no);
+        let last = r.qualified(&mut u.b, m[0], None);
+        let last = r.exp(&mut u.b, last);
+        let list = r.list(&mut u.b, 3, [first, second, last].into_iter());
+        let block = r.block_of(&mut u.b, list);
+
+        let module = |at: usize| Import::Module(m[at]);
+        let all = [module(0), Import::Option, module(1), module(2), module(3), module(4), module(0)];
+        r.work.push(NodeId(7));
+        let (found, whole) = imported(&mut r, &u, &block, None);
+        assert_eq!(found, all);
+        let mut before = 0;
+        for end in 1..all.len() {
+            let (found, read) = imported(&mut r, &u, &block, Some(all[end - 1]));
+            assert_eq!(found, all[..end]);
+            assert!(before < read && read < whole, "{before} {read} {whole}");
+            before = read;
+        }
+        assert_eq!(r.work, [NodeId(7)]);
+    }
+
+    /// One read a node at any depth, without recursion, and a second walk
+    /// as deep allocates nothing.
+    #[test]
+    fn the_imports_of_a_statement_cost_one_read_a_node_at_any_depth() {
+        for depth in [1_000u32, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let m = module(&mut u, 1);
+            let last = r.qualified(&mut u.b, m, None);
+            let value = nested(&mut r, &mut u, depth, last);
+            let statement = r.exp(&mut u.b, value);
+            // The statement, and the sequences with their operands.
+            assert_eq!(imported(&mut r, &u, &statement, None), (vec![Import::Module(m)], 2 * depth + 2));
+            let again = allocation_counter::measure(|| {
+                r.imports(&u.b, &statement, |_| false);
+            });
+            assert_eq!(again.count_total, 0, "{again:?}");
+        }
+    }
+
+    /// A header has a literal from its construction to its release. The id
+    /// is that of the literal: its owner is the statement that holds it.
+    #[test]
+    fn a_live_literal_is_found_by_its_header() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (function, header) = function(&mut r, &mut u, None);
+        let none = u.b.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+        let id = r.id(&u.b, Rows::of(&function));
+        assert_eq!(r.literal(&u.b, header), Some(id));
+        assert_eq!(r.literal(&u.b, none), None);
+        let statement = r.exp(&mut u.b, function);
+        assert_eq!(r.literal(&u.b, header), Some(id));
+        assert_eq!(r.owner(&u.b, id), Some(r.stmt_id(&u.b, &statement)));
+        r.release_stmt(&mut u.b, statement);
+        assert_eq!(r.literal(&u.b, header), None);
+    }
+
+    /// `complete` leaves the arena as `Bir::finish_bulk` does.
+    #[test]
+    fn a_complete_unit_is_the_one_bulk_construction_ends_with() {
+        let build = || {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let inside = u.f;
+            let (function, _) = function(&mut r, &mut u, Some(inside));
+            let statement = r.exp(&mut u.b, function);
+            let list = r.list(&mut u.b, 1, std::iter::once(statement));
+            let block = r.block_of(&mut u.b, list);
+            (u, r, block)
+        };
+        let ((mut left, mut r, block), (mut right, _, root)) = (build(), build());
+        let bulk = left.b.dump();
+        r.complete(&mut left.b, &block);
+        right.b.finish_bulk(root.0);
+        assert_eq!(left.b.dump(), right.b.dump());
+        assert_ne!(left.b.dump(), bulk, "the pass has something to write");
+    }
+
     #[test]
     #[should_panic(expected = "a descent for a flag that is neither HAS_FUN nor HAS_GLOBAL")]
     fn the_descent_is_asked_for_literals_and_globals_only() {
@@ -1228,7 +1109,7 @@ mod replay {
         assert_eq!((referenced, read), (vec![u.x, g, h], 5));
         let mut statement = r.exp(&mut u.b, assignment);
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 5));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(h, 0)], 5));
         assert!(u.b.global_qualified(NodeId(target_id)));
     }
 
@@ -1250,7 +1131,7 @@ mod replay {
         assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Var)));
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         // The variable and the bound; the body is the caller's to walk.
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 2));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(h, 0)], 2));
         assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
     }
 
@@ -1312,7 +1193,7 @@ mod replay {
         let mut statement = r.exp(&mut u.b, test);
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         // The `||`, two `===`, two references, `null` and `undefined`.
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(g)], 7));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(g, 0)], 7));
         let sites = &u.b.js_scope.as_ref().unwrap().sites;
         let marked = sites.iter().filter(|site| site.node != NodeId(u32::MAX) && u.b.global_qualified(site.node)).count();
         assert_eq!(marked, 2);
@@ -1604,7 +1485,7 @@ mod replay {
                     found.push((true, header.0));
                     false
                 }
-                Below::Global(var) => {
+                Below::Global(var, _) => {
                     found.push((false, var.0));
                     qualify.contains(&var.0)
                 }
@@ -1680,7 +1561,7 @@ mod replay {
             let mut expressions = Vec::new();
             for member in [None, Some("make")] {
                 let id = member.map(|member| u.b.intern_text(member));
-                expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, 0), r.qualified(&mut u.b, ImportId(0), id)));
+                expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, crate::emit::builder_program::Imported { import: 0, member: id.map_or(0, |id| id.0 + 1) }, 0), r.qualified(&mut u.b, ImportId(0), id)));
             }
             for statement in [false, true] {
                 expressions.push((b.raw("a + b", 0, statement, 99), r.raw(&mut u.b, text_id, statement)));

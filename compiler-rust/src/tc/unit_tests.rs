@@ -8,7 +8,7 @@ use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{SignatureItem, StructureItem, StructureItemDesc};
+use crate::parser::ast::{SignatureItem, StructureItem};
 use crate::parser::{Parser, module};
 
 /// What a snippet says of the unit it stands in, by the simple definition the
@@ -17,6 +17,8 @@ use crate::parser::{Parser, module};
 enum Says {
     /// A group that is checked.
     Checked,
+    /// An item that binds values, and is checked.
+    Value,
     /// Nothing: an attribute.
     Nothing,
     /// The tree says that the unit declines.
@@ -24,7 +26,7 @@ enum Says {
     /// The translation says it.
     Walk(Stop),
 }
-use Says::{Checked, Nothing, Scan, Walk};
+use Says::{Checked, Nothing, Scan, Value, Walk};
 
 /// The items of a unit: `NN` stands for a number of its own in each item.
 const BOTH: &[(&str, Says)] = &[
@@ -38,27 +40,16 @@ const BOTH: &[(&str, Says)] = &[
     ("@@warning(\"-27\")", Scan(Declined::WarningAttribute)),
     ("@@warnerror(\"+a\")", Scan(Declined::WarningAttribute)),
     ("@@ppwarning(\"x\")", Scan(Declined::WarningAttribute)),
+    ("external fNN: int => int = \"%identity\"", Value),
+    ("external fNN: int => int = \"#raw\"", Value),
+    ("external fNN: int => int = \"?raw\"", Value),
+    ("external fNN: int = \"%raw\"", Value),
+    ("external fNN: int = \"?raw\"", Walk(Stop::Error)),
+    ("external fNN: nothing => int = \"%raw\"", Walk(Stop::Error)),
     (
-        "external fNN: int => int = \"%identity\"",
-        Scan(Declined::IntrinsicExternal),
+        "@warning(\"-3\") external fNN: int => int = \"%raw\"",
+        Scan(Declined::WarningAttribute),
     ),
-    (
-        "external fNN: int => int = \"#raw\"",
-        Scan(Declined::IntrinsicExternal),
-    ),
-    (
-        "external fNN: int => int = \"?raw\"",
-        Scan(Declined::IntrinsicExternal),
-    ),
-    (
-        "@val external fNN: int => int = \"f\"",
-        Scan(Declined::FfiExternal),
-    ),
-    (
-        "external fNN: int => int = \"f\"",
-        Scan(Declined::FfiExternal),
-    ),
-    ("external fNN: int = \"\"", Scan(Declined::FfiExternal)),
     ("type tNN += CNN", Scan(Declined::ExtensibleType)),
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
     ("exception ENN", Scan(Declined::Exception)),
@@ -71,7 +62,7 @@ const BOTH: &[(&str, Says)] = &[
         Checked,
     ),
     ("type tNN = | @foo A | @deprecated B(int)", Checked),
-    ("@deprecated type tNN = int", Scan(Declined::DeprecatedType)),
+    ("@deprecated type tNN = int", Checked),
     ("@notUndefined type tNN", Scan(Declined::RuntimeAnnotation)),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
@@ -94,14 +85,14 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
     ("type tNN = private int", Scan(Declined::PrivateType)),
-    ("type tNN = private [> #a]", Scan(Declined::PrivateRow)),
+    ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
     (
-        "type tNN = {\"o\": int}",
-        Walk(Stop::Declined(Declined::ObjectType)),
+        "type tNN = array<module(S)>",
+        Walk(Stop::Declined(Declined::PackageType)),
     ),
     (
-        "type tNN = int and uNN = [#a]",
-        Walk(Stop::Declined(Declined::PolyVariantType)),
+        "type tNN = int and uNN = module(S)",
+        Walk(Stop::Declined(Declined::PackageType)),
     ),
     (
         "type tNN = module(S)",
@@ -124,9 +115,10 @@ const BOTH: &[(&str, Says)] = &[
 ];
 
 const IMPLEMENTATION: &[(&str, Says)] = &[
-    ("let xNN = 1", Nothing),
-    ("let rec xNN = 1", Scan(Declined::Expression)),
-    ("Js.log(1)", Scan(Declined::Expression)),
+    ("let xNN = 1", Value),
+    ("let rec xNN = 1", Value),
+    ("1", Nothing),
+    ("nope", Walk(Stop::Error)),
     ("module MNN = {}", Scan(Declined::Module)),
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
@@ -135,7 +127,8 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
 ];
 
 const INTERFACE: &[(&str, Says)] = &[
-    ("let xNN: int", Scan(Declined::ValueDeclaration)),
+    ("let xNN: int", Value),
+    ("let twice: int", Value),
     ("module MNN: {}", Scan(Declined::Module)),
     ("module MNN = N", Scan(Declined::Module)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
@@ -182,7 +175,14 @@ fn answer(worker: &mut Worker, unit: &Unit<'_>) -> Result<Vec<Group>, Stop> {
     result
 }
 
+/// How many items of a unit that is checked to its end bind values.
+fn values(worker: &mut Worker, unit: &Unit<'_>) -> usize {
+    let checked = worker.check_unit(unit, &mut Published::default());
+    checked.expect("checked to its end").values.len()
+}
+
 fn assert_forgotten(worker: &Worker) {
+    assert!(worker.values.is_empty());
     assert!(worker.groups.is_empty());
     assert_eq!(worker.decls.rows.len(), worker.decls.first as usize);
     assert_eq!(worker.c.types.rows.len(), worker.decls.first as usize);
@@ -199,26 +199,19 @@ fn every_kind_of_item_has_its_answer() {
         for &(snippet, says) in BOTH.iter().chain(own) {
             let text = snippet.replace("NN", "0");
             let (arena, file) = File::parse(&text, interface);
-            let result = answer(&mut worker, &file.unit(&arena));
+            let unit = file.unit(&arena);
+            let result = answer(&mut worker, &unit);
+            let result = result.map(|groups| (groups.len(), values(&mut worker, &unit)));
             let expected = match says {
-                Checked => Ok(1),
-                Nothing => Ok(0),
+                Checked => Ok((1, 0)),
+                Value => Ok((0, 1)),
+                Nothing => Ok((0, 0)),
                 Scan(reason) => Err(Stop::Declined(reason)),
                 Walk(stop) => Err(stop),
             };
-            assert_eq!(result.map(|groups| groups.len()), expected, "{text}");
+            assert_eq!(result, expected, "{text}");
         }
     }
-}
-
-/// A derived item has no syntax of its own: it is put into the tree.
-#[test]
-fn a_derived_item_declines() {
-    let (arena, mut structure) = parsed("type t = int\ntype u = int\nlet x = 1");
-    structure[1].pstr_desc =
-        StructureItemDesc::Pstr_derived(crate::binary_ast::derive::plan::DerivedIdx(0));
-    let result = answer(&mut Worker::new(), &unit_of(&arena, &structure));
-    assert_eq!(result, Err(Stop::Declined(Declined::DerivedItem)));
 }
 
 /// Inside a declaration the reason is the first in the text: what an
@@ -234,17 +227,17 @@ fn a_declaration_declines_for_what_is_written_first() {
     let mut worker = Worker::new();
     for (text, reason) in [
         (
-            "@deprecated type t = private int".into(),
-            Declined::DeprecatedType,
+            "@tag(\"k\") @unboxed type t = A(int)".into(),
+            Declined::VariantRuntime,
         ),
         ("@foo type t = private int".into(), Declined::PrivateType),
         (
-            "@unboxed @deprecated type t = A(int)".into(),
+            "@unboxed @tag(\"k\") type t = A(int)".into(),
             Declined::Unboxed,
         ),
         (
             "@deprecated @unboxed type t = A(int)".into(),
-            Declined::DeprecatedType,
+            Declined::Unboxed,
         ),
         ("type t = int = private A".into(), Declined::Reexport),
         ("type t = private A | ...int".into(), Declined::PrivateType),
@@ -271,11 +264,11 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Arity,
         ),
         (
-            format!("@deprecated type t<{}>", many(65_536)),
-            Declined::DeprecatedType,
+            format!("@unboxed type t<{}>", many(65_536)),
+            Declined::Unboxed,
         ),
         (
-            "type t = {\"o\": int}\ntype u = private int".into(),
+            "type t = module(S)\ntype u = private int".into(),
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
@@ -294,13 +287,11 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// than for the same program without the attribute. What its frontend does with
 /// one is left out (warning 101 for `as`, `string` and others where they have
 /// no effect, the refused `ocaml.` names, `@deriving`, `@this`): it runs before
-/// the checker, and nothing of it is left for one to read.
+/// the checker, and nothing of it is left for one to read. `@deprecated` on a type
+/// is read where the type is used, and changes no verdict.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{
-        DeprecatedType, RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime,
-        WarningAttribute,
-    };
+    use Declined::{RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime, WarningAttribute};
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -361,8 +352,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 15] = [
-        ("deprecated", &[0, 1, 2, 3], Some(DeprecatedType)),
+    const READ: [(&str, &[usize], Option<Declined>); 14] = [
         (
             "warning",
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -455,7 +445,7 @@ fn generated_files_stop_at_the_first_reason() {
             .iter()
             .chain(own)
             .filter(|(_, says)| match file % 6 / 2 {
-                0 => matches!(says, Checked | Nothing),
+                0 => matches!(says, Checked | Value | Nothing),
                 1 => !matches!(says, Scan(_)),
                 _ => true,
             })
@@ -467,7 +457,7 @@ fn generated_files_stop_at_the_first_reason() {
             // Mostly items without a reason, so that one stands late.
             let (snippet, says) = loop {
                 let found = pool[below(pool.len())];
-                if !quiet || matches!(found.1, Checked | Nothing) || below(12) == 0 {
+                if !quiet || matches!(found.1, Checked | Value | Nothing) || below(12) == 0 {
                     break *found;
                 }
             };
@@ -500,6 +490,7 @@ fn generated_files_stop_at_the_first_reason() {
                     (Some(_), _) => 0,
                     (None, Stop::Declined(_)) => 1,
                     (None, Stop::Error) => 2,
+                    (None, Stop::General) => unreachable!("no derived item"),
                 };
                 tally[row] += 1;
                 *reasons.entry(format!("{stop:?}")).or_insert(0u32) += 1;
@@ -507,6 +498,8 @@ fn generated_files_stop_at_the_first_reason() {
             (None, Ok(found)) => {
                 let found: Vec<u32> = found.iter().map(|group| group.item).collect();
                 assert_eq!(found, groups, "{text}");
+                let bound = items.iter().filter(|&&says| says == Value).count();
+                assert_eq!(values(&mut worker, &unit), bound, "{text}");
                 tally[3] += 1;
             }
             (expected, found) => panic!("{expected:?} and {found:?}\n{text}"),
@@ -558,6 +551,35 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     );
     let (arena, file) = File::parse("type t = int\ntype u = array<t>", true);
     assert_eq!(answer(&mut worker, &file.unit(&arena)).unwrap().len(), 2);
+}
+
+/// Two values with one name in JavaScript are an error in an implementation and in
+/// an interface (`check_js_names`, compiler/ml/typemod.ml:1859,
+/// compiler/core/js_implementation.ml:55). An external has no such name, and of
+/// the values of one name only the last counts. OCaml was asked for each.
+#[test]
+fn two_values_of_one_name_in_javascript_are_refused() {
+    let mut worker = Worker::new();
+    for (interface, implementation, accepted) in [
+        (
+            "let delete: int\nlet \\\"$$delete\": int",
+            "let delete = 1\nlet \\\"$$delete\" = 1",
+            false,
+        ),
+        ("let x: int\nlet x: string", "let x = 1\nlet x = \"\"", true),
+        (
+            "external delete: int = \"%n\"\nlet \\\"$$delete\": int",
+            "external delete: int = \"%n\"\nlet \\\"$$delete\" = 1",
+            true,
+        ),
+    ] {
+        for (text, interface) in [(interface, true), (implementation, false)] {
+            let (arena, file) = File::parse(text, interface);
+            let result = answer(&mut worker, &file.unit(&arena));
+            let expected = if accepted { None } else { Some(Stop::Error) };
+            assert_eq!(result.err(), expected, "{text}");
+        }
+    }
 }
 
 /// A type name stands once in a unit (compiler/ml/typemod.ml:1523, 801), in
@@ -708,13 +730,15 @@ fn a_unit_is_linear() {
         "groups",
         |n| lines(n, |at| format!("type t{at} = int")),
         Ok(()),
-        31,
+        // 2 of them the end of the unit: the type marked and asked.
+        31 + 2,
     );
     linear(
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        34,
+        // 2 of them the end of the unit: the type marked and asked.
+        34 + 2,
     );
     linear(
         "members of one type",
@@ -751,7 +775,7 @@ fn a_deep_item_that_declines_is_not_entered() {
     };
     for text in [
         nested("type t = ", "array<", ">") + "%%ext",
-        nested("let rec x = ", "[", "]"),
+        nested("", "[", "]") + "%%ext",
         nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
@@ -765,7 +789,7 @@ fn a_deep_item_that_declines_is_not_entered() {
                     let result = scan_unit(&unit_of(&arena, &structure));
                     assert!(matches!(
                         result,
-                        Err(Declined::ExtensionItem | Declined::Expression | Declined::Module)
+                        Err(Declined::ExtensionItem | Declined::Module)
                     ));
                 });
                 assert!(steps <= 2, "{steps}");
@@ -795,6 +819,9 @@ fn kept(worker: &Worker) -> Vec<usize> {
         c.g.params.len(),
         c.g.forward.len(),
         c.g.template_nodes.len(),
+        c.extras.descriptors.len(),
+        c.extras.variants.len(),
+        c.extras.row_fields.len(),
         c.types.rows.len(),
         c.types.occurs.len(),
         c.types.manifests.len(),
@@ -837,18 +864,22 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
+    let library = Library::new(&[(
+        "Dep",
+        "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)",
+    )]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",
         "type rec a = {f: b, g: Dep.u} and b = array<a>\ntype c = {f: a, g: nothing}",
         "type rec a = array<b> and b = (a, Dep.t<int>)",
-        "type a = Dep.u\ntype b = (a, {\"o\": int})",
+        "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
+        "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",
         "let a = (Dep.A(x), {Dep.f: y}) => switch (x, y) { | (Some(1 | 2), [_, z]) => {f: z} | _ => {f: ?1} }",
     ];
     let units: Vec<_> = texts.iter().map(|text| parsed(text)).collect();
@@ -866,7 +897,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         let accepted = side.worker.check_unit(&unit, &mut side.units).is_ok();
         assert_eq!(
             accepted,
-            matches!(at % units.len(), 0),
+            matches!(at % units.len(), 0 | 10),
             "{}",
             texts[at % units.len()]
         );

@@ -110,7 +110,7 @@ fn print_field_info<W: Write>(f: &mut Formatter<W>, field: &FieldDbgInfo) {
     match field {
         FieldDbgInfo::Record { name }
         | FieldDbgInfo::Module { name }
-        | FieldDbgInfo::RecordInline { name }
+        | FieldDbgInfo::RecordInline { name, .. }
         | FieldDbgInfo::RecordExtension { name } => f.string(name),
         FieldDbgInfo::Tuple => f.string("[]"),
         FieldDbgInfo::PolyVarTag => f.string("`"),

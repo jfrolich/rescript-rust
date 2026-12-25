@@ -7,30 +7,31 @@
 //! from Longidents. Only uppercase module names are collected (lowercase names are
 //! local bindings, not module references).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
-use indexmap::IndexSet;
-
+use crate::fast_hash::{AHashMap, AHashSet};
 use crate::intern::StrIdx;
 use crate::parse_arena::{
     CoreTypeIdx, ExprIdx, LidentIdx, ModExprIdx, ModTypeIdx, ParseArena, PatIdx,
 };
+use crate::parser::ast::PexpApply;
 use crate::parser::ast::{
     Case, ConstructorArguments, CoreType, CoreTypeDesc, Expression, ExpressionDesc, Extension,
-    ExtensionConstructor, ExtensionConstructorKind, IncludeDeclaration, IncludeDescription,
-    LabelDeclaration, ModuleBinding, ModuleDeclaration, ModuleExpr, ModuleExprDesc, ModuleType,
-    ModuleTypeDeclaration, ModuleTypeDesc, ObjectField, OpenDescription, Pattern, PatternDesc,
-    RowField, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc,
-    TypeDeclaration, TypeExtension, TypeKind, ValueDescription, WithConstraint,
+    ExtensionConstructor, ExtensionConstructorKind, LabelDeclaration, ModuleExpr, ModuleExprDesc,
+    ModuleType, ModuleTypeDeclaration, ModuleTypeDesc, ObjectField, Pattern, PatternDesc, RecFlag,
+    RowField, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
+    TypeExtension, TypeKind, ValueBinding, ValueDescription, WithConstraint,
 };
-use crate::parser::ast::{PexpApply, PexpFun};
 use crate::parser::longident::Longident;
 
 /// A set of module dependencies, sorted for deterministic output.
 pub type Dependencies = BTreeSet<String>;
 
 /// Extract module dependencies from a structure (implementation).
-pub fn extract_structure_deps(arena: &ParseArena, structure: &[StructureItem]) -> Dependencies {
+pub fn extract_structure_deps<'a>(
+    arena: &'a ParseArena,
+    structure: &'a [StructureItem],
+) -> Dependencies {
     let mut collector = DependencyCollector::new(arena);
     collector.add_structure(structure);
     collector.finish()
@@ -38,9 +39,9 @@ pub fn extract_structure_deps(arena: &ParseArena, structure: &[StructureItem]) -
 
 /// The `[%error]` extension OCaml `Depend` raises on while extracting the
 /// dependencies of a structure (depend.ml:92-96), if any.
-pub fn structure_error_extension(
-    arena: &ParseArena,
-    structure: &[StructureItem],
+pub fn structure_error_extension<'a>(
+    arena: &'a ParseArena,
+    structure: &'a [StructureItem],
 ) -> Option<Extension> {
     let mut collector = DependencyCollector::new(arena);
     collector.add_structure(structure);
@@ -48,9 +49,9 @@ pub fn structure_error_extension(
 }
 
 /// The `[%error]` extension OCaml `Depend` raises on for a signature.
-pub fn signature_error_extension(
-    arena: &ParseArena,
-    signature: &[SignatureItem],
+pub fn signature_error_extension<'a>(
+    arena: &'a ParseArena,
+    signature: &'a [SignatureItem],
 ) -> Option<Extension> {
     let mut collector = DependencyCollector::new(arena);
     collector.add_signature(signature);
@@ -58,26 +59,49 @@ pub fn signature_error_extension(
 }
 
 /// Extract module dependencies from a signature (interface).
-pub fn extract_signature_deps(arena: &ParseArena, signature: &[SignatureItem]) -> Dependencies {
+pub fn extract_signature_deps<'a>(
+    arena: &'a ParseArena,
+    signature: &'a [SignatureItem],
+) -> Dependencies {
     let mut collector = DependencyCollector::new(arena);
     collector.add_signature(signature);
     collector.finish()
+}
+
+/// The modules in a module: a run of `DependencyCollector::members`. Empty too
+/// when they are not known, as those of a functor's result: a name that an
+/// `open` of such a module may bring is taken for a unit, as OCaml does.
+#[derive(Debug, Clone, Copy, Default)]
+struct Members {
+    start: u32,
+    end: u32,
+}
+
+/// A module name in scope.
+struct Binding<'a> {
+    name: &'a str,
+    members: Members,
+    /// Whether the name is one of the module around it. An `open` and a pattern
+    /// bring names into scope that are not.
+    member: bool,
+    /// The binding of the same name around this one.
+    outer: Option<u32>,
 }
 
 /// Collector for module dependencies.
 struct DependencyCollector<'a> {
     arena: &'a ParseArena,
     deps: BTreeSet<String>,
-    /// Bound module names (from letmodule, module, etc.) that should not be added as dependencies.
-    ///
-    /// Insertion-ordered so a module scope can be unwound by truncation: every
-    /// scope only removes names it inserted itself, and scopes nest, so the names
-    /// bound inside a scope are exactly the entries past its starting length
-    /// (see [`DependencyCollector::with_module_scope`]).
-    bound_modules: IndexSet<String>,
-    /// For locally-bound modules, track names introduced by their inner structure/signature.
-    /// Used to model OCaml `open_module` behavior (`open M` brings submodules into scope).
-    module_members: HashMap<String, HashSet<String>>,
+    /// The local modules in scope, innermost last: `bv` in depend.ml. A name in
+    /// it is no dependency. A scope is left with [`Self::leave`], which puts
+    /// back what its names hid.
+    scope: Vec<Binding<'a>>,
+    /// The innermost binding of each name in `scope`.
+    innermost: AHashMap<&'a str, u32>,
+    /// See [`Members`].
+    members: Vec<(&'a str, Members)>,
+    /// The names met in the scope that is closed; empty between calls.
+    seen: AHashSet<&'a str>,
     /// The first `[%error]`/`[%ocaml.error]` extension reached; OCaml
     /// `Depend.handle_extension` (depend.ml:92-96) raises there.
     error_extension: Option<Extension>,
@@ -88,8 +112,10 @@ impl<'a> DependencyCollector<'a> {
         Self {
             arena,
             deps: BTreeSet::new(),
-            bound_modules: IndexSet::new(),
-            module_members: HashMap::new(),
+            scope: Vec::new(),
+            innermost: AHashMap::new(),
+            members: Vec::new(),
+            seen: AHashSet::new(),
             error_extension: None,
         }
     }
@@ -101,21 +127,73 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    /// Run `f` in a module scope: names it binds do not escape into the
-    /// enclosing scope and are returned as the module's members.
-    ///
-    /// Mirrors OCaml's functional `bv` threading in `add_module_binding` /
-    /// `add_modtype_binding`, without cloning the bound set.
-    fn with_module_scope(&mut self, f: impl FnOnce(&mut Self)) -> HashSet<String> {
-        let outer_len = self.bound_modules.len();
-        f(self);
-        self.bound_modules.drain(outer_len..).collect()
+    /// Bring the module `name` into scope. O(1).
+    fn bind(&mut self, name: &'a str, members: Members, member: bool) {
+        let at = self.scope.len() as u32;
+        let outer = self.innermost.insert(name, at);
+        self.scope.push(Binding {
+            name,
+            members,
+            member,
+            outer,
+        });
     }
 
-    fn record_module_members(&mut self, name: StrIdx, nested_members: HashSet<String>) {
-        if !nested_members.is_empty() {
-            let module_name = self.arena.get_string(name).to_string();
-            self.module_members.insert(module_name, nested_members);
+    /// Bring the modules in a module into scope, for an `open` or, with
+    /// `member`, an `include`. O(their number).
+    fn bind_all(&mut self, members: Members, member: bool) {
+        for at in members.start..members.end {
+            let (name, inner) = self.members[at as usize];
+            self.bind(name, inner, member);
+        }
+    }
+
+    /// Leave the scope that began when `scope` had the length `start`.
+    /// O(1) per name bound in it.
+    fn leave(&mut self, start: usize) {
+        while self.scope.len() > start {
+            let Binding { name, outer, .. } = self.scope.pop().expect("longer than its start");
+            match outer {
+                Some(outer) => self.innermost.insert(name, outer),
+                None => self.innermost.remove(name),
+            };
+        }
+    }
+
+    /// Leave a structure or a signature and give the modules in it, of each
+    /// name the last. O(1) per name bound in it.
+    fn close(&mut self, start: usize) -> Members {
+        let first = self.members.len();
+        for binding in self.scope[start..].iter().rev() {
+            if binding.member && self.seen.insert(binding.name) {
+                self.members.push((binding.name, binding.members));
+            }
+        }
+        self.seen.clear();
+        self.leave(start);
+        Members {
+            start: first as u32,
+            end: self.members.len() as u32,
+        }
+    }
+
+    /// The modules in the module `lid` when it is a local one (`lookup_map`,
+    /// depend.ml:58-62). Cost: one step per module in each module of the path.
+    fn local_module(&self, lid: &Longident) -> Option<Members> {
+        match lid {
+            Longident::Lident(name) => {
+                let at = *self.innermost.get(self.arena.get_string(*name))?;
+                Some(self.scope[at as usize].members)
+            }
+            Longident::Ldot(parent, name) => {
+                let Members { start, end } = self.local_module(parent)?;
+                let name = self.arena.get_string(*name);
+                let mut members = self.members[start as usize..end as usize].iter();
+                members
+                    .find(|(member, _)| *member == name)
+                    .map(|(_, members)| *members)
+            }
+            Longident::Lapply(..) => None,
         }
     }
 
@@ -138,16 +216,44 @@ impl<'a> DependencyCollector<'a> {
         self.add_expression(expr);
     }
 
-    fn add_pat_idx_collecting_unpack(&mut self, idx: PatIdx) -> HashSet<String> {
-        let arena = self.arena;
-        let pat = arena.get_pat(idx);
-        self.add_pattern_collecting_unpack(pat)
+    fn add_pat_idx(&mut self, idx: PatIdx, unpacked: &mut Vec<&'a str>) {
+        self.add_pattern(self.arena.get_pat(idx), unpacked);
     }
 
-    fn add_pat_idx_inner(&mut self, idx: PatIdx, unpack_names: &mut HashSet<String>) {
-        let arena = self.arena;
-        let pat = arena.get_pat(idx);
-        self.add_pattern_inner(pat, unpack_names);
+    /// Visit a pattern and bring the modules it unpacks into scope.
+    fn bind_pattern(&mut self, idx: PatIdx) {
+        let mut unpacked = Vec::new();
+        self.add_pat_idx(idx, &mut unpacked);
+        for name in unpacked {
+            self.bind(name, Members::default(), false);
+        }
+    }
+
+    /// Visit the bindings of a `let` and bring the modules their patterns
+    /// unpack into scope: for the values too only when it is recursive
+    /// (`add_bindings`, depend.ml:352-356). A type in a pattern never means a
+    /// module that another pattern of the group unpacks, so all patterns come
+    /// first; OCaml binds after each and misses the unit.
+    fn add_bindings(&mut self, recursive: bool, bindings: &'a [ValueBinding]) {
+        let mut unpacked = Vec::new();
+        for binding in bindings {
+            self.add_pat_idx(binding.pvb_pat, &mut unpacked);
+        }
+        let start = self.scope.len();
+        if recursive {
+            for name in &unpacked {
+                self.bind(name, Members::default(), false);
+            }
+        }
+        for binding in bindings {
+            self.add_expr_idx(binding.pvb_expr);
+        }
+        if !recursive {
+            debug_assert_eq!(self.scope.len(), start, "an expression leaves its scopes");
+            for name in unpacked {
+                self.bind(name, Members::default(), false);
+            }
+        }
     }
 
     fn add_core_type_idx(&mut self, idx: CoreTypeIdx) {
@@ -156,16 +262,16 @@ impl<'a> DependencyCollector<'a> {
         self.add_core_type(ty);
     }
 
-    fn add_mod_expr_idx(&mut self, idx: ModExprIdx) {
+    fn add_mod_expr_idx(&mut self, idx: ModExprIdx) -> Members {
         let arena = self.arena;
         let me = arena.get_mod_expr(idx);
-        self.add_module_expr(me);
+        self.add_module_expr(me)
     }
 
-    fn add_mod_type_idx(&mut self, idx: ModTypeIdx) {
+    fn add_mod_type_idx(&mut self, idx: ModTypeIdx) -> Members {
         let arena = self.arena;
         let mt = arena.get_mod_type(idx);
-        self.add_module_type(mt);
+        self.add_module_type(mt)
     }
 
     // ========== Longident methods ==========
@@ -197,12 +303,12 @@ impl<'a> DependencyCollector<'a> {
             let first_str = self.arena.get_string(first);
             // Only add if it starts with uppercase (module reference)
             // Lowercase identifiers are local bindings
-            // Also skip if it's a bound module name (from letmodule, etc.)
+            // Also skip if it's a bound module name in scope
             if first_str
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_uppercase())
-                && !self.bound_modules.contains(first_str)
+                && !self.innermost.contains_key(first_str)
             {
                 if !self.deps.contains(first_str) {
                     self.deps.insert(first_str.to_string());
@@ -264,43 +370,28 @@ impl<'a> DependencyCollector<'a> {
         self.add_longident_full(lid);
     }
 
-    fn lident_simple_name(&self, lid_idx: LidentIdx) -> Option<&'a str> {
-        match self.arena.get_longident(lid_idx) {
-            Longident::Lident(name_idx) => Some(self.arena.get_string(*name_idx)),
-            _ => None,
-        }
+    /// Visit a reference to the module `lid` and give the modules in it.
+    fn add_module_path(&mut self, lid: LidentIdx) -> Members {
+        self.add_lident_idx_full(lid);
+        self.local_module(self.arena.get_longident(lid))
+            .unwrap_or_default()
     }
 
-    /// Bind names brought into scope by `open <module>`.
-    /// Returns names newly inserted into bound_modules (for local-open unwinding).
-    fn bind_opened_members(&mut self, lid_idx: LidentIdx) -> Vec<String> {
-        let Some(opened_module) = self.lident_simple_name(lid_idx) else {
-            return Vec::new();
-        };
-
-        let Some(members) = self.module_members.get(opened_module) else {
-            return Vec::new();
-        };
-
-        let mut newly_bound = Vec::new();
-        for name in members {
-            if !self.bound_modules.contains(name.as_str()) {
-                self.bound_modules.insert(name.clone());
-                newly_bound.push(name.clone());
-            }
-        }
-        newly_bound
+    /// `open_module` (depend.ml:80-87).
+    fn open_module(&mut self, lid: LidentIdx) {
+        let members = self.add_module_path(lid);
+        self.bind_all(members, false);
     }
 
     // ========== Structure ==========
 
-    fn add_structure(&mut self, structure: &[StructureItem]) {
+    fn add_structure(&mut self, structure: &'a [StructureItem]) {
         for item in structure {
             self.add_structure_item(item);
         }
     }
 
-    fn add_structure_item(&mut self, item: &StructureItem) {
+    fn add_structure_item(&mut self, item: &'a StructureItem) {
         match &item.pstr_desc {
             // The modules a plan refers to are those of its free names.
             StructureItemDesc::Pstr_derived(idx) => {
@@ -313,23 +404,8 @@ impl<'a> DependencyCollector<'a> {
                 self.add_expr_idx(*expr);
             }
             StructureItemDesc::Pstr_value(inner) => {
-                let (ref _rec_flag, ref bindings) = *inner;
-                // OCaml's add_bindings collects pattern bindings (including Ppat_unpack)
-                // and adds them to bound_modules so later references don't add dependencies.
-                // First collect all unpack names from patterns
-                let mut unpack_names = HashSet::new();
-                for binding in self.arena.vb_list(*bindings) {
-                    let names = self.add_pat_idx_collecting_unpack(binding.pvb_pat);
-                    unpack_names.extend(names);
-                }
-                // Add collected unpack names to bound_modules
-                // This must happen before processing expressions so that references
-                // to these modules in the same or later bindings don't add dependencies
-                self.bound_modules.extend(unpack_names);
-                // Now process expressions
-                for binding in self.arena.vb_list(*bindings) {
-                    self.add_expr_idx(binding.pvb_expr);
-                }
+                let (rec_flag, bindings) = *inner;
+                self.add_bindings(rec_flag == RecFlag::Recursive, self.arena.vb_list(bindings));
             }
             StructureItemDesc::Pstr_primitive(vd) => {
                 self.add_value_description(vd);
@@ -347,37 +423,23 @@ impl<'a> DependencyCollector<'a> {
                 self.add_extension_constructor(ext_ctor);
             }
             StructureItemDesc::Pstr_module(mb) => {
-                let module_name = self.arena.get_string(mb.pmb_name.txt).to_string();
-                // OCaml's `add_module_binding` returns a local map for the module body.
-                // Nested module bindings inside that body must NOT leak into outer scope.
-                // Keep the body traversal for dependency collection, then restore outer
-                // bindings before adding the module's own binding at this level.
-                let nested_members = self.with_module_scope(|this| this.add_module_binding(mb));
-                self.bound_modules.insert(module_name);
-                self.record_module_members(mb.pmb_name.txt, nested_members);
+                let members = self.add_mod_expr_idx(mb.pmb_expr);
+                self.bind(self.arena.get_string(mb.pmb_name.txt), members, true);
             }
             StructureItemDesc::Pstr_recmodule(mbs) => {
-                // First bind all module names so they're not added as dependencies
-                for mb in &**mbs {
-                    let module_name = self.arena.get_string(mb.pmb_name.txt).to_string();
-                    self.bound_modules.insert(module_name);
-                }
-                // Then process all module expressions
-                for mb in &**mbs {
-                    // Match OCaml's functional scoping: nested bindings inside each
-                    // module body do not escape the recursive-module item scope.
-                    let nested_members = self.with_module_scope(|this| this.add_module_binding(mb));
-                    self.record_module_members(mb.pmb_name.txt, nested_members);
-                }
+                self.add_recursive_modules(mbs.iter().map(|mb| mb.pmb_name.txt), |this, at| {
+                    this.add_mod_expr_idx(mbs[at].pmb_expr)
+                });
             }
             StructureItemDesc::Pstr_modtype(mtd) => {
                 self.add_module_type_declaration(mtd);
             }
             StructureItemDesc::Pstr_open(od) => {
-                self.add_open_description(od);
+                self.open_module(od.popen_lid.txt);
             }
             StructureItemDesc::Pstr_include(incl) => {
-                self.add_include_declaration(incl);
+                let members = self.add_mod_expr_idx(incl.pincl_mod);
+                self.bind_all(members, true);
             }
             StructureItemDesc::Pstr_attribute(_) | StructureItemDesc::Pstr_raw(_) => {
                 // Attributes and raw JavaScript don't contribute dependencies
@@ -388,15 +450,34 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
+    /// Visit recursive modules with all their names in scope, and then say what
+    /// is in each. OCaml leaves that open (depend.ml:512-519).
+    fn add_recursive_modules(
+        &mut self,
+        names: impl Iterator<Item = StrIdx> + Clone,
+        mut visit: impl FnMut(&mut Self, usize) -> Members,
+    ) {
+        for name in names.clone() {
+            self.bind(self.arena.get_string(name), Members::default(), true);
+        }
+        let visited: Vec<_> = names
+            .enumerate()
+            .map(|(at, name)| (name, visit(self, at)))
+            .collect();
+        for (name, members) in visited {
+            self.bind(self.arena.get_string(name), members, true);
+        }
+    }
+
     // ========== Signature ==========
 
-    fn add_signature(&mut self, signature: &[SignatureItem]) {
+    fn add_signature(&mut self, signature: &'a [SignatureItem]) {
         for item in signature {
             self.add_signature_item(item);
         }
     }
 
-    fn add_signature_item(&mut self, item: &SignatureItem) {
+    fn add_signature_item(&mut self, item: &'a SignatureItem) {
         match &item.psig_desc {
             SignatureItemDesc::Psig_value(vd) => {
                 self.add_value_description(vd);
@@ -414,35 +495,23 @@ impl<'a> DependencyCollector<'a> {
                 self.add_extension_constructor(ext_ctor);
             }
             SignatureItemDesc::Psig_module(md) => {
-                // Bind the module name so it's not added as a dependency when referenced
-                let module_name = self.arena.get_string(md.pmd_name.txt).to_string();
-                self.bound_modules.insert(module_name);
-                // Like OCaml `add_modtype_binding`, nested signature bindings are local
-                // to this module declaration and must not leak to outer scope.
-                let nested_members = self.with_module_scope(|this| this.add_module_declaration(md));
-                self.record_module_members(md.pmd_name.txt, nested_members);
+                let members = self.add_mod_type_idx(md.pmd_type);
+                self.bind(self.arena.get_string(md.pmd_name.txt), members, true);
             }
             SignatureItemDesc::Psig_recmodule(mds) => {
-                // First bind all module names
-                for md in &**mds {
-                    let module_name = self.arena.get_string(md.pmd_name.txt).to_string();
-                    self.bound_modules.insert(module_name);
-                }
-                // Then process all module declarations
-                for md in &**mds {
-                    let nested_members =
-                        self.with_module_scope(|this| this.add_module_declaration(md));
-                    self.record_module_members(md.pmd_name.txt, nested_members);
-                }
+                self.add_recursive_modules(mds.iter().map(|md| md.pmd_name.txt), |this, at| {
+                    this.add_mod_type_idx(mds[at].pmd_type)
+                });
             }
             SignatureItemDesc::Psig_modtype(mtd) => {
                 self.add_module_type_declaration(mtd);
             }
             SignatureItemDesc::Psig_open(od) => {
-                self.add_open_description(od);
+                self.open_module(od.popen_lid.txt);
             }
             SignatureItemDesc::Psig_include(incl) => {
-                self.add_include_description(incl);
+                let members = self.add_mod_type_idx(incl.pincl_mod);
+                self.bind_all(members, true);
             }
             SignatureItemDesc::Psig_attribute(_attr) => {
                 // Attributes don't contribute dependencies
@@ -455,7 +524,7 @@ impl<'a> DependencyCollector<'a> {
 
     // ========== Expressions ==========
 
-    fn add_expression(&mut self, expr: &Expression) {
+    fn add_expression(&mut self, expr: &'a Expression) {
         match &expr.pexp_desc {
             ExpressionDesc::Pexp_ident(lid) => {
                 self.add_lident_idx(lid.txt);
@@ -470,32 +539,11 @@ impl<'a> DependencyCollector<'a> {
             }
             ExpressionDesc::Pexp_break | ExpressionDesc::Pexp_continue => {}
             ExpressionDesc::Pexp_let(inner) => {
-                let (ref _rec_flag, ref bindings, ref body) = *inner;
-                // OCaml's add_bindings collects pattern bindings (including Ppat_unpack)
-                // First collect all unpack names from patterns
-                let mut unpack_names = HashSet::new();
-                for binding in self.arena.vb_list(*bindings) {
-                    let names = self.add_pat_idx_collecting_unpack(binding.pvb_pat);
-                    unpack_names.extend(names);
-                }
-                // Add collected unpack names to bound_modules for the body expression,
-                // then remove them after processing (OCaml scopes bv functionally).
-                // Only track names that are NEWLY added (not already bound) to avoid
-                // removing outer bindings when the scope exits.
-                let newly_added: HashSet<String> = unpack_names
-                    .into_iter()
-                    .filter(|name| self.bound_modules.insert(name.clone()))
-                    .collect();
-                // Process expressions
-                for binding in self.arena.vb_list(*bindings) {
-                    self.add_expr_idx(binding.pvb_expr);
-                }
-                // body is ExprIdx
-                let body = *body;
+                let (rec_flag, bindings, body) = *inner;
+                let start = self.scope.len();
+                self.add_bindings(rec_flag == RecFlag::Recursive, self.arena.vb_list(bindings));
                 self.add_expr_idx(body);
-                for name in &newly_added {
-                    self.bound_modules.shift_remove(name);
-                }
+                self.leave(start);
             }
             ExpressionDesc::Pexp_fun(inner) => {
                 // OCaml Depend.add_expr folds over all n-ary parameters
@@ -507,55 +555,28 @@ impl<'a> DependencyCollector<'a> {
                 let arena = self.arena;
                 let nary_params: &'a [crate::parser::ast::FunParam] =
                     arena.stored_nary_fun_params(inner).unwrap_or(&[]);
-                if !nary_params.is_empty() {
-                    let mut newly_added: Vec<String> = Vec::new();
-                    for param in nary_params {
-                        if let Some(default) = param.p_default {
-                            self.add_expr_idx(default);
-                        }
-                        let unpack_names = self.add_pat_idx_collecting_unpack(param.p_pat);
-                        for name in unpack_names {
-                            if self.bound_modules.insert(name.clone()) {
-                                newly_added.push(name);
-                            }
-                        }
+                let start = self.scope.len();
+                let first = [(inner.default, inner.lhs)];
+                let mut parameter = |default: Option<ExprIdx>, pattern| {
+                    if let Some(default) = default {
+                        self.add_expr_idx(default);
                     }
-                    if inner.is_async {
-                        self.add_lident_idx(arena.promise_async_lident());
-                    }
-                    self.add_expr_idx(inner.rhs);
-                    for name in newly_added {
-                        self.bound_modules.shift_remove(&name);
-                    }
-                    return;
+                    self.bind_pattern(pattern);
+                };
+                if nary_params.is_empty() {
+                    first
+                        .into_iter()
+                        .for_each(|(default, pattern)| parameter(default, pattern));
+                } else {
+                    nary_params
+                        .iter()
+                        .for_each(|param| parameter(param.p_default, param.p_pat));
                 }
-                let PexpFun {
-                    default, lhs, rhs, ..
-                } = &**inner;
-                if let Some(default) = default {
-                    // default is ExprIdx
-                    let default = *default;
-                    self.add_expr_idx(default);
-                }
-                // OCaml: add_expr (add_pattern bv p) e
-                // Collect unpack names from pattern and add to bound_modules for rhs,
-                // then remove them after processing (OCaml scopes bv functionally)
-                let unpack_names = self.add_pat_idx_collecting_unpack(*lhs);
-                // Only track names that are NEWLY added (not already bound) to avoid
-                // removing outer bindings when the scope exits.
-                let newly_added: Vec<String> = unpack_names
-                    .into_iter()
-                    .filter(|name| self.bound_modules.insert(name.clone()))
-                    .collect();
-                // rhs is ExprIdx
-                let rhs = *rhs;
                 if inner.is_async {
                     self.add_lident_idx(arena.promise_async_lident());
                 }
-                self.add_expr_idx(rhs);
-                for name in &newly_added {
-                    self.bound_modules.shift_remove(name);
-                }
+                self.add_expr_idx(inner.rhs);
+                self.leave(start);
             }
             ExpressionDesc::Pexp_apply(inner) => {
                 let PexpApply { funct, args, .. } = *inner;
@@ -730,19 +751,12 @@ impl<'a> DependencyCollector<'a> {
             }
             ExpressionDesc::Pexp_letmodule(inner) => {
                 let (ref name, ref me, ref body) = **inner;
-                // Bind the module name so it's not added as a dependency
-                let module_name = self.arena.get_string(name.txt).to_string();
-                // Only track as newly added if not already bound, to avoid
-                // removing outer bindings when the scope exits.
-                let newly_added = self.bound_modules.insert(module_name.clone());
-                // me is ModExprIdx
-                self.add_mod_expr_idx(*me);
-                // body is ExprIdx
-                let body = *body;
-                self.add_expr_idx(body);
-                if newly_added {
-                    self.bound_modules.shift_remove(&module_name);
-                }
+                // The module does not see its own name (depend.ml:320-322).
+                let members = self.add_mod_expr_idx(*me);
+                let start = self.scope.len();
+                self.bind(self.arena.get_string(name.txt), members, false);
+                self.add_expr_idx(*body);
+                self.leave(start);
             }
             ExpressionDesc::Pexp_letexception(inner) => {
                 let (ref ext_ctor, ref body) = **inner;
@@ -769,15 +783,10 @@ impl<'a> DependencyCollector<'a> {
             }
             ExpressionDesc::Pexp_open(inner) => {
                 let (ref _override, ref lid, ref body) = **inner;
-                // Local open uses full module path
-                self.add_lident_idx_full(lid.txt);
-                let newly_opened_members = self.bind_opened_members(lid.txt);
-                // body is ExprIdx
-                let body = *body;
-                self.add_expr_idx(body);
-                for name in &newly_opened_members {
-                    self.bound_modules.shift_remove(name);
-                }
+                let start = self.scope.len();
+                self.open_module(lid.txt);
+                self.add_expr_idx(*body);
+                self.leave(start);
             }
             // depend.ml `Pexp_raw _ | Pexp_todo _ -> ()`.
             ExpressionDesc::Pexp_raw(_) | ExpressionDesc::Pexp_todo(_) => {}
@@ -794,7 +803,7 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_jsx_element(&mut self, jsx: &crate::parser::ast::JsxElement) {
+    fn add_jsx_element(&mut self, jsx: &'a crate::parser::ast::JsxElement) {
         use crate::parser::ast::{JsxElement, JsxTagName};
 
         match jsx {
@@ -841,7 +850,7 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_jsx_prop(&mut self, prop: &crate::parser::ast::JsxProp) {
+    fn add_jsx_prop(&mut self, prop: &'a crate::parser::ast::JsxProp) {
         use crate::parser::ast::JsxProp;
         match prop {
             JsxProp::Punning { .. } => {}
@@ -858,21 +867,15 @@ impl<'a> DependencyCollector<'a> {
 
     // ========== Patterns ==========
 
-    /// Add dependencies from a pattern, and collect any module names bound by Ppat_unpack.
-    /// Returns the set of module names bound by unpack patterns.
-    fn add_pattern_collecting_unpack(&mut self, pat: &Pattern) -> HashSet<String> {
-        let mut unpack_names = HashSet::new();
-        self.add_pattern_inner(pat, &mut unpack_names);
-        unpack_names
-    }
-
-    fn add_pattern_inner(&mut self, pat: &Pattern, unpack_names: &mut HashSet<String>) {
+    /// Add dependencies from a pattern, and to `unpacked` the modules that it
+    /// unpacks.
+    fn add_pattern(&mut self, pat: &'a Pattern, unpacked: &mut Vec<&'a str>) {
         match &pat.ppat_desc {
             PatternDesc::Ppat_any | PatternDesc::Ppat_var(_) | PatternDesc::Ppat_constant(_) => {}
             PatternDesc::Ppat_alias(pat_idx, _name) => {
                 // pat is PatIdx
                 let pat_idx = *pat_idx;
-                self.add_pat_idx_inner(pat_idx, unpack_names);
+                self.add_pat_idx(pat_idx, unpacked);
             }
             PatternDesc::Ppat_interval(inner) => {
                 let (_, _) = &**inner;
@@ -880,23 +883,23 @@ impl<'a> DependencyCollector<'a> {
             PatternDesc::Ppat_tuple(pats) | PatternDesc::Ppat_array(pats) => {
                 for pat in self.arena.pat_list(*pats) {
                     // pat is PatIdx
-                    self.add_pat_idx_inner(*pat, unpack_names);
+                    self.add_pat_idx(*pat, unpacked);
                 }
             }
             PatternDesc::Ppat_dict(entries) => {
                 for entry in &**entries {
-                    self.add_pat_idx_inner(entry.pdp_pattern, unpack_names);
+                    self.add_pat_idx(entry.pdp_pattern, unpacked);
                 }
             }
             PatternDesc::Ppat_construct(lid, args) => {
                 self.add_lident_idx(lid.txt);
                 for arg in self.arena.pat_list(args.txt) {
-                    self.add_pat_idx_inner(*arg, unpack_names);
+                    self.add_pat_idx(*arg, unpacked);
                 }
             }
             PatternDesc::Ppat_variant(inner) => {
                 for arg in self.arena.pat_list(inner.1.txt) {
-                    self.add_pat_idx_inner(*arg, unpack_names);
+                    self.add_pat_idx(*arg, unpacked);
                 }
             }
             PatternDesc::Ppat_record(inner) => {
@@ -904,7 +907,7 @@ impl<'a> DependencyCollector<'a> {
                 for field in self.arena.pat_field_list(*fields) {
                     self.add_lident_idx(field.lid.txt);
                     // field.pat is PatIdx
-                    self.add_pat_idx_inner(field.pat, unpack_names);
+                    self.add_pat_idx(field.pat, unpacked);
                 }
                 // OCaml Depend visits the rest pattern's type annotation
                 // (compiler/ml/depend.ml:187): `...M.t as rest` records a
@@ -919,29 +922,26 @@ impl<'a> DependencyCollector<'a> {
                 // p1 and p2 are PatIdx
                 let p1 = *p1;
                 let p2 = *p2;
-                self.add_pat_idx_inner(p1, unpack_names);
-                self.add_pat_idx_inner(p2, unpack_names);
+                self.add_pat_idx(p1, unpacked);
+                self.add_pat_idx(p2, unpacked);
             }
             PatternDesc::Ppat_constraint(inner) => {
                 let (ref pat_idx, ref ty) = **inner;
                 // pat is PatIdx, ty is CoreTypeIdx
                 let pat_idx = *pat_idx;
-                self.add_pat_idx_inner(pat_idx, unpack_names);
+                self.add_pat_idx(pat_idx, unpacked);
                 self.add_core_type_idx(*ty);
             }
             PatternDesc::Ppat_type(lid) | PatternDesc::Ppat_variant_spread(lid) => {
                 self.add_lident_idx(lid.txt);
             }
             PatternDesc::Ppat_unpack(name) => {
-                // OCaml: pattern_bv := StringMap.add id.txt bound !pattern_bv
-                // Collect the unpack'd module name so it can be added to bound_modules
-                let module_name = self.arena.get_string(name.txt).to_string();
-                unpack_names.insert(module_name);
+                unpacked.push(self.arena.get_string(name.txt));
             }
             PatternDesc::Ppat_exception(pat_idx) => {
                 // pat is PatIdx
                 let pat_idx = *pat_idx;
-                self.add_pat_idx_inner(pat_idx, unpack_names);
+                self.add_pat_idx(pat_idx, unpacked);
             }
             PatternDesc::Ppat_extension(ext) => {
                 self.handle_extension(ext);
@@ -951,7 +951,7 @@ impl<'a> DependencyCollector<'a> {
 
     // ========== Core Types ==========
 
-    fn add_core_type(&mut self, ty: &CoreType) {
+    fn add_core_type(&mut self, ty: &'a CoreType) {
         match &ty.ptyp_desc {
             CoreTypeDesc::Ptyp_any | CoreTypeDesc::Ptyp_var(_) => {}
             CoreTypeDesc::Ptyp_arrow(inner) => {
@@ -1025,9 +1025,8 @@ impl<'a> DependencyCollector<'a> {
             CoreTypeDesc::Ptyp_package(pkg_inner) => {
                 let (ref lid, ref constraints) = **pkg_inner;
                 self.add_lident_idx(lid.txt);
-                for (lid, ty) in constraints {
-                    self.add_lident_idx(lid.txt);
-                    // ty is CoreTypeIdx
+                // The names are those of the module type (depend.ml:133-135).
+                for (_, ty) in constraints {
                     self.add_core_type_idx(*ty);
                 }
             }
@@ -1039,117 +1038,94 @@ impl<'a> DependencyCollector<'a> {
 
     // ========== Modules ==========
 
-    fn add_module_expr(&mut self, me: &ModuleExpr) {
+    /// Visit a module and give the modules in it. OCaml knows them only of a
+    /// path and of a structure (depend.ml:440-457); here those of a constraint
+    /// are known too.
+    fn add_module_expr(&mut self, me: &'a ModuleExpr) -> Members {
         match &me.pmod_desc {
-            ModuleExprDesc::Pmod_ident(lid) => {
-                // Module ident uses full path (OCaml: addmodule)
-                self.add_lident_idx_full(lid.txt);
-            }
+            ModuleExprDesc::Pmod_ident(lid) => self.add_module_path(lid.txt),
             ModuleExprDesc::Pmod_structure(str) => {
+                let start = self.scope.len();
                 self.add_structure(str);
+                self.close(start)
             }
             ModuleExprDesc::Pmod_functor(inner) => {
-                let (ref name, ref mt, ref body) = **inner;
-                if let Some(mt) = mt {
-                    // mt is ModTypeIdx
-                    let mt = *mt;
-                    self.add_mod_type_idx(mt);
+                let (ref name, parameter, body) = **inner;
+                if let Some(parameter) = parameter {
+                    self.add_mod_type_idx(parameter);
                 }
-                // Bind the functor parameter name so it's not added as a dependency in the body.
-                // Only track as newly added if not already bound, to avoid
-                // removing outer bindings when the scope exits.
-                let param_name = self.arena.get_string(name.txt).to_string();
-                let newly_added = self.bound_modules.insert(param_name.clone());
-                // body is ModExprIdx
-                let body = *body;
+                let start = self.scope.len();
+                self.bind(self.arena.get_string(name.txt), Members::default(), false);
                 self.add_mod_expr_idx(body);
-                if newly_added {
-                    self.bound_modules.shift_remove(&param_name);
-                }
+                self.leave(start);
+                Members::default()
             }
-            ModuleExprDesc::Pmod_apply(me1, me2) => {
-                // me1 and me2 are ModExprIdx
-                let me1 = *me1;
-                let me2 = *me2;
-                self.add_mod_expr_idx(me1);
-                self.add_mod_expr_idx(me2);
+            ModuleExprDesc::Pmod_apply(functor, argument) => {
+                self.add_mod_expr_idx(*functor);
+                self.add_mod_expr_idx(*argument);
+                Members::default()
             }
             ModuleExprDesc::Pmod_constraint(me, mt) => {
-                // me is ModExprIdx, mt is ModTypeIdx
-                let me = *me;
-                let mt = *mt;
-                self.add_mod_expr_idx(me);
-                self.add_mod_type_idx(mt);
+                self.add_mod_expr_idx(*me);
+                self.add_mod_type_idx(*mt)
             }
             ModuleExprDesc::Pmod_unpack(expr) => {
-                // expr is ExprIdx
-                let expr = *expr;
-                self.add_expr_idx(expr);
+                self.add_expr_idx(*expr);
+                Members::default()
             }
             ModuleExprDesc::Pmod_extension(ext) => {
                 self.handle_extension(ext);
+                Members::default()
             }
-            ModuleExprDesc::Pmod_await(me) => {
-                let me = *me;
-                self.add_mod_expr_idx(me);
-            }
+            ModuleExprDesc::Pmod_await(me) => self.add_mod_expr_idx(*me),
         }
     }
 
-    fn add_module_type(&mut self, mt: &ModuleType) {
+    /// Visit a module type and give the modules in a module of it
+    /// (`add_modtype_binding`, depend.ml:387-396).
+    fn add_module_type(&mut self, mt: &'a ModuleType) -> Members {
         match &mt.pmty_desc {
             ModuleTypeDesc::Pmty_ident(lid) => {
                 // Pmty_ident uses add = add_parent (OCaml: add bv l)
                 // For simple Lidents like `Tree` or `Intf`, this adds nothing (correct)
                 self.add_lident_idx(lid.txt);
+                Members::default()
             }
-            ModuleTypeDesc::Pmty_alias(lid) => {
-                // Pmty_alias uses addmodule (full path)
-                self.add_lident_idx_full(lid.txt);
-            }
+            ModuleTypeDesc::Pmty_alias(lid) => self.add_module_path(lid.txt),
             ModuleTypeDesc::Pmty_signature(sig) => {
+                let start = self.scope.len();
                 self.add_signature(sig);
+                self.close(start)
             }
             ModuleTypeDesc::Pmty_functor(inner) => {
-                let (ref name, ref mt1, ref mt2) = **inner;
-                if let Some(mt1) = mt1 {
-                    // mt1 is ModTypeIdx
-                    let mt1 = *mt1;
-                    self.add_mod_type_idx(mt1);
+                let (ref name, parameter, result) = **inner;
+                if let Some(parameter) = parameter {
+                    self.add_mod_type_idx(parameter);
                 }
-                // Bind the functor parameter name so it's not added as a dependency in the body.
-                // Only track as newly added if not already bound, to avoid
-                // removing outer bindings when the scope exits.
-                let param_name = self.arena.get_string(name.txt).to_string();
-                let newly_added = self.bound_modules.insert(param_name.clone());
-                // mt2 is ModTypeIdx
-                let mt2 = *mt2;
-                self.add_mod_type_idx(mt2);
-                if newly_added {
-                    self.bound_modules.shift_remove(&param_name);
-                }
+                let start = self.scope.len();
+                self.bind(self.arena.get_string(name.txt), Members::default(), false);
+                self.add_mod_type_idx(result);
+                self.leave(start);
+                Members::default()
             }
             ModuleTypeDesc::Pmty_with(inner) => {
-                let (ref mt, ref constraints) = **inner;
-                // mt is ModTypeIdx
-                let mt = *mt;
+                let (mt, ref constraints) = **inner;
                 self.add_mod_type_idx(mt);
                 for constraint in constraints {
                     self.add_with_constraint(constraint);
                 }
+                // `with module M := N` takes a module out.
+                Members::default()
             }
-            ModuleTypeDesc::Pmty_typeof(me) => {
-                // me is ModExprIdx
-                let me = *me;
-                self.add_mod_expr_idx(me);
-            }
+            ModuleTypeDesc::Pmty_typeof(me) => self.add_mod_expr_idx(*me),
             ModuleTypeDesc::Pmty_extension(ext) => {
                 self.handle_extension(ext);
+                Members::default()
             }
         }
     }
 
-    fn add_with_constraint(&mut self, constraint: &WithConstraint) {
+    fn add_with_constraint(&mut self, constraint: &'a WithConstraint) {
         match constraint {
             WithConstraint::Pwith_type(_lid, td) | WithConstraint::Pwith_typesubst(_lid, td) => {
                 // OCaml: Pwith_type (_, td) -> add_type_declaration bv td
@@ -1171,12 +1147,12 @@ impl<'a> DependencyCollector<'a> {
 
     // ========== Declarations ==========
 
-    fn add_value_description(&mut self, vd: &ValueDescription) {
+    fn add_value_description(&mut self, vd: &'a ValueDescription) {
         // pval_type is CoreTypeIdx
         self.add_core_type_idx(vd.pval_type);
     }
 
-    fn add_type_declaration(&mut self, td: &TypeDeclaration) {
+    fn add_type_declaration(&mut self, td: &'a TypeDeclaration) {
         for (ty, _variance) in &td.ptype_params {
             // ty is CoreTypeIdx
             self.add_core_type_idx(*ty);
@@ -1209,7 +1185,7 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_constructor_arguments(&mut self, args: &ConstructorArguments) {
+    fn add_constructor_arguments(&mut self, args: &'a ConstructorArguments) {
         match args {
             ConstructorArguments::Pcstr_tuple(tys) => {
                 for ty in tys {
@@ -1225,12 +1201,12 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_label_declaration(&mut self, ld: &LabelDeclaration) {
+    fn add_label_declaration(&mut self, ld: &'a LabelDeclaration) {
         // pld_type is CoreTypeIdx
         self.add_core_type_idx(ld.pld_type);
     }
 
-    fn add_type_extension(&mut self, te: &TypeExtension) {
+    fn add_type_extension(&mut self, te: &'a TypeExtension) {
         self.add_lident_idx(te.ptyext_path.txt);
         for (ty, _variance) in &te.ptyext_params {
             // ty is CoreTypeIdx
@@ -1241,7 +1217,7 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_extension_constructor(&mut self, ec: &ExtensionConstructor) {
+    fn add_extension_constructor(&mut self, ec: &'a ExtensionConstructor) {
         match &ec.pext_kind {
             ExtensionConstructorKind::Pext_decl(args, res) => {
                 self.add_constructor_arguments(args);
@@ -1256,60 +1232,21 @@ impl<'a> DependencyCollector<'a> {
         }
     }
 
-    fn add_module_binding(&mut self, mb: &ModuleBinding) {
-        // pmb_expr is ModExprIdx
-        self.add_mod_expr_idx(mb.pmb_expr);
-    }
-
-    fn add_module_declaration(&mut self, md: &ModuleDeclaration) {
-        // pmd_type is ModTypeIdx
-        self.add_mod_type_idx(md.pmd_type);
-    }
-
-    fn add_module_type_declaration(&mut self, mtd: &ModuleTypeDeclaration) {
+    fn add_module_type_declaration(&mut self, mtd: &'a ModuleTypeDeclaration) {
         if let Some(mt) = &mtd.pmtd_type {
             // mt is ModTypeIdx
             self.add_mod_type_idx(*mt);
         }
     }
 
-    fn add_open_description(&mut self, od: &OpenDescription) {
-        // Open uses full module path (like `open Array`)
-        self.add_lident_idx_full(od.popen_lid.txt);
-        let _ = self.bind_opened_members(od.popen_lid.txt);
-    }
-
-    fn add_include_declaration(&mut self, id: &IncludeDeclaration) {
-        // pincl_mod is ModExprIdx
-        self.add_mod_expr_idx(id.pincl_mod);
-    }
-
-    fn add_include_description(&mut self, id: &IncludeDescription) {
-        // pincl_mod is ModTypeIdx
-        self.add_mod_type_idx(id.pincl_mod);
-    }
-
-    fn add_case(&mut self, case: &Case) {
-        // OCaml: let bv = add_pattern bv pc_lhs in
-        // Collect unpack names from pattern for guard and rhs,
-        // then remove them after processing (OCaml scopes bv functionally)
-        // pc_lhs is PatIdx
-        let unpack_names = self.add_pat_idx_collecting_unpack(case.pc_lhs);
-        // Only track names that are NEWLY added (not already bound) to avoid
-        // removing outer bindings when the scope exits.
-        let newly_added: Vec<String> = unpack_names
-            .into_iter()
-            .filter(|name| self.bound_modules.insert(name.clone()))
-            .collect();
-        if let Some(guard) = &case.pc_guard {
-            // guard is ExprIdx
-            self.add_expr_idx(*guard);
+    fn add_case(&mut self, case: &'a Case) {
+        let start = self.scope.len();
+        self.bind_pattern(case.pc_lhs);
+        if let Some(guard) = case.pc_guard {
+            self.add_expr_idx(guard);
         }
-        // pc_rhs is ExprIdx
         self.add_expr_idx(case.pc_rhs);
-        for name in &newly_added {
-            self.bound_modules.shift_remove(name);
-        }
+        self.leave(start);
     }
 }
 
@@ -1527,6 +1464,240 @@ let y = Type.typeof
 
         let deps = extract_structure_deps(&arena, &structure);
         assert!(deps.is_empty());
+    }
+
+    fn deps_of(source: &str) -> String {
+        let mut parser = crate::parser::state::Parser::new("scope.res", source);
+        let structure = crate::parser::module::parse_structure(&mut parser);
+        let arena = parser.into_arena();
+        extract_structure_deps(&arena, &structure)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The whole list of each program. A unit that is missing in it is compiled
+    /// too late, and one too many can close a cycle. OCaml has the same list but
+    /// where its own is given: it does not know the modules of a constraint and
+    /// of a recursive module, passes over a local exception, and lets a pattern
+    /// of a group hide a unit from the next one.
+    #[test]
+    #[rustfmt::skip]
+    fn a_local_module_is_no_dependency_where_it_is_in_scope() {
+        for (source, expected) in [
+            (r#"let f = () => {
+  module A = {include A}
+  A.f()
+}"#, "A"),
+            (r#"module A = {include A}
+let x = A.f"#, "A"),
+            (r#"let f = () => {
+  module A = {}
+  A.f()
+}"#, ""),
+            (r#"let f = () => {
+  module A = {
+    module B = {}
+  }
+  B.x
+}
+let g = B.x
+let h = A.x"#, "A B"),
+            (r#"module A = {
+  let f = () => {
+    module B = {}
+    B.x
+  }
+}
+open A
+let x = B.x"#, "B"),
+            (r#"module A = {
+  module B = {}
+}
+let f = () => {
+  module A = {}
+  open A
+  B.x
+}
+let g = () => {
+  open A
+  B.x
+}"#, "B"),
+            (r#"module A = {
+  module B = {}
+}
+module A = {}
+open A
+let x = B.x"#, "B"),
+            (r#"module A = {
+  module B = {}
+}
+let f = () => {
+  module A = {}
+  A.x
+}
+open A
+let x = B.x"#, ""),
+            (r#"module rec A: {let x: int} = {let x = B.x}
+and B: {let x: int} = {let x = A.x}"#, ""),
+            // OCaml has `C`.
+            (r#"module rec A: {module C: {let x: int}} = {module C = {let x = 1}}
+open A
+let x = C.x"#, ""),
+            // The substitution takes `A` out of the module.
+            (r#"module M: {module A: {}
+module B: {}} with module A := C = {}
+open M
+let x = A.x
+let y = B.x"#, "A B C"),
+            // OCaml has no list.
+            (r#"let f = (a, b) => {
+  let module(P: S) = a
+  and z: P.t = b
+  (P.y, z)
+}"#, "P"),
+            (r#"module type S = {
+  module A: {type t}
+  let x: A.t
+}
+let y: A.t = 1"#, "A"),
+            (r#"module type S = {
+  module A: module type of A
+}"#, "A"),
+            (r#"module type S = {
+  open U
+  include V.S
+  let x: W.t
+}"#, "U V W"),
+            (r#"module type S = {
+  include {module A: {type t}}
+  let x: A.t
+}"#, ""),
+            (r#"module F = (A: A.S) => {let x = A.x}
+let y = B.x"#, "A B"),
+            (r#"module F = (A: {}) => {let x = A.x}
+let y = A.x"#, "A"),
+            (r#"module type F = (A: {type t}) => {let x: A.t}
+let y: A.t = 1"#, "A"),
+            (r#"module F = (P: {}) => {
+  module B = {}
+}
+open F
+let x = B.x"#, "B"),
+            (r#"module A = {
+  module B = {}
+}
+include A
+let x = B.x"#, ""),
+            (r#"module A = {
+  module B = {
+    module C = {}
+  }
+}
+include A.B
+let x = C.x"#, ""),
+            (r#"module A = {
+  include {module B = {}}
+}
+open A
+let x = B.x"#, ""),
+            (r#"module A = {
+  open U
+  module B = {}
+}
+module C = A
+open C
+let x = B.x"#, "U"),
+            (r#"module A = {
+  module B = {}
+}
+include F(A)
+let x = B.x"#, "B F"),
+            (r#"module A = {
+  module B = {}
+}
+let f = () => {
+  open A
+  B.x
+}
+let g = B.x"#, "B"),
+            (r#"module A = {
+  module B = {}
+}
+module C = {
+  open A
+}
+open C
+let x = B.x"#, "B"),
+            (r#"module A = {
+  module B = {
+    module C = {}
+  }
+}
+open A.B
+let x = C.x"#, ""),
+            (r#"module A = {}
+open A.B
+let x = C.x"#, "C"),
+            (r#"open U.V
+let x = C.x"#, "C U U.V"),
+            (r#"module A: {let x: int} = {
+  module B = {}
+  let x = 1
+}
+open A
+let x = B.x"#, "B"),
+            // OCaml has `B`.
+            (r#"module A: {module B: {let x: int}} = {module B = {let x = 1}}
+open A
+let x = B.x"#, ""),
+            (r#"module type S = {}
+module A: S = {
+  module B = {}
+}
+open A
+let x = B.x"#, "B"),
+            (r#"let f = (x, y) => {
+  let module(A: S) = x
+  A.x
+}
+let g = A.x"#, "A"),
+            (r#"let module(A: S) = A.x
+let y = A.y"#, "A"),
+            (r#"let f = (module(A: S), ~y=A.x) => A.y
+let g = B.x"#, "B"),
+            (r#"let f = (~y=A.x, module(A: S)) => A.y"#, "A"),
+            (r#"let f = x =>
+  switch x {
+  | module(A: S) if A.b => A.x
+  | _ => A.y
+  }"#, "A"),
+            (r#"module A = {
+  let module(B: S) = 1
+}
+open A
+let x = B.x"#, "B"),
+            // OCaml has `A`.
+            (r#"let f = () => {
+  exception A(B.t)
+  A.x
+}"#, "A B"),
+            (r#"type t = module(U.S with type t = V.t)"#, "U V"),
+        ] {
+            assert_eq!(deps_of(source), expected, "{source}");
+        }
+    }
+
+    /// An include of a module with twice the modules of another, again and
+    /// again, keeps one of each name.
+    #[test]
+    fn repeated_includes_do_not_repeat_the_modules() {
+        let mut source = String::from("module A0 = {module X = {}}\n");
+        for at in 1..40 {
+            source += &format!("module A{at} = {{include A{0}\ninclude A{0}}}\n", at - 1);
+        }
+        source += "open A39\nlet x = X.y";
+        assert_eq!(deps_of(&source), "");
     }
 
     #[test]

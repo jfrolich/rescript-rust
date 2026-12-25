@@ -595,8 +595,12 @@ fn records_args_for_le_pats<'p>(
 /// Cost: one step per pair of nodes. Where the shapes differ, what [`missed`]
 /// costs, and a search
 /// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable))
-/// only where it says [`Missed::Ask`].
+/// only where it says [`Missed::Ask`]. O(1) for one pattern twice: the contexts
+/// of one match share theirs, and a pattern covers itself.
 fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
+    if std::ptr::eq(p, q) {
+        return true;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
         (PatternDesc::Tpat_alias(p, _, _), _) => le_pat(pa, pa.pat(*p), q),
@@ -692,6 +696,9 @@ enum Missed {
 /// is a single value.
 fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
     count_step();
+    if std::ptr::eq(p, q) {
+        return Missed::No;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
         (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),
@@ -2823,11 +2830,10 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
                 write_ident_key(out, &id);
                 Some(())
             }
-            View::Apply { func, args, info } => {
+            View::Apply { func, args, .. } => {
                 out.byte(key_tag::APPLY);
                 self.write_raw(a, func, out)?;
                 self.write_raw_list(a, args, out)?;
-                info.status.encode(out);
                 Some(())
             }
             View::Let(kind, x, ex, body) => {
@@ -5660,9 +5666,10 @@ fn fld_record(lbl: &LabelDescription) -> FieldDbgInfo {
 }
 
 /// Create field debug info for an inlined record label (equivalent to OCaml's Lambda.fld_record_inline).
-fn fld_record_inline(lbl: &LabelDescription) -> FieldDbgInfo {
+fn fld_record_inline(lbl: &LabelDescription, constructor: &str) -> FieldDbgInfo {
     FieldDbgInfo::RecordInline {
         name: label_runtime_name_matching(lbl),
+        constructor: crate::lambda::lam_compat::ArmConstructor::new(constructor),
     }
 }
 
@@ -6312,8 +6319,8 @@ fn make_record_matching<'p, B: RawLambdaBuilder>(
                     RecordRepresentation::RecordRegular | RecordRepresentation::RecordArray => {
                         b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record(lbl)), &[*arg], loc)
                     }
-                    RecordRepresentation::RecordInlined { .. } => {
-                        b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record_inline(lbl)), &[*arg], loc)
+                    RecordRepresentation::RecordInlined { name, .. } => {
+                        b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record_inline(lbl, name)), &[*arg], loc)
                     }
                     RecordRepresentation::RecordUnboxed(_) => *arg,
                     RecordRepresentation::RecordExtension => b.prim(
@@ -7630,118 +7637,33 @@ fn transl_normal_path<B: RawLambdaBuilder>(b: &B, path: &crate::types::path::Pat
     }
 }
 
-/// Translate an extension path to a RawLambda.
-/// Equivalent to OCaml's `transl_extension_path`.
+/// `Transl_path.transl_extension_path env path` (compiler/ml/transl_path.ml:46):
+/// the path with the aliases of its prefix followed in `env`, the environment
+/// of the pattern. The environment follows those of local modules and keeps the
+/// positions of their fields; what it leaves starts at a unit, whose aliases
+/// are in its components. Cost: one module lookup a step of the path, and one
+/// probe of the compilation's table of normalized paths.
 fn transl_extension_path<B: RawLambdaBuilder>(
     b: &B,
     ctx_ref: &TypeContext,
     env: EnvRef,
     path: &crate::types::path::Path,
 ) -> RawLambda {
-    // OCaml: transl_extension_path = transl_value_path = fun env path ->
-    //   transl_normal_path (Env.normalize_path_prefix env path)
-    if let Some(typed_env) = ctx_ref.get_typed_env(env) {
-        let normalized = typed_env.normalize_path_prefix(ctx_ref, path);
-        // If normalization didn't resolve (still Pdot chain), try via type context's
-        // resolved module sig cache for persistent module aliases
-        let normalized = normalize_path_via_ctx(ctx_ref, &normalized);
-        transl_normal_path(b, &normalized)
-    } else {
-        let normalized = normalize_path_via_ctx(ctx_ref, path);
-        transl_normal_path(b, &normalized)
-    }
-}
-
-/// Normalize a value path's prefix through the type context's module sig cache.
-/// This handles persistent module aliases that Env::normalize_path can't resolve.
-fn normalize_path_via_ctx(
-    ctx_ref: &TypeContext,
-    path: &crate::types::path::Path,
-) -> crate::types::path::Path {
     use crate::types::path::Path;
 
-    match path.view() {
-        PathView::Pdot(prefix, name, pos) => {
-            // First normalize the prefix recursively
-            let norm_prefix = normalize_module_path_via_ctx(ctx_ref, prefix);
-            if norm_prefix == *prefix {
-                *path
-            } else {
-                Path::pdot_pos(norm_prefix, *name, *pos)
-            }
-        }
-        _ => *path,
-    }
-}
-
-/// Normalize a module path through the type context's module sig cache.
-fn normalize_module_path_via_ctx(
-    ctx_ref: &TypeContext,
-    path: &crate::types::path::Path,
-) -> crate::types::path::Path {
-    use crate::types::decl::{ModuleType, SignatureItem};
-    use crate::types::path::Path;
-
-    // First normalize prefix recursively for Pdot
-    let path = match path.view() {
-        PathView::Pdot(prefix, name, pos) => {
-            let norm_prefix = normalize_module_path_via_ctx(ctx_ref, prefix);
-            if norm_prefix == *prefix {
-                *path
-            } else {
-                Path::pdot_pos(norm_prefix, *name, *pos)
-            }
-        }
-        _ => *path,
+    let env = ctx_ref
+        .get_typed_env(env)
+        .expect("the environment of a pattern is stored");
+    let normalized = env.normalize_path_prefix(ctx_ref, path);
+    let normalized = match normalized.view() {
+        PathView::Pdot(prefix, name, pos) => Path::pdot_pos(
+            crate::types::ctype::normalize_path_full(ctx_ref, &env, prefix),
+            *name,
+            *pos,
+        ),
+        _ => normalized,
     };
-
-    // Check if this path resolves to a module alias via sig caches
-    match path.view() {
-        PathView::Pdot(prefix, name, _) => {
-            // Strategy 1: check the qualified module components cache.
-            // This covers persistent module aliases like Js.Exn → Stdlib_Exn
-            // that were resolved during type checking via with_resolved_module_components_for_path.
-            let key = crate::types::context::QualifiedModuleComponentsCacheKey::new(*prefix, None);
-            if let Some(alias_target) = ctx_ref.find_module_alias_in_components(&key, name) {
-                if !alias_target.same(&path) {
-                    return normalize_module_path_via_ctx(ctx_ref, &alias_target);
-                }
-            }
-
-            // Strategy 2: try to find the parent module's signature from sig caches.
-            let prefix_name = prefix.name();
-            if let Some((_, sig)) = ctx_ref.find_resolved_module_sig(&prefix_name, None) {
-                for item in sig.iter() {
-                    if let SignatureItem::SigModule(id, md, _) = item {
-                        if id.name() == name {
-                            if let ModuleType::MtyAlias(_, alias_path) = &md.md_type {
-                                return normalize_module_path_via_ctx(ctx_ref, alias_path);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let alias_path = {
-                    ctx_ref.renamed_module_sig(&prefix_name).and_then(|sig| {
-                        sig.iter().find_map(|item| match item {
-                            SignatureItem::SigModule(id, md, _) if id.name() == name => {
-                                match &md.md_type {
-                                    ModuleType::MtyAlias(_, alias_path) => Some(alias_path.clone()),
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        })
-                    })
-                };
-                if let Some(alias_path) = alias_path {
-                    return normalize_module_path_via_ctx(ctx_ref, &alias_path);
-                }
-            }
-            path
-        }
-        _ => path,
-    }
+    transl_normal_path(b, &normalized)
 }
 
 /// Combine constructor matching results.
@@ -9345,30 +9267,6 @@ fn check_partial_single(
     }
 }
 
-/// Downgrade Total to Partial when needed (list of patterns version).
-/// Equivalent to OCaml's `check_partial_list`.
-fn check_partial_list<'p>(
-    pa: &PatArena<'p>,
-    pat_act_list: &[Clause<'p>],
-    partial: Partial,
-) -> Partial {
-    match partial {
-        Partial::Partial => Partial::Partial,
-        Partial::Total => {
-            if pat_act_list.is_empty()
-                || (pat_act_list.iter().any(|(_, lam)| lam.is_guarded())
-                    && pat_act_list
-                        .iter()
-                        .any(|(pats, _)| pats.iter().any(|p| is_mutable(pa, p))))
-            {
-                Partial::Partial
-            } else {
-                Partial::Total
-            }
-        }
-    }
-}
-
 /// Create a starting context of n wildcards.
 /// Equivalent to OCaml's `start_ctx`.
 fn start_ctx<'p>(n: usize) -> Vec<Ctx<'p>> {
@@ -9668,76 +9566,6 @@ pub fn for_let<B: RawLambdaBuilder>(
             };
             simple_for_let(env, loc, param, pat, body)
         }
-    }
-}
-
-/// Compile a tupled function match.
-/// Equivalent to OCaml's `for_tupled_function`.
-pub fn for_tupled_function<'p, B: RawLambdaBuilder>(
-    env: MatchEnv<'p, '_, B>,
-    loc: Location,
-    paraml: &[Ident],
-    pats_act_list: Vec<(Vec<&'p Pattern>, CaseAction)>,
-    partial: Partial,
-) -> RawLambda {
-    let MatchEnv {
-        pa,
-        arena,
-        next_raise_count,
-    } = env;
-    let ctx_ref = pa.ctx;
-    for_tupled_function_unresolved(
-        MatchCx {
-            ctx_ref,
-            pa,
-            arena,
-            cp: &CtxPool::default(),
-        },
-        loc,
-        paraml,
-        pats_act_list,
-        partial,
-        next_raise_count,
-    )
-}
-
-fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
-    cx: MatchCx<'p, '_, B>,
-    loc: Location,
-    paraml: &[Ident],
-    pats_act_list: Vec<(Vec<&'p Pattern>, CaseAction)>,
-    partial: Partial,
-    next_raise_count: &mut i32,
-) -> RawLambda {
-    let MatchCx { pa, arena, cp, .. } = cx;
-    let b = arena.b;
-    let pats_act_list: Vec<Clause<'p>> = pats_act_list
-        .into_iter()
-        .map(|(pats, act)| (pats, MatchAction::from_case(act)))
-        .collect();
-    let partial = check_partial_list(pa, &pats_act_list, partial);
-    let raise_num = bump_raise_count(next_raise_count);
-    let omegas_row: Vec<Vec<&'p Pattern>> = vec![omegas(paraml.len())];
-    let pm = PatternMatching {
-        cases: pats_act_list,
-        args: MatchArgs::new(paraml.iter().map(|id| (b.var(*id), LetKind::Strict))),
-        default: vec![(omegas_row, raise_num)],
-    };
-    match compile_match_owned(
-        cx,
-        &partial,
-        cp.built(start_ctx(paraml.len())),
-        pm,
-        next_raise_count,
-    ) {
-        Ok((lambda, total)) => {
-            let loc_clone = loc;
-            check_total(b, &total, lambda, raise_num, || {
-                partial_function(arena, loc_clone)
-            })
-        }
-        Err(Stop::Unused) => partial_function(arena, loc),
-        Err(Stop::NoExit) => panic!("for_tupled_function: its default is an exit"),
     }
 }
 

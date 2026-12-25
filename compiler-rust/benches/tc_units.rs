@@ -6,13 +6,15 @@
 //! depends on `ROUNDS`, so the difference of two runs is the check calls alone:
 //! no parsing, no start of the process, no first use of a table. A number is a
 //! generated unit of that many lines, `over:LINES` one whose calls are of a unit
-//! `Dep`, compiled before the first round. No unit opens anything. One that is
+//! `Dep`, compiled before the first round, and `calls:KIND:LINES` one call of a
+//! kind of [`CALLS`] a line: less the line of `calls:name:LINES`, which calls
+//! nothing, that is the call with its constants. No unit opens anything. One that is
 //! not accepted ends the run: a verdict has no cost to compare.
 //!
 //! What one side does and the other does not:
 //! - today's checker builds the typed tree and counts the uses of values for its
-//!   warnings; the new one keeps a type a node, and marks uses, but does not
-//!   report the unused yet;
+//!   warnings; the new one keeps a type a node. Both collect the unused at the
+//!   end, and neither prints them;
 //! - today's checker makes a type context, a first environment and a persistent
 //!   environment for each unit, and finds `Dep` in it anew; the new one keeps its
 //!   worker, which reads `Dep` in the first round, so in no measured one;
@@ -28,6 +30,7 @@ use rescript_compiler::tc::bridge::from_old::published_segment;
 use rescript_compiler::tc::scope::UnitSource;
 use rescript_compiler::tc::segment::Segment;
 use rescript_compiler::tc::unit::{Items, Opens, Unit, Worker};
+use rescript_compiler::tc::warnings::UNSET;
 use rescript_compiler::types::context::TypeContext;
 use rescript_compiler::types::env::initial_env;
 use rescript_compiler::types::typecore::{TypeCheckContext, prepare_typecheck_arena};
@@ -40,13 +43,52 @@ use std::sync::Arc;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The unit `Dep`, for both checkers.
+/// The units `Dep` and `Pervasives`, for both checkers.
 struct Dep {
     registry: ModuleRegistry,
-    segment: Arc<Segment>,
+    segments: [(&'static str, Arc<Segment>); 2],
 }
 
 const DEP: &str = "let pick = (c, a, b) => c ? a : b\nlet apply = (f, x) => f(x)\n";
+
+/// The unit whose operators have a rule of their own.
+const PERVASIVES: &str = "external \\\"+\": ('a, 'a) => 'a = \"%add\"\n";
+
+/// The kinds of a line of `calls:KIND:LINES`, with the functions they call.
+const CALLS: [(&str, &str); 10] = [
+    ("name", "two"),
+    ("plain", "plain(1, 2)"),
+    ("generic", "generic(1, 2)"),
+    ("labels", "labels(~a=1, ~b=2)"),
+    ("labels-exchanged", "labels(~b=2, ~a=1)"),
+    ("optional-given", "optional(~a=1, 2)"),
+    ("optional-left-out", "optional(2)"),
+    ("partial", "plain(1, ...)"),
+    ("operator", "Pervasives.\\\"+\"(1, 2)"),
+    (
+        "operators-nested",
+        "Pervasives.\\\"+\"(Pervasives.\\\"+\"(1, 2), 3)",
+    ),
+];
+const CALLED: &str = "let two = 2
+let plain = (_: int, _: int) => 1
+let generic = (a, _) => a
+let labels = (~a as _: int, ~b as _: int) => 1
+let optional = (~a as _: option<int>=?, _: int) => 1
+";
+
+/// [`CALLED`], then `lines` lines that are the same call. O(lines).
+fn calls(kind: &str, lines: usize) -> String {
+    let (_, call) = CALLS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .unwrap_or_else(|| panic!("no kind of call `{kind}`"));
+    let mut out = String::from(CALLED);
+    for at in 0..lines {
+        let _ = writeln!(out, "let v{at} = {call}");
+    }
+    out
+}
 
 impl Dep {
     fn new() -> Dep {
@@ -56,21 +98,26 @@ impl Dep {
             nopervasives: true,
             ..Default::default()
         };
-        let compiled =
-            compile_source_in_process(DEP, "Dep.res", "Dep", &options, &registry, false, None)
-                .expect("Dep compiles");
-        let unit = compiled.pers_struct.expect("Dep is published");
-        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        let segment = published_segment(&unit, &ctx).expect("Dep is converted");
-        let info = InMemoryModuleInfo::new("Dep.res".into(), true, Default::default(), false);
-        registry.register_module_arc("Dep", unit, info);
-        Dep { registry, segment }
+        let segments = [("Dep", DEP), ("Pervasives", PERVASIVES)].map(|(name, text)| {
+            let file = format!("{name}.res");
+            let compiled =
+                compile_source_in_process(text, &file, name, &options, &registry, false, None)
+                    .expect("the unit compiles");
+            let unit = compiled.pers_struct.expect("the unit is published");
+            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+            let segment = published_segment(&unit, &ctx).expect("the unit is converted");
+            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false);
+            registry.register_module_arc(name, unit, info);
+            (name, segment)
+        });
+        Dep { registry, segments }
     }
 }
 
 impl UnitSource for &Dep {
     fn segment(&mut self, name: &str) -> Option<Arc<Segment>> {
-        (name == "Dep").then(|| self.segment.clone())
+        let (_, segment) = self.segments.iter().find(|(unit, _)| *unit == name)?;
+        Some(segment.clone())
     }
 }
 
@@ -137,6 +184,8 @@ fn new(
         arena,
         items: Items::Implementation(structure),
         has_interface: false,
+        keep_locations: true,
+        warnings: &UNSET,
         opens: Opens {
             nopervasives: true,
             modules: &[],
@@ -157,7 +206,7 @@ fn main() {
     let [checker, rounds, sources @ ..] = &args[..] else {
         // `cargo bench` and `cargo test --benches` run every bench without a
         // word of its own.
-        println!("tc_units old|new ROUNDS LINES|over:LINES|FILE..");
+        println!("tc_units old|new ROUNDS LINES|over:LINES|calls:KIND:LINES|FILE..");
         return;
     };
     let rounds: usize = rounds.parse().expect("a number of rounds");
@@ -166,6 +215,10 @@ fn main() {
         .iter()
         .map(|source| {
             let text = match source.parse() {
+                Err(_) if source.starts_with("calls:") => {
+                    let (kind, lines) = source[6..].split_once(':').expect("a kind and lines");
+                    calls(kind, lines.parse().expect("a number of lines"))
+                }
                 Ok(lines) => generated(lines, false),
                 Err(_) if source.starts_with("over:") => {
                     generated(source[5..].parse().expect("a number of lines"), true)

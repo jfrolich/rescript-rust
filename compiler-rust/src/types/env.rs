@@ -1539,6 +1539,20 @@ pub struct Env {
     data: std::rc::Rc<EnvData>,
 }
 
+/// Where a version stands that local constraints alone were added to: `len`
+/// of them, one by one, after version `base`. The versions that share a `tip`
+/// come one after another, since only the last of them, the one with as many
+/// constraints as `tip` says, adds to it.
+#[derive(Debug, Clone)]
+struct ConstraintLine {
+    base: u64,
+    /// The version this is about; another change of the environment makes
+    /// one that has no line.
+    made: u64,
+    len: u32,
+    tip: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
 #[derive(Debug, Clone)]
 struct EnvData {
     /// Value bindings.
@@ -1578,6 +1592,9 @@ struct EnvData {
 
     /// Local constraints (for GADTs).
     local_constraints: PersistentHashMap<Path, Arc<TypeDeclaration>>,
+
+    /// Read by [`Env::only_adds_constraints_to`].
+    constrained: Option<ConstraintLine>,
 
     /// The innermost GADT instance scope (OCaml `gadt_instances`,
     /// compiler/ml/env.ml:368); its sets live in the [`TypeContext`].
@@ -1678,6 +1695,7 @@ impl Env {
                 functor_args: HashSet::new(),
                 implicit_open_roots: PersistentHashSet::default(),
                 local_constraints: PersistentHashMap::default(),
+                constrained: None,
                 gadt_instances: super::context::GadtScopeRef::NONE,
                 type_label_families: PersistentHashMap::default(),
                 flags: EnvFlags::default(),
@@ -2709,28 +2727,60 @@ impl Env {
 
     /// Add a local constraint.
     pub fn add_local_constraint(&mut self, path: Path, decl: TypeDeclaration) {
+        self.add_shared_constraint(path, Arc::new(decl));
+    }
+
+    /// [`Env::add_local_constraint`] of a constraint another version has.
+    pub(crate) fn add_shared_constraint(&mut self, path: Path, decl: Arc<TypeDeclaration>) {
+        let line = self.constraint_line().cloned();
+        let base = line.as_ref().map_or(self.id, |line| line.base);
+        let len = line.as_ref().map_or(0, |line| line.len) + 1;
+        let tip = match line {
+            Some(line) if line.tip.get() == line.len => line.tip,
+            _ => Default::default(),
+        };
+        tip.set(len);
         self.bump_scope();
-        self.data_mut()
-            .local_constraints
-            .insert(path, Arc::new(decl));
+        let made = self.id;
+        let data = self.data_mut();
+        data.local_constraints.insert(path, decl);
+        data.constrained = Some(ConstraintLine { base, made, len, tip });
+    }
+
+    /// O(1).
+    fn constraint_line(&self) -> Option<&ConstraintLine> {
+        self.data.constrained.as_ref().filter(|line| line.made == self.id)
+    }
+
+    /// Whether this is `env` with local constraints added and nothing else.
+    /// `false` can also mean that they are of two lines. O(1).
+    pub(crate) fn only_adds_constraints_to(&self, env: &Env) -> bool {
+        self.constraint_line().is_some_and(|line| {
+            line.base == env.id
+                || env.constraint_line().is_some_and(|other| {
+                    std::rc::Rc::ptr_eq(&line.tip, &other.tip) && other.len <= line.len
+                })
+        })
     }
 
     /// Find a local constraint.
     pub fn find_local_constraint(&self, path: &Path) -> Option<&TypeDeclaration> {
+        self.find_local_constraint_arc(path).map(|d| d.as_ref())
+    }
+
+    /// `find_local_constraint`, shared.
+    pub(crate) fn find_local_constraint_arc(&self, path: &Path) -> Option<&Arc<TypeDeclaration>> {
         // Local constraints only exist under GADT pattern refinement; skip
         // hashing the path in the common empty case.
         if self.data.local_constraints.is_empty() {
             return None;
         }
-        self.data.local_constraints.get(path).map(|d| d.as_ref())
+        self.data.local_constraints.get(path)
     }
 
     /// Iterate over all local constraints.
-    pub fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &TypeDeclaration)> {
-        self.data
-            .local_constraints
-            .iter()
-            .map(|(p, d)| (p, d.as_ref()))
+    pub(crate) fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &Arc<TypeDeclaration>)> {
+        self.data.local_constraints.iter()
     }
 
     /// OCaml `Env.add_gadt_instance_level lv` (compiler/ml/env.ml:1307-1308):
@@ -3337,6 +3387,40 @@ mod tests {
             7
         );
         assert!(snapshot.find_value("x").is_err());
+    }
+
+    /// A version adds constraints only to those on the way to it: not to a
+    /// branch beside it, and to none before another change.
+    #[test]
+    fn a_version_adds_constraints_to_the_ones_before_it() {
+        use crate::context::IdGenerator;
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let start = initial_env(&ctx);
+        let declaration = start.find_type("int").unwrap().clone();
+        let with = |env: &Env, name: &'static str| {
+            let mut env = env.clone();
+            env.add_local_constraint(Path::pident(Ident::create_local(name)), declaration.clone());
+            env
+        };
+        let first = with(&start, "a");
+        let second = with(&first, "b");
+        let beside = with(&first, "c");
+        let after_beside = with(&beside, "d");
+        for env in [&first, &second, &beside, &after_beside] {
+            assert!(env.only_adds_constraints_to(&start));
+            assert!(!start.only_adds_constraints_to(env));
+        }
+        assert!(second.only_adds_constraints_to(&first));
+        assert!(after_beside.only_adds_constraints_to(&beside));
+        for (env, other) in [(&first, &second), (&second, &beside), (&beside, &second), (&after_beside, &second)] {
+            assert!(!env.only_adds_constraints_to(other));
+        }
+        let mut changed = second.clone();
+        changed.add_gadt_instance_level(&ctx, 1);
+        assert!(!changed.only_adds_constraints_to(&start));
+        let changed_again = with(&changed, "e");
+        assert!(changed_again.only_adds_constraints_to(&changed));
+        assert!(!changed_again.only_adds_constraints_to(&second));
     }
 
     #[test]

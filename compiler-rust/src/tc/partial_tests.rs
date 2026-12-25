@@ -31,13 +31,7 @@ const PLANS: [u16; 4] = [
 /// expansion is known, for the very node it is copying: OCaml's copy is a link
 /// to that node (`find_repr`, compiler/ml/ctype.ml:780-782), the new checker's
 /// too; today's makes a second node of the same closed type.
-///
-/// Between them one with two variants `[#A(int) | 'p]` over one universal row
-/// variable, which OCaml's copy and today's make one node and the new checker
-/// leaves two: `Checker::copy_refs` notes no pair for a row without a
-/// `Reither` field (`Extras::row_pairs`). Such a row has no reference that the
-/// two could disagree on, so nothing but the node count tells them apart.
-const DIFFERS: [u64; 3] = [36_000_190, 146_000_504, 35_000_150];
+const DIFFERS: [u64; 2] = [36_000_190, 35_000_150];
 
 /// The copy, `correct_levels` and the question against today's checker,
 /// (`differential::old_partial`): equal up to renaming, with the sharing of nodes, cells and references, and levels.
@@ -228,7 +222,10 @@ fn the_row_variable_and_the_references_of_a_copied_row() {
     }
 }
 
-/// Two variants over one row variable have one copy (806-812).
+/// Two variants over one row variable have one copy (806-812), in each copy there
+/// is. Programs show that of `Checker::copy` (`r6b_tests::JOINED`). For a
+/// member none is known, since a declaration writes a row variable once; and what
+/// `duplicate_type` makes is copied once more by every reader.
 #[test]
 fn two_variants_over_one_row_variable_have_one_copy() {
     let mut c = checker(Mode::Success);
@@ -240,6 +237,18 @@ fn two_variants_over_one_row_variable_have_one_copy() {
     let one = slot_of(&mut c, copy, 0);
     assert_ne!(one, first);
     assert_eq!(slot_of(&mut c, copy, 1), one);
+    for copy in [Checker::copy, Checker::duplicate_type] {
+        let copy = copy(&mut c, scheme);
+        let one = slot_of(&mut c, copy, 0);
+        assert_ne!(one, first);
+        assert_eq!(slot_of(&mut c, copy, 1), one);
+    }
+    let (argument, result) = c.instance_label(false, first, second, &mut Vec::new());
+    assert_eq!(c.g.repr(argument), c.g.repr(result));
+    let mut arguments = Vec::new();
+    let result = c.instance_constructor(&[first, second], scheme, &mut arguments);
+    let one = slot_of(&mut c, result, 0);
+    assert!(arguments.iter().all(|&argument| c.g.repr(argument) == one));
 }
 
 /// `f(#A)` of `let f = (x: [< #A(int) | #B]) => (x, x)`, by each way a scheme
@@ -250,18 +259,13 @@ fn two_variants_over_one_row_variable_have_one_copy() {
 #[test]
 fn a_tag_given_to_one_variant_of_a_pair_is_in_the_other() {
     type Way = fn(&mut Checker, Ty) -> Ty;
-    let ways: [(&str, Way); 6] = [
+    let ways: [(&str, Way); 5] = [
         ("copy", |c, ty| c.copy(ty)),
         ("levels", |c, ty| {
             let levels = c.duplicate_type(ty);
             c.copy(levels)
         }),
         ("partial", |c, ty| c.instance_partial(ty)),
-        ("template", |c, ty| {
-            c.merge_row_pairs(&[ty], false);
-            let template = c.g.capture(ty);
-            c.instance(template)
-        }),
         ("label", |c, ty| {
             let mut vars = Vec::new();
             let own = univar_at(c, GENERIC);
@@ -282,9 +286,7 @@ fn a_tag_given_to_one_variant_of_a_pair_is_in_the_other() {
         let more = var_at(&mut c, 3);
         // `drop_either` is not in play: an open row is never opened.
         let annotation = row(&mut c, GENERIC, true, more, false, NONE);
-        assert!(!c.extras.row_pairs);
         let (first, second) = (c.copy(annotation), c.copy(annotation));
-        assert!(c.extras.row_pairs, "{way}");
         assert_ne!(c.g.repr(first), c.g.repr(second));
         let scheme = tuple_at(&mut c, 3, &[first, second]);
         c.g.level = 2;
@@ -301,45 +303,7 @@ fn a_tag_given_to_one_variant_of_a_pair_is_in_the_other() {
         let two = slot_of(&mut c, copied, 1);
         assert_eq!(shape(&mut c, two), "[A() B | ']", "{way}");
         assert_eq!(c.g.repr(one), two, "{way}");
-        // The instance of a template has the scheme's own reference until R6b
-        // builds the bit of decision 36; no unit gets there before.
-        if way != "template" {
-            assert_eq!(
-                [shape(&mut c, first), shape(&mut c, second)],
-                before,
-                "{way}"
-            );
-        }
-    }
-}
-
-/// Two variants over one row variable are one, generic or not. What the walk
-/// leaves alone: two over one `Tnil`, and a variant whose own chain has the
-/// first one, which a link would close to a cycle.
-#[test]
-fn a_pair_is_linked_only_where_a_copy_makes_one_variant() {
-    let mut c = checker(Mode::Success);
-    c.extras.row_pairs = true;
-    let nil = extended_at(&mut c, GENERIC, ExtraDescriptor::Nil, &[]);
-    let low = var_at(&mut c, 1);
-    let end = var_at(&mut c, GENERIC);
-    let pair = |c: &mut Checker, more| [0, 1].map(|_| row(c, GENERIC, true, more, false, NONE));
-    let [n1, n2] = pair(&mut c, nil);
-    let [l1, l2] = pair(&mut c, low);
-    let [inner, twin] = pair(&mut c, end);
-    let outer = variant_at(&mut c, GENERIC, &[("C", Tag::Present(None))], inner, false, NONE);
-    for order in [[inner, outer, twin], [outer, inner, twin]] {
-        let mut slots = vec![n1, n2, l1, l2];
-        slots.extend(order);
-        let scheme = tuple_at(&mut c, GENERIC, &slots);
-        c.merge_row_pairs(&[scheme], false);
-        for ty in [n1, n2, l1, inner, outer] {
-            assert_eq!(c.g.repr(ty), ty);
-        }
-        assert_eq!(c.g.repr(l2), l1);
-        assert_eq!(c.g.repr(twin), order[0]);
-        // The next order starts from three variants again.
-        c.g.nodes[twin.0 as usize] = c.g.nodes[inner.0 as usize];
+        assert_eq!([shape(&mut c, first), shape(&mut c, second)], before, "{way}");
     }
 }
 
@@ -656,25 +620,9 @@ fn large(c: &mut Checker, shape: u32, n: u32) -> Ty {
 #[test]
 fn the_operations_are_linear_at_ten_thousand() {
     type Run = fn(&mut Checker, Ty);
-    let operations: [(&str, Run, u32); 5] = [
+    let operations: [(&str, Run, u32); 3] = [
         ("copy", |c, ty| assert_ne!(c.instance_partial(ty), ty), 9),
         ("levels", |c, ty| assert_ne!(c.duplicate_type(ty), ty), 8),
-        (
-            "levels, pairs",
-            |c, ty| {
-                c.extras.row_pairs = true;
-                assert_ne!(c.duplicate_type(ty), ty)
-            },
-            8,
-        ),
-        (
-            "pairs",
-            |c, ty| {
-                c.extras.row_pairs = true;
-                c.merge_row_pairs(&[ty], false)
-            },
-            9,
-        ),
         ("either", |c, ty| _ = c.contains_variant_either(ty), 9),
     ];
     for (operation, run, shapes) in operations {
@@ -687,10 +635,9 @@ fn the_operations_are_linear_at_ten_thousand() {
             let (small, big) = (count(1_000), count(10_000));
             println!("{operation} {shape}: {small} {big}");
             assert!(big <= 11 * small, "{operation} {shape}: {small} {big}");
-            // The question stops at the first field that says yes, and a type
-            // that is not generic has no pair to merge.
+            // The question stops at the first field that says yes.
             assert!(
-                small >= 1_000 || matches!((operation, shape), ("either", 3) | ("pairs", 5)),
+                small >= 1_000 || (operation, shape) == ("either", 3),
                 "{operation} {shape}: {small}"
             );
         }

@@ -10,10 +10,10 @@ use crate::tc::Stop;
 use crate::tc::pattern::*;
 #[cfg(test)]
 use crate::tc::steps;
-use crate::types::typecore::{hash_number_as_i32, is_valid_hash_number};
+use crate::types::typecore::{hash_number_as_i32, is_valid_hash_number, parse_bigint_literal};
 use std::cmp::Ordering;
 
-/// The warnings of this file, each with a bit for [`Host::is_on`].
+/// The warnings of this file, for [`Host::is_on`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum On {
@@ -26,17 +26,31 @@ pub enum On {
     Ambiguous,
 }
 
+impl On {
+    /// O(1): its number (compiler/ext/warnings.ml:66-132).
+    pub fn number(self) -> u8 {
+        match self {
+            On::Fragile => 4,
+            On::Partial | On::AllGuarded => 8,
+            On::UnusedMatch => 11,
+            On::UnusedPattern => 12,
+            On::Unreachable => 56,
+            On::Ambiguous => 57,
+        }
+    }
+}
+
 /// A warning, with the texts it is printed with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// 4: the type.
-    Fragile(String),
+    /// 4: the declaration of the type.
+    Fragile(u32),
     /// 8: a value no case matches, and what is said of it.
     Partial(String),
     /// 11, 12: why, or nothing.
     UnusedMatch(String),
     UnusedPattern(String),
-    /// 25.
+    /// 8 too.
     AllGuarded,
     /// 56.
     Unreachable,
@@ -44,16 +58,17 @@ pub enum Found {
     Ambiguous(Vec<String>),
 }
 
-/// `Variant_runtime.literal_tag`, in its order.
+/// `Variant_runtime.literal_tag`, in the order of OCaml's `compare`: a
+/// constructor without an argument comes before every one that has one.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Literal<'a> {
+    Null,
+    Undefined,
     String(&'a str),
     Int(i32),
     Float(&'a str),
     Bigint(&'a str),
     Bool(bool),
-    Null,
-    Undefined,
 }
 
 /// What a constructor is at run time.
@@ -78,7 +93,7 @@ pub trait Host: Types {
     /// The declaration of a member, followed through re-exports that are not
     /// private, and the position in it; of a constructor of an extensible type,
     /// its number. O(1).
-    fn constructor(&self, member: u32) -> (u32, u32);
+    fn constructor(&mut self, member: u32) -> (u32, u32);
     fn member(&mut self, owner: u32, position: u32) -> u32;
     /// The position of a label and how many its type has. O(1).
     fn label(&self, member: u32) -> (u32, u32);
@@ -98,8 +113,6 @@ pub trait Host: Types {
     fn runtime(&self, owner: u32, position: u32) -> Runtime<'_>;
     /// The declaration of `bool`: `false`, then `true`.
     fn bool_owner(&self) -> u32;
-    /// `Path.name` of a declaration.
-    fn type_name(&self, owner: u32) -> String;
     /// `extendable_path` (2165).
     fn is_extendable(&self, owner: u32) -> bool;
     fn is_on(&self, warning: On) -> bool;
@@ -203,6 +216,10 @@ pub struct Exhaust {
     keys: Vec<(u32, u32)>,
     /// By key: its text.
     key_texts: Vec<u32>,
+    /// By dict entry: the first with its key.
+    firsts: Vec<u32>,
+    /// The fields of a dict, sorted.
+    fields: Vec<(u32, u32)>,
     order: Vec<u32>,
     /// The nodes of the cases, and of the rows a case is asked against.
     cases: Vec<u32>,
@@ -213,6 +230,8 @@ pub struct Exhaust {
     verdicts: Vec<Verdict>,
     owners: Vec<u32>,
     untagged: bool,
+    /// Whether the match has a dict pattern: `dict{}` has no key.
+    any_dict: bool,
     shadowed: Vec<Shadowed>,
     /// A side and why, linked: the pattern, the list, the next.
     sides: Vec<(u32, List, u32)>,
@@ -258,13 +277,32 @@ impl Pats {
     }
 }
 
+/// A bigint's digits without what the value does not have: `_`, `+` and zeros
+/// in front. A text made when it had some. O(digits).
+fn normal_bigint(host: &mut impl Host, text: u32) -> u32 {
+    let written = host.text(text);
+    let (positive, digits) = parse_bigint_literal(written);
+    let same = written.strip_prefix('-').unwrap_or(written) == digits;
+    if same && positive != written.starts_with('-') {
+        return text;
+    }
+    let normal = if positive {
+        digits
+    } else {
+        format!("-{digits}")
+    };
+    host.add_text(&normal)
+}
+
 /// O(digits). Zero below 0 is another value than 0 (`Bigint_utils.compare`,
 /// compiler/ml/bigint_utils.ml:77).
 fn compare_bigints(left: &str, right: &str) -> Ordering {
-    let split = |text: &str| match text.strip_prefix('-') {
-        Some(digits) => (false, digits.len(), digits.to_owned()),
-        None => (true, text.len(), text.to_owned()),
-    };
+    fn split(text: &str) -> (bool, usize, &str) {
+        match text.strip_prefix('-') {
+            Some(digits) => (false, digits.len(), digits),
+            None => (true, text.len(), text),
+        }
+    }
     split(left).cmp(&split(right))
 }
 
@@ -294,7 +332,10 @@ fn same_value(left: Literal<'_>, right: Literal<'_>) -> bool {
     };
     match (left, right) {
         (Literal::Bigint(left), Literal::Bigint(right)) => {
-            let value = |text| if text == "-0" { "0" } else { text };
+            let value = |text| match parse_bigint_literal(text) {
+                (_, digits) if digits == "0" => (true, digits),
+                value => value,
+            };
             value(left) == value(right)
         }
         _ => match (number(left), number(right)) {
@@ -323,9 +364,10 @@ impl Exhaust {
     /// The nodes of the patterns of `cases`, and their constants and keys
     /// numbered. One step a pattern, and a sort of each kind of constant and
     /// of the keys.
-    fn import(&mut self, host: &impl Host, cases: &[Case], how: How) {
+    fn import(&mut self, host: &mut impl Host, cases: &[Case], how: How) {
         self.m.clear();
         self.untagged = false;
+        self.any_dict = false;
         self.cases.clear();
         self.m.lists.resize(cases.len(), ANY);
         for (slot, case) in cases.iter().enumerate() {
@@ -357,7 +399,7 @@ impl Exhaust {
     /// A pattern without its parts, which are left to do.
     fn import_one(
         &mut self,
-        host: &impl Host,
+        host: &mut impl Host,
         Todo {
             pat,
             slot,
@@ -397,9 +439,9 @@ impl Exhaust {
             PatKind::Any if row.flags & EXTENSION != 0 => node.flags = OTHER_EXTENSION,
             PatKind::Any | PatKind::Var if !own => return,
             PatKind::Any | PatKind::Var => {}
-            PatKind::Constant => match pats.constants[row.a as usize] {
+            PatKind::Constant => match host.pats().constants[row.a as usize] {
                 PatConstant::Int(_) | PatConstant::Char(_) => {
-                    self.import_range(pats, row.a, row.a, &mut node);
+                    self.import_range(host.pats(), row.a, row.a, &mut node);
                 }
                 PatConstant::String(text) => {
                     node.kind = Kind::String;
@@ -414,11 +456,12 @@ impl Exhaust {
                     ));
                 }
                 PatConstant::Bigint(text) => {
+                    let text = normal_bigint(host, text);
                     node.kind = Kind::BigInt;
                     self.bigints.push((text, self.m.nodes.len() as u32));
                 }
             },
-            PatKind::Interval => self.import_range(pats, row.a, row.first, &mut node),
+            PatKind::Interval => self.import_range(host.pats(), row.a, row.first, &mut node),
             PatKind::Tuple => (node.kind, node.place, node.len) = (Kind::Tuple, count, count),
             PatKind::Array => (node.kind, node.place, node.len) = (Kind::Array, count, count),
             PatKind::Construct => {
@@ -446,7 +489,7 @@ impl Exhaust {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 if count > 0 {
                     node.place = host
-                        .label(pats.lists[row.first as usize] & !FIELD_OPTIONAL)
+                        .label(host.pats().lists[row.first as usize] & !FIELD_OPTIONAL)
                         .1;
                 }
             }
@@ -454,9 +497,11 @@ impl Exhaust {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 // Every key of the match is a label: the types agree.
                 (node.flags, node.place) = (DICT, NONE);
+                self.any_dict = true;
             }
             PatKind::Or => {
                 (node.kind, node.len) = (Kind::Or, 2);
+                let pats = host.pats();
                 let sides = row.first as usize;
                 let ghost = |side: u32| host.is_ghost(pats.locs[side as usize]);
                 if ghost(pats.lists[sides]) && ghost(pats.lists[sides + 1]) {
@@ -464,6 +509,7 @@ impl Exhaust {
                 }
             }
         }
+        let pats = host.pats();
         node.first = self.m.lists.len() as u32;
         self.m
             .lists
@@ -651,7 +697,9 @@ impl Exhaust {
         self.order
             .sort_unstable_by(|&left, &right| text(left).cmp(text(right)).then(left.cmp(&right)));
         // By entry: the first one with its key.
-        let mut firsts = vec![0; keys.len()];
+        self.firsts.clear();
+        self.firsts.resize(keys.len(), 0);
+        let firsts = &mut self.firsts;
         let mut first = self.order[0];
         for &entry in &self.order {
             #[cfg(test)]
@@ -672,7 +720,7 @@ impl Exhaust {
             self.m.lists[at as usize] |= self.order[firsts[entry] as usize];
         }
         self.keys.clear();
-        let mut fields: Vec<(u32, u32)> = Vec::new();
+        let fields = &mut self.fields;
         for node in &self.m.nodes {
             if node.flags & DICT == 0 {
                 continue;
@@ -685,7 +733,7 @@ impl Exhaust {
                     .map(|field| (field[0], field[1])),
             );
             fields.sort_unstable_by_key(|field| field.0 & !OPTIONAL);
-            for (to, field) in self.m.lists[range].chunks_exact_mut(2).zip(&fields) {
+            for (to, field) in self.m.lists[range].chunks_exact_mut(2).zip(fields.iter()) {
                 #[cfg(test)]
                 steps::tick();
                 to.copy_from_slice(&[field.0, field.1]);
@@ -867,14 +915,10 @@ impl Exhaust {
         hint: Option<&str>,
     ) -> Result<Partial, Stop> {
         self.import(host, cases, How::Overlaps);
-        self.m.classify(&self.cases);
+        self.m
+            .classify(&self.cases, |case| cases[case].guard == NONE);
         self.rows.clear();
-        self.m.minimal(
-            host,
-            &self.cases,
-            |case| cases[case].guard == NONE,
-            &mut self.rows,
-        );
+        self.m.minimal(host, &self.cases, &mut self.rows);
         if self.rows.is_empty() {
             if !cases.is_empty() && host.is_on(On::AllGuarded) {
                 host.warn(loc, Found::AllGuarded);
@@ -1016,8 +1060,7 @@ impl Exhaust {
         for at in 0..self.owners.len() {
             let owner = self.owners[at];
             if self.m.exhaust(host, &self.rows, owner).is_none() {
-                let name = host.type_name(owner);
-                host.warn(loc, Found::Fragile(name));
+                host.warn(loc, Found::Fragile(owner));
             }
         }
     }
@@ -1043,7 +1086,9 @@ impl Exhaust {
         if !unused_match {
             return Ok(());
         }
-        self.m.classify(&self.cases);
+        let dead = &self.dead;
+        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
+        self.m.classify(&self.cases, counts);
         let mut others = false;
         for case in 0..cases.len() {
             if self.dead[case] {
@@ -1067,11 +1112,9 @@ impl Exhaust {
     ) -> Result<(), Stop> {
         let node = self.cases[case];
         let loc = cases[case].loc;
-        let dead = &self.dead;
         self.rows.clear();
-        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
         self.m
-            .minimal_before(host, &self.cases, case, counts, &mut self.rows);
+            .minimal_before(host, &self.cases, case, &mut self.rows);
         self.verdicts.clear();
         self.m.unused(host, &self.rows, node, &mut self.verdicts);
         if others && self.verdicts.first() != Some(&Verdict::Unused) && host.is_on(On::Unreachable)
@@ -1080,7 +1123,7 @@ impl Exhaust {
             // not count, and in this one it is `_` (2466-2480).
             let rows = self.rows.len();
             let mut value = node;
-            if !self.key_texts.is_empty() {
+            if self.any_dict {
                 let mut rows = std::mem::take(&mut self.rows);
                 rows.retain(|&row| !self.has_dict(row));
                 if self.has_dict(node) || rows.len() < self.rows.len() {
@@ -1243,12 +1286,11 @@ impl Exhaust {
             if let Some((node, around)) = asked.take() {
                 let Node {
                     kind,
-                    flags: _,
                     len,
                     place,
                     owner,
                     first,
-                    source,
+                    ..
                 } = self.m.nodes[node as usize];
                 if kind == Kind::Or {
                     self.live.push(LiveFrame::First { or: node, around });
@@ -1265,7 +1307,7 @@ impl Exhaust {
                 }
                 if around != NONE
                     && node != ANY
-                    && let Some(shadowed) = self.shadowing(host, pats.rows[source as usize], around)
+                    && let Some(shadowed) = self.shadowing(host, node, around)
                 {
                     self.shadowed.push(shadowed);
                     let at = self.shadowed.len() as u32 - 1;
@@ -1361,10 +1403,11 @@ impl Exhaust {
         }
     }
 
-    /// The literal case that has the value of `row`, of the outermost type
+    /// The literal case that has the value of `node`, of the outermost type
     /// around it that has one (2345). One step a constructor of each.
-    fn shadowing(&mut self, host: &impl Host, row: Pat, mut around: u32) -> Option<Shadowed> {
-        let value = pattern_literal(host, row)?;
+    fn shadowing(&mut self, host: &impl Host, node: u32, mut around: u32) -> Option<Shadowed> {
+        let node = self.m.nodes[node as usize];
+        let value = pattern_literal(host, node, host.pats().rows[node.source as usize])?;
         let mut found = None;
         while around != NONE {
             let (owner, payload, next) = self.around[around as usize];
@@ -1416,30 +1459,36 @@ impl Exhaust {
 
     // ----- Ambiguous -----
 
-    /// `check_ambiguous_bindings` (2885): warning 57 for the guarded cases. The
-    /// steps of the matrices of each, once for every 64 variables of its guard.
+    /// `check_ambiguous_bindings` (2885): warning 57 for the guarded cases. The keys
+    /// of dicts have the order of the whole match (`lower_cases`), so all cases
+    /// are imported, once, when a guard uses a variable.
+    ///
+    /// The steps of the matrices of each guarded case, once for every 64 variables
+    /// of its guard.
     pub fn ambiguous(&mut self, host: &mut impl Host, cases: &[Case]) {
-        if !host.is_on(On::Ambiguous) {
+        let uses =
+            |pats: &Pats, case: &Case| case.guard != NONE && pats.lists[case.guard as usize] != 0;
+        if !host.is_on(On::Ambiguous) || !cases.iter().any(|case| uses(host.pats(), case)) {
             return;
         }
-        for case in cases {
-            if case.guard == NONE {
+        self.import(host, cases, How::Variables);
+        for (at, case) in cases.iter().enumerate() {
+            let pats = host.pats();
+            if !uses(pats, case) {
                 continue;
             }
-            let pats = host.pats();
             let count = pats.lists[case.guard as usize] as usize;
             let from = case.guard as usize + 1;
-            if count == 0 {
-                continue;
-            }
             self.owners.clear();
             self.owners
                 .extend_from_slice(&pats.lists[from..from + count]);
             self.owners.sort_unstable();
-            self.import(host, std::slice::from_ref(case), How::Variables);
+            // The nodes of a case are made one after the other, its own first.
+            let nodes = self.m.nodes.len() as u32;
+            let end = self.cases.get(at + 1).copied().unwrap_or(nodes);
             let mut names = Vec::new();
             for asked in self.owners.chunks(64) {
-                let stable = self.m.stable(self.cases[0], asked);
+                let stable = self.m.stable(self.cases[at], end, asked);
                 let unstable = asked
                     .iter()
                     .enumerate()
@@ -1478,7 +1527,7 @@ fn join(left: List, right: List, link: impl FnOnce(u32, u32)) -> List {
 
 /// `pattern_literal` (2275). O(1): what an untagged constructor holds is asked
 /// for before.
-fn pattern_literal(host: &impl Host, row: Pat) -> Option<Literal<'_>> {
+fn pattern_literal(host: &impl Host, node: Node, row: Pat) -> Option<Literal<'_>> {
     match row.kind {
         PatKind::Constant => Some(match host.pats().constants[row.a as usize] {
             PatConstant::Int(value) | PatConstant::Char(value) => Literal::Int(value),
@@ -1495,8 +1544,7 @@ fn pattern_literal(host: &impl Host, row: Pat) -> Option<Literal<'_>> {
             Some(number.map_or(Literal::String(name), Literal::Int))
         }
         PatKind::Construct if row.flags & EXTENSION == 0 && row.len == 0 => {
-            let (owner, position) = host.constructor(row.a);
-            match host.runtime(owner, position) {
+            match host.runtime(node.owner, node.place) {
                 Runtime::Constant(literal) => Some(literal),
                 Runtime::Untagged { .. } | Runtime::Tagged => None,
             }

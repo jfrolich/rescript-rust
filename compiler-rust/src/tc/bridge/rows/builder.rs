@@ -1,0 +1,171 @@
+//! What the expressions and the patterns of a unit are built with (R5c,
+//! CHECKER_REWRITE.md 10.24, decision 166).
+
+use super::super::super::graph::NONE;
+use super::super::super::scope::{Binder, BinderKind, Resolved, ResolvedKind};
+use super::super::super::walk::rows::CallRow;
+use super::super::members::Descriptions;
+use super::super::types::{Held, Types};
+use super::expressions::Task;
+use super::patterns::PatTask;
+use crate::cmi::persistent_env::PersistentEnv;
+use crate::parse_arena::{ExprIdx, LidentIdx, LocIdx, Located, ParseArena, PatIdx};
+use crate::types::context::TypeContext;
+use crate::types::decl::{ConstructorDescription, LabelDescription, ValueDescription, ValueKind};
+use crate::types::env::Env;
+use crate::types::path::Path;
+use crate::types::typedtree::{EnvRef, TExprIdx, TPatIdx, TypedArena};
+use std::sync::Arc;
+
+/// Made once a unit.
+pub(super) struct Builder<'b, 'a> {
+    pub(super) ctx: &'a TypeContext,
+    pub(super) types: Types<'a>,
+    pub(super) held: Held<'a>,
+    pub(super) typed: &'b mut TypedArena,
+    pub(super) parsed: &'b ParseArena,
+    /// The one environment of the unit (decision 164), and its place in `ctx`.
+    pub(super) initial: &'b Env,
+    pub(super) env: EnvRef,
+    units: &'b mut Option<PersistentEnv>,
+    pub(super) descriptions: Descriptions<'b>,
+    /// The externals of the unit so far, by binder, which rise.
+    externals: Vec<(Binder, Arc<ValueDescription>)>,
+    /// Of every identifier that is no external: nobody reads more of it.
+    regular: Arc<ValueDescription>,
+    /// `Rows::calls` by node; of a node typed twice the last row is last.
+    calls: Vec<CallRow>,
+    /// Scratch of the two loops, empty between uses.
+    pub(super) expr_tasks: Vec<Task>,
+    pub(super) exprs: Vec<TExprIdx>,
+    pub(super) pat_tasks: Vec<PatTask>,
+    pub(super) pats: Vec<TPatIdx>,
+}
+
+/// `mknoloc`.
+pub(super) fn noloc<T>(txt: T) -> Located<T> {
+    Located {
+        txt,
+        loc: LocIdx(0),
+    }
+}
+
+impl<'b, 'a: 'b> Builder<'b, 'a> {
+    /// `initial` has every type of the unit. A sort of the calls with a row, 1 step each,
+    /// and one fill of a table by type.
+    pub(super) fn new(
+        (types, held): (Types<'a>, Held<'a>),
+        ctx: &'a TypeContext,
+        typed: &'b mut TypedArena,
+        parsed: &'b ParseArena,
+        initial: &'b Env,
+        units: &'b mut Option<PersistentEnv>,
+    ) -> Builder<'b, 'a> {
+        let mut calls = held.w.rows.calls.clone();
+        #[cfg(test)]
+        calls.iter().for_each(|_| crate::tc::steps::tick());
+        calls.sort_by_key(|call| call.node.0);
+        Builder {
+            ctx,
+            descriptions: Descriptions::new(ctx, initial, types.type_count()),
+            types,
+            held,
+            typed,
+            parsed,
+            env: ctx.store_typed_env(initial),
+            initial,
+            units,
+            externals: Vec::new(),
+            regular: Arc::new(super::regular(ctx.predef_unit())),
+            calls,
+            expr_tasks: Vec::new(),
+            exprs: Vec::new(),
+            pat_tasks: Vec::new(),
+            pats: Vec::new(),
+        }
+    }
+
+    /// The external that `binder` is, for the identifiers after it. O(1).
+    pub(super) fn declare(&mut self, binder: Binder, value: &ValueDescription) {
+        self.externals.push((binder, Arc::new(value.clone())));
+    }
+
+    /// The type index a member belongs to and its place there. O(1).
+    pub(super) fn owner(&self, member: u32) -> (u32, u32) {
+        self.types.place_of(self.held.decls, member)
+    }
+
+    /// `Descriptions::constructor` of a member.
+    pub(super) fn constructor(&mut self, member: u32) -> Arc<ConstructorDescription> {
+        let (owner, position) = self.owner(member);
+        self.constructor_of(owner, position)
+    }
+
+    pub(super) fn constructor_of(
+        &mut self,
+        owner: u32,
+        position: u32,
+    ) -> Arc<ConstructorDescription> {
+        let path = self.types.path(owner);
+        self.descriptions.constructor(owner, path, position).clone()
+    }
+
+    /// `Descriptions::label` of a member.
+    pub(super) fn label(&mut self, member: u32) -> Arc<LabelDescription> {
+        let (owner, position) = self.owner(member);
+        let path = self.types.path(owner);
+        self.descriptions.label(owner, path, position).clone()
+    }
+
+    /// The value `resolved` that is written `lid`. One of another unit has the path and
+    /// the description today's lookup finds for the name, which is no value of the unit:
+    /// the checker has resolved it. O(1); an external of the unit one binary search, a
+    /// value of another unit one lookup.
+    pub(super) fn value(
+        &mut self,
+        resolved: Resolved,
+        lid: LidentIdx,
+    ) -> (Path, Arc<ValueDescription>) {
+        match resolved.kind() {
+            ResolvedKind::Binder(binder) => {
+                let path = Path::pident(self.types.ident(binder));
+                let kind = self.held.scopes.binders.kind[binder.0 as usize];
+                if kind != BinderKind::External {
+                    return (path, self.regular.clone());
+                }
+                let at = self
+                    .externals
+                    .binary_search_by_key(&binder.0, |row| row.0.0);
+                let at = at.expect("an external is declared before its uses");
+                (path, self.externals[at].1.clone())
+            }
+            ResolvedKind::Import(_) => {
+                let written = self.parsed.get_longident(lid);
+                self.initial
+                    .lookup_value_by_lid(written, self.parsed, self.units, self.ctx)
+                    .expect("the checker found the value")
+            }
+            ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
+        }
+    }
+
+    /// An identifier the bridge made.
+    pub(super) fn made(&self) -> Arc<ValueDescription> {
+        debug_assert!(matches!(self.regular.val_kind, ValueKind::ValReg));
+        self.regular.clone()
+    }
+
+    /// The row of a call whose arguments moved. A binary search.
+    pub(super) fn call(&self, node: ExprIdx) -> Option<CallRow> {
+        let end = self.calls.partition_point(|call| call.node.0 <= node.0);
+        let last = self.calls[..end].last()?;
+        (last.node == node).then_some(*last)
+    }
+
+    /// The root in the pool of a pattern the walk typed. O(1).
+    pub(super) fn root(&self, pattern: PatIdx) -> u32 {
+        let root = self.held.w.rows.pats[pattern.0 as usize].pat;
+        debug_assert_ne!(root, NONE);
+        root
+    }
+}

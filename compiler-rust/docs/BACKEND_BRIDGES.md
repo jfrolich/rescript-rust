@@ -4,9 +4,8 @@ The default backend remains `Legacy`. Set `RESCRIPT_BACKEND=check` to import
 lowered Lambda into Bir, validate it, export it with raw Lambda constructors,
 and compare the existing `sexp_lambda` dumps. Differences are errors naming
 the unit, stage and first differing line. `Unsupported` leaves the legacy path
-in use. `RESCRIPT_BACKEND=new` currently exercises the same bridge check:
-replacement lowering does not exist in this stage. Neither opt-in mode changes
-which JavaScript is emitted. Unknown environment values select `Legacy`.
+in use. Check mode does not change which JavaScript is emitted. Any other value
+ends the process with a message.
 `CompilerOptions.backend` can also select a mode directly.
 
 Set `RESCRIPT_BACKEND_STATS` to a fresh **directory** to collect JSON reports,
@@ -71,7 +70,6 @@ the totals per corpus. They are not part of the ratchet.
 
 Lambda import preserves all node kinds but can return these static reasons:
 
-- `shared Lambda node`: Bir is a tree; expanding a DAG can be exponential.
 - `invalid float constant spelling`: the spelling cannot be parsed by the
   OCaml-compatible float parser. Valid spellings, including hexadecimal floats,
   infinities, NaNs and signed zero, are retained verbatim.
@@ -97,15 +95,19 @@ each reachable source node once; explicit work stacks avoid Rust recursion.
 program to J-level Bir and back into a fresh JsArena. The old S2.2 stub is not
 this API. Every expression and statement kind is matched exhaustively; lists
 and expression chains use explicit postorder stacks. Legacy identifiers,
-ordered exports, the export set, name reservations, required modules and the
+ordered exports, the export set, required modules and the
 side-effect reason are preserved without allocating new stamps. File-level
 directives and resolver settings are printer inputs, not JsArena fields; the
 shadow comparison must supply the same inputs to both printers.
 
+An identifier that is bound at two places, as in a default that is compiled for
+two sides, gets a variable for each; the second prints as the first
+(`VarTable::j_origin`).
+
 The bridge does not run optimizations or change the emitter. No J-level
 coverage is implied by the existing Lambda-stage ratchet. Representation limits
-are explicit `Unsupported` values: shared unbounded non-leaf nodes, repeated
-binders, contradictory name/flag metadata for one legacy identity,
+are explicit `Unsupported` values: shared unbounded non-leaf nodes, an
+identifier bound twice in one place, contradictory name/flag metadata for one legacy identity,
 non-contiguous parameter runs, invalid float spelling or template
 segment counts, and a try without either handler or finaliser. Shared leaves
 and at most four-child shapes whose children are leaves are copied per edge;

@@ -29,7 +29,7 @@ use crate::lambda::lam_compat::{Comparison, FieldDbgInfo};
 use crate::lambda::lam_constant::{Constant as LambdaConstant, PointerInfo};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
 use crate::lambda::{
-    ApInfo, Apply, ApplyStatus, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
+    ApInfo, Apply, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
     TagInfo,
 };
 use crate::name::Name;
@@ -47,7 +47,9 @@ use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
     ModuleType as TypedModuleType, ModuleTypeDesc as TypedModuleTypeDesc,
 };
-use crate::types::typemod::{decl_module_type_from_typed, transl_signature, type_structure};
+use crate::types::typemod::{
+    PathNames, decl_module_type_from_typed, transl_signature, type_structure,
+};
 
 use super::cmi_format;
 use super::portable_types::{self, PortablePersStruct};
@@ -302,10 +304,6 @@ impl<V: Clone> SharedRegistryMap<V> {
     fn extend(&self, values: HashMap<String, V>) {
         self.inner.write().unwrap().extend(values);
     }
-
-    fn clone_map(&self) -> HashMap<String, V> {
-        self.inner.read().unwrap().clone()
-    }
 }
 
 impl<V> SharedRegistryMap<V> {
@@ -335,6 +333,26 @@ impl<V> SharedRegistryMap<V> {
     }
 }
 
+/// Whose the stamps of the published range in a unit's signature are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitStamps {
+    /// The unit's own: it was read from its published form or its `.cmi`.
+    Published,
+    /// Another unit's, which this one copied: it was typed from its source in
+    /// this compilation, and its own are above
+    /// [`UNIT_STAMP_OFFSET`](crate::ident::UNIT_STAMP_OFFSET).
+    Compiled,
+}
+
+/// What is known of a loaded unit beside its signature; the fields are those
+/// of [`PersStruct`].
+struct UnitOrigin {
+    stamps: UnitStamps,
+    filename: String,
+    deprecated: Option<String>,
+    crcs: Vec<(String, Option<[u8; 16]>)>,
+}
+
 /// A cached persistent module structure.
 #[derive(Debug, Clone)]
 pub struct PersStruct {
@@ -342,6 +360,8 @@ pub struct PersStruct {
     pub ps_name: String,
     /// Loaded signature
     pub ps_sig: Arc<Signature>,
+    /// What freezing the signature does to its stamps.
+    pub ps_stamps: UnitStamps,
     /// Source filename
     pub ps_filename: String,
     /// The `Deprecated` persistence flag (`cmi_flags`, env.ml:663-668),
@@ -398,6 +418,10 @@ pub enum CmjExportArity {
     Single(Arity),
     /// A submodule (an immutable block): the arity of each of its fields.
     Submodule(Vec<Arity>),
+    /// A record (an immutable block): its tag, which has the names of the
+    /// fields, and the arity of each element. A `.cmj` has a `Submodule` here
+    /// and no names; one that OCaml wrote is read by position.
+    Record(Box<crate::lambda::TagInfo>, Vec<Arity>),
 }
 
 /// The module-level facts of a decoded `.cmj` file.
@@ -661,8 +685,13 @@ impl AliasPrefixRewrites {
         rewrites
     }
 
+    /// Every rewrite, by flattened name.
+    #[cfg(test)]
     fn to_hash_map(&self) -> HashMap<String, Path> {
-        let mut rewrites = self.base.clone_map();
+        let mut rewrites = HashMap::new();
+        self.base.for_each(|flat, path| {
+            rewrites.insert(flat.clone(), *path);
+        });
         rewrites.extend(self.local.iter().map(|(key, path)| (key.to_string(), *path)));
         for unit in &self.units {
             for (key, path) in unit.iter() {
@@ -1756,32 +1785,6 @@ impl PersistentEnv {
             })
     }
 
-    /// Extract all currently-cached modules as portable structs, plus the full
-    /// alias-rewrite table. Used by the playground to hydrate the shared
-    /// registry after a compile so subsequent compiles can reuse the typed
-    /// stdlib instead of re-loading every dependency from source.
-    pub fn extract_all_cached_modules(
-        &self,
-        ctx: &TypeContext,
-        arena: Option<&crate::parse_arena::ParseArena>,
-    ) -> (HashMap<String, PortablePersStruct>, HashMap<String, Path>) {
-        let portables: HashMap<String, PortablePersStruct> = self
-            .cache
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(name, opt)| {
-                opt.as_ref().map(|ps| {
-                    (
-                        name.clone(),
-                        portable_types::serialize_pers_struct(ps, ctx, arena),
-                    )
-                })
-            })
-            .collect();
-        (portables, self.view.alias_prefix_rewrites.to_hash_map())
-    }
-
     /// Set the load path (list of directories to search for .cmi files).
     pub fn set_load_path(&mut self, paths: Vec<PathBuf>) {
         self.set_load_path_with_display(paths.clone(), paths);
@@ -2241,9 +2244,7 @@ impl PersistentEnv {
         &mut self,
         name: &str,
         mut signature: Signature,
-        ps_filename: String,
-        ps_deprecated: Option<String>,
-        ps_crcs: Vec<(String, Option<[u8; 16]>)>,
+        origin: UnitOrigin,
         ctx: &TypeContext,
     ) -> PersStruct {
         let module_path = Path::pident(Ident::create_persistent(name));
@@ -2273,9 +2274,10 @@ impl PersistentEnv {
         PersStruct {
             ps_name: name.to_string(),
             ps_sig: signature,
-            ps_filename,
-            ps_deprecated,
-            ps_crcs,
+            ps_stamps: origin.stamps,
+            ps_filename: origin.filename,
+            ps_deprecated: origin.deprecated,
+            ps_crcs: origin.crcs,
             ps_alias_rewrites: Default::default(),
             ps_view: Default::default(),
         }
@@ -2780,9 +2782,12 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
-            preferred_path.to_string_lossy().into_owned(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: preferred_path.to_string_lossy().into_owned(),
+                deprecated,
+                crcs,
+            },
             ctx,
         ))
     }
@@ -2847,9 +2852,12 @@ impl PersistentEnv {
             return Some(self.finalize_loaded_signature(
                 name,
                 signature,
-                display_path,
-                deprecated,
-                crcs,
+                UnitOrigin {
+                    stamps: UnitStamps::Published,
+                    filename: display_path,
+                    deprecated,
+                    crcs,
+                },
                 ctx,
             ));
         }
@@ -2899,9 +2907,12 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
-            source_path.to_string_lossy().into_owned(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: source_path.to_string_lossy().into_owned(),
+                deprecated,
+                crcs,
+            },
             ctx,
         ))
     }
@@ -3171,9 +3182,12 @@ impl PersistentEnv {
         let ps = self.finalize_loaded_signature(
             name,
             signature,
-            source_filename.to_string(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: source_filename.to_string(),
+                deprecated,
+                crcs,
+            },
             ctx,
         );
         self.unhide_module(name);
@@ -3248,6 +3262,7 @@ impl PersistentEnv {
         let ps = PersStruct {
             ps_name: namespace_name.to_string(),
             ps_sig: Arc::new(sig_items),
+            ps_stamps: UnitStamps::Published,
             ps_filename: format!("{}.mlmap", namespace_name),
             ps_deprecated: None,
             ps_crcs: Vec::new(),
@@ -3693,7 +3708,6 @@ fn decode_cmj_ap_info(value: &OcamlValue) -> Option<ApInfo> {
     value.as_block_opt()?;
     Some(ApInfo {
         loc: crate::lambda::LamLoc::NONE,
-        status: ApplyStatus::Na,
     })
 }
 
@@ -3875,7 +3889,6 @@ fn decode_cmj_tag_info(value: &OcamlValue) -> Option<TagInfo> {
                 name: fields[0].as_string().to_string(),
                 num_nonconst: fields[1].as_int() as i32,
                 fields: record_fields(&fields[2])?,
-                logical_field_count: None,
                 mutable_flag: mutable_flag(&fields[3])?,
                 runtime: Box::new(block(&fields[4])?),
             }),
@@ -3884,7 +3897,7 @@ fn decode_cmj_tag_info(value: &OcamlValue) -> Option<TagInfo> {
         OcamlValue::Block(2, fields) if fields.len() == 3 => Some(TagInfo::Record(Box::new(
             crate::lambda::lam_tag_info::RecordTag {
                 fields: record_fields(&fields[0])?,
-                logical_field_count: None,
+                sparse: None,
                 mutable_flag: mutable_flag(&fields[1])?,
                 array: fields[2].as_bool(),
             },
@@ -4180,8 +4193,8 @@ fn decode_cmj_list<T>(
 /// keys live in `stamps`, other paths in `paths`.
 #[derive(Clone, Debug)]
 struct ModuleStampSubstMap {
-    stamps: HashMap<i32, (Name, Arc<Path>)>,
-    paths: HashMap<crate::types::context::SamePathKey, Arc<Path>>,
+    stamps: HashMap<IdentKey, Arc<Path>>,
+    paths: HashMap<SubstPathKey, Arc<Path>>,
 }
 
 impl Default for ModuleStampSubstMap {
@@ -4194,8 +4207,8 @@ impl Default for ModuleStampSubstMap {
 }
 
 impl ModuleStampSubstMap {
-    fn get(&self, stamp: &i32) -> Option<&(Name, Arc<Path>)> {
-        self.stamps.get(stamp)
+    fn get(&self, id: &Ident) -> Option<&Arc<Path>> {
+        self.stamps.get(&IdentKey::new(id, PathNames::Module))
     }
 
     fn is_empty(&self) -> bool {
@@ -4214,13 +4227,13 @@ impl ModuleStampSubstMap {
             return None;
         }
         self.paths
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     }
 }
 
 fn insert_module_stamp_subst(map: &mut ModuleStampSubstMap, id: &Ident, path: Path) {
     map.stamps
-        .insert(id.stamp(), (id.name_atom(), Arc::new(path)));
+        .insert(IdentKey::new(id, PathNames::Module), Arc::new(path));
 }
 
 fn nonpersistent_path_head(path: &Path) -> Option<(i32, Name)> {
@@ -4233,18 +4246,99 @@ fn nonpersistent_path_head(path: &Path) -> Option<(i32, Name)> {
     }
 }
 
+/// What an identifier is looked up by: its kind, stamp and name. OCaml keeps
+/// module types in a table of their own (compiler/ml/subst.ml:29) and compares
+/// identifiers by stamp and name (compiler/ext/ident.ml:256). The stamp alone
+/// does not tell an identifier from another: an item read from another unit
+/// keeps that unit's stamps, and each unit counts from the same number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdentKey {
+    stamp: i32,
+    kind: PathNames,
+    name: Name,
+}
+
+impl IdentKey {
+    fn new(id: &Ident, kind: PathNames) -> Self {
+        IdentKey {
+            stamp: id.stamp(),
+            kind,
+            name: id.name_atom(),
+        }
+    }
+}
+
+impl std::hash::Hash for IdentKey {
+    /// The stamp alone, which few identifiers of one table share; the name of
+    /// an identifier without one.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.stamp != 0 {
+            self.stamp.hash(state);
+        } else {
+            self.name.hash(state);
+        }
+    }
+}
+
+/// What a path that is no identifier is looked up by (`Path_map`,
+/// compiler/ml/subst.ml:27: `Path.compare`, whose identifiers compare by stamp
+/// and name). `Path::same` compares the stamp alone, which two heads read from
+/// two units can share.
+#[derive(Clone, Debug)]
+struct SubstPathKey(Path);
+
+impl SubstPathKey {
+    fn new(path: Path) -> Self {
+        SubstPathKey(path)
+    }
+}
+
+impl PartialEq for SubstPathKey {
+    /// One word for two paths that differ, one walk of the path otherwise.
+    fn eq(&self, other: &Self) -> bool {
+        fn same_heads(mut a: Path, mut b: Path) -> bool {
+            loop {
+                match (a.view(), b.view()) {
+                    (PathView::Pident(x), PathView::Pident(y)) => {
+                        return x.name_atom() == y.name_atom();
+                    }
+                    (PathView::Pdot(x, ..), PathView::Pdot(y, ..)) => (a, b) = (*x, *y),
+                    (PathView::Papply(f, x), PathView::Papply(g, y)) => {
+                        if !same_heads(*f, *g) {
+                            return false;
+                        }
+                        (a, b) = (*x, *y);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        self.0.same(&other.0) && same_heads(self.0, other.0)
+    }
+}
+
+impl Eq for SubstPathKey {}
+
+impl std::hash::Hash for SubstPathKey {
+    /// The hash of `Path::same`: one word.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.same_hash());
+    }
+}
+
 /// The type-path domain of a component substitution. In-process signatures
 /// retain qualified declaration paths as well as their original binders.
 /// Both denote the same explicit substitution entry, not equivalent spellings.
 /// OCaml `Subst.type_path` checks its Path_map before descending (subst.ml:87-94).
 #[derive(Clone, Debug)]
 struct TypeSubstPaths {
-    stamps: HashMap<i32, Path>,
-    qualified: HashMap<crate::types::context::SamePathKey, Path>,
+    /// The types and the module types; a module type also without a stamp.
+    stamps: HashMap<IdentKey, Path>,
+    qualified: HashMap<SubstPathKey, Path>,
     /// `Type_function {params; body}` replacements (subst.ml:23-25, 47-48):
     /// a constructor with this path becomes `Ctype.apply Env.empty params
     /// body args` (subst.ml:165-172).
-    functions: HashMap<crate::types::context::SamePathKey, (Vec<TypeExprRef>, TypeExprRef)>,
+    functions: HashMap<SubstPathKey, (Vec<TypeExprRef>, TypeExprRef)>,
 }
 
 impl Default for TypeSubstPaths {
@@ -4268,7 +4362,7 @@ impl TypeSubstPaths {
             return None;
         }
         self.functions
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     }
 }
 
@@ -4372,26 +4466,32 @@ fn build_subst_maps(
     let prefix = Arc::new(*module_path);
     for item in sig_items {
         match item {
-            SignatureItem::SigType(id, _, _) | SignatureItem::SigModtype(id, _) => {
+            SignatureItem::SigType(id, decl, _) => {
                 let qualified_path =
                     ctx.dotted_from_ident(prefix.clone(), *id, crate::types::path::NOPOS);
-                if let SignatureItem::SigType(_, decl, _) = item
-                    && let Some(source) = &decl.type_path
+                if let Some(source) = &decl.type_path
                     && matches!(source.view(), PathView::Pdot(..))
                 {
                     maps.type_stamp_map.qualified.insert(
-                        crate::types::context::SamePathKey::new(*source),
+                        SubstPathKey::new(*source),
                         qualified_path,
                     );
                 }
                 if id.stamp() != 0 {
                     // OCaml Subst uses identifier identity for non-persistent ids.
-                    maps.type_stamp_map.stamps.insert(id.stamp(), qualified_path);
+                    maps.type_stamp_map
+                        .stamps
+                        .insert(IdentKey::new(id, PathNames::Type), qualified_path);
                 } else {
                     // Persistent ids (stamp=0) rewrite by name.
                     maps.type_name_map
                         .insert(id.name_atom(), qualified_path);
                 }
+            }
+            SignatureItem::SigModtype(id, _) => {
+                let qualified_path =
+                    ctx.dotted_from_ident(prefix.clone(), *id, crate::types::path::NOPOS);
+                insert_modtype_subst_path(&mut maps, id, qualified_path);
             }
             SignatureItem::SigModule(id, _, _) => {
                 let qualified_path =
@@ -4415,11 +4515,18 @@ fn build_subst_maps(
 fn insert_type_subst_path(maps: &mut SubstMaps, old_id: &Ident, new_id: &Ident) {
     let new_path = Path::pident(*new_id);
     if old_id.stamp() != 0 {
-        maps.type_stamp_map.stamps.insert(old_id.stamp(), new_path);
+        maps.type_stamp_map
+            .stamps
+            .insert(IdentKey::new(old_id, PathNames::Type), new_path);
     } else {
         maps.type_name_map
             .insert(old_id.name_atom(), new_path);
     }
+}
+
+fn insert_modtype_subst_path(maps: &mut SubstMaps, old_id: &Ident, new_path: Path) {
+    let key = IdentKey::new(old_id, PathNames::ModuleType);
+    maps.type_stamp_map.stamps.insert(key, new_path);
 }
 
 fn insert_module_subst_path(maps: &mut SubstMaps, old_id: &Ident, new_id: &Ident) {
@@ -4448,12 +4555,7 @@ mod tests {
             &renamed,
             Path::pident(ctx.create_ident("Fresh")),
         );
-        let stored = maps
-            .module_stamp_map
-            .get(&renamed.stamp())
-            .unwrap()
-            .1
-            .clone();
+        let stored = maps.module_stamp_map.get(&renamed).unwrap().clone();
         let alias =
             |target: &Arc<Path>| ModuleType::MtyAlias(AliasPresence::MtaPresent, target.clone());
         let target_of = |mty: &ModuleType| match mty {
@@ -4668,6 +4770,79 @@ mod tests {
     }
 
     #[test]
+    fn items_with_one_stamp_are_told_apart_by_name_and_kind() {
+        use crate::ident::IdentFlags;
+        let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        // Items of this unit, and names read from another one with their stamps.
+        let id = |name: &str| Ident::new(name, 7, IdentFlags::NONE);
+        let own = |name: &str| Path::pident(id(name));
+        let unit = Path::pident(Ident::create_persistent("B"));
+        let modtype = |id| {
+            SignatureItem::SigModtype(
+                id,
+                ModtypeDeclaration {
+                    mtd_type: None,
+                    mtd_attributes: Vec::new(),
+                    mtd_loc: crate::types::DeclLoc::none(),
+                },
+            )
+        };
+        let module = SignatureItem::SigModule(
+            id("F"),
+            ModuleDeclaration {
+                md_type: ModuleType::MtySignature(Arc::new(Vec::new())),
+                md_attributes: Vec::new(),
+                md_loc: crate::types::DeclLoc::none(),
+                md_path: None,
+            },
+            RecStatus::TrecNot,
+        );
+        let ty = SignatureItem::SigType(
+            id("t"),
+            Arc::new(crate::types::TypeDeclaration {
+                type_params: vec![],
+                type_arity: 0,
+                type_kind: TypeKind::TypeAbstract,
+                type_private: crate::types::asttypes::PrivateFlag::Public,
+                type_manifest: None,
+                type_variance: vec![],
+                type_newtype_level: None,
+                type_loc: crate::types::DeclLoc::none(),
+                type_attributes: vec![],
+                type_immediate: false,
+                type_representation: crate::types::TypeRepresentation::Boxed,
+                type_shape: crate::types::ValueShape::Unstated,
+                type_inlined_types: vec![],
+                type_path: None,
+            }),
+            RecStatus::TrecNot,
+        );
+        let maps = build_subst_maps(&[modtype(id("S")), module, ty], &unit, &ctx);
+        for foreign in [own("e"), own("S"), Path::pdot(own("W"), "e")] {
+            let node = ctx.new_generic_constr(foreign, vec![]);
+            substitute_type_expr_path(node, maps.paths(), &ctx, &mut visit_set());
+            assert!(matches!(&*ctx.get_desc(node),
+                TypeDesc::Tconstr { path, .. } if path.same(&foreign)));
+        }
+        let node = ctx.new_generic_constr(own("t"), vec![]);
+        substitute_type_expr_path(node, maps.paths(), &ctx, &mut visit_set());
+        assert!(matches!(&*ctx.get_desc(node),
+            TypeDesc::Tconstr { path, .. } if path.same(&Path::pdot(unit, "t"))));
+        for (path, expected) in [
+            (own("S"), Path::pdot(unit, "S")),
+            (
+                Path::pdot(own("F"), "T"),
+                Path::pdot(Path::pdot(unit, "F"), "T"),
+            ),
+            (own("T"), own("T")),
+        ] {
+            let mut module_type = ModuleType::MtyIdent(path);
+            substitute_module_type_paths_with_maps(&ctx, &mut module_type, &maps);
+            assert_eq!(module_type, ModuleType::MtyIdent(expected));
+        }
+    }
+
+    #[test]
     fn renamed_substitution_targets_follow_identifier_identity() {
         use crate::types::typecore::copy_type_expr_mapping_paths;
         use crate::types::type_expr::{TypeExprRefMap};
@@ -4676,7 +4851,7 @@ mod tests {
         let new = ctx.rename_ident(&old);
         let mut maps = SubstMaps::default();
         insert_type_subst_path(&mut maps, &old, &new);
-        let mapper = |path: &Path| {
+        let mapper = |path: &Path, _: PathNames| {
             substitute_type_path(
                 &ctx,
                 path,
@@ -4714,7 +4889,7 @@ mod tests {
         assert_eq!(source, target);
         let mut types = TypeSubstPaths::default();
         types.qualified.insert(
-            crate::types::context::SamePathKey::new(source),
+            SubstPathKey::new(source),
             target,
         );
         let names = HashMap::new();
@@ -4864,15 +5039,11 @@ fn freshen_module_type_bound_idents_rec(
     match module_type {
         ModuleType::MtyIdent(path) => {
             if !maps.is_empty() {
-                // OCaml compiler/ml/subst.ml:345-348 handles `Mty_ident`
-                // through the modtype substitution table; Rust shares the
-                // type/modtype id map here, with dotted prefixes still going
-                // through `module_path` like compiler/ml/subst.ml:78-84.
-                *path = substitute_type_path(
+                // compiler/ml/subst.ml:345-348.
+                *path = substitute_modtype_path(
                     ctx,
                     path,
                     &maps.type_stamp_map,
-                    &maps.type_name_map,
                     &maps.module_stamp_map,
                     &maps.module_name_map,
                     maps.protected_module_head.as_ref(),
@@ -4951,7 +5122,7 @@ fn freshen_signature_bound_idents_rec(
             SignatureItem::SigModtype(id, _) => {
                 let old_id = *id;
                 let new_id = ctx.rename_ident(&old_id);
-                insert_type_subst_path(&mut local_maps, &old_id, &new_id);
+                insert_modtype_subst_path(&mut local_maps, &old_id, Path::pident(new_id));
                 *id = new_id;
             }
             SignatureItem::SigModule(id, _, _) => {
@@ -5017,7 +5188,7 @@ fn freshened_signature_ident_plan(
             SignatureItem::SigModtype(id, mtd) => {
                 has_nested_module_types |= mtd.mtd_type.is_some();
                 let new_id = ctx.rename_ident(id);
-                insert_type_subst_path(&mut local_maps, id, &new_id);
+                insert_modtype_subst_path(&mut local_maps, id, Path::pident(new_id));
                 new_idents.push(Some(new_id));
             }
             SignatureItem::SigModule(id, _, _) => {
@@ -5067,9 +5238,18 @@ pub(crate) fn freshened_signature_bound_idents_from_kind(
     let (new_idents, local_maps, has_nested_module_types) =
         freshened_signature_ident_plan(sig_items, ctx);
     let maps_empty = local_maps.is_empty();
-    let rewrite_type_path = |path: &Path| {
+    let rewrite_type_path = |path: &Path, names: PathNames| {
         if maps_empty {
             *path
+        } else if names == PathNames::ModuleType {
+            substitute_modtype_path(
+                ctx,
+                path,
+                &local_maps.type_stamp_map,
+                &local_maps.module_stamp_map,
+                &local_maps.module_name_map,
+                local_maps.protected_module_head.as_ref(),
+            )
         } else {
             substitute_type_path(
                 ctx,
@@ -5194,7 +5374,7 @@ pub(crate) fn substitute_signature_with_path_subst(
                 PathView::Pident(id) if id.stamp() != 0 => {
                     maps.type_stamp_map
                         .stamps
-                        .insert(id.stamp(), *target);
+                        .insert(IdentKey::new(id, PathNames::Type), *target);
                 }
                 PathView::Pident(id) => {
                     maps.type_name_map
@@ -5202,14 +5382,14 @@ pub(crate) fn substitute_signature_with_path_subst(
                 }
                 _ => {
                     maps.type_stamp_map.qualified.insert(
-                        crate::types::context::SamePathKey::new(*key),
+                        SubstPathKey::new(*key),
                         *target,
                     );
                 }
             },
             TypeReplacement::Function { params, body } => {
                 maps.type_stamp_map.functions.insert(
-                    crate::types::context::SamePathKey::new(*key),
+                    SubstPathKey::new(*key),
                     (params.clone(), *body),
                 );
             }
@@ -5226,7 +5406,7 @@ pub(crate) fn substitute_signature_with_path_subst(
             }
             _ => {
                 maps.module_stamp_map.paths.insert(
-                    crate::types::context::SamePathKey::new(*key),
+                    SubstPathKey::new(*key),
                     Arc::new(*target),
                 );
             }
@@ -5507,11 +5687,10 @@ fn substitute_module_type_paths_with_maps_mode(
 ) {
     match module_type {
         ModuleType::MtyIdent(path) => {
-            *path = substitute_type_path(
+            *path = substitute_modtype_path(
                 ctx,
                 path,
                 &maps.type_stamp_map,
-                &maps.type_name_map,
                 &maps.module_stamp_map,
                 &maps.module_name_map,
                 maps.protected_module_head.as_ref(),
@@ -5943,8 +6122,7 @@ pub fn substitute_type_paths_in_sig(
     module_path: &Path,
     ctx: &TypeContext,
 ) {
-    let maps = build_subst_maps_for_module(sig_items, module_path, ctx);
-    let type_stamp_map = &maps.type_stamp_map;
+    let mut maps = build_subst_maps_for_module(sig_items, module_path, ctx);
     // OCaml compiler/ml/env.ml:1530-1538 builds a component substitution with
     // `prefix_idents`, then compiler/ml/subst.ml:87-95 and subst.ml:303-309
     // apply it to value/type descriptions. Rust in-process saved signatures can
@@ -5954,15 +6132,24 @@ pub fn substitute_type_paths_in_sig(
     let mut direct_type_name_map = maps.type_name_map.clone();
     for item in sig_items {
         match item {
-            SignatureItem::SigType(id, _, _) | SignatureItem::SigModtype(id, _) => {
+            SignatureItem::SigType(id, _, _) => {
                 direct_type_name_map
                     .entry(id.name_atom())
-                    .or_insert_with(|| maps.type_stamp_map.stamps[&id.stamp()]);
+                    .or_insert_with(|| {
+                        maps.type_stamp_map.stamps[&IdentKey::new(id, PathNames::Type)]
+                    });
+            }
+            SignatureItem::SigModtype(id, _) => {
+                let key = IdentKey::new(id, PathNames::ModuleType);
+                let stamps = &mut maps.type_stamp_map.stamps;
+                let target = stamps[&key];
+                stamps.entry(IdentKey { stamp: 0, ..key }).or_insert(target);
             }
             _ => {}
         }
     }
     let type_name_map = direct_type_name_map;
+    let type_stamp_map = &maps.type_stamp_map;
     let module_stamp_map = &maps.module_stamp_map;
     let module_name_map = &maps.module_name_map;
     let protected_module_head = maps.protected_module_head.as_ref();
@@ -6223,13 +6410,11 @@ fn substitute_type_expr_path(
                 }
             }
             TypeDesc::Tpackage { path, args, .. } => {
-                // Package paths are module-type paths; OCaml substitutes these through
-                // `Subst.modtype`, not just module substitution.
-                let new_path = substitute_type_path(
+                // A package names a module type (`Subst.typexp`).
+                let new_path = substitute_modtype_path(
                     ctx,
                     path,
                     type_stamp_map,
-                    type_name_map,
                     module_stamp_map,
                     module_name_map,
                     protected_module_head,
@@ -6282,7 +6467,7 @@ pub fn reroot_value_description(
         ctx,
         desc.val_type,
         &mut cache,
-        &map_path,
+        &|path: &Path, _: PathNames| map_path(path),
     );
 }
 
@@ -6405,7 +6590,7 @@ pub fn build_value_subst_maps(
     module_path: &Path,
     ctx: &TypeContext,
 ) -> ValueSubstMaps {
-    let maps = build_subst_maps_for_module(sig_items, module_path, ctx);
+    let mut maps = build_subst_maps_for_module(sig_items, module_path, ctx);
     // OCaml compiler/ml/env.ml:1530-1538 builds component substitutions with
     // `prefix_idents`, then compiler/ml/subst.ml:303-309 applies
     // `Subst.value_description`. In-process persistent signatures can preserve
@@ -6414,10 +6599,18 @@ pub fn build_value_subst_maps(
     let mut direct_type_name_map = maps.type_name_map.clone();
     for item in sig_items {
         match item {
-            SignatureItem::SigType(id, _, _) | SignatureItem::SigModtype(id, _) => {
+            SignatureItem::SigType(id, _, _) => {
                 direct_type_name_map
                     .entry(id.name_atom())
-                    .or_insert_with(|| maps.type_stamp_map.stamps[&id.stamp()]);
+                    .or_insert_with(|| {
+                        maps.type_stamp_map.stamps[&IdentKey::new(id, PathNames::Type)]
+                    });
+            }
+            SignatureItem::SigModtype(id, _) => {
+                let key = IdentKey::new(id, PathNames::ModuleType);
+                let stamps = &mut maps.type_stamp_map.stamps;
+                let target = stamps[&key];
+                stamps.entry(IdentKey { stamp: 0, ..key }).or_insert(target);
             }
             _ => {}
         }
@@ -6523,9 +6716,9 @@ fn substitute_value_type_paths(
                 SignatureItem::SigType(..) => {
                     direct_type_name_map.get(&id.name_atom()).cloned().map(Arc::new)
                 }
-                SignatureItem::SigModule(..) if id.stamp() != 0 => module_stamp_map
-                    .get(&id.stamp())
-                    .map(|(_, path)| path.clone()),
+                SignatureItem::SigModule(..) if id.stamp() != 0 => {
+                    module_stamp_map.get(id).cloned()
+                }
                 SignatureItem::SigModule(..) => module_name_map.get(&id.name_atom()).cloned(),
                 _ => unreachable!(),
             }
@@ -6609,11 +6802,38 @@ fn module_path_target<'a>(
     if id.stamp() != 0 {
         let protected = protected_module_head
             .is_some_and(|(stamp, name)| *stamp == id.stamp() && name == id.name());
-        module_stamp_map
-            .get(&id.stamp())
-            .and_then(|(_, path)| (!protected).then_some(path))
+        module_stamp_map.get(id).filter(|_| !protected)
     } else {
         module_name_map.get(&id.name_atom())
+    }
+}
+
+/// `Subst.modtype_path` (compiler/ml/subst.ml:78-85): the path of a module
+/// type, an identifier replaced by the module type it is and a dotted path
+/// rebuilt around its substituted prefix. One probe a step of the path.
+fn substitute_modtype_path(
+    ctx: &TypeContext,
+    path: &Path,
+    types: &TypeSubstPaths,
+    module_stamp_map: &ModuleStampSubstMap,
+    module_name_map: &HashMap<Name, Arc<Path>>,
+    protected_module_head: Option<&(i32, Name)>,
+) -> Path {
+    match &path.view() {
+        PathView::Pident(id) => {
+            let key = IdentKey::new(id, PathNames::ModuleType);
+            types.stamps.get(&key).copied().unwrap_or(*path)
+        }
+        PathView::Pdot(..) => ctx.rebuild_dotted(path, |prefix| {
+            substitute_shared_module_path(
+                ctx,
+                prefix,
+                module_stamp_map,
+                module_name_map,
+                protected_module_head,
+            )
+        }),
+        PathView::Papply(..) => unreachable!("an application is no module type"),
     }
 }
 
@@ -6629,7 +6849,7 @@ fn substitute_type_path(
     if !type_stamp_map.qualified.is_empty()
         && let Some(target) = type_stamp_map
             .qualified
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     {
         return *target;
     }
@@ -6641,7 +6861,7 @@ fn substitute_type_path(
                 // fall back to declaration names or flattened path spelling.
                 type_stamp_map
                     .stamps
-                    .get(&ident.stamp())
+                    .get(&IdentKey::new(ident, PathNames::Type))
                     .cloned()
                     .unwrap_or(*path)
             } else {
@@ -8582,6 +8802,7 @@ mod resolution_view_tests {
                 alias_module("Again", "Unit_A"),
                 inner,
             ]),
+            ps_stamps: UnitStamps::Published,
             ps_filename: format!("{name}.res"),
             ps_deprecated: None,
             ps_crcs: Vec::new(),
