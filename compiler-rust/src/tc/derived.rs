@@ -11,12 +11,12 @@ use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty};
 use super::pattern::{constructor, literal};
 use super::scope::{
-    Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind, WarningKind,
+    Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind,
 };
 use super::unify::Clash;
 use super::walk::typetexp::AnnotState;
 use super::walk::{Scheme, UNUSED, Walker, rules};
-use super::{Declined, Stop};
+use super::Stop;
 use crate::binary_ast::derive::plan::{
     Binding, DerivedIdx, LabelUse, NO_VAR, Obligation, ObligationIdx, Owner, Plans, Predef, Site,
     SkeletonIdx, SkeletonNode, Span, TypeSource,
@@ -253,9 +253,9 @@ impl<'a> Walker<'a> {
     /// compiler/ml/typecore.ml:5138-5145). None has a place, and so none has an
     /// unused warning (`check_usage`, compiler/ml/env.ml:1774).
     ///
-    /// The attributes of a binding are `@warning`s. They have nothing to change:
-    /// of the warnings only the deprecation of a value can come from an obligation that
-    /// holds, and that declines. (R5b-5 opens them as a set)
+    /// The attributes of a binding are `@warning`s, and are not read: a unit that uses
+    /// something deprecated declines, and no other warning has the set of its place
+    /// yet. (R5b-5 opens them as a set)
     ///
     /// `Stop::General` when an obligation does not hold, whatever error its lookup
     /// left in `WalkState::error`; `Stop::Declined` when one needs what is not
@@ -276,7 +276,6 @@ impl<'a> Walker<'a> {
         let plans = arena.plans();
         self.w.derived.begin(plans);
         self.annot.st.vars.reset(self.annot.c.g.level);
-        let warnings = self.annot.scopes.warnings.len();
         let item = plans.item(idx);
         let bindings = plans.bindings(item);
         let base = self.w.values.len();
@@ -286,12 +285,6 @@ impl<'a> Walker<'a> {
             self.w.values.push(ty.0);
         }
         self.annot.c.g.end_def();
-        if self.annot.scopes.warnings[warnings..]
-            .iter()
-            .any(|row| matches!(row.kind, WarningKind::Deprecated | WarningKind::DeprecatedMember))
-        {
-            return Err(Stop::Declined(Declined::WarningAttribute));
-        }
         for (at, binding) in bindings.iter().enumerate() {
             let ty = Ty(self.w.values[base + at]);
             self.annot.c.generalize(ty);

@@ -234,16 +234,16 @@ over its three corpora (the parity fixtures, the runtime library,
 | `lambda-exits` (S4.3) | 1,454 / 1,454 | none |
 | `lambda-alias` (S4.4) | 1,454 / 1,454 | none |
 | `js-bridge` (S3.1a) | 1,341 / 1,341 | none |
-| `lower` (S3.3 to S3.9) | 1,453 / 1,454 | `shared Lambda subtree with binder` 1 |
+| `lower` (S3.3 to S3.9) | 1,454 / 1,454 | none |
 
 `lower` by corpus: fixtures 609 of 609; runtime 113 of 113;
-`tests/tests` 731 of 732 (one shared Lambda subtree with a binder, catch-only).
+`tests/tests` 732 of 732.
 The 3,735-module application lowers 3,848 of 3,848 units including its runtime.
 Its previous baseline was 3,709 of 3,848, with `loop` 136 and `let rec` 3.
 
 ```
 $ rg -U -o 'Unsupported\(\s*"[^"]*"' src/bir/lower --glob '!*tests*'
-# no matches; the remaining shared-binder fallback is in the import boundary
+# no matches
 ```
 
 ### 2.2 Stages S0 to S7 (BACKEND_REDESIGN H.1)
