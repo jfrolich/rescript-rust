@@ -16326,7 +16326,8 @@ that a program was put to the OCaml compiler; every other rule is from reading.
 182. **An external with a relative path is exported as a value** (typemod.ml:1476, typedecl.ml:1982):
      its row has no primitive, in a structure and in an interface, and no rule of a primitive
      (`walk/rules.rs`) holds for it. In OCaml the later items see it through an `include`, whose
-     inclusion check marks it as used. The typed tree needs that `include`; R5c's bridge makes it.
+     inclusion check marks it as used. Its binder has a kind of its own, `RelativeExternal`: a `let` is
+     deprecated from outside its structure only, this inside it too. The typed tree needs that `include`; R5c's bridge makes it.
 183. **Its warnings are rows** `WarningKind::External`, whose texts are in `WalkState`. A unit without
      one allocates nothing for them.
 184. **`@obj` whose result is `_`** has an object type after the resolver, so it declines as `ObjectType`

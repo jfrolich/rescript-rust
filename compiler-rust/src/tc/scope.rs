@@ -98,6 +98,10 @@ pub enum BinderKind {
     Alias,
     /// An `external`. Payload: its type.
     External,
+    /// An `external` with a path relative to its unit: a value to the items after
+    /// it and to other units (compiler/ml/typemod.ml:1476), but one that is
+    /// deprecated in its own structure too. Payload: its type.
+    RelativeExternal,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
     Type,
     /// A constructor of a variant. Payload: its member row.
@@ -126,9 +130,11 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::External => {
-                Namespace::Value
-            }
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::External
+            | BinderKind::RelativeExternal => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,

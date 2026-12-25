@@ -181,7 +181,9 @@ impl Scopes {
         let is_private = used & PRIVATIZE != 0;
         match self.binders.kind[at] {
             BinderKind::Let if used & LOCAL_VALUE != 0 => Warning::UnusedVariable { name },
-            BinderKind::Let | BinderKind::External => Warning::UnusedValueDeclaration { name },
+            BinderKind::Let | BinderKind::External | BinderKind::RelativeExternal => {
+                Warning::UnusedValueDeclaration { name }
+            }
             BinderKind::Alias => Warning::UnusedVariable { name },
             BinderKind::Variable => Warning::UnusedVariableStrict { name },
             BinderKind::Type => Warning::UnusedTypeDeclaration { name },

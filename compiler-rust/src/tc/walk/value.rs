@@ -86,7 +86,10 @@ impl<'a> Walker<'a> {
             }
         }
         let ty = self.annot.transl_type_scheme(value.pval_type)?;
-        let mut kind = BinderKind::Let;
+        let mut kind = match value.pval_prim {
+            None => BinderKind::Let,
+            Some(_) => BinderKind::RelativeExternal,
+        };
         let mut rule = 0;
         if let Some((primitive, intrinsic)) = external {
             kind = BinderKind::External;
@@ -111,7 +114,7 @@ impl<'a> Walker<'a> {
         let scopes = &mut *self.annot.scopes;
         let key = Key::new(name, Namespace::Value);
         let binder = scopes.binders.push(key, scheme, loc, kind);
-        if external.is_none() && value.pval_prim.is_some() {
+        if kind == BinderKind::RelativeExternal {
             // The inclusion that makes a value of it uses it
             // (compiler/ml/includemod.ml:61).
             scopes.binders.used[binder.0 as usize] |= USED;

@@ -244,6 +244,7 @@ impl JsNames {
                 BinderKind::Let
                 | BinderKind::Variable
                 | BinderKind::Alias
+                | BinderKind::RelativeExternal
                 | BinderKind::Module
                 | BinderKind::ModuleAlias => scopes.heads[key as usize] == binder as u32,
                 BinderKind::Extension => true,

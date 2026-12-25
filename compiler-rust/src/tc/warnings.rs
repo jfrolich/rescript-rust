@@ -166,7 +166,7 @@ impl Scopes {
         let at = binder.0 as usize;
         match self.binders.kind[at] {
             BinderKind::Let if self.binders.used[at] & LOCAL_VALUE != 0 => 26,
-            BinderKind::Let | BinderKind::External => 32,
+            BinderKind::Let | BinderKind::External | BinderKind::RelativeExternal => 32,
             BinderKind::Alias => 26,
             BinderKind::Variable => 27,
             BinderKind::Type => 34,
@@ -298,6 +298,7 @@ mod tests {
         for (kind, number) in [
             (BinderKind::Let, 32),
             (BinderKind::External, 32),
+            (BinderKind::RelativeExternal, 32),
             (BinderKind::Alias, 26),
             (BinderKind::Variable, 27),
             (BinderKind::Type, 34),
@@ -412,6 +413,7 @@ mod tests {
         for (kind, inside) in [
             (BinderKind::Let, 0),
             (BinderKind::External, 1),
+            (BinderKind::RelativeExternal, 1),
             (BinderKind::Type, 1),
         ] {
             let mut s = unit("", "");
