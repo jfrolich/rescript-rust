@@ -36,6 +36,7 @@ mod construct;
 mod expr;
 mod record;
 pub mod rows;
+pub mod rules;
 pub mod typetexp;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
@@ -103,7 +104,8 @@ pub const NONEXPANSIVE: u32 = 1;
 #[repr(C)]
 pub struct Typed {
     pub ty: Ty,
-    /// [`NONEXPANSIVE`].
+    /// [`NONEXPANSIVE`]; bits 8 to 15 are the rule of the value the node is
+    /// ([`rules`]).
     pub flags: u32,
 }
 
@@ -257,6 +259,9 @@ pub struct WalkState {
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
     pub schemes: Vec<Scheme>,
+    /// By index into `schemes`: the rule of a value of another unit
+    /// ([`rules`]). A scheme beyond the end has none.
+    pub rules: Vec<u8>,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
     /// name. Kept for the worker with `pattern_group`, which only grows.
@@ -302,6 +307,7 @@ impl WalkState {
             matching: _,
             exports,
             schemes,
+            rules,
             templates,
             named: _,
             pattern_group: _,
@@ -324,6 +330,7 @@ impl WalkState {
         variables.clear();
         exports.clear();
         schemes.clear();
+        rules.clear();
         templates.clear();
         *weak = false;
         *error = None;
