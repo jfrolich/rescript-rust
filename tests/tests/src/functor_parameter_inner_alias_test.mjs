@@ -5,7 +5,7 @@ import * as Test_utils from "./test_utils.mjs";
 import * as Functor_parameter_inner_alias from "./functor_parameter_inner_alias.mjs";
 
 Mocha.describe("Functor_parameter_inner_alias_test", () => {
-  Mocha.test("a module below an alias of the parameter", () => Test_utils.eq("File \"functor_parameter_inner_alias_test.res\", line 7, characters 6-13", [
+  Mocha.test("a module below an alias of the parameter", () => Test_utils.eq("File \"functor_parameter_inner_alias_test.res\", line 11, characters 6-13", [
     Functor_parameter_inner_alias.Lib.Al.v,
     Functor_parameter_inner_alias.Made.Typed.Q.v,
     Functor_parameter_inner_alias.Lib.Al.Deep.w,
@@ -16,6 +16,7 @@ Mocha.describe("Functor_parameter_inner_alias_test", () => {
     "deep",
     "alaldeep"
   ]));
+  Mocha.test("an alias inside that module", () => Test_utils.eq("File \"functor_parameter_inner_alias_test.res\", line 26, characters 7-14", Functor_parameter_inner_alias.Lib.Al.Deep.w, "deep"));
 });
 
 /*  Not a pure module */

@@ -18,7 +18,7 @@ Mocha.describe("Loop_control_test", () => {
       }
       values = {hd: i, tl: values};
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 23, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 25, characters 7-14", [
       1,
       3,
       4
@@ -40,7 +40,7 @@ Mocha.describe("Loop_control_test", () => {
         continue;
       }
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 40, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 42, characters 7-14", [
       1,
       3,
       4
@@ -64,7 +64,7 @@ Mocha.describe("Loop_control_test", () => {
           values = {hd: i, tl: values};
       }
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 64, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 66, characters 7-14", [
       1,
       3,
       4
@@ -81,7 +81,7 @@ Mocha.describe("Loop_control_test", () => {
       }
       values = {hd: i, tl: values};
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 82, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 84, characters 7-14", [
       0,
       2,
       3
@@ -92,7 +92,7 @@ Mocha.describe("Loop_control_test", () => {
     while (true) {
       break;
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 95, characters 7-14", false, reached);
+    Test_utils.eq("File \"loop_control_test.res\", line 97, characters 7-14", false, reached);
   });
   Mocha.test("braced continue expression in value position compiles", () => {
     let values = /* [] */0;
@@ -102,7 +102,7 @@ Mocha.describe("Loop_control_test", () => {
       }
       values = {hd: i, tl: values};
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 111, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 113, characters 7-14", [
       0,
       2,
       3
@@ -121,7 +121,7 @@ Mocha.describe("Loop_control_test", () => {
         continue;
       }
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 125, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 127, characters 7-14", [
       0,
       2,
       3
@@ -142,7 +142,7 @@ Mocha.describe("Loop_control_test", () => {
           values = {hd: i, tl: values};
       }
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 146, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 148, characters 7-14", [
       0,
       2,
       3
@@ -166,7 +166,7 @@ Mocha.describe("Loop_control_test", () => {
       }
       values = {hd: i, tl: values};
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 164, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 166, characters 7-14", [
       0,
       2,
       3
@@ -192,7 +192,7 @@ Mocha.describe("Loop_control_test", () => {
         continue;
       }
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 178, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 180, characters 7-14", [
       0,
       2,
       3
@@ -220,7 +220,7 @@ Mocha.describe("Loop_control_test", () => {
           values = {hd: i, tl: values};
       }
     }
-    Test_utils.eq("File \"loop_control_test.res\", line 199, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 201, characters 7-14", [
       0,
       2,
       3
@@ -243,7 +243,7 @@ Mocha.describe("Loop_control_test", () => {
       }
       values = {hd: i, tl: values};
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 224, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 226, characters 7-14", [
       1,
       3,
       4
@@ -266,11 +266,124 @@ Mocha.describe("Loop_control_test", () => {
       };
       values = {hd: j, tl: values};
     };
-    Test_utils.eq("File \"loop_control_test.res\", line 248, characters 7-14", [
+    Test_utils.eq("File \"loop_control_test.res\", line 250, characters 7-14", [
       1,
       2,
       3
     ], Stdlib_List.toArray(Stdlib_List.reverse(values)));
+  });
+  Mocha.test("break in a handler that two cases share leaves the loop", () => {
+    let run = (x, n) => {
+      let seen = [];
+      loop_4: for (let i = 0; i <= 2; ++i) {
+        seen.push(`${i.toString()}`);
+        let exit = 0;
+        if (typeof x !== "object") {
+          switch (x) {
+            case "A" :
+              seen.push("a");
+              break;
+            case "B" :
+              exit = 1;
+              break;
+            case "C" :
+              exit = 2;
+              break;
+            case "D" :
+            case "E" :
+              seen.push("w");
+              break;
+          }
+        } else {
+          exit = x.TAG === "F" ? 1 : 2;
+        }
+        switch (exit) {
+          case 1 :
+            if (n > 1) {
+              seen.push("x");
+            } else {
+              break loop_4;
+            }
+            break;
+          case 2 :
+            if (n > 2) {
+              seen.push("y");
+            } else {
+              seen.push("z");
+            }
+            break;
+        }
+      }
+      return seen.join(" ");
+    };
+    Test_utils.eq("File \"loop_control_test.res\", line 278, characters 7-14", "0", run("B", 1));
+    Test_utils.eq("File \"loop_control_test.res\", line 279, characters 7-14", "0", run({
+      TAG: "F",
+      _0: 1
+    }, 1));
+    Test_utils.eq("File \"loop_control_test.res\", line 280, characters 7-14", "0 x 1 x 2 x", run("B", 2));
+    Test_utils.eq("File \"loop_control_test.res\", line 281, characters 7-14", "0 z 1 z 2 z", run({
+      TAG: "G",
+      _0: 1
+    }, 1));
+    Test_utils.eq("File \"loop_control_test.res\", line 282, characters 7-14", "0 w 1 w 2 w", run("D", 1));
+  });
+  Mocha.test("break in a handler of a match on a pair leaves the loop", () => {
+    let run = (x, y, n) => {
+      let seen = [];
+      let i = 0;
+      loop_5: while (i < 4) {
+        i = i + 1 | 0;
+        seen.push(i.toString());
+        let exit = 0;
+        if (x !== undefined) {
+          if (y !== 5) {
+            if (x !== 1) {
+              if (x !== 2 || y !== 1) {
+                seen.push("q");
+              } else {
+                exit = 2;
+              }
+            } else if (y !== 1) {
+              seen.push("q");
+            } else {
+              exit = 1;
+            }
+          } else {
+            seen.push("p");
+          }
+        } else if (y !== 2) {
+          if (y !== 3) {
+            seen.push("q");
+          } else {
+            exit = 2;
+          }
+        } else {
+          exit = 1;
+        }
+        switch (exit) {
+          case 1 :
+            if (n > 1) {
+              seen.push("x");
+            } else {
+              break loop_5;
+            }
+            break;
+          case 2 :
+            if (n > 1) {
+              seen.push("y");
+            } else {
+              break loop_5;
+            }
+            break;
+        }
+      };
+      return seen.join(" ");
+    };
+    Test_utils.eq("File \"loop_control_test.res\", line 312, characters 7-14", "1", run(1, 1, 1));
+    Test_utils.eq("File \"loop_control_test.res\", line 313, characters 7-14", "1", run(undefined, 3, 1));
+    Test_utils.eq("File \"loop_control_test.res\", line 314, characters 7-14", "1 x 2 x 3 x 4 x", run(undefined, 2, 2));
+    Test_utils.eq("File \"loop_control_test.res\", line 315, characters 7-14", "1 p 2 p 3 p 4 p", run(9, 5, 1));
   });
 });
 
