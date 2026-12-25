@@ -953,24 +953,16 @@ pub fn jm0_remove_pure_subexpression(b: &mut Bir, root: NodeId) -> Option<NodeId
                 let right = results.pop().unwrap();
                 let left = results.pop().unwrap();
                 let result = match (left, right) {
+                    // The comma with other parts (js_exp_make.ml:46), J-M1 is
+                    // not asked: an `undefined` stays in it.
                     (Some(l), Some(r)) => {
-                        let value = jm1_js_seq(b, l, r);
-                        let outer = b.cold(id);
-                        let own = b.cold(value);
-                        let own_loc = b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT);
-                        let outer_loc = b.node(id).flags().contains(NodeFlags::JS_LOC_PRESENT);
-                        if let Some(outer) = outer {
-                            let cold = crate::bir::Cold {
-                                comment: own.and_then(|c| c.comment).or(outer.comment),
-                                loc: if own_loc { own.unwrap().loc } else { outer.loc },
-                            };
-                            b.set_cold(value, cold);
-                            if own_loc || outer_loc {
-                                let mut flags = b.node(value).flags();
-                                flags.0 |= NodeFlags::JS_LOC_PRESENT;
-                                b.nodes[value.index()].set_flags(flags);
-                            }
+                        let value = p::seq(b, l, r);
+                        if let Some(outer) = b.cold(id) {
+                            b.set_cold(value, outer);
                         }
+                        let mut flags = b.node(value).flags();
+                        flags.0 |= b.node(id).flags().0 & NodeFlags::JS_LOC_PRESENT;
+                        b.nodes[value.index()].set_flags(flags);
                         Some(value)
                     }
                     (Some(v), None) | (None, Some(v)) => Some(v),
@@ -1233,11 +1225,11 @@ pub fn jm7_int32_lsl(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         je4_bin(b, BinOp::Lsl, left, right)
     }
 }
-/// J-M8, E:596 int32_lsr. Literal shifts have the legacy valid-count domain.
+/// J-M8, E:596 int32_lsr. A count is taken modulo 32, as JavaScript does.
 pub fn jm8_int32_lsr(b: &mut Bir, mut left: NodeId, right: NodeId) -> NodeId {
     loop {
         if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-            let value = ((l as u32) >> (r as u32)) as i32;
+            let value = (l as u32).wrapping_shr(r as u32) as i32;
             p::retain(b, &[left, right], &[]);
             return p::int(b, value);
         }
