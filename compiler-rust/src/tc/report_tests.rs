@@ -9,14 +9,18 @@ use super::unit::{Opens, Unit};
 use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
+use crate::parser::code_frame::has_printable_range;
 
 /// The warnings whose rows `Worker::check_unit` makes and whose text is built.
 pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
 
-/// `line:first-last` as both compilers print it.
+/// `line:first-last` as both compilers print it; nothing for a place that is none.
 fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
+    if !has_printable_range(start, end) {
+        return String::new();
+    }
     let (first, last) = (start.cnum - start.bol + 1, end.cnum - end.bol);
     match (start.line == end.line, first == last) {
         (true, true) => format!("{}:{first}", start.line),
@@ -41,16 +45,25 @@ fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> 
         },
         ..unit_of(&arena, &structure)
     };
+    reports_of(side, &unit, text)
+}
+
+/// The warnings of a unit the new checker accepts.
+pub(super) fn reports_of(side: &mut NewSide, unit: &Unit<'_>, text: &str) -> Vec<String> {
     let NewSide { worker, units, .. } = side;
     let checked = worker
-        .check_unit(&unit, units)
+        .check_unit(unit, units)
         .unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
-    let reports = checked.report(&unit).expect(text);
+    let reports = checked.report(unit).expect(text);
     reports
         .iter()
         .map(|report| {
             let message = report.warning.message();
-            format!("{} {}", place(&arena, report.loc), said(message.lines()))
+            format!(
+                "{} {}",
+                place(unit.arena, report.loc),
+                said(message.lines())
+            )
         })
         .collect()
 }
@@ -63,9 +76,18 @@ fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String
         warning_specs: vec![RAISED.to_string()],
         ..Default::default()
     };
+    todays_reports_with(library, &options, text)
+}
+
+/// The warnings of a unit today's checker accepts with the options given.
+pub(super) fn todays_reports_with(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+) -> Vec<String> {
     let registry = &library.registry;
     let compiled =
-        compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None)
+        compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
             .unwrap_or_else(|error| panic!("{text}: {error}"));
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');
@@ -77,8 +99,9 @@ fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String
         .split("Warning number")
         .skip(1)
         .map(|report| {
-            let (_, report) = report.split_once("Case.res:").unwrap();
+            let (_, report) = report.split_once("Case.res").unwrap();
             let (place, message) = report.split_once('\n').unwrap();
+            let place = place.trim_start_matches(':');
             let message = message.lines().filter(|line| !line.contains(['│', '┆']));
             format!("{place} {}", said(message))
         })

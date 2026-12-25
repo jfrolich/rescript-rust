@@ -701,7 +701,7 @@ impl<'a> Walker<'a> {
     }
 
     /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
-    fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
+    pub fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
         let node = self.head_of(record);
         if node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::FieldAccessOnDict, lid.loc.0, NONE));
