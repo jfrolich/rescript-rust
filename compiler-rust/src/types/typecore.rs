@@ -1393,6 +1393,17 @@ struct DelayedAbsentCheck {
     seq: u64,
 }
 
+/// `check_application_result env exp` (typecore.ml:2281-2286), delayed for the
+/// argument of `ignore` when its type is still a variable (4504-4506).
+struct DelayedIgnoredCheck {
+    env: Env,
+    loc: LocIdx,
+    ty: TypeExprRef,
+    /// `Warnings.backup ()` at registration.
+    warning_config: WarningConfig,
+    seq: u64,
+}
+
 /// The `Delayed_checks.add_delayed_check` closure `Env.open_signature`
 /// registers for a warning-tracked open (env.ml:1843-1846).
 struct DelayedOpenCheck {
@@ -1441,6 +1452,7 @@ pub struct TypeCheckContext<'a> {
     /// Unused-case checks run when delayed checks are flushed.
     delayed_unused_checks: Vec<DelayedUnusedCheck>,
     delayed_absent_checks: Vec<DelayedAbsentCheck>,
+    delayed_ignored_checks: Vec<DelayedIgnoredCheck>,
     /// Delayed checks whose outcome Rust computes after the fact, keyed by
     /// their `Delayed_checks.add_delayed_check` registration order.
     delayed_warnings: Vec<((u64, u32), TypeCoreWarning)>,
@@ -1650,6 +1662,7 @@ impl<'a> TypeCheckContext<'a> {
             let_value_checks: Vec::new(),
             delayed_unused_checks: Vec::new(),
             delayed_absent_checks: Vec::new(),
+            delayed_ignored_checks: Vec::new(),
             delayed_warnings: Vec::new(),
             delayed_check_seq: 0,
             delayed_open_checks: Vec::new(),
@@ -2228,6 +2241,17 @@ impl<'a> TypeCheckContext<'a> {
                         is_error,
                     },
                 ));
+            }
+        }
+        for check in std::mem::take(&mut self.delayed_ignored_checks) {
+            // Every check runs after the whole unit is typed, so the type is
+            // the same one whichever check runs first.
+            let head = crate::types::ctype::expand_head(self.type_ctx, &check.env, check.ty);
+            if matches!(&*self.type_ctx.borrow_desc(head), TypeDesc::Tarrow { .. }) {
+                let warning = Warning::PartialApplication;
+                let is_error = check.warning_config.is_error(&warning);
+                self.delayed_warnings
+                    .push(((check.seq, 0), TypeCoreWarning { loc: check.loc, warning, is_error }));
             }
         }
         let mut usage = std::mem::take(&mut self.value_usage_checks)
@@ -10633,6 +10657,8 @@ fn type_application_parts(
         ExpressionDesc::Texp_ident(_, _, desc)
             if matches!(&desc.val_kind, crate::types::ValueKind::ValPrim(prim) if prim.prim_name == "%ignore")
     );
+    // `is_ignore` with one unlabeled argument (typecore.ml:2493-2501, 4496).
+    let ignores_one = is_ignore_fn && function_arity == 1 && matches!(args, [(ArgLabel::Nolabel, _)]);
     let mut remaining_args: smallvec::SmallVec<[usize; 8]> = (0..args.len()).collect();
     let mut argument_thunks: smallvec::SmallVec<[ApplyArgThunk<'_>; 6]> = smallvec::SmallVec::new();
     let mut omitted: smallvec::SmallVec<[OmittedArrow; 2]> = smallvec::SmallVec::new();
@@ -10824,6 +10850,9 @@ fn type_application_parts(
                         unify_ty,
                         Some(context),
                     )?;
+                }
+                if ignores_one {
+                    check_ignored_argument(tctx, env, &typed_arg, total_app);
                 }
                 let typed_arg = if enforce_optional {
                     let wrapped_loc = typed_arg.exp_loc;
@@ -11079,6 +11108,35 @@ fn report_unused_match_cases(
 fn delay_absent_check(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, patterns: impl Iterator<Item = TPatIdx>) {
     let seq = tctx.next_delayed_check_seq();
     tctx.delayed_absent_checks.push(DelayedAbsentCheck { patterns: patterns.collect(), env: env.cloned(), seq });
+}
+
+/// The argument of `ignore` is a function: warning 5 for a partial call of
+/// `ignore`, and for any call whose argument gets its type only later
+/// (typecore.ml:4500-4507). `ignore(f)` with `f` known to be a function is
+/// silent, as in OCaml. Cost: one `expand_head`.
+fn check_ignored_argument(tctx: &mut TypeCheckContext<'_>, env: &Env, argument: &Expression, total: bool) {
+    if !tctx.warning_config.is_active(&Warning::PartialApplication) {
+        return;
+    }
+    let ctx = tctx.type_ctx;
+    let head = crate::types::ctype::expand_head(ctx, env, argument.exp_type);
+    let (function, variable) = match &*ctx.borrow_desc(head) {
+        TypeDesc::Tarrow { .. } => (true, false),
+        TypeDesc::Tvar(..) => (false, true),
+        _ => (false, false),
+    };
+    if function && !total {
+        tctx.report_warning(argument.exp_loc, Warning::PartialApplication);
+    } else if variable {
+        let seq = tctx.next_delayed_check_seq();
+        tctx.delayed_ignored_checks.push(DelayedIgnoredCheck {
+            env: env.clone(),
+            loc: argument.exp_loc,
+            ty: argument.exp_type,
+            warning_config: tctx.warning_config.clone(),
+            seq,
+        });
+    }
 }
 
 /// [`report_unused_match_cases`] for a single unguarded pattern, such as a
@@ -22703,20 +22761,20 @@ impl Env {
                 let mod_name = arena.get_string(*mod_idx);
                 // First try local environment
                 if let Ok((access_path_hint, md)) = self.find_module_with_path(mod_name) {
-                    let (module_cache_key, scope) = path_cache_key(&access_path_hint)
-                        .map(|key| {
-                            (
-                                format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                format!("module::lident::{}::subst{}", mod_name, apply_subst as u8),
-                                None,
-                            )
-                        });
-                    if let Some(cached) = ctx.find_resolved_module_sig(&module_cache_key, scope) {
+                    // As `module_components_cache_key`: a head that is no unit
+                    // and names no module here has nothing to be kept under.
+                    let cache_key = match access_path_hint.head_opt() {
+                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) => self.module_binding(id).map(Some),
+                        None => None,
+                    }
+                    .and_then(|head| {
+                        let key = path_cache_key(&access_path_hint)?;
+                        Some((format!("module::access::{key}::subst{}", apply_subst as u8), head))
+                    });
+                    if let Some((key, head)) = &cache_key
+                        && let Some(cached) = ctx.find_resolved_module_sig(key, *head)
+                    {
                         return Some(cached);
                     }
                     if apply_subst {
@@ -22727,12 +22785,14 @@ impl Env {
                                 pers_env,
                                 ctx,
                             )?;
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            resolved_path,
-                            resolved_sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(
+                                key,
+                                *head,
+                                resolved_path,
+                                resolved_sig.clone(),
+                            );
+                        }
                         return Some((resolved_path, resolved_sig));
                     }
                     // Raw lookup: keep the declaration's signature as-is.
@@ -22744,12 +22804,9 @@ impl Env {
                     ) {
                         let path = access_path_hint;
                         let sig = Arc::new(sig);
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            path,
-                            sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(key, *head, path, sig.clone());
+                        }
                         return Some((path, sig));
                     }
                 }
@@ -29259,9 +29316,6 @@ fn partial_pred(
     let old_labels = std::mem::take(&mut tctx.generated_pattern_labels);
     let old_rests = std::mem::take(&mut tctx.generated_pattern_rests);
     let parsed = conv_counter_example(tctx, u, loc);
-    // Everything below is backtracked, so the module's unified pairs need not
-    // be copied into the snapshots.
-    let unified_pairs = tctx.unify_state.take_unified_pairs();
     let diagnostic_len = tctx.diagnostics.len();
     // `let env = ref env` (typecore.ml:1789): GADT equations added while
     // typing the counter-example go to a fresh env, not one left behind by
@@ -29302,7 +29356,6 @@ fn partial_pred(
             tctx.unify_state.take_env();
         }
     }
-    tctx.unify_state.put_back_unified_pairs(unified_pairs);
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;

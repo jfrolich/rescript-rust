@@ -1797,16 +1797,32 @@ impl<'a> Walker<'a> {
         if self.w.pats.again {
             return;
         }
-        for &binder in &self.w.variables[mark as usize..] {
-            let scopes = &mut *self.annot.scopes;
-            let at = binder.0 as usize;
-            let written = scopes.binders.kind[at] == BinderKind::Let || {
-                let loc = crate::parse_arena::LocIdx(scopes.binders.loc[at]);
-                !self.annot.arena.loc_ghost(loc)
-            };
-            if written {
-                scopes.arm(binder);
-            }
+        for at in mark as usize..self.w.variables.len() {
+            self.arm_variable(self.w.variables[at]);
+        }
+    }
+
+    /// [`Walker::arm_variables`] of one pattern of a `let`: the last variable first
+    /// (`pat_bound_idents`, compiler/ml/typedtree.ml, puts each before those it has).
+    pub fn arm_binding(&mut self, mark: u32) {
+        if self.w.pats.again {
+            return;
+        }
+        for at in (mark as usize..self.w.variables.len()).rev() {
+            self.arm_variable(self.w.variables[at]);
+        }
+    }
+
+    /// One variable of [`Walker::arm_variables`]. O(1).
+    fn arm_variable(&mut self, binder: Binder) {
+        let scopes = &mut *self.annot.scopes;
+        let at = binder.0 as usize;
+        let written = scopes.binders.kind[at] == BinderKind::Let || {
+            let loc = crate::parse_arena::LocIdx(scopes.binders.loc[at]);
+            !self.annot.arena.loc_ghost(loc)
+        };
+        if written {
+            scopes.arm(binder);
         }
     }
 }

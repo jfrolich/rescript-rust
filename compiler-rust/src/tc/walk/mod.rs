@@ -963,6 +963,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<Walk>(), 12);
         assert_eq!(std::mem::size_of::<Typed>(), 8);
+        assert_eq!(std::mem::size_of::<Ignored>(), 8);
         assert_eq!(std::mem::size_of::<Frame>(), 28);
         assert_eq!(std::mem::size_of::<Flow>(), 12);
         assert_eq!(std::mem::size_of::<Scheme>(), 8);

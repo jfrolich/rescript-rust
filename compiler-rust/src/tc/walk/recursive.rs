@@ -717,9 +717,14 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_fun(fun) => {
                 // The variables of the parameters are bound to nothing that is used.
                 let delayed = context.then(Context::DELAY);
+                // A use in a default is one in a `let` around the body.
                 for param in arena.nary_fun_params(fun).iter() {
-                    if param.p_default.is_some() {
-                        return Err(Stop::Declined(Declined::Expression));
+                    if let Some(default) = param.p_default {
+                        work.push(Check::Expression {
+                            node: default,
+                            context: delayed,
+                            into,
+                        });
                     }
                 }
                 work.push(Check::Expression {

@@ -304,11 +304,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// interning of `head` (O(head bytes)) and one dense read of the table
     /// by its text; the first read of a name adds its variable.
     pub(super) fn global_value(&mut self, head: &str) -> B::E {
+        let var = self.global_variable(head);
+        self.js.var(&mut self.arena, var)
+    }
+
+    /// The variable of the JavaScript global `head`. Cost: that of
+    /// `global_value` without the read.
+    pub(super) fn global_variable(&mut self, head: &str) -> VarId {
         let text = self.arena.intern_text(head);
         if self.external_globals.len() <= text.index() {
             self.external_globals.resize(text.index() + 1, None);
         }
-        let var = match self.external_globals[text.index()] {
+        match self.external_globals[text.index()] {
             Some(var) => var,
             None => {
                 let var = self.fresh_variable(head);
@@ -317,8 +324,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.external_globals[text.index()] = Some(var);
                 var
             }
-        };
-        self.js.var(&mut self.arena, var)
+        }
     }
 
     /// X:621 translate_scoped_module_value. O(scope segments + spelling bytes)

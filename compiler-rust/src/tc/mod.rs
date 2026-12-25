@@ -20,8 +20,6 @@ pub enum Declined {
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
-    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
-    Labels,
     /// JSX, and a component. (R5b-3)
     Jsx,
     /// A template, plain or tagged. (R5b-6)
