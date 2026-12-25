@@ -2,10 +2,10 @@
 //! as designed"). Every verdict, place and warning was OCaml's first.
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, old_judge_in, parsed, unit_of};
+use super::graph::NONE;
 use super::member_oracle::PROMISES;
 use super::pattern::{PatKind, PossibleMode};
 use super::scope::{BinderKind, Warning, WarningKind};
-use super::graph::NONE;
 use super::unit::Worker;
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
@@ -1135,14 +1135,24 @@ fn the_errors_of_promises_have_ocamls_place() {
 fn an_await_that_does_not_return_is_named_at_its_operand() {
     let library = promise_unit();
     for (text, place) in [
-        ("let f = async p => { await assert(false); let _ = p; 1 }", "assert(false)"),
-        ("let f = async () => { await (await assert(false)); 1 }", "assert(false)"),
+        (
+            "let f = async p => { await assert(false); let _ = p; 1 }",
+            "assert(false)",
+        ),
+        (
+            "let f = async () => { await (await assert(false)); 1 }",
+            "assert(false)",
+        ),
         (
             "external boom: unit => promise<'a> = \"boom\"\nlet f = async b => { switch b { | false => assert(false) | true => await boom() }; 1 }",
             "boom()",
         ),
     ] {
-        assert_eq!(warnings_in(&mut library.worker(), text), owned(&[(21, place)]), "{text}");
+        assert_eq!(
+            warnings_in(&mut library.worker(), text),
+            owned(&[(21, place)]),
+            "{text}"
+        );
     }
 }
 
