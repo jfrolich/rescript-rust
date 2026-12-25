@@ -16120,9 +16120,10 @@ A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` p
 
 **A `t#row` in a published value** (settled: as OCaml). `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])` is typed, and then the
 unit is refused at `f`, "does not match the interface (inferred signature)", since the type of `f` has `t#row` in it. An object the same.
-Put to OCaml: the refusal stands when an interface hides `f`, whether it shows `t` as it is or abstract; `array<..>` around the type changes nothing; a value
-of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
-written signature that hides `f`. So the question is asked of the values of the signature INFERRED for the unit, before an interface is compared.
+Put to OCaml, for a unit without an interface: `array<..>` around the type changes nothing; a value of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
+written signature that hides `f`. So the question is asked of the values of the signature inferred for the unit.
+With an interface it is not asked: only the written signature is compared with (typemod.ml:1831-1848). One that hides `f` is accepted, whether it shows `t` as it is or
+abstract, with warning 32 at `f`, also in a submodule; one that writes `let f: t => [> #a]` is refused at `f`. Units with an interface decline until R6f.
 
 **Finding a tag in a row.** `tests/tests` and the runtime write 343 rows: median 2 tags, 99th percentile 18, 12 rows above 8, one above 32, with 69. Of 580 object
 types and literals the median is 1 field, the largest 7. The tags of a row are one run of 20-byte `RowFieldRow`s, no chain of pointers, and a tag is
