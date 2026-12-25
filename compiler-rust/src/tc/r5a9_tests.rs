@@ -102,7 +102,7 @@ fn generated_values_publish_todays_text() {
     let registry = ModuleRegistry::new();
     let mut side = NewSide::new();
     let mut agreed = 0;
-    for seed in 0..3_000 {
+    for seed in 0..5_000 {
         let text = walk_oracle::source(&walk_oracle::generate(seed));
         let Ok(new) = published(&mut side, &text) else {
             continue;
@@ -112,7 +112,7 @@ fn generated_values_publish_todays_text() {
         assert_same_text(&text, &old, &new);
         agreed += 1;
     }
-    println!("values: {agreed} of 3000 published");
+    println!("values: {agreed} of 5000 published");
     assert!(agreed >= 700, "{agreed}");
 }
 
@@ -298,7 +298,7 @@ fn a_publication_is_linear() {
     own("constructors", 16, &|n| {
         "type t = ".to_string() + &lines(n, |at| format!("| A{at}(int)"))
     });
-    own("externals", 16, &|n| {
+    own("externals", 24, &|n| {
         lines(n, |at| format!("external f{at}: int => int = \"%f\"\n"))
     });
     own("values", 16, &|n| lines(n, |at| format!("let v{at} = 1\n")));

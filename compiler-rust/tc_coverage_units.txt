@@ -239,7 +239,7 @@ tests/tests Checked tests/tests/src/ari_regress_test.resi
 tests/tests Expression tests/tests/src/arith_syntax.res
 tests/tests Labels tests/tests/src/arity.res
 tests/tests Open tests/tests/src/arity_deopt_test.res
-tests/tests Expression tests/tests/src/arity_infer.res
+tests/tests ForeignValue tests/tests/src/arity_infer.res
 tests/tests Open tests/tests/src/array_record_test.res
 tests/tests Collection tests/tests/src/array_safe_get.res
 tests/tests Open tests/tests/src/array_subtle_test.res
@@ -306,8 +306,8 @@ tests/tests FfiExternal tests/tests/src/console_log_test.res
 tests/tests Open tests/tests/src/const_block_test.res
 tests/tests Checked tests/tests/src/const_block_test.resi
 tests/tests Constructor tests/tests/src/const_defs.res
-tests/tests Expression tests/tests/src/const_defs_test.res
-tests/tests Expression tests/tests/src/const_test.res
+tests/tests ForeignValue tests/tests/src/const_defs_test.res
+tests/tests Constructor tests/tests/src/const_test.res
 tests/tests VariantRuntime tests/tests/src/constant_constructor_equality.res
 tests/tests Match tests/tests/src/constant_switch_break.res
 tests/tests Constructor tests/tests/src/constructor_arguments.res
@@ -744,7 +744,7 @@ tests/tests Open tests/tests/src/optional_external_arg_once_test.res
 tests/tests Open tests/tests/src/optional_ffi_test.res
 tests/tests Open tests/tests/src/or_pattern_int_range_test.res
 tests/tests ForeignValue tests/tests/src/oxc_directive_semicolons.res
-tests/tests Expression tests/tests/src/oxc_jsx_children.res
+tests/tests Jsx tests/tests/src/oxc_jsx_children.res
 tests/tests Module tests/tests/src/oxc_jsx_leaves.res
 tests/tests Expression tests/tests/src/oxc_nested_nullish.res
 tests/tests FfiExternal tests/tests/src/oxc_optional_arrow.res
@@ -917,7 +917,7 @@ tests/tests ForeignValue tests/tests/src/test_char.res
 tests/tests ForeignValue tests/tests/src/test_closure.res
 tests/tests Exception tests/tests/src/test_common.res
 tests/tests Include tests/tests/src/test_const_elim.res
-tests/tests Expression tests/tests/src/test_const_propogate.res
+tests/tests ForeignValue tests/tests/src/test_const_propogate.res
 tests/tests Expression tests/tests/src/test_cpp.res
 tests/tests Expression tests/tests/src/test_cps.res
 tests/tests Expression tests/tests/src/test_demo.res

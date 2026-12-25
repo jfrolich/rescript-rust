@@ -15354,5 +15354,5 @@ Decisions:
 `IntrinsicExternal` and `ValueDeclaration` are no reasons any more. Of
 the units in both baselines 47 are checked to the end instead of 18 (runtime 16
 of 158, `tests/tests` 31 of 905); no unit that was checked declines, and under
-`both` both corpora build without a difference. Of 3,000 generated units with
-values 723 are published, each with today's text.
+`both` both corpora build without a difference. Of 5,000 generated units with
+values 734 are published, each with today's text.
