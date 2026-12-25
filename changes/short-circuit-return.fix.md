@@ -1,0 +1,1 @@
+- Compile a returned `&&` or `||` with an operand that says nothing as OCaml does: `(a && f(x)) && true` is `if (a) { return f(x); } else { return false; }`, and a recursive call there is a loop.
