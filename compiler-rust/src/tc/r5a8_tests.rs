@@ -1636,6 +1636,22 @@ fn constraints_that_lead_back_have_ocamls_answers() {
             "",
             false,
         ),
+        // Below an object or a variant of the manifest.
+        (
+            "type rec t<'a> = {\"x\": u<int>} constraint 'a = array<t<'b>> and u<'a> = [#A(array<'a>)]",
+            "",
+            true,
+        ),
+        (
+            "type rec t<'a> = {\"x\": (u<'a>, int)} constraint 'a = array<t<'b>> and u<'a> = array<u<'a>>",
+            "",
+            false,
+        ),
+        (
+            "type rec t<'a> = ([#A(u<'a>) | #B], int) constraint 'a = array<t<'b>> and u<'a> = option<u<'a>>",
+            "",
+            false,
+        ),
     ] {
         let text = format!("{group}\n{later}");
         let answer = NewSide::new().judge(&text);

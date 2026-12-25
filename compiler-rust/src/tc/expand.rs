@@ -2423,7 +2423,6 @@ impl Checker {
         if self.memo.live == 0 && self.extras.descriptors.is_empty() {
             return self.g.copy(root);
         }
-        self.merge_row_pairs(&[root], false);
         let first = self.g.nodes.len();
         let copied = self.g.copy(root);
         self.extras.copying = true;
