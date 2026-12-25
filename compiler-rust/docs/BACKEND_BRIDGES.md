@@ -102,6 +102,10 @@ side-effect reason are preserved without allocating new stamps. File-level
 directives and resolver settings are printer inputs, not JsArena fields; the
 shadow comparison must supply the same inputs to both printers.
 
+An identifier that is bound at two places, as in a default that is compiled for
+two sides, gets a variable for each; the second prints as the first
+(`VarTable::j_origin`).
+
 The bridge does not run optimizations or change the emitter. No J-level
 coverage is implied by the existing Lambda-stage ratchet. Representation limits
 are explicit `Unsupported` values: shared unbounded non-leaf nodes, repeated
