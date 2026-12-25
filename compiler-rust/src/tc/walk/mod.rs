@@ -36,6 +36,7 @@ mod construct;
 mod expr;
 mod record;
 pub mod rows;
+pub mod rowtype;
 pub mod typetexp;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.

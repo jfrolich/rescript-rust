@@ -47,6 +47,7 @@ use crate::lambda::lam_primitive::{Cst, Primitive};
 use crate::lambda::lam_stats::IdentTable;
 use crate::lambda::{ApplyStatus, Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
+use crate::ocaml_hash::{ocaml_hash_final_mix, ocaml_hash_mix_uint32, ocaml_hashtbl_hash_string};
 use tracing::info_span;
 
 use super::js_exp_make::{
@@ -6028,54 +6029,6 @@ fn ocaml_hashtbl_power_2_above(mut x: usize, n: usize) -> usize {
         x <<= 1;
     }
     x
-}
-
-fn ocaml_hash_mix_uint32(mut h: u32, mut d: u32) -> u32 {
-    d = d.wrapping_mul(0xcc9e2d51);
-    d = d.rotate_left(15);
-    d = d.wrapping_mul(0x1b873593);
-    h ^= d;
-    h = h.rotate_left(13);
-    h = h.wrapping_mul(5).wrapping_add(0xe6546b64);
-    h
-}
-
-fn ocaml_hash_final_mix(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h
-}
-
-fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut h = 0u32;
-    let mut i = 0usize;
-
-    while i + 4 <= len {
-        let word = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        h = ocaml_hash_mix_uint32(h, word);
-        i += 4;
-    }
-
-    let rem = len & 3;
-    if rem != 0 {
-        let mut word = 0u32;
-        if rem >= 3 {
-            word |= (bytes[i + 2] as u32) << 16;
-        }
-        if rem >= 2 {
-            word |= (bytes[i + 1] as u32) << 8;
-        }
-        word |= bytes[i] as u32;
-        h = ocaml_hash_mix_uint32(h, word);
-    }
-
-    h ^= len as u32;
-    ocaml_hash_final_mix(h) & 0x3fff_ffff
 }
 
 fn ocaml_hashtbl_hash_stamp_and_name(id: &Ident) -> u32 {

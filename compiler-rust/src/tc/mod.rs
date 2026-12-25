@@ -275,3 +275,5 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(all(test, debug_assertions))]
+mod r6b_tests;

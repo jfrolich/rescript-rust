@@ -37,9 +37,11 @@ use super::expand::{
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
+use super::rows::cell_node;
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
-    DECL_IMMEDIATE, DECL_PRIVATE, ConstructorArgumentsRow, DeclarationKind, EXTENDED, ExtraDescriptor, Segment, TypeDecl,
+    DECL_IMMEDIATE, DECL_PRIVATE, ConstructorArgumentsRow, DeclarationKind, EXTENDED, ExtraDescriptor, Range,
+    RowFieldKind, Segment, TypeDecl, VariantRow,
 };
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;
@@ -856,14 +858,12 @@ impl ForeignTypes {
                 node.b = self.forward[relative as usize].target;
             }
             _ if node.head & EXTENDED != 0
-                && !matches!(
+                && matches!(
                     segment.signature.descriptor_extras[node.a as usize],
-                    ExtraDescriptor::Poly | ExtraDescriptor::Univar(_)
+                    ExtraDescriptor::Package(_)
                 ) =>
             {
-                return Err(unbuilt_row(
-                    segment.signature.descriptor_extras[node.a as usize],
-                ));
+                return Err(Declined::PackageType);
             }
             CONSTR | TUPLE => {
                 let children = node.b + u32::from(node.tag() == CONSTR);
@@ -879,19 +879,39 @@ impl ForeignTypes {
                 if node.tag() == CONSTR {
                     node.a = self.named_in(c, scopes, source, row, node.a)?;
                 } else if node.head & EXTENDED != 0 {
-                    // The type of a field `'a. t`, and a variable it binds: the
-                    // description is this unit's own (`Extras::univar`).
-                    node.a = match segment.signature.descriptor_extras[node.a as usize] {
-                        ExtraDescriptor::Univar(NONE) => c.extras.univar(NONE),
+                    // The description is this unit's own, with its names.
+                    let extra = match segment.signature.descriptor_extras[node.a as usize] {
                         ExtraDescriptor::Univar(name) => {
-                            let name = scopes.names.intern(segment.text(name));
-                            c.extras.univar(name.0)
+                            let name = match name {
+                                NONE => NONE,
+                                name => scopes.names.intern(segment.text(name)).0,
+                            };
+                            node.a = c.extras.univar(name);
+                            return Ok(node);
                         }
-                        poly => {
-                            c.extras.descriptors.push(poly);
-                            c.extras.descriptors.len() as u32 - 1
+                        ExtraDescriptor::Field { name, mutability } => {
+                            let text = segment.text(name);
+                            let name = scopes.names.intern(text).0;
+                            c.extras.names.add(name, text);
+                            // A cell a field: only an open row settles one, and
+                            // a declaration's is a private type's, never written.
+                            let mutable = segment.signature.mutabilities[mutability as usize];
+                            let mutability = c.g.push(cell_node(mutable)).0;
+                            ExtraDescriptor::Field { name, mutability }
+                        }
+                        ExtraDescriptor::Variant(published) => {
+                            let published = segment.signature.variants[published as usize];
+                            ExtraDescriptor::Variant(self.variant(c, scopes, source, row, published, node)?)
+                        }
+                        extra @ (ExtraDescriptor::Object
+                        | ExtraDescriptor::Nil
+                        | ExtraDescriptor::Poly) => extra,
+                        ExtraDescriptor::Package(_) | ExtraDescriptor::Substitution => {
+                            unreachable!("a package declines above, and no `Tsubst` is published")
                         }
                     };
+                    node.a = c.extras.descriptors.len() as u32;
+                    c.extras.descriptors.push(extra);
                 }
             }
             ARROW => {
@@ -922,6 +942,48 @@ impl ForeignTypes {
             _ => unreachable!("a template holds representative nodes"),
         }
         Ok(node)
+    }
+
+    /// The row `published` of a manifest of `row`, for its variant `node`: its
+    /// tags with this unit's names, an `Either` one with the slot its reference
+    /// will have (`Extras::from_segment`), and the type it is named after. 1
+    /// step a tag, and [`ForeignTypes::named_in`].
+    fn variant(
+        &mut self,
+        c: &mut Checker,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        row: ForeignType,
+        published: VariantRow,
+        node: Node,
+    ) -> Result<u32, Declined> {
+        let start = c.extras.row_fields.len() as u32;
+        let fields = published.fields;
+        let segment = &*scopes.units[row.unit as usize].segment;
+        let mut link = node.arity();
+        for at in fields.start..fields.start + fields.len {
+            #[cfg(test)]
+            super::steps::tick();
+            let mut field = segment.signature.row_fields[at as usize];
+            let text = segment.text(field.name);
+            field.name = scopes.names.intern(text).0;
+            c.extras.names.add(field.name, text);
+            if matches!(field.kind, RowFieldKind::Either { .. }) {
+                field.link = link;
+                link += 1;
+            }
+            c.extras.row_fields.push(field);
+        }
+        let name = match published.name {
+            NONE => NONE,
+            path => self.named_in(c, scopes, source, row, path)?,
+        };
+        c.extras.variants.push(VariantRow {
+            fields: Range { start, len: fields.len },
+            name,
+            ..published
+        });
+        Ok(c.extras.variants.len() as u32 - 1)
     }
 }
 
@@ -1074,23 +1136,6 @@ fn plain_parameters(segment: &Segment, decl: TypeDecl) -> bool {
         above = relative + 1;
     }
     true
-}
-
-/// Why a type cannot be entered whose manifest has a node of a slice that is
-/// not built: the reason an annotation with the same node declines for. The
-/// kernel orders the fields of an object and the tags of a variant by their
-/// text, which it reads from a pool nothing fills in a unit yet (R6b). O(1).
-fn unbuilt_row(extra: ExtraDescriptor) -> Declined {
-    match extra {
-        ExtraDescriptor::Variant(_) => Declined::PolyVariantType,
-        ExtraDescriptor::Package(_) => Declined::PackageType,
-        ExtraDescriptor::Object
-        | ExtraDescriptor::Field { .. }
-        | ExtraDescriptor::Nil
-        | ExtraDescriptor::Univar(_)
-        | ExtraDescriptor::Poly
-        | ExtraDescriptor::Substitution => Declined::ObjectType,
-    }
 }
 
 /// The reason a path that does not end at a declaration declines for. In a

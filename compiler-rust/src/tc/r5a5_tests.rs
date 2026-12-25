@@ -309,8 +309,7 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | ...k", VariantSpread),
         ("private A | B", PrivateType),
         ("k = K | L", Reexport),
-        ("A | B(int, {\"x\": int})", ObjectType),
-        ("A | B([#a])", PolyVariantType),
+        ("A | B(int, module(S))", PackageType),
     ] {
         for text in [
             format!("type k = K | L\ntype t = {body}\n"),
@@ -333,12 +332,12 @@ fn what_is_not_built_declines_under_its_name() {
 fn a_constructor_met_twice_is_refused_before_any_argument_is_read() {
     let mut side = NewSide::new();
     assert_eq!(
-        side.judge("type t = A({\"o\": int}) | A"),
+        side.judge("type t = A(module(S)) | A"),
         Verdict::Rejected
     );
     assert_eq!(
-        side.judge("type t = A({\"o\": int}) | B"),
-        Verdict::Declined(Declined::ObjectType)
+        side.judge("type t = A(module(S)) | B"),
+        Verdict::Declined(Declined::PackageType)
     );
 }
 

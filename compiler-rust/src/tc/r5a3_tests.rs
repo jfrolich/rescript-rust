@@ -1046,7 +1046,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
 /// `Scopes::mark_type`.
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
-    use Declined::{ExtensionItem, ObjectType, PolyType, RecordAttribute, VariantRuntime};
+    use Declined::{ExtensionItem, PackageType, PolyType, RecordAttribute, VariantRuntime};
     let first: [(&str, Option<Stop>); 39] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
@@ -1065,12 +1065,12 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
         // The manifest: declined with a stub's variable bound, at the end of
         // a declaration and in the middle of one.
         (
-            "type rec a = (b as 'x, int as 'x) and b = {\"o\": int}",
-            Some(Stop::Declined(ObjectType)),
+            "type rec a = (b as 'x, int as 'x) and b = module(S)",
+            Some(Stop::Declined(PackageType)),
         ),
         (
-            "type rec a<'p> = (b<'p>, array<{\"o\": int}>) and b<'p> = 'p",
-            Some(Stop::Declined(ObjectType)),
+            "type rec a<'p> = (b<'p>, array<module(S)>) and b<'p> = 'p",
+            Some(Stop::Declined(PackageType)),
         ),
         (
             "type rec a<'p> = (array<(int, list<missing>)>, 'p)",
@@ -1111,8 +1111,8 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             Some(Stop::Error),
         ),
         (
-            "type rec a<'p> = {x: 'p, y: 'q. ('q, {\"o\": 'q}), z: b} and b = {x: int}",
-            Some(Stop::Declined(ObjectType)),
+            "type rec a<'p> = {x: 'p, y: 'q. ('q, module(S)), z: b} and b = {x: int}",
+            Some(Stop::Declined(PackageType)),
         ),
         (
             "type rec a = {x: (c as 'x, int as 'x)} and b = {x: int, y: 'q. ('q as 'y) => 'y} and c = int",
@@ -1134,12 +1134,12 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
             Some(Stop::Error),
         ),
         (
-            "type rec a<'p> = X('p, b, {\"o\": 'p}) | Z and b = X(int)",
-            Some(Stop::Declined(ObjectType)),
+            "type rec a<'p> = X('p, b, module(S)) | Z and b = X(int)",
+            Some(Stop::Declined(PackageType)),
         ),
         (
-            "type rec k = X(int) and l = Y(k) | X\ntype rec a = X(int) and b = X | W(a, {\"o\": a})",
-            Some(Stop::Declined(ObjectType)),
+            "type rec k = X(int) and l = Y(k) | X\ntype rec a = X(int) and b = X | W(a, module(S))",
+            Some(Stop::Declined(PackageType)),
         ),
         (
             "type rec a = X(b as 'x) | Y(string as 'x, 'x) and b = int",

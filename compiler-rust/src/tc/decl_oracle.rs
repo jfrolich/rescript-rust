@@ -20,7 +20,8 @@ use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
 use super::scope::{Key, UnitSource};
-use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
+use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
+use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFieldKind, Segment};
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
@@ -2763,24 +2764,19 @@ impl NewSide {
         let _ = write!(out, "&{number}(");
         let (open, close, first) = match node.tag() {
             CONSTR => {
-                match PREDEFINED.get(node.a as usize) {
-                    Some(declared) => out.push_str(declared.name),
-                    None if self.st.foreign.rows.iter().any(|row| row.type_index == node.a) => {
-                        out.push_str(&self.foreign_path(node.a));
-                    }
-                    None => match self.own_paths.get(node.a as usize) {
-                        Some(path) if !path.is_empty() => out.push_str(path),
-                        _ => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
-                    },
-                }
+                self.write_name(out, node.a);
                 if node.arity() == 0 {
                     ("", "", node.b + 1)
                 } else {
                     ("<", ">", node.b + 1)
                 }
             }
+            TUPLE if extra.is_some_and(|extra| extra != ExtraDescriptor::Poly) => {
+                self.write_extra(out, node, extra.unwrap(), nodes, seen);
+                out.push(')');
+                return;
+            }
             TUPLE if extra.is_some() => {
-                assert_eq!(extra, Some(ExtraDescriptor::Poly));
                 out.push_str("poly[");
                 for at in 1..node.arity() {
                     out.push_str(if at == 1 { "" } else { ", " });
@@ -2820,6 +2816,92 @@ impl NewSide {
         }
         out.push_str(close);
         out.push(')');
+    }
+}
+
+impl NewSide {
+    /// The path of a type.
+    fn write_name(&self, out: &mut String, type_index: u32) {
+        match PREDEFINED.get(type_index as usize) {
+            Some(declared) => out.push_str(declared.name),
+            None if self.st.foreign.rows.iter().any(|row| row.type_index == type_index) => {
+                out.push_str(&self.foreign_path(type_index));
+            }
+            None => match self.own_paths.get(type_index as usize) {
+                Some(path) if !path.is_empty() => out.push_str(path),
+                _ => out.push_str(self.scopes.names.text(self.decls.row_of(type_index).name)),
+            },
+        }
+    }
+
+    /// `Canonical::write_type` for an object, its fields and a variant.
+    fn write_extra(
+        &mut self,
+        out: &mut String,
+        node: Node,
+        extra: ExtraDescriptor,
+        nodes: Nodes,
+        seen: &mut (Vec<Ty>, Vec<Ty>),
+    ) {
+        let slot = |side: &NewSide, at: u32| side.c.g.lists[(node.b + at) as usize];
+        match extra {
+            ExtraDescriptor::Nil => out.push_str("nil"),
+            ExtraDescriptor::Object => {
+                out.push_str("object{");
+                self.write_type(out, slot(self, 0), nodes, seen);
+                out.push('}');
+            }
+            ExtraDescriptor::Field { name, mutability } => {
+                let cell = cell_repr(&self.c.g, Ty(mutability));
+                let mutable = if cell_mutable(&self.c.g, cell) { "Mutable" } else { "Immutable" };
+                let _ = write!(out, "{}[{mutable}]: ", self.scopes.names.text(Name(name)));
+                self.write_type(out, slot(self, 0), nodes, seen);
+                out.push_str("; ");
+                self.write_type(out, slot(self, 1), nodes, seen);
+            }
+            ExtraDescriptor::Variant(row) => {
+                let row = self.c.extras.variants[row as usize];
+                out.push_str("variant[");
+                for at in 0..row.fields.len {
+                    out.push_str(if at == 0 { "" } else { " | " });
+                    let field = self.c.extras.row_fields[(row.fields.start + at) as usize];
+                    let _ = write!(out, "#{}", self.scopes.names.text(Name(field.name)));
+                    match field_repr(&self.c.g, node.b, node.arity(), field).kind {
+                        RowFieldKind::Present if field.types.len == 0 => {}
+                        RowFieldKind::Present => {
+                            out.push('(');
+                            self.write_type(out, slot(self, field.types.start), nodes, seen);
+                            out.push(')');
+                        }
+                        RowFieldKind::Either { constant, matched } => {
+                            let _ = write!(out, " either constant={constant} matched={matched} (");
+                            let mut types = Vec::new();
+                            field_types(&self.c.g, node.b, node.arity(), field, &mut types);
+                            for (at, ty) in types.into_iter().enumerate() {
+                                out.push_str(if at == 0 { "" } else { ", " });
+                                self.write_type(out, ty, nodes, seen);
+                            }
+                            out.push(')');
+                        }
+                        RowFieldKind::Absent => out.push_str(" absent"),
+                    }
+                }
+                out.push_str("] more=");
+                self.write_type(out, slot(self, row.more), nodes, seen);
+                let _ = write!(out, " closed={} fixed={}", row.closed, row.fixed);
+                if row.name != NONE {
+                    out.push_str(" name=");
+                    self.write_name(out, row.name);
+                    out.push('<');
+                    for at in 0..row.name_arguments.len {
+                        out.push_str(if at == 0 { "" } else { ", " });
+                        self.write_type(out, slot(self, row.name_arguments.start + at), nodes, seen);
+                    }
+                    out.push('>');
+                }
+            }
+            other => panic!("no annotation makes {other:?}"),
+        }
     }
 }
 

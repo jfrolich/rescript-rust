@@ -21,6 +21,7 @@ use super::super::scope::{
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
 use super::super::unit::changes_warnings_any;
+use super::rowtype::RowState;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -274,6 +275,9 @@ pub struct AnnotState {
     pub frames: Vec<Frame>,
     /// The results of the children translated so far. Empty between calls.
     pub values: Vec<Ty>,
+    /// The variants and objects that are open, and their tags and fields.
+    /// (R6b)
+    pub rows_open: RowState,
     /// The type index of `option` (`Predef.path_option`), written by
     /// `decl::Decls::predefine`.
     pub option: u32,
@@ -313,6 +317,7 @@ impl AnnotState {
             rows,
             frames,
             values,
+            rows_open,
             option: _,
             underscore: _,
             option_name: _,
@@ -327,6 +332,7 @@ impl AnnotState {
         rows.clear();
         frames.clear();
         values.clear();
+        rows_open.clear();
         declared.clear();
         foreign.reset();
         path.clear();
@@ -416,9 +422,10 @@ impl Annot<'_> {
     /// Everything else stops with the `Declined` variant of
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
     /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path
-    /// [`Annot::find_type`] cannot follow or whose type it cannot enter, an
-    /// object, a polymorphic variant, a package, an extension, and a node whose
-    /// attribute changes the warnings (`WarningAttribute`).
+    /// [`Annot::find_type`] cannot follow or whose type it cannot enter, a
+    /// package, an extension, and a node whose attribute changes the warnings
+    /// (`WarningAttribute`). A polymorphic variant and an object are in
+    /// `walk/rowtype.rs`.
     ///
     /// On `Err` the two stacks are emptied, the graph's level is put back
     /// to what it was at entry (a binder raised it) and the universal
@@ -449,6 +456,7 @@ impl Annot<'_> {
         if result.is_err() {
             self.st.frames.clear();
             self.st.values.clear();
+            self.st.rows_open.clear();
             // CHECKER_REWRITE 10.12, decision 21: the level a binder
             // raised, and the binders still open.
             self.c.g.level = level;
@@ -819,17 +827,20 @@ impl Annot<'_> {
     /// 736-742): the universal variables and the used variables are
     /// emptied, the annotation translated ([`Policy::Fixed`] or
     /// [`Policy::Extensible`]), then [`Annot::globalize`].
-    /// `make_fixed_univars` (741) writes only nodes of polymorphic
-    /// variants (677-702), and an annotation that has one declines:
-    /// nothing is done for it before R6b. O(1) plus
-    /// [`Annot::transl_type`] and [`Annot::globalize`]. (R5a-2)
+    /// Then `make_fixed_univars` (741): [`Annot::fix_univars`], when a binder
+    /// made a universal variable. O(1) plus these. (R5a-2, R6b)
     pub fn transl_simple_type(&mut self, root: CoreTypeIdx, fixed: bool) -> Result<Ty, Stop> {
         // 737-738.
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
+        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
         let ty = self.transl_type(root, policy)?;
         self.globalize(fixed)?;
+        // 741: only a binder makes a universal variable.
+        if self.c.extras.univars != univars {
+            self.fix_univars(first);
+        }
         Ok(ty)
     }
 
@@ -856,12 +867,16 @@ impl Annot<'_> {
         if self.c.types.info(type_index).arity != 1 {
             return Err(Stop::Error);
         }
+        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
         let ty = self.transl_type(root, Policy::Fixed)?;
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
         self.st.values.truncate(base);
         self.globalize(true)?;
+        if self.c.extras.univars != univars {
+            self.fix_univars(first);
+        }
         result
     }
 
@@ -984,8 +999,8 @@ impl Annot<'_> {
 }
 
 /// Why the helpers of [`Annot::transl_type`] meet no other node: `Annot::enter`
-/// pushes a frame for a tuple, a constructor, an arrow, an alias and a binder
-/// only, and a name in the type namespace is a type.
+/// pushes a frame for a tuple, a constructor, an arrow, an alias, a binder, a
+/// variant and an object only, and a name in the type namespace is a type.
 const NOT_A_FRAME: &str = "a node without a frame";
 
 /// `validate_name` (compiler/ml/typetexp.ml:224-231): the name field of a
@@ -1084,7 +1099,7 @@ impl Annot<'_> {
     /// `newvar ?name ()` (compiler/ml/ctype.ml `newvar`): a variable at
     /// the current level whose serial is its index, named by the [`Name`]
     /// in `name` or by none ([`NONE`]). O(1): one node.
-    fn new_var(&mut self, name: u32) -> Ty {
+    pub(super) fn new_var(&mut self, name: u32) -> Ty {
         let level = self.c.g.level;
         self.var_at(name, level)
     }
@@ -1189,7 +1204,12 @@ impl Annot<'_> {
                 self.push_frame(node, NONE);
                 return Ok(());
             }
-            CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
+            CoreTypeDesc::Ptyp_object(_) => {
+                self.set_row(node, NO_ROW);
+                self.push_frame(node, NONE);
+                self.enter_row(&[]);
+                return Ok(());
+            }
             // typetexp.ml:394-428 up to the aliased type: the alias's
             // variable is found or made BEFORE the aliased type is
             // translated (409-411), so the aliased type's uses of the name
@@ -1223,7 +1243,12 @@ impl Annot<'_> {
                 }
                 return Ok(());
             }
-            CoreTypeDesc::Ptyp_variant(_) => return Err(Stop::Declined(Declined::PolyVariantType)),
+            CoreTypeDesc::Ptyp_variant(variant) => {
+                self.set_row(node, NO_ROW);
+                self.push_frame(node, NONE);
+                self.enter_row(variant.2.as_deref().unwrap_or_default());
+                return Ok(());
+            }
             // typetexp.ml:545-550 up to the body: `begin_def`, then a
             // variable a name (through `validate_name`, 548), each a row of
             // `univars`; then the heads, from the last variable to the
@@ -1269,12 +1294,16 @@ impl Annot<'_> {
     /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) when the
     /// walk reaches it; a parameter's own attributes are not read (326-332). O(1): for an arrow one read of the arena's
     /// table of grouped arrows; for a repeated `_` one `TypeInfo` load.
-    fn child(&self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
+    fn child(&mut self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
         let arena = self.arena;
         let next = frame.next as usize;
         Ok(match &arena.get_core_type(CoreTypeIdx(frame.node)).ptyp_desc {
             CoreTypeDesc::Ptyp_alias(alias) => (next == 0).then_some(alias.0),
             CoreTypeDesc::Ptyp_poly(poly) => (next == 0).then_some(poly.1),
+            CoreTypeDesc::Ptyp_variant(variant) => {
+                return self.row_child(&variant.0, variant.2.is_some());
+            }
+            CoreTypeDesc::Ptyp_object(object) => return self.object_child(&object.0),
             CoreTypeDesc::Ptyp_tuple(list) => arena.type_list(*list).get(next).copied(),
             CoreTypeDesc::Ptyp_constr((_, list)) => match arena.type_list(*list) {
                 // One `_`: as many times as the type has parameters (the
@@ -1388,24 +1417,26 @@ impl Annot<'_> {
                     ty
                 } else {
                     // 417-426: `instance env t`, and its proxy, when it is
-                    // a variable without a name, takes the alias's name as
-                    // written (no `validate_name`). `Btype.proxy` is the
-                    // node itself but for an object or a variant, which
-                    // decline. A `Tunivar None` proxy (424) needs a
-                    // universal variable of a closed binder reached by a
-                    // later part of the same annotation, which only an
-                    // object can hold: it declines in R5a.
+                    // a variable without a name, or a universal one, takes
+                    // the alias's name as written (no `validate_name`).
                     let name = self.st.values[base + 1].0;
                     let var = self.instance(var);
-                    let proxy = self.c.g.repr(var);
+                    let proxy = self.proxy(var);
                     let found = self.c.g.nodes[proxy.0 as usize];
                     if found.tag() == VAR && found.a == NONE {
                         self.c.g.write(proxy, Node { a: name, ..found });
+                    } else if found.head & EXTENDED != 0
+                        && self.c.extras.descriptors[found.a as usize] == ExtraDescriptor::Univar(NONE)
+                    {
+                        let a = self.c.extras.univar(name);
+                        self.c.g.write(proxy, Node { a, ..found });
                     }
                     var
                 }
             }
             CoreTypeDesc::Ptyp_poly(poly) => self.leave_poly(base, poly.0.len())?,
+            CoreTypeDesc::Ptyp_variant(variant) => self.leave_row(variant.1)?,
+            CoreTypeDesc::Ptyp_object(object) => self.leave_object(object.1),
             _ => unreachable!("{NOT_A_FRAME}"),
         })
     }
@@ -1417,7 +1448,7 @@ impl Annot<'_> {
     /// the body (554-555); then `deep_occur v ty` for every variable of
     /// the binder (560) is ONE walk of the body that marks every node it
     /// reaches (`Checker::fresh_marks`, `Graph::work` as the stack), and
-    /// per variable one load of its representative's mark: a marked
+    /// per variable one load of the mark of its [`Annot::proxy`]: a marked
     /// generic variable becomes a universal variable in place (561-563),
     /// marked and anything else is `Cannot_quantify` (`Stop::Error`,
     /// 565), unmarked is dropped. One `Poly` node, generic, slot 0 the
@@ -1457,7 +1488,7 @@ impl Annot<'_> {
         for row in first..self.st.vars.univars.len() {
             #[cfg(test)]
             super::super::steps::tick();
-            let var = self.c.g.repr(self.st.vars.univars[row].ty);
+            let var = self.proxy(self.st.vars.univars[row].ty);
             if self.c.marks[var.0 as usize] != generation {
                 continue;
             }

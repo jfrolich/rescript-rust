@@ -18,6 +18,7 @@ use super::segment::{
 };
 use super::template::Template;
 use super::unify::{Checker, Clash, Frame, FrameKind};
+use super::Declined;
 
 /// Bit 31 of [`FieldRef::name`] in [`Checker::unify_fields`]'s scratch:
 /// the name is on both sides. Name indices stay below it.
@@ -82,7 +83,8 @@ impl Extras {
             variants,
             row_fields,
             packages,
-            names: NameTexts { bytes, spans },
+            // The worker's: a name keeps its index and its text.
+            names: _,
             fields,
             session,
             holders,
@@ -112,8 +114,6 @@ impl Extras {
         variants.clear();
         row_fields.clear();
         packages.clear();
-        bytes.clear();
-        spans.clear();
         fields.clear();
         session.clear();
         holders.clear();
@@ -151,6 +151,21 @@ impl NameTexts {
     pub fn text(&self, name: u32) -> &[u8] {
         let span = self.spans[name as usize];
         &self.bytes[span.start as usize..(span.start + span.len) as usize]
+    }
+
+    /// The text of name `name` of the worker's `NameTable`, which a tag or a
+    /// field that is made has: copied the first time a worker needs it, one
+    /// load after that. Other names have no text here. (R6b)
+    pub fn add(&mut self, name: u32, text: &str) {
+        let at = name as usize;
+        if at >= self.spans.len() {
+            self.spans.resize(at + 1, Range { start: NONE, len: 0 });
+        }
+        if self.spans[at].start == NONE {
+            let start = self.bytes.len() as u32;
+            self.spans[at] = Range { start, len: text.len() as u32 };
+            self.bytes.extend_from_slice(text.as_bytes());
+        }
     }
 }
 
@@ -628,6 +643,15 @@ pub struct FieldRepr {
     /// `Either`: how many types it has (`tl @ tl'`, btype.ml:114).
     pub types: u32,
     pub kind: RowFieldKind,
+}
+
+/// Where a type stands in a variant ([`Checker::each_row_type`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowSlot {
+    Present,
+    Either,
+    More,
+    Argument,
 }
 
 /// `row_field_repr` (compiler/ml/btype.ml:112-121) of `field`, a field of
@@ -1542,6 +1566,97 @@ impl Checker {
             }
             last = more;
             node = self.open_row(more);
+        }
+    }
+
+    /// `row_repr` (compiler/ml/btype.ml:126-135) of a variant's descriptor, read
+    /// without a write: each tag as it is now, those of `node` first, then
+    /// those of each variant its `more` leads to; the answer is `row_closed`
+    /// and `row_more`, or `None` for a node that is no variant. O(tags +
+    /// chains), 1 step a tag. (R6b)
+    pub fn read_row(
+        &mut self,
+        mut node: Node,
+        mut each: impl FnMut(u32, FieldRepr),
+    ) -> Option<(bool, Ty)> {
+        let mut found = None;
+        while node.head & EXTENDED != 0
+            && let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize]
+        {
+            let row = self.extras.variants[row as usize];
+            for at in row.fields.start..row.fields.start + row.fields.len {
+                #[cfg(test)]
+                super::steps::tick();
+                let field = self.extras.row_fields[at as usize];
+                each(field.name, field_repr(&self.g, node.b, node.arity(), field));
+            }
+            let more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            found = Some((row.closed, more));
+            node = self.g.nodes[more.0 as usize];
+        }
+        found
+    }
+
+    /// The object or the polymorphic variant `node` is, as the reason a
+    /// declaration declines for that has one below a parameter: its parts have no
+    /// place of their own, so none is found again by its index (R6b). O(1).
+    pub fn unplaced(&self, node: Node) -> Option<Declined> {
+        if node.head & EXTENDED == 0 {
+            return None;
+        }
+        match self.extras.descriptors[node.a as usize] {
+            ExtraDescriptor::Object | ExtraDescriptor::Field { .. } => Some(Declined::ObjectType),
+            ExtraDescriptor::Variant(_) => Some(Declined::PolyVariantType),
+            ExtraDescriptor::Package(_) => Some(Declined::PackageType),
+            ExtraDescriptor::Nil
+            | ExtraDescriptor::Univar(_)
+            | ExtraDescriptor::Poly
+            | ExtraDescriptor::Substitution => None,
+        }
+    }
+
+    /// `Tobject _ | Tvariant _`: below one a type may hold itself (`rec_ok`,
+    /// compiler/ml/typedecl.ml:953-957). O(1).
+    pub fn breaks_cycles(&self, node: Node) -> bool {
+        node.head & EXTENDED != 0
+            && matches!(
+                self.extras.descriptors[node.a as usize],
+                ExtraDescriptor::Object | ExtraDescriptor::Variant(_)
+            )
+    }
+
+    /// `iter_row` of the variant `node` alone (compiler/ml/btype.ml:224-246):
+    /// each type of a tag, `more`, which can be a variant of its own, and the
+    /// arguments of the name. The references of its `Either` tags are no types.
+    /// O(slots + chains).
+    pub fn each_row_type(&self, node: Node, mut each: impl FnMut(Ty, RowSlot)) {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            unreachable!("a variant node");
+        };
+        let row = self.extras.variants[row as usize];
+        let list = |slots: Range| {
+            let first = (node.b + slots.start) as usize;
+            &self.g.lists[first..first + slots.len as usize]
+        };
+        for at in row.fields.start..row.fields.start + row.fields.len {
+            let field = self.extras.row_fields[at as usize];
+            let now = field_repr(&self.g, node.b, node.arity(), field);
+            match now.kind {
+                RowFieldKind::Absent => {}
+                RowFieldKind::Present if now.first.0 == NONE => {}
+                RowFieldKind::Present => each(now.first, RowSlot::Present),
+                RowFieldKind::Either { .. } => {
+                    each_field_types(&self.g, node.b, node.arity(), field, |types| {
+                        for &ty in types {
+                            each(ty, RowSlot::Either);
+                        }
+                    });
+                }
+            }
+        }
+        each(list(Range { start: row.more, len: 1 })[0], RowSlot::More);
+        for &argument in list(row.name_arguments) {
+            each(argument, RowSlot::Argument);
         }
     }
 
