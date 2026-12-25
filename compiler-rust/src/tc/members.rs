@@ -1082,12 +1082,14 @@ impl<'a> Walker<'a> {
             let key = Key::new(name, Namespace::Label);
             if let Some(owner) = fitting {
                 // The type that fits the first label is, for a label with the
-                // same qualifier, the innermost that fits too.
+                // same qualifier, the innermost that fits too. A path does not
+                // see what is opened.
                 let position = self.position(owner, name).expect("it has every label");
-                let (owner, position) = match self.opened(key, owner, place)? {
-                    Some(opened) => opened,
-                    None => (owner, position),
+                let opened = match qualifier {
+                    Some(_) => None,
+                    None => self.opened(key, owner, place)?,
                 };
+                let (owner, position) = opened.unwrap_or((owner, position));
                 let member = self.member(owner, position)?;
                 self.decls.uses.chosen.push(member);
                 continue;
