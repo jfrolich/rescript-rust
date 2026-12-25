@@ -29,6 +29,7 @@ use crate::diagnostics::{Warning, WarningConfig};
 use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
 use crate::ident::Ident;
 use crate::location::Location;
+use crate::ocaml_hash::ocaml_hashtbl_hash_string;
 use crate::parse_arena::{LidentIdx, LocIdx, Located, ParseArena, StrIdx};
 use crate::parser::ast::{
     ArgLabel, Attributes, Constant as ParsedConstant, Expression as ParsedExpression,
@@ -177,24 +178,6 @@ fn ocaml_hashtbl_power_2_above(mut x: usize, n: usize) -> usize {
     x
 }
 
-fn ocaml_hash_mix_uint32(mut h: u32, mut d: u32) -> u32 {
-    d = d.wrapping_mul(0xcc9e2d51);
-    d = d.rotate_left(15);
-    d = d.wrapping_mul(0x1b873593);
-    h ^= d;
-    h = h.rotate_left(13);
-    h.wrapping_mul(5).wrapping_add(0xe6546b64)
-}
-
-fn ocaml_hash_final_mix(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h
-}
-
 fn generalizable_at_level(ctx: &TypeContext, level: i32, ty: TypeExprRef) -> bool {
     fn check(ctx: &TypeContext, level: i32, ty: TypeExprRef,
         visited: &mut crate::types::type_marks::TypeNodeTable<()>) -> bool {
@@ -214,35 +197,6 @@ fn generalizable_at_level(ctx: &TypeContext, level: i32, ty: TypeExprRef) -> boo
     // compiler/ml/typecore.ml:2104-2120: visit each node once without
     // changing the levels of the graph being checked.
     check(ctx, level, ty, &mut crate::types::type_marks::visit_set())
-}
-
-fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut h = 0u32;
-    let mut i = 0usize;
-
-    while i + 4 <= len {
-        let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        h = ocaml_hash_mix_uint32(h, w);
-        i += 4;
-    }
-
-    let rem = len & 3;
-    if rem != 0 {
-        let mut w = 0u32;
-        if rem >= 3 {
-            w |= (bytes[i + 2] as u32) << 16;
-        }
-        if rem >= 2 {
-            w |= (bytes[i + 1] as u32) << 8;
-        }
-        w |= bytes[i] as u32;
-        h = ocaml_hash_mix_uint32(h, w);
-    }
-
-    h ^= len as u32;
-    ocaml_hash_final_mix(h) & 0x3fff_ffff
 }
 
 /// Match OCaml `Hashtbl.create 17` + `Hashtbl.fold` traversal order.
@@ -1561,11 +1515,6 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
-    /// Cached semantic module types from Tmod_apply, keyed by parsed module
-    /// expression location.  Ensures that a second lookup for the same functor
-    /// application reuses the types with correct path substitutions.
-    pub(crate) module_expr_semantic_types:
-        HashMap<crate::parse_arena::LocIdx, crate::types::decl::ModuleType>,
     /// Depth inside applicative functor bodies.
     /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
     pub(crate) applicative_functor_body_depth: usize,
@@ -1732,7 +1681,6 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
-            module_expr_semantic_types: HashMap::new(),
             applicative_functor_body_depth: 0,
         }
     }
@@ -7534,10 +7482,12 @@ fn type_record_pat_rest(
         args_out
     };
 
-    // Btype.newgenty (Tconstr (rest_path, rest_type_args, ref Mnil)).
+    // `Btype.newgenty` (typecore_record_rest.ml:135-137): each use of the rest
+    // copies this node. One node for all uses would be bound to a GADT instance
+    // by the first, and refuse the others.
     let rest_type_expr = tctx
         .type_ctx
-        .new_constr(rest_path, rest_type_args.clone());
+        .new_generic_constr(rest_path, rest_type_args.clone());
 
     // check_not_private for the annotation declaration.
     if rest_annotation_decl.type_private == crate::types::asttypes::PrivateFlag::Private {
@@ -7559,20 +7509,12 @@ fn type_record_pat_rest(
     }
 
     // Extract the instantiated concrete typedecl behind the rest annotation.
-    let rest_extract = match record_rest_extract_instantiated_concrete_typedecl(
+    let rest_extract = record_rest_extract_instantiated_concrete_typedecl(
         tctx,
         env,
         rest_type_lid.loc,
         rest_type_expr,
-    ) {
-        Ok(result) => result,
-        Err(_) => {
-            return rest_err(
-                rest_type_lid.loc,
-                RecordRestError::NotRecord(rest_type_longident.clone()),
-            );
-        }
-    };
+    )?;
     let Some(rest_decl) = rest_extract else {
         return rest_err(
             rest_type_lid.loc,
@@ -7629,16 +7571,16 @@ fn type_record_pat_rest(
         .collect();
 
     // resolve_source_record.
-    let source_result =
-        record_rest_extract_instantiated_concrete_typedecl(tctx, env, loc, record_ty);
-    let (source_fields, tag_exclusion) = match source_result {
-        Ok(Some(source_decl)) => {
+    let source_decl =
+        record_rest_extract_instantiated_concrete_typedecl(tctx, env, loc, record_ty)?;
+    let (source_fields, tag_exclusion) = match source_decl {
+        Some(source_decl) => {
             match record_rest_source_fields_and_repr(tctx.type_ctx, &source_decl) {
                 Ok(v) => v,
                 Err(err) => return rest_err(loc, err),
             }
         }
-        Ok(None) | Err(_) => {
+        None => {
             // unify record_ty with rest_type_expr, then read fields off rest_decl.
             unify_pattern_types(tctx, rest_type_lid.loc, record_ty, rest_type_expr)?;
             match record_rest_source_fields_and_repr(tctx.type_ctx, &rest_decl) {
@@ -14780,6 +14722,9 @@ fn record_labels_satisfy_closed(
 
 #[derive(Clone)]
 struct RecordLabelDescriptionsInfo {
+    /// The record type, and whether its declaration is an abbreviation too.
+    path: Path,
+    has_manifest: bool,
     /// The registered `lbl_all` array of `labels`.
     family: crate::types::LabelArrayRef,
     labels: Arc<Vec<crate::types::LabelDescription>>,
@@ -14787,6 +14732,11 @@ struct RecordLabelDescriptionsInfo {
 }
 
 impl RecordLabelDescriptionsInfo {
+    /// Whether this is type `path` and has no expansion. O(1).
+    fn never_expands(&self, path: &Path) -> bool {
+        !self.has_manifest && self.path.same(path)
+    }
+
     #[inline]
     fn label_by_name(&self, name: &str) -> Option<crate::types::LabelDescription> {
         self.summary
@@ -15749,6 +15699,11 @@ fn type_record(
                                 ctx,
                                 env_label.lbl_res,
                                 record_ty,
+                                |path| {
+                                    disambiguation_label_descriptions
+                                        .as_ref()
+                                        .is_some_and(|info| info.never_expands(path))
+                                },
                             );
                         }
                         label_param_subst.as_ref().map(|subst| {
@@ -18851,23 +18806,10 @@ fn type_pack(
         }
         package_mty
     };
-    let constraint_arg_mty =
+    let arg_mty =
         crate::types::typemod::decl_module_type_from_typed_module_expr_for_constraint_arg(
             &typed_module,
         );
-    let arg_mty = constraint_arg_mty
-        .clone()
-        .or_else(|| {
-            crate::types::typemod::extract_module_type_from_mod_expr_with_ctx(
-                &tctx.typed,
-                &typed_module,
-                Some(&package_env),
-                ctx,
-            )
-        })
-        .unwrap_or(crate::types::decl::ModuleType::MtySignature(
-            std::sync::Arc::new(vec![]),
-        ));
     // OCaml compiler/ml/typemod.ml:1710-1719 calls `wrap_constraint` for
     // every packed module.
     // typemod.ml `wrap_constraint`: an inclusion failure is `Not_included`
@@ -24795,6 +24737,8 @@ fn build_record_label_descriptions_info(
         extract_concrete_record_type_info(record_ty, env, pers_env, ctx)?;
     let family = find_type_label_family(&record_path, &decl, env, pers_env, ctx)?;
     Some(RecordLabelDescriptionsInfo {
+        path: record_path,
+        has_manifest: decl.type_manifest.is_some(),
         family,
         labels: ctx.label_family(family)?,
         summary: ctx.label_family_summary(family)?,
@@ -27421,27 +27365,6 @@ pub(crate) fn lookup_module_in_resolved_path(
         },
     )
     .flatten()
-}
-
-pub(crate) fn copy_resolved_module_signature_for_path(
-    module_path: &Path,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> Option<(Path, crate::types::decl::Signature)> {
-    with_resolved_module_components_for_path_with_cache_mode(
-        module_path,
-        env,
-        pers_env,
-        ctx,
-        ComponentLookupApi::FindModule,
-        |components| {
-            (
-                *components.access_path(),
-                copy_lookup_signature_for_subst(components.signature(), ctx),
-            )
-        },
-    )
 }
 
 pub(crate) fn lookup_modtype_in_resolved_path(

@@ -34,10 +34,6 @@ pub enum Declined {
     Raw,
     /// `try`, `assert`, an exception pattern. (R5b-6)
     Try,
-    /// A polymorphic variant, built or matched. (R6b)
-    VariantExpression,
-    /// An object, a member of one read or written. (R6b)
-    ObjectExpression,
     /// `(e :> t)`. (R6b)
     Coercion,
     /// `(type t) => ..`. (R6c)
@@ -51,7 +47,6 @@ pub enum Declined {
     /// `module type`. (R6d)
     ModuleType,
     /// `open`. (R5b)
-    Open,
     /// `include`. (R6d)
     Include,
     /// `exception`. (R6e)
@@ -205,6 +200,7 @@ pub(crate) mod foreign;
 pub(crate) mod members;
 #[allow(dead_code)]
 pub(crate) mod pattern;
+pub(crate) mod tag_pattern;
 #[allow(dead_code)]
 pub(crate) mod possible;
 #[allow(dead_code)]
@@ -288,9 +284,15 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(all(test, debug_assertions))]
+mod r6b_oracle;
+#[cfg(all(test, debug_assertions))]
+mod r6b_tests;
 #[cfg(test)]
 mod r5a9_tests;
 #[cfg(test)]
 mod r6e_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod structure_tests;

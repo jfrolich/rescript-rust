@@ -10,7 +10,7 @@ mod patterns;
 use self::builder::Builder;
 use super::super::names::READ;
 use super::super::scope::{BinderKind, Scopes};
-use super::super::segment::Segment;
+use super::super::segment::{ExtraDescriptor, Segment};
 use super::super::unit::{Checked, Item, Items, Unit, exported};
 use super::members::external;
 use super::to_old::own_signature;
@@ -156,12 +156,20 @@ impl Tree for TypedSignature {
 }
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
-/// [`tree`] cannot decline. A unit with a warning is not (decision 162).
-/// `Checked::report`.
+/// [`tree`] cannot decline. A unit with a warning is not (decision 162), nor is one with
+/// a module or an `open`, whose items and expressions have no tree here, or with a
+/// polymorphic variant, an object, a coercion or a pattern `...t`: [`tree`] has no form
+/// for them yet. `Checked::report`, and one comparison a descriptor of the unit's types.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    checked
-        .report(unit)
-        .is_ok_and(|warnings| warnings.is_empty())
+    let plain = |extra: &ExtraDescriptor| {
+        matches!(extra, ExtraDescriptor::Poly | ExtraDescriptor::Univar(_))
+    };
+    !checked.w.modules
+        && !checked.w.rows.formless
+        && checked.c.extras.descriptors.iter().all(plain)
+        && checked
+            .report(unit)
+            .is_ok_and(|warnings| warnings.is_empty())
 }
 
 /// The tree of the unit held, for which [`has_tree`] said yes, and `segment` its
@@ -193,7 +201,7 @@ pub(crate) fn tree<T: Tree>(
     let held = split.1;
     let (typed, loaded) = (&mut check.typed, &mut check.persistent_env);
     let mut builder = Builder::new(split, ctx, typed, unit.arena, &env, loaded);
-    let (mut ends, mut arities) = (held.values.iter(), held.w.arities.iter());
+    let (mut ends, mut arities) = (held.w.item_ends.iter(), held.w.arities.iter());
     // The values of the items before, in `WalkState::exports`.
     let mut bound = 0;
     for at in 0..unit.items.len() {
@@ -317,6 +325,7 @@ pub(crate) fn tree<T: Tree>(
             Item::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
             }
+            Item::Module(_) | Item::Open(_) => unreachable!("`has_tree`"),
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
         items.push(TypedItem { desc, loc });

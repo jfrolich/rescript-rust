@@ -1,0 +1,1 @@
+- Rust compiler: give each use of a value of another module a type of its own when the type was found after the value's binding, as in `let state = ref(None)`. One use could name the type for the next ones, and a valid program was refused when that name was private to a module.

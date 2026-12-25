@@ -285,7 +285,8 @@ fn place_location_free_warnings(
 /// Publish the signature a compilation registered for `module_name`. In
 /// signature check mode the publication is also compared with the frozen
 /// shared graph and reported; a difference fails the compilation. `checked` is
-/// what the new checker published of the unit, compared under `Both`.
+/// what the new checker published of the unit: compared under `Both`, and under
+/// `New` what a reader of the unit on the new road gets.
 #[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
@@ -295,7 +296,7 @@ fn publish_signature(
     type_ctx: &TypeContext,
     arena: &ParseArena,
     publication: SignaturePublicationMode,
-    checked: Option<&crate::tc::segment::Segment>,
+    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
@@ -305,10 +306,15 @@ fn publish_signature(
     } else {
         (env.extract_module_update(module_name, type_ctx, Some(arena), publication), None)
     };
-    if options.checker == CheckerChoice::Both
-        && let Some(unit) = &unit
-    {
-        crate::tc::bridge::from_old::check_published(unit, checked).map_err(anyhow::Error::msg)?;
+    if let Some(unit) = &unit {
+        use crate::tc::bridge::from_old::{check_published, hold_segment};
+        match (options.checker, checked) {
+            (CheckerChoice::Both, checked) => {
+                check_published(unit, checked.as_deref()).map_err(anyhow::Error::msg)?;
+            }
+            (CheckerChoice::New, Some(segment)) => hold_segment(unit, segment, type_ctx),
+            _ => {}
+        }
     }
     Ok((unit, report))
 }
@@ -545,7 +551,8 @@ struct Accepted<'a, T> {
     published: Option<crate::tc::segment::Segment>,
     /// What [`type_structure_two_modes`] hands to its continuation, when the rest of
     /// the compile takes it from the new checker.
-    typed: Option<(TypeCheckContext<'a>, T, Env)>,
+    /// With its publication.
+    typed: Option<(TypeCheckContext<'a>, T, Env, crate::tc::segment::Segment)>,
 }
 
 /// What the new checker says of a unit, or why it did not
@@ -596,11 +603,14 @@ where
         },
         |checked, deprecated| {
             if unit.options.checker == CheckerChoice::Both {
-                let published = checked.publish(&checked_unit, deprecated);
-                return Accepted { published: Some(published), typed: None };
+                // One with a module of its own publishes nothing yet, and is not compared.
+                let published = checked.publish(&checked_unit, deprecated).ok();
+                return Accepted { published, typed: None };
             }
-            if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
-                let why = if unit.whole_tree { "its tree is read" } else { "a warning" };
+            let kept = unit.whole_tree.map(|reader| format!("{reader:?}")).or_else(|| {
+                (!rows::has_tree(checked, &checked_unit)).then(|| "a warning or a module".to_string())
+            });
+            if let Some(why) = kept {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
                 return Accepted { published: None, typed: None };
             }
@@ -610,9 +620,9 @@ where
             tctx.derived_census = syntax.arena.derived_census.clone();
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated);
+                let segment = checked.publish(&checked_unit, deprecated).expect("`has_tree`");
                 let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
-                (tctx, typed, env)
+                (tctx, typed, env, segment)
             });
             Accepted { published: None, typed }
         },
@@ -6877,7 +6887,7 @@ fn compile_source_to_js_with_options_inner(
         CheckUnit { filename, options, registry: None,
             module_name: current_unit_name.as_deref(), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env(), has_interface: None, whole_tree: true },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: None, whole_tree: Some(TreeReader::Tool) },
         UnitSyntax::new(parser.arena(), &structure, options),
         (parser.arena().plans().item_count() > 0).then_some(&fallback as &dyn Fn() -> Result<GeneralSyntax<Structure>>),
         |tctx, env, syntax| {
@@ -8162,7 +8172,7 @@ pub fn typecheck_interface_source(
         CheckUnit { filename, options, registry: None,
             module_name: current_unit_name.as_deref(), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false), whole_tree: true },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false), whole_tree: Some(TreeReader::Tool) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(parser.arena(), &signature, options),
         None,
@@ -10467,9 +10477,8 @@ struct CheckUnit<'a> {
     /// Whether the implementation has an interface; `None` when only the disk
     /// can say. Read by the new checker alone.
     has_interface: Option<bool>,
-    /// The continuation reads every type of the typed tree or how a type is
-    /// written, which only today's checker gives.
-    whole_tree: bool,
+    /// Who reads, after the check, what only today's checker gives.
+    whole_tree: Option<TreeReader>,
 }
 
 /// The syntax one attempt of a unit is checked from: the unit's first tree,
@@ -10545,8 +10554,9 @@ struct AttemptOutput {
     publication: AttemptPublication,
     mode: crate::types::context::CheckMode,
     signature_report: Option<Box<crate::cmi::signature_check::PreparedReport>>,
-    /// What the new checker published of the unit; `None` under `Old`.
-    checked: Option<std::rc::Rc<crate::tc::segment::Segment>>,
+    /// What the new checker published of the unit; `None` under `Old`, and for a unit it
+    /// did not accept.
+    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10660,7 +10670,7 @@ enum NewRoad<S, R> {
     Old {
         offered: CheckerAnswer<()>,
         /// Shared by the attempts, each of which publishes today's signature anew.
-        published: Option<std::rc::Rc<crate::tc::segment::Segment>>,
+        published: Option<std::sync::Arc<crate::tc::segment::Segment>>,
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
         /// The syntax of the unit without plans, when one of them did not hold.
@@ -10702,7 +10712,7 @@ where
         }
         NewAttempts::Old { offered, published, next_scope } => NewRoad::Old {
             offered,
-            published: published.map(std::rc::Rc::new),
+            published: published.map(std::sync::Arc::new),
             next_scope,
             general: general.into_inner(),
         },
@@ -10735,7 +10745,7 @@ where
         answer = offer_unit_to_checker(unit, syntax, made);
     }
     let old = |offered, published| NewAttempts::Old { offered, published, next_scope: None };
-    let (tctx, typed, env) = match answer {
+    let (tctx, typed, env, segment) = match answer {
         Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
         Ok(Ok(Accepted { published, .. })) => return old(Ok(Ok(())), published),
         Ok(Err(stop)) => return old(Ok(Err(stop)), None),
@@ -10743,6 +10753,7 @@ where
     };
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
+    reports.checked = Some(std::sync::Arc::new(segment));
     let output = {
         let type_ctx = made.get().expect("the context of the tree");
         let output = finish(type_ctx, tctx, Ok((typed, env)), syntax, &mut reports);
@@ -10768,13 +10779,33 @@ where
     NewAttempts::Compiled(output)
 }
 
-/// Whether the continuation of an in-process compile reads what only today's checker
-/// gives: GenType, a reader of typed trees, and the printers of the typed tree. O(1).
-fn reads_whole_tree(options: &CompilerOptions) -> bool {
-    options.typed_trees.is_some()
-        || options.capture_intermediates
-        || (options.gentype_config.is_some() && !options.check_only)
-        || options.dumps.iter().any(|kind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs))
+/// Who reads every type of a typed tree, or how a type is written, which only today's
+/// checker gives. The name is the reason logged as `tc-kept`.
+#[derive(Clone, Copy, Debug)]
+enum TreeReader {
+    /// GenType, for a unit with an annotation or one that such a unit reaches.
+    GenType,
+    /// `-dtypedtree` and the captured intermediates.
+    Dump,
+    /// A reader of typed trees, and the callers that compile one file or a module.
+    Tool,
+}
+
+/// The reader of the typed tree after an in-process compile. O(1).
+///
+/// GenType looks at no tree of a unit that the build's plan says nobody needs
+/// (`gentype::main`, `unneeded_artifact`): it removes a stale file, by its path.
+fn tree_reader(options: &CompilerOptions) -> Option<TreeReader> {
+    let dumped = |kind: &DumpKind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs);
+    if options.typed_trees.is_some() {
+        Some(TreeReader::Tool)
+    } else if options.capture_intermediates || options.dumps.iter().any(dumped) {
+        Some(TreeReader::Dump)
+    } else if options.gentype_config.is_some() && !options.check_only && options.gentype_declarations_needed {
+        Some(TreeReader::GenType)
+    } else {
+        None
+    }
 }
 
 /// The one attempt loop of a unit: check it with diagnostic-only snapshots
@@ -10975,7 +11006,7 @@ pub fn typecheck_structure_for_tooling(
         CheckUnit { filename, options, registry: Some(registry),
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env(), has_interface: None, whole_tree: true },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: None, whole_tree: Some(TreeReader::Tool) },
         // Tooling parses derived code as syntax: nothing to fall back from.
         UnitSyntax::new(arena, structure, options),
         None,
@@ -11028,7 +11059,7 @@ pub fn typecheck_signature_for_tooling(
         CheckUnit { filename, options, registry: Some(registry),
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false), whole_tree: true },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false), whole_tree: Some(TreeReader::Tool) },
         UnitSyntax::new(arena, signature, options),
         None,
         |tctx, env, syntax| transl_signature(tctx, env, syntax.arena, syntax.tree),
@@ -11173,7 +11204,7 @@ fn compile_until_js(
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface),
-            whole_tree: reads_whole_tree(options) },
+            whole_tree: tree_reader(options) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -11503,7 +11534,7 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.as_deref())?;
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.take())?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -12269,7 +12300,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false),
-            whole_tree: reads_whole_tree(options) },
+            whole_tree: tree_reader(options) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,
@@ -12526,7 +12557,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         type_ctx,
         arena,
         SignaturePublicationMode::Eager,
-        attempt_output.checked.as_deref(),
+        attempt_output.checked.take(),
     )?;
     attempt_output.signature_report(signature_report)?;
 
@@ -12569,7 +12600,7 @@ mod tests {
                 super::CheckUnit { filename: "Attempt.res", options: &options,
                     registry: Some(&super::ModuleRegistry::new()), module_name: Some("Attempt"),
                     file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                    mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: true },
+                    mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: Some(TreeReader::Tool) },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 None,
                 |tctx, env, syntax| {
@@ -12613,7 +12644,7 @@ mod tests {
             let unit = super::CheckUnit {
                 filename: "Warnings.res", options: &options, registry: None, module_name: None,
                 file_config: &file_config, frontend_warning_specs: &leading, derived_plans: true,
-                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: true,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
             };
             let (_, result) = super::type_structure_two_modes(
                 unit, super::UnitSyntax::new(parser.arena(), &structure, &options), None,
@@ -12652,7 +12683,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "TenThousand.res", options: &options, registry: None,
                         module_name: None, file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode: first_mode, has_interface: Some(false), whole_tree: true,
+                        frontend_warning_specs: &[], derived_plans: true, mode: first_mode, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options), None,
                     |tctx, env, syntax| {
@@ -12738,7 +12769,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "Fallback.res", options: &options, registry: None,
                         module_name: Some("Fallback"), file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: true,
+                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options),
                     Some(&fallback),
@@ -12794,7 +12825,7 @@ mod tests {
             super::CheckUnit {
                 filename: "Fallback.res", options: &options, registry: None, module_name: None,
                 file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: true,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
             },
             super::UnitSyntax::new(parser.arena(), &structure, &options),
             None,
@@ -12859,7 +12890,7 @@ mod tests {
             let (_, result) = super::type_structure_two_modes(
                 super::CheckUnit {
                     filename: "Fallback.res", options: &options, registry: None, module_name: None,
-                    file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: true,
+                    file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 Some(&fallback),
@@ -12891,7 +12922,7 @@ mod tests {
             super::CheckUnit {
                 filename: "Published.res", options: &options, registry: None, module_name: None,
                 file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: true,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
             },
             super::UnitSyntax::new(parser.arena(), &structure, &options), None,
             |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -12972,7 +13003,7 @@ mod tests {
                 super::CheckUnit {
                     filename: "Locations.res", options: &options, registry: None,
                     module_name: None, file_config: &Default::default(),
-                    frontend_warning_specs: &[], derived_plans: true, mode: CheckMode::Success, has_interface: Some(false), whole_tree: true,
+                    frontend_warning_specs: &[], derived_plans: true, mode: CheckMode::Success, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options), None,
                 |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -13004,7 +13035,7 @@ mod tests {
                 super::CheckUnit {
                     filename: "NonGeneralizable.res", options: &options,
                     registry: None, module_name: None, file_config: &Default::default(),
-                    frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: true,
+                    frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 None,
@@ -13047,7 +13078,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "Warnings.res", options: &options,
                         registry: None, module_name: Some("Warnings"), file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: true,
+                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false), whole_tree: Some(TreeReader::Tool),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options),
                     None,
@@ -14124,6 +14155,7 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
     use super::build_name_based_coercion;
     use super::extract_file_directives_from_structure;
     use super::normalize_load_path_entry;
+    use super::TreeReader;
     use crate::ident::Ident;
     use crate::parser::{Parser, module};
     use crate::types::decl::{
