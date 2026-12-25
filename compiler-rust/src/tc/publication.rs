@@ -12,16 +12,15 @@
 
 use super::decl::{
     ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
-    ValueRow,
 };
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::rows::Extras;
-use super::scope::{Scopes, UnitSlot};
+use super::scope::{BinderKind, Key, Scopes, UnitSlot};
 use super::segment::{self, *};
 use super::segment_writer::{Writer, push, tail};
-use super::unit::{Unit, Worker};
+use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
@@ -121,9 +120,6 @@ pub struct Publisher {
     paths: Vec<u32>,
     /// By spelling (`ForeignTypes::spellings`): its path row, or `NONE`.
     spelled: Vec<u32>,
-    /// By name: the last value of the unit that has it. A name of no value of
-    /// this unit holds what an earlier one wrote, and is not asked.
-    last_value: Vec<u32>,
     /// By unit of the worker (`Scopes::units`).
     places: Vec<Option<Places>>,
     /// The modules of a path that have no row yet, innermost first.
@@ -519,7 +515,9 @@ pub(super) fn publish_unit(
         scopes,
         decls,
         st,
+        w,
         groups,
+        values,
         publisher,
         ..
     } = worker;
@@ -551,38 +549,55 @@ pub(super) fn publish_unit(
         signature: 0,
         path: push(&mut out.w.rows.paths, PathRow::Ident(ident)),
     };
-    // `simplify_signature` (compiler/ml/typemod.ml:684-697): of the values of
-    // one name the last. 1 step a value.
-    publisher
-        .last_value
-        .resize(source.scopes.names.len() as usize, NONE);
-    for (at, value) in decls.values.iter().enumerate() {
+    let mut filled = 0;
+    let (mut next_group, mut next_value) = (0, 0);
+    // The exports of the items before this one.
+    let mut bound = 0;
+    let mut arities = w.arities.iter().copied();
+    for at in 0..unit.items.len() {
         #[cfg(test)]
         super::steps::tick();
-        publisher.last_value[value.name.0 as usize] = at as u32;
-    }
-    let mut filled = 0;
-    for group in groups.iter() {
-        let Some((recursive, declarations)) = unit.items.group(group.item) else {
-            let (tree, loc) = unit.items.value(group.item).expect("a value");
-            let value = decls.values[group.first as usize];
-            if publisher.last_value[value.name.0 as usize] == group.first {
-                let first = out.w.root_count();
-                let ty = publisher.node(source.g, &mut out.graph, value.ty);
-                let ty = out.w.root(ty);
-                publisher.fill(&mut filled, &mut source, &mut out);
-                out.w.close_scheme(first);
-                write_value(
-                    &mut out,
-                    source.scopes.names.text(value.name),
-                    value,
-                    tree,
-                    loc,
-                    ty,
-                );
+        let (recursive, declarations) = match unit.items.item(unit.arena, at) {
+            Item::Types(recursive, declarations) => (recursive, declarations),
+            Item::Nothing => continue,
+            item @ (Item::Values(_) | Item::Declared(..)) => {
+                let end = values[next_value];
+                next_value += 1;
+                for &binder in &w.exports[bound as usize..end as usize] {
+                    let binders = &source.scopes.binders;
+                    let at = binder.0 as usize;
+                    let external = binders.kind[at] == BinderKind::External;
+                    let arity = external.then(|| arities.next().expect("a row an external"));
+                    // Of the values of one name the last (`simplify_signature`,
+                    // compiler/ml/typemod.ml:684-697), in an interface too.
+                    if exported(source.scopes, binder).is_none() {
+                        continue;
+                    }
+                    let first = out.w.root_count();
+                    let ty = w.schemes[binders.payload[at] as usize].ty;
+                    let ty = publisher.node(source.g, &mut out.graph, ty);
+                    let ty = out.w.root(ty);
+                    publisher.fill(&mut filled, &mut source, &mut out);
+                    out.w.close_scheme(first);
+                    let value = Value {
+                        name: source.scopes.names.text(Key(binders.key[at]).name()),
+                        loc: binders.loc[at],
+                        ty,
+                        tree: match item {
+                            Item::Declared(tree, _) => Some(tree),
+                            _ => None,
+                        },
+                        arity,
+                    };
+                    value.write(&mut out);
+                }
+                bound = end;
+                continue;
             }
-            continue;
+            Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
+        let group = groups[next_group];
+        next_group += 1;
         // Every type of the group has its path before one is read: they name
         // each other.
         let first_item = out.w.rows.ordered_items.len() as u32;
@@ -661,57 +676,73 @@ pub(super) fn publish_unit(
     out.w.finish(out.graph, row, NO_DIGEST)
 }
 
-/// The rows and the export of a value whose type is the root `ty`. O(1) plus
-/// its name and attributes. An external is exported as the primitive it is:
-/// one the resolver left as written has no path relative to its module
-/// (`no_cross_module_inline`, compiler/ml/primitive.ml:72-77).
-fn write_value(
-    out: &mut Out<'_>,
-    name: &str,
-    value: ValueRow,
-    tree: &ValueDescription,
+/// A value being written. Passed by reference, once a value.
+struct Value<'a> {
+    name: &'a str,
     loc: u32,
+    /// The root of its type.
     ty: u32,
-) {
-    let order = out.w.rows.ordered_items.len() as u32;
-    let ident = out.binder(name, order);
-    let primitive = match &tree.pval_prim {
-        Some(PrimitiveRepr::PrimName(primitive)) => {
-            let row = PrimitiveRow {
-                name: out.w.string(out.arena.get_string(*primitive)),
-                arity: value.arity as i32,
-                kind: PrimitiveKindRow::Intrinsic,
-                native_float: false,
-                from_constructor: value.from_constructor,
-            };
-            push(&mut out.w.rows.primitives, row)
-        }
-        _ => NONE,
-    };
-    // The component annotation the parser took out goes back
-    // (`Ast_helper.Val.description_attributes`).
-    let attributes = match tree.pval_jsx_component {
-        None => out.attributes(&tree.pval_attributes),
-        Some(_) => {
-            let attributes = crate::ast_jsx_component::description_attributes(out.arena, tree);
-            out.attributes(&attributes)
-        }
-    };
-    let row = segment::ValueRow {
-        ty,
-        primitive,
-        attributes,
-        loc: out.loc(loc),
-        path: push(&mut out.w.rows.paths, PathRow::Ident(ident)),
-    };
-    let declaration = push(&mut out.w.rows.values, row);
-    out.w.rows.ordered_items.push(SignatureItemRow {
-        ident,
-        declaration,
-        kind: SignatureKind::Value,
-        status: ItemStatus::Ordinary,
-    });
-    out.w.export(0, name, ExportKind::Value, declaration, order);
+    /// Its declaration; `None` for the variable of a `let`, which carries no
+    /// attribute (compiler/ml/typecore.ml:1971).
+    tree: Option<&'a ValueDescription>,
+    /// Of an external: its row of `WalkState::arities`.
+    arity: Option<u32>,
+}
+
+impl Value<'_> {
+    /// Its rows and its export. O(1) plus its name and attributes. An external
+    /// is exported as the primitive it is: one the resolver left as written has
+    /// no path relative to its module (`no_cross_module_inline`,
+    /// compiler/ml/primitive.ml:72-77).
+    fn write(&self, out: &mut Out<'_>) {
+        let order = out.w.rows.ordered_items.len() as u32;
+        let ident = out.binder(self.name, order);
+        let primitive = match (
+            self.tree.and_then(|tree| tree.pval_prim.as_ref()),
+            self.arity,
+        ) {
+            (Some(PrimitiveRepr::PrimName(primitive)), Some(arity)) => {
+                let row = PrimitiveRow {
+                    name: out.w.string(out.arena.get_string(*primitive)),
+                    arity: (arity >> 1) as i32,
+                    kind: PrimitiveKindRow::Intrinsic,
+                    native_float: false,
+                    from_constructor: arity & 1 != 0,
+                };
+                push(&mut out.w.rows.primitives, row)
+            }
+            (None, None) => NONE,
+            _ => unreachable!("an external has an arity and nothing else has"),
+        };
+        // The component annotation the parser took out goes back
+        // (`Ast_helper.Val.description_attributes`).
+        let attributes = match self.tree {
+            None => out.attributes(&[]),
+            Some(tree) if tree.pval_jsx_component.is_none() => {
+                out.attributes(&tree.pval_attributes)
+            }
+            Some(tree) => {
+                let all = crate::ast_jsx_component::description_attributes(out.arena, tree);
+                out.attributes(&all)
+            }
+        };
+        let row = segment::ValueRow {
+            ty: self.ty,
+            primitive,
+            attributes,
+            loc: out.loc(self.loc),
+            path: push(&mut out.w.rows.paths, PathRow::Ident(ident)),
+        };
+        let declaration = push(&mut out.w.rows.values, row);
+        out.w.rows.ordered_items.push(SignatureItemRow {
+            ident,
+            declaration,
+            kind: SignatureKind::Value,
+            status: ItemStatus::Ordinary,
+        });
+        out.w
+            .export(0, self.name, ExportKind::Value, declaration, order);
+    }
 }
 
 /// A declaration being written. Passed by reference, once a declaration.

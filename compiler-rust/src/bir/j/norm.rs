@@ -1151,7 +1151,7 @@ pub fn jm4_int32_add_sub(b: &mut Bir, subtract: bool, left: NodeId, right: NodeI
     );
     jm3_to_int32(b, value)
 }
-/// J-M5, E:508 int32_mul. Zero uses permissive PURE, not STRICT.
+/// J-M5, E:508 int32_mul.
 pub fn jm5_int32_mul(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
     let (l, r) = (p::int_of(b, left), p::int_of(b, right));
     if (r == Some(0) && p::pure(b, left)) || (l == Some(0) && p::pure(b, right)) {

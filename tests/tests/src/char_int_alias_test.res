@@ -15,12 +15,14 @@ let mixed = x =>
   }
 
 // `'a'` and `97` are one constant, in either spelling and at any depth.
-let bothSpellings = x =>
+let bothSpellings = (x, first) =>
   switch x {
-  | 'a' | 97 => 1
-  | 98 | 'b' => 2
-  | 'c' => 3
-  | _ => 4
+  | 'a' if first => 1
+  | 97 => 2
+  | 98 if first => 3
+  | 'b' => 4
+  | 'c' => 5
+  | _ => 6
   }
 
 let pair = (x, y) =>
@@ -36,7 +38,7 @@ let nested = x =>
   switch x {
   | Some((97, true)) => 1
   | Some(('a', false)) => 2
-  | Some(('b' .. 'd' | 100, _)) => 3
+  | Some(('b' .. 'd' | 101, _)) => 3
   | Some(_) | None => 4
   }
 
@@ -88,12 +90,13 @@ describe(__MODULE__, () => {
   })
 
   test("one constant in both spellings", () => {
-    eq(__LOC__, [97, 98, 99, 100]->Array.map(bothSpellings), [1, 2, 3, 4])
+    eq(__LOC__, [97, 98, 99, 100]->Array.map(x => bothSpellings(x, true)), [1, 3, 5, 6])
+    eq(__LOC__, ['a', 'b', 'c', 'd']->Array.map(x => bothSpellings(x, false)), [2, 4, 5, 6])
     eq(__LOC__, [1, 2, 3, 4]->Array.map(y => pair(97, y)), [1, 2, 4, 5])
     eq(__LOC__, pair('b', 2), 3)
     eq(__LOC__, nested(Some(('a', true))), 1)
     eq(__LOC__, nested(Some((97, false))), 2)
-    eq(__LOC__, nested(Some((100, false))), 3)
+    eq(__LOC__, nested(Some((101, false))), 3)
     eq(__LOC__, nested(None), 4)
   })
 

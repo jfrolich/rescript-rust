@@ -2,13 +2,12 @@
 use crate::bir::{Bir, Constant, JsPayload, NodeFlags, NodeId, PropertyKey, View};
 use crate::js_ir::{BinOp, arena::FieldPos};
 
-/// B:102 expression_has_no_side_effects and E:15 js_expr_no_side_effects.
+/// B:102 expression_has_no_side_effects (js_analyzer.ml:105).
 /// Work is O(arity), with one cached fact read per immediate operand.
 /// `None` identifies a non-J node (Var is shared between L and J).
 pub(crate) fn purity(
     b: &Bir,
     id: NodeId,
-    strict: bool,
     child: impl Fn(NodeId) -> bool,
 ) -> Option<bool> {
     let view = b.view(id);
@@ -52,8 +51,7 @@ pub(crate) fn purity(
             let op = b.node(id).aux();
             op != BinOp::Eq as u16
                 && child(left)
-                && if strict
-                    && [BinOp::Pow, BinOp::Div, BinOp::Mod]
+                && if [BinOp::Pow, BinOp::Div, BinOp::Mod]
                         .iter()
                         .any(|x| *x as u16 == op)
                 {
@@ -139,6 +137,8 @@ pub(crate) fn runs_no_code(b: &Bir, mut id: NodeId) -> bool {
             View::Var { var } => return !b.vars.flags(var).contains(crate::bir::VarFlags::JS_GLOBAL)
                 || !b.vars.name(var).as_str().contains('.'),
             View::JQualified { .. } | View::JBool | View::JStr { .. } | View::JNumber { .. } => return true,
+            // `Template_literal`: one without interpolations (js_analyzer.ml:371).
+            View::JTemplate { .. } => return b.node(id).aux() == 1,
             View::JDot { object, position, .. } if position.get().is_some() => id = object,
             _ => return false,
         }
@@ -174,12 +174,12 @@ pub(crate) fn delay_safe(b: &Bir, id: NodeId) -> bool {
 }
 
 /// X:60 duplicable. O(1): at most three immediate cached operand reads.
-/// Template literals are duplicable regardless of their interpolations, as in X.
+/// A template is duplicable without interpolations (js_of_lam_variant.ml:46).
 pub(crate) fn external_duplicable(b: &Bir, id: NodeId) -> bool {
     let child = |node: NodeId| b.j_duplicable.get(node.index()).copied().unwrap_or(false);
     match b.view(id) {
-        View::JUndefined | View::JBool | View::JNumber { .. } | View::JStr { .. }
-        | View::JTemplate { .. } | View::JQualified { .. } => true,
+        View::JUndefined | View::JBool | View::JNumber { .. } | View::JStr { .. } | View::JQualified { .. } => true,
+        View::JTemplate { .. } => b.node(id).aux() == 1,
         View::Var { var } => !b.vars.flags(var).contains(crate::bir::VarFlags::JS_GLOBAL),
         View::JDot { object, position, .. } => position.get().is_some() && child(object),
         View::JIndex { object, index } => child(object) && child(index),

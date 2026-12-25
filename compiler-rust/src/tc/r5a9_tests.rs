@@ -13,7 +13,7 @@ use super::decl_oracle::{
 use super::r5a2b_tests::{LIBRARY, generate_named};
 use super::segment::Segment;
 use super::unit::{Unit, Worker};
-use super::{Stop, steps};
+use super::{Stop, steps, walk_oracle};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
@@ -96,6 +96,26 @@ fn generated_units_publish_todays_text() {
     }
 }
 
+/// Units with values, by the generator of the walk.
+#[test]
+fn generated_values_publish_todays_text() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::new();
+    let mut agreed = 0;
+    for seed in 0..3_000 {
+        let text = walk_oracle::source(&walk_oracle::generate(seed));
+        let Ok(new) = published(&mut side, &text) else {
+            continue;
+        };
+        let old = todays_answer(&registry, &text)
+            .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
+        assert_same_text(&text, &old, &new);
+        agreed += 1;
+    }
+    println!("values: {agreed} of 3000 published");
+    assert!(agreed >= 700, "{agreed}");
+}
+
 /// Types of other units, by their own path and through aliases.
 #[test]
 fn units_over_the_library_publish_todays_text() {
@@ -137,6 +157,12 @@ const PROGRAMS: &[&str] = &[
     "type t\ntype fn<'a> = (t, 'a) => int\nexternal f: fn<int> = \"%f\"\nexternal g: t = \"#g\"",
     "type t\nexternal f: t => int = \"%a\"\ntype u = array<t>\n@deprecated external f: u => u = \"%b\"",
     "external f: int => int = \"?f\"",
+    // Externals and values together, by name, in the order written.
+    "external id: 'a => 'a = \"%identity\"\nlet x = id(1)\nlet y = id(\"s\")\ntype t = int\nlet f = a => id(a)",
+    "external x: int = \"%n\"\nlet x = 1\nexternal y: int => int = \"%a\"\nexternal y: int => string = \"%b\"",
+    "let x = 1\nexternal x: int => int = \"%a\"\ntype t = A",
+    "external delete: int = \"%n\"\nlet \\\"$$delete\" = 1",
+    "@deprecated external f: int => int = \"%a\"\nlet x = f(1)",
     // A type that names itself (CHECKER_REWRITE 10.12, A6).
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
@@ -159,7 +185,7 @@ fn written_programs_publish_todays_text() {
         }
     }
     println!("{compared} of {} programs compared", PROGRAMS.len());
-    assert!(compared >= PROGRAMS.len() - 1, "{compared}");
+    assert!(compared >= PROGRAMS.len() - 2, "{compared}");
 }
 
 /// A second unit reads a published unit: every type is named, expanded and

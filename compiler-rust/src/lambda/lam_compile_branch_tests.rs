@@ -1,6 +1,6 @@
 //! The one rule for the branches of a switch
 //! (`LambdaCompiler::compile_switch_branch_output`).
-use super::super::js_exp_make::PURITY_STEPS;
+use crate::js_ir::build::PURITY_STEPS;
 use super::*;
 use super::super::lam_compile::first_location;
 use crate::ident::IdentFlags;

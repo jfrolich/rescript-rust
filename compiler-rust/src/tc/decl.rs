@@ -20,7 +20,7 @@ use super::decl_properties::{CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properti
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
-use super::graph::{ARROW, CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
+use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
 use super::segment::{EXTENDED, ExtraDescriptor};
@@ -30,8 +30,8 @@ use super::walk::typetexp::{Annot, AnnotState};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
-    ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, PrimitiveRepr,
-    TypeDeclaration, TypeKind, ValueDescription,
+    ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, TypeDeclaration,
+    TypeKind,
 };
 
 /// [`DeclRow::kind`].
@@ -147,20 +147,6 @@ impl MemberRow {
         let first = self.types as usize;
         first..first + (self.flags >> MEMBER_ARGS_SHIFT) as usize
     }
-}
-
-/// An external or a value of an interface: 16 bytes. (R5a-9)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct ValueRow {
-    /// Its scheme, a generalized node.
-    pub ty: Ty,
-    pub name: Name,
-    /// `prim_arity` of an external.
-    pub arity: u32,
-    /// `prim_from_constructor`: the type is written as a constructor and
-    /// expands to the arrow of [`ValueRow::arity`].
-    pub from_constructor: bool,
 }
 
 /// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
@@ -289,6 +275,24 @@ pub const PREDEFINED: [Predefined; 18] = [
     predefined("taggedTemplate", false, false, &[CONTRAVARIANT, COVARIANT]),
 ];
 
+/// The type index of the predefined type `name`: its place in
+/// [`PREDEFINED`]. For constants: a name that is not there does not compile.
+pub const fn predefined_index(name: &str) -> u32 {
+    let name = name.as_bytes();
+    let mut index = 0;
+    loop {
+        let other = PREDEFINED[index].name.as_bytes();
+        let mut at = 0;
+        while at < name.len() && at < other.len() && name[at] == other[at] {
+            at += 1;
+        }
+        if at == name.len() && at == other.len() {
+            return index as u32;
+        }
+        index += 1;
+    }
+}
+
 /// The lengths of [`Decls::members`] and [`Decls::types`] when the
 /// predefined types were made. One a worker. (R5a-5)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,8 +330,6 @@ pub struct Decls {
     pub types: Vec<Ty>,
     /// The parameter nodes of every declaration.
     pub params: Vec<Ty>,
-    /// The values of the unit, in order. (R5a-9)
-    pub values: Vec<ValueRow>,
     /// Per declaration of the group being translated, from `group` on:
     /// the variable `enter_type` gave a declaration with a manifest, or
     /// `Ty(NONE)`. Empty for a group that is not recursive.
@@ -576,7 +578,6 @@ impl Decls {
             members,
             types,
             params,
-            values,
             stubs,
             group,
             group_len,
@@ -598,7 +599,6 @@ impl Decls {
         members.truncate(kept.members as usize);
         types.truncate(kept.types as usize);
         params.clear();
-        values.clear();
         stubs.clear();
         *group = 0;
         *group_len = 0;
@@ -651,64 +651,6 @@ impl Decls {
         }
         debug_assert_eq!(annot.c.g.level, level, "a group leaves the level it found");
         result
-    }
-
-    /// `transl_value_decl env loc valdecl` (compiler/ml/typedecl.ml:1928-2003)
-    /// of an external the resolver leaves as written, and of a value of an
-    /// interface: the scheme of the type, the arity of a primitive
-    /// (`parse_arity`, 1916-1925), and the binder with its unused warning
-    /// (`enter_value ~check`, 1990). `loc` is the item's (`val_loc`).
-    ///
-    /// `Null_arity_external` (1970-1975) is `Stop::Error`: an intrinsic whose
-    /// type is no arrow and whose name starts with neither `%` nor `#`.
-    ///
-    /// Cost: 1 step, `Annot::transl_type_scheme`, and for a primitive
-    /// `Checker::expand_head`. (R5a-9)
-    pub fn value(
-        &mut self,
-        annot: &mut Annot<'_>,
-        value: &ValueDescription,
-        loc: u32,
-    ) -> Result<(), Stop> {
-        #[cfg(test)]
-        super::steps::tick();
-        let ty = annot.transl_type_scheme(value.pval_type)?;
-        let mut row = ValueRow {
-            ty,
-            name: Name(NONE),
-            arity: 0,
-            from_constructor: false,
-        };
-        let mut kind = BinderKind::Let;
-        if let Some(PrimitiveRepr::PrimName(primitive)) = &value.pval_prim {
-            kind = BinderKind::External;
-            // `Ctype.get_arity` (compiler/ml/ctype.ml:4582-4585).
-            let head = annot
-                .c
-                .expand_head(ty, ExpandMode::Safe)
-                .map_err(|_| Stop::Error)?;
-            let head = annot.c.g.nodes[head.0 as usize];
-            if head.tag() == ARROW {
-                let written = annot.c.g.repr(ty);
-                row.arity = head.arity();
-                row.from_constructor = annot.c.g.nodes[written.0 as usize].tag() == CONSTR;
-            } else if !matches!(
-                annot.arena.get_string(*primitive).as_bytes().first(),
-                Some(b'%' | b'#')
-            ) {
-                return Err(Stop::Error);
-            }
-        }
-        row.name = annot.st.strs.name(
-            annot.arena,
-            &mut annot.scopes.names,
-            value.pval_name.txt,
-        );
-        self.values.push(row);
-        let key = Key::new(row.name, Namespace::Value);
-        let binder = annot.scopes.binders.push(key, ty.0, loc, kind);
-        bind_declaration(annot.arena, annot.scopes, binder);
-        Ok(())
     }
 
     /// The steps of [`Decls::check_group`], which states their cost.
@@ -1572,7 +1514,7 @@ pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u
 /// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
 /// and not for a name that starts with `_` or `#`. Whether warning 34 is on
 /// is the reporter's to ask (R5c). O(1), 1 step.
-fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
+pub(super) fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     scopes.bind(binder);
     let at = binder.0 as usize;
     let name = scopes.names.text(Key(scopes.binders.key[at]).name());
@@ -1591,7 +1533,6 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
-        assert_eq!(std::mem::size_of::<ValueRow>(), 16);
         assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
         assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
