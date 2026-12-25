@@ -3216,13 +3216,11 @@ where it calls `copy_j` or duplicates a leaf today.
   build yet. T6c and T6d build constructors for kinds that exist; they
   add none. `Kind`, `Row`, `flag`, `num` and `var` move to `emit/row.rs`,
   which T6k compiles outside tests.
-- A statement's row carries `STRICT` (the statement has no effect as
-  `js_statement_no_side_effects` reads it), computed where the statement
-  is built from the rows of what it holds. "A statement's row has no
-  other flag" (T6b) is withdrawn for this one flag; T6v adds it to the
-  builder, with its test. `export::has_toplevel_effect` reads it today by
-  reading a compound statement until its first effect, and T4f reads it
-  for every top-level statement.
+- A statement's row carries no `STRICT`, against the first form of this
+  item: `body`, `set_body` and the splice change what a compound statement
+  holds after its row was written, so the flag could say "no effect" of a
+  statement that has one. `JsStmt::effect_free` reads the statement until
+  its first effect on both implementations, one step per node.
 - A flag `JSX` (bit 7): (e).
 
 **(b) One set of call sites, two implementations.**
@@ -3441,7 +3439,7 @@ changed lines without tests.
 | T6r-f | `globals.rs`, `names.rs`, `mod.rs` | The external-shadow decision in the replay's walk | T6r-e | phases A, B | 450 | no |
 | T6u | `bir/lower/seal.rs`, `names.rs` (the call of the seal in `Replay::statements`), `lambda/lam_compile.rs` (the new side of `compile_deps_program_with_lower_check`), `bir/shadow.rs` (`prepare_lower`, `check_lower`) | F1 to F8; `JsStmt::seal` on `Rows` (the identity) | T6r | phases A, B | 450 | check mode only: needs the full output gate |
 | T4g, T4d, T4e, T4f | as their prompts will say | 11.4, "The order of the flip" | T6u, in this order | T6v | - | check mode only |
-| T6v | `bir/lower/js_oxc.rs`, `bir/lower/oracle_tests.rs`, `emit/builder.rs` (the `STRICT` flag of a statement) | `Oxc<'a>` and every function of `Js` and `JsStmt` on it | T6a to T6j, T6r | T6u, the T4 slices | 600 | no (compiled for tests) |
+| T6v | `bir/lower/js_oxc.rs`, `bir/lower/oracle_tests.rs`, `emit/builder.rs` (no `STRICT` on a statement: a change of its lists would make it untrue) | `Oxc<'a>` and every function of `Js` and `JsStmt` on it | T6a to T6j, T6r | T6u, the T4 slices | 600 | no (compiled for tests) |
 | T6y | `emit/sourcemap.rs`, `emit/builder_program.rs` (`locate`, `locate_statement`, `write_*`), `emit/builder_file.rs` (`print`), `emit/raw.rs` | The source map of the builder's output: a position for a located node `oxc_codegen` writes no token for, statements without a start token, columns after raw JavaScript. See "T6y: what is known" | T6d | T6e | not estimated | no |
 | T6s | `bir/`, `emit/`, `lambda/lam_compile.rs`, `bir/shadow.rs` | The flip | all above | - | 300, and about 9,000 deleted | check mode; deletes code the default build links: full output gate |
 | T6t | docs, tests, `bir/lower` | Measurements on the four corpora, STATUS, `tests/backend_coverage.txt`, the allocation pins re-pinned with the builder's vectors named, the type parameter `B` removed | T6s | - | 100, and the mechanical removal | no |
@@ -3759,7 +3757,7 @@ builder's in this turn). Each is one function of `Js` with its body on
 | A statement copy that freshens its binders and labels: `copy_stmt(a, &S, fresh: &mut Vec<(VarId, VarId)>) -> S` (`untagged.rs::copy_dispatch_output` copies a cached run with `Bir::copy_subtree_with_scratch`) | T6o | Its body on rows needs the copy scratch and the label vector as fields of `Rows`. "T6: the interface" (a) said the lowering copies expressions only; it copies statements here. One step per node copied |
 | J-S3 on runs: `if_head` (`norm::simplify_if_head` over `IfLists`, implemented by `StatementStack` in `cond.rs`) | T6n or T6x | The function works on runs of the lowering's stack. Until `StatementStack<B>` exists (T6x) it cannot be given handles. Recommended: `cond.rs::if_in_place` and the `impl IfLists` stay on rows through T6n (its end-state `rg` excludes `simplify_if_head` and `IfLists`) and are converted by T6x with the stack |
 | Taking an `if` apart to build another with one of its blocks (`cond.rs::merge_tail_guard`: the then-block of a guard is reused as it is) | T6n | With lists in the constructors the block must become a list again, which costs one step per statement of it where today's move is O(1). Either `take_if(a, S) -> (E, L, L)` with that cost and a step test that the guard merge stays linear, or an `if` constructor over two block statements. T6n's design turn decides with the probe |
-| `stmt_has(a, &S, STRICT)` | T6q | A statement of `Bir` has no strict flag: `export::has_toplevel_effect` reads a compound statement until its first effect. On rows the function is that read (not O(1)); on the builder it is the row's flag. T6q's design states the cost per implementation |
+| `stmt_has(a, &S, STRICT)` | T6q | A statement of `Bir` has no strict flag: `export::has_toplevel_effect` reads a compound statement until its first effect. The function is that read on both implementations (not O(1)): a flag on the builder's row would be untrue once `set_body` or the splice changed a list of the statement |
 | The operands a primitive is given: `values: &mut Vec<NodeId>` (`prim.rs`, filled by `args.rs`) and the scratch vectors of `object_scratch` | T6m, T6x | Storage, not interface. A handle is not `Copy`, so `values[0]` becomes a move. Recommended: a slice converts the scratch that is private to its files (a `Vec<B::E>`, emptied with `drain` or `pop`), and storage that crosses files (`Out`, the evaluation of `args.rs`, `values`) waits for T6x. T6x is then more than the 600 lines of the cut; its design turn re-cuts it after counting the uses |
 
 **What reading settled without an addition:**
@@ -8718,7 +8716,7 @@ first.** The builder has no row to give it, so generic tests cannot pass it.
 | `JsStmt::declared_block`, `name_elements`, `set_status`, `take_initialiser` | `project.rs`, `splice.rs` (`open_list`), `names.rs` (`Replay::statement`), `shake.rs` | A block literal is kept by its variable until it is written, as a function's body is by its header |
 | `JsStmt::take_function`, `substitute_parameters` | `splice.rs` | A list out of `Builder::literals`; a walk that renames, copies constants and takes the branch of a decided test |
 | `JsStmt::replace_members`, `declare_returned`, `rest_pattern`, `rest_info` | `rest.rs`, `names.rs` | `Builder::rest` (`emit/builder_program.rs`) makes the pattern; `rest_pattern` has to make it of a declaration it is given |
-| `JsStmt::effect_free` | `shake.rs` (the roots), `export.rs` | A statement's row has no `STRICT`: `Builder::statement` (`emit/builder.rs`) keeps `INHERITED` only. Add it, computed as the statement is built. The flag answers unless a list below holds a declaration; then its statements are read, for the question `gone` |
+| `JsStmt::effect_free` | `shake.rs` (the roots), `export.rs` | The read the rows make, from the rows of the values: a statement's row has no `STRICT` and gets none ("T6: the interface"). An oracle compares both on compound statements whose list was changed after the row was written; steps are counted at 1,000 and 10,000 nested ones |
 | `JsStmt::with_block_stmt`, `lend_block_stmt`, `take_block_stmt`, `block_ids`, `take_if`, `unblock`, `declared` | `export.rs`; `splice.rs` (`take_if`); `cond.rs`, `untagged.rs`, `seal.rs`, `splice.rs`, `shake.rs` (`unblock`). `block_ids` has no caller left: delete it | `Builder::block_statement` gives a node, not a handle: `S` is 24 bytes with its row, a statement in a block is 16. Decide the handle ("T6x-e and T6x-f", decision 3) |
 | `Js::copy_operand`, `copy_cold`, `copy_fresh`, `JsStmt::copy_stmt` | `splice.rs`, `prim_cmp.rs` (`copy_cold`), `untagged.rs` (`copy_dispatch_output`, `copy_stmt` and `copy_fresh`) | On `Builder::copy` and `copy_list`: `Oxc` implements `Fresh` (`emit/builder_copy.rs`) and appends the pairs `(fresh, source)` |
 | `Js::release`, `JsStmt::release_stmt`, `drop_operands` | everywhere; `shake.rs` releases top-level statements with the bodies of their literals | `Builder::release` and `release_statement` exist; `Oxc` maps each `Released` to the counts of `Scope` (`uses`, `import_uses`, `wrapped_options`) and to the sites |
