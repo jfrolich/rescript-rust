@@ -5,7 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, PROMISES, Report, generate, library, report, shrink};
-use super::scope::{ARMED_MATCH, ARMED_OPEN, Warning, WarningKind};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
@@ -91,7 +91,7 @@ fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
 }
 
 /// A location as a report writes it.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     let from = start.cnum - start.bol + 1;
     let to = end.cnum - end.bol;
@@ -161,6 +161,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
+        | ErrorKind::JsxUnboxedProps
+        | ErrorKind::JsxWithoutMake
         | ErrorKind::BreakOutsideLoop
         | ErrorKind::ContinueOutsideLoop
         | ErrorKind::BreakOutOfFinally
@@ -1055,6 +1057,36 @@ let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
     }
 }
 
+/// The variables nobody uses, in the order armed: not one that says so by its name.
+#[test]
+fn a_variable_may_say_that_it_is_unused() {
+    let text = "let f = (_a, b) => switch 1 { | _c as d => {let _e = 1; let g = 2; 3} }";
+    let mut side = Library::new(&[]).worker();
+    let (arena, structure) = parse(text).expect("a program");
+    let answer = side
+        .worker
+        .walk(&unit_of(&arena, &structure), &mut side.units);
+    assert_eq!(answer, Ok(()));
+    let scopes = &mut side.worker.scopes;
+    for entry in scopes.armed.clone() {
+        if entry & (ARMED_OPEN | ARMED_MATCH) == 0 {
+            scopes.finish_entry(entry);
+        }
+    }
+    let unused = scopes
+        .warnings
+        .iter()
+        .filter(|row| row.kind == WarningKind::Unused)
+        .map(|row| {
+            scopes
+                .names
+                .text(Key(scopes.binders.key[row.a as usize]).name())
+        })
+        // What the unit exports is used by that, which its end marks (R5b-5).
+        .filter(|&name| name != "f");
+    assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
+}
+
 /// Every seed alike by today's checker and by the new one: the verdict, the
 /// types of the values, and the kind and the place of the first error.
 #[test]
@@ -1279,7 +1311,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        102,
+        105,
     );
     linear(
         "n cases of another unit's type",
@@ -1290,7 +1322,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        98,
+        101,
     );
     linear(
         "n constructors built of another unit's type",
@@ -1310,7 +1342,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        127,
+        130,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1323,7 +1355,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        139,
+        142,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -1351,7 +1383,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        81,
+        84,
     );
     linear(
         "an expression n deep",
@@ -1368,7 +1400,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        67,
+        70,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -1377,7 +1409,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        22,
+        25,
     );
     linear(
         "n names for one pattern",
@@ -1389,7 +1421,7 @@ fn what_is_written_is_linear() {
                 "(".repeat(n)
             )
         },
-        8,
+        11,
     );
     linear(
         "n switches one in the other",

@@ -1,7 +1,7 @@
 //! `async` functions and `await` (CHECKER_REWRITE.md 10.22, decision 134). (R5b-6)
 
 use super::super::decl::{predefined_index, variable};
-use super::super::graph::{ARROW, NONE, Ty};
+use super::super::graph::{NONE, Ty};
 use super::super::name_table::Name;
 use super::super::names::{PathError, PathErrorKind};
 use super::super::pattern::constructor;
@@ -64,34 +64,6 @@ impl<'a> Walker<'a> {
             Ok(()) => Ok(body),
             Err(_clash) => Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE)),
         }
-    }
-
-    /// `should_unify_expected_result_before_typing_lowered_apply`
-    /// (compiler/ml/typecore.ml:2534) for a call the source writes: the result of
-    /// `function`, the type of `unsafe_async`, is unified with the type expected of the
-    /// call before its argument is typed, also when the call is partial. So the argument
-    /// knows its type, and a clash is at the whole call though the argument has an error
-    /// too. One unification, none when nothing is expected.
-    pub(super) fn async_call(
-        &mut self,
-        node: ExprIdx,
-        function: Ty,
-        walk: Walk,
-    ) -> Result<(), Stop> {
-        let g = &mut self.annot.c.g;
-        let function = g.repr(function);
-        let arrow = g.nodes[function.0 as usize];
-        // A unit by that name with another `unsafe_async`: `filter_arrow_n` stops OCaml
-        // (2821), and here the call is an ordinary one.
-        let expected = arrow.tag() == ARROW
-            && arrow.arity() == 1
-            && g.params[arrow.b as usize].label == NONE
-            && walk.expected.0 != NONE;
-        if !expected {
-            return Ok(());
-        }
-        let expected = self.instance_of(walk.expected);
-        self.unify_exp(node, Ty(arrow.a), expected)
     }
 
     /// `await e`: `e` is a promise. Slot: what it is a promise of.

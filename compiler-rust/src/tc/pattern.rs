@@ -9,7 +9,6 @@ use super::decl::{
 use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
-use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
 use super::segment::EXTENDED;
 use super::unify::Clash;
@@ -190,7 +189,7 @@ pub struct Pats {
     /// The type of each occurrence in `WalkState::variables`: that of its scheme
     /// but in the right part of an or-pattern.
     types: Vec<Ty>,
-    /// By [`Name`]: the binder the left part of an or-pattern made, read when
+    /// By `Name`: the binder the left part of an or-pattern made, read when
     /// `WalkState::named` says that its right part is being typed. Kept for the
     /// worker, as `named` is.
     left: Vec<u32>,
@@ -1841,10 +1840,10 @@ impl<'a> Walker<'a> {
         self.w.pats.types.truncate(mark as usize);
     }
 
-    /// Ask for the unused warning of each variable from `mark` on, but of one
-    /// whose name starts with `_` or `#`, and of a parameter with a ghost
-    /// location (`check_usage`, compiler/ml/env.ml:1562-1576; the variables of a
-    /// `let` have a check of their own, typecore.ml:5023-5051). Patterns that are
+    /// Ask for the unused warning of each variable from `mark` on, but of a
+    /// parameter with a ghost location (`check_usage`, compiler/ml/env.ml:1774; the
+    /// variables of a `let` have a check of their own, typecore.ml:5023-5051). Its
+    /// name is read by `Scopes::finish_entry`, when it is unused. Patterns that are
     /// typed again arm nothing: a variable is known by its place (1774).
     /// O(variables), no step.
     pub fn arm_variables(&mut self, mark: u32) {
@@ -1854,16 +1853,11 @@ impl<'a> Walker<'a> {
         for &binder in &self.w.variables[mark as usize..] {
             let scopes = &mut *self.annot.scopes;
             let at = binder.0 as usize;
-            let name: Name = Key(scopes.binders.key[at]).name();
-            let named = !matches!(
-                scopes.names.text(name).as_bytes().first(),
-                None | Some(b'_' | b'#')
-            );
             let written = scopes.binders.kind[at] == BinderKind::Let || {
                 let loc = crate::parse_arena::LocIdx(scopes.binders.loc[at]);
                 !self.annot.arena.loc_ghost(loc)
             };
-            if named && written {
+            if written {
                 scopes.arm(binder);
             }
         }

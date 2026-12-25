@@ -41,6 +41,7 @@ mod construct;
 mod exception;
 mod expr;
 mod loops;
+mod operators;
 mod raw;
 mod record;
 pub mod recursive;
@@ -66,6 +67,8 @@ pub const IN_LOOP: u32 = 16;
 /// [`Walk::flags`]: a `finally` is around the node, inside the innermost function
 /// (`in_finally`).
 pub const IN_FINALLY: u32 = 32;
+/// [`Walk::flags`]: the component of a JSX element (`context = JsxComponent`).
+pub const JSX_COMPONENT: u32 = 64;
 
 /// What a node is walked with: 16 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +167,8 @@ pub enum FrameKind {
     Braces,
     Function,
     Apply,
+    /// A call of a unified operator, once its callee is typed.
+    Operator,
     Let,
     If,
     /// A tuple, an array or a constructor.
@@ -325,6 +330,11 @@ pub enum ErrorKind {
     RebindWrongType,
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
+    /// `Jsx_unboxed_props`, at the element: its props are an unboxed record.
+    JsxUnboxedProps,
+    /// `Jsx_component_without_make`: the path of the element is a module without
+    /// `make`.
+    JsxWithoutMake,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -337,6 +347,15 @@ pub struct Error {
     pub loc: u32,
     /// By [`ErrorKind`], else [`NONE`].
     pub a: u32,
+}
+
+/// An argument of `ignore` whose type was a variable: 8 bytes, a row of
+/// [`WalkState::ignored`] (compiler/ml/typecore.ml:4503-4505).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Ignored {
+    pub ty: Ty,
+    pub loc: u32,
 }
 
 /// What the walk keeps for a worker. The pools are emptied between units and
@@ -382,6 +401,9 @@ pub struct WalkState {
     /// The matches whose checks wait for the end of the unit, by the index in
     /// their entry of `Scopes::armed`.
     pub delayed: Vec<DelayedMatch>,
+    /// The arguments of `ignore` whose type was a variable, for warning 5 at the
+    /// end of the unit.
+    pub ignored: Vec<Ignored>,
     /// The speculations of the frames, innermost last: the first attempts at the
     /// value of a polymorphic field (decision 85).
     pub speculations: Vec<FirstAttempt>,
@@ -445,6 +467,7 @@ impl WalkState {
             weak,
             error,
             delayed,
+            ignored,
             speculations,
             outside,
             again_at,
@@ -475,6 +498,7 @@ impl WalkState {
         *weak = false;
         *error = None;
         delayed.clear();
+        ignored.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         *outside = NONE;
         *again_at = NONE;
@@ -530,6 +554,7 @@ impl<'a> Walker<'a> {
                 FrameKind::Braces
                 | FrameKind::Function
                 | FrameKind::Apply
+                | FrameKind::Operator
                 | FrameKind::Let
                 | FrameKind::If
                 | FrameKind::Parts
@@ -771,6 +796,7 @@ impl<'a> Walker<'a> {
             }
             FrameKind::Function => self.resume_function(child),
             FrameKind::Apply => self.resume_apply(frame, child),
+            FrameKind::Operator => self.resume_operator(frame, child),
             FrameKind::Let => self.resume_let(frame, child),
             FrameKind::If => self.resume_if(frame, child),
             FrameKind::Parts => self.resume_parts(frame, child),
@@ -866,14 +892,12 @@ impl<'a> Walker<'a> {
 
     /// `exp_loc` of what `node` is typed to: braces and an annotation leave the
     /// expression in them (compiler/ml/typecore.ml:2627, 3561).
-    #[cold]
     pub fn typed_location(&self, node: ExprIdx) -> u32 {
         self.location(self.unwrapped(node, true))
     }
 
     /// The expression in the braces around it, and with `annotations` in those
-    /// too. For an error only: O(those around it).
-    #[cold]
+    /// too. O(those around it).
     fn unwrapped(&self, mut node: ExprIdx, annotations: bool) -> ExprIdx {
         loop {
             node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
