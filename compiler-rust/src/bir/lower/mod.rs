@@ -600,6 +600,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     module_constants: Vec<ModuleConstants>,
     direct: bool,
     next_order: u32,
+    /// How many variables the unit has in Lambda: one from here on is made by the
+    /// lowering.
+    source_variables: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
     has_rest: bool,
@@ -785,6 +788,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             direct: false,
             has_rest: false,
             next_order,
+            source_variables: input.arena.vars.len() as u32,
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,

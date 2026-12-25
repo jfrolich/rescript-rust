@@ -132,7 +132,7 @@ pub(super) struct Storage<S, E> {
     marks: Pool<Span>,
     outputs: Pool<Output>,
     work: Vec<Work>,
-    cache: Vec<[u32; 2]>,
+    cache: Vec<[u32; 4]>,
     test_work: Vec<(TestId, bool)>,
     test_values: Vec<E>,
     copied_vars: Vec<(VarId, VarId)>,
@@ -243,8 +243,9 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
     graph.reserve_simplification(graph_nodes);
     storage.work.reserve_exact(graph_nodes);
     storage.program.values.reserve_exact(graph_nodes);
-    // An arm may have a cached action inside and outside a switch.
-    let actions = 2 * (literals + payloads + variants);
+    // An arm may have a cached action inside and outside a switch, the default
+    // twice that: for the literals no clause names, and as the default.
+    let actions = 2 * (literals + payloads + 2 * variants);
     storage.actions.values.reserve_exact(actions);
     storage.states.values.reserve_exact(actions);
     let fact_literals = arena.pools.switches.iter().filter_map(|header| {
@@ -496,7 +497,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// V: emit_untagged_tree's order, including default before switch clauses.
     /// O(plan occurrences + clauses), using an explicit stack. Source actions
-    /// are cached by dense arm index and the two in-switch states.
+    /// are cached by dense arm index, the two in-switch states and whether the
+    /// arm is taken as the default: OCaml compiles the default once and shares its
+    /// block, and any other arm again wherever it stands, the default too when
+    /// it stands for a literal no clause names (lam_compile.ml:983-1002).
     fn untagged_program(
         &mut self,
         plan: &dispatch::Plan<u32>,
@@ -511,8 +515,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let program = &mut storage.program.values;
         let actions = &mut storage.actions.values;
         let cache = &mut storage.cache;
-        cache.resize(sources.len(), [NONE; 2]);
-        cache.fill([NONE; 2]);
+        cache.resize(sources.len(), [NONE; 4]);
+        cache.fill([NONE; 4]);
         let work = &mut storage.work;
         work.push(Work::Visit(plan.root(), depth));
         while let Some(task) = work.pop() {
@@ -522,18 +526,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 Work::Clause(tree, depth) => work.push(Work::Visit(tree, depth)),
                 Work::Visit(tree, depth) => match plan.tree(tree) {
                     Tree::Run(_) | Tree::Fallback => {
-                        let arm = match plan.tree(tree) {
-                            Tree::Run(arm) => *arm,
-                            _ => fallback.unwrap(),
+                        let (arm, shared) = match plan.tree(tree) {
+                            Tree::Run(arm) => (*arm, false),
+                            _ => (fallback.unwrap(), true),
                         };
-                        let slot = &mut cache[arm as usize][usize::from(depth > 0)];
+                        let slot = &mut cache[arm as usize][usize::from(depth > 0) + 2 * usize::from(shared)];
                         if *slot == NONE {
                             *slot = (actions.len() - action_start) as u32;
                             actions.push(Action {
                                 source: sources[arm as usize],
                                 depth,
                                 uses: 1,
-                                fallback: matches!(plan.tree(tree), Tree::Fallback),
+                                fallback: shared,
                             });
                             program.push(Op::Run(*slot));
                         } else {
@@ -712,37 +716,49 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// place; never relower its source. O(emitted nodes): one step per node
     /// `copy_stmt` copies, plus `name_fresh`.
     fn copy_dispatch_output(&mut self, p: &Plan<B::S, B::E>, action: usize) -> B::S {
-        self.copy_named(|state, vars| {
+        let shared = self.untagged_storage.actions.get(&p.actions, action).fallback;
+        self.copy_named(shared, |state, vars| {
             let cached = state.untagged_storage.states.get_ref(&p.states, action).cached.as_ref();
             state.js.copy_stmt(&mut state.arena, cached.expect("cached action"), vars)
         })
     }
 
     /// A copy made by `copy` with the reused vector of the binders it
-    /// freshens, which are then named (`name_fresh`) and the vector given
+    /// freshens, which are then named (`name_fresh`, `shared`) and the vector given
     /// back; counts one copied output. Cost: what `copy` costs, plus
     /// `name_fresh`'s O(fresh binders); allocates nothing once the vector
     /// has its capacity.
-    fn copy_named<R>(&mut self, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
+    fn copy_named<R>(&mut self, shared: bool, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
         self.untagged_storage.copied_outputs += 1;
         let mut vars = std::mem::take(&mut self.untagged_storage.copied_vars);
         let copied = copy(self, &mut vars);
-        self.name_fresh(&mut vars);
+        self.name_fresh(&mut vars, shared);
         self.untagged_storage.copied_vars = vars;
         copied
     }
 
-    /// Give each binder a copy freshened the identifier, order and origin of
-    /// its source, and drain `vars`: both copies print the same names, and a
-    /// function called once in each is called twice, as in the pass, where
-    /// they share the identifier. O(fresh binders); no allocation once
-    /// `idents` has its capacity.
-    pub(super) fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
+    /// Name each binder a copy freshened, and drain `vars`. One of the source
+    /// gets the identifier, order and origin of what it was copied from: both
+    /// copies print one name, and a function called once in each is called
+    /// twice, as in the pass, where they share the identifier. So does one the
+    /// lowering made (`tmp`) when the pass shares the block, `shared`; else the
+    /// pass has compiled the clause again and made another. O(fresh binders); no
+    /// allocation once `idents` has its capacity.
+    pub(super) fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>, shared: bool) {
         for (new, old) in vars.drain(..) {
             assert_eq!(new.index(), self.idents.len());
-            self.idents.push(self.idents[old.index()]);
-            self.arena.vars.order[new.index()] = self.arena.vars.order(old);
-            self.arena.vars.j_origin[new.index()] = self.arena.vars.j_origin[old.index()];
+            let origin = self.arena.vars.j_origin[old.index()];
+            if shared || origin.0 < self.source_variables {
+                self.idents.push(self.idents[old.index()]);
+                self.arena.vars.order[new.index()] = self.arena.vars.order(old);
+                self.arena.vars.j_origin[new.index()] = origin;
+            } else {
+                let order = self.next_order;
+                self.next_order = order.checked_add(1).expect("identifier order capacity");
+                let name = self.idents[old.index()].name_atom();
+                self.idents.push(Ident::new(name, order as i32, crate::ident::IdentFlags::NONE));
+                self.arena.vars.order[new.index()] = order;
+            }
         }
     }
 
@@ -782,7 +798,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(var) = self.js.var_of(&self.arena, B::of(value)) {
             self.js.var(&mut self.arena, var)
         } else {
-            self.copy_named(|state, vars| state.js.copy_fresh(&mut state.arena, B::of(value), vars))
+            self.copy_named(true, |state, vars| state.js.copy_fresh(&mut state.arena, B::of(value), vars))
         }
     }
 

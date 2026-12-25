@@ -770,7 +770,7 @@ fn two_declarations_of_one_identifier_live_together() {
             let mut fresh = Vec::new();
             let copy = state.js.copy_stmt(&mut state.arena, &statements[1], &mut fresh);
             let copied = fresh.iter().find(|(_, source)| *source == var).unwrap().0;
-            state.name_fresh(&mut fresh);
+            state.name_fresh(&mut fresh, true);
             statements.push(copy);
             for (readers, throws) in [(live, true), (dead, false)] {
                 for &reader in readers {
