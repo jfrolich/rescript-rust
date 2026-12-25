@@ -8,7 +8,7 @@ mod patterns;
 
 use self::builder::Builder;
 use super::super::names::READ;
-use super::super::scope::{Binder, BinderKind, Scopes};
+use super::super::scope::{BinderKind, Scopes};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Item, Items, Unit, exported};
 use super::members::external;
@@ -19,6 +19,7 @@ use crate::parser::ast::{self, RecFlag};
 use crate::types::asttypes;
 use crate::types::decl::{
     ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
+    ValueKind,
 };
 use crate::types::env::Env;
 use crate::types::path::Path;
@@ -30,12 +31,18 @@ use crate::types::typedtree::{
     TypedCoreTypeDesc, TypedLabelDeclaration, TypedSignature, TypedSignatureItem,
     TypedSignatureItemDesc, TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
 };
+use crate::types::typemod::{include_external_as_value, primitive_description_from_value_decl};
 
 /// What today's checker gives for a unit.
 pub(crate) trait Tree: Sized {
     /// `items` are those of the unit, `signature` what they declare in their order,
     /// one that a later one hides too; `env` is the environment after them.
-    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, signature: Signature, env: Env) -> Self;
+    fn new(
+        check: &mut TypeCheckContext<'_>,
+        items: Vec<TypedItem>,
+        signature: Signature,
+        env: Env,
+    ) -> Self;
 }
 
 /// An item of either kind of unit.
@@ -47,13 +54,21 @@ pub(crate) struct TypedItem {
 enum ItemDesc {
     Types(RecFlag, Vec<TypedTypeDeclaration>),
     Value(TypedValueDescription),
+    /// An external of a relative path, its description, and the value it is to the items
+    /// after it and to other units (decision 182).
+    Included(TypedValueDescription, ValueDescription, SignatureItem),
     Let(RecFlag, TVbList),
     Evaluated(TExprIdx, ast::Attributes),
     Attribute(ast::Attribute),
 }
 
 impl Tree for (Structure, Env) {
-    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, signature: Signature, env: Env) -> Self {
+    fn new(
+        check: &mut TypeCheckContext<'_>,
+        items: Vec<TypedItem>,
+        signature: Signature,
+        env: Env,
+    ) -> Self {
         let mut typed = Vec::with_capacity(items.len());
         for item in items {
             typed.push(StructureItem {
@@ -62,7 +77,20 @@ impl Tree for (Structure, Env) {
                         StructureItemDesc::Tstr_type(recursive, types)
                     }
                     ItemDesc::Value(value) => {
-                        StructureItemDesc::Tstr_primitive(arena.push_value_description(value))
+                        StructureItemDesc::Tstr_primitive(check.typed.push_value_description(value))
+                    }
+                    ItemDesc::Included(external, declared, value) => {
+                        let inner = SignatureItem::SigValue(external.val_id, declared);
+                        let external = check.typed.push_value_description(external);
+                        let item = StructureItem {
+                            str_desc: StructureItemDesc::Tstr_primitive(external),
+                            str_loc: item.loc,
+                            str_env: EnvRef(0),
+                        };
+                        let include =
+                            include_external_as_value(check, &env, item, vec![inner], value);
+                        typed.push(include.expect("a value has its own type"));
+                        continue;
                     }
                     ItemDesc::Let(recursive, bindings) => {
                         StructureItemDesc::Tstr_value(recursive, bindings)
@@ -77,7 +105,7 @@ impl Tree for (Structure, Env) {
             });
         }
         let structure = Structure {
-            str_items: arena.push_structure_items(typed),
+            str_items: check.typed.push_structure_items(typed),
             str_type: signature,
             str_final_env: EnvRef(0),
         };
@@ -86,7 +114,8 @@ impl Tree for (Structure, Env) {
 }
 
 impl Tree for TypedSignature {
-    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, _: Signature, _: Env) -> Self {
+    fn new(check: &mut TypeCheckContext<'_>, items: Vec<TypedItem>, _: Signature, _: Env) -> Self {
+        let arena = &mut check.typed;
         let mut typed = Vec::with_capacity(items.len());
         for item in items {
             typed.push(TypedSignatureItem {
@@ -105,8 +134,8 @@ impl Tree for TypedSignature {
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
-                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) => {
-                        unreachable!("an interface has no expression")
+                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) | ItemDesc::Included(..) => {
+                        unreachable!("an interface has no expression and no `include`")
                     }
                 },
                 sig_env: EnvRef(0),
@@ -121,16 +150,10 @@ impl Tree for TypedSignature {
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
 /// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
-/// derived item not yet: its rows are in `WalkState::derived` (decision 231). Nor is an
-/// implementation with an external of a relative path, whose item is an `include`
-/// (decision 182). `Checked::report`, and one comparison an exported value.
+/// derived item not yet: its rows are in `WalkState::derived` (decision 231).
+/// `Checked::report`.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    let kinds = &checked.scopes.binders.kind;
-    let relative = |binder: &Binder| kinds[binder.0 as usize] == BinderKind::RelativeExternal;
-    let included =
-        matches!(unit.items, Items::Implementation(_)) && checked.w.exports.iter().any(relative);
-    !included
-        && checked.w.derived.bindings.is_empty()
+    checked.w.derived.bindings.is_empty()
         && checked
             .report(unit)
             .is_ok_and(|warnings| warnings.is_empty())
@@ -218,19 +241,47 @@ pub(crate) fn tree<T: Tree>(
                 if arity.is_some() {
                     builder.declare(binder, value);
                 }
+                let included = matches!(unit.items, Items::Implementation(_))
+                    && binders.kind[at] == BinderKind::RelativeExternal;
+                // Today's checker makes the external first and the value second; nothing
+                // but the lowering of the item sees the external.
+                let external = included.then(|| {
+                    let prim = tree.pval_prim.as_ref().expect("an external");
+                    let ty = value.val_type;
+                    let prim = primitive_description_from_value_decl(
+                        unit.arena,
+                        ctx,
+                        &env,
+                        prim,
+                        tree.pval_type,
+                        ty,
+                    );
+                    let declared = ValueDescription {
+                        val_kind: ValueKind::ValPrim(std::sync::Arc::new(prim)),
+                        ..value.clone()
+                    };
+                    (ctx.create_ident(ident.name()), declared)
+                });
                 let typed = TypedValueDescription {
-                    val_id: *ident,
+                    val_id: external.as_ref().map_or(*ident, |external| external.0),
                     val_name: text(unit.arena, tree.pval_name),
                     val_desc: core_type(builder.typed, value.val_type),
                     val_prim: tree.pval_prim.clone(),
-                    val_kind: value.val_kind.clone(),
+                    val_kind: external
+                        .as_ref()
+                        .map_or(&value.val_kind, |it| &it.1.val_kind)
+                        .clone(),
                     val_loc: tree.pval_loc,
                     val_attributes: crate::ast_jsx_component::description_attributes(
                         unit.arena, tree,
                     ),
                 };
+                let desc = match external {
+                    Some((_, declared)) => ItemDesc::Included(typed, declared, item.clone()),
+                    None => ItemDesc::Value(typed),
+                };
                 signature.push(item);
-                ItemDesc::Value(typed)
+                desc
             }
             Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
             Item::Values(recursive, bindings) => {
@@ -262,7 +313,7 @@ pub(crate) fn tree<T: Tree>(
         "every published item has its own"
     );
     drop(builder);
-    T::new(&mut check.typed, items, signature, env)
+    T::new(check, items, signature, env)
 }
 
 /// Load the units whose interface the unit read, as the lookups of today's checker

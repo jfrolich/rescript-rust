@@ -189,7 +189,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.js.for_range(&mut self.arena, var, range, blocks[2].unwrap(), label)
         };
         self.statements.push(statement);
-        let unit = self.js.undefined(&mut self.arena, false);
+        let unit = self.js.undefined(&mut self.arena, true);
         let mut out = self.leaf(cx, unit);
         out.stmts = self.statements.since(start);
         Probed::Out(out)

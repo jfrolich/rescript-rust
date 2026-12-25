@@ -6,6 +6,7 @@ module Lib = {
     module Deep = {
       let w = "deep"
     }
+    module In = Deep
   }
 }
 
@@ -19,6 +20,7 @@ module Make = (P: {module N = Lib}) => {
     module Q = P.N.Al
   }
   module Deep = P.N.Al.Deep
+  module In = P.N.Al.In
   let inside = Q.v ++ Typed.Q.v ++ Deep.w
 }
 

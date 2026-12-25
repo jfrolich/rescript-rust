@@ -1654,6 +1654,7 @@ mod tests {
         let ps = PersStruct {
             ps_name: name.clone(),
             ps_sig: Arc::new(signature),
+            ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
             ps_filename: format!("{name}.res"),
             ps_deprecated: None,
             ps_crcs: vec![],
@@ -1710,6 +1711,7 @@ mod tests {
         let ps = Arc::new(PersStruct {
             ps_name: "Private_unit".into(),
             ps_sig: Arc::new(vec![]),
+            ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
             ps_filename: "Private_unit.res".into(),
             ps_deprecated: None,
             ps_crcs: vec![],
@@ -2824,6 +2826,7 @@ mod tests {
                 },
                 RecStatus::TrecNot,
             )]),
+            ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
             ps_filename: "Namespace.res".into(),
             ps_deprecated: None,
             ps_crcs: vec![],

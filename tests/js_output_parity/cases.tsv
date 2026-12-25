@@ -110,6 +110,8 @@ tests/js_output_parity/fixtures/imports_of_unread_elements.res
 tests/js_output_parity/fixtures/tail_conditionals.res	
 tests/js_output_parity/fixtures/loop_labels_in_functions.res	
 tests/js_output_parity/fixtures/recursive_group_heads.res	
+tests/js_output_parity/fixtures/branch_blocks.res	
+tests/js_output_parity/fixtures/toplevel_throw_value.res	
 tests/js_output_parity/fixtures/exception_arm_labels.res	
 tests/js_output_parity/fixtures/abbreviated_external_types.res	
 tests/js_output_parity/fixtures/external_of_unit_in_an_interface	
@@ -146,3 +148,9 @@ tests/js_output_parity/fixtures/unused_value_calls.res
 tests/js_output_parity/fixtures/large_records_inlined	
 tests/js_output_parity/fixtures/unused_recursive_functions.res	
 tests/js_output_parity/fixtures/inline_record_equal_arms.res	
+tests/js_output_parity/fixtures/this_named_after_arguments.res	
+tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
+tests/js_output_parity/fixtures/compare_unboxed_content.res	
+tests/js_output_parity/fixtures/immediate_content_later_in_group.res	
+tests/js_output_parity/fixtures/immediate_content_of_unboxed_group.res	
+tests/js_output_parity/fixtures/immediate_attribute_on_unboxed.res	

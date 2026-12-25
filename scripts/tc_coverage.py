@@ -10,11 +10,18 @@ by a corpus count in that corpus, except the runtime, measured separately.
 
 tc_coverage.txt has one line per corpus and reason: `<corpus> <reason> <count>`.
 tc_coverage_units.txt has one per unit of a corpus of this repository:
-`<corpus> <reason, or Checked> <path>`. Those are the units that were there when
+`<corpus> <reason, Checked or Compiled> <path>`. A unit is Compiled when its
+JavaScript was made from what the new checker made of it, and Checked when that
+checker accepted it and today's compiled it. Those are the units that were there when
 the counts were written, so a file added since is known to be new. It fails only when
 
-- a unit that was checked to its end declines now, whatever others gained, or
-- a unit declines for a reason that has no line in tc_coverage.txt, of any corpus.
+- a unit that was checked to its end declines now, or one that was compiled is not,
+  whatever others gained,
+- a unit declines for a reason that has no line in tc_coverage.txt, of any corpus,
+- the rest of the compiler refuses a unit the new checker accepted (`tc-left`), or
+- with `--bsc`, the JavaScript of a compiled unit is not that of the OCaml compiler.
+  Without `--bsc` this is not looked at, which is said. The default is the
+  reference executable of the parity scripts, when it is there.
 
 Everything else is printed as "record these", with the command that does, and
 passes: a unit that is checked now, one that declines for another reason, a new
@@ -25,6 +32,7 @@ never paths, so only its reasons are held.
 """
 import argparse
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import re
@@ -32,8 +40,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-RECORD = re.compile(r"^debug: tc-(declined \w+|checked|refused|failed) (.+)$", re.MULTILINE)
+RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|left|refused|failed) (.+)$", re.MULTILINE)
 CHECKED = "Checked"
+COMPILED = "Compiled"
 # The variants of `Declined` (compiler-rust/src/tc/mod.rs), in their order;
 # `tc::tests::the_ratchet_knows_every_reason` compares the two.
 REASONS = [
@@ -88,10 +97,17 @@ REASONS = [
 def answers(output, exclude=None):
     """The answer of each unit, by path. O(bytes). A unit checked again (a
     diagnostic rerun) has one answer; an unknown reason, two answers, or a unit
-    the new checker refuses in a build that succeeds are errors."""
+    the new checker refuses in a build that succeeds are errors. So is one it
+    accepts and the rest of the compiler refuses."""
     result = {}
+    compiled = set()
     for answer, unit in RECORD.findall(output):
         kind, _, reason = answer.partition(" ")
+        if kind == "compiled":
+            compiled.add(unit)
+            continue
+        if kind == "left":
+            raise ValueError(f"accepted by the new checker, refused by the rest: {unit}")
         if kind == "checked":
             reason = CHECKED
         elif kind != "declined":
@@ -102,6 +118,10 @@ def answers(output, exclude=None):
             raise ValueError(f"two answers for {unit}: {result[unit]}, {reason}")
     if not result:
         raise ValueError("no checker entries: check executable and verbose logging")
+    for unit in compiled:
+        if result.get(unit) != CHECKED:
+            raise ValueError(f"compiled and not checked: {unit}")
+        result[unit] = COMPILED
     if exclude is not None:
         result = {unit: reason for unit, reason in result.items()
                   if not Path(unit).resolve().is_relative_to(exclude)}
@@ -110,7 +130,7 @@ def answers(output, exclude=None):
 
 def counts(units):
     """Units by reason; a checked unit has none."""
-    return Counter(reason for reason in units.values() if reason != CHECKED)
+    return Counter(reason for reason in units.values() if reason not in (CHECKED, COMPILED))
 
 
 def read_counts(path, writing=False):
@@ -133,18 +153,18 @@ def read_units(path, writing=False):
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, unit = line.split(" ", 2)
-        if writing and reason not in (*REASONS, CHECKED):
+        if writing and reason not in (*REASONS, CHECKED, COMPILED):
             continue
         units = result.setdefault(corpus, {})
-        if unit in units or reason not in (*REASONS, CHECKED):
+        if unit in units or reason not in (*REASONS, CHECKED, COMPILED):
             raise ValueError("invalid list of units")
         units[unit] = reason
     return result
 
 
 def compare(before, before_units, corpus, measured):
-    """What a corpus lost, and what else changed. Lost: (unit, Checked, reason) for
-    one that was checked, (reason, 0, units) for a reason without a line. Changed:
+    """What a corpus lost, and what else changed. Lost: (unit, was, reason) for one that
+    was checked and declines, or was compiled and is not, (reason, 0, units) for a reason without a line. Changed:
     how many units went from one answer to another, or are new; for a corpus of
     which only the counts are known (`before_units` is None), the counts that
     differ. `before` has the counts of every corpus. O(units)."""
@@ -159,11 +179,31 @@ def compare(before, before_units, corpus, measured):
     moved = Counter()
     for unit, answer in sorted(measured.items()):
         was = before_units.get(unit, "new")
-        if was == CHECKED != answer:
-            lost.append((unit, CHECKED, answer))
+        if was == COMPILED != answer or was == CHECKED and answer not in (CHECKED, COMPILED):
+            lost.append((unit, was, answer))
         elif was != answer:
             moved[was, answer] += 1
     return lost, [f"{was} -> {answer}: {count}" for (was, answer), count in sorted(moved.items())]
+
+
+def outputs(project, unit):
+    """The JavaScript files of a unit (`.res`), by the `package-specs` of its project,
+    whose suffixes are all given."""
+    specs = json.loads((project / "rescript.json").read_text())["package-specs"]
+    found = []
+    for spec in specs if isinstance(specs, list) else [specs]:
+        source = Path(unit).resolve()
+        if not spec["in-source"]:
+            folder = {"commonjs": "js", "esmodule": "es6"}[spec["module"]]
+            source = project / "lib" / folder / source.relative_to(project)
+        found.append(source.with_suffix(spec["suffix"]))
+    return found
+
+
+def differing(ours):
+    """The files, by path to content, that are not there or have another content now."""
+    return sorted(path for path, content in ours.items()
+                  if not path.exists() or path.read_bytes() != content)
 
 
 def lines_of(units):
@@ -176,6 +216,7 @@ def main():
     parser.add_argument("--runtime", type=Path, default=ROOT / "packages/@rescript/runtime")
     parser.add_argument("--file", type=Path, default=ROOT / "compiler-rust/tc_coverage.txt")
     parser.add_argument("--corpus", action="append", metavar="LABEL=PATH")
+    parser.add_argument("--bsc", type=Path, default=ROOT / "_build/install/default/bin/bsc")
     parser.add_argument("--write", action="store_true")
     args = parser.parse_args()
     corpora = [entry.split("=", 1) for entry in args.corpus] if args.corpus else [
@@ -184,6 +225,7 @@ def main():
     env = dict(os.environ, RESCRIPT_CHECKER="new", RESCRIPT_FULL_BUILD="1",
                RESCRIPT_RUNTIME=str(args.runtime.resolve()), NO_COLOR="1")
     measured = {}
+    javascript = {}
     for label, project in corpora:
         if not label or any(c.isspace() for c in label):
             raise ValueError("corpus label must be a nonempty word")
@@ -199,9 +241,14 @@ def main():
         units = answers(build.stdout + build.stderr, exclude)
         for reason, count in sorted(counts(units).items()):
             print(f"{label} {reason} {count}")
-        checked = [unit for unit, reason in units.items() if reason == CHECKED]
+        compiled = [unit for unit, reason in units.items() if reason == COMPILED]
+        checked = [unit for unit, reason in units.items() if reason in (CHECKED, COMPILED)]
         print(f"{label}: {len(checked)} of {len(units)} units checked, "
-              f"{lines_of(checked)} of {lines_of(units)} lines")
+              f"{lines_of(checked)} of {lines_of(units)} lines; {len(compiled)} compiled")
+        for unit in compiled:
+            if unit.endswith(".res"):
+                for path in outputs(Path(project).resolve(), unit):
+                    javascript[path] = path.read_bytes()
         if args.corpus is None:
             units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
                      for unit, reason in units.items()}
@@ -221,6 +268,23 @@ def main():
                                       for unit, reason in sorted(units.items())))
         return 0
     failed = changed = False
+    if args.corpus is None and args.bsc.exists():
+        # After every build of ours, which removes what the OCaml one leaves. Ours go
+        # first, so that a file the OCaml build does not write is not compared with itself.
+        for path in javascript:
+            path.unlink()
+        for project in (args.runtime, ROOT / "packages/@rescript/belt", ROOT / "tests/tests"):
+            subprocess.run([executable, "build-reference", "--bsc", str(args.bsc.resolve()),
+                            str(project.resolve())], env=dict(env, RESCRIPT_CHECKER="old"),
+                           check=True, capture_output=True, timeout=600)
+        different = differing(javascript)
+        for path in different:
+            failed = True
+            print(f"not the JavaScript of OCaml: {path.relative_to(ROOT)}", file=sys.stderr)
+        print(f"JavaScript of {len(javascript)} files compared with OCaml's, "
+              f"{len(different)} differ")
+    else:
+        print("The JavaScript was not compared with OCaml's: no --bsc")
     for label, units in measured.items():
         lost, changes = compare(before, before_units.get(label), label, units)
         for what, was, now in lost:
@@ -238,6 +302,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(2)
