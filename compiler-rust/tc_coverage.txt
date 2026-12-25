@@ -25,10 +25,10 @@ tests/tests Interface 19
 tests/tests Labels 7
 tests/tests Loop 9
 tests/tests Module 180
-tests/tests ModuleType 46
+tests/tests ModuleType 47
 tests/tests ObjectExpression 9
 tests/tests ObjectType 22
-tests/tests Open 225
+tests/tests Open 226
 tests/tests PolyVariantType 14
 tests/tests PrivateRow 1
 tests/tests PrivateType 3

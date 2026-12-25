@@ -94,11 +94,18 @@ fn compiled(registry: &ModuleRegistry, text: &str) -> Says {
     }
 }
 
-/// `line:column` of each warning of an external, in order, by the new checker.
-fn places(side: &mut NewSide, text: &str) -> Vec<String> {
+/// `line:column` of each warning of an external, in order, by the new checker,
+/// which reports each with a text of `todays`.
+fn places(side: &mut NewSide, text: &str, todays: &str) -> Vec<String> {
     let (arena, file) = resolved(text, false);
-    let checked = side.worker.check_unit(&file.unit(&arena), &mut side.units);
+    let unit = file.unit(&arena);
+    let checked = side.worker.check_unit(&unit, &mut side.units);
     let checked = checked.expect(text);
+    for report in checked.report(&unit).expect(text) {
+        let message = report.warning.message();
+        let first = message.lines().next().expect("a text");
+        assert!(todays.contains(first.trim()), "{text}\n{first}\n{todays}");
+    }
     let rows = checked.scopes.warnings.iter();
     rows.filter(|row| row.kind == WarningKind::External)
         .map(|row| {
@@ -429,7 +436,11 @@ fn generated_externals_are_todays() {
                 accepted += 1;
                 let todays = todays_places(&warnings);
                 warned += todays.len();
-                assert_eq!(places(&mut side, &text), todays, "{text}\n{warnings}");
+                assert_eq!(
+                    places(&mut side, &text, &warnings),
+                    todays,
+                    "{text}\n{warnings}"
+                );
             }
         }
     }

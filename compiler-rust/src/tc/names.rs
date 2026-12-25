@@ -21,9 +21,9 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
-    MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
-    Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse,
+    IMPORTED, Key, MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, POSITIVE,
+    PathStep, Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource,
     WarningKind,
 };
 use super::segment::{
@@ -863,6 +863,7 @@ impl Scopes {
     /// delayed check when the declaration enters the environment). The
     /// order of the calls is the order of the warnings.
     pub fn arm(&mut self, binder: Binder) {
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(binder.0);
     }
 
@@ -872,17 +873,20 @@ impl Scopes {
         // `open!` has no slot (compiler/ml/env.ml:1884, CHECKER_REWRITE 9.7
         // decision 7).
         debug_assert_eq!(self.opens[open as usize].flags & OPEN_OVERRIDE, 0);
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(open | ARMED_OPEN);
     }
 
     /// O(1): the same for a match, row `row` of `WalkState::delayed`. (R5b)
     pub fn arm_match(&mut self, row: u32) {
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(row | ARMED_MATCH);
     }
 
     /// O(1): the same for an argument of `ignore`, row `row` of
     /// `WalkState::ignored`.
     pub fn arm_ignored(&mut self, row: u32) {
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(row | ARMED_IGNORED);
     }
 
@@ -895,6 +899,7 @@ impl Scopes {
     /// was undone drops its delayed checks).
     pub fn disarm(&mut self, mark: u32) {
         self.armed.truncate(mark as usize);
+        self.warning_sets.disarm(mark);
     }
 
     /// 1 step, one load and one store: set used bits of a binder
@@ -1032,6 +1037,18 @@ impl Scopes {
     /// an open that can still report shadowing of `key` and hides `hidden`;
     /// `None` in every other case.
     pub fn use_found(&mut self, found: Found, key: Key, loc: u32) -> Option<Found> {
+        self.use_path(&[], found, key, loc)
+    }
+
+    /// [`Scopes::use_found`] of what a path names; `modules` are those it went
+    /// through, which [`Scopes::use_modules`] has used.
+    pub fn use_path(
+        &mut self,
+        modules: &[Found],
+        found: Found,
+        key: Key,
+        loc: u32,
+    ) -> Option<Found> {
         #[cfg(test)]
         super::steps::tick();
         // The open's slot runs inside the lookup (compiler/ml/env.ml:
@@ -1040,24 +1057,34 @@ impl Scopes {
             NONE => None,
             layer => self.use_open(layer, key),
         };
-        self.deprecated(found.item, loc);
+        if self.is_deprecated(found.item) {
+            let path = self.path_row(modules, found);
+            self.warn(WarningKind::Deprecated, loc, found.item.0, path);
+        }
         if let ResolvedKind::Import(row) = found.item.kind() {
             self.read_item(row);
         }
         hidden
     }
 
-    /// O(1), no step: push `Deprecated` at `loc` when `item` is deprecated:
+    /// O(1), no step: whether a use of `item` is reported as deprecated:
     /// a binder with `DEPRECATED`, an imported member with
     /// `MEMBER_DEPRECATED` (both set by the first attribute named
     /// `deprecated`, CHECKER_REWRITE 9.7 decision 9), a unit whose
     /// interface carries `@@deprecated` (`ps_comps.deprecated`,
     /// compiler/ml/env.ml:1003, kept as `UnitRow::deprecated`). The text
-    /// and the migration templates are read from that attribute by the
-    /// reporter.
-    fn deprecated(&mut self, item: Resolved, loc: u32) {
-        let deprecated = match item.kind() {
-            ResolvedKind::Binder(binder) => self.binders.used[binder.0 as usize] & DEPRECATED != 0,
+    /// is read from that attribute by the reporter.
+    fn is_deprecated(&self, item: Resolved) -> bool {
+        match item.kind() {
+            ResolvedKind::Binder(binder) => {
+                let at = binder.0 as usize;
+                // A `let` is deprecated from outside its structure only
+                // (compiler/ml/typemod.ml:1441-1456). While its scope is not
+                // left it is the head of its name; read from a table it is not.
+                self.binders.used[at] & DEPRECATED != 0
+                    && !(self.binders.kind[at] == BinderKind::Let
+                        && self.heads[self.binders.key[at] as usize] == binder.0)
+            }
             ResolvedKind::Import(row) => {
                 self.imported_members[row as usize].origin & MEMBER_DEPRECATED != 0
             }
@@ -1066,15 +1093,40 @@ impl Scopes {
                 .signature
                 .unit
                 .is_some_and(|row| row.deprecated != NONE),
-        };
-        if deprecated {
-            self.warnings.push(Warning {
-                kind: WarningKind::Deprecated,
-                loc,
-                a: item.0,
-                b: 0,
-            });
         }
+    }
+
+    /// The row of `Scopes::paths` of what was found through `modules`, as OCaml
+    /// names it (`Path.name`): the path of the open it starts in, then the name
+    /// of each. An alias keeps its own name. 1 step a component.
+    pub fn path_row(&mut self, modules: &[Found], found: Found) -> u32 {
+        let start = self.path_start(*modules.first().unwrap_or(&found));
+        let path = self.path_from(start, modules);
+        self.path_from(path, &[found])
+    }
+
+    /// The row a path that starts with `first` starts at. O(1).
+    fn path_start(&self, first: Found) -> u32 {
+        match first.layer {
+            NONE => NONE,
+            layer => self.opens[layer as usize].path,
+        }
+    }
+
+    /// The row of `path` and the names of `steps`. 1 step a name.
+    fn path_from(&mut self, mut path: u32, steps: &[Found]) -> u32 {
+        for step in steps {
+            #[cfg(test)]
+            super::steps::tick();
+            let name = match step.item.kind() {
+                ResolvedKind::Binder(binder) => Key(self.binders.key[binder.0 as usize]).name(),
+                ResolvedKind::Import(row) => Key(self.imported_members[row as usize].key).name(),
+                ResolvedKind::Unit(unit) => self.units[unit as usize].name,
+            };
+            self.paths.push(PathStep { parent: path, name });
+            path = self.paths.len() as u32 - 1;
+        }
+        path
     }
 
     /// A use of `key` went through open `layer`: set `OPEN_USED`, and
@@ -1133,12 +1185,8 @@ impl Scopes {
             next: open.shadowed,
         });
         open.shadowed = note;
-        self.warnings.push(Warning {
-            kind: WarningKind::OpenShadows,
-            loc: open.loc,
-            a: key.0,
-            b: layer,
-        });
+        let loc = open.loc;
+        self.warn(WarningKind::OpenShadows, loc, key.0, layer);
     }
 
     /// The modules a path went through are used at `loc`
@@ -1146,13 +1194,18 @@ impl Scopes {
     /// for every prefix, compiler/ml/env.ml:968-972): for each, in order,
     /// `USED` on a binder, `OPEN_USED` and the shadowing check for the
     /// first one's layer, `Deprecated` for a deprecated module. 1 step a
-    /// module; a module found through an open also costs that open's
+    /// module, and 1 to spell it when it or a later one is deprecated; a module found through an open also costs that open's
     /// shadowing check, as in [`Scopes::use_found`] (a scan of the open's
     /// notes and one [`Scopes::find_below`]). `names` are the path's
     /// components, parallel to `modules`.
     pub fn use_modules(&mut self, modules: &[Found], names: &[Name], loc: u32) {
         debug_assert_eq!(modules.len(), names.len());
-        for (&module, &name) in modules.iter().zip(names) {
+        // The path up to the last module reported.
+        let mut path = modules
+            .first()
+            .map_or(NONE, |&first| self.path_start(first));
+        let mut spelled = 0;
+        for (at, (&module, &name)) in modules.iter().zip(names).enumerate() {
             #[cfg(test)]
             super::steps::tick();
             // `find_name ~mark:true` runs the open's slot, then
@@ -1165,19 +1218,11 @@ impl Scopes {
             if let ResolvedKind::Binder(binder) = module.item.kind() {
                 self.binders.used[binder.0 as usize] |= USED;
             }
-            self.deprecated(module.item, loc);
-        }
-    }
-
-    /// End of the unit: 1 step per armed entry, in the order armed. A
-    /// binder without `USED` (a constructor: without `POSITIVE`, `PATTERN`
-    /// and `PRIVATIZE`) pushes `Unused` at its location; an open without
-    /// `OPEN_USED` pushes `UnusedOpen` at its location. Not called when the
-    /// unit has an error: the warnings of a failing unit are those raised
-    /// before the error (CHECKER_REWRITE 2.1, O15).
-    pub fn finish(&mut self) {
-        for at in 0..self.armed.len() {
-            self.finish_entry(self.armed[at]);
+            if self.is_deprecated(module.item) {
+                path = self.path_from(path, &modules[spelled..=at]);
+                spelled = at + 1;
+                self.warn(WarningKind::Deprecated, loc, module.item.0, path);
+            }
         }
     }
 
@@ -1187,30 +1232,23 @@ impl Scopes {
     pub fn finish_entry(&mut self, entry: u32) {
         #[cfg(test)]
         super::steps::tick();
-        let warning = if entry & ARMED_OPEN != 0 {
+        if entry & ARMED_OPEN != 0 {
             let index = entry & !ARMED_OPEN;
             let open = self.opens[index as usize];
-            (open.flags & OPEN_USED == 0).then_some(Warning {
-                kind: WarningKind::UnusedOpen,
-                loc: open.loc,
-                a: index,
-                b: 0,
-            })
-        } else {
-            debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
-            // A constructor is used by any of its three usages
-            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-            // other binder has only `USED`.
-            let used = self.binders.used[entry as usize];
-            let unused = used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0;
-            (unused && !self.unused_by_name(entry)).then_some(Warning {
-                kind: WarningKind::Unused,
-                loc: self.binders.loc[entry as usize],
-                a: entry,
-                b: 0,
-            })
-        };
-        self.warnings.extend(warning);
+            if open.flags & OPEN_USED == 0 {
+                self.warn(WarningKind::UnusedOpen, open.loc, index, 0);
+            }
+            return;
+        }
+        debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
+        // Only what builds a constructor uses it (`cu_positive`, compiler/ml/
+        // env.ml:1826); a pattern and a private type change the text. Every other
+        // binder has only `USED`.
+        let used = self.binders.used[entry as usize];
+        if used & (USED | POSITIVE) == 0 && !self.unused_by_name(entry) {
+            let loc = self.binders.loc[entry as usize];
+            self.warn(WarningKind::Unused, loc, entry, 0);
+        }
     }
 
     /// O(1): a variable whose name starts with `_` or `#` may be unused
@@ -1530,7 +1568,7 @@ mod tests {
     }
 
     /// `use_modules` of a path through 10,000 local modules is one step a
-    /// module, marks each used and warns for the deprecated ones only.
+    /// module, one more to spell those up to the last that is reported, marks each used and warns for the deprecated ones only.
     #[test]
     fn using_ten_thousand_modules_is_one_step_each() {
         let mut s = Scopes::new();
@@ -1556,7 +1594,7 @@ mod tests {
             names.push(name);
         }
         let count = super::super::steps::scope(|| s.use_modules(&modules, &names, 7));
-        assert_eq!(count, 10_000);
+        assert_eq!(count, 10_000 + 9_999);
         assert!(s.binders.used.iter().all(|used| used & USED == USED));
         assert_eq!(s.warnings.len(), 5_000);
         assert!(

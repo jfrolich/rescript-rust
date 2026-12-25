@@ -485,6 +485,11 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
+    /// `SparseFields::list` of a record type, by its labels' names in
+    /// JavaScript and whether they are optional, from 1 on; and of the types
+    /// that were looked up.
+    label_lists: HashMap<Vec<(String, bool)>, u32>,
+    label_list_numbers: HashMap<crate::types::decl::LabelArrayRef, u32>,
     /// `Translmod.implementation.flat_make_paths`, set by the driver from the
     /// final signature.
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -521,6 +526,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -554,6 +561,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -588,6 +597,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -2693,6 +2704,27 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.record_of(env, loc, fields, base_lam, empty_repres, &mut TypedFields)
     }
 
+    /// `SparseFields::list` of the record type with the labels `labels`,
+    /// the array `lbl_all`. Cost: one lookup, and for the first literal of a
+    /// type one step per label.
+    fn label_list_number(
+        &mut self,
+        lbl_all: crate::types::decl::LabelArrayRef,
+        labels: &[LabelDescription],
+    ) -> u32 {
+        if let Some(&number) = self.label_list_numbers.get(&lbl_all) {
+            return number;
+        }
+        let names = labels
+            .iter()
+            .map(|lbl| (label_runtime_name(lbl), lbl.lbl_optional))
+            .collect();
+        let next = self.label_lists.len() as u32 + 1;
+        let number = *self.label_lists.entry(names).or_insert(next);
+        self.label_list_numbers.insert(lbl_all, number);
+        number
+    }
+
     /// [`Self::convert_record_raw`] over fields `how` lowers: those of a
     /// typed record expression, or those of a derived item's body.
     /// `base_lam` is the lowered record the literal extends.
@@ -2711,6 +2743,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ) -> RawLambda {
         let rb = self.b;
         let first_lbl = fields.first().map(|first| how.label(self, first));
+        let lbl_all = first_lbl.map(|first| first.lbl_all);
         // `all_labels` (translcore.ml:1020-1028): the `lbl_all` of the
         // written labels, none for `{}`.
         let all_labels = first_lbl
@@ -2759,6 +2792,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
+            // The number of the type's labels, for the block's `SparseFields`.
+            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list_number(lbl_all, all_labels));
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2771,9 +2806,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            let mut sparse = compact.then(|| SparseFields {
+            let mut sparse = label_list.map(|list| SparseFields {
                 count: all_labels.len(),
                 positions: Vec::with_capacity(slots),
+                list,
             });
             for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {

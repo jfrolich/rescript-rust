@@ -455,6 +455,8 @@ tests/tests Checked tests/tests/src/functor_inst.res
 tests/tests ModuleType tests/tests/src/functor_parameter_modtype_abstract.res
 tests/tests ModuleType tests/tests/src/functor_parameter_modtype_expansion.res
 tests/tests Module tests/tests/src/functor_parameter_modtype_extension.res
+tests/tests ModuleType tests/tests/src/functor_result_read_twice.res
+tests/tests Open tests/tests/src/functor_result_read_twice_test.res
 tests/tests Module tests/tests/src/functor_unnamed_argument.res
 tests/tests ModuleType tests/tests/src/functors.res
 tests/tests Module tests/tests/src/functors_one_arg_at_a_time.res

@@ -6,7 +6,8 @@ use super::super::Stop;
 use super::super::decl::bind_declaration;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace, USED, WarningKind};
+use super::super::report::read_deprecation;
+use super::super::scope::{BinderKind, Key, Namespace, USED, WarningKind};
 use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker, rules};
 use crate::binary_ast::ppx::check_resolved_attributes;
@@ -77,8 +78,10 @@ impl<'a> Walker<'a> {
                     .extend(warnings.iter().flat_map(|list| list.iter().cloned()));
                 let refused = check_resolved_attributes(value, arena, &mut self.w.external);
                 for at in first..self.w.external.len() {
-                    let loc = self.w.external[at].loc.0;
-                    self.warn(WarningKind::External, loc, at as u32);
+                    let said = &self.w.external[at];
+                    let (loc, number) = (said.loc.0, said.warning.number() as u32);
+                    let kind = WarningKind::External;
+                    self.annot.scopes.warn(kind, loc, at as u32, number);
                 }
                 if refused.is_some() {
                     return Err(Stop::Error);
@@ -114,18 +117,12 @@ impl<'a> Walker<'a> {
         let scopes = &mut *self.annot.scopes;
         let key = Key::new(name, Namespace::Value);
         let binder = scopes.binders.push(key, scheme, loc, kind);
-        if value
-            .pval_attributes
-            .iter()
-            .any(|(name, _)| arena.get_string(name.txt) == "deprecated")
-        {
-            scopes.binders.used[binder.0 as usize] |= DEPRECATED;
-        }
         if external.is_none() && value.pval_prim.is_some() {
             // The inclusion that makes a value of it uses it
             // (compiler/ml/includemod.ml:61).
             scopes.binders.used[binder.0 as usize] |= USED;
         }
+        read_deprecation(arena, scopes, binder, &value.pval_attributes)?;
         bind_declaration(arena, scopes, binder);
         self.w.exports.push(binder);
         self.set_environment();

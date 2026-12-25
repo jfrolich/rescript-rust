@@ -490,7 +490,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(value) = plan.value.take() {
             self.js.release(&mut self.arena, value);
         }
-        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(plan.start.start);
         }
         let value = match cx.cont {
