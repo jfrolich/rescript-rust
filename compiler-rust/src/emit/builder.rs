@@ -51,6 +51,8 @@
 //! form ([`nests`]), and by [`Builder::seq`] when an operand is a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
+use super::rules_m::Part;
+use crate::string_literal::TemplateBuffer;
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
 use super::builder_copy::{Scratch, unlabelled};
@@ -340,6 +342,10 @@ pub(crate) struct Builder<'a> {
     /// and kept: they allocate only when a statement is deeper or wider
     /// than any before it.
     pub(super) path: Vec<u32>,
+    /// The text J-M12 writes the literals among the values of a template into.
+    pub(super) template: TemplateBuffer,
+    /// What J-M0 has still to do. Empty between calls and kept.
+    pub(super) commas: Vec<Part<'a>>,
     /// The vectors of a try of J-E9.
     pub(super) attempts: super::rules_logic::Attempts,
     pub(super) depths: Vec<u32>,
@@ -390,6 +396,8 @@ pub(crate) struct Storage {
     omitted: Vec<Omitted>,
     seen: Vec<bool>,
     pub(super) path: Vec<u32>,
+    template: TemplateBuffer,
+    commas: Vec<Part<'static>>,
     /// The vectors of a try of J-E9.
     pub(super) attempts: super::rules_logic::Attempts,
     depths: Vec<u32>,
@@ -512,6 +520,8 @@ impl<'a> Builder<'a> {
             indentation: "",
             rows: storage.rows,
             text: storage.text,
+            template: storage.template,
+            commas: recycle(storage.commas),
             shapes: storage.shapes,
             omitted: storage.omitted,
             seen: storage.seen,
@@ -543,6 +553,8 @@ impl<'a> Builder<'a> {
         Storage {
             rows: self.rows,
             text: self.text,
+            template: self.template,
+            commas: recycle(self.commas),
             shapes: self.shapes,
             omitted: self.omitted,
             seen: self.seen,
