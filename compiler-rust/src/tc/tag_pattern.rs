@@ -933,10 +933,8 @@ impl<'a> Walker<'a> {
             self.w.pats.tags.push(TagPattern {
                 name,
                 slot,
-                payload,
                 ty: expected,
                 loc,
-                payload_loc: loc,
             });
         }
         // The last tag is innermost, so it is made first.
@@ -1290,7 +1288,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<TagPattern>(), 24);
+        assert_eq!(std::mem::size_of::<TagPattern>(), 16);
         assert_eq!(std::mem::size_of::<Tagged>(), 16);
     }
 }
