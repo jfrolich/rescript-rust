@@ -2247,7 +2247,7 @@ mod tests {
             f,
             unit,
         );
-        let (output, visits) = run(&segment);
+        let (output, visits) = run(&segment, false);
         // One shared node, three nodes of x's template, and t's parameter and
         // manifest: the synthetic tuple has no old node.
         assert_eq!(visits.count, 6);
@@ -2306,7 +2306,7 @@ mod tests {
                 assert_eq!(segment.template_nodes.len(), N as usize);
                 assert_eq!(segment.nodes.len(), N as usize);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment)));
+                let count = steps::scope(|| result = Some(run(&segment, false)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, 2 * u64::from(N));
                 // 2N nodes, 2(N - 1) list slots, two items, three paths and two
@@ -2366,7 +2366,7 @@ mod tests {
                 }
                 let segment = f.into_segment(unit);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment)));
+                let count = steps::scope(|| result = Some(run(&segment, false)));
                 // Per level one path, one location, one item and one module type.
                 assert_eq!(count, 4 * u64::from(N) + 1);
                 let (output, visits) = result.unwrap();
@@ -2424,7 +2424,7 @@ mod tests {
                 }
                 f.close(0, 0);
                 let segment = f.into_segment(unit);
-                let mut rebuild = Rebuild::new(&segment);
+                let mut rebuild = Rebuild::new(&segment, false);
                 assert_eq!(steps::scope(|| rebuild.paths()), u64::from(N) + 1);
                 let mut path = rebuild.paths[N as usize];
                 for i in (0..N).rev() {
@@ -3123,7 +3123,7 @@ mod tests {
         .map(|row| add(&mut f.record_representations, row));
         f.close(0, 0);
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment);
+        let mut rebuild = Rebuild::new(&segment, false);
         rebuild.locations();
         rebuild.paths();
         rebuild.layouts();
@@ -3795,7 +3795,7 @@ mod tests {
             &[weak],
         ];
         let segment = finish(graph, &schemes, f, unit);
-        let (output, visits) = run(&segment);
+        let (output, visits) = run(&segment, false);
         assert_eq!(visits.count, 1, "only the shared node; no synthetic tuple");
         assert_eq!(output.unit(), "Test");
         assert_eq!(output.deprecated(), None);
@@ -4018,7 +4018,7 @@ mod tests {
                 f.close(0, 0);
                 let segment = finish(graph, &[&[root]], f, unit);
                 let mut result = None;
-                let steps = steps::scope(|| result = Some(run(&segment)));
+                let steps = steps::scope(|| result = Some(run(&segment, false)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, u64::from(N) + 3);
                 assert!(steps <= 4 * u64::from(N) + 20, "{steps}");
@@ -4057,7 +4057,7 @@ mod tests {
         add(&mut f.longidents, LongidentRow::Unresolved(0));
         let known = add(&mut f.longidents, LongidentRow::Ident(name));
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment);
+        let mut rebuild = Rebuild::new(&segment, false);
         assert_eq!(rebuild.longident(0), Longident::Lident(StrIdx::from_raw(0)));
         assert_eq!(
             rebuild.longident(known),

@@ -627,6 +627,7 @@ pub(crate) mod checker_probe {
     thread_local! {
         static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
@@ -650,6 +651,18 @@ pub(crate) mod checker_probe {
     /// The answer since the last call, `None` when the checker was not asked.
     pub(crate) fn last() -> Option<Answer> {
         LAST.take()
+    }
+
+    /// The units an implementation loaded, and what it read of them.
+    pub(crate) type Read = (Vec<String>, Vec<crate::cmi::item_deps::UnitRead>);
+
+    pub(super) fn set_read(loaded: &[String], reads: &[crate::cmi::item_deps::UnitRead]) {
+        READ.set((loaded.to_vec(), reads.to_vec()));
+    }
+
+    /// [`Read`] of the last implementation compiled to JavaScript.
+    pub(crate) fn read() -> Read {
+        READ.take()
     }
 
     /// Whether the last unit was compiled from what the new checker made of it.
@@ -10304,6 +10317,8 @@ pub fn compile_preprocessed_structure_in_process_with_signature_hook(
         fallback,
     )?;
 
+    #[cfg(test)]
+    checker_probe::set_read(&pre_js.loaded_units, &pre_js.unit_reads);
     let refreshed_registry = if let Some(hook) = before_js {
         hook(&pre_js.possible_required_modules)?
     } else {

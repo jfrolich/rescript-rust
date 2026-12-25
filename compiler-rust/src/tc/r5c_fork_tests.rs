@@ -10,7 +10,7 @@ use super::decl_oracle::{
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::ModuleRegistry;
-use crate::driver::checker_probe::{compiled, last};
+use crate::driver::checker_probe::{compiled, last, read};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -50,12 +50,13 @@ fn outcome(
         let done =
             compile_source_in_process(text, "Case.res", "Case", options, registry, false, None);
         let done = done.map_err(|error| error.to_string())?;
+        let (loaded, reads) = read();
         (
             done.pers_struct,
             done.js_output,
             done.warnings,
-            done.loaded_units,
-            done.unit_reads,
+            loaded,
+            reads,
         )
     };
     Ok(Outcome {
