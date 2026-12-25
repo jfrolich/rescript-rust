@@ -14064,6 +14064,7 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
     use super::build_name_based_coercion;
     use super::extract_file_directives_from_structure;
     use super::normalize_load_path_entry;
+    use super::TreeReader;
     use crate::ident::Ident;
     use crate::parser::{Parser, module};
     use crate::types::decl::{
