@@ -61,7 +61,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             .arena
             .js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
                 kind: crate::js_ir::CallKind::BuiltinRuntime,
-                arity: crate::js_ir::CallArity::Full,
                 ..Default::default()
             }));
         self.js.call(&mut self.arena, callee, mark, info)

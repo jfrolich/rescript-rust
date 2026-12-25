@@ -1,0 +1,10 @@
+We've found a bug for you!
+  /.../fixtures/Opened_functor_same_place/Same_place_user.res:16:32
+
+  14 │ open Same_place_functors
+  15 │ module M = F(X)
+  16 │ let f = (x: M.Again.r): N.r => x
+  17 │ 
+
+  This has type: M.Again.r (defined as Same_place_functors.G(X).r)
+  But it's expected to have type: N.r (defined as G(X).r)

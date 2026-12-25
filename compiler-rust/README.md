@@ -1949,7 +1949,6 @@ Pipeline order:
 RawLambda lowering has already performed the Lam_convert.convert-equivalent step
 dump lambda sexp when requested
 deep_flatten
-collect_info
 simplify_exits
 collect_info
 simplify_alias
@@ -1957,14 +1956,13 @@ deep_flatten
 collect_info
 simplify_alias
 deep_flatten
-collect_info
-alpha_conversion
 simplify_exits
 collect_info
 simplify_alias
-alpha_conversion
 simplify_lets
+scalar replacement of mutable blocks
 simplify_exits
+guard_raises
 export coercion / grouping
 ```
 
@@ -1975,7 +1973,6 @@ Important files:
 - `src/lambda/lam_pass_collect.rs`
 - `src/lambda/lam_pass_exits.rs`
 - `src/lambda/lam_pass_remove_alias.rs`
-- `src/lambda/lam_pass_alpha_conversion.rs`
 - `src/lambda/lam_pass_lets_dce.rs`
 - `src/lambda/lam_coercion.rs`
 - `src/lambda/lam_beta_reduce.rs`
@@ -1991,7 +1988,6 @@ Pass responsibilities:
 - `simplify_exits` simplifies static exits and catches.
 - `simplify_alias` removes aliases and performs inlining decisions using the
   collected metadata.
-- `alpha_conversion` renames identifiers to avoid capture and collisions.
 - `simplify_lets` removes dead lets and simplifies let structure.
 - `lam_coercion` shapes top-level exports and module export groups.
 

@@ -76,9 +76,13 @@ pub(super) struct Attempts {
     used: Vec<&'static Expression<'static>>,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Term<'_, '_>>() == 16);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Recipe<'_, '_>>() == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Stage<'_, '_>>() == 48);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Step<'_>>() == 24);
 
 /// `Bool _ | Null | Undefined _ | Number _ | Str _`.

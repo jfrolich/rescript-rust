@@ -1,5 +1,4 @@
 runtime Exception 4
-runtime Exhaustiveness 2
 runtime FfiExternal 34
 runtime Include 1
 runtime Interface 6
@@ -13,12 +12,11 @@ runtime RuntimeAnnotation 49
 runtime Unboxed 7
 runtime VariantRuntime 3
 tests/tests Async 4
-tests/tests CalleeRule 28
-tests/tests Coercion 1
+tests/tests CalleeRule 31
+tests/tests Coercion 2
 tests/tests Dict 4
 tests/tests Exception 18
-tests/tests Exhaustiveness 33
-tests/tests Expression 105
+tests/tests Expression 108
 tests/tests ExtensibleType 2
 tests/tests FfiExternal 82
 tests/tests GadtConstructor 5
@@ -27,7 +25,7 @@ tests/tests InlineRecord 6
 tests/tests Interface 13
 tests/tests Jsx 2
 tests/tests Labels 5
-tests/tests Loop 5
+tests/tests Loop 6
 tests/tests Module 166
 tests/tests ModuleType 42
 tests/tests ObjectExpression 8
@@ -43,7 +41,7 @@ tests/tests RecursiveModule 3
 tests/tests Reexport 1
 tests/tests RuntimeAnnotation 3
 tests/tests Template 2
-tests/tests Try 8
+tests/tests Try 9
 tests/tests Unboxed 18
 tests/tests VariantExpression 5
 tests/tests VariantRuntime 5
