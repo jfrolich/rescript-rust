@@ -4,14 +4,17 @@
 //! blocks out into single bindings.
 
 use ahash::AHashMap as HashMap;
+use std::collections::BTreeMap;
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::lambda::LamLoc;
 use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
+use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_primitive::{Mutable, Primitive};
+use crate::lambda::lam_tag_info::{FieldAt, TagInfo};
 use crate::lambda::rec_groups::{Finished, RecGroups};
 use crate::lambda::lam_util::{refine_let, refine_let_original};
 
@@ -66,10 +69,26 @@ fn nop_cons(a: &LamArena, acc: &mut Vec<Group>, lam: Lam) {
     }
 }
 
-/// `let projected = Pfield(i, tuple)` chains at the head of `lam`, if `id`
-/// occurs nowhere after them (lam_pass_deep_flatten.ml:31-34).
-fn eliminate_tuple(a: &LamArena, id: &Ident, mut lam: Lam) -> Option<(HashMap<i32, Ident>, Lam)> {
-    let mut mapping = HashMap::new();
+/// What [`eliminate_tuple`] found: which variable each field of a block has.
+struct Projected {
+    /// By element of the block, with the position the read names.
+    elements: HashMap<usize, (i32, Ident)>,
+    /// The fields a sparse record does not write, by position, with what the
+    /// read says of the field.
+    unwritten: BTreeMap<i32, (FieldDbgInfo, Ident)>,
+    /// The term after the projections.
+    rest: Lam,
+}
+
+/// `let projected = Pfield(i, tuple)` chains at the head of `lam`, if `id`,
+/// bound to a block of `len` elements with the tag `tag`, occurs nowhere after
+/// them (lam_pass_deep_flatten.ml:31-34). `None` too for a read of no field, and
+/// for reads through different types that name one element from two positions,
+/// or two unwritten fields at one position: each has one variable here.
+///
+/// Cost: that of [`TagInfo::field_at`] per projection, and the search for `id`.
+fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam: Lam) -> Option<Projected> {
+    let (mut elements, mut unwritten) = (HashMap::new(), BTreeMap::new());
     loop {
         if let Node::Let {
             kind: LetKind::Alias,
@@ -77,18 +96,27 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, mut lam: Lam) -> Option<(HashMap<i3
             value,
             body,
         } = a.node(lam)
-            && let Some((Primitive::Pfield(index, _), [tuple], _)) = a.as_prim(value)
+            && let Some((Primitive::Pfield(index, info), [tuple], _)) = a.as_prim(value)
             && a.as_var(*tuple).is_some_and(|t| t.same(id))
         {
-            mapping.insert(*index, a.ident(projected));
+            let projected = a.ident(projected);
+            match tag.field_at(*index, info.name(), len) {
+                FieldAt::Written(element) => {
+                    if elements.insert(element, (*index, projected)).is_some_and(|(before, _)| before != *index) {
+                        return None;
+                    }
+                }
+                FieldAt::NotWritten => {
+                    if unwritten.insert(*index, (*info, projected)).is_some_and(|(before, _)| before.name() != info.name()) {
+                        return None;
+                    }
+                }
+                FieldAt::Missing => return None,
+            }
             lam = body;
             continue;
         }
-        return if hit_variable(a, id, lam) {
-            None
-        } else {
-            Some((mapping, lam))
-        };
+        return (!hit_variable(a, id, lam)).then_some(Projected { elements, unwritten, rest: lam });
     }
 }
 
@@ -189,18 +217,28 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                         Some((Primitive::Pmakeblock(_, Mutable::Immutable), _, _))
                     );
                 if named_module_block
-                    && let Some((mapping, stripped)) = eliminate_tuple(a, &id, body)
+                    && let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(res)
+                    && let Some(Projected { elements, unwritten, rest }) = eliminate_tuple(a, &id, tag, args.len(), body)
                 {
-                    let (_, args, _) = a.as_prim(res).expect("checked block");
-                    for (index, arg) in args.iter().enumerate() {
-                        match mapping.get(&(index as i32)) {
-                            Some(projected) => {
-                                acc.push(Group::Single(kind, *projected, *arg));
+                    // The fields in the order of the type, as in OCaml's block:
+                    // `None` stands where a sparse record writes nothing.
+                    let fields: Vec<_> = args.iter().enumerate().map(|(at, arg)| (tag.position_of(at), *arg)).collect();
+                    let mut unwritten = unwritten.into_iter().peekable();
+                    for (element, (position, arg)) in fields.into_iter().enumerate() {
+                        while let Some((_, (_, projected))) = unwritten.next_if(|(at, _)| *at < position) {
+                            acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
+                        }
+                        match elements.get(&element) {
+                            Some((_, projected)) => {
+                                acc.push(Group::Single(kind, *projected, arg));
                             }
-                            None => nop_cons(a, acc, *arg),
+                            None => nop_cons(a, acc, arg),
                         }
                     }
-                    lam = stripped;
+                    for (_, (_, projected)) in unwritten {
+                        acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
+                    }
+                    lam = rest;
                     continue;
                 }
                 acc.push(Group::Single(kind, id, res));
