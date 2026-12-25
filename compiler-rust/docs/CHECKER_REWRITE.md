@@ -11979,7 +11979,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
-| `OptionalField` | `x?: int` | R6e |
 | `DeprecatedType` | `@deprecated` on a type | R5b |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
@@ -14228,7 +14227,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14329,8 +14328,8 @@ call. The numbers follow 10.17's.
     arrow's parameter keeps its attributes unread (typetexp.ml:326-332). What
     the frontend does with an attribute (`@deriving`, `@this`, warning 101 for
     one without effect, the refused `ocaml.` names) comes before the checker.
-    `RecordAttribute` was four features: it is a field's `@as` alone now, an
-    optional field is `OptionalField`. `TypeAttribute` is gone.
+    `RecordAttribute` was four features: it is a field's `@as` alone now; an
+    optional field is built (10.22, decision 99). `TypeAttribute` is gone.
 
     OCaml was asked: 41 names, with a payload and without, in 12 places. A name
     counts as read when the verdict, a warning or the JavaScript is not that of
@@ -15176,6 +15175,73 @@ in a column, 100 a case for its chains.
 literal of a constructor: the rules are built and tested here with today's
 answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
 
+#### R5b-3 as designed: calls, operators, JSX
+
+102. **Arguments find their parameter by label.** The callee's type is committed
+    to an arrow before (4509-4528); then each parameter, in order, takes the first
+    argument of its label that has none. OCaml scans the arguments for each parameter
+    (`extract_label`, compiler/ml/btype.ml:680). Here the arguments of a label are a
+    list whose head is in a table by the label's `Name`, with the number of the
+    call beside it, so nothing is cleared; those without a label are a cursor.
+    Everything is matched before the first argument is typed, as OCaml's thunks
+    have it, so one table serves nested calls. What is wrong with the labels is
+    found before what is wrong in an argument; that there are too few arguments
+    is found after (4629).
+103. **What the backend reads.** A call has a `CallRow` only when its arguments are not one
+    for each parameter in the order written: a run of (argument, label), with a
+    bit for "in a `Some`", a word for "`None`" and one for "left out, and another
+    follows". The parameters a partial application leaves behind the last argument
+    are in no row, as in OCaml (4602-4606).
+104. **Optional.** An argument without `?` for an optional parameter is typed
+    against what the parameter's `option` holds, read when it is that argument's
+    turn (4580): the arguments before it can have given the type. The `Some` is the bit of
+    the row and no node. An optional parameter without an argument is `None` in a
+    total call, and in a partial one when an argument without a label is left.
+    `f()` where all are optional drops the `()`, which is not typed.
+    With `?` for a parameter that is not optional: warning 43, and typed as any other.
+105. **A function of unknown type** becomes an arrow with the labels as written,
+    so `f(~a=?x)` makes an optional parameter whose type is a variable. A later
+    `f(~a=1)` stops OCaml with an assertion (421); it is a clash at the
+    argument here (CHECKER_DEPARTURES.md, N-1). Today's checker accepts it. A partial application of such
+    a function is `Apply_non_function`.
+106. **A partial application** has the type of an arrow of the parameters it
+    leaves, at the level of the function's type, or the result when it leaves
+    none. It is not expansive when the callee and the arguments are not (2072); a
+    total one is, but for `%component_identity` (2068).
+107. **Operators** (`translate_unified_ops`, 4366-4487) are chosen by what the callee
+    resolved to: the member of `Pervasives`, so not a value of this unit with the name,
+    nor `let f = \"+"`. The left operand's type is expanded, then the right
+    one's; the first that is a base type the operator takes decides, else `int`. An
+    abbreviation of a base type counts wherever it comes from: it is the same
+    head expansion. OCaml types the operand that did not decide a second
+    time, with the expected type, so `n` operands nested to the right cost 2^n.
+    Here it is typed once and unified. Only when that is a clash is it
+    typed again, to find the place OCaml reports.
+108. **`ignore`** with one plain argument is a call but for warning 5: when the
+    argument's type is a variable, a delayed check looks again at the end.
+109. **JSX** needs one rule: after the arguments, an unboxed record as the
+    props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
+    rest.
+
+*Built:* 102 to 106, but for `%component_identity`. The others need the values
+of other units (`Declined::ForeignValue`, R5b-1). The function side of labels is
+R5b-1's.
+
+OCaml was asked for each; `f` gets its type from the first call.
+
+| Rule | Lines | Accepted | Refused |
+|---|---|---|---|
+| by label, in any order | 4549 | `f(~a=1, ~b=2)`, then `f(~b=3, ~a=4)` | then `f(~a=1, ~c=3)`: at `3` |
+| one label twice | btype.ml:680 | `f(~a=1, ~a="")`, then `f(~a=2, ...)(~a="")` | then `f(~a="", ~a=2)` |
+| left out | 4595 | `f(~a=?y, 1)`, then `f(2)` | `f(~a=1, ~b=2)`, then `f(~a=1)`: at `f` |
+| `None` or left | 4595 | `f(~a=?y, ~b=1, 2)`, then `f(~b=1, ...)(~a=?y, 2)` | then `f(2, ...)(~a=?y, ~b=1)` |
+| too many, partial | 4620 | | `f(1)`, then `f(1, 2, ...)`: at `f`; `f(1)(2)`, then the same: at `2` |
+| the call is generalized | 2072 | `let g = id(id, ...)`, `g(1)`, `g("")` | the same with `id(id)` |
+| operators | 4366 | `(a: t) => a + a` with `type t = float` | `true + true`: at the first `true` |
+
+Expected instructions a call, estimated: 40 a parameter and 60 an argument with a
+label. Not measured.
+
 #### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
 
 Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
@@ -15213,10 +15279,13 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
       a step at a time to the first one with members. Not through a private abbreviation.
     - *Same type* (`compare_type_path`): the ends of the two chains of manifests are one
       type index (`expand_path`, 810, private ones too). Cost: the chain.
-    - *Known type*: the candidates in scope, innermost first, to the first of that type, which
-      is marked with its open. `Scopes::candidates` collects all of them: a cursor that stops takes its place.
-      No candidate: the member by name in the declaration (`lookup_from_type`, 979),
-      unless the name is qualified. A name the type does not have is an error there.
+    - *Known type*: the member by name in the declaration (`lookup_from_type`, 979), whatever the
+      number of types with that name. Is it in scope, and through which open: read from its binder and the
+      opened layers, one search a layer; OCaml walks the candidates to the first of the type, which is
+      marked with its open. A re-export is another candidate of the SAME type and the
+      innermost counts: with `module K = {type u = M.t = {a: int}}`, `open M`, `open K`, a use at `M.t` leaves
+      `open M` unused. So a type has a list of its re-exports, almost always empty, and the youngest in scope is taken.
+      Not in scope: the member itself, unless the name is qualified. A name the type does not have is an error there.
     - *No known type*: the first candidate. The others are looked at only
       when warning 41 is on, which by default it is not; the types already seen are marked by index.
     - *A record* (1090-1183): each written label once in `named`, each candidate type
@@ -15235,6 +15304,8 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     read that (10.18, F10). The reservation is a fill of 16 bytes a member and no
     step; it is measured with 10,000 members, and if it shows, the run is by blocks.
     `ForeignType` gets its signature, one word, for the search by name.
+    A reader that knows a declaration and a position (R5b-4) asks `members.rs` for the number of
+    members, the arity, the name and the member itself, which fills its row. It never reads the run.
     A spelling (F2) has its own type index and the member rows of its declaration row, with the
     result type under the spelling's index.
 98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
@@ -15245,7 +15316,9 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     The attribute of an `option`-like variant (datarepr.ml:194) is no fact of checking. It is read
     by translcore.ml and matching.ml only: a function of the two rows, for R9.
 99. **An optional field is a state.** `MEMBER_OPTIONAL` on the row; its type is `option<t>`, as
-    typedecl.ml:648 makes it. Written without `?`, the frame of the field takes `t` from that node and
+    typedecl.ml:648 makes it: with the NAME `option`, found in scope. After `type option<'a> = Mine('a)`
+    the field is a `Mine`, `{x: ?Mine(1)}` is accepted and `{x: 1}` refused; after `type option = int` the
+    declaration is refused. The `Some` around a value or a pattern is the predefined one. Written without `?`, the frame of the field takes `t` from that node and
     asks for the child with it: OCaml's `Some(e)` unifies a new `option<'a>` with it, which gives the
     same `t`. In a pattern the frame pushes the pool row of the `Some` after its child, with
     `IMPLICIT_OPTION`. With `?` the type is the field's own. No node of the tree is made and no name looked up.
@@ -15322,5 +15395,6 @@ without the children; to be contradicted by measuring.
 
 **Steps** at 1,000 and 10,000: cases; fields of a record, written, matched, spread; nested constructors, tuples, `as`
 and or-patterns, left and right, in both drivers; one use, and n uses, of a type of n members of another unit and of
-this one, in scope and not; n types with one label, the label used n times with a known type: linear for the type declared last, n
-steps a use for the one declared first, as in OCaml, since the candidates are a list by age.
+this one, in scope and not; n types with one label, the label used n times with a known type, the one
+declared first as the one declared last: linear, where OCaml walks the candidates by age.
+The bytes of a type of thousands of constructors of which few are used are measured too.

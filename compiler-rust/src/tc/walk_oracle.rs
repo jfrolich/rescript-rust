@@ -10,6 +10,7 @@ use super::Stop;
 use super::decl_oracle::{NewSide, Nodes, Rng, Verdict, old_judge, parsed, unit_of};
 use super::graph::Ty;
 use super::scope::Key;
+use super::unit::Unit;
 use std::fmt::Write;
 
 /// An expression of a generated unit. `x<i>` are the names of values.
@@ -21,12 +22,23 @@ pub(crate) enum E {
     /// `{let p0 = e0 and p1 = e1; below}`. `None` is `_`.
     Let(Vec<(Option<u8>, E)>, Box<E>),
     Function(Vec<Option<u8>>, Box<E>),
-    Call(Box<E>, Vec<E>),
+    /// The callee, the arguments, and whether the call is partial (`f(1, ...)`).
+    Call(Box<E>, Vec<(L, E)>, bool),
     Braces(Box<E>),
     /// `(c ? a : b)`, or `if c {a} else {b}` when the flag is set.
     If(bool, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
+}
+
+/// The label of an argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum L {
+    Plain,
+    /// `~a<i>=e`.
+    Named(u8),
+    /// `~a<i>=?e`.
+    Optional(u8),
 }
 
 /// An item of a generated unit.
@@ -37,8 +49,9 @@ pub(crate) enum Item {
     Type(&'static str),
 }
 
-/// What the generator knows of a name in scope: how many arguments it takes.
-type Known = Vec<(u8, Option<usize>)>;
+/// What the generator knows of a name in scope: the labels of its parameters.
+/// Those of a parameter are what its first call says.
+type Known = Vec<(u8, Option<Vec<L>>)>;
 
 const NAMES: u64 = 8;
 
@@ -55,11 +68,11 @@ fn patterns(rng: &mut Rng, count: usize) -> Vec<Option<u8>> {
     out
 }
 
-/// How many arguments the value of `e` takes, when its form says it.
-fn arity(e: &E, known: &Known) -> Option<usize> {
+/// The parameters of the value of `e`, when its form says it.
+fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
     match e {
-        E::Function(params, _) => Some(params.len()),
-        E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1,
+        E::Function(params, _) => Some(vec![L::Plain; params.len()]),
+        E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1.clone(),
         E::Let(_, below) | E::Braces(below) => arity(below, known),
         E::If(_, parts) => arity(&parts[1], known),
         E::Constant(_) | E::Call(..) | E::When(_) => None,
@@ -116,12 +129,22 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
                 _ if rng.below(4) == 0 => expression(rng, known, depth - 1),
                 count => E::Name(functions[rng.below(count) as usize].0),
             };
-            let count = match arity(&callee, known) {
-                Some(count) if rng.below(40) != 0 => count,
-                _ => 1 + rng.below(2) as usize,
+            let (labels, partial) = match arity(&callee, known) {
+                Some(params) if rng.below(40) != 0 => arguments(rng, &params),
+                other => {
+                    let labels: Vec<_> = (0..1 + rng.below(3)).map(|_| label(rng)).collect();
+                    if let (E::Name(name), None) = (&callee, other)
+                        && let Some(row) = known.iter_mut().rev().find(|row| row.0 == *name)
+                    {
+                        row.1 = Some(labels.clone());
+                    }
+                    (labels, false)
+                }
             };
-            let args = (0..count).map(|_| expression(rng, known, depth - 1));
-            E::Call(Box::new(callee), args.collect())
+            let args = labels
+                .into_iter()
+                .map(|label| (label, expression(rng, known, depth - 1)));
+            E::Call(Box::new(callee), args.collect(), partial)
         }
     }
 }
@@ -135,6 +158,109 @@ fn condition(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
         _ if rng.below(8) == 0 => expression(rng, known, depth),
         count => E::Name(free[rng.below(count) as usize].0),
     }
+}
+
+/// The names of optional labels are their own: today's checker takes an argument
+/// without `?` for such a parameter also where OCaml stops with an assertion
+/// (`Walker::option_part`; CHECKER_DEPARTURES.md, N-1).
+fn label(rng: &mut Rng) -> L {
+    match rng.below(6) {
+        0..=2 => L::Plain,
+        3 | 4 => L::Named(rng.below(3) as u8),
+        _ => L::Optional(3 + rng.below(3) as u8),
+    }
+}
+
+/// The labels of a call of a function with these parameters, and whether it is
+/// partial: some left out, others exchanged, sometimes one too many or a wrong one.
+fn arguments(rng: &mut Rng, params: &[L]) -> (Vec<L>, bool) {
+    let partial = rng.below(4) == 0;
+    let mut labels: Vec<L> = params.to_vec();
+    labels.retain(|label| match label {
+        L::Optional(_) => rng.below(2) == 0,
+        _ => !partial || rng.below(2) == 0,
+    });
+    for at in 1..labels.len() {
+        if labels[at] != labels[at - 1] && rng.below(3) == 0 {
+            labels.swap(at, at - 1);
+        }
+    }
+    if rng.below(40) == 0 {
+        let at = rng.below(labels.len() as u64 + 1) as usize;
+        labels.insert(at, L::Named(rng.below(3) as u8));
+    }
+    if let Some(L::Named(name)) = labels.first().copied()
+        && rng.below(20) == 0
+    {
+        labels[0] = L::Optional(name);
+    }
+    if labels.is_empty() {
+        labels.push(L::Plain);
+    }
+    (labels, partial)
+}
+
+/// `(x1, x2) => {let _ = x1(..); let x3 = x1(..); x3(..)}`: a function whose type
+/// the first call says, called again with its arguments exchanged, left out or
+/// not all given, and what that leaves called with the others. One argument in 30
+/// has another type than its parameter. `x2` is what stands behind a `?`.
+fn protocol(rng: &mut Rng) -> E {
+    const CONSTANTS: [&str; 4] = ["1", "\"s\"", "2.5", "3n"];
+    let value = |rng: &mut Rng, (label, constant): (L, usize)| {
+        let argument = match label {
+            L::Optional(_) => E::Name(2),
+            _ if rng.below(30) == 0 => E::Constant(CONSTANTS[rng.below(4) as usize]),
+            _ => E::Constant(CONSTANTS[constant]),
+        };
+        (label, argument)
+    };
+    let params: Vec<(L, usize)> = (0..2 + rng.below(4))
+        .map(|_| (label(rng), rng.below(4) as usize))
+        .collect();
+    let all = params.iter().map(|&param| value(rng, param)).collect();
+    let call = |name, args: Vec<(L, E)>, partial| E::Call(Box::new(E::Name(name)), args, partial);
+    let first = call(1, all, false);
+    let partial = rng.below(3) != 0;
+    // A plain argument keeps its place among the plain ones, so those left out are
+    // the last ones.
+    let plain = params.iter().filter(|param| param.0 == L::Plain).count() as u64;
+    let mut plain = if partial { rng.below(plain + 1) } else { plain };
+    let some_plain = plain != 0;
+    let (mut given, mut left) = (Vec::new(), Vec::new());
+    for &param in &params {
+        let now = match param.0 {
+            L::Plain => {
+                let now = plain != 0;
+                plain = plain.saturating_sub(1);
+                now
+            }
+            L::Named(_) => !partial || rng.below(2) == 0,
+            L::Optional(_) => rng.below(2) == 0,
+        };
+        if now {
+            given.push(value(rng, param));
+        } else if !matches!(param.0, L::Optional(_)) || (partial && plain == 0 && rng.below(2) == 0) {
+            left.push(value(rng, param));
+        }
+    }
+    for args in [&mut given, &mut left] {
+        // Two of one label, and two without, keep their order.
+        for at in 1..args.len() {
+            if args[at].0 != args[at - 1].0 && rng.below(2) == 0 {
+                args.swap(at, at - 1);
+            }
+        }
+    }
+    if given.is_empty() || (!some_plain && rng.below(20) == 0) {
+        given.push((L::Plain, E::Constant("1")));
+    }
+    let below = match left.is_empty() {
+        true => E::Name(3),
+        false => call(3, left, rng.below(4) == 0),
+    };
+    let second = vec![(Some(3), call(1, given, partial))];
+    let below = E::Let(vec![(None, first)], Box::new(E::Let(second, Box::new(below))));
+    E::Function(vec![Some(1), Some(2)], Box::new(below))
 }
 
 fn bindings(rng: &mut Rng, known: &mut Known, depth: u32) -> Vec<(Option<u8>, E)> {
@@ -164,12 +290,17 @@ pub(crate) fn generate(seed: u64) -> Vec<Item> {
     if rng.below(2) == 0 {
         let identity = E::Function(vec![Some(1)], Box::new(E::Name(1)));
         items.push(Item::Let(vec![(Some(0), identity)]));
-        known.push((0, Some(1)));
+        known.push((0, Some(vec![L::Plain])));
     }
     for _ in 0..1 + rng.below(7) {
         if rng.below(6) == 0 {
             let body = ["int", "array<string>", "A | B(int)", "{f: int}"];
             items.push(Item::Type(body[rng.below(4) as usize]));
+            continue;
+        }
+        if rng.below(4) == 0 {
+            items.push(Item::Let(vec![(Some(5), protocol(&mut rng))]));
+            known.push((5, None));
             continue;
         }
         let depth = 1 + rng.below(4) as u32;
@@ -219,13 +350,18 @@ fn write_expression(out: &mut String, e: &E) {
             write_expression(out, body);
             out.push(')');
         }
-        E::Call(callee, args) => {
+        E::Call(callee, args, partial) => {
             write_expression(out, callee);
-            for (at, arg) in args.iter().enumerate() {
+            for (at, (label, arg)) in args.iter().enumerate() {
                 out.push_str(if at == 0 { "(" } else { ", " });
+                let _ = match label {
+                    L::Plain => Ok(()),
+                    L::Named(name) => write!(out, "~a{name}="),
+                    L::Optional(name) => write!(out, "~a{name}=?"),
+                };
                 write_expression(out, arg);
             }
-            out.push(')');
+            out.push_str(if *partial { ", ...)" } else { ")" });
         }
         E::Braces(inner) => {
             out.push('{');
@@ -321,19 +457,19 @@ fn smaller(e: &E) -> Vec<E> {
                 out.push(E::Let(bindings, below.clone()));
             }
         }
-        E::Call(callee, args) => {
-            out.extend(boxed(callee, &|callee| E::Call(callee, args.clone())));
-            out.extend(args.iter().cloned());
+        E::Call(callee, args, partial) => {
+            out.extend(boxed(callee, &|callee| E::Call(callee, args.clone(), *partial)));
+            out.extend(args.iter().map(|(_, arg)| arg.clone()));
             for at in 0..args.len() {
-                for arg in smaller(&args[at]) {
+                for arg in smaller(&args[at].1) {
                     let mut args = args.clone();
-                    args[at] = arg;
-                    out.push(E::Call(callee.clone(), args));
+                    args[at].1 = arg;
+                    out.push(E::Call(callee.clone(), args, *partial));
                 }
                 if args.len() > 1 {
                     let mut args = args.clone();
                     args.remove(at);
-                    out.push(E::Call(callee.clone(), args));
+                    out.push(E::Call(callee.clone(), args, *partial));
                 }
             }
         }
@@ -417,11 +553,17 @@ pub(crate) const WAYS: [Ways; 4] = [
 /// The new checker on a text: the types of its values, a line each and
 /// sorted, as today's canonical signature writes them.
 pub(crate) fn new_values(side: &mut NewSide, text: &str, ways: Ways) -> Verdict {
-    side.worker.w.always_expect = ways.always_expect;
-    side.worker.scopes.number_values = ways.number_values;
     let (arena, structure) = parsed(text);
-    let unit = unit_of(&arena, &structure);
-    let result = side.worker.walk(&unit, &mut side.units);
+    new_values_of(side, &unit_of(&arena, &structure), ways)
+}
+
+/// The same of a unit, which the worker has forgotten afterwards but for
+/// `WalkState::error`.
+pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    side.worker.w.always_expect = ways.always_expect;
+    side.worker.w.assume_total = true;
+    side.worker.scopes.number_values = ways.number_values;
+    let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {
             let mut lines = Vec::new();
@@ -444,20 +586,25 @@ pub(crate) fn new_values(side: &mut NewSide, text: &str, ways: Ways) -> Verdict 
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
     };
+    let error = side.worker.w.error;
     side.worker.reset();
+    side.worker.w.error = error;
     verdict
 }
 
 /// The same from today's checker.
 pub(crate) fn old_values(text: &str) -> Verdict {
     match old_judge(text) {
-        Verdict::Accepted(signature) => {
-            let items = signature.split("== items\n").nth(1).unwrap_or(&signature);
-            let lines = items.lines().filter(|line| line.starts_with("value "));
-            Verdict::Accepted(sorted(lines.map(str::to_string).collect()))
-        }
+        Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
         other => other,
     }
+}
+
+/// The values of a canonical signature, a line each and sorted.
+pub(crate) fn values_of(signature: &str) -> String {
+    let items = signature.split("== items\n").nth(1).unwrap_or(signature);
+    let lines = items.lines().filter(|line| line.starts_with("value "));
+    sorted(lines.map(str::to_string).collect())
 }
 
 fn sorted(mut lines: Vec<String>) -> String {
