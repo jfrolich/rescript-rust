@@ -1,0 +1,1 @@
+- A signature that states an alias of a functor's parameter, or of a module below it, is refused with "Module X.M cannot be aliased"; some of these programs were accepted, and others were refused without a reason.

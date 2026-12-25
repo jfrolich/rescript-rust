@@ -201,6 +201,12 @@ pub enum IncludeModError {
         /// The normalized path.
         path: Path,
     },
+    /// `Invalid_module_alias path`.
+    InvalidModuleAlias {
+        /// What the signature's alias stands for: a functor's parameter, or a
+        /// module below one.
+        path: Path,
+    },
     /// The errors under `Module id`.
     InModule {
         /// The module.
@@ -949,6 +955,11 @@ fn include_symptom(
             pp_text(ppf, "Unbound module ");
             pp_text(ppf, &path.name());
         }
+        IncludeModError::InvalidModuleAlias { path } => {
+            pp_text(ppf, "Module ");
+            pp_text(ppf, &path.name());
+            pp_text(ppf, " cannot be aliased");
+        }
         // Taken out by `escaped` before an inclusion error is reported.
         IncludeModError::InvalidStringEscape { .. } => {
             unreachable!("an invalid escape escapes inclusion checking")
@@ -1376,6 +1387,11 @@ fn modtypes_inner(
 
     match (mty_impl, mty_sig) {
         (ModuleType::MtyAlias(pres_impl, impl_path), ModuleType::MtyAlias(pres_sig, sig_path)) => {
+            // includemod.ml:206: the path as the signature writes it, before
+            // the substitution.
+            if env.is_functor_arg_path(sig_path) {
+                return Err(IncludeModError::InvalidModuleAlias { path: **sig_path });
+            }
             // OCaml compiler/ml/includemod.ml:202-208 first compares the alias
             // paths directly. Only unequal paths cross Env.normalize_path;
             // forcing equal aliases here materializes component thunks that

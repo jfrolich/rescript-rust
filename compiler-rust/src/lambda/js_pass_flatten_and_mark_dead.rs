@@ -1211,7 +1211,7 @@ mod tests {
             let mut block = vec![rest];
             if before { block.insert(0, read()) }
             if after { block.push(read()) }
-            let mut program = Program { arena: j, block, exports: vec![], export_set: Default::default(), name_reservations: vec![] };
+            let mut program = Program { arena: j, block, exports: vec![], export_set: Default::default() };
             mark_dead_code(&mut program);
             let StmtKind::Variable(v) = program.arena.sk(program.block[usize::from(before)]) else { panic!("a declaration") };
             program.arena.var(v).ident_info.used_stats
@@ -1234,7 +1234,7 @@ mod tests {
         let call = E::call(g, &[], Default::default(), &mut j);
         let effect = j.stmt(StmtKind::Exp(call));
         let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
-        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default() }
     }
 
     /// `f()`.
