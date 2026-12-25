@@ -1,7 +1,6 @@
 //! Records: built, copied with changes, read and assigned (CHECKER_REWRITE.md
 //! 10.22, decisions 96, 99 and 100). (R5b-2)
 
-use super::super::{Declined, Stop};
 use super::super::decl::{MEMBER_MUTABLE, MEMBER_OPTIONAL, RECORD, predefined_index, variable};
 use super::super::expand::ExpandMode;
 use super::super::graph::{CONSTR, GENERIC, NONE, Node, Speculation, TUPLE, Ty, VAR};
@@ -9,6 +8,7 @@ use super::super::members::Concrete;
 use super::super::pattern::{FIELD_OPTIONAL, constructor};
 use super::super::scope::{ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind};
 use super::super::segment::EXTENDED;
+use super::super::{Declined, Stop};
 use super::{
     ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED, Typed, Walk, Walker,
 };
@@ -81,7 +81,8 @@ pub struct FirstAttempt {
 /// read nothing that can have changed since: the field's type is closed, for the
 /// record has no parameters, and each value from outside it that was used has a type
 /// that is settled (`Checker::settled`) and was when the outermost attempt began: a
-/// type that an outer attempt gave a parameter is gone with that attempt. Any other
+/// type that an outer attempt gave a parameter is gone with that attempt. So is
+/// that of a value the outer attempt bound. The type variables of an annotation count as values from outside. Any other
 /// value is typed again, at most [`REPEATS`] times.
 #[derive(Default)]
 pub struct Repeats {
@@ -149,9 +150,14 @@ impl<'a> Walker<'a> {
             self.no_record_on_dict(walk.expected, loc)?;
         }
         self.push_frame(node, FrameKind::Record, walk);
-        self.w
-            .values
-            .extend_from_slice(&[NONEXPANSIVE, NONE, NONE, NONE, Attempt::Only as u32, NONE]);
+        self.w.values.extend_from_slice(&[
+            NONEXPANSIVE,
+            NONE,
+            NONE,
+            NONE,
+            Attempt::Only as u32,
+            NONE,
+        ]);
         match spread {
             Some(source) => {
                 let walk = Walk {
@@ -323,14 +329,20 @@ impl<'a> Walker<'a> {
         Ok(self.child(value, frame.walk.expect(expected)))
     }
 
-    /// A use of `binder` in a first attempt inside another ([`Repeats`]).
+    /// A use of `binder`, whose type is `ty`, in a first attempt inside another
+    /// ([`Repeats`]).
     /// `Checker::settled` of its type when it is older than those before, and 1 step
     /// a node written since the last such use.
-    pub(super) fn used_in_first_attempt(&mut self, binder: Binder, scheme: u32) {
+    pub fn used_in_first_attempt(&mut self, binder: Binder, ty: Ty) {
         if binder.0 >= self.w.outside {
             return;
         }
-        let ty = self.w.schemes[scheme as usize].ty;
+        if binder.0 >= self.w.speculations[0].binders {
+            // Made in the outermost attempt: its type can be a copy of one that
+            // the attempt gave, which no link tells.
+            self.w.outside = binder.0;
+            return;
+        }
         let c = &mut *self.annot.c;
         let Repeats {
             changed,

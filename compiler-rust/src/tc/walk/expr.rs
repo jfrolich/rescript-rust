@@ -8,7 +8,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::literal;
-use super::super::scope::{Key, Namespace, ResolvedKind, USED, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, ResolvedKind, USED, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
@@ -74,7 +74,8 @@ impl<'a> Walker<'a> {
                 }
                 let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
                 if self.w.speculations.len() > 1 {
-                    self.used_in_first_attempt(binder, scheme);
+                    let ty = self.w.schemes[scheme as usize].ty;
+                    self.used_in_first_attempt(binder, ty);
                 }
                 scheme
             }
@@ -295,6 +296,10 @@ impl<'a> Walker<'a> {
     /// The level of an annotation is left and its structure generalized
     /// (3549-3550, 1867-1868). 1 step a node.
     pub fn leave_annotation(&mut self, ty: Ty) -> Ty {
+        if self.w.speculations.len() > 1 {
+            // Its type variables are those of the whole item.
+            self.used_in_first_attempt(Binder(0), ty);
+        }
         let c = &mut *self.annot.c;
         c.g.end_def();
         c.generalize_structure(ty, c.g.level);

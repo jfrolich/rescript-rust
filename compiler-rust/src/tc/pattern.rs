@@ -525,6 +525,9 @@ impl<'a> Walker<'a> {
             if self.annot.c.unify(ty, frame.expected).is_err() {
                 return Err(self.pattern_clash(place));
             }
+            if self.w.speculations.len() > 1 {
+                self.used_in_first_attempt(Binder(0), ty);
+            }
             let slots = self.w.values.len();
             self.annot.c.g.begin_def();
             let poly = self.polymorphic(ty).expect("a quantified annotation");
