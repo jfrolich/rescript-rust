@@ -509,6 +509,27 @@ fn an_operator_gives_the_type_of_an_operand() {
     }
 }
 
+/// The type in the row of an operator is lowered to the level the call stands at
+/// (compiler/ml/typecore.ml:2842), as that of any callee: nothing else reads it.
+#[test]
+fn the_type_of_an_operator_is_lowered() {
+    let text = "let p = Kinds.less(1, 1)\nlet q = 1 + 1\nlet r = -q";
+    over_operators(text, |worker, answer| {
+        assert_eq!(answer, Ok(()));
+        let (arena, _) = parsed(text);
+        let mut levels = Vec::new();
+        for at in 0..arena.expression_count() as u32 {
+            let node = arena.get_expanded_expr(crate::parse_arena::ExprIdx(at));
+            if let crate::parser::ast::ExpressionDesc::Pexp_apply(apply) = &node.pexp_desc {
+                let ty = worker.c.g.repr(worker.w.rows.expr(apply.funct).ty);
+                levels.push(worker.c.g.nodes[ty.0 as usize].level);
+            }
+        }
+        assert_eq!(levels.len(), 3);
+        assert!(levels.iter().all(|&level| level == levels[0]), "{levels:?}");
+    });
+}
+
 /// Warning 5 (compiler/ml/typecore.ml:2277, 4494-4507), and what an operand warns
 /// of, once.
 #[test]
