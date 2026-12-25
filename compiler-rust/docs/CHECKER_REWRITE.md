@@ -10785,10 +10785,72 @@ what an expansion passed.
   (`row_repr`), so the level is read by nobody before the backtrack of `matches`.
 - *The copy with `partial`* (8.13, 4): 8.14.
 
+**The four questions on instance sets** (after the ninth turn, 7 to 10).
+Answered by reading; nothing is built yet.
+OCaml makes a scope in one place, `init_env`, written twice (typecore.ml:
+4034-4043, 4819-4826): `begin_def`, `set_current_time` of the new level, `lev` is
+the current time, `init_def (lev + 1000)`. It is called before the patterns when
+one of them has a GADT constructor, or before the exhaustiveness check when
+none has (4196-4197, 4913-4914): at most once a function or `switch`.
+
+- *A nullary copy through a parent with arguments* (7). TO BUILD, before R6c. The
+  rule that a type of a group is used with its own parameters (`check_regular`)
+  keeps most types from it, a constrained parameter does not:
+
+  ```rescript
+  type rec w<_> = W: w<int>
+  type rec u = [#Nil | #Cons(t<int>)] and t<'a> = ('a, u) constraint 'a = int
+  type rec v = [#Nil | #Cons(s<int>)] and s<'a> = ('a, v) constraint 'a = int
+  let f = (type a, w: w<a>, x: u) => switch w { | W => (x: v) }
+  ```
+
+  OCaml accepts it, and `w<u>` against a constructor of type `w<v>`. While
+  instances are traced the `u` in the expansion of `t<int>` finds the first `u`
+  through `t<int>` (`Mlink`, ctype.ml:793-799). In the kernel a constructor with
+  arguments ends that way in both directions: `inherit_own` passes only nullary
+  nodes, and `subst_plain` gives a nullary node no row of `Chains`. By reading,
+  each `u` is then new and the unfolding does not end; to be seen when it is
+  built. To build: a parent of either kind in `OwnMemo` and in `Chains`, and
+  `own_ancestor` through both. No cost for a unit without a local constraint.
+  The other half of the question, `has_cached_expansion` reading through `Mlink`,
+  needs nothing: a public entry of the type up the way would have made the copy a
+  link, and a private one is not expanded by unify2, which links the two nodes
+  at the same level.
+- *A second expansion after a refusal* (8). Reason, with one way left. OCaml's
+  memo of the refused expansion does not outlive the traced unification: turning
+  tracing on clears the memos (ctype.ml:178-184; `Checker::trace_on`). Inside one,
+  a `Safe` expansion is asked for by `update_level`, where the refusal is the
+  clash, and by `lower_args`, which stops there. The `Opt` expansions of `mcomp`
+  (1916-1917) are left. The constructors of a scrutinee are generic after
+  `correct_levels` and their instance is above `lev`, the level of the equations,
+  so none is refused; only one that the pattern lowered through a variable of an
+  outer level could be. If one is, and `mcomp` meets it twice, OCaml compares its
+  expansion the second time and the kernel takes it for compatible. 46 programs
+  around `lower_args` and outer variables, 0 refused by OCaml. Owner R6c: a
+  scrutinee with such a variable, once a pattern can be typed.
+- *A member copied into the first scope of its level* (9). Reason: two visible
+  scopes never have one level. `Ident.set_current_time` never goes back
+  (ext/ident.ml:81-83), so `lev` is at least the level `begin_def` made; every
+  scope inside starts above `lev + 1000`; and the scope of the exhaustiveness
+  check is made only when there is none of the patterns. So the first scope of the
+  level is the one the member was found in. The walk owes the same: a scope is
+  entered at a level above that of the scope around it. Owner R6c, with a debug
+  assertion in `enter_instance_scope`.
+- *Two nodes of one locally abstract type* (10). TO BUILD: the test `l.a != r.a`
+  goes. The pair has the same answer either way: both expand by one equation, so
+  a refusal is the same clash and the two expansions are equal. The sets differ.
+  OCaml expands the left node once and goes on with its expansion (ctype.ml:
+  2258-2269), so when the right one is in a set of a higher level only the
+  EXPANSION of the left joins it (2297-2298); the kernel's unify2 adds the left
+  node too, and then refuses to lower that node below the set where OCaml does
+  not. The arm runs only when one of the two has an expansion of its own, so an
+  ordinary unit pays nothing. With it a case of two scopes that lowers the left
+  node between their levels.
+
 **Open, owner KP-2**
-- A nullary copy through a parent with arguments (after the ninth turn, 7); a
-  second expansion after a refusal (8); a member copied into the first scope of
-  its level (9); two nodes of one locally abstract type in `unify_pair` (10).
+- The two answers "to build" of the four questions on instance sets above: a
+  nullary copy through a parent with arguments, before R6c; two nodes of one
+  locally abstract type in `unify_pair`.
 - `lower_traced_row` and the level of an inner node (8.13, 5).
 - `enlarge_variant`: a step count for the arguments of a row's name.
 - Tests: the exponential regime of `non_recursive_abbrev` (after the eighth
