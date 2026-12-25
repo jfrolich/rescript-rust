@@ -216,13 +216,13 @@ tests/tests ForeignValue tests/tests/src/acyc/a2_a3.res
 tests/tests Include tests/tests/src/acyc/a3_a4.res
 tests/tests Include tests/tests/src/acyc/a4_a5.res
 tests/tests Module tests/tests/src/acyc/x.res
-tests/tests Exhaustiveness tests/tests/src/adt_optimize_test.res
+tests/tests Expression tests/tests/src/adt_optimize_test.res
 tests/tests Open tests/tests/src/advanced_types_test.res
 tests/tests Module tests/tests/src/alias_chain_constructor_direct.res
 tests/tests Module tests/tests/src/alias_chain_constructor_functor.res
 tests/tests Module tests/tests/src/alias_chain_constructor_local.res
 tests/tests Module tests/tests/src/alias_chain_constructor_unit.res
-tests/tests Exhaustiveness tests/tests/src/alias_chain_constructor_unit_direct.res
+tests/tests Checked tests/tests/src/alias_chain_constructor_unit_direct.res
 tests/tests Module tests/tests/src/alias_chain_constructor_unit_lib.res
 tests/tests Module tests/tests/src/alias_default_value_test.res
 tests/tests Checked tests/tests/src/alias_manifest_same_name_record.res
@@ -254,13 +254,13 @@ tests/tests Async tests/tests/src/async_inside_loop.res
 tests/tests Module tests/tests/src/async_jsx.res
 tests/tests Open tests/tests/src/async_returned_function_test.res
 tests/tests FfiExternal tests/tests/src/attr_test.res
-tests/tests Exhaustiveness tests/tests/src/b.res
+tests/tests ForeignValue tests/tests/src/b.res
 tests/tests Expression tests/tests/src/bal_set_mini.res
 tests/tests VariantExpression tests/tests/src/bb.res
 tests/tests Expression tests/tests/src/bdd.res
 tests/tests Expression tests/tests/src/belt_internal_test.res
 tests/tests Expression tests/tests/src/bench.res
-tests/tests Exhaustiveness tests/tests/src/big_enum.res
+tests/tests Checked tests/tests/src/big_enum.res
 tests/tests Open tests/tests/src/bigint_test.res
 tests/tests FfiExternal tests/tests/src/bigint_throw_kept.res
 tests/tests Open tests/tests/src/block_alias_test.res
@@ -281,7 +281,7 @@ tests/tests Open tests/tests/src/caml_compare_bigint_test.res
 tests/tests WarningAttribute tests/tests/src/caml_compare_test.res
 tests/tests Open tests/tests/src/case_opt_collision_test.res
 tests/tests Open tests/tests/src/chain_code_test.res
-tests/tests Exhaustiveness tests/tests/src/char_comment.res
+tests/tests Checked tests/tests/src/char_comment.res
 tests/tests Open tests/tests/src/char_int_alias_test.res
 tests/tests Open tests/tests/src/char_range_test.res
 tests/tests Expression tests/tests/src/checker_identity_comparison_a.res
@@ -293,7 +293,7 @@ tests/tests Module tests/tests/src/coerce_spread_inline_record_test.res
 tests/tests PrivateType tests/tests/src/coercion_context_accepted.res
 tests/tests Module tests/tests/src/coercion_module_alias_test.res
 tests/tests Expression tests/tests/src/compare_test.res
-tests/tests Exhaustiveness tests/tests/src/complete_parmatch_test.res
+tests/tests Checked tests/tests/src/complete_parmatch_test.res
 tests/tests ForeignValue tests/tests/src/complex_while_loop.res
 tests/tests Open tests/tests/src/condition_compilation_test.res
 tests/tests Try tests/tests/src/conditional/cond_a.res
@@ -473,7 +473,7 @@ tests/tests FfiExternal tests/tests/src/gpr_1268.res
 tests/tests Open tests/tests/src/gpr_1409_test.res
 tests/tests Open tests/tests/src/gpr_1423_app_test.res
 tests/tests Labels tests/tests/src/gpr_1423_nav.res
-tests/tests Exhaustiveness tests/tests/src/gpr_1438.res
+tests/tests Checked tests/tests/src/gpr_1438.res
 tests/tests FfiExternal tests/tests/src/gpr_1481.res
 tests/tests FfiExternal tests/tests/src/gpr_1484.res
 tests/tests RecursiveModule tests/tests/src/gpr_1539_test.res
@@ -552,11 +552,11 @@ tests/tests Expression tests/tests/src/gpr_4931_allow.res
 tests/tests Module tests/tests/src/gpr_5071_test.res
 tests/tests Module tests/tests/src/gpr_5169_test.res
 tests/tests Open tests/tests/src/gpr_5218_test.res
-tests/tests Exhaustiveness tests/tests/src/gpr_5280_optimize_test.res
-tests/tests Exhaustiveness tests/tests/src/gpr_5557.res
+tests/tests Checked tests/tests/src/gpr_5280_optimize_test.res
+tests/tests Expression tests/tests/src/gpr_5557.res
 tests/tests Expression tests/tests/src/gpr_5753.res
 tests/tests FfiExternal tests/tests/src/gpr_658.res
-tests/tests Exhaustiveness tests/tests/src/gpr_7012_test.res
+tests/tests Checked tests/tests/src/gpr_7012_test.res
 tests/tests Expression tests/tests/src/gpr_7431_test.res
 tests/tests Expression tests/tests/src/gpr_858_test.res
 tests/tests ForeignValue tests/tests/src/gpr_858_unit2_test.res
@@ -565,7 +565,7 @@ tests/tests Expression tests/tests/src/gpr_974_test.res
 tests/tests Open tests/tests/src/gpr_977_test.res
 tests/tests FfiExternal tests/tests/src/gpr_return_type_unused_attribute.res
 tests/tests ForeignValue tests/tests/src/gray_code_test.res
-tests/tests Exhaustiveness tests/tests/src/guard_action_test.res
+tests/tests ForeignValue tests/tests/src/guard_action_test.res
 tests/tests Module tests/tests/src/guide_for_ext.res
 tests/tests Open tests/tests/src/hash_collision_test.res
 tests/tests Interface tests/tests/src/hash_sugar_desugar.res
@@ -641,7 +641,7 @@ tests/tests FfiExternal tests/tests/src/key_word_property.res
 tests/tests ObjectExpression tests/tests/src/key_word_property2.res
 tests/tests Open tests/tests/src/key_word_property_plus_test.res
 tests/tests Expression tests/tests/src/label_uncurry.res
-tests/tests Exhaustiveness tests/tests/src/large_integer_pat.res
+tests/tests Checked tests/tests/src/large_integer_pat.res
 tests/tests RecordAttribute tests/tests/src/large_optional_record_test.res
 tests/tests Open tests/tests/src/large_record_duplication_test.res
 tests/tests WarningAttribute tests/tests/src/largest_int_flow.res
@@ -713,6 +713,8 @@ tests/tests ObjectType tests/tests/src/nested_obj_test.res
 tests/tests ForeignValue tests/tests/src/nested_pattern_match_test.res
 tests/tests InlineRecord tests/tests/src/nested_records.res
 tests/tests InlineRecord tests/tests/src/nested_records_with_type_params.res
+tests/tests Module tests/tests/src/nested_same_name.res
+tests/tests Open tests/tests/src/nested_same_name_test.res
 tests/tests Try tests/tests/src/noassert.res
 tests/tests FfiExternal tests/tests/src/node_assert.res
 tests/tests FfiExternal tests/tests/src/node_path_test.res
@@ -906,7 +908,7 @@ tests/tests Module tests/tests/src/submodule.res
 tests/tests ForeignValue tests/tests/src/submodule_call.res
 tests/tests ForeignValue tests/tests/src/switch_action_count_test.res
 tests/tests Open tests/tests/src/switch_case_test.res
-tests/tests Exhaustiveness tests/tests/src/switch_string.res
+tests/tests Checked tests/tests/src/switch_string.res
 tests/tests FfiExternal tests/tests/src/tagged_template_binding.res
 tests/tests FfiExternal tests/tests/src/tagged_template_global_import.res
 tests/tests Open tests/tests/src/tagged_template_test.res
@@ -916,7 +918,7 @@ tests/tests FfiExternal tests/tests/src/template_argument.res
 tests/tests Module tests/tests/src/test2.res
 tests/tests FfiExternal tests/tests/src/test_ari.res
 tests/tests ForeignValue tests/tests/src/test_array_append.res
-tests/tests Exhaustiveness tests/tests/src/test_bool_equal.res
+tests/tests Expression tests/tests/src/test_bool_equal.res
 tests/tests Expression tests/tests/src/test_bs_this.res
 tests/tests ObjectExpression tests/tests/src/test_case_set.res
 tests/tests ForeignValue tests/tests/src/test_char.res
@@ -960,7 +962,7 @@ tests/tests IntrinsicExternal tests/tests/src/test_per.res
 tests/tests Module tests/tests/src/test_pervasive.res
 tests/tests Module tests/tests/src/test_pervasives3.res
 tests/tests WarningAttribute tests/tests/src/test_primitive.res
-tests/tests Exhaustiveness tests/tests/src/test_ramification.res
+tests/tests ForeignValue tests/tests/src/test_ramification.res
 tests/tests FfiExternal tests/tests/src/test_react.res
 tests/tests FfiExternal tests/tests/src/test_react_case.res
 tests/tests Expression tests/tests/src/test_regex.res
@@ -978,7 +980,7 @@ tests/tests Exception tests/tests/src/test_static_catch_ident.res
 tests/tests Try tests/tests/src/test_string.res
 tests/tests Try tests/tests/src/test_string_case.res
 tests/tests FfiExternal tests/tests/src/test_string_switch.res
-tests/tests Exhaustiveness tests/tests/src/test_switch.res
+tests/tests Checked tests/tests/src/test_switch.res
 tests/tests Exception tests/tests/src/test_trywith.res
 tests/tests ForeignValue tests/tests/src/test_tuple.res
 tests/tests Module tests/tests/src/test_tuple_destructring.res

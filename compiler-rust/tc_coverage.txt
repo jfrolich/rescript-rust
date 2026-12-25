@@ -18,11 +18,10 @@ tests/tests Async 4
 tests/tests Coercion 1
 tests/tests Dict 3
 tests/tests Exception 16
-tests/tests Exhaustiveness 16
-tests/tests Expression 132
+tests/tests Expression 135
 tests/tests ExtensibleType 1
 tests/tests FfiExternal 80
-tests/tests ForeignValue 61
+tests/tests ForeignValue 64
 tests/tests GadtConstructor 5
 tests/tests Include 28
 tests/tests InlineRecord 6
@@ -31,11 +30,11 @@ tests/tests IntrinsicExternal 7
 tests/tests Jsx 2
 tests/tests Labels 4
 tests/tests Loop 1
-tests/tests Module 156
+tests/tests Module 157
 tests/tests ModuleType 38
 tests/tests ObjectExpression 8
 tests/tests ObjectType 4
-tests/tests Open 204
+tests/tests Open 205
 tests/tests PolyVariantType 1
 tests/tests PrivateRow 1
 tests/tests PrivateType 3
