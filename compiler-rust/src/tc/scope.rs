@@ -35,6 +35,8 @@ use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
 use super::segment::{AttributePayloadRow, ExportItem, ExportKind, Segment, SemanticStringValue};
+use super::warnings::WarningSets;
+use crate::diagnostics::WarningConfig;
 
 pub use super::graph::NONE;
 
@@ -117,13 +119,17 @@ pub enum BinderKind {
 }
 
 impl BinderKind {
+    /// O(1): a constructor of a variant, or an exception.
+    pub const fn is_constructor(self) -> bool {
+        matches!(self, BinderKind::Constructor | BinderKind::Extension)
+    }
+
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let
-            | BinderKind::Variable
-            | BinderKind::Alias
-            | BinderKind::External => Namespace::Value,
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::External => {
+                Namespace::Value
+            }
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -146,9 +152,15 @@ pub const PATTERN: u8 = 4;
 pub const PRIVATIZE: u8 = 8;
 /// `Binders::used` bit: the declaration carries `@deprecated`.
 pub const DEPRECATED: u8 = 16;
+/// `Binders::used` bit: a `let` inside an expression bound the value, so
+/// nobody using it is warning 26 and not 32. (R5b-5)
+pub const LOCAL_VALUE: u8 = 32;
+/// `Binders::used` bit: the module `%%private(..)` stands for. It is in scope and
+/// no member of its structure (`rescript_hide`, compiler/ml/typemod.ml:58).
+pub const HIDDEN: u8 = 64;
 /// `Binders::used` bit of a value whose `let rec` has bodies still to be typed: a
 /// use of it waits. (R5b-1)
-pub const RECURSIVE: u8 = 32;
+pub const RECURSIVE: u8 = 128;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -168,7 +180,7 @@ pub struct Binders {
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
-    /// [`RECURSIVE`].
+    /// [`LOCAL_VALUE`], [`HIDDEN`], [`RECURSIVE`].
     pub used: Vec<u8>,
 }
 
@@ -291,7 +303,7 @@ pub const OPEN_USED: u32 = 1;
 /// (compiler/ml/env.ml:1884, `ovf = Fresh`).
 pub const OPEN_OVERRIDE: u32 = 2;
 
-/// One `open`: 16 bytes.
+/// One `open`: 20 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Open {
@@ -306,6 +318,29 @@ pub struct Open {
     pub shadowed: u32,
     /// [`OPEN_USED`], [`OPEN_OVERRIDE`].
     pub flags: u32,
+    /// The opened path, a row of `Scopes::paths`, or [`NONE`]: what a warning
+    /// says before a name found through the open.
+    pub path: u32,
+}
+
+/// A path as a warning says it, one component a row: 8 bytes. Made for an
+/// `open`, and for a use that is reported. (R5b-5)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathStep {
+    /// The path before it, or [`NONE`].
+    pub parent: u32,
+    pub name: Name,
+}
+
+/// What `@deprecated` says on a declaration of this unit. Few units have one.
+/// (R5b-5)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deprecation {
+    pub binder: Binder,
+    pub text: Box<str>,
+    /// It has a template to migrate a use with.
+    pub migrates: bool,
 }
 
 /// One name an open was already reported to shadow: 8 bytes. The list of an
@@ -315,6 +350,24 @@ pub struct Open {
 pub struct ShadowNote {
     pub key: u32,
     pub next: u32,
+}
+
+/// A run of layers without a key, so that a name no open has is searched for
+/// once in each and not at every use: 16 bytes. It says nothing of the binder
+/// in scope, so binding the key and leaving a scope change no row; a layer's
+/// index is not used again in a unit and what is older than it does not
+/// change, so a row stays true. (R5b-5; CHECKER_REWRITE 10.22, decision 114)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Passed {
+    pub key: u32,
+    /// The innermost layer of the run.
+    pub from: u32,
+    /// The layer to look at next, or [`NONE`]: the first beyond the run.
+    pub to: u32,
+    /// The run of the key remembered before, or [`NONE`]; `from` falls along
+    /// the chain.
+    pub older: u32,
 }
 
 /// What a name resolved to: 4 bytes, the value the walk stores in a row
@@ -426,18 +479,23 @@ pub struct Frozen {
 }
 
 /// One warning a lookup raised or the end of the unit found: 16 bytes, in
-/// the order raised. Text and printing are the reporter's (R5c).
+/// the order raised; [`Scopes::warn`] makes the rows. The text is made by `tc::report`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Warning {
     pub kind: WarningKind,
+    /// It is configured as an error.
+    pub error: bool,
     /// Where it is reported: the use (deprecation), the `open` (shadowing,
     /// unused open), the declaration (unused binder).
     pub loc: u32,
     /// `Deprecated`: the [`Resolved`] used. `OpenShadows`: the [`Key`]
     /// shadowed. `Unused`: the [`Binder`]. `UnusedOpen`: the open's index.
     pub a: u32,
-    /// `OpenShadows`: the open's index. Otherwise 0.
+    /// `OpenShadows`: the open's index. `Deprecated`: the path used, a row of
+    /// `Scopes::paths`. `DeprecatedMember`: the type of the constructor.
+    /// `MissingFields`: the type of the record. `Match`: the warning's number.
+    /// Otherwise 0.
     pub b: u32,
 }
 
@@ -468,7 +526,7 @@ pub enum WarningKind {
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,
     /// Warning 9. `a`: the record's row in `Pats::rows`, which says what it
-    /// lacks.
+    /// has.
     MissingFields,
     /// Warning 23.
     UselessSpread,
@@ -480,9 +538,18 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 30, two declarations of a group with a member of one name. `a`:
+    /// its row in `Decls::warnings`.
+    DuplicateMember,
     /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
     /// `WalkState::found`. (R5b-4)
     Match,
+    // Raised by attributes. (R5b-5)
+    /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
+    /// formed, 1 for a payload that is no string.
+    IllegalPayload,
+    /// Warning 22, `@ppwarning`, at the payload.
+    Preprocessor,
 }
 
 /// One use of a type of a recursive group while a declaration of that
@@ -546,6 +613,15 @@ pub struct Scopes {
     pub layers: Vec<Layer>,
     pub opens: Vec<Open>,
     pub notes: Vec<ShadowNote>,
+    /// Per unit.
+    pub paths: Vec<PathStep>,
+    /// By binder, ascending. Per unit.
+    pub deprecations: Vec<Deprecation>,
+    /// Runs of layers without a key. Per unit.
+    pub passed: Vec<Passed>,
+    /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
+    /// end has none. [`Scopes::reset`] empties it by `passed`.
+    pub passed_heads: Vec<u32>,
     /// Member tables of this unit and their rows.
     pub tables: Vec<Table>,
     pub members: Vec<Member>,
@@ -576,6 +652,8 @@ pub struct Scopes {
     pub armed: Vec<u32>,
     /// The warnings raised so far, in order.
     pub warnings: Vec<Warning>,
+    /// Which warnings are on. (R5b-5)
+    pub warning_sets: WarningSets,
 
     /// The recursive group whose declarations are being translated: its
     /// first binder, or [`NONE`]. (R5a-3)
@@ -775,10 +853,16 @@ impl Scopes {
         self.layers.truncate(frozen.layers as usize);
         self.opens.truncate(frozen.opens as usize);
         self.notes.clear();
+        self.paths.clear();
+        self.deprecations.clear();
+        for row in self.passed.drain(..) {
+            self.passed_heads[row.key as usize] = NONE;
+        }
         self.tables.truncate(frozen.tables as usize);
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
         self.warnings.clear();
+        self.warning_sets.start(WarningConfig::everything());
         self.group = NONE;
         self.declaring = NONE;
         self.group_uses.clear();
@@ -824,7 +908,7 @@ impl Scopes {
     /// the head of its key (a later binding of the name replaced it); every
     /// constructor and label is a member, the younger first within a key
     /// (`comp_constrs` and `comp_labels` are lists, compiler/ml/env.ml:
-    /// 1480-1500). Must be called before the structure's scopes are left.
+    /// 1480-1500). A [`HIDDEN`] module is none. Must be called before the structure's scopes are left.
     pub fn seal(&mut self, from: u32) -> TableId {
         let first = self.members.len() as u32;
         // Younger first, so that the stable sort leaves the rows of one
@@ -839,7 +923,7 @@ impl Scopes {
             let member = ns == Namespace::Constructor as u32
                 || ns == Namespace::Label as u32
                 || self.heads[key as usize] == binder;
-            if member {
+            if member && self.binders.used[binder as usize] & HIDDEN == 0 {
                 self.members.push(Member {
                     key,
                     target: binder,
@@ -848,6 +932,22 @@ impl Scopes {
             }
         }
         self.close_table(first)
+    }
+
+    /// Amortized O(1): a use of `binder` is reported with `text`, the newest
+    /// binder that is.
+    pub fn deprecate(&mut self, binder: Binder, text: &str, migrates: bool) {
+        self.binders.used[binder.0 as usize] |= DEPRECATED;
+        debug_assert!(
+            self.deprecations
+                .last()
+                .is_none_or(|row| row.binder.0 < binder.0)
+        );
+        self.deprecations.push(Deprecation {
+            binder,
+            text: text.into(),
+            migrates,
+        });
     }
 
     /// O(1), no step: open `table` in the current scope. Pushes one
@@ -872,6 +972,7 @@ impl Scopes {
             root,
             shadowed: NONE,
             flags,
+            path: NONE,
         });
         index
     }
@@ -916,7 +1017,10 @@ impl Scopes {
     #[cfg(test)]
     pub fn members_of(&self, table: TableId) -> Vec<(Key, u32)> {
         let (pool, first) = self.rows(table);
-        pool[first..].iter().map(|row| (Key(row.key), row.target)).collect()
+        pool[first..]
+            .iter()
+            .map(|row| (Key(row.key), row.target))
+            .collect()
     }
 
     /// The lookup of `key` among the binder `head` (or [`NONE`]) and the
@@ -990,13 +1094,89 @@ impl Scopes {
 
     /// The binding a lookup of `key` finds (`IdTbl.find_name`,
     /// compiler/ml/env.ml:272-289): the innermost of the head binder and
-    /// the members of the visible layers. 1 step for the head, then one
-    /// [`Scopes::search`] per layer younger than the head binder, innermost
-    /// first, stopping at the first that has the key. With no head binder
-    /// every visible layer is probed. No allocation, no write.
-    pub fn find(&self, key: Key) -> Option<Found> {
+    /// the members of the visible layers. 1 step for the head, then innermost
+    /// first one [`Scopes::search`] a layer younger than the head binder,
+    /// stopping at the first that has the key; a run of layers an earlier
+    /// lookup of the key went past in vain is passed over in 1 step
+    /// ([`Passed`]). Writes a row only after a layer without the key.
+    pub fn find(&mut self, key: Key) -> Option<Found> {
         let head = self.head(key);
-        self.find_from(key, head, self.scopes[self.current as usize].opens)
+        let first = self.scopes[self.current as usize].opens;
+        let at = key.0 as usize;
+        // The innermost run of the key that is still in scope, once met.
+        let mut run = NONE;
+        let mut missed = false;
+        let mut layer = first;
+        let mut found = None;
+        while layer != NONE {
+            let row = self.layers[layer as usize];
+            if head != NONE && row.mark <= head {
+                break;
+            }
+            if run == NONE {
+                // The indices of visible layers fall on the way out, so a run
+                // that starts above this layer was not met: its scope is left.
+                while let Some(&top) = self.passed_heads.get(at)
+                    && top != NONE
+                    && self.passed[top as usize].from >= layer
+                {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let passed = self.passed[top as usize];
+                    if passed.from == layer {
+                        run = top;
+                        break;
+                    }
+                    self.passed_heads[at] = passed.older;
+                }
+                if run != NONE {
+                    layer = self.passed[run as usize].to;
+                    continue;
+                }
+            }
+            if let Some(member) = self.search(row.table, key) {
+                found = Some(Found {
+                    item: self.resolved(row.table, member),
+                    layer,
+                });
+                break;
+            }
+            missed = true;
+            layer = row.older;
+        }
+        if missed {
+            self.remember(key, first, layer);
+        } else {
+            debug_assert!(run == NONE || self.passed[run as usize].from == first);
+        }
+        found.or_else(|| {
+            (head != NONE).then_some(Found {
+                item: Resolved::binder(Binder(head)),
+                layer: NONE,
+            })
+        })
+    }
+
+    /// Amortized O(1), no step: no layer from `from` out to `to` has `key`.
+    /// `from` is no layer of an older run: the lookup would have gone on from
+    /// that one's end, and there it stopped. For what ended that run, a layer
+    /// with the key or the binder in scope, is in scope while its layers are.
+    fn remember(&mut self, key: Key, from: u32, to: u32) {
+        let at = key.0 as usize;
+        if at >= self.passed_heads.len() {
+            // Every key of a name below `names.len()` is below this.
+            self.passed_heads
+                .resize(8 * self.names.len() as usize, NONE);
+        }
+        let older = self.passed_heads[at];
+        debug_assert!(older == NONE || self.passed[older as usize].from < from);
+        self.passed.push(Passed {
+            key: key.0,
+            from,
+            to,
+            older,
+        });
+        self.passed_heads[at] = self.passed.len() as u32 - 1;
     }
 
     /// What `layer`'s member hides: the lookup of `key` restricted to
@@ -1090,6 +1270,16 @@ impl Scopes {
                 layer: NONE,
             });
         }
+    }
+
+    /// [`Scopes::find`] without what it remembers.
+    #[cfg(test)]
+    pub fn find_in_every_layer(&self, key: Key) -> Option<Found> {
+        self.find_from(
+            key,
+            self.head(key),
+            self.scopes[self.current as usize].opens,
+        )
     }
 
     /// Every candidate of the scope, appended to `out`.
@@ -1283,8 +1473,11 @@ fn deprecated_bit(segment: &Segment, item: ExportItem) -> u32 {
         return 0;
     };
     match pools.attribute_payloads[attribute.payload as usize] {
+        // A module is deprecated without a reason too (`deprecated_of_attrs`,
+        // compiler/ml/builtin_attributes.ml:59-62).
         AttributePayloadRow::Deprecated(row)
-            if pools.deprecations[row as usize].reason == SemanticStringValue::Missing =>
+            if item.kind != ExportKind::Module
+                && pools.deprecations[row as usize].reason == SemanticStringValue::Missing =>
         {
             0
         }
@@ -1310,8 +1503,8 @@ mod tests {
         }
         sizes!(
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
-            TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
-            ShadowNote => 8, Resolved => 4, Found => 8, UnitSlot => 16,
+            TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 20, PathStep => 8,
+            ShadowNote => 8, Passed => 16, Resolved => 4, Found => 8, UnitSlot => 16,
             Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );
         // What the walk passes down or stores per node.

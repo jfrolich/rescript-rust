@@ -419,6 +419,7 @@ impl<'a> Walker<'a> {
             if entry & (ARMED_OPEN | ARMED_MATCH) != 0
                 || scopes.binders.kind[entry as usize] == BinderKind::Let
             {
+                scopes.warning_sets.arm(scopes.armed.len() as u32);
                 scopes.armed.push(entry);
             }
         }

@@ -8,7 +8,7 @@ use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
 use crate::tc::graph::{CONSTR, NONE, Ty};
 use crate::tc::members::Run;
 use crate::tc::pattern::{Pats, PossibleMode};
-use crate::tc::scope::{Key, Warning, WarningKind};
+use crate::tc::scope::{Key, WarningKind};
 use crate::tc::walk::Walker;
 use crate::tc::{Declined, Stop};
 use std::cell::Cell;
@@ -187,14 +187,20 @@ impl Host for Asked<'_, '_> {
         set & 1 << warning as u8 != 0
     }
     fn warn(&mut self, loc: u32, found: Found) {
+        let number = match found {
+            Found::Fragile(_) => 4,
+            Found::Partial(_) | Found::AllGuarded => 8,
+            Found::UnusedMatch(_) => 11,
+            Found::UnusedPattern(_) => 12,
+            Found::Unreachable => 56,
+            Found::Ambiguous(_) => 57,
+        };
         let a = self.walker.w.found.len() as u32;
         self.walker.w.found.push(found);
-        self.walker.annot.scopes.warnings.push(Warning {
-            kind: WarningKind::Match,
-            loc,
-            a,
-            b: 0,
-        });
+        self.walker
+            .annot
+            .scopes
+            .warn(WarningKind::Match, loc, a, number);
     }
     fn possible(
         &mut self,

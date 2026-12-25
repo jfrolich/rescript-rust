@@ -74,7 +74,6 @@ impl<'a> Items<'a> {
 
     /// O(1): the group of type declarations at `item`, and whether it is
     /// recursive; `None` for an item of another kind.
-    #[cfg(test)]
     pub fn group(self, item: u32) -> Option<(bool, &'a [TypeDeclaration])> {
         let types = match self {
             Items::Implementation(items) => match &items[item as usize].pstr_desc {
@@ -237,7 +236,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "deprecated" => Declined::DeprecatedType,
             "unboxed" => Declined::Unboxed,
             // `process_tag_name` is asked for a variant only (typedecl.ml:515,
             // 1638).
@@ -668,8 +666,10 @@ impl Worker {
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`).
     ///
+    /// All names are asked before the first type.
+    ///
     /// Cost: 1 step a value, O(the names' bytes); when an item left such a
-    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
         for at in 0..self.w.exports.len() {
@@ -689,12 +689,19 @@ impl Worker {
                 return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
-            if self.w.weak {
-                let scheme = self.scopes.binders.payload[binder];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema([ty]) {
-                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-                }
+        }
+        if !self.w.weak {
+            return Ok(());
+        }
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
+            };
+            let binder = binder.0 as usize;
+            let scheme = self.scopes.binders.payload[binder];
+            let ty = self.w.schemes[scheme as usize].ty;
+            if !self.c.closed_schema([ty]) {
+                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
             }
         }
         Ok(())
@@ -807,6 +814,7 @@ impl Worker {
         let AnnotState {
             foreign, modules, ..
         } = &mut self.st;
+        let path = self.scopes.path_row(modules, found);
         modules.push(found);
         let root = foreign.module_spelling(&mut self.scopes, source, modules, NONE);
         match self
@@ -815,7 +823,8 @@ impl Worker {
             .map_err(stop_of)?
         {
             ModuleShape::Structure(table) => {
-                self.scopes.open(table, NONE, root, 0);
+                let open = self.scopes.open(table, NONE, root, 0);
+                self.scopes.opens[open as usize].path = path;
                 Ok(())
             }
             ModuleShape::Abstract(_) => Err(Stop::Declined(Declined::AbstractModule)),

@@ -10,7 +10,7 @@ use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
+use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::unify::Clash;
 use super::walk::rows::PatRow;
@@ -1011,10 +1011,7 @@ impl<'a> Walker<'a> {
 
     /// A warning at `loc`. O(1).
     pub fn warn(&mut self, kind: WarningKind, loc: u32, a: u32) {
-        self.annot
-            .scopes
-            .warnings
-            .push(Warning { kind, loc, a, b: 0 });
+        self.annot.scopes.warn(kind, loc, a, 0);
     }
 
     // ----- Records -----
@@ -1164,7 +1161,9 @@ impl<'a> Walker<'a> {
             if (state as u32) < self.members_of(owner).len && self.is_closed(frame.node) {
                 // The pattern that will be pushed says which are missing.
                 let pat = self.w.pats.rows.len() as u32;
-                self.warn(WarningKind::MissingFields, loc, pat);
+                self.annot
+                    .scopes
+                    .warn(WarningKind::MissingFields, loc, pat, owner);
             }
         }
         self.annot

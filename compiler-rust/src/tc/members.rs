@@ -14,7 +14,7 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
-    UNIT_MASK, Warning, WarningKind,
+    UNIT_MASK, WarningKind,
 };
 use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
@@ -132,7 +132,7 @@ pub struct Members {
     pub binders: Vec<[u32; 2]>,
     /// By type index: the run of a type of another unit, once one of its
     /// members was asked for.
-    runs: Vec<Run>,
+    pub(super) runs: Vec<Run>,
     /// By type index: the index of a type of the unit, in `names`.
     indexes: Vec<Index>,
     names: Vec<[u32; 2]>,
@@ -898,12 +898,8 @@ impl<'a> Walker<'a> {
             self.annot.scopes.mark(Binder(first + position), usage);
         }
         if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
-            self.annot.scopes.warnings.push(Warning {
-                kind: WarningKind::DeprecatedMember,
-                loc,
-                a: member,
-                b: 0,
-            });
+            let scopes = &mut *self.annot.scopes;
+            scopes.warn(WarningKind::DeprecatedMember, loc, member, owner);
         }
         Ok(member)
     }
@@ -971,12 +967,9 @@ impl<'a> Walker<'a> {
         uses.ambiguous.extend_from_slice(&uses.chosen[types..]);
         uses.ambiguous.push(u32::from(record));
         uses.chosen.truncate(types);
-        self.annot.scopes.warnings.push(Warning {
-            kind: WarningKind::AmbiguousName,
-            loc,
-            a,
-            b: 0,
-        });
+        self.annot
+            .scopes
+            .warn(WarningKind::AmbiguousName, loc, a, 0);
     }
 
     /// Whether the record `owner` has every label of the record being chosen
