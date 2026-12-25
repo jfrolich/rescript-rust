@@ -155,6 +155,9 @@ pub const DEPRECATED: u8 = 16;
 /// `Binders::used` bit: a `let` inside an expression bound the value, so
 /// nobody using it is warning 26 and not 32. (R5b-5)
 pub const LOCAL_VALUE: u8 = 32;
+/// `Binders::used` bit: the module `%%private(..)` stands for. It is in scope and
+/// no member of its structure (`rescript_hide`, compiler/ml/typemod.ml:58).
+pub const HIDDEN: u8 = 64;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -173,7 +176,8 @@ pub struct Binders {
     /// log and the chain [`Scopes::next_candidate`] follows.
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
-    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`].
+    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
+    /// [`LOCAL_VALUE`], [`HIDDEN`].
     pub used: Vec<u8>,
 }
 
@@ -861,7 +865,7 @@ impl Scopes {
     /// the head of its key (a later binding of the name replaced it); every
     /// constructor and label is a member, the younger first within a key
     /// (`comp_constrs` and `comp_labels` are lists, compiler/ml/env.ml:
-    /// 1480-1500). Must be called before the structure's scopes are left.
+    /// 1480-1500). A [`HIDDEN`] module is none. Must be called before the structure's scopes are left.
     pub fn seal(&mut self, from: u32) -> TableId {
         let first = self.members.len() as u32;
         // Younger first, so that the stable sort leaves the rows of one
@@ -876,7 +880,7 @@ impl Scopes {
             let member = ns == Namespace::Constructor as u32
                 || ns == Namespace::Label as u32
                 || self.heads[key as usize] == binder;
-            if member {
+            if member && self.binders.used[binder as usize] & HIDDEN == 0 {
                 self.members.push(Member {
                     key,
                     target: binder,

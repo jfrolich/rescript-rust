@@ -5,8 +5,8 @@
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError};
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, Found, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE, Scopes,
-    TableId, USED, UnitSource,
+    Binder, BinderKind, DEPRECATED, Found, HIDDEN, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE,
+    Scopes, TableId, USED, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -30,6 +30,9 @@ pub struct ModuleItem {
     pub deprecated: bool,
     /// Its place is not ghost, so it is reported when nobody uses it.
     pub arm: bool,
+    /// It is `%%private(..)`, which the front end makes a module and an `open!`
+    /// of it (compiler/frontend/bs_builtin_ppx.ml:610-640).
+    pub hidden: bool,
 }
 
 /// The names JavaScript gives the members of one structure after another.
@@ -147,7 +150,8 @@ impl Scopes {
     /// typemod.ml:1860; includemod.ml:61, 70, 403; includecore.ml:639, 716): a
     /// constructor and an exception as built. What an alias stands for is not
     /// looked into. Called at the end of the unit, before [`Scopes::finish`]; a
-    /// value that a later one replaced is no member and stays unused.
+    /// value that a later one replaced is no member and stays unused, and so does
+    /// what is `%%private`.
     ///
     /// Cost: 1 step a binding and a member, and [`Scopes::mark_type`] of each
     /// type.
@@ -157,7 +161,9 @@ impl Scopes {
             let binder = self.log[at];
             let key = self.binders.key[binder as usize] as usize;
             // Two constructors of one name are both members.
-            if self.heads[key] == binder || self.binders.kind[binder as usize].is_constructor() {
+            let member =
+                self.heads[key] == binder || self.binders.kind[binder as usize].is_constructor();
+            if member && self.binders.used[binder as usize] & HIDDEN == 0 {
                 self.mark_member(Binder(binder), &mut tables);
             }
         }
@@ -194,6 +200,9 @@ impl Scopes {
         let binder = self.binders.push(key, payload, item.loc, kind);
         if item.deprecated {
             self.binders.used[binder.0 as usize] |= DEPRECATED;
+        }
+        if item.hidden {
+            self.binders.used[binder.0 as usize] |= HIDDEN;
         }
         let named = !matches!(
             self.names.text(item.name).as_bytes().first(),
@@ -241,7 +250,7 @@ impl JsNames {
                 | BinderKind::FunctorParameter
                 | BinderKind::ModuleType => false,
             };
-            if !field {
+            if !field || scopes.binders.used[binder] & HIDDEN != 0 {
                 continue;
             }
             let name = js_name(scopes, Key(key).name(), toplevel);
@@ -312,6 +321,7 @@ mod tests {
             loc,
             deprecated,
             arm: true,
+            hidden: false,
         }
     }
 
@@ -592,6 +602,48 @@ mod tests {
         warned.sort();
         let expected = ["CL", "CL", "EL", "L", "again", "eL", "tL", "twice", "vL1"];
         assert_eq!(warned, expected);
+    }
+
+    /// `let v; %%private(let v; let i)`: the second `v` is what a use finds and
+    /// the first is what the structure has.
+    #[test]
+    fn what_is_private_is_no_member() {
+        let (mut s, unit) = unit();
+        let m = s.enter_structure();
+        let public = value(&mut s, "v");
+        s.arm(public);
+        // The user's own value of the name the front end makes up.
+        value(&mut s, "local_1");
+        let hidden = s.enter_structure();
+        let private = value(&mut s, "v");
+        s.arm(private);
+        let inner = value(&mut s, "i");
+        s.arm(inner);
+        let secret = s.leave_structure(hidden);
+        let made = item(&mut s, "local_1", 0, false);
+        let made = ModuleItem {
+            arm: false,
+            hidden: true,
+            ..made
+        };
+        s.bind_module(made, secret);
+        s.open(secret, 0, NONE, OPEN_OVERRIDE);
+        let v = key(&mut s, "v", Namespace::Value);
+        let found = s.find(v).expect("in scope");
+        assert_eq!(found.item.kind(), ResolvedKind::Binder(private));
+        assert_eq!(JsNames::default().clash(&mut s, m.log, false), None);
+        let table = s.leave_structure(m);
+        assert_eq!(s.tables[table.0 as usize].len, 2);
+        let member = s.search(table, v).expect("the public one");
+        assert_eq!(s.members[member as usize].target, public.0);
+        // The same at the top of the unit.
+        s.bind_module(made, secret);
+        let made = item(&mut s, "M", 0, false);
+        s.bind_module(made, table);
+        s.mark_exported(unit.log);
+        s.finish();
+        let warned: Vec<_> = s.warnings.iter().map(|w| w.a).collect();
+        assert_eq!(warned, [private.0, inner.0]);
     }
 
     /// Modules one in another, each with a name of the one around it.

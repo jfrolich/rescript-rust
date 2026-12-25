@@ -15549,7 +15549,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       copy is the driver's (R5c). `~ppwarning:false` is a flag of the call and keeps 22 to one. The count is compared.
 117. **What the exported items mark.** OCaml compares the signature with its simplified self (1860), which marks every item in it, below modules too. Here one
     walk at the end of the unit from its exported binders through the tables of its modules, 1 step a member, before `finish`. A value hidden by a later one of its name is in no table and warns (32); so does what a
-    `%%private` module has and nothing uses. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
+    `%%private` module has and nothing uses. `%%private(..)` is, from the front end, a module `local_N` and an `open!` of it; that module has the bit `HIDDEN` and is no member (`seal`, `JsNames`, the marks), so an earlier public value of the name stays one. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
 118. **`@deprecated`** (typetexp.ml:98-123; env.ml:1077). At the use, after the open's report: the modules of the path in order, then the item.
     - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. No second bit is needed: while the scope of the binder is not left it is the head of its name, and read from a table it never is; one load, for a deprecated `let` only.
       `@deprecated({migrate: ..})` without a `reason` warns for no value and no type, but for a module (`deprecated_of_attrs`).
