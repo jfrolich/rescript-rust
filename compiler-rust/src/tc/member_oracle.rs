@@ -134,6 +134,8 @@ enum From {
     Library,
     /// By the other unit's alias of the library.
     Alias,
+    /// By its alias of the unit that declares each type of the library again.
+    Thin,
 }
 
 impl From {
@@ -142,6 +144,7 @@ impl From {
             From::Unit => "",
             From::Library => "Shapes.",
             From::Alias => "Again.S.",
+            From::Thin => "Again.T.",
         }
     }
 }
@@ -337,8 +340,26 @@ pub(crate) fn library() -> String {
     out
 }
 
-/// The unit with an alias of it.
-pub(crate) const AGAIN: &str = "module S = Shapes\n";
+/// The text of a unit that declares every type of the library again, equal to
+/// it. No type of it is reached but through an alias, and every one keeps its
+/// own manifest, to another unit (as `Nullable.t` does).
+pub(crate) fn thin() -> String {
+    let mut out = String::new();
+    for (row, Declared { head, body, .. }) in DECLARED.iter().enumerate() {
+        let again = declaration(row);
+        let (start, _) = again.split_once(" = ").expect("a declaration");
+        out += &format!("{start} = Shapes.{head}");
+        if !matches!(body_of(row, From::Library), Body::Same(_)) {
+            let body = body.split_once(" = ").map_or(*body, |(_, body)| body);
+            out += &format!(" = {body}");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The unit with the aliases of both.
+pub(crate) const AGAIN: &str = "module S = Shapes\nmodule T = Thin\n";
 
 fn declaration(row: usize) -> String {
     let Declared { head, body, .. } = &DECLARED[row];
@@ -413,7 +434,7 @@ impl Maker {
     fn named(&mut self, depth: u32) -> Of {
         let (row, from) = if self.own.is_empty() || self.one_in(3) {
             let from = if self.one_in(3) {
-                From::Alias
+                [From::Alias, From::Thin][self.pick(2)]
             } else {
                 From::Library
             };
@@ -434,7 +455,9 @@ impl Maker {
     fn member(&mut self, name: &str, from: From) -> String {
         let bare = match from {
             From::Unit => !self.fault(),
-            From::Library | From::Alias => self.one_in(if self.opened { 2 } else { 4 }),
+            From::Library | From::Alias | From::Thin => {
+                self.one_in(if self.opened { 2 } else { 4 })
+            }
         };
         let prefix = match (bare, from) {
             (true, _) => "",
