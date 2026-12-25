@@ -2,6 +2,8 @@
 //! compiled from what the new checker made of it against the same unit compiled by
 //! today's.
 
+use super::bridge::from_old::published_segment;
+use super::canonical::exact_signature;
 use super::decl_oracle::{
     self, Group, Library, generate, generate_abbreviations, generate_mutual,
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
@@ -10,17 +12,23 @@ use super::decl_oracle::{
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::portable_types::PortableTypeDesc;
+use crate::context::IdGenerator;
 use crate::driver::checker_probe::{compiled, last, read};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::types::context::TypeContext;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// What a build reads of a compiled unit.
 #[derive(Debug, PartialEq)]
 struct Outcome {
+    /// `exact_signature` of what the unit publishes.
+    signature: String,
     fingerprint: u64,
     javascript: String,
     warnings: String,
@@ -28,13 +36,14 @@ struct Outcome {
     reads: BTreeSet<String>,
 }
 
-/// Compile a unit on one road; the error is the text a user sees.
+/// Compile a unit on one road; the error is the text a user sees. And whether a type it
+/// publishes is a `Tlink`.
 fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<Outcome, String> {
+) -> Result<(Outcome, bool), String> {
     let (unit, javascript, warnings, loaded, reads) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
@@ -60,13 +69,22 @@ fn outcome(
             reads,
         )
     };
-    Ok(Outcome {
-        fingerprint: unit.expect("published").fingerprint,
+    let unit = unit.expect("published");
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    let segment = published_segment(&unit, &ctx)?;
+    let linked = unit.with_published_graph(&ctx, |published| {
+        let types = published.portable().type_graph.entries;
+        (types.iter()).any(|entry| matches!(entry.desc, PortableTypeDesc::Tlink(_)))
+    })?;
+    let outcome = Outcome {
+        signature: exact_signature(&segment),
+        fingerprint: unit.fingerprint,
         javascript,
         warnings,
         loaded,
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
-    })
+    };
+    Ok((outcome, linked))
 }
 
 fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
@@ -95,7 +113,9 @@ fn compared(
     }
 }
 
-/// The same, or what differs.
+/// The same, or what differs. The parameters of a type in an interface are links on
+/// today's road, which its fingerprint counts as nodes; the new road publishes none
+/// (decision 163). Such a unit is compared without its fingerprint.
 fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
@@ -103,10 +123,15 @@ fn both(
     text: &str,
 ) -> Result<bool, String> {
     options.checker = CheckerChoice::Old;
-    let old = outcome(registry, &options, interface, text);
+    let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
     options.checker = CheckerChoice::New;
     let new = outcome(registry, &options, interface, text);
+    if let (Ok((old, true)), Ok((new, false))) = (&mut old, &new) {
+        assert!(interface, "{text}");
+        old.fingerprint = new.fingerprint;
+    }
+    let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
     match old == new {
         true => Ok(compiled()),
         false => Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}")),
@@ -377,7 +402,8 @@ fn linear() {
             }
             println!("{shape} {n}");
             steps::scope(|| {
-                outcome(&registry, &new, false, &text).unwrap();
+                compile_source_in_process(&text, "Case.res", "Case", &new, &registry, false, None)
+                    .unwrap();
                 assert!(compiled(), "{shape}");
             })
         });

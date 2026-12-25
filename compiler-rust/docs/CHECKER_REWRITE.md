@@ -16244,6 +16244,10 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
+    One difference is known. Today's road publishes the parameters of a type in an interface
+    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    such an interface has another fingerprint on each road; the declarations are the same.
+
     *Sharing is part of the hash*, of closed nodes too: every node has its number at first
     visit, as `cmi/graph_hash.rs` has it (`sharing_is_hashed`). A reader can see it, in OCaml
     as here. With `type il = list<int>` and `let g = (y: il) => f(y)`, `g` is
