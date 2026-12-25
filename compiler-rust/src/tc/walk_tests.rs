@@ -2,9 +2,11 @@
 
 use super::decl_oracle::{NewSide, Published, Verdict, parsed, unit_of};
 use super::scope::WarningKind;
+use super::segment::Segment;
 use super::unit::Worker;
 use super::walk_oracle::{WAYS, Ways, generate, new_values, old_values, shrink, source};
 use super::{Declined, Stop, steps};
+use std::sync::Arc;
 
 /// Every seed alike by today's checker and by the new one, driven in every way.
 #[test]
@@ -338,7 +340,12 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = M.x", Declined::ForeignValue),
         ("let a = (~x) => x", Declined::Labels),
         ("let a = dict{\"a\": 1}", Declined::Dict),
-        ("let a = async () => 1", Declined::Async),
+        // No unit has the runtime's functions here.
+        ("let a = async () => 1", Declined::ForeignValue),
+        (
+            "let a = async p => {let _ = p; await p}",
+            Declined::ForeignValue,
+        ),
         ("let a = #a", Declined::VariantExpression),
         ("let a = {\"a\": 1}", Declined::ObjectExpression),
         ("let a = x => (x :> int)", Declined::Coercion),
@@ -424,17 +431,29 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
 pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+    linear_over(&[], shape, make, per_element);
+}
+
+/// [`linear`] for a unit that names the units of `list`.
+pub(super) fn linear_over(
+    list: &[(String, Arc<Segment>)],
+    shape: &str,
+    make: impl Fn(usize) -> String,
+    per_element: u64,
+) {
     let steps_at = |n: usize| {
         let text = make(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let shape = shape.to_string();
         let thread = std::thread::Builder::new().stack_size(256 << 10);
+        let mut units = Published::default();
+        units.list = list.to_vec();
         let (steps, arena, structure) = thread
             .spawn(move || {
                 let mut worker = Worker::new();
                 let steps = steps::scope(|| {
                     let unit = unit_of(&arena, &structure);
-                    let result = worker.check_unit(&unit, &mut Published::default());
+                    let result = worker.check_unit(&unit, &mut units);
                     assert_eq!(result.map(drop), Ok(()), "{shape}");
                 });
                 (steps, arena, structure)

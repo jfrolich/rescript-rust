@@ -2,10 +2,11 @@
 //! as designed"). Every verdict, place and warning was OCaml's first.
 
 use super::Stop;
-use super::decl_oracle::{NewSide, Verdict, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Verdict, old_judge_in, parsed, unit_of};
+use super::member_oracle::PROMISES;
 use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
-use super::walk_oracle::{WAYS, new_values, old_values};
-use super::walk_tests::linear;
+use super::walk_oracle::{WAYS, new_values, old_values, values_of};
+use super::walk_tests::{linear, linear_over};
 use crate::parse_arena::{LocIdx, ParseArena};
 
 /// The text of `text` at a location of its tree.
@@ -930,6 +931,189 @@ fn the_cases_of_exceptions_come_after_the_values() {
     );
     let (rows, delayed) = walk("let f = g => try g() catch { | _ => 2 }", false);
     assert_eq!((rows, delayed), (vec![row("_")], vec![]));
+}
+
+/// The unit `async` and `await` look up.
+fn promise_unit() -> Library {
+    Library::new(&[("Primitive_promise", PROMISES)])
+}
+
+/// `async` functions and `await`: accepted, with the types today's checker gives.
+#[test]
+fn promises_are_accepted() {
+    let library = promise_unit();
+    let mut side = library.worker();
+    for text in [
+        "let f = async () => 1",
+        "let f = async x => x\nlet a = f(1)\nlet b = f(\"\")",
+        "let f = async (x, y) => (y, x)",
+        "let f = async p => await p",
+        "let f = async p => switch await p { | 1 => 2 | _ => 3 }",
+        "let f = async p => { let x = await p; let _ = p; (x, p) }",
+        "let f = async p => { await p; 1 }",
+        "let f = async p => { let _ = await p; await p }",
+        "let f = async p => await (await p)",
+        "let f = async () => { await (async () => ())(); 1 }",
+        "let g = async () => 1\nlet f = async () => [await g(), 1]",
+        "type r = {g: int => promise<int>}\nlet a = {g: async x => x}",
+        "type p = promise<int>\ntype r = {g: int => p}\nlet a = {g: async x => x}",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {g: int => promise<a>}\nlet c = {g: async x => {y: x}}",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {g: promise<a>, h: a}\nlet f = async r => [await r.g, {y: 1}]",
+        "let f = async x => async y => (x, y)",
+        "let f = async x => { let g = async () => x; await g() }",
+        "let f = g => g(async x => x)",
+        "let f = (async x => x)(1)",
+        "let f = async c => while c { await (async () => ())() }",
+        "let f = async c => { while await c { () } }",
+        "let f = async p => switch await p { | Some(x) => x | None => 0 }",
+        "let f = async p => try await p catch { | Failure(s) => s | _ => \"\" }",
+        "let f = async p => `a${await p}`",
+        "let f = async p => assert(await p)",
+        "let f = async p => if await p { 1 } else { 2 }",
+        "let f = async p => await p(1)",
+        "let f = async p => [await p, 1]",
+        "let f = async (p, k) => { k(await p); 1 }",
+        "type r = {g: 'a. 'a => promise<'a>}\nlet a = {g: async x => x}\nlet b = (a.g(1), a.g(\"\"))",
+        "type r = {y: int}\nlet f = async ({y: x}) => x",
+        "let f = async (Some(x)) => x",
+        "let f = async () => assert(false)",
+        "let f = async a => for await x of a { let _ = [x, 1] }",
+        "let f = async (a, k) => { for await x of a { await k(x) }; a }",
+        "let f = async p => { let g = x => { let _ = x; p }; await g(1) }",
+        "let f = async p => { exception E(int); let _ = E(1); await p }",
+        "let f = async p => (await p, await p)\nlet a = f((async () => 1)())",
+        "type t<'a> = promise<'a>\ntype r<'a> = {p: t<'a>}\nlet f = async r => await r.p",
+        "let f = async p => { let x = {await p}; x }",
+        "let f = async p => (await p)(1, 2)",
+        "type r = {p: promise<int>, s: string}\nlet f = async r => { let {s, p} = r; let x = await p; (x, s) }",
+    ] {
+        let old = match old_judge_in(&library.registry, text) {
+            Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
+            other => panic!("{text}: {other:?}"),
+        };
+        for ways in WAYS {
+            assert_eq!(new_values(&mut side, text, ways), old, "{text} {ways:?}");
+        }
+    }
+}
+
+/// The kind of the first error and the text of its place. Wrong bodies: a clash of
+/// the promise at the whole function or after the body, and one of an `await` at the
+/// whole `await`.
+#[test]
+fn the_errors_of_promises_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    let library = promise_unit();
+    let mut side = library.worker();
+    for (text, kind, place) in [
+        ("let f = async () => await 1", ExprTypeClash, "1"),
+        (
+            "let g = async () => 1\nlet f = async () => { let x = await g(); [x, \"\"] }",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type r = {g: int => int}\nlet a = {g: async x => nope}",
+            ExprTypeClash,
+            "x",
+        ),
+        (
+            "type r = {g: int => int}\nlet a = {g: async x => x}",
+            ExprTypeClash,
+            "x",
+        ),
+        (
+            "type r = {g: int => promise<string>}\nlet a = {g: async x => x}",
+            ExprTypeClash,
+            "x",
+        ),
+        (
+            "let f = async p => try await p catch { | _ => 1 } finally { () }\nlet g = async () => await f((async () => \"\")())",
+            ExprTypeClash,
+            "() => \"\")()",
+        ),
+        (
+            "let f = async () => (x => x)\nlet g = async () => { let h = await f(); (h(1), h(\"\")) }",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type r = {g: 'a. 'a => promise<'a>}\nlet a = {g: async x => 1}",
+            LessGeneral,
+            "x => 1",
+        ),
+        ("let f = async ({y: x}) => x", UnboundLabel, "y"),
+        (
+            "let f = async (x, y) => [x, y]\nlet a = f(1, \"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        ("let f = async p => [p, await p]", ExprTypeClash, "p"),
+        (
+            "let f = async p => await p\nlet a = f(1)",
+            ExprTypeClash,
+            "1",
+        ),
+        (
+            "type t\ntype r = {p: t}\nlet f = async r => await r.p",
+            ExprTypeClash,
+            "r.p",
+        ),
+        (
+            "let f = c => c ? async () => 1 : async () => \"\"",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = c => c ? async () => 1 : () => 1",
+            ExprTypeClash,
+            "1",
+        ),
+    ] {
+        for ways in WAYS {
+            assert_eq!(
+                new_values(&mut side, text, ways),
+                Verdict::Rejected,
+                "{text}"
+            );
+        }
+        let old = old_judge_in(&library.registry, text);
+        assert_eq!(old, Verdict::Rejected, "{text}");
+        let (arena, _) = parsed(text);
+        let error = side.worker.w.error.expect("a named error");
+        let found = (error.kind, written(&arena, text, error.loc));
+        assert_eq!(found, (kind, place), "{text}");
+    }
+}
+
+#[test]
+fn promises_are_linear() {
+    let library = promise_unit();
+    let list = &library.segments;
+    linear_over(
+        list,
+        "`await` one after the other",
+        |n| format!("let f = async p => {{ {} 1 }}", "await p; ".repeat(n)),
+        60,
+    );
+    linear_over(
+        list,
+        "`await` of `await`",
+        |n| {
+            format!(
+                "let f = async p => {}p{}",
+                "await (".repeat(n),
+                ")".repeat(n)
+            )
+        },
+        40,
+    );
+    linear_over(
+        list,
+        "nested `async` functions",
+        |n| format!("let f = {}1", "async () => ".repeat(n)),
+        60,
+    );
 }
 
 #[test]

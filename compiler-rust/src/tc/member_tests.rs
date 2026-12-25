@@ -4,7 +4,7 @@
 use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
-use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::member_oracle::{AGAIN, Case, PROMISES, Report, generate, library, report, shrink};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
@@ -97,7 +97,11 @@ fn word(kind: ErrorKind) -> &'static str {
 
 impl Both {
     fn new() -> Both {
-        let library = Library::new(&[("Shapes", &library()), ("Again", AGAIN)]);
+        let library = Library::new(&[
+            ("Primitive_promise", PROMISES),
+            ("Shapes", &library()),
+            ("Again", AGAIN),
+        ]);
         let side = library.worker();
         Both { library, side }
     }

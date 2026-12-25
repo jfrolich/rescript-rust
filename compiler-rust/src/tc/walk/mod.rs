@@ -30,6 +30,7 @@ use rows::{ExprRow, Rows};
 use typetexp::Annot;
 
 mod apply;
+mod asynchronous;
 mod bind;
 mod cases;
 mod construct;
@@ -175,6 +176,7 @@ pub enum FrameKind {
     Assert,
     LetException,
     Try,
+    Await,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -458,7 +460,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Tagged
                 | FrameKind::Assert
                 | FrameKind::LetException
-                | FrameKind::Try => {}
+                | FrameKind::Try
+                | FrameKind::Await => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -596,7 +599,7 @@ impl<'a> Walker<'a> {
                 return Ok(self.enter_tagged(node, template, walk));
             }
             ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
-            ExpressionDesc::Pexp_await(_) => Declined::Async,
+            ExpressionDesc::Pexp_await(operand) => return self.enter_await(node, *operand, walk),
             ExpressionDesc::Pexp_break => {
                 let (outside, finally) =
                     (ErrorKind::BreakOutsideLoop, ErrorKind::BreakOutOfFinally);
@@ -658,6 +661,7 @@ impl<'a> Walker<'a> {
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
             FrameKind::Try => self.resume_try(frame, child),
+            FrameKind::Await => self.resume_await(),
             FrameKind::Sequence => self.resume_sequence(frame, child),
             FrameKind::While => self.resume_while(frame, child),
             FrameKind::For => self.resume_for(frame, child),

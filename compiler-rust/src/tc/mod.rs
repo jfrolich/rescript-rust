@@ -28,8 +28,6 @@ pub enum Declined {
     Exhaustiveness,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
     Dict,
-    /// `async` and `await`. (R5b-6)
-    Async,
     /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
     Raw,
     /// A polymorphic variant, built or matched. (R6b)

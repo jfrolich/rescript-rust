@@ -176,7 +176,8 @@ impl<'a> Walker<'a> {
     /// scope with the parameters, against the arrow's result.
     ///
     /// Cost: [`Walker::commit_function`] or one variable a parameter; 3 steps a
-    /// parameter (its pattern, its binder, bound), [`Walker::parameter`].
+    /// parameter (its pattern, its binder, bound), [`Walker::parameter`]; for an
+    /// `async` one [`Walker::async_body`].
     pub(super) fn enter_function(
         &mut self,
         node: ExprIdx,
@@ -184,9 +185,6 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let arena = self.annot.arena;
-        if fun.is_async {
-            return Err(Stop::Declined(Declined::Async));
-        }
         if !arena.nary_fun_newtypes(fun).is_empty() {
             return Err(Stop::Declined(Declined::Newtype));
         }
@@ -221,7 +219,13 @@ impl<'a> Walker<'a> {
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
-        Ok(self.child(arena.nary_fun_body(fun), walk.in_function().expect(result)))
+        let body = if fun.is_async {
+            let first = params.first().expect("a function has a parameter");
+            self.async_body(first.p_pat, result)?
+        } else {
+            result
+        };
+        Ok(self.child(arena.nary_fun_body(fun), walk.in_function().expect(body)))
     }
 
     /// The expected type of a function with `arity` parameters, committed to an
@@ -316,7 +320,8 @@ impl<'a> Walker<'a> {
     }
 
     /// The body is typed: the parameters go out of scope, and the function's
-    /// type is the arrow it was committed to, or a new one. A function does
+    /// type is the arrow it was committed to, or a new one, to a promise of the
+    /// body's type when it is `async`. A function does
     /// nothing when it is made (compiler/ml/typecore.ml:2050).
     pub(super) fn resume_function(&mut self, body: Typed) -> Result<Flow, Stop> {
         self.leave_scope();
@@ -324,7 +329,14 @@ impl<'a> Walker<'a> {
         let base = frame.base as usize;
         self.check_parameters(frame.node, base + 1)?;
         let ty = match self.w.values[base] {
-            NONE => self.arrow(base + 1, body.ty),
+            NONE => {
+                let expression = &self.annot.arena.get_expanded_expr(frame.node).pexp_desc;
+                let result = match expression {
+                    ExpressionDesc::Pexp_fun(fun) if fun.is_async => self.promise(body.ty),
+                    _ => body.ty,
+                };
+                self.arrow(base + 1, result)
+            }
             arrow => Ty(arrow),
         };
         self.pop_frame();

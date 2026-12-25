@@ -126,6 +126,7 @@ enum Of {
     Identity,
     /// `exn`. (R5b-6)
     Exception,
+    Promise(Box<Of>),
     /// A row of [`DECLARED`], where it comes from, its arguments.
     Named(usize, From, Vec<Of>),
 }
@@ -368,6 +369,7 @@ fn applied(ty: &Of, args: &[Of]) -> Of {
         Of::Array(part) => Of::Array(one(part)),
         Of::Option(part) => Of::Option(one(part)),
         Of::List(part) => Of::List(one(part)),
+        Of::Promise(part) => Of::Promise(one(part)),
         Of::Named(row, from, parts) => Of::Named(*row, *from, all(parts)),
         Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity | Of::Exception => ty.clone(),
     }
@@ -388,6 +390,11 @@ pub(crate) fn library() -> String {
 
 /// The unit with an alias of it.
 pub(crate) const AGAIN: &str = "module S = Shapes\n";
+
+/// `Primitive_promise` of the runtime, which `async` and `await` look up. (R5b-6)
+pub(crate) const PROMISES: &str = "external unsafe_async: 'a => promise<'a> = \"%identity\"
+external unsafe_await: promise<'a> => 'a = \"%await\"
+";
 
 fn declaration(row: usize) -> String {
     let Declared { head, body, .. } = &DECLARED[row];
@@ -414,6 +421,8 @@ struct Maker {
     /// The rows of [`EXCEPTIONS`] it has declared.
     own_exceptions: Vec<usize>,
     opened: bool,
+    /// `await` may stand here.
+    awaits: bool,
     /// One in how many choices is a fault; 0: none.
     faults: u64,
     names: usize,
@@ -444,7 +453,7 @@ impl Maker {
     }
 
     fn any_type(&mut self, depth: u32) -> Of {
-        match self.rng.below(if depth == 0 { 5 } else { 18 }) {
+        match self.rng.below(if depth == 0 { 5 } else { 19 }) {
             0 => Of::Int,
             1 => Of::Text,
             2 => Of::Bool,
@@ -456,6 +465,7 @@ impl Maker {
             }
             6 => Of::Array(Box::new(self.any_type(depth - 1))),
             7 | 8 => Of::Option(Box::new(self.any_type(depth - 1))),
+            18 => Of::Promise(Box::new(self.any_type(depth - 1))),
             9 => Of::List(Box::new(self.any_type(depth - 1))),
             _ => self.named(depth),
         }
@@ -539,7 +549,12 @@ impl Maker {
         if depth == 0 {
             return self.value_of(ty, 0);
         }
-        match self.rng.below(13) {
+        match self.rng.below(14) {
+            13 if self.awaits => {
+                let promise = Of::Promise(Box::new(ty.clone()));
+                let promise = self.value(&promise, depth - 1);
+                tree(Expression, "(await ", "", ")", 1, vec![promise])
+            }
             0 | 1 => self.switch(ty, depth - 1),
             12 => {
                 // `(try e catch { | p => e .. })`. What throws is of no interest.
@@ -569,7 +584,9 @@ impl Maker {
                 let name = self.name();
                 let mark = self.known.len();
                 self.known.push((name.clone(), bound.clone()));
+                let awaits = std::mem::replace(&mut self.awaits, false);
                 let body = self.value(ty, depth - 1);
+                self.awaits = awaits;
                 self.known.truncate(mark);
                 let argument = self.value(&bound, depth - 1);
                 let open = format!("({name} => ");
@@ -627,6 +644,12 @@ impl Maker {
                 1 => leaf(Expression, "{let i = y => y; i}"),
                 _ => leaf(Expression, "x => x"),
             },
+            Of::Promise(part) => {
+                let awaits = std::mem::replace(&mut self.awaits, true);
+                let part = self.value(part, less);
+                self.awaits = awaits;
+                tree(Expression, "(async () => ", "", ")()", 1, vec![part])
+            }
             Of::Exception => {
                 let (name, from, types) = self.exception(depth == 0);
                 let name = self.member(name, from);
@@ -855,7 +878,7 @@ impl Maker {
             Of::Text => leaf(Pattern, ["\"\"", "\"a\"", "\"b\""][self.pick(3)]),
             Of::Float => leaf(Pattern, ["1.5", "2."][self.pick(2)]),
             Of::Bool => leaf(Pattern, ["true", "false"][self.pick(2)]),
-            Of::Identity => self.variable(ty, bound),
+            Of::Identity | Of::Promise(_) => self.variable(ty, bound),
             Of::Exception => {
                 let (name, from, types) = self.exception(depth == 0);
                 let name = self.member(name, from);
@@ -1082,6 +1105,7 @@ pub(crate) fn generate(seed: u64) -> Case {
         own: Vec::new(),
         own_exceptions: Vec::new(),
         opened,
+        awaits: false,
         faults,
         names: 0,
     };
