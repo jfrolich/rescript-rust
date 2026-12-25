@@ -598,6 +598,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     inline_imports: usize,
     inline_reductions: usize,
     inline_scratch: crate::bir::l::beta::Scratch,
+    source_copy: call::SourceCopy,
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
@@ -710,6 +711,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            arena.vars.j_origin[i] = input.arena.vars.origin(var);
             // A variable of the input that is a JavaScript global has the
             // flag from here on, as one the lowering makes has it where it
             // is made: a reference to it is one the external-shadow
@@ -768,7 +770,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             external_values: Vec::new(),
             inline_globals: Vec::new(), inline_foreign: Vec::new(), inline_templates: Default::default(),
             inline_param_stats: Vec::new(), inline_engine: Default::default(), inline_imports: 0, inline_reductions: 0,
-            inline_scratch: Default::default(),
+            inline_scratch: Default::default(), source_copy: Default::default(),
             external_bindings: Vec::new(),
             module_constants: (0..arena.pools.j_modules.len()).map(|_| ModuleConstants::Unread).collect(),
             source: input.arena,

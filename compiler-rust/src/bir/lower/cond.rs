@@ -25,8 +25,10 @@ pub(super) enum Kind {
 enum Target {
     /// Rows R4 and R5, and an `||` that is not declared or assigned.
     None,
-    /// Row R1: the result the conditional creates.
-    Result(VarId),
+    /// Row R1: the result the conditional creates, and the slot of its
+    /// declaration, before the statements of the test
+    /// (compiler/core/lam_compile.ml:1602).
+    Result(VarId, u32),
     /// Rows R2 and R3: the variable of the continuation.
     Given(VarId),
     /// The result of an `&&`, created after the operands. This slot holds its
@@ -52,7 +54,7 @@ pub(super) struct Conditional {
 
 /// Where the output of a conditional starts and where its head slot is. The
 /// declaration slot, when there is one, is the slot before the head, or that of
-/// `Target::First`.
+/// `Target::First` and `Target::Result`.
 #[derive(Clone, Copy)]
 struct Parts {
     start: u32,
@@ -88,7 +90,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let returns = matches!(cx.cont, Cont::Effect(Tail::Return(_)));
         let (target, declares) = match (kind, cx.cont) {
             // 3.8: the result precedes the identifiers of the branches.
-            (Kind::If, Cont::Value(_)) => (Target::Result(self.fresh_variable("tmp")), true),
+            (Kind::If, Cont::Value(_)) => {
+                (Target::Result(self.fresh_variable("tmp"), self.statements.reserve()), false)
+            },
             (_, Cont::Declare(_, target)) => (Target::Given(target), true),
             (_, Cont::Assign(target)) => (Target::Given(target), false),
             (Kind::If, Cont::Effect(_)) => (Target::None, false),
@@ -113,7 +117,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn branch_cx(cx: Cx, conditional: &Conditional) -> Cx {
         let cont = match (conditional.kind, conditional.target, cx.cont) {
             (_, _, Cont::Effect(Tail::Return(_))) => cx.cont,
-            (Kind::If, Target::Result(target) | Target::Given(target), _) => Cont::Assign(target),
+            (Kind::If, Target::Result(target, _) | Target::Given(target), _) => Cont::Assign(target),
             (Kind::If, Target::None | Target::First(_), _) => Cont::Effect(Tail::No),
             (Kind::And | Kind::Or, _, _) => Cont::Value(Tail::No),
         };
@@ -160,7 +164,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ) -> Probed<B> {
         if index == 0 {
             let mut out = self.realize(cx, child);
-            if let Target::Result(target) = conditional.target {
+            if let Target::Result(target, _) = conditional.target {
                 // 3.8: the result is named after the identifiers of the test.
                 self.arena.vars.order[target.index()] = self.next_order;
                 self.next_order += 1;
@@ -170,8 +174,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             self.statements.reserve();
             let start = match conditional.target {
-                Target::First(slot) => slot,
-                _ => out.stmts.start,
+                Target::First(slot) | Target::Result(_, slot) => slot,
+                Target::None | Target::Given(_) => out.stmts.start,
             };
             out.stmts = self.statements.since(Self::from(start));
             return Probed::Out(out);
@@ -279,7 +283,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         match (cx.cont, target) {
             (Cont::Effect(Tail::No), _) => self.effect_conditional(cx, parts, test, yes, no),
             (Cont::Effect(Tail::Return(_)), _) => self.return_conditional(cx, parts, test, yes, no),
-            (_, Target::Result(target) | Target::Given(target)) => {
+            (_, Target::Result(target, _) | Target::Given(target)) => {
                 let assign = Cx {
                     cont: Cont::Assign(target),
                     ..cx
@@ -498,11 +502,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         no: Span,
     ) -> Probed<B> {
         if let Cont::Value(_) = cont {
-            // R1, C:1812 compile_expr: `let tmp`, `if_(c, T, E)`, value `tmp`.
+            // R1, C:1812 compile_expr: `let tmp`, the statements of the test,
+            // `if_(c, T, E)`, value `tmp`. The output starts at the declaration.
             let statement = self.if_statement(test, yes, no);
             self.place(parts.head, statement);
             let declaration = self.js.declare(&mut self.arena, LetKind::Strict, target, None);
-            self.statements.fill(parts.head - 1, declaration);
+            self.statements.fill(parts.start, declaration);
             let value = self.js.var(&mut self.arena, target);
             return Probed::Out(self.output(parts.start, Some(value), Finished::False));
         }
@@ -1840,8 +1845,8 @@ mod tests {
     fn conditional_sizes() {
         use std::mem::size_of;
         assert_eq!(size_of::<Kind>(), 1);
-        assert_eq!(size_of::<Target>(), 8);
-        assert_eq!(size_of::<Conditional>(), 24);
+        assert_eq!(size_of::<Target>(), 12);
+        assert_eq!(size_of::<Conditional>(), 28);
         assert_eq!(size_of::<Parts>(), 8);
         assert_eq!(size_of::<Cx>(), 32);
     }
