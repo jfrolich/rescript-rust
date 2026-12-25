@@ -132,8 +132,6 @@ its missing inputs. Both normal and checked publication populate the record.
 - Allocation scopes and shape allocations retain inverse import maps.
   Reversing the namespace hash is impossible; keeping these sparse maps
   preserves existing identities without changing any dependent's view.
-- Link levels retain a sparse list of non-generic entries. Type readers
-  continue seeing generic links; stored bytes retain their original levels.
 
 None of these fields enlarges a type node. Their lifetime is the graph's,
 so inverse serialization needs neither the producer's context nor its
