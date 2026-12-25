@@ -36,6 +36,7 @@ use crate::parser::ast::{
 };
 use crate::parser::longident::Longident;
 use crate::types::path::PathView;
+use crate::types::predef::BaseType;
 use crate::types::type_expr::TypeExprRefSet;
 use crate::types::typedtree::{
     ArrowArg, Constant, DictEntry as TypedDictEntry, DictPatternEntry as TypedDictPatternEntry,
@@ -6953,11 +6954,12 @@ fn type_pattern_record(
         // optional layer as a `#$` constructor.
         let is_from_pamatch = is_from_parmatch(tctx.arena, parsed_pat);
         let typed_pat = if label_desc.lbl_optional && !field.opt && !is_from_pamatch {
-            // field_ty is option<T> — extract T to type-check the inner pattern
-            let inner_ty =
-                crate::types::ctype::extract_option_type(ctx, field_ty).unwrap_or(field_ty);
+            let value = optional_field_value(tctx, env, field_ty)?;
+            if let Some(option_ty) = value.option_to_unify {
+                unify_pattern_types(tctx, parsed_pat.ppat_loc, option_ty, field_ty)?;
+            }
             let typed_inner =
-                type_pattern_inner(tctx, env, parsed_pat, inner_ty, options, state, explode)?;
+                type_pattern_inner(tctx, env, parsed_pat, value.ty, options, state, explode)?;
             // Wrap in Tpat_construct("Some", [typed_inner]) with type option<T>.
             // typecore.ml:1529 builds the constructor with
             // `mknoloc (Ldot (Lident "*predef*", "Some"))`.
@@ -9762,17 +9764,11 @@ fn get_unified_op_entry(path_name: &str) -> Option<UnifiedOpEntry> {
     }
 }
 
-/// Check if a resolved type is a Tconstr matching a specific type name.
-fn is_type_named(ctx: &TypeContext, ty: TypeExprRef, name: &str) -> bool {
+/// Whether the head of `ty` is the predefined type `base`
+/// (`Path.same path Predef.path_*`, typecore.ml:4369), not another of its name.
+fn is_base_type(ctx: &TypeContext, ty: TypeExprRef, base: BaseType) -> bool {
     let ty = ctx.repr(ty);
-    let desc = ctx.get_desc(ty);
-    match &*desc {
-        TypeDesc::Tconstr { path, args, .. } if args.is_empty() => match path.view() {
-            PathView::Pident(id) => id.name() == name,
-            _ => false,
-        },
-        _ => false,
-    }
+    matches!(&*ctx.borrow_desc(ty), TypeDesc::Tconstr { path, .. } if base.is(path))
 }
 
 fn unified_specialized_type_name(
@@ -9780,15 +9776,15 @@ fn unified_specialized_type_name(
     ty: TypeExprRef,
     specialization: UnifiedOpSpecialization,
 ) -> Option<&'static str> {
-    if is_type_named(ctx, ty, "int") {
+    if is_base_type(ctx, ty, BaseType::Int) {
         Some("int")
-    } else if specialization.supports_bool && is_type_named(ctx, ty, "bool") {
+    } else if specialization.supports_bool && is_base_type(ctx, ty, BaseType::Bool) {
         Some("bool")
-    } else if specialization.supports_float && is_type_named(ctx, ty, "float") {
+    } else if specialization.supports_float && is_base_type(ctx, ty, BaseType::Float) {
         Some("float")
-    } else if specialization.supports_bigint && is_type_named(ctx, ty, "bigint") {
+    } else if specialization.supports_bigint && is_base_type(ctx, ty, BaseType::Bigint) {
         Some("bigint")
-    } else if specialization.supports_string && is_type_named(ctx, ty, "string") {
+    } else if specialization.supports_string && is_base_type(ctx, ty, BaseType::String) {
         Some("string")
     } else {
         None
@@ -15540,7 +15536,7 @@ fn type_record(
             Expression,
         )> {
             // Build label description (prefer env-disambiguated metadata).
-            let (label_desc, field_input_ty, less_general_expected_ty, poly_vars) =
+            let (label_desc, less_general_expected_ty, poly_vars) =
                 if let Some(env_label) = disambiguated {
                     let expected_label = expected_label_descriptions
                         .as_ref()
@@ -15684,12 +15680,6 @@ fn type_record(
                         crate::types::generalize_structure(ctx, ctx.current_level(), ty_arg);
                     }
 
-                    let input_ty = if env_label.lbl_optional && !field.opt {
-                        crate::types::ctype::extract_option_type(ctx, ty_arg).unwrap_or(ty_arg)
-                    } else {
-                        ty_arg
-                    };
-
                     if env_label.lbl_private == crate::types::PrivateFlag::Private {
                         return Err(TypeCoreError::PrivateType { loc, ty: record_ty });
                     }
@@ -15708,7 +15698,6 @@ fn type_record(
                             lbl_private: env_label.lbl_private,
                             lbl_loc: env_label.lbl_loc,
                         },
-                        input_ty,
                         original_label_arg,
                         poly_vars,
                     )
@@ -15750,6 +15739,17 @@ fn type_record(
                     .as_ref()
                     .map(|info| info.jsx_type),
             });
+            let field_input_ty = if label_desc.lbl_optional && !field.opt {
+                let value = optional_field_value(tctx, env, label_desc.lbl_arg)?;
+                if let Some(option_ty) = value.option_to_unify {
+                    let loc = tctx.arena.get_expanded_expr(field.expr).pexp_loc;
+                    let field_ty = crate::types::ctype::instance_in(ctx, env, label_desc.lbl_arg);
+                    unify_expression_types(tctx, loc, option_ty, field_ty, field_context)?;
+                }
+                value.ty
+            } else {
+                label_desc.lbl_arg
+            };
             // OCaml compiler/ml/typecore.ml:4327: the state a polymorphic
             // field's value is retyped from (`check_label_univars`).
             let poly_field = (!poly_vars.is_empty()).then(|| PolyFieldValue {
@@ -24192,6 +24192,65 @@ fn wrong_constructor_name_error(
 /// tp0)`.
 /// A type path and its expansion (`(tp, expand_path tp)`).
 type ExpandedPath = (Path, Path);
+
+struct OptionalFieldValue {
+    ty: TypeExprRef,
+    /// The predefined `option` of `ty`, for the caller to unify with the
+    /// field's type, unless that is this type already.
+    option_to_unify: Option<TypeExprRef>,
+}
+
+/// The type of what is written for an optional field of type `field_ty`
+/// without `?`: the argument of `*predef*.Some` (typecore.ml:1340 and
+/// :2611-2619). A program can have a type `option` of its own, which the field
+/// then has: an abbreviation of the predefined one is that type, any other is
+/// refused as the constructor is, before the value is looked at. Cost: one
+/// node read for the predefined `option`, else that of the constructor's
+/// disambiguation.
+fn optional_field_value(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    field_ty: TypeExprRef,
+) -> TypeCoreResult<OptionalFieldValue> {
+    let ctx = tctx.type_ctx;
+    if let Some(ty) = crate::types::ctype::extract_option_type(ctx, field_ty) {
+        return Ok(OptionalFieldValue {
+            ty,
+            option_to_unify: None,
+        });
+    }
+    let variant = extract_variant_type_path_from_expected_with_persistent_env(
+        field_ty,
+        env,
+        &mut tctx.persistent_env,
+        ctx,
+    );
+    if let Some((expected, alternatives)) = qualified_constructor_type_mismatch(
+        variant.as_ref(),
+        &make_some_constructor(ctx),
+        field_ty,
+        env,
+        &mut tctx.persistent_env,
+        ctx,
+    ) {
+        return Err(TypeCoreError::NameTypeMismatch {
+            // `mknoloc`: the report has no position.
+            loc: tctx.arena.none_loc(),
+            kind: "variant".to_string(),
+            lid: tctx
+                .arena
+                .get_longident(tctx.arena.predef_some_lid())
+                .clone(),
+            expected,
+            alternatives,
+        });
+    }
+    let ty = ctx.new_var(None);
+    Ok(OptionalFieldValue {
+        ty,
+        option_to_unify: Some(env.type_option(ctx, ty)),
+    })
+}
 
 fn qualified_constructor_type_mismatch(
     opath: Option<&Path>,
