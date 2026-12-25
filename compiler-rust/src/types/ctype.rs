@@ -64,8 +64,9 @@ pub enum TypeError {
     /// Recursive type detected (occurs check failed).
     RecursiveType(TypeExprRef),
 
-    /// The expansion of an abbreviation came back to a type it had expanded:
-    /// the abbreviation is cyclic. OCaml expands it without end.
+    /// The expansion of an abbreviation came back to a type it had expanded, or
+    /// filled the stack: the abbreviation is cyclic. OCaml expands it without
+    /// end.
     CyclicAbbreviation,
 
     /// Cannot expand a type abbreviation.
@@ -8182,6 +8183,10 @@ fn unify_params(
 /// argument and only they can change it. Out of line: nearly every parameter
 /// is a variable of its own. Cost: the unifications, and with
 /// [`Clash::Undo`] one snapshot.
+///
+/// The unification can expand a type that unifies parameters again, without
+/// end when declarations of a group need each other
+/// ([`TypeError::CyclicAbbreviation`]).
 #[cold]
 #[inline(never)]
 fn unify_constrained_params(
@@ -8191,12 +8196,16 @@ fn unify_constrained_params(
     args: crate::types::type_expr::TypeSlice<'_>,
     clash: Clash,
 ) -> TypeResult<()> {
+    let Some(outer) = ctx.enter_expansion() else {
+        return Err(TypeError::CyclicAbbreviation);
+    };
     let snapshot = (clash == Clash::Undo).then(|| ctx.snapshot_type_state());
     let first = args.len() - params.len();
     let unified = params
         .iter()
         .zip(args.iter().skip(first))
         .try_for_each(|(&param, arg)| unify_var(ctx, state, param, arg));
+    ctx.leave_expansion(outer);
     if unified.is_err()
         && let Some(snapshot) = snapshot
     {
@@ -8627,7 +8636,7 @@ pub(crate) fn enforce_constraints(
     decl: &crate::types::TypeDeclaration,
 ) {
     let unified = try_enforce_constraints(ctx, env, ty, decl);
-    debug_assert!(unified.is_ok(), "enforce_constraints failed to unify");
+    debug_assert!(unified.is_ok() || ctx.expansion_has_no_end(), "enforce_constraints failed to unify");
 }
 
 /// OCaml `Ctype.enforce_constraints` (ctype.ml:1292-1301), raising `Unify`

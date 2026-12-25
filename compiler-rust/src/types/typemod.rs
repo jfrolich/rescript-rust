@@ -6069,6 +6069,12 @@ fn check_type_declaration_abbrev_cycles(
             &find_decl,
         )?;
     }
+    if let (true, [id, ..], [parser_decl, ..]) = (ctx.expansion_has_no_end(), ids, parser_decls) {
+        return Err(TypeModError::RecursiveAbbrev {
+            loc: parser_decl.ptype_loc,
+            name: id.name().to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -6486,7 +6492,11 @@ fn check_constraints_rec(
             if let Some(decl) = decl {
                 crate::types::ctype::enforce_constraints(ctx, env, expected, &decl);
             }
-            if !crate::types::ctype::matches(ctx, env, ty, expected) {
+            let instance = crate::types::ctype::matches(ctx, env, ty, expected);
+            if ctx.expansion_has_no_end() {
+                return Err(TypeModError::RecursiveAbbrev { loc, name: path.name() });
+            }
+            if !instance {
                 return Err(TypeModError::ConstraintFailed {
                     loc,
                     actual: ty,
