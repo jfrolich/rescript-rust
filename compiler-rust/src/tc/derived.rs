@@ -6,17 +6,15 @@
 //! What a plan is stands in `binary_ast/derive/plan.rs`, what today's checker
 //! does with one in `types/derived.rs`.
 
+use super::Stop;
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, predefined_index, variable};
 use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Node, Param, TUPLE, Ty};
 use super::pattern::{constructor, literal};
-use super::scope::{
-    Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind,
-};
+use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, POSITIVE, Resolved, ResolvedKind};
 use super::unify::Clash;
 use super::walk::typetexp::AnnotState;
 use super::walk::{Scheme, UNUSED, Walker, rules};
-use super::Stop;
 use crate::binary_ast::derive::plan::{
     Binding, DerivedIdx, LabelUse, NO_VAR, Obligation, ObligationIdx, Owner, Plans, Predef, Site,
     SkeletonIdx, SkeletonNode, Span, TypeSource,
@@ -324,7 +322,11 @@ impl<'a> Walker<'a> {
                     ..
                 }
             );
-            if !in_record && record.take().is_some_and(|record| record.next != record.len) {
+            if !in_record
+                && record
+                    .take()
+                    .is_some_and(|record| record.next != record.len)
+            {
                 return Err(Stop::General);
             }
             let row = self.obligation(binding, idx, obligation, &mut record)?;
@@ -688,9 +690,7 @@ impl<'a> Walker<'a> {
             return Err(Stop::General);
         }
         let base = self.w.values.len();
-        let own = self
-            .construct_types(member, Ty(NONE))
-            .or_else(general)?;
+        let own = self.construct_types(member, Ty(NONE)).or_else(general)?;
         self.same(own, result)?;
         let types = self.w.derived.types.len() as u32;
         for at in 0..arity {
@@ -819,7 +819,10 @@ mod tests {
         let params = &g.params[arrow.b as usize..][..2];
         assert_eq!((params[0].label, params[1].label), (NONE, 7));
         let array = node(params[0].ty);
-        assert_eq!((array.head, array.a), (CONSTR | 1 << 8, predefined(super::Predef::Array)));
+        assert_eq!(
+            (array.head, array.a),
+            (CONSTR | 1 << 8, predefined(super::Predef::Array))
+        );
         let option = node(params[1].ty);
         assert_eq!((option.head, option.a), (CONSTR | 1 << 8, OPTION));
         let tuple = node(Ty(arrow.a));
