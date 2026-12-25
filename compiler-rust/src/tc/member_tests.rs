@@ -78,6 +78,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::NonGeneralizable => "weak",
         ErrorKind::AbstractWrongLabel
         | ErrorKind::ApplyNonFunction
+        | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash => "other",
     }

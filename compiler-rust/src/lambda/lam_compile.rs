@@ -319,10 +319,20 @@ impl ShortCircuitOp {
         }
     }
 
-    fn default_lambda(self, a: &mut LamArena) -> Lam {
+    /// `Lambda.sequand` and `Lambda.sequor` (lambda.ml:1238-1241), what a
+    /// short circuit in a return continuation is compiled as
+    /// (lam_compile.ml:1259, :1298). `if_` simplifies: `(a && b) && true` is
+    /// `a && b`.
+    fn conditional(self, a: &mut LamArena, lhs: Lam, rhs: Lam) -> Lam {
         match self {
-            Self::And => a.false_(),
-            Self::Or => a.true_(),
+            Self::And => {
+                let default = a.false_();
+                a.if_(lhs, rhs, default)
+            }
+            Self::Or => {
+                let default = a.true_();
+                a.if_(lhs, default, rhs)
+            }
         }
     }
 }
@@ -463,6 +473,9 @@ pub struct LambdaCompiler {
     pub(crate) loop_label_counter: Wrapping<u32>,
     /// The top-level group that is compiled next: the rest of the unit.
     next_group: Option<Lam>,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined (`LamArena::join_statements`).
+    joined: Option<(Lam, u32)>,
     /// The labels that a lowering OCaml throws away uses up, for each branch
     /// of a returned conditional that needs statements.
     discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
@@ -566,6 +579,7 @@ impl LambdaCompiler {
             loop_stack: Vec::new(),
             loop_label_counter: Wrapping(0),
             next_group: None,
+            joined: None,
             discarded_labels: AHashMap::new(),
             #[cfg(test)]
             compiled_nodes: 0,
@@ -1972,6 +1986,9 @@ impl LambdaCompiler {
             }
             Node::Sequence(first, second) => {
                 let head = if self.enter_group(lam, second) {
+                    if a.joined_statements() != 0 && matches!(a.node(second), Node::Prim { .. }) {
+                        self.joined = Some((first, a.joined_statements()));
+                    }
                     self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first))
                 } else {
                     self.compile_effect_output(a, first)
@@ -2153,7 +2170,8 @@ impl LambdaCompiler {
             return None;
         }
         let start = self.loop_label_counter;
-        let output = if let Some((cond, then_, else_)) = tail_conditional(a, lam) {
+        let tail = in_tail(a, lam);
+        let output = if let Node::If { cond, then_, else_ } = a.node(tail) {
             let cond_start = self.loop_label_counter;
             let test = self.compile_expr(a, cond);
             let labels = self.loop_label_counter - cond_start;
@@ -2172,7 +2190,7 @@ impl LambdaCompiler {
                     None
                 }
             }
-        } else if let Node::Sequence(first, second) = a.node(lam) {
+        } else if let Node::Sequence(first, second) = a.node(tail) {
             let first = self.compile_effect_output(a, first);
             match self.compile_tail_value(a, targets, second) {
                 Some(second) => {
@@ -2182,7 +2200,7 @@ impl LambdaCompiler {
                 None if first.compiled.finished == OutputFinished::True => Some(first.compiled),
                 None => None,
             }
-        } else if let Node::Let { kind, id, value, body } = a.node(lam) {
+        } else if let Node::Let { kind, id, value, body } = a.node(tail) {
             let id = a.ident(id);
             match self.try_compile_record_spread(a, &id, value, body) {
                 Some(copy) => Some(copy),
@@ -2191,15 +2209,15 @@ impl LambdaCompiler {
                     self.compile_tail_value_after(a, targets, binding, body)
                 }
             }
-        } else if let Node::LetRec { ids, values, body } = a.node(lam) {
+        } else if let Node::LetRec { ids, values, body } = a.node(tail) {
             let bindings = letrec_bindings(a, ids, values);
             let binding = self.compile_recursive_bindings_output(a, &bindings);
             self.compile_tail_value_after(a, targets, binding, body)
-        } else if is_call_of(a, targets, lam) {
-            self.compile_expr(a, lam);
+        } else if is_call_of(a, targets, tail) {
+            self.compile_expr(a, tail);
             None
         } else {
-            Some(self.compile_expr(a, lam))
+            Some(self.compile_expr(a, tail))
         };
         let output = output.filter(|output| output.prelude.is_empty());
         if output.is_none() {
@@ -3150,7 +3168,7 @@ impl LambdaCompiler {
                 // `_ => compile_expr(lam)` would force the body through
                 // `NeedValue Not_tail`, losing the `Maybe_tail_is_return`
                 // context — meaning a tail-position `Lprim Psequor` body
-                // skips `compile_short_circuit_return_output` and emits a flat
+                // skips `ShortCircuitOp::conditional` and emits a flat
                 // `return cond1 || cond2 || call(args);` instead of
                 // `if (cond) return true; else { return call(args); }` that
                 // `js_pass_tailcall_inline` can later inline.
@@ -3175,10 +3193,8 @@ impl LambdaCompiler {
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
                     .is_some() =>
             {
-                let (op, lhs, rhs) =
-                    short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
-                        .expect("checked short-circuit primitive");
-                self.compile_short_circuit_return_output(a, op, lhs, rhs)
+                let tail = in_tail(a, lam);
+                self.compile_return_output(a, tail)
             }
             Node::Sequence(first, second) => {
                 // lam_compile.ml:1905-1910: both parts are compiled first.
@@ -3268,20 +3284,6 @@ impl LambdaCompiler {
         BlockOutput {
             block: JS::unnest_block(output.block, &self.j),
             finished: output.finished,
-        }
-    }
-
-    fn compile_short_circuit_return_output(
-        &mut self,
-        a: &mut LamArena,
-        op: ShortCircuitOp,
-        lhs: Lam,
-        rhs: Lam,
-    ) -> BlockOutput {
-        let default = op.default_lambda(a);
-        match op {
-            ShortCircuitOp::And => self.compile_if_return_output(a, lhs, rhs, default),
-            ShortCircuitOp::Or => self.compile_if_return_output(a, lhs, default, rhs),
         }
     }
 
@@ -3885,25 +3887,6 @@ impl LambdaCompiler {
         BlockOutput::make(block)
     }
 
-    fn compile_short_circuit_tail_loop_return_output(
-        &mut self,
-        a: &mut LamArena,
-        op: ShortCircuitOp,
-        lhs: Lam,
-        rhs: Lam,
-        tail_loop: &mut TailLoopState,
-    ) -> BlockOutput {
-        let default = op.default_lambda(a);
-        match op {
-            ShortCircuitOp::And => {
-                self.compile_tail_loop_if_return_output(a, lhs, rhs, default, tail_loop)
-            }
-            ShortCircuitOp::Or => {
-                self.compile_tail_loop_if_return_output(a, lhs, default, rhs, tail_loop)
-            }
-        }
-    }
-
     fn compile_tail_loop_return_output_inner(
         &mut self,
         a: &mut LamArena,
@@ -3950,10 +3933,8 @@ impl LambdaCompiler {
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
                     .is_some() =>
             {
-                let (op, lhs, rhs) =
-                    short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
-                        .expect("checked short-circuit primitive");
-                self.compile_short_circuit_tail_loop_return_output(a, op, lhs, rhs, tail_loop)
+                let tail = in_tail(a, lam);
+                self.compile_tail_loop_return_output(a, tail, tail_loop)
             }
             Node::Sequence(first, second) => {
                 // lam_compile.ml:1905-1910.
@@ -4323,8 +4304,19 @@ impl LambdaCompiler {
                 return self.compile_if_effect_output(a, cond, then_, else_);
             }
             Node::Sequence(first, second) => {
-                let first = self.compile_effect_output(a, first);
-                let second = self.compile_effect_output(a, second);
+                let (first, second) = if let Some((joined, left)) = self.joined
+                    && joined == lam
+                {
+                    // Two groups in OCaml, each with its own counter
+                    // (lam_compile_main.ml:53-63).
+                    self.joined = (left > 1).then_some((second, left - 1));
+                    (
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first)),
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, second)),
+                    )
+                } else {
+                    (self.compile_effect_output(a, first), self.compile_effect_output(a, second))
+                };
                 return self.append_effect_output(first, second);
             }
             Node::TryWith { body, id, handler } => {
@@ -5944,21 +5936,16 @@ fn lower_ocaml_for_range_direction(
     }
 }
 
-/// The parts of a conditional in a tail: an `if`, or a short circuit
-/// (lam_compile.ml:1257-1260 and 1296-1299). O(1).
-fn tail_conditional(a: &mut LamArena, lam: Lam) -> Option<(Lam, Lam, Lam)> {
-    match a.node(lam) {
-        Node::If { cond, then_, else_ } => Some((cond, then_, else_)),
-        Node::Prim { args, info } => {
-            let (op, lhs, rhs) = short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))?;
-            let default = op.default_lambda(a);
-            Some(match op {
-                ShortCircuitOp::And => (lhs, rhs, default),
-                ShortCircuitOp::Or => (lhs, default, rhs),
-            })
-        }
-        _ => None,
+/// `lam` in a tail, where a short circuit is a conditional or one of its
+/// operands ([`ShortCircuitOp::conditional`]). Cost: one step for each short
+/// circuit an operand of which says nothing.
+fn in_tail(a: &mut LamArena, mut lam: Lam) -> Lam {
+    while let Node::Prim { args, info } = a.node(lam)
+        && let Some((op, lhs, rhs)) = short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
+    {
+        lam = op.conditional(a, lhs, rhs);
     }
+    lam
 }
 
 /// Whether `lam` calls one of `targets`. Cost: one step for each target.
@@ -5979,7 +5966,12 @@ fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) ->
         }
         View::Sequence(_, second) => function_has_self_tailcall(a, tail_targets, second),
         View::Prim(primitive, args, _) => short_circuit_primitive(primitive, args)
-            .is_some_and(|(_, _, rhs)| function_has_self_tailcall(a, tail_targets, rhs)),
+            .is_some_and(|(_, lhs, rhs)| {
+                // `lhs && true` can be `lhs` (`ShortCircuitOp::conditional`).
+                function_has_self_tailcall(a, tail_targets, rhs)
+                    || matches!(a.view(rhs), View::Const(Constant::JsTrue | Constant::JsFalse))
+                        && function_has_self_tailcall(a, tail_targets, lhs)
+            }),
         View::Switch(_, switch) => switch
             .actions
             .consts

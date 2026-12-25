@@ -161,7 +161,7 @@ pub struct Binders {
     pub loc: Vec<u32>,
     /// The binder of the same key this one hid when it was bound, or
     /// [`NONE`]. Written by [`Scopes::bind`]; it is the undo datum of the
-    /// log and the chain [`Scopes::candidates`] follows.
+    /// log and the chain [`Scopes::next_candidate`] follows.
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`].
@@ -455,6 +455,9 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 43, raised by the walk at an argument given with `?` to a
+    /// parameter that is not optional; `a` is its label.
+    NonoptionalLabel,
     // Raised by the walk at constructors, records and their patterns. (R5b-2)
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,
