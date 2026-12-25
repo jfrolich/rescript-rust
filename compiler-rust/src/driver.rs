@@ -13060,6 +13060,60 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
     }
 
+    /// CHECKER_DEPARTURES K-2. `W2` with one count and `W` with another had one
+    /// name in the example of a missing case, and the match was taken for
+    /// complete. The matches in front move the count, so every distance between
+    /// the two constructors comes by.
+    #[test]
+    fn a_missing_constructor_is_not_taken_for_another() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        for (first, last) in [("W: g<string>", "W2: g<int>"), ("W2: g<int>", "W: g<string>")] {
+            for between in [0, 8, 9, 10, 18, 19, 20, 21, 29] {
+                let mut source = format!("type rec g<_> = | S: g<int> | {first}");
+                for n in 0..between {
+                    source.push_str(&format!(" | F{}: g<string>", char::from(b'A' + n / 26).to_string() + &char::from(b'a' + n % 26).to_string()));
+                }
+                source.push_str(&format!(" | {last}\n"));
+                for n in 0..12 {
+                    source.push_str(&format!("let f{n} = (x: g<int>) => switch x {{ | S => 0 }}\n"));
+                }
+                let js = super::compile_source_to_js_with_options(&source, "Clash.res", &options).expect("compiles");
+                assert_eq!(js.matches("Match_failure").count(), 12, "{first}, {between} between, {last}: {js}");
+            }
+        }
+    }
+
+    /// CHECKER_DEPARTURES K-3: OCaml takes each of these for complete, so no
+    /// fixture can hold them.
+    #[test]
+    fn a_rest_does_not_hide_a_missing_case() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let types = "type s = {b: bool}\ntype r = {a: int, b: bool}\ntype s2 = {b?: int, c: int}\ntype r2 = {a: int, b?: int, c: int}\n";
+        for (source, example) in [
+            // A field of the rest, named by another case.
+            ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
+            ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // Two rests of one name.
+            ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
+            // The type of the rest has another name, or none.
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = { type t = int }\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = {}\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+        ] {
+            let compiled = super::compile_source_in_process(
+                &format!("{types}{source}\n"),
+                "Rest.res",
+                "Rest",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles");
+            assert!(compiled.warnings.contains("You forgot to handle"), "{source}: {}", compiled.warnings);
+            assert!(compiled.warnings.contains(example), "{example} for {source}: {}", compiled.warnings);
+        }
+    }
+
     /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
     /// (`Matching.comp_exit`), so no fixture can hold them.
     #[test]
