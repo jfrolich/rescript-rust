@@ -278,7 +278,7 @@ fn jm11_a_variant_gives_its_name_and_payload() {
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let (variant, same) = (b.reference(1, 0), b.reference(1, 0));
         let read = b.poly_var_rule(variant, payload, &mut pool);
-        let field = b.dot(same, name, Some(u32::from(payload)), false);
+        let field = b.dot(same, name, Option::Some(u32::from(payload)), false);
         assert_eq!(read.row, field.row, "{name}");
     }
 }
