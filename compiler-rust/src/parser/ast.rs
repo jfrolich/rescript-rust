@@ -1331,6 +1331,21 @@ pub enum PrimitiveRepr {
 }
 
 impl PrimitiveRepr {
+    /// Whether an external is written with the name that `@inline` constants
+    /// have (`Ast_external_mk.inline_const_prim`), which no external may.
+    /// `Ast_external.resolve` asks it before it looks at the attributes
+    /// (compiler/frontend/ast_external.ml:31), so whatever the external is. O(1).
+    pub fn has_reserved_name(&self, arena: &crate::parse_arena::ParseArena) -> bool {
+        let name = match self {
+            PrimitiveRepr::PrimName(name) | PrimitiveRepr::PrimRefused { name, .. } => {
+                arena.get_string(*name)
+            }
+            PrimitiveRepr::PrimFfi { name, .. } => name,
+            PrimitiveRepr::PrimInlineConst(_) => return false,
+        };
+        name == "#rescript-inline"
+    }
+
     /// `Ffi_debug.primitive_repr`: the strings the sexp debugging printers
     /// show for a primitive.
     pub fn debug_strings(&self, arena: &crate::parse_arena::ParseArena) -> Vec<String> {

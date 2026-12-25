@@ -197,7 +197,7 @@ impl Scopes {
             WarningKind::FragileLiteral => 52,
             WarningKind::ToplevelExpression => 109,
             WarningKind::PrivateMutation => 111,
-            WarningKind::Match => b as u8,
+            WarningKind::Match | WarningKind::External => b as u8,
             WarningKind::Unused => self.unused_number(Binder(a)),
         }
     }
@@ -211,7 +211,7 @@ impl Scopes {
             BinderKind::Let if self.binders.used[at] & LOCAL_VALUE != 0 => {
                 self.unused_local(binder)
             }
-            BinderKind::Let | BinderKind::External => 32,
+            BinderKind::Let | BinderKind::External | BinderKind::RelativeExternal => 32,
             BinderKind::Alias => 26,
             BinderKind::Variable => 27,
             BinderKind::Type => 34,
@@ -344,6 +344,7 @@ mod tests {
         for (kind, number) in [
             (BinderKind::Let, 32),
             (BinderKind::External, 32),
+            (BinderKind::RelativeExternal, 32),
             (BinderKind::Alias, 26),
             (BinderKind::Variable, 27),
             (BinderKind::Type, 34),
@@ -458,6 +459,7 @@ mod tests {
         for (kind, inside) in [
             (BinderKind::Let, 0),
             (BinderKind::External, 1),
+            (BinderKind::RelativeExternal, 1),
             (BinderKind::Type, 1),
         ] {
             let mut s = unit("", "");

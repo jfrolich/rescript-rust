@@ -553,6 +553,29 @@ fn members_of_a_type_only_an_alias_reaches() {
     }
 }
 
+/// Records of a type that has an expansion, built against an expected type, are one
+/// node: the copy of the label's type is the node whose expansion is memorized
+/// (compiler/ml/ctype.ml:779-782). As in the `.cmi` OCaml writes. `Shapes.s2` has none.
+#[test]
+fn records_of_one_expanded_type_are_one_node() {
+    let mut both = Both::new();
+    for (text, values) in [
+        (
+            "let f = c => c ? ({Over.p: 0}, {Over.p: 0}) : ({Over.p: 0}, {Over.p: 0})",
+            "value f: &0((&1(bool)) => &2(tuple(&3(Over.s2), @3)))",
+        ),
+        (
+            "let f = c => c ? ({Shapes.p: 0}, {Shapes.p: 0}) : ({Shapes.p: 0}, {Shapes.p: 0})",
+            "value f: &0((&1(bool)) => &2(tuple(&3(Shapes.s2), &4(Shapes.s2))))",
+        ),
+    ] {
+        let expected = Answer::Values(values.to_string());
+        assert_eq!(both.today(text, &[]), expected, "{text}");
+        let new = both.new_answer(text, &[], Ways::default());
+        assert_eq!(new, expected, "{text}");
+    }
+}
+
 /// The index by name of a type that only an alias reaches is its own, also when the
 /// declaration before it has one: with an entry counted from no base, wrapping as
 /// a release build does, the first program was accepted and the second refused.
@@ -652,6 +675,18 @@ let v = {h: ?None}",
             "type o = {h?: 'b. list<'b>}
 let v = o => o.h",
             "accepted",
+        ),
+        // What is matched is an application: only what its type gives away is
+        // general (2868).
+        (
+            "let mk = _ => list{}
+let f = () => switch mk(1) { | x => (list{1, ...x}, list{\"\", ...x}) }",
+            "accepted",
+        ),
+        (
+            "let mk = _ => []
+let f = () => switch mk(1) { | x => ([x, [1]], [x, [\"\"]]) }",
+            "2:53-54",
         ),
         // The type of a variable from what a parameter is stays one type (4783-4872).
         (
@@ -1303,6 +1338,17 @@ let mk = _ => list{}
 let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
             "41 9:43, 41 9:43",
         ),
+        // An annotation is a value from outside too: the outer record gives `'k`.
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: ((y: 'k), {f: mk((z: 'k) => z.x)}, mk(1))}",
+            "41 7:48, 41 7:48",
+        ),
     ] {
         let (arena, structure) = parse(text).expect("a program");
         let result = side
@@ -1933,6 +1979,7 @@ fn write_nests_for_ocaml() {
         let word = match result {
             Ok(()) => "accepted".to_string(),
             Err(Stop::Declined(reason)) => format!("{reason:?}"),
+            Err(Stop::General) => unreachable!("no derived item"),
             Err(Stop::Error) => match worker.w.error.take() {
                 Some(error) => format!("{} {}", word(error.kind), place(&arena, error.loc)),
                 None => "no error".to_string(),
@@ -1993,6 +2040,15 @@ fn a_nest_is_not_typed_twice_a_level() {
     println!("beside a parameter: {steps} steps at 15");
     assert_eq!(answer, Ok(()));
     assert!(steps < 20_000, "{steps}");
+    // Nor one level down, where the use is counted: it is the outer attempt's.
+    let below = |depth| {
+        let nest = nest(depth, "1");
+        format!("{NEST}let v = y => {{f: mk({{f: mk((y, {nest}))}})}}")
+    };
+    let (steps, answer) = steps_of(&below(15));
+    println!("below a parameter: {steps} steps at 15");
+    assert_eq!(answer, Ok(()));
+    assert!(steps < 40_000, "{steps}");
     // What uses the parameter is typed again: five deep it is, fifteen declines.
     let outer = |depth| format!("{NEST}let v = y => {}", nest(depth, "y"));
     assert_eq!(steps_of(&outer(5)).1, Ok(()));

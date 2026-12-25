@@ -13,6 +13,7 @@ use super::super::scope::Scopes;
 use super::super::segment::Segment;
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::ArgLabel;
+use crate::raw_lambda::convert::primitive_reads_syntax;
 
 /// The paths of `Unified_ops.index_by_path` (compiler/ml/unified_ops.ml:277), in
 /// `Pervasives`: the first [`UNARY`] take one argument, the others two. The rule
@@ -60,6 +61,10 @@ pub const UNSAFE_ASYNC: u8 = 20;
 /// makes a `ref` of its argument (compiler/ml/rec_check.ml:156-162). Only an
 /// external of the unit has it as a rule; [`makes_ref`] asks one of another unit.
 pub const MAKE_REF: u8 = 21;
+/// A primitive that the lowering applies by the syntax of its call
+/// (`raw_lambda::convert::primitive_reads_syntax`): an ordinary call to the checker,
+/// but nothing for a derived item, which has no syntax.
+pub const READS_SYNTAX: u8 = 22;
 
 /// The rule of row `value` of the values of `unit`, found as `name`, or 0.
 ///
@@ -112,6 +117,7 @@ pub fn of_primitive(primitive: &str) -> u8 {
         "%raise" => RAISE,
         "%component_identity" => COMPONENT_IDENTITY,
         "%ignore" => IGNORE,
+        name if primitive_reads_syntax(name) => READS_SYNTAX,
         _ => 0,
     }
 }
@@ -143,7 +149,7 @@ pub fn of(flags: u32) -> u8 {
 pub fn applies(rule: u8, args: &[(ArgLabel, ExprIdx)]) -> bool {
     match rule {
         0 => false,
-        MAKE_REF => false,
+        MAKE_REF | READS_SYNTAX => false,
         COMPONENT_IDENTITY => true,
         RAISE | IGNORE | UNSAFE_ASYNC => matches!(args, [(ArgLabel::Nolabel, _)]),
         operator => args.len() == if operator <= UNARY { 1 } else { 2 },

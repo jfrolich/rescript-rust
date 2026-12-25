@@ -1205,6 +1205,7 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
         }
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+        Err(Stop::General) => unreachable!("a plan is tried by `derived_tests`"),
     };
     let error = side.worker.w.error;
     side.worker.reset();
