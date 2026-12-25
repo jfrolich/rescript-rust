@@ -696,6 +696,11 @@ fn clearing_the_builder_keeps_its_capacity() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     wide(&mut b, 1_000);
+    let mut chain = b.named("x", false);
+    for _ in 0..1_000 {
+        chain = b.dot(chain, "f", None, false);
+    }
+    b.copy_members(&chain.expr, |_| {});
     let nodes = b.nodes();
     b.clear();
     assert_eq!((b.nodes(), b.steps), (0, 0));
@@ -814,12 +819,13 @@ pub(crate) mod statements {
     /// `copies` on as the one `copies` before it, and reference `i` resolves to symbol `i`. This is the mechanism of
     /// "T6 design" (d), built by hand here; the program slice builds it
     /// from the replay's names.
+    /// `v0`, `v1` and so on, and after them the module `Primitive_option`.
     fn names(variables: u32, copies: u32) -> oxc_semantic::Scoping {
         use oxc_syntax::{node::NodeId, reference::{Reference, ReferenceFlags}, scope::ScopeFlags, symbol::SymbolFlags};
         let mut scoping = oxc_semantic::Scoping::default();
         let scope = scoping.add_scope(None, NodeId::DUMMY, ScopeFlags::Top);
-        for index in 0..variables {
-            let name = format!("v{}", index % copies);
+        for index in 0..=variables {
+            let name = if index == variables { "Primitive_option".into() } else { format!("v{}", index % copies) };
             let symbol = scoping.create_symbol(
                 SPAN,
                 oxc_ast::ast::Ident::from(name.as_str()),
@@ -1265,11 +1271,14 @@ pub(crate) mod statements {
         for (at, depth) in [1_000usize, 10_000].into_iter().enumerate() {
             let allocator = Allocator::with_capacity(64 << 20);
             let mut b = Builder::new(&allocator);
-            b.reserve(4 * depth + 8, 0);
+            b.reserve(4 * depth + 8, depth);
             let original = chain(&mut b, depth);
             let mut made = Vec::with_capacity(depth + 1);
             let before = (b.steps, b.nodes());
-            let copy = b.copy_members(&original.expr, |id| made.push(id));
+            let mut copy = None;
+            let first = allocation_counter::measure(|| copy = Some(b.copy_members(&original.expr, |id| made.push(id))));
+            assert_eq!(first.count_total, 0, "{depth}: {first:?}");
+            let copy = copy.unwrap();
             counts[at] = b.steps - before.0;
             assert_eq!(b.nodes() - before.1, depth + 1);
             assert_eq!(made, (before.1 as u32 + 1..=b.nodes() as u32).collect::<Vec<_>>());
@@ -1606,6 +1615,18 @@ pub(crate) mod statements {
         assert_eq!(text(&mut b, statement, 3), "f(v0, v2);\n");
     }
 
+    /// The value of a labelled loop is the loop's.
+    #[test]
+    fn a_labelled_loop_reads_its_test_first() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        for label in [None, Some(3)] {
+            let test = b.reference(1, 0);
+            let statement = b.while_(label, test, List::EMPTY);
+            assert_eq!(statement.value().map(|value| b.row(value).payload), Some(1), "{label:?}");
+        }
+    }
+
     /// A `return` without a value evaluates nothing first. The builder
     /// writes none (`Builder::return_` takes a value); the seal does.
     #[test]
@@ -1766,7 +1787,7 @@ pub(crate) mod replay {
         let finished = b.try_(List::EMPTY, None, Some(List::EMPTY));
         assert_eq!(b.binder(&finished), None);
         let (target, end) = (b.reference(7, 0), b.int(9));
-        let existing = b.for_range_existing(None, target, up_to(end), List::EMPTY).unwrap();
+        let existing = b.for_range_existing(None, target, up_to(end), List::EMPTY);
         assert_eq!((existing.row.kind, b.binder(&existing)), (Kind::ForRangeExisting, None));
         // No other statement binds.
         let value = b.reference(4, 0);
@@ -1838,10 +1859,10 @@ pub(crate) mod replay {
                 let own = b.for_range(label, 6, Some(init), up_to(end), List::EMPTY);
                 assert_eq!((b.range_of(&own), b.finish_of(&own)), (Some((Some(6), kind)), computed));
                 let (target, end) = (b.reference(6, 0), bound(&mut b, kind));
-                let existing = b.for_range_existing(label, target, up_to(end), List::EMPTY).unwrap();
+                let existing = b.for_range_existing(label, target, up_to(end), List::EMPTY);
                 assert_eq!((b.range_of(&existing), b.finish_of(&existing)), (Some((Some(6), kind)), computed));
                 let (target, end) = (b.named("i", false), bound(&mut b, kind));
-                let named = b.for_range_existing(label, target, up_to(end), List::EMPTY).unwrap();
+                let named = b.for_range_existing(label, target, up_to(end), List::EMPTY);
                 assert_eq!((b.range_of(&named), b.finish_of(&named)), (Some((None, kind)), computed));
             }
         }

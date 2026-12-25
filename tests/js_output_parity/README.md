@@ -200,3 +200,7 @@ Current focused coverage:
   more labels, which are one case only when the types have the same labels.
 - `callbacks_of_inlined_functions.res`: callbacks with helper functions of their
   own, passed to functions that are inlined at their only call.
+- `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
+- `call_arity/`: calls with more or fewer arguments than the callee takes, which
+  only a cast can make, functions and functors that make one call, functors
+  applied in steps, and the arities of a recursive group that another module reads.

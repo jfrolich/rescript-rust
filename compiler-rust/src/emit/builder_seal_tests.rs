@@ -12,7 +12,7 @@ use super::{Task, Unit};
 use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::*;
 use crate::js_ir::op::{BinOp, IdentInfo, MutableFlag, Number, UsedStats};
-use crate::js_ir::{CallArity, CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
+use crate::js_ir::{CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
 use crate::lambda::SwitchCaseTag;
 use crate::lambda::lam_compat::LetKind;
 use oxc_allocator::Allocator;
@@ -93,7 +93,7 @@ impl Random {
     }
     fn call(&mut self, callee: Expr, args: &[Expr], full: bool) -> Expr {
         let info =
-            if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
+            if full { CallInfo { kind: CallKind::MlCall, ..CallInfo::default() } } else { CallInfo::default() };
         let info = self.a.call_id(info);
         let args = self.a.expr_list(args);
         self.a.expr(ExprKind::Call(callee, args, info))
@@ -1156,14 +1156,14 @@ fn a_function_that_is_a_statement_stands_in_parentheses() {
                 function(b, 1..2, fun::METHOD, body)
             };
             [when.over(b, method, |b, value| {
-                let value = if some { b.optional(value, true) } else { value };
+                let value = if some { b.optional(value, None) } else { value };
                 b.exp(value)
             })]
         });
     }
     prints("() => v1();", |b, when| {
         [when.over(b, arrow, |b, value| {
-            let some = b.optional(value, true);
+            let some = b.optional(value, None);
             b.exp(some)
         })]
     });
@@ -1561,7 +1561,7 @@ fn chains_and_sequences_are_flat() {
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
                 let value = b.bin(BinOp::Bor, l, r);
-                b.optional(value, true)
+                b.optional(value, None)
             },
             |b, inner| {
                 let one = call(b, 1);
@@ -1707,7 +1707,7 @@ fn an_element_stands_in_an_element() {
                 element(b, one)
             };
             let returned = when.over(&mut b, inner, |b, inner| {
-                let inner = if some { b.optional(inner, true) } else { inner };
+                let inner = if some { b.optional(inner, None) } else { inner };
                 let value = element(b, inner);
                 b.return_(value)
             });

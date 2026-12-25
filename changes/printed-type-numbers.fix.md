@@ -1,0 +1,1 @@
+- Rust compiler: number two types of the same name in an error as before, `t/1001` and not `t/50001001`.
