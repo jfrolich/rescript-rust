@@ -35,6 +35,8 @@ pub struct Imported {
     pub(super) exports: Vec<VarId>,
     /// `LamArena::joined_statements`.
     pub(super) joined_statements: u32,
+    /// `LamArena::has_loop_jumps`: without a jump no loop has a label.
+    pub(super) loop_jumps: bool,
     /// The legacy name of each static label a round created.
     labels: std::collections::BTreeMap<u32, u32>,
     #[cfg(test)]
@@ -266,6 +268,7 @@ impl Importer {
             globals: self.globals,
             exports: self.exports.unwrap_or_default(),
             joined_statements: 0,
+            loop_jumps: true,
             labels: self.labels,
             #[cfg(test)]
             identifier_lookups: self.identifier_lookups,
@@ -646,7 +649,11 @@ fn import_unit(arena: &LamArena, root: Lam, mut importer: Importer) -> Result<Im
     importer.bir.begin_bulk();
     let root = importer.tree(arena, root)?;
     importer.bir.try_finish_bulk(root)?;
-    Ok(Imported { joined_statements: arena.joined_statements(), ..importer.finish(root) })
+    Ok(Imported {
+        joined_statements: arena.joined_statements(),
+        loop_jumps: arena.has_loop_jumps(),
+        ..importer.finish(root)
+    })
 }
 
 /// Import a Lambda fragment (a function inlined from another module) into an

@@ -109,10 +109,34 @@ pub struct Cx {
     /// A conditional reads whether this output is free (1.5): a leaf stays
     /// deferred, also in the direct mode of invariant P1.
     pub probing: bool,
+    /// Read in a return continuation only.
+    pub asked: Asked,
+}
+/// How OCaml compiles a node in a return before it does so for the output, in
+/// passes whose output it drops (compiler/core/lam_compile.ml:1637-1643).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// Not at all, or the node does not return.
+    No,
+    /// For its value, as a branch of a conditional: still as in a return.
+    Value,
+    /// Also for an assignment, as a branch or a case in one asked for its
+    /// value: `&&` and `||` then compile both operands.
+    Assigned,
+}
+impl Asked {
+    /// Of a branch of a conditional. O(1).
+    pub(super) fn branch(self) -> Self {
+        if self == Self::No { Self::Value } else { Self::Assigned }
+    }
+    /// Of a case, or a part of a `try` or a static catch. O(1).
+    pub(super) fn part(self) -> Self {
+        if self == Self::No { Self::No } else { Self::Assigned }
+    }
 }
 impl Cx {
     /// K10: C:1997 with_function_scope; no control state crosses a function.
-    /// Cost: O(1), five fields written.
+    /// Cost: O(1), six fields written.
     pub fn new(cont: Cont) -> Self {
         Self {
             cont,
@@ -120,6 +144,7 @@ impl Cx {
             switch_depth: 0,
             loops: LoopTop(0),
             probing: false,
+            asked: Asked::No,
         }
     }
     /// K1: C:1529 compile_expr (V).
@@ -827,7 +852,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             next_group: None,
             joined_statements: input.joined_statements,
             joined: None,
-            labels: label::Schedule::with_source_capacity(source_nodes),
+            labels: label::Schedule::for_unit(source_nodes, input.loop_jumps),
             try_form_reads: 0,
             catch_work: Vec::new(),
             catch_flag_reads: 0,
@@ -1206,10 +1231,14 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
         }
         node
     }
-    /// O(1), as `label_enter`.
-    fn source_enter(&mut self, cx: Cx, node: NodeId, passed: bool) { self.label_enter(cx, node, passed); }
-    /// O(arity), as `label_leave`.
-    fn source_leave(&mut self, output: &Probed<B>) { self.label_leave(output); }
+    /// O(1), as `label_enter`; one test in a unit without labels.
+    fn source_enter(&mut self, cx: Cx, node: NodeId, passed: bool) {
+        if self.labels.on { self.label_enter(cx, node, passed); }
+    }
+    /// O(arity), as `label_leave`; one test in a unit without labels.
+    fn source_leave(&mut self, output: &Probed<B>) {
+        if self.labels.on { self.label_leave(output); }
+    }
     type Resume = expr::Resume;
     type Js = B;
     /// K1/H12: C:1529 compile_expr and K:60 compile_constant.
@@ -1281,7 +1310,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(cx.cont, Cont::Effect(Tail::Return(_)))
                     && let Some((and, InReturn::Default)) = self.short_in_return(node)
                 {
-                    if self.drops_labels() {
+                    if cx.asked == Asked::Assigned {
                         let loops = self.loops.len() as u32;
                         return Ok(ProbePlan::Children(expr::Resume::Dropped { operand: right, value: !and, loops }));
                     }

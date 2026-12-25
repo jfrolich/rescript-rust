@@ -14,7 +14,9 @@ pub(super) enum Resume {
     Untagged(super::untagged::Untagged),
     If(super::cond::Conditional),
     /// `false && operand` or `true || operand` in a return: the operand is
-    /// lowered for its loop labels only (`State::drops_labels`). `loops` is
+    /// lowered for its loop labels and the modules it asks for, where OCaml
+    /// compiles it in a pass for an assignment ([`super::Asked`],
+    /// compiler/core/lam_compile.ml:1257-1299), and in no other. `loops` is
     /// how many there were before it.
     Dropped { operand: NodeId, value: bool, loops: u32 },
     Call(super::call::Call),

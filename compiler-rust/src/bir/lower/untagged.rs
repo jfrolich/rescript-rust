@@ -643,6 +643,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         Cx {
                             cont,
                             switch_depth: a.depth,
+                            asked: cx.asked.part(),
                             ..cx
                         },
                         a.source,

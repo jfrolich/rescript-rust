@@ -661,6 +661,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let body_cx = Cx {
             cont: plan.target.map_or(cx.cont, Cont::Assign),
             switch_depth: cx.switch_depth + u32::from(plan.form == Form::General),
+            asked: cx.asked.part(),
             ..cx
         };
         self.switch_bodies(plan, body_cx, into);

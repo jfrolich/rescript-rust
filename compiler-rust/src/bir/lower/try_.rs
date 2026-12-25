@@ -79,7 +79,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 } else {
                     plan.target.map(Cont::Assign).unwrap_or(cx.cont)
                 };
-                into.push((Cx { cont, ..cx }, *node));
+                into.push((Cx { cont, asked: cx.asked.part(), ..cx }, *node));
             }
         }
     }

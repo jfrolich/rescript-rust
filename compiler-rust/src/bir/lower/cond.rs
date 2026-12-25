@@ -124,6 +124,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         Cx {
             cont,
             probing: true,
+            asked: cx.asked.branch(),
             ..cx
         }
     }

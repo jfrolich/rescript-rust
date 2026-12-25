@@ -304,6 +304,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// handlers only. One step per handler that is lowered.
     pub(super) fn catch_children(&self, cx: Cx, frame: Catch, into: &mut Vec<(Cx, NodeId)>) {
         let plan = self.catch_plan(frame);
+        let cx = Cx { asked: cx.asked.part(), ..cx };
         let inner = Cx {
             cont: Self::catch_cont(cx.cont, plan.target),
             jumps: JumpTop(cx.jumps.0 + plan.len),

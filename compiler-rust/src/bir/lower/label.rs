@@ -96,18 +96,6 @@ struct Step {
 const PURE: u8 = 1;
 /// The node is the operand that is left of a short circuit in a return.
 const PASSED: u8 = 2;
-/// How OCaml compiles a node in a return before it does so for the output, in
-/// passes whose output it drops (compiler/core/lam_compile.ml:1637-1643).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Asked {
-    /// Not at all, or the node does not return.
-    No,
-    /// For its value, as a branch of a conditional: still as in a return.
-    Value,
-    /// Also for an assignment, as a branch or a case in one asked for its
-    /// value: `&&` and `||` then compile both operands.
-    Assigned,
-}
 #[derive(Clone, Copy)]
 struct Frame {
     base: u32,
@@ -116,7 +104,6 @@ struct Frame {
     kind: Kind,
     /// [`PURE`] and [`PASSED`].
     marks: u8,
-    asked: Asked,
 }
 
 /// A scheduling task stays within the 16-byte traversal budget.
@@ -152,6 +139,11 @@ impl Work {
 /// Per-unit pools. No hash lookup or allocation per visited source node.
 #[derive(Default)]
 pub(super) struct Schedule {
+    /// Whether a loop of the unit can have a label. Without a `break` or
+    /// `continue` none has, and nothing is recorded. A function inlined from
+    /// another module can bring one after the nodes around it were entered, so
+    /// the choice is made before the first node.
+    pub(super) on: bool,
     frames: Vec<Frame>,
     values: Vec<Edge>,
     edges: Vec<Edge>,
@@ -179,9 +171,12 @@ impl Schedule {
     /// tables stay lazy: units without labels do not need those rows.
     /// Cost: Reserves O(N) slots in each of three scheduling spines for N imported
     /// occurrences; initializes only their headers, with allocator-dependent capacity
-    /// provision and no source walk.
-    pub(super) fn with_source_capacity(nodes: usize) -> Self {
-        Self { frames: Vec::with_capacity(nodes), values: Vec::with_capacity(nodes),
+    /// provision and no source walk. Nothing for a unit without labels.
+    pub(super) fn for_unit(nodes: usize, on: bool) -> Self {
+        if !on {
+            return Self::default();
+        }
+        Self { on, frames: Vec::with_capacity(nodes), values: Vec::with_capacity(nodes),
             edges: Vec::with_capacity(nodes), ..Self::default() }
     }
 
@@ -462,22 +457,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             _ => false,
         };
         let class = class(cx.cont);
-        let asked = match self.labels.frames.last() {
-            Some(parent) if matches!(class, R | T) => match (parent.kind, parent.asked) {
-                // The body of a function.
-                (Kind::Fixed, _) => Asked::No,
-                (Kind::If | Kind::Short, Asked::No) => Asked::Value,
-                (
-                    Kind::If | Kind::Short | Kind::Switch | Kind::Catch | Kind::Try | Kind::Finally,
-                    Asked::Value,
-                ) => Asked::Assigned,
-                (_, asked) => asked,
-            },
-            _ => Asked::No,
-        };
         let kind = match self.source.view(node) {
             View::If { .. } => Kind::If,
-            View::Prim { .. } if asked == Asked::Assigned && matches!(self.short_in_return(node), Some((_, InReturn::Default))) => {
+            View::Prim { .. } if matches!(class, R | T) && cx.asked == Asked::Assigned && matches!(self.short_in_return(node), Some((_, InReturn::Default))) => {
                 Kind::Dropped
             }
             View::Prim { primitive, .. }
@@ -516,14 +498,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             class: class as u8,
             kind,
             marks,
-            asked,
         });
-    }
-    /// Whether the loops of the operand that the node just entered drops can
-    /// count: OCaml compiles that operand in a pass for an assignment
-    /// (compiler/core/lam_compile.ml:1257-1299), and in no other. O(1).
-    pub(super) fn drops_labels(&self) -> bool {
-        self.labels.frames.last().is_some_and(|frame| frame.kind == Kind::Dropped)
     }
     /// The loops from `first` on are not printed, so their labels need no
     /// number. One step per loop.
@@ -718,6 +693,61 @@ mod tests {
             );
         }
         root
+    }
+
+    /// Loops and conditionals without a jump record nothing for labels; one
+    /// jump anywhere in the unit, or inlining between modules, records them all.
+    #[test]
+    fn a_unit_without_jumps_records_no_labels() {
+        let build = |jump: bool| {
+            let mut a = LamArena::new();
+            let x = a.var(Ident::new("x", 3, IdentFlags::NONE));
+            let mut root = if jump { labelled(&mut a) } else { a.while_(x, x) };
+            for _ in 0..100 {
+                root = a.if_raw(x, root, x);
+            }
+            (a, root)
+        };
+        for (jump, inline) in [(false, false), (false, true), (true, false)] {
+            let (a, root) = build(jump);
+            let mut input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            assert_eq!(input.loop_jumps, jump);
+            input.loop_jumps |= inline;
+            let node = input.root;
+            let mut state = State::new(input);
+            let output = state.probe(Cx::effect(), node).unwrap();
+            assert_eq!(state.labels.visits != 0, jump || inline);
+            assert_eq!(state.loops[0].label.is_some(), jump);
+            if !jump && !inline {
+                assert_eq!(state.labels.capacities(), [0, 0, 0, 0, 0, 1, 0].map(|n| n * state.labels.numbers.capacity()));
+            }
+            let lowered = state.complete(Cx::effect(), output);
+            lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
+            super::super::oracle_tests::compare(a, root);
+        }
+    }
+
+    /// Where OCaml compiles a dropped operand it is entered also in a unit
+    /// without labels: it can ask for a module.
+    #[test]
+    fn a_dropped_operand_is_entered_without_labels() {
+        for (conditionals, entered) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            let mut a = LamArena::new();
+            let x = a.var(Ident::new("x", 3, IdentFlags::NONE));
+            let no = a.const_(Constant::JsFalse);
+            let loop_ = a.while_(x, x);
+            let and = crate::lambda::lam_primitive::Primitive::Psequand;
+            let mut root = a.prim_raw(and, &[no, loop_], crate::lambda::LamLoc::NONE);
+            for _ in 0..conditionals {
+                root = a.if_raw(x, root, x);
+            }
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            let output = state.probe(Cx::returning(), node).unwrap();
+            assert_eq!((state.loops.len(), state.labels.visits), (entered, 0), "{conditionals}");
+            state.complete(Cx::returning(), output);
+        }
     }
 
     /// `if condition { inner } else { 0 }` in a return, `inner` being

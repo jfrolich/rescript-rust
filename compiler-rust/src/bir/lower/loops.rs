@@ -104,6 +104,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let index = cx.loops.0 as usize - 1;
         let label = if cx.switch_depth == 0 { None } else {
             assert!(self.loops[index].needs_label, "missing construction-time loop label fact");
+            assert!(self.labels.on, "a jump in a unit without labels");
             if self.loops[index].label.is_none() {
                 let label = self.symbolic_label();
                 self.loops[index].label = Some(label);
