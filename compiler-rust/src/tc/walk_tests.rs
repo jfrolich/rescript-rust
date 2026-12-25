@@ -299,16 +299,12 @@ fn a_value_of_an_unbuilt_type_declines() {
         ),
     ]);
     let mut side = library.worker();
-    for (text, reason) in [
-        ("let a = Row.o", Declined::ObjectType),
-        ("let a = Row.v", Declined::PolyVariantType),
-        ("let a = Mod.A.x", Declined::AbstractModule),
-    ] {
-        let answer = new_values(&mut side, text, Ways::default());
-        assert_eq!(answer, Verdict::Declined(reason), "{text}");
+    let answer = new_values(&mut side, "let a = Mod.A.x", Ways::default());
+    assert_eq!(answer, Verdict::Declined(Declined::AbstractModule));
+    for text in ["let a = Row.fine", "let a = Row.o", "let a = Row.v"] {
+        let fine = new_values(&mut side, text, Ways::default());
+        assert!(matches!(fine, Verdict::Accepted(_)), "{text}");
     }
-    let fine = new_values(&mut side, "let a = Row.fine", Ways::default());
-    assert!(matches!(fine, Verdict::Accepted(_)));
 }
 
 /// A generic type of another unit that holds a type its unit shares, one of two:
@@ -1309,9 +1305,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => while c { 1 }", Declined::Loop),
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
-        ("let a = #a", Declined::VariantExpression),
-        ("let a = {\"a\": 1}", Declined::ObjectExpression),
-        ("let a = x => (x :> int)", Declined::Coercion),
+        ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {open M; x}", Declined::Open),
         ("let a = x => {module N = M; x}", Declined::Module),
@@ -1322,14 +1316,8 @@ fn a_construct_that_is_not_built_declines() {
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
         ("let a: type t. t => t = x => x", Declined::Newtype),
-        ("let a: {\"x\": int} = 1", Declined::ObjectType),
-        ("let a = (x: [#a]) => x", Declined::PolyVariantType),
         ("let a = x => {x; x}", Declined::Expression),
-        (
-            "let a = x => if x { #a } else { 2 }",
-            Declined::VariantExpression,
-        ),
-        ("let a = {let f = (~x=#a) => x; f}", Declined::VariantExpression),
+        ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
     }
@@ -1346,7 +1334,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     for (stop, kind) in [
         ("missing", Some(ErrorKind::UnboundValue)),
         ("1(2)", Some(ErrorKind::ApplyNonFunction)),
-        ("#a", None),
+        ("dict{\"a\": 1}", None),
         ("M.x", Some(ErrorKind::UnboundModule)),
         ("{(1: missing)}", Some(ErrorKind::UnboundType)),
     ] {
@@ -1375,7 +1363,7 @@ fn a_unit_that_stopped_leaves_nothing() {
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            let declined = Verdict::Declined(Declined::VariantExpression);
+            let declined = Verdict::Declined(Declined::Dict);
             let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
             assert_eq!(answer, expected_answer, "{text}");
             assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");
@@ -1398,7 +1386,7 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
-fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
     let steps_at = |n: usize| {
         let text = make(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
