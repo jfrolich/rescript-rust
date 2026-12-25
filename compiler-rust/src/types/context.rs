@@ -2226,7 +2226,7 @@ impl TypeContext {
             // env.ml:865-882 `find_module ~alias:true` follows `Mty_alias`
             // only: a module declared with a module type name (`N: S`) is
             // not an alias of `S`.
-            components.lookup_module_alias_target(module_name, false, self)
+            components.lookup_module_alias_target(module_name, self)
         })
         .flatten()
     }

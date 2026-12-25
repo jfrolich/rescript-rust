@@ -1367,16 +1367,6 @@ fn modtypes_inner(
         env: &Env,
         path: &Path,
     ) -> IncludeModResult<Path> {
-        // OCaml compiler/ml/env.ml:903-914 follows only Mty_alias while
-        // normalizing a module path. A selected module whose declaration is
-        // Mty_ident names a module type; it exists at the selected path and is
-        // not an alias to that module-type path.
-        if env
-            .lookup_module(path)
-            .is_ok_and(|md| matches!(md.md_type, ModuleType::MtyIdent(_)))
-        {
-            return Ok(*path);
-        }
         ctype::normalize_path_full_strict(type_ctx, env, path)
             .map_err(|path| IncludeModError::UnboundModulePath { path })
     }

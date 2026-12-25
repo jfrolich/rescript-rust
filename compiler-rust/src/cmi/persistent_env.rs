@@ -7973,13 +7973,7 @@ fn collect_alias_rewrites<S: AliasRewriteSink>(
 ) {
     for item in sig_items {
         if let SignatureItem::SigModule(id, md, _) = item {
-            if let ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) = &md.md_type {
-                let alias_path = md.md_type.ident_or_alias_path().unwrap();
-                // OCaml compiler/ml/env.ml:1517 scrapes aliases before
-                // env.ml:1530-1538 prefixes component identifiers. Rust can store
-                // that alias-shaped module as either MtyAlias or MtyIdent after CMI
-                // loading, so record both forms for flattened namespace units such
-                // as `Webapi__Fetch`.
+            if let ModuleType::MtyAlias(_, alias_path) = &md.md_type {
                 // Only the first mapping for a name is kept; skip building
                 // the key and path for names already mapped.
                 if let PathView::Pident(alias_id) = alias_path.view()
