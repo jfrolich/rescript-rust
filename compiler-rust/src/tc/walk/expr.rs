@@ -8,7 +8,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::literal;
-use super::super::scope::{Key, Namespace, RECURSIVE, ResolvedKind, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, RECURSIVE, ResolvedKind, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
@@ -77,7 +77,12 @@ impl<'a> Walker<'a> {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
-                self.annot.scopes.binders.payload[binder.0 as usize]
+                let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
+                if self.w.speculations.len() > 1 {
+                    let ty = self.w.schemes[scheme as usize].ty;
+                    self.used_in_first_attempt(binder, ty);
+                }
+                scheme
             }
             ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
@@ -203,8 +208,9 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331), and
-    /// the `switch` whose two cases are `true` and `false`, which is one.
+    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331),
+    /// and a `switch` of the cases `true` and `false`, which the front end rewrites
+    /// to one (`boolean_match_arms`; compiler/frontend/bs_builtin_ppx.ml:210-243).
     ///
     /// State 0 is the condition, 1 the first branch, 2 the second. Slots, from
     /// state 2 on: the type and the flags of the first branch.
@@ -233,9 +239,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_ifthenelse(parts) => (parts.1, parts.2),
             ExpressionDesc::Pexp_ternary(parts) => (parts.1, Some(parts.2)),
             ExpressionDesc::Pexp_match((_, cases)) => {
-                let arms = boolean_match_arms(self.annot.arena, *cases);
-                let (first, second) = arms.expect("a switch that is an if");
-                (first, Some(second))
+                let (yes, no) =
+                    boolean_match_arms(self.annot.arena, *cases).expect("entered as an if");
+                (yes, Some(no))
             }
             _ => unreachable!("the frame of an if"),
         };
@@ -302,6 +308,10 @@ impl<'a> Walker<'a> {
     /// The level of an annotation is left and its structure generalized
     /// (3549-3550, 1867-1868). 1 step a node.
     pub fn leave_annotation(&mut self, ty: Ty) -> Ty {
+        if self.w.speculations.len() > 1 {
+            // Its type variables are those of the whole item.
+            self.used_in_first_attempt(Binder(0), ty);
+        }
         let c = &mut *self.annot.c;
         c.g.end_def();
         c.generalize_structure(ty, c.g.level);
