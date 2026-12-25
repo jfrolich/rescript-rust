@@ -16,7 +16,7 @@ use super::pattern::{
     FROM_SPREAD, Pat, PatFlow, PatKind, TAGGED, TYPE_SPREAD, constructor, is_var,
 };
 use super::rows::{
-    FieldRef, FieldRepr, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
+    FieldRef, FieldRepr, Opened, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
 };
 use super::scope::{WarningKind, PATTERN};
 use super::segment::{
@@ -31,20 +31,17 @@ use crate::parser::ast::{Label, Loc, PatternDesc};
 use crate::types::typecore::{int32_literal_fits_ocaml, is_valid_hash_number};
 use std::ops::Range;
 
-/// A tag of a pattern, a row of `Pats::tags`: 24 bytes.
+/// A tag of a pattern, a row of `Pats::tags`: 16 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct TagPattern {
     name: u32,
     /// The list slot of its reference.
     slot: u32,
-    /// The type of its argument, or `Ty(NONE)`.
-    payload: Ty,
     /// The type of the pattern, a variant.
     ty: Ty,
-    /// Where the pattern is, and where its argument.
+    /// Where the pattern is.
     loc: u32,
-    payload_loc: u32,
 }
 
 /// A match, or a parameter, whose patterns name tags: 16 bytes.
@@ -286,7 +283,7 @@ impl Checker {
         }
         self.extras.row_scratch.truncate(from);
         let home = match last.0 {
-            NONE => node,
+            NONE => *node,
             last => self.g.nodes[last as usize],
         };
         let (mut row, ..) = self.end_of_row(home);
@@ -314,7 +311,7 @@ impl Checker {
         let (last, _) = self.flatten_row(node);
         let fields = from..self.extras.row_scratch.len();
         let home = match last.0 {
-            NONE => node,
+            NONE => *node,
             last => self.g.nodes[last as usize],
         };
         let (row, ..) = self.end_of_row(home);
@@ -396,7 +393,7 @@ impl Checker {
         &mut self,
         indexes: &mut RowIndexes,
         (name, slot, payload): (u32, u32, Ty),
-        home: Node,
+        home: Opened,
         expected: Ty,
     ) -> Option<Result<(), Clash>> {
         // An index is not told what a speculation takes back.
@@ -855,13 +852,8 @@ impl<'a> Walker<'a> {
         self.w.pats.tags.push(TagPattern {
             name,
             slot,
-            payload,
             ty: expected,
             loc,
-            payload_loc: match parts {
-                [one] => self.annot.arena.get_pat(*one).ppat_loc.0,
-                _ => arguments.loc.0,
-            },
         });
         match parts {
             [] => self.w.values.extend_from_slice(&[entry, NONE]),
@@ -1126,7 +1118,7 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         close_variants(self, cases)?;
-        let mut marks = self.annot.c.row_marks();
+        let marks = self.annot.c.row_marks();
         for at in tags {
             #[cfg(test)]
             super::steps::tick();
@@ -1137,15 +1129,12 @@ impl<'a> Walker<'a> {
                 continue;
             };
             let row = c.row_state(tag.ty, &marks);
-            if !row.closed && constant && field.types == 0 {
-                let holders = c.resolve(field.end, RES_PRESENT, Ty(NONE));
+            if !row.closed && constant == (field.types == 0) {
+                // 517-521. OCaml unifies the argument with every type of the tag:
+                // they are one, since a tag of a pattern is matched, and a matched
+                // tag has one type (compiler/ml/ctype.ml:2655-2660).
+                let holders = c.resolve(field.end, RES_PRESENT, field.first);
                 c.settle(holders, RES_PRESENT);
-            } else if !row.closed && !constant && field.types != 0 {
-                self.make_present(tag, field)?;
-                // The types unified can have changed other rows.
-                if field.types > 1 {
-                    marks = self.annot.c.row_marks();
-                }
             } else if matched && !row.fixed {
                 let level = c.g.nodes[field.end.0 as usize].level;
                 let next = c.g.push(ref_node(level, NONE));
@@ -1157,30 +1146,6 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// 517-521: the tag is there with the first of its types, and its argument
-    /// has every one of them. A unification a type.
-    fn make_present(&mut self, tag: TagPattern, field: FieldRepr) -> Result<(), Stop> {
-        let c = &mut *self.annot.c;
-        let from = c.extras.row_scratch.len();
-        c.read_types(tag.slot, one_reference());
-        let holders = c.resolve(field.end, RES_PRESENT, field.first);
-        c.settle(holders, RES_PRESENT);
-        let mut clash = false;
-        for at in from..from + field.types as usize {
-            #[cfg(test)]
-            super::steps::tick();
-            let ty = c.extras.row_scratch[at].ty;
-            if c.unify(tag.payload, ty).is_err() {
-                clash = true;
-                break;
-            }
-        }
-        c.extras.row_scratch.truncate(from);
-        match clash {
-            true => Err(self.pattern_clash(tag.payload_loc)),
-            false => Ok(()),
-        }
-    }
 
     /// The patterns of a match, whose first is `pat`, have the tags from `first`
     /// on: kept for its checks, with the copy of the type matched. O(1).

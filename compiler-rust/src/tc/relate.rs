@@ -1298,7 +1298,7 @@ impl Checker {
             self.extras.row_scratch.truncate(base);
             return Ok(());
         }
-        let (row1, row2) = (self.last_row(last1, left), self.last_row(last2, right));
+        let (row1, row2) = (self.last_row(last1, *left), self.last_row(last2, *right));
         let (more1, more2) = (self.g.nodes[rm1.0 as usize], self.g.nodes[rm2.0 as usize]);
         let may_inst = (more1.tag() == VAR && may_instantiate(inst_nongen, more1.level)) || self.is_nil(more1);
         let pairs = self.merge_rows(base, n1);
@@ -1584,7 +1584,7 @@ impl Checker {
         let (last1, rm1) = self.flatten_row(left);
         let n1 = self.extras.row_scratch.len() - base - n2;
         self.extras.row_scratch[base..].rotate_left(n2);
-        let (row1, row2) = (self.last_row(last1, left), self.last_row(last2, right));
+        let (row1, row2) = (self.last_row(last1, *left), self.last_row(last2, *right));
         let pairs = self.merge_rows(base, n1);
         let (r1, r2) = (base..base + n1 - pairs, base + n1 - pairs..base + n1 + n2 - 2 * pairs);
         let paired = r2.end..r2.end + 2 * pairs;
@@ -2538,7 +2538,7 @@ impl Checker {
         let left = self.extras.row_scratch.len() - first;
         let d2 = self.open_row(t2);
         let (last2, more2) = self.flatten_row(d2);
-        let (closed1, closed2) = (self.last_row(last1, d1).closed, self.last_row(last2, d2).closed);
+        let (closed1, closed2) = (self.last_row(last1, *d1).closed, self.last_row(last2, *d2).closed);
         let pairs = self.merge_rows(first, left);
         let merged = self.extras.row_scratch.len();
         let r1 = left - pairs;
@@ -3132,7 +3132,7 @@ impl Checker {
                 let (last, _) = self.flatten_row(opened);
                 let end = self.extras.row_scratch.len();
                 // `static_row row` (btype.ml:162-170).
-                let mut fixed = self.last_row(last, opened).closed;
+                let mut fixed = self.last_row(last, *opened).closed;
                 for at in first..end {
                     #[cfg(test)]
                     super::steps::tick();
@@ -3385,8 +3385,8 @@ impl Checker {
         let opened = self.open_row(frame.ty);
         let (last, _) = self.flatten_row(opened);
         let end = self.extras.row_scratch.len();
-        let home = if last.0 == NONE { opened } else { self.g.nodes[last.0 as usize] };
-        let row = self.last_row(last, opened);
+        let home = if last.0 == NONE { *opened } else { self.g.nodes[last.0 as usize] };
+        let row = self.last_row(last, *opened);
         let (mut typed, mut kept) = (0, 0);
         for at in first..end {
             #[cfg(test)]

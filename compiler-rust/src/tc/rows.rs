@@ -670,6 +670,20 @@ pub enum RowSlot {
     Argument,
 }
 
+/// The descriptor of a node that [`Checker::open_row`] has opened, or that has
+/// nothing to open: the slot `link` of each `Either` tag of its row holds a
+/// reference. In a node that is not opened that slot lies past its list, so that
+/// what reads one asks for this.
+#[derive(Clone, Copy)]
+pub struct Opened(Node);
+
+impl std::ops::Deref for Opened {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.0
+    }
+}
+
 /// `row_field_repr` (compiler/ml/btype.ml:112-121) of `field`, a field of
 /// the variant node whose slots start at list index `b` and whose arity
 /// is `arity`. The field's own kind and type when the kind is not
@@ -1612,15 +1626,36 @@ impl Checker {
     /// changes no type (`field_repr` reads the same field before and
     /// after); it is done before the node is unified, copied with its row
     /// variable shared, or listed as a rest. (R3f)
-    pub fn open_row(&mut self, ty: Ty) -> Node {
+    pub fn open_row(&mut self, ty: Ty) -> Opened {
         let node = self.g.nodes[ty.0 as usize];
-        match self.opened_row(node) {
+        Opened(match self.opened_row(node) {
             Some(opened) => {
                 self.g.write(ty, opened);
                 opened
             }
             None => node,
-        }
+        })
+    }
+
+    /// The descriptor a node had when [`Checker::open_row`] opened it, for a node
+    /// that is a link by now. O(1); a debug build checks it.
+    pub fn as_opened(&self, node: Node) -> Opened {
+        debug_assert!(self.slots_of_references(node).is_none_or(|slots| slots.end <= node.arity()));
+        Opened(node)
+    }
+
+    /// The slots of the references of variant `node`, whether it is opened or not;
+    /// `None` when no tag of it has one.
+    fn slots_of_references(&self, node: Node) -> Option<std::ops::Range<u32>> {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            return None;
+        };
+        let fields = self.extras.variants[row as usize].fields;
+        let fields = fields.start as usize..(fields.start + fields.len) as usize;
+        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
+        let fields = &self.extras.row_fields[fields];
+        let first = fields.iter().find(either)?.link;
+        Some(first..fields.iter().rev().find(either)?.link + 1)
     }
 
     /// [`Checker::open_row`] for a node the caller made since the last
@@ -1629,15 +1664,15 @@ impl Checker {
     /// [`Checker::duplicate`], whose restore must put back the levels of
     /// the source and nothing of the copy (`Checker::match_unmatched`).
     /// The cost of `open_row` without the trail entry.
-    fn open_fresh(&mut self, ty: Ty) -> Node {
+    fn open_fresh(&mut self, ty: Ty) -> Opened {
         let node = self.g.nodes[ty.0 as usize];
-        match self.opened_row(node) {
+        Opened(match self.opened_row(node) {
             Some(opened) => {
                 self.g.nodes[ty.0 as usize] = opened;
                 opened
             }
             None => node,
-        }
+        })
     }
 
     /// The node [`Checker::open_row`] writes for descriptor `node`, with
@@ -1662,6 +1697,7 @@ impl Checker {
         if published < node.arity() {
             return None;
         }
+        debug_assert_ne!(published, NONE, "a row of a segment has its slots when it enters");
         let arity = row_fields.iter().rev().find(either).map_or(published, |field| field.link + 1);
         // The new list: the published slots, then one slot per reference.
         let b = self.g.lists.len() as u32;
@@ -1713,13 +1749,13 @@ impl Checker {
     /// variant node its `more` leads to (`row.row_more`'s representative is
     /// a variant: `f :: ll`, outermost first), with `name` the tag, `at`
     /// the row-field index and `ty` the list index of the home's slot 0.
-    /// Each chain node is opened first ([`Checker::open_row`]; `top` is
-    /// opened by the caller). Returns the last variant node met (whose
+    /// Each chain node is opened first ([`Checker::open_row`]), so that whoever
+    /// reads a [`FieldRef`] finds a reference in the slot `link` names. Returns the last variant node met (whose
     /// flags and name are the row's, btype.ml:134) as its handle, or
     /// `NONE` when that is `top` itself, and the representative of its
     /// `more`. O(fields + chain), one step a field, no allocation once the
     /// scratch has the capacity. (R3f)
-    pub fn flatten_row(&mut self, top: Node) -> (Ty, Ty) {
+    pub fn flatten_row(&mut self, top: Opened) -> (Ty, Ty) {
         let (mut last, mut node) = (Ty(NONE), top);
         loop {
             let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
@@ -2028,7 +2064,7 @@ impl Checker {
     /// call has loaded: no read. A row with a name that has arguments
     /// pays one node load more (its home's head) and, when the home is
     /// not a link, one list of the home's slots. (R3f)
-    pub fn unify_row(&mut self, [t1x, t2x]: [Ty; 2], left: Node, right: Node) -> Result<(), Clash> {
+    pub fn unify_row(&mut self, [t1x, t2x]: [Ty; 2], left: Opened, right: Opened) -> Result<(), Clash> {
         // 1. `row_repr` of both.
         let base = self.extras.row_scratch.len();
         let (last1, rm1) = self.flatten_row(left);
@@ -2047,8 +2083,8 @@ impl Checker {
             };
             (c.extras.variants[row as usize], node.b)
         };
-        let (row1, home1) = home(self, last1, left);
-        let (row2, home2) = home(self, last2, right);
+        let (row1, home1) = home(self, last1, *left);
+        let (row2, home2) = home(self, last2, *right);
         // 3. `merge_row_fields`: `r1`, `r2`, then the pairs.
         let pairs = self.merge_rows(base, n1);
         let r1 = base..base + n1 - pairs;
@@ -2121,9 +2157,9 @@ impl Checker {
                 self.frames.push(Frame { left: rm1, right: rm2, kind: FrameKind::Fields, extra });
             }
             // 8. `set_more row2 r1; set_more row1 r2`.
-            self.set_more(row2, right, rm2, fixed2, r1, more, closed, name, false)
+            self.set_more(row2, *right, rm2, fixed2, r1, more, closed, name, false)
                 .and_then(|pair2| {
-                    let pair1 = self.set_more(row1, left, rm1, fixed1, r2, more, closed, name, true)?;
+                    let pair1 = self.set_more(row1, *left, rm1, fixed1, r2, more, closed, name, true)?;
                     Ok(pair2.or(pair1))
                 })
         };
@@ -5232,8 +5268,8 @@ impl Checker {
         let top2 = self.open_row(right);
         let (last2, _) = self.flatten_row(top2);
         let n2 = self.extras.row_scratch.len() - base - n1;
-        let closed = |c: &Checker, last: Ty, top: Node| {
-            let node = if last.0 == NONE { top } else { c.g.nodes[last.0 as usize] };
+        let closed = |c: &Checker, last: Ty, top: Opened| {
+            let node = if last.0 == NONE { *top } else { c.g.nodes[last.0 as usize] };
             let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
                 unreachable!("a variant node");
             };

@@ -23,9 +23,9 @@ use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
-use crate::parse_arena::{CoreTypeIdx, ExprIdx, ParseArena};
+use crate::parse_arena::{ExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
     PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
     StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
     ValueDescription,

@@ -14,7 +14,7 @@ use super::r6b_oracle::generate;
 use super::scope::WarningKind;
 use super::steps;
 use super::walk::ErrorKind;
-use super::walk_oracle::{WAYS, Ways, new_values, old_values};
+use super::walk_oracle::{WAYS, Ways, new_values, old_values, old_values_in};
 use super::walk_tests::linear as walk_linear;
 
 /// Whether OCaml accepts each.
@@ -837,6 +837,90 @@ fn each_case_has_an_instance_of_its_own() {
     as_ocaml(INSTANCES);
 }
 
+/// Rows of another unit whose tags may be absent: a published row says nothing of
+/// the slot of a tag's reference, which `ForeignTypes::variant` gives when the row
+/// enters. Matched, coerced, spread, opened, closed and copied, each pair of uses in
+/// both orders: today's verdict and types.
+#[test]
+fn rows_of_other_units_have_todays_types() {
+    let library = Library::new(&[(
+        "Far",
+        "type c = [#a(int) | #b(string) | #k]\ntype p<'a> = [#a('a) | #b('a, int) | #k]\ntype r<'a> = {s: 'a}\n\
+         let closed = x => switch x { | #a(1) => 1 | #a(_) => 2 | #b(_) => 3 | #k => 4 }\n\
+         let opened = x => switch x { | #a(_) => 1 | #b(1) => 2 | _ => 3 }\n\
+         let same = (x: [< #a(int) | #b(string) | #k]) => x\n\
+         let bound = (x: [< #a(int) | #b(string) | #k > #a]) => x\n\
+         let two = (x: [< #a(int) | #a(string) | #k]) => x\n\
+         let more = (x: [> #a(int) | #b(string)]) => x\n\
+         let kept = (x: [< #a('a) | #b('b) | #k]) => (x, x)\n\
+         let held = {s: closed}\nlet v = #a(1)\nlet w: c = #b(\"\")\nlet pair = (closed, opened)",
+    )]);
+    let mut side = library.worker();
+    // Each is an expression of `x`, or without.
+    let uses = [
+        "Far.closed(x)",
+        "Far.opened(x)",
+        "Far.closed(Far.same(x))",
+        "Far.opened(Far.more(x))",
+        "Far.closed(Far.bound(x))",
+        "Far.held.s(x)",
+        "switch Far.same(x) { | #a(n) => n | #b(_) => 2 | #k => 3 }",
+        "switch Far.same(x) { | #a(n) => n | _ => 2 }",
+        "switch Far.bound(x) { | #a(n) => n | #b(_) => 2 }",
+        "switch Far.more(x) { | #a(n) => n | #b(_) => 2 | #z => 3 | _ => 4 }",
+        "switch Far.two(x) { | #a(_) => 1 | #k => 3 }",
+        "switch Far.two(x) { | #k => 3 }",
+        "switch Far.kept(x) { | (#a(1), #b(_)) => 1 | (#b(\"\"), _) => 2 | _ => 3 }",
+        "switch x { | #...Far.c => 1 }",
+        "switch x { | #...Far.c as y => Far.closed(y) | _ => 2 }",
+        "switch x { | #...Far.p => 1 | #z(_) => 2 }",
+        "Far.closed((x :> Far.c))",
+        "Far.opened((x :> [Far.c | #q]))",
+        "Far.closed((Far.w :> [#a(int) | #b(string) | #k]))",
+        "Far.opened((Far.w :> [> Far.c]))",
+        "{let y = Far.same(#a(1)); Far.closed(y)}",
+        "{let y = Far.same(x); let z = [y, #k]; Far.closed(z[0])}",
+        "{let g = Far.closed; g(#a(1)) == g(x)}",
+        "{let (g, h) = Far.pair; (g(x), h(x))}",
+        "Far.two(#a(1))",
+        "Far.closed(#b(1, 2))",
+        "Far.closed(#z)",
+        "Far.opened(#b(\"\"))",
+        "{let g = b => b ? Far.same : Far.bound; g(true)(x)}",
+        "{let g = b => b ? Far.two : (y => y); g(true)(x)}",
+        "(Far.same :> [#a(int)] => [#a(int) | #b(string) | #k])",
+    ];
+    let declarations = [
+        "type t = [Far.c | #q]\nlet f = (x: t) => switch x { | #...Far.c as y => (y: Far.c) | #q => #k }",
+        "type t<'a> = [Far.p<'a> | #q('a)]\nlet f = (x: t<int>) => switch x { | #a(n) => n | #b(n, _) => n | #q(n) => n | #k => 1 }",
+        "let f = (x: Far.p<'a>, y: Far.p<int>) => (x === y, switch x { | #a(n) => n | _ => 1 })",
+        "let f = (x: Far.r<[< #a(int) | #k]>) => Far.closed(x.s)",
+        "let rec f = x => switch Far.same(x) { | #a(_) => f(#k) | #b(_) => f(x) | #k => 1 }",
+    ];
+    let mut agree = |text: String| {
+        let today = old_values_in(&library.registry, &[], &text);
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert!(!matches!(new, Verdict::Declined(_)), "{text}: {new:?}");
+            assert_eq!(new, today, "{text}");
+        }
+        matches!(today, Verdict::Accepted(_))
+    };
+    let mut accepted = 0;
+    for first in uses {
+        accepted += u32::from(agree(format!("let f = x => {first}")));
+        for second in uses {
+            accepted += u32::from(agree(format!("let f = x => {{let a = {first}; let b = {second}; (a, b)}}")));
+        }
+    }
+    println!("{accepted} accepted of {}", uses.len() * (uses.len() + 1));
+    // Two uses are often a clash; every use has a partner it goes with.
+    assert!(accepted as usize > 4 * uses.len(), "{accepted}");
+    for text in declarations {
+        assert!(agree(text.to_string()), "{text}");
+    }
+}
+
 #[test]
 fn patterns_have_ocamls_verdict_and_todays_types() {
     as_ocaml(PATTERNS);
@@ -1163,16 +1247,17 @@ fn coercions_are_linear() {
 /// linear in the tags, as those on constructors (`Checker::tag_of_use`). A row
 /// that is generic and has no name is copied a case, and a type with a constraint
 /// expanded to unify two cases, so those are quadratic. Wrong
-/// body: `tag_of_use` always `None`; without `Checker::expand_wanted` only the
-/// types an annotation expanded are quadratic.
+/// body: `tag_of_use` always `None`; without `Checker::expand_wanted` a
+/// type that was expanded before the match is.
 #[test]
 fn matches_on_tags_with_arguments_are_linear() {
     /// What the match is on: a name, the types and values before it with `TAGS`,
     /// the match with `CASES`, the argument of a tag and its pattern.
-    const SHAPES: [[&str; 5]; 10] = [
+    const SHAPES: [[&str; 5]; 11] = [
         ["inferred", "", "let f = x => switch x { CASES }", "", "_"],
         ["no parameter", "type t = [TAGS]", "let f = (x: t) => switch x { CASES }", "int", "_"],
         ["a parameter", "type t<'a> = [TAGS]", "let f = (x: t<'b>) => switch x { CASES }", "'a", "_"],
+        ["expanded before", "type t<'a> = [TAGS]", "let f = (c, x: t<'b>, y: t<'b>) => switch c ? x : y { CASES }", "'a", "_"],
         ["a field", "type t<'a> = [TAGS]\ntype r<'a> = {s: t<'a>}", "let f = r => switch r.s { CASES }", "'a", "_"],
         ["a field, 1", "type t<'a> = [TAGS]\ntype r<'a> = {s: t<'a>}", "let f = r => switch r.s { CASES }", "'a", "1"],
         ["generic", "type t<'a> = [TAGS]\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "_"],
