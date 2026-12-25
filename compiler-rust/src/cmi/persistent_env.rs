@@ -337,6 +337,17 @@ impl<V> SharedRegistryMap<V> {
     }
 }
 
+/// Whose the stamps of the published range in a unit's signature are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitStamps {
+    /// The unit's own: it was read from its published form or its `.cmi`.
+    Published,
+    /// Another unit's, which this one copied: it was typed from its source in
+    /// this compilation, and its own are above
+    /// [`UNIT_STAMP_OFFSET`](crate::ident::UNIT_STAMP_OFFSET).
+    Compiled,
+}
+
 /// A cached persistent module structure.
 #[derive(Debug, Clone)]
 pub struct PersStruct {
@@ -344,6 +355,8 @@ pub struct PersStruct {
     pub ps_name: String,
     /// Loaded signature
     pub ps_sig: Arc<Signature>,
+    /// What freezing the signature does to its stamps.
+    pub ps_stamps: UnitStamps,
     /// Source filename
     pub ps_filename: String,
     /// The `Deprecated` persistence flag (`cmi_flags`, env.ml:663-668),
@@ -2247,6 +2260,7 @@ impl PersistentEnv {
         &mut self,
         name: &str,
         mut signature: Signature,
+        ps_stamps: UnitStamps,
         ps_filename: String,
         ps_deprecated: Option<String>,
         ps_crcs: Vec<(String, Option<[u8; 16]>)>,
@@ -2279,6 +2293,7 @@ impl PersistentEnv {
         PersStruct {
             ps_name: name.to_string(),
             ps_sig: signature,
+            ps_stamps,
             ps_filename,
             ps_deprecated,
             ps_crcs,
@@ -2786,6 +2801,7 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
+            UnitStamps::Compiled,
             preferred_path.to_string_lossy().into_owned(),
             deprecated,
             crcs,
@@ -2853,6 +2869,7 @@ impl PersistentEnv {
             return Some(self.finalize_loaded_signature(
                 name,
                 signature,
+                UnitStamps::Published,
                 display_path,
                 deprecated,
                 crcs,
@@ -2905,6 +2922,7 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
+            UnitStamps::Compiled,
             source_path.to_string_lossy().into_owned(),
             deprecated,
             crcs,
@@ -3177,6 +3195,7 @@ impl PersistentEnv {
         let ps = self.finalize_loaded_signature(
             name,
             signature,
+            UnitStamps::Compiled,
             source_filename.to_string(),
             deprecated,
             crcs,
@@ -3254,6 +3273,7 @@ impl PersistentEnv {
         let ps = PersStruct {
             ps_name: namespace_name.to_string(),
             ps_sig: Arc::new(sig_items),
+            ps_stamps: UnitStamps::Published,
             ps_filename: format!("{}.mlmap", namespace_name),
             ps_deprecated: None,
             ps_crcs: Vec::new(),
@@ -8826,6 +8846,7 @@ mod resolution_view_tests {
                 alias_module("Again", "Unit_A"),
                 inner,
             ]),
+            ps_stamps: UnitStamps::Published,
             ps_filename: format!("{name}.res"),
             ps_deprecated: None,
             ps_crcs: Vec::new(),

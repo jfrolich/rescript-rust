@@ -139,3 +139,73 @@ pub(crate) fn units_read() -> usize {
             .map_or(0, |kept| kept.worker.scopes.units.len())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+    use crate::context::IdGenerator;
+    use crate::driver::{CompilerOptions, compile_source_in_process};
+    use crate::ident::UNIT_STAMP_OFFSET;
+
+    /// A unit typed from its source is no published one: an item it copied from
+    /// another unit and one of its own come out with two stamps, by both roads
+    /// that freeze a unit the environment loaded.
+    #[test]
+    fn a_unit_typed_from_its_source_gets_published_stamps() {
+        let options = CompilerOptions {
+            nopervasives: true,
+            ..Default::default()
+        };
+        let mut registry = ModuleRegistry::new();
+        let text = "module Sub = {type a = int\ntype b = int\ntype c = int\ntype d = int}";
+        let copied =
+            compile_source_in_process(text, "A.res", "A", &options, &registry, false, None)
+                .unwrap();
+        let info = InMemoryModuleInfo::new("A.res".into(), true, Default::default(), false);
+        registry.register_module_arc("A", copied.pers_struct.unwrap(), info);
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("P.res");
+        let own = "type p = int\ntype q = int\ntype r = int\ntype s = int\ntype t = int\n";
+        std::fs::write(&file, format!("open A\n{own}module type T = module type of Sub")).unwrap();
+        registry.insert_source_fallback_path("P".to_string(), file);
+
+        let start = UNIT_STAMP_OFFSET + 1000;
+        let make = || {
+            let ctx = TypeContext::new(Arc::new(IdGenerator::with_start_stamp(start)));
+            let mut env = PersistentEnv::from_registry(&registry);
+            env.set_nopervasives(true);
+            (ctx, env)
+        };
+        let mut loaded = AHashMap::default();
+        let bridge = EnvUnits {
+            make,
+            loaded: &mut loaded,
+            env: None,
+            failed: None,
+        }
+        .segment("P")
+        .expect("the unit is loaded and converted");
+
+        let (ctx, mut env) = make();
+        env.find_pers_struct("P", &ctx).expect("loaded");
+        let (mut cached, _) = env.extract_all_cached_modules(&ctx, None);
+        let cached = Arc::new(cached.remove("P").expect("the unit is in the cache"));
+        let cached = published_segment(&cached, &ctx).unwrap();
+
+        for segment in [bridge, cached] {
+            let mut binders: Vec<(i32, &str)> = (segment.signature.identifiers.iter())
+                .filter(|row| row.stamp > crate::types::predef::PREDEF_STAMP_BARRIER)
+                .map(|row| (row.stamp, segment.text(row.name)))
+                .collect();
+            binders.sort_unstable();
+            binders.dedup();
+            let names = ["a", "b", "c", "d", "p", "q", "r", "s", "t"];
+            let mut found: Vec<&str> = binders.iter().map(|binder| binder.1).collect();
+            found.sort_unstable();
+            assert!(names.iter().all(|name| found.contains(name)), "{binders:?}");
+            assert!(binders.iter().all(|binder| binder.0 < UNIT_STAMP_OFFSET), "{binders:?}");
+            assert!(binders.windows(2).all(|pair| pair[0].0 != pair[1].0), "{binders:?}");
+        }
+    }
+}
