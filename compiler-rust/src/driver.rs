@@ -596,7 +596,8 @@ where
                 let published = checked.publish(&checked_unit, deprecated).ok();
                 return Accepted { published, typed: None };
             }
-            if let Some(reader) = unit.whole_tree {
+            let written = matches!(unit.whole_tree, Some(TreeReader::Declarations));
+            if let Some(reader) = unit.whole_tree && !written {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
                 return Accepted { published: None, typed: None };
             }
@@ -613,7 +614,7 @@ where
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
                 let segment = checked.publish(&checked_unit, deprecated).expect("`rows::missing`");
-                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
+                let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone(), written);
                 (tctx, typed, env, segment)
             });
             Accepted { published: None, typed }
@@ -10452,7 +10453,7 @@ struct CheckUnit<'a> {
     /// Whether the implementation has an interface; `None` when only the disk
     /// can say. Read by the new checker alone.
     has_interface: Option<bool>,
-    /// Who reads, after the check, what only today's checker gives.
+    /// Who reads more of the typed tree, after the check, than the lowering does.
     whole_tree: Option<TreeReader>,
 }
 
@@ -10705,12 +10706,15 @@ where
     NewRoad::Compiled(Box::new(type_ctx), output)
 }
 
-/// Who reads every type of a typed tree, or how a type is written, which only today's
-/// checker gives. The name is the reason logged as `tc-kept`.
+/// Who reads every type of a typed tree, or how a type is written. Only today's checker
+/// gives that, but for [`TreeReader::Declarations`]; the name is the reason logged as `tc-kept`.
 #[derive(Clone, Copy, Debug)]
 enum TreeReader {
-    /// GenType, for a unit with an annotation or one that such a unit reaches.
+    /// GenType, for a unit with an annotation.
     GenType,
+    /// GenType, for a unit without one that such a unit reaches: how its type declarations
+    /// are written, which `bridge::rows::tree` gives (`main::register_type_declarations`).
+    Declarations,
     /// `-dtypedtree` and the captured intermediates.
     Dump,
     /// A reader of typed trees, and the callers that compile one file or a module.
@@ -10721,14 +10725,17 @@ enum TreeReader {
 ///
 /// GenType looks at no tree of a unit that the build's plan says nobody needs
 /// (`gentype::main`, `unneeded_artifact`): it removes a stale file, by its path.
-fn tree_reader(options: &CompilerOptions) -> Option<TreeReader> {
+fn tree_reader(options: &CompilerOptions, arena: &ParseArena) -> Option<TreeReader> {
     let dumped = |kind: &DumpKind| matches!(kind, DumpKind::TypedTree | DumpKind::TypedTreeLocs);
     if options.typed_trees.is_some() {
         Some(TreeReader::Tool)
     } else if options.capture_intermediates || options.dumps.iter().any(dumped) {
         Some(TreeReader::Dump)
     } else if options.gentype_config.is_some() && !options.check_only && options.gentype_declarations_needed {
-        Some(TreeReader::GenType)
+        match arena.has_gentype_annotations() {
+            true => Some(TreeReader::GenType),
+            false => Some(TreeReader::Declarations),
+        }
     } else {
         None
     }
@@ -11128,7 +11135,7 @@ fn compile_until_js(
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface),
-            whole_tree: tree_reader(options) },
+            whole_tree: tree_reader(options, arena) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -12224,7 +12231,7 @@ pub fn typecheck_preprocessed_signature_in_process(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
             mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false),
-            whole_tree: tree_reader(options) },
+            whole_tree: tree_reader(options, arena) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,
