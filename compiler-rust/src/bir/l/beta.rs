@@ -21,7 +21,6 @@ use super::flatten::{hit_with_work, pure, pure_with_work, refine};
 use crate::bir::bridge::Unsupported;
 use crate::bir::engine::{Engine, OpMask};
 use crate::bir::*;
-use crate::lambda::LamLoc;
 use crate::lambda::lam_compat::FieldDbgInfo;
 use crate::lambda::lam_primitive::Primitive;
 use smallvec::SmallVec;
@@ -1643,6 +1642,7 @@ mod tests {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    use crate::lambda::LamLoc;
     #[test]
     fn rejected_wide_simple_plans_and_motion_walks_reuse_storage() {
         assert_eq!(std::mem::size_of::<CopyWork>(), 12);

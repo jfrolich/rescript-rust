@@ -5,7 +5,6 @@ use ahash::AHashSet;
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
-use crate::lambda::LamLoc;
 use crate::lambda::arena::{Lam, LamArena, Node};
 use crate::lambda::lam_analysis::{delay_safe, no_side_effects};
 use crate::lambda::lam_closure::StatsMap;
@@ -681,6 +680,7 @@ pub(crate) fn max_ident_stamp_in_lambda(a: &LamArena, lam: Lam) -> i32 {
 mod regression_tests {
     use super::*;
     use crate::ident::IdentFlags;
+    use crate::lambda::LamLoc;
     fn ids(start: i32, count: usize) -> Vec<Ident> {
         (0..count)
             .map(|i| Ident::new(format!("p{i}"), start + i as i32, IdentFlags::NONE))
