@@ -1092,14 +1092,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         list.dedup_by(|import, first| {
             let same = is_same(*import, *first);
             if same {
-                // The source's entry is sorted first; a reference decides.
-                let two_kinds = modules[import.index()].kind != modules[first.index()].kind;
-                if two_kinds && is_referenced(*import) && !is_referenced(*first) {
-                    for printed in printed.iter_mut().filter(|printed| **printed == *first) {
-                        *printed = *import;
-                    }
-                    *first = *import;
-                } else if two_kinds && is_referenced(*import) {
+                // The source's entry is sorted first; when the program refers
+                // to the other, the first reference decides
+                // (`State::keep_first_named`).
+                if modules[import.index()].kind != modules[first.index()].kind && is_referenced(*import) {
                     shared.push([*first, *import]);
                 }
                 printed[import.index()] = *first;

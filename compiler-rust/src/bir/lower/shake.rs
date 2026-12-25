@@ -268,6 +268,12 @@ impl<B: JsStmt> Shake<B> {
         }
     }
 
+    /// Whether the tables say nothing of the last unit. One step per entry.
+    #[cfg(test)]
+    pub(crate) fn is_clear(&self) -> bool {
+        [&self.of_node, &self.of_scope, &self.of_var].iter().all(|table| table.passed.is_empty() && table.row.iter().all(|&row| row == 0))
+    }
+
     /// The other rows of the ring of `row` live. Cost: one step each until one
     /// that lives already.
     fn mark_same(&mut self, row: usize) {

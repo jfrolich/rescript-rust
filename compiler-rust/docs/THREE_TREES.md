@@ -7460,8 +7460,8 @@ reserved) and counts them in `statements` and `moves`: four units of
 
 **Decision 33: a switch enters the declarations of all its cases
 before the first** and they do not cover the discriminant, as
-`add_switch_declarations` of the legacy pass. `deep_constant` is a
-loop with its own small stack, not a recursion.
+`add_switch_declarations` of the legacy pass. (`deep_constant`, a loop
+here, is gone since: an alias of constants binds its elements.)
 
 **Decision 34: T6r-f is one commit of code, and it is over the size
 mark.** 1,035 changed lines (globals.rs 309 and 322, names.rs 269 and
@@ -7645,8 +7645,8 @@ decided or owed.
    owed to T6v.
 7. *`deep_constant`'s stack* is a local `SmallVec` of eight: an
    element nested deeper allocates on each call. `State:` accepted
-   (it runs for block declarations in a unit with an underscored
-   global only); the cost note says so from T6u's turn on.
+   then; the function is gone since an alias of constants binds its
+   elements.
 8. *Document.* A commit of the branch was named by a hash that does
    not exist; the prompt named `lower_with_resolver` where the seven
    lines are in `State::with`, and `open` for two functions; items 8
@@ -9170,8 +9170,10 @@ compiler from the source shown; `ext` and `later` are externals.
    twice and in the second still knows the block of the first
    (js_pass_flatten_and_mark_dead.ml:176): it writes
    `let f = () => p_a() + 1 | 0;` above `let p_a$1 = ..`, with `p_a` declared
-   nowhere. (Here its text does not parse either: 6.) The compiler in use and
-   the new side write `p.a()` in both.
+   nowhere. (Here its text does not parse either: 6.) Where that reference is
+   on a path that is not taken, OCaml's program runs, and does the same as ours;
+   the difference is accepted there too, since `p.a()` is right in both cases.
+   The compiler in use and the new side write `p.a()` in both copies.
    `tests/build_tests/copied_function_blocks` runs the program.
 
    ```rescript
@@ -15837,7 +15839,8 @@ What the slice is, so that you can check what you applied:
       self.steps += read as usize;
 
   `element_bindings`, `simple_element` and `deep_constant` read the
-  statement through `Js` and `JsStmt` only; `deep_constant` is a loop.
+  statement through `Js` and `JsStmt` only (`deep_constant` is gone
+  since).
   `shadowed`, `binding_scope`, the marks and the epoch are gone.
 - names.rs, `replay`: the scope's `globals` are taken out for the walk
   and put back. `want` is `HAS_GLOBAL` when the decision is active;

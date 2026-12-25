@@ -239,7 +239,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ///
     /// Cost: nothing in a unit without such a pair (`Storage::shared`); per
     /// pair, one step per node of the finished program up to the first
-    /// reference, and one per imported module when the entry changes.
+    /// reference, and one per entry of the list when the entry changes.
     pub(super) fn keep_first_named(&mut self, root: crate::bir::NodeId, modules: &mut [ImportId], printed: &mut crate::emit::Printed) {
         for at in 0..self.import_storage.shared.len() {
             let [kept, other] = self.import_storage.shared[at];
@@ -248,11 +248,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             *modules.iter_mut().find(|import| **import == kept).expect("the kept entry is in the list") = other;
             printed.modules[other.index()] = printed.modules[kept.index()];
-            for import in &mut self.arena.js_scope.as_mut().expect("lowering scope").printed_import {
-                if *import == kept {
-                    *import = other;
-                }
-            }
         }
         self.import_storage.shared.clear();
     }
@@ -268,7 +263,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut pending = std::mem::take(&mut self.import_storage.pending);
         pending.push(root);
         let found = loop {
-            let node = pending.pop().expect("both entries are referenced");
+            let node = pending.pop().expect("one of the entries is referenced");
             #[cfg(test)]
             {
                 self.import_storage.steps += 1;
