@@ -15,6 +15,7 @@ use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
 };
+use crate::js_ir::ModuleFormat;
 use std::collections::BTreeSet;
 
 /// What a build reads of a compiled unit.
@@ -87,13 +88,50 @@ fn compared(
     interface: bool,
     text: &str,
 ) -> bool {
-    let old = options(CheckerChoice::Old, opens, warnings);
-    let old = outcome(registry, &old, interface, text);
+    let options = options(CheckerChoice::Old, opens, warnings);
+    match both(registry, options, interface, text) {
+        Ok(taken) => taken,
+        Err(difference) => panic!("{difference}"),
+    }
+}
+
+/// The same, or what differs.
+fn both(
+    registry: &ModuleRegistry,
+    mut options: CompilerOptions,
+    interface: bool,
+    text: &str,
+) -> Result<bool, String> {
+    options.checker = CheckerChoice::Old;
+    let old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
-    let new = options(CheckerChoice::New, opens, warnings);
-    let new = outcome(registry, &new, interface, text);
-    assert_eq!(old, new, "{text}");
-    compiled()
+    options.checker = CheckerChoice::New;
+    let new = outcome(registry, &options, interface, text);
+    match old == new {
+        true => Ok(compiled()),
+        false => Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}")),
+    }
+}
+
+/// Every one of `texts` with values goes by the new road, in both kinds of module, and
+/// gives what today's gives. All that differ are told.
+fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
+    let mut wrong = Vec::new();
+    for text in texts {
+        for opens in opens {
+            for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+                let mut options = options(CheckerChoice::Old, opens, "-a");
+                options.output_module_format = Some(format);
+                match both(&library.registry, options, false, text) {
+                    Ok(true) => {}
+                    Ok(false) => wrong.push(format!("{text}\n--- by the old road")),
+                    Err(difference) => wrong.push(difference),
+                }
+            }
+        }
+    }
+    let count = wrong.len();
+    assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
 
 /// Every class of declarations, as a unit and as an interface.
@@ -174,29 +212,49 @@ const EXPRESSIONS: &[&str] = &[
 #[test]
 fn an_expression_compiles_as_todays() {
     let library = Library::new(&[
-        (
-            "Pervasives",
-            "external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
-             external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
-             external \\\">\": ('a, 'a) => bool = \"%greaterthan\"",
-        ),
+        ("Pervasives", OPERATORS),
         (
             "Low",
             "type t = A\ntype r = {x: int, y: t}\nlet one = 1\nmodule M = {\n  let two = x => x\n}",
         ),
         ("Mid", "module L = Low\nmodule K = Low.M"),
     ]);
-    let mut old_road = Vec::new();
-    for text in EXPRESSIONS {
-        for opens in [&["Pervasives"][..], &["Pervasives", "Low"][..]] {
-            if !compared(&library.registry, opens, "-a", false, text) {
-                old_road.push(*text);
-            }
-        }
-    }
-    println!("{} by the old road: {old_road:#?}", old_road.len());
-    assert!(old_road.is_empty());
+    let opens = [&["Pervasives"][..], &["Pervasives", "Low"][..]];
+    compile_as_todays(&library, &opens, EXPRESSIONS);
 }
+
+/// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
+/// among those of the others, and its name beside others of the same text.
+const DEFAULTS: &[&str] = &[
+    "let f = (~a=1, ~b=2) => (a, b)",
+    "let f = (~a=1, ~b=a, ~c=(a, b), d) => (a, b, c, d)",
+    "let f = (x, ~a=x, y, ~b=(a, y), z) => (x, a, y, b, z)",
+    "let f = (~a=1, b) => (~c=(a, b), d) => (~e=(c, d), ()) => (a, b, c, d, e)",
+    "let f = (~a=1, b) => {\n  let g = (~a=(a, b), c) => (a, b, c)\n  let h = (~a=g(b), ~b=a, ()) => (a, b)\n  (g(~a=(2, b), 3), h())\n}",
+    "let f = (~a=(~a=1, ()) => a, b) => (a(), a(~a=b, ()))",
+    "let f = (~a=1, aOpt) => (a, aOpt)",
+    "let aOpt = 1\nlet f = (~a=aOpt, ~b=aOpt, ()) => (a, b, aOpt)",
+    "let f = (~aOpt=1, ~a=aOpt, ()) => (a, aOpt)",
+    "let f = (~opt=1, ~optOpt=opt, x) => {\n  let g = (~opt=optOpt, ()) => (opt, optOpt)\n  (opt, g(), x)\n}",
+    "let f = (~a=1, ~b=2, xs) => {\n  let rec g = xs => switch xs { | list{} => (a, b) | list{_, ...ys} => g(ys) }\n  g(xs)\n}",
+    "let f = (~a=1, ~b=2, xs) => {\n  let rec g = (xs, n) => switch xs { | list{} => list{} | list{x, ...ys} => {\n    let h = () => (a, x, b, n)\n    list{h, ...g(ys, x)}\n  } }\n  g(xs, a)\n}",
+    "let f = (~a=(1, 2), ~b=(3, 4), c) => switch (a, b, c) { | ((x, 1), (y, _), _) | ((_, x), (_, y), 1) => (x, y) | ((x, y), _, z) => (z, x + y) }",
+    "let f = (~a as (x, y)=(1, 2), ~b as {contents: z}={contents: x}, ()) => (x, y, z)",
+    "let f = (~a=1, ~b=?, ~c=a, d) => (a, b, c, d)\nlet g = f(~c=2, 3)\nlet h = f(~b=1, ...)\nlet i = f(~a=?None, ~b=?Some(1), 4)",
+    "let f = (~g=x => x, ~h=(~k=1, y) => (k, y), x) => (g(x), h(x), h(~k=2, g(x)))",
+    "let rec f = (~n=3, ~acc=list{}, ()) => n > 0 ? f(~n=n + -1, ~acc=list{n, ...acc}, ()) : acc",
+];
+
+#[test]
+fn a_parameter_with_a_default_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
+}
+
+/// The unified operators the programs use, where their rule asks for them.
+const OPERATORS: &str = "external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
+                         external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
+                         external \\\">\": ('a, 'a) => bool = \"%greaterthan\"";
 
 const INTERFACES: [&str; 5] = [
     "let x: Low.t",
