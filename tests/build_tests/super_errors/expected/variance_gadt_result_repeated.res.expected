@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_gadt_result_repeated.res[0m:[2m2:1-38[0m
+
+  1 [2m│[0m // The first argument of the result is found again in the second.
+  [1;31m2[0m [2m│[0m [1;31mtype rec g<+'a, 'b> = A('a): g<'a, 'a>[0m
+  3 [2m│[0m 
+
+  In this GADT definition, the variance of some parameter cannot be checked
