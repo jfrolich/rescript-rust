@@ -80,7 +80,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     operands.push(*value);
                     use crate::lambda::SetFieldDbgInfo::*;
                     let name = match field {
-                        RecordSet(name) | RecordInlineSet(name) | RecordExtensionSet(name) => *name,
+                        RecordSet(name) | RecordInlineSet(name, _) | RecordExtensionSet(name) => *name,
                     };
                     keys.push(PropertyKey::Literal(self.arena.intern_text(name.as_str())));
                     body = second;
@@ -243,7 +243,10 @@ mod tests {
 
     #[test]
     fn top_level_copy_matches_shared_tail() {
-        let (a, root) = copy(3);
+        let (mut a, root) = copy(3);
+        let block = Primitive::Pmakeblock(crate::lambda::TagInfo::ModuleExport(vec![]), crate::lambda::lam_primitive::Mutable::Immutable);
+        let block = a.prim_raw(block, &[], LamLoc::NONE);
+        let root = a.seq_raw(root, block);
         let mut compiler = crate::lambda::lam_compile::LambdaCompiler::new();
         let (_, check) =
             compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());

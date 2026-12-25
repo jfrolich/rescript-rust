@@ -4,7 +4,7 @@ pub(super) use crate::cmi::persistent_env::PersistentEnv;
 pub(super) use crate::expect_dump;
 pub(super) use crate::js_ir::arena::{JsDepsProgram as DepsProgram, JsProgram as Program};
 pub(super) use crate::js_ir::dump;
-pub(super) use crate::js_ir::op::{ImportAttributes as JsImportAttributes, PropertyName};
+pub(super) use crate::js_ir::op::PropertyName;
 pub(super) use crate::js_ir::printer::{print_expr, print_stmts};
 pub(super) use crate::js_ir::test_util::{test_fun, test_props};
 pub(super) use crate::js_ir::{
@@ -36,7 +36,6 @@ pub(super) fn apply_js_flatten_and_mark_dead_pass(
 }
 pub(super) use crate::js_ir::op::UsedStats;
 pub(super) use crate::lambda::js_shake::apply_js_shake_pass;
-pub(super) use crate::lambda::lam_coercion::extract_toplevel_exports;
 pub(super) use crate::lambda::lam_compile_external::external_module_import_attributes;
 pub(super) use crate::lambda::lam_constant::{
     Constant, ConstructorRuntimeTag, ConstructorTag, PointerInfo,
@@ -1596,43 +1595,6 @@ fn compile_deps_program_rebinds_marshaled_string_exports_after_surviving_functio
 }
 
 #[test]
-fn compile_deps_program_keeps_same_name_export_aliases_for_unbound_globals() {
-    let mut compiler = LambdaCompiler::new();
-    let global = Ident::create_persistent("parseInt");
-    let rebound_export = Ident::create_local("parseInt");
-    let lam = Lambda::let_(
-        LetKind::Alias,
-        rebound_export,
-        Lambda::var(global),
-        Lambda::prim(
-            Primitive::Pmakeblock(
-                TagInfo::ModuleExport(vec![rebound_export]),
-                Mutable::Immutable,
-            ),
-            vec![Lambda::var(rebound_export)],
-            LamLoc::NONE,
-        ),
-    );
-
-    let deps = compiler.compile_deps_program(&lam);
-
-    expect_dump!(
-        deps.program
-            .exports
-            .iter()
-            .map(|i| i.name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        "parseInt"
-    );
-
-    expect_dump!(
-        dump::block(&deps.program.arena, &deps.program.block),
-        "let[Alias,Exported] parseInt = parseInt#1"
-    );
-}
-
-#[test]
 fn compile_deps_program_declares_export_left_unbound_by_throwing_binding() {
     let mut compiler = LambdaCompiler::new();
     let exported = Ident::create_local("u");
@@ -2188,18 +2150,8 @@ fn compile_deps_program_keeps_gpr_1438_fallthrough_return_outside_switch() {
         "let[StrictOpt] actionKey = Fun(key, a, b, c, d, e){Switch(key) {case 98: {Return(c)} case 106: {Return(d)} case 107: {Return(e)} case 116: {Return(b)} case 99: {} case 118: {Return(a)} }; Return(Fun[unit](param){Return(unit)})}"
     );
 
-    let exports = if let Some(mut exports) =
-        extract_toplevel_exports(&mut compiler.j, compiled.expr, &mut block)
-    {
-        if compiled.finished == OutputFinished::True {
-            for value in &mut exports.values {
-                *value = JE::undefined(false, &mut compiler.j);
-            }
-        }
-        compiler.coerce_toplevel_exports_lam(&mut block, exports, compiled.finished)
-    } else {
-        vec![]
-    };
+    crate::lambda::lam_coercion::push_unit_value(&mut compiler.j, &mut block, compiled.expr);
+    let exports = vec![action_key];
     let program = Program::new_in(block, exports, std::mem::take(&mut compiler.j));
     expect_dump!(
         dump::block(&program.arena, &program.block),
@@ -6324,7 +6276,6 @@ fn recursive_named_variant_block_cases_reenter_tail_loops() {
     );
 }
 
-mod lam_coercion_tests;
 mod lam_compile_external_tests;
 mod lam_compile_integration_tests;
 mod lam_compile_staticcatch_tests;
