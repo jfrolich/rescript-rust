@@ -66,3 +66,35 @@ pub fn differences(
     }
     failures
 }
+
+/// Each of the three obligations of a file with raw JavaScript alone.
+#[test]
+fn every_kind_of_difference_is_seen() {
+    let text = "raw();\nlet a = 1;\n";
+    let raw = |text: &str| {
+        [RawSegment {
+            text: text.into(),
+            text_range: 0..5,
+            replacement_range: 0..5,
+            placeholder: "raw_".into(),
+        }]
+    };
+    let found = |actual: &str, raw: &[RawSegment]| {
+        differences("Raw", text, actual, raw, ReformatOptions::default())
+            .iter()
+            .map(|failure| failure.lines().next().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(found(text, &raw("raw()")), none);
+    assert_eq!(
+        found("raw();\nlet a = 2;\n", &raw("raw()")),
+        ["Raw: reference differs"]
+    );
+    assert_eq!(found(text, &raw("war()")), ["Raw: raw piece differs"]);
+    // `reformat` does not see it, and it is in no raw piece.
+    assert_eq!(
+        found("raw();\nlet  a = 1;\n", &raw("raw()")),
+        ["Raw: not a fixed point"]
+    );
+}
