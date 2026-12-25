@@ -242,7 +242,7 @@ mod tests {
         let mut a = LamArena::new();
         let elements: Vec<_> = (0..10_000).map(|_| {
             let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
-            a.apply_raw(x, &[], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na })
+            a.apply_raw(x, &[], crate::lambda::ApInfo { loc: LamLoc::NONE })
         }).collect();
         let array = a.prim_raw(P::Pmakearray, &elements, LamLoc::NONE);
         let effect = a.prim_raw(P::PinitMod, &[], LamLoc::NONE);

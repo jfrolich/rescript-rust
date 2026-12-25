@@ -14,8 +14,7 @@ use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
-use crate::lambda::lam_pass_alpha_conversion::alpha_conversion;
-use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, collect_info, get_arity};
+use crate::lambda::lam_pass_collect::{ExternalArityResolver, KnownArities, Query, collect_info, get_arity};
 use crate::lambda::lam_pass_deep_flatten::deep_flatten;
 use crate::lambda::lam_pass_exits::simplify_exits;
 use crate::lambda::lam_pass_lets_dce::simplify_lets;
@@ -105,19 +104,11 @@ pub fn simplify_in_arena(
     let lam = deep_flatten(a, lam, &id_gen);
     collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
-    // lam_compile_main.ml:175-176. OCaml collects after `simplify_exits`
-    // only; this round is for `alpha_conversion` and asks for no module.
+    // lam_compile_main.ml:337-341
     let lam = deep_flatten(a, lam, &id_gen);
-    collect_info(a, &mut meta, lam, Query::Read, external_arity);
-    // lam_compile_main.ml:180-188
-    let lam = alpha_conversion(a, &mut meta, lam, external_arity);
     let lam = simplify_exits(a, lam, &id_gen);
     collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
-    // The second `alpha_conversion` (lam_compile_main.ml:190) rewrote no
-    // module of a 3,355-module application and is not run, as in the tree
-    // pipeline: the first pass already uncurries every application of known
-    // arity, and the passes in between create no new candidates.
     // lam_compile_main.ml:193
     let lam = simplify_lets(a, lam);
     // Scalar replacement of local mutable blocks.
@@ -460,7 +451,7 @@ fn bind_exports(
                     None => {
                         let new_id = export_id.rename(&meta.id_gen);
                         // Asked here, before anything is lowered.
-                        let arity = get_arity(a, &meta.ident_tbl, arg, Query::Ask, external_arity);
+                        let arity = get_arity(a, &meta.ident_tbl, &KnownArities::new(), arg, Query::Ask, external_arity);
                         if !arity.first_arity_na() {
                             let lambda = matches!(a.node(arg), Node::Function { .. })
                                 .then_some((arg, RecFlag::NonRec));
@@ -794,7 +785,7 @@ pub fn cmj_export_arities(
                     .map(|item| match item {
                         Element::Na => Arity::na(),
                         Element::SimpleForm(lam) => {
-                            get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity)
+                            get_arity(a, &meta.ident_tbl, &KnownArities::new(), *lam, Query::Read, external_arity)
                         }
                     })
                     .collect();
@@ -814,7 +805,7 @@ pub fn cmj_export_arities(
                 {
                     let items = args
                         .iter()
-                        .map(|lam| get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity))
+                        .map(|lam| get_arity(a, &meta.ident_tbl, &KnownArities::new(), *lam, Query::Read, external_arity))
                         .collect();
                     arities.insert(name, CmjExportArity::Submodule(items));
                 }

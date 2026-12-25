@@ -278,7 +278,7 @@ Each row was observed on a probe or on the corpus:
 | Dependency | Evidence | Code |
 |---|---|---|
 | in-module alias propagation | with `@spice type id = string` above it, `{id: id}` encodes as `Spice.stringToJson(v.id)`; with `@spice type id = {raw: string}` it encodes as `id_encodeJson(v.id)`. The same codec passed as an argument (`Spice.optionToJson(n_encodeJson, v.n)`) is not replaced | `simplify_alias` (`lambda/lam_pass_remove_alias.rs`) |
-| arity of library functions from export summaries | `Spice.optionToJson(codec)(v.tag)` is printed `Spice.optionToJson(Spice.stringToJson, extra)` because the summary of `Spice` gives arity 2 | `alpha_conversion` with the external arity resolver; `cmj_export_arities` |
+| arity of library functions from export summaries | `Spice.optionToJson(codec)(v.tag)` is printed `Spice.optionToJson(Spice.stringToJson, extra)` because the summary of `Spice` gives arity 2 | the arity asked at the call (`callee_arity`); `cmj_export_arities` |
 | cross-module inlining | only the constants `null`, `undefined`, `true`, `false` by default; small closed functions only under `-bs-cross-module-opt`. `A.id_decode` stays a reference | `cmj_export_constant_from_lambda`, `collect_cmj_export_lambdas_from_simplified_lambda` (`lambda/lam_compile.rs`) |
 | constant folding | `"x" ++ " missing"` becomes `"x missing"` (fixed per template); `@spice.default(e)` with `let e = 1` above becomes `_0: 1` (not fixed) | the passes |
 | local names | `tmp`, `tmp$1`, `extra`, `e$3` are chosen per function during lowering and printing; top-level `tmp`, `extra`, `v` in the same module did not change them | lowering and the printer |
