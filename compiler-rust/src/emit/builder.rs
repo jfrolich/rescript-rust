@@ -1432,10 +1432,15 @@ impl<'a> Builder<'a> {
     /// step and one read per statement: none is moved. Panics on a statement
     /// taken before.
     pub(super) fn nest(&mut self, list: List) -> (u32, u16) {
-        let flags = self.flags_of(list);
-        self.steps += list.len() as u64;
+        let flags = self.read_flags(list);
         self.nested.push(list);
         (self.nested.len() as u32 - 1, flags)
+    }
+
+    /// [`Builder::flags_of`], one step per statement.
+    pub(super) fn read_flags(&mut self, list: List) -> u16 {
+        self.steps += list.len() as u64;
+        self.flags_of(list)
     }
 
     /// The union of the flags of the statements of `list`. O(statements).
@@ -1448,9 +1453,15 @@ impl<'a> Builder<'a> {
     /// the union of its statements' flags. As [`Builder::nest`].
     pub(super) fn block_node(&mut self, list: List) -> (BlockStatement<'a>, u16) {
         let (at, flags) = self.nest(list);
+        (self.block_named(at), flags)
+    }
+
+    /// The block of the print form that names entry `at` of
+    /// [`Builder::nested`]. O(1).
+    fn block_named(&self, at: u32) -> BlockStatement<'a> {
         let block = BlockStatement::new(SPAN, ArenaVec::new_in(&self.ast), &self.ast);
         block.scope_id.set(Some(ScopeId::from_usize(at as usize)));
-        (block, flags)
+        block
     }
 
     /// [`Builder::block_node`] as a statement.
@@ -1539,6 +1550,14 @@ impl<'a> Builder<'a> {
         self.pool[list.start as usize + index].take().expect("a statement taken twice")
     }
 
+    /// Put `statement` where statement `index` of `list` was taken. O(1).
+    /// Panics when it was not.
+    pub(super) fn put(&mut self, list: List, index: usize, statement: S<'a>) {
+        assert!(index < list.len(), "statement {index} of a list of {}", list.len());
+        let old = self.pool[list.start as usize + index].replace(statement);
+        assert!(old.is_none(), "a statement put where one is");
+    }
+
     /// The statements of `list` as the body of a program or a function,
     /// consuming the list. One step and one move of 24 bytes per statement.
     /// Panics on a statement taken before.
@@ -1605,9 +1624,18 @@ impl<'a> Builder<'a> {
     /// both blocks are written, an empty one too. One step per statement
     /// of the two lists.
     pub fn if_(&mut self, test: J<'a>, then: List, otherwise: List) -> S<'a> {
-        let (consequent, then_flags) = self.block_of(then);
-        let (alternate, otherwise_flags) = self.block_of(otherwise);
-        let row = Self::statement(Kind::If, test.row.flags | then_flags | otherwise_flags);
+        let flags = self.read_flags(then) | self.read_flags(otherwise);
+        self.if_with(test, then, otherwise, flags)
+    }
+
+    /// [`Builder::if_`] of two lists of which `flags` holds the union of the
+    /// statements' flags, or more. O(1): no statement is read.
+    pub(super) fn if_with(&mut self, test: J<'a>, then: List, otherwise: List, flags: u16) -> S<'a> {
+        let [consequent, alternate] = [then, otherwise].map(|list| {
+            self.nested.push(list);
+            Statement::BlockStatement(ArenaBox::new_in(self.block_named(self.nested.len() as u32 - 1), &self.ast))
+        });
+        let row = Self::statement(Kind::If, test.row.flags | flags);
         let stmt =
             Statement::new_if_statement(SPAN, test.expr, consequent, Some(alternate), &self.ast);
         self.attach_statement(stmt, row)

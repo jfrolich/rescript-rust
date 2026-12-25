@@ -12,7 +12,7 @@ use super::{Task, Unit};
 use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::*;
 use crate::js_ir::op::{BinOp, IdentInfo, MutableFlag, Number, UsedStats};
-use crate::js_ir::{CallArity, CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
+use crate::js_ir::{CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
 use crate::lambda::SwitchCaseTag;
 use crate::lambda::lam_compat::LetKind;
 use oxc_allocator::Allocator;
@@ -93,7 +93,7 @@ impl Random {
     }
     fn call(&mut self, callee: Expr, args: &[Expr], full: bool) -> Expr {
         let info =
-            if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
+            if full { CallInfo { kind: CallKind::MlCall, ..CallInfo::default() } } else { CallInfo::default() };
         let info = self.a.call_id(info);
         let args = self.a.expr_list(args);
         self.a.expr(ExprKind::Call(callee, args, info))

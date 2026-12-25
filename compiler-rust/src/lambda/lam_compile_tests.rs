@@ -46,7 +46,7 @@ pub(super) use crate::lambda::lam_primitive::{
     LabelNoname, ModuleBindName, ModuleSource, Mutable, ObjParam, Param, Primitive,
 };
 pub(super) use crate::lambda::{
-    ApInfo, Apply, ApplyStatus, Comparison, FieldDbgInfo, FunctionAttribute, Lambda,
+    ApInfo, Apply, Comparison, FieldDbgInfo, FunctionAttribute, Lambda,
 };
 use std::fs;
 pub(super) use std::path::PathBuf;
@@ -161,8 +161,6 @@ pub(super) fn external_module(bundle: &str) -> ExternalModuleName {
 fn test_apply_info() -> ApInfo {
     ApInfo {
         loc: LamLoc::NONE,
-
-        status: ApplyStatus::Na,
     }
 }
 
@@ -456,7 +454,7 @@ fn compile_create_extension_uses_primitive_exceptions_create() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "/*@__PURE__*/ Call[BuiltinRuntime,full](Primitive_exceptions.create<Runtime>; \"Local_exception_test.A\")"
+        "/*@__PURE__*/ Call[BuiltinRuntime](Primitive_exceptions.create<Runtime>; \"Local_exception_test.A\")"
     );
     assert_eq!(compiler.j.expr_comment(compiled.expr), Some("@__PURE__"));
     assert_eq!(
@@ -477,7 +475,7 @@ fn compile_wrap_exn_uses_primitive_exceptions_internal_to_exception() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[Na,full](Primitive_exceptions.internalToException<Ml>; exn)"
+        "Call[Na](Primitive_exceptions.internalToException<Ml>; exn)"
     );
 }
 
@@ -872,8 +870,6 @@ fn compile_expr_keeps_forwarded_module_call_params_like_ocaml() {
             ap_args: vec![Lambda::var(none), Lambda::var(icmp)],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Uncurry,
             },
         })),
         Default::default(),
@@ -924,8 +920,6 @@ fn compile_expr_keeps_forwarded_nested_wrapper_params_like_ocaml() {
                 ap_args: vec![Lambda::var(a), Lambda::var(b), Lambda::var(extra)],
                 ap_info: ApInfo {
                     loc: LamLoc::NONE,
-
-                    status: ApplyStatus::Uncurry,
                 },
             })),
             Default::default(),
@@ -998,13 +992,11 @@ fn compile_effectful_underscore_binding_from_nested_js_function_calls_survives_s
             ap_args: vec![starj_empty.clone()],
             ap_info: ApInfo {
                 loc,
-                status: ApplyStatus::Uncurry,
             },
         }))),
         ap_args: vec![starj_empty],
         ap_info: ApInfo {
             loc,
-            status: ApplyStatus::Uncurry,
         },
     }));
     let program = compiler.compile_program(&Lambda::let_(
@@ -1422,8 +1414,6 @@ fn compile_deps_program_keeps_exported_call_result_before_rebound_constant_block
                     ap_args: vec![Lambda::var(v)],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Uncurry,
                     },
                 })),
                 export_block,
@@ -1760,8 +1750,6 @@ fn compile_return_block_lowers_trywith_in_return_position() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         exn,
@@ -1770,7 +1758,7 @@ fn compile_return_block_lowers_trywith_in_return_position() {
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "Try{Return(Call(g; ))} catch(exn){Return(0)}"
+        "Try{Return(Call[Na](g; ))} catch(exn){Return(0)}"
     );
 }
 
@@ -1809,8 +1797,6 @@ fn direct_recursive_trywith_self_calls_do_not_lower_to_loops_like_ocaml() {
                         ap_args: vec![Lambda::var(acc)],
                         ap_info: ApInfo {
                             loc: LamLoc::NONE,
-
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     exn,
@@ -1854,8 +1840,6 @@ fn recursive_trywith_handler_self_calls_lower_to_loops_like_ocaml() {
         ap_args: vec![Lambda::var(acc)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -1870,8 +1854,6 @@ fn recursive_trywith_handler_self_calls_lower_to_loops_like_ocaml() {
                         ap_args: vec![Lambda::var(acc)],
                         ap_info: ApInfo {
                             loc: LamLoc::NONE,
-
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     exn,
@@ -1946,8 +1928,6 @@ fn lowers_expression_sequences_to_js_comma_expressions() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::const_(Constant::none())),
@@ -1960,7 +1940,7 @@ fn lowers_expression_sequences_to_js_comma_expressions() {
 
     expect_dump!(
         dump::block(&program.arena, &program.block),
-        "Exp(Array[Mutable](Seq(Call(callback; ), undefined)))"
+        "Exp(Array[Mutable](Seq(Call[Na](callback; ), undefined)))"
     );
 }
 
@@ -1974,8 +1954,6 @@ fn nested_effect_sequences_drop_intermediate_pignore_suffixes_when_appended_to_v
         ap_args: vec![],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let sequence = Lambda::Lsequence(
@@ -1998,7 +1976,7 @@ fn nested_effect_sequences_drop_intermediate_pignore_suffixes_when_appended_to_v
     );
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Seq(Call(callback; ), value)"
+        "Seq(Call[Na](callback; ), value)"
     );
 }
 
@@ -2329,8 +2307,6 @@ fn unit_return_function_with_trivial_if_branches_returns_after_the_condition() {
             vec![],
             ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         )),
         Box::new(Lambda::const_(Constant::JsUndefined { is_unit: true })),
@@ -2352,7 +2328,7 @@ fn unit_return_function_with_trivial_if_branches_returns_after_the_condition() {
     // last statement of the function.
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Fun[unit](effect){Return(Seq(Call(effect; ), unit))}"
+        "Fun[unit](effect){Return(Seq(Call[Na](effect; ), unit))}"
     );
 }
 
@@ -2727,8 +2703,6 @@ fn effect_blocks_keep_allocating_branches_inside_conditional_expressions_like_oc
                 vec![],
                 ApInfo {
                     loc: LamLoc::NONE,
-
-                    status: ApplyStatus::Na,
                 },
             )),
             Box::new(allocating_block.clone()),
@@ -2738,7 +2712,7 @@ fn effect_blocks_keep_allocating_branches_inside_conditional_expressions_like_oc
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "Exp(Cond(cond, Seq(Call(effect; ), CamlBlock[NA, Tuple](1, 2)), CamlBlock[NA, Tuple](1, 2)))"
+        "Exp(Cond(cond, Seq(Call[Na](effect; ), CamlBlock[NA, Tuple](1, 2)), CamlBlock[NA, Tuple](1, 2)))"
     );
 }
 
@@ -2984,8 +2958,6 @@ fn flattens_value_sequences_back_to_effect_statements_at_toplevel() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::const_(Constant::none())),
@@ -2994,7 +2966,7 @@ fn flattens_value_sequences_back_to_effect_statements_at_toplevel() {
 
     expect_dump!(
         dump::block(&program.arena, &program.block),
-        "Exp(Call(callback; ))"
+        "Exp(Call[Na](callback; ))"
     );
 }
 
@@ -3014,8 +2986,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3026,8 +2996,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3036,8 +3004,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3062,8 +3028,6 @@ fn value_context_direct_calls_stay_as_call_expressions() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     })));
 
@@ -3072,7 +3036,7 @@ fn value_context_direct_calls_stay_as_call_expressions() {
         "value-context call unexpectedly emitted a prelude: {:?}",
         compiled.prelude
     );
-    expect_dump!(dump::expr(&compiler.j, compiled.expr), "Call(callback; 1)");
+    expect_dump!(dump::expr(&compiler.j, compiled.expr), "Call[Na](callback; 1)");
 }
 
 #[test]
@@ -3127,13 +3091,11 @@ fn nested_app_na_calls_reassociate_through_lam_apply_for_ari_regress_shape() {
                     ],
                     ap_info: ApInfo {
                         loc,
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 ap_args: vec![Lambda::const_(Constant::int(6))],
                 ap_info: ApInfo {
                     loc,
-                    status: ApplyStatus::Na,
                 },
             })),
             Lambda::var(result),
@@ -3222,13 +3184,11 @@ fn nested_app_na_calls_reassociate_multi_arg_returned_functions_for_test_demo_sh
                         ],
                         ap_info: ApInfo {
                             loc,
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     ap_args: vec![Lambda::const_(Constant::int(6)), Lambda::var(extra)],
                     ap_info: ApInfo {
                         loc,
-                        status: ApplyStatus::Na,
                     },
                 })),
                 crate::lambda::FunctionAttribute::default(),
@@ -3265,8 +3225,6 @@ fn let_bound_direct_calls_skip_intermediate_call_aliases() {
             ap_args: vec![Lambda::const_(Constant::int(1))],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::var(x)),
@@ -3274,7 +3232,7 @@ fn let_bound_direct_calls_skip_intermediate_call_aliases() {
 
     expect_dump!(
         dump::block(&compiler.j, &compiled.prelude),
-        "let[Strict] x = Call(callback; 1)"
+        "let[Strict] x = Call[Na](callback; 1)"
     );
     expect_dump!(dump::expr(&compiler.j, compiled.expr), "x");
 }
@@ -3295,8 +3253,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3307,8 +3263,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3317,8 +3271,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3355,8 +3307,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3367,8 +3317,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3377,8 +3325,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3409,8 +3355,6 @@ fn function_bodies_drop_pure_undefined_sequence_suffixes() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))
     };
@@ -3438,7 +3382,7 @@ fn function_bodies_drop_pure_undefined_sequence_suffixes() {
 
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Fun(value){Exp(Call(callback; )); Exp(Call(callback; )); Return(value)}"
+        "Fun(value){Exp(Call[Na](callback; )); Exp(Call[Na](callback; )); Return(value)}"
     );
 }
 
@@ -3454,8 +3398,6 @@ fn top_level_if_effects_drop_trailing_pure_undefined_branch_suffixes() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))
     };
@@ -5082,7 +5024,7 @@ fn lowers_pval_from_option_to_primitive_option_runtime_call() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.valFromOption<Runtime>; value)"
+        "Call[BuiltinRuntime](Primitive_option.valFromOption<Runtime>; value)"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5102,7 +5044,7 @@ fn lowers_pnull_to_opt_non_inline_operand_to_primitive_option_from_null() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.fromNull<Runtime>; \"value\")"
+        "Call[BuiltinRuntime](Primitive_option.fromNull<Runtime>; \"value\")"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5122,7 +5064,7 @@ fn lowers_pnull_undefined_to_opt_non_inline_operand_to_primitive_option_from_nul
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.fromNullable<Runtime>; \"value\")"
+        "Call[BuiltinRuntime](Primitive_option.fromNullable<Runtime>; \"value\")"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5708,8 +5650,6 @@ fn recursive_singleton_nested_let_function_bindings_avoid_placeholder_assignment
                                 vec![Lambda::var(props)],
                                 ApInfo {
                                     loc: LamLoc::NONE,
-
-                                    status: ApplyStatus::Na,
                                 },
                             ),
                             FunctionAttribute::default(),
@@ -5876,8 +5816,6 @@ fn recursive_self_tailcalls_lower_to_looping_while_bodies() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -5922,8 +5860,6 @@ fn recursive_int_switch_fallthrough_handler_breaks_before_tail_loop_continue() {
         ap_args: vec![Lambda::var(next), Lambda::var(next)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::LstaticCatch(
@@ -5986,8 +5922,6 @@ fn recursive_string_switch_fallthrough_handler_breaks_before_tail_loop_continue(
         ap_args: vec![Lambda::var(next), Lambda::var(next)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::LstaticCatch(
@@ -6037,8 +5971,6 @@ fn recursive_self_tailcalls_lower_sequands_to_looping_while_bodies() {
         ap_args: vec![Lambda::const_(Constant::JsFalse)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6086,8 +6018,6 @@ fn recursive_self_tailcalls_lower_sequors_to_looping_while_bodies() {
         ap_args: vec![Lambda::const_(Constant::JsFalse)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6143,8 +6073,6 @@ fn recursive_self_tailcalls_rename_params_before_loop_assignments() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6208,8 +6136,6 @@ fn recursive_self_tailcalls_preserve_ocaml_loop_ordering() {
             ],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         })),
         Lambda::var(acc),
@@ -6279,8 +6205,6 @@ fn recursive_function_bindings_lower_to_looping_while_bodies() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6329,8 +6253,6 @@ fn recursive_named_variant_block_cases_reenter_tail_loops() {
         ap_args: vec![Lambda::var(value)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::Lswitch(
@@ -6907,14 +6829,14 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
 /// labelled `break` into each branch.
 fn nodes_compiled_of_a_returned_chain(depth: usize, looped: bool, labelled: bool) -> u64 {
     use crate::lambda::arena::LamArena;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     // The compiler descends by native recursion.
     std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(move || {
             let mut a = LamArena::new();
             let (f, x) = (Ident::create_local("f"), Ident::create_local("x"));
-            let info = || ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE };
+            let info = || ApInfo { loc: LamLoc::NONE };
             let callee = a.var(if looped { f } else { x });
             let argument = a.var(x);
             let mut body = a.apply_raw(callee, &[argument], info());
@@ -6984,9 +6906,9 @@ const SELF_CALLS: [SelfCall; 9] = [
 ];
 
 fn self_call(a: &mut crate::lambda::arena::LamArena, f: Ident, x: Ident, form: SelfCall) -> Lam {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let (callee, argument) = (a.var(f), a.var(x));
-    let call = a.apply_raw(callee, &[argument], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[argument], ApInfo { loc: LamLoc::NONE });
     let mut short = |and: bool, l: Lam, r: Lam| {
         a.prim_raw(if and { Primitive::Psequand } else { Primitive::Psequor }, &[l, r], LamLoc::NONE)
     };
@@ -7051,7 +6973,7 @@ fn nodes_compiled_of_nested_functions(depth: usize, form: SelfCall) -> u64 {
                 let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
                 let argument = a.const_(Constant::int(1));
                 let callee = a.var(f);
-                let info = crate::lambda::ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE };
+                let info = crate::lambda::ApInfo { loc: LamLoc::NONE };
                 let call = a.apply_raw(callee, &[argument], info);
                 inner = a.letrec(&[(f, function)], call);
             }

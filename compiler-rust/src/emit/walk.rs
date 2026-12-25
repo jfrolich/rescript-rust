@@ -2,7 +2,7 @@
 use super::Unsupported;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
 use crate::js_ir::op::{Number, UsedStats};
-use crate::js_ir::{CallArity, CallKind};
+use crate::js_ir::CallKind;
 
 pub(super) enum Declaration {
     Omit,
@@ -42,10 +42,7 @@ fn eta_target(a: &JsArena, f: FunId) -> Option<Expr> {
     {
         return None;
     }
-    let info = a.call_info(info);
-    if !matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
-        || info.arity != CallArity::Full
-    {
+    if !matches!(a.call_info(info).kind, CallKind::MlCall | CallKind::BuiltinRuntime) {
         return None;
     }
     if let ExprKind::Var(id) = a.ek(callee)

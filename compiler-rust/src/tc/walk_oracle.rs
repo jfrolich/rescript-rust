@@ -876,7 +876,6 @@ pub(crate) fn new_values_opening(
 pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
     side.worker.w.error = None;
     side.worker.w.always_expect = ways.always_expect;
-    side.worker.w.assume_total = true;
     side.worker.scopes.number_values = ways.number_values;
     let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {

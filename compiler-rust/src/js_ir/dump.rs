@@ -13,7 +13,7 @@ use ahash::AHashMap;
 
 use super::arena::{Clause, Expr, ExprKind, JsArena, PropName, Stmt, StmtKind, StmtList};
 use super::op::{Number, UsedStats};
-use super::{CallArity, CallKind};
+use super::CallKind;
 use crate::ident::Ident;
 use crate::lambda::SwitchCaseTag;
 
@@ -168,9 +168,6 @@ impl Dumper<'_, '_> {
                 match info.kind {
                     CallKind::MlCall => {}
                     kind => flags.push(format!("{kind:?}")),
-                }
-                if matches!(info.arity, CallArity::Full) {
-                    flags.push("full".to_string());
                 }
                 if let Some(c) = &info.comment {
                     flags.push(format!("/*{c}*/"));

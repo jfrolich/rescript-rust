@@ -7,7 +7,7 @@
 //! are gone. Every case runs a second time with the leaves of its operands put
 //! there by [`Builder::substitute_parameters`]. No expected text is written down.
 use super::super::builder::tests::{mode, statements::{print_with_copies, substitute}};
-use super::super::builder::{Reference, S};
+use super::super::builder::{Reference, S, var};
 use super::super::builder_copy::Named;
 use super::super::builder_program::{Imported, fun};
 use super::super::builder_seal::Unit;
@@ -28,6 +28,10 @@ use std::cell::Cell;
 /// The logical rules, over the same values.
 #[path = "rules_logic_tests.rs"]
 mod logic;
+
+/// The rules on statements, over the same values.
+#[path = "rules_s_tests.rs"]
+mod statements;
 
 /// An expression, described once. Variable `i` is named `v<i>`.
 #[derive(Clone, Debug)]
@@ -66,6 +70,8 @@ enum T {
     IsArray(Box<T>),
     /// A member of the module `v40` or `v41`.
     Import(u32, &'static str),
+    /// The JavaScript global `a` or `b`.
+    Global(&'static str),
 }
 use T::*;
 
@@ -75,12 +81,15 @@ pub(in crate::emit) struct Pool {
     texts: Vec<String>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
-    copied: Vec<u32>,
+    copied: Vec<Released>,
     functions: u32,
 }
 
 /// The first id of a variable that is a copy of `id - COPIES`.
 const COPIES: u32 = 50;
+/// The variables of the globals `a` and `b`.
+const GLOBAL_A: u32 = 42;
+const GLOBAL_B: u32 = 43;
 
 impl Ground for Pool {
     fn text(&self, id: u32) -> &str {
@@ -104,13 +113,24 @@ impl Ground for Pool {
     }
 }
 
+/// What is told when `reference` goes; the sites of a test are 0.
+fn as_released(reference: Reference) -> Released {
+    match reference {
+        Reference::Var { variable, .. } => Released::Var { variable, site: 0 },
+        Reference::Import { import, .. } => Released::Import { import, site: 0 },
+        Reference::Named { .. } => Released::Named,
+        Reference::Function(header) => Released::Function(header),
+    }
+}
+
 impl Fresh for Pool {
     fn enter(&mut self, _: u32) {}
     fn leave(&mut self) {}
     fn site(&mut self, named: Named, _: u32) -> u32 {
-        if let Named::Var(variable) = named {
-            self.copied.push(variable);
-        }
+        self.copied.push(match named {
+            Named::Var(variable) => Released::Var { variable, site: 0 },
+            Named::Import(import) => Released::Import { import, site: 0 },
+        });
         0
     }
     fn wrapped(&mut self) {}
@@ -126,6 +146,7 @@ impl Fresh for Pool {
     }
     fn function(&mut self, _: u32, _: Option<u32>) -> u32 {
         self.functions += 1;
+        self.copied.push(Released::Function(self.functions - 1));
         self.functions - 1
     }
 }
@@ -133,7 +154,12 @@ impl Fresh for Pool {
 struct Names(Vec<String>);
 impl Names {
     fn new() -> Self {
-        Self((0..100).map(|i| format!("v{}", i % COPIES)).collect())
+        let name = |i| match i % COPIES {
+            GLOBAL_A => "a".into(),
+            GLOBAL_B => "b".into(),
+            i => format!("v{i}"),
+        };
+        Self((0..100).map(name).collect())
     }
 }
 impl Unit for Names {
@@ -270,6 +296,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             let module = ModuleId { id, kind, dynamic_import: false };
             ExprKind::Qualified(a.qual_id(module, Option::Some((*member).into())))
         }
+        Global(name) => ExprKind::Var(a.ident_id(Ident::new(*name, 0, IdentFlags::JS))),
     };
     let value = a.expr(kind);
     match next_place() {
@@ -402,20 +429,16 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
             b.qualified(*module, &kind, Option::Some(member), Imported { import: 0, member: 0 }, 0)
         }
+        Global(name) => b.reference(if *name == "a" { GLOBAL_A } else { GLOBAL_B }, var::GLOBAL),
     }
 }
 
 const _: () = assert!(fun::METHOD != 0);
 
-/// The variables referred to at or below `value`, sorted.
-fn variables<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<u32> {
+/// The references and function literals at or below `value`.
+fn references<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<Released> {
     let mut found = Vec::new();
-    b.references(value, |_, reference| {
-        if let Reference::Var { variable, .. } = reference {
-            found.push(variable);
-        }
-    });
-    found.sort_unstable();
+    b.references(value, |_, reference| found.push(as_released(reference)));
     found
 }
 
@@ -513,7 +536,7 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let make = if substitution { substituted } else { built };
         let values: Vec<J<'_>> = operands.iter().map(|t| make(t, &mut b, &mut pool)).collect();
-        let mut before: Vec<u32> = values.iter().flat_map(|value| variables(&mut b, value)).collect();
+        let mut before: Vec<Released> = values.iter().flat_map(|value| references(&mut b, value)).collect();
         let result = new(&mut b, values, &mut pool);
         assert_eq!(b.row(&result.expr), result.row, "{operands:?}: the table row is the handle's");
         assert_eq!(b.operands.len(), 0, "{operands:?}: the operand stack is as it was");
@@ -526,11 +549,8 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
                 "{operands:?}: STRICT"
             );
         }
-        let mut after = variables(&mut b, &result);
-        after.extend(pool.released.iter().filter_map(|given| match given {
-            Released::Var { variable, .. } => Option::Some(*variable),
-            _ => Option::None,
-        }));
+        let mut after = references(&mut b, &result);
+        after.append(&mut pool.released);
         before.append(&mut pool.copied);
         before.sort_unstable();
         after.sort_unstable();
@@ -567,10 +587,13 @@ fn values() -> Vec<T> {
     vec![
         v(1),
         v(2),
+        Global("a"),
+        Global("b"),
         Int(0),
         Int(1),
         Int(-1),
         Int(i32::MIN),
+        Int(i32::MAX),
         Float("0."),
         Float("1.5"),
         Big(true, "0"),
@@ -639,6 +662,9 @@ fn values() -> Vec<T> {
         bin(BinOp::Ge, v(1), v(2)),
         bin(BinOp::FloatLt, v(1), v(2)),
         bin(BinOp::Plus, v(1), v(2)),
+        bin(BinOp::Plus, effect(), Int(2)),
+        bin(BinOp::Plus, v(1), Int(i32::MAX)),
+        bin(BinOp::Minus, v(1), Int(2)),
         bin(BinOp::Div, v(1), Int(0)),
         bin(BinOp::Div, v(1), Int(2)),
         bin(BinOp::Eq, v(1), v(2)),
@@ -701,13 +727,13 @@ fn je3_a_nullish_test_is_that_of_the_rule_in_use() {
 #[test]
 fn je4_an_operation_is_that_of_the_rule_in_use() {
     use BinOp::*;
-    for op in [Plus, Ge, Gt, EqEqEq] {
+    for op in [Plus, Minus, Ge, Gt, EqEqEq] {
         pairs(|x, y| {
             bin_oracle(op, x, y);
         });
     }
     // Nothing is decided about these.
-    for op in [Minus, Lt, Le, NotEqEq, FloatLt, FloatGe] {
+    for op in [Lt, Le, NotEqEq, FloatLt, FloatGe] {
         for x in &values() {
             for y in [Int(0), Int(-1), Null, x.clone()] {
                 bin_oracle(op, x, &y);

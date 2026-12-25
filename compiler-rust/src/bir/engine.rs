@@ -928,7 +928,7 @@ pub(crate) mod testing {
     use crate::ident::{Ident, IdentFlags};
     use crate::lambda::arena::{Lam, LamArena};
     use crate::lambda::lam_primitive::Primitive;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
 
     pub fn id(name: &str, stamp: i32) -> Ident {
         Ident::new(name, stamp, IdentFlags::NONE)
@@ -945,7 +945,6 @@ pub(crate) mod testing {
             &[unit],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Uncurry,
             },
         )
     }
