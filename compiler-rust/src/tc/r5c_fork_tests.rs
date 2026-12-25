@@ -162,6 +162,8 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
         warning_specs: vec![warnings.to_string()],
         // Of a package, as the units it uses (`Library::new`).
         package_name: Some("case".into()),
+        // Without it an import has no path, and the printer leaves it out.
+        source_filename: Some("Case.res".into()),
         output_module_format: Some(ModuleFormat::EsModule),
         ..Default::default()
     }
@@ -385,6 +387,18 @@ fn an_expression_compiles_as_todays() {
     ]);
     let opens = [&["Pervasives"][..], &["Pervasives", "Low"][..]];
     compile_as_todays(&library, &opens, EXPRESSIONS);
+    // What is compared has the import of a unit it uses.
+    for (format, import) in [
+        (ModuleFormat::EsModule, "import * as Low from"),
+        (ModuleFormat::CommonJs, "let Low = require("),
+    ] {
+        let mut options = options(CheckerChoice::New, opens[0], "-a");
+        options.output_module_format = Some(format);
+        let unit = outcome(&library.registry, &options, false, "let y = Low.M.two(1)");
+        assert!(compiled(), "by the old road");
+        let javascript = unit.expect("compiles").0.javascript;
+        assert!(javascript.contains(import), "{javascript}");
+    }
 }
 
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
