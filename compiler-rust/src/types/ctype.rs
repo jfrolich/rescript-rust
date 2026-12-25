@@ -13937,6 +13937,9 @@ impl MemoOfRecord {
     /// node than `record_ty`. The typing of a field's value can add entries, so
     /// each field asks. Entries are put in front, so one that was read is not
     /// read again: 1 step a call and 1 an entry, for all the fields of a record.
+    /// The next record starts again, so `n` records of types with an expansion after
+    /// `n` expansions cost `n * n`, as `find_repr` does (ctype.ml:780); it reads the
+    /// same memo for each copy of such a type.
     fn names_another(&self, ctx: &TypeContext, record_ty: TypeExprRef) -> bool {
         let args = super::type_expr::TypeSlice::EMPTY;
         let mut memo = proper_abbrevs(ctx, &self.path, args, ctx.current_abbreviations());
@@ -14002,7 +14005,8 @@ impl MemoOfRecord {
 /// - the two types are not applications of the same constructor with the same
 ///   arity (unification expands abbreviations or fails);
 /// - the copy of a constructor without parameters is another node
-///   ([`MemoOfRecord`]);
+///   ([`MemoOfRecord`]). A type of which `never_expands` holds has no entry in the
+///   memo, which is then not read: 0 steps;
 /// - a parameter is not a distinct generic type variable (constrained
 ///   parameters unify structurally);
 /// - an argument has a higher level than `record_ty` (unification lowers it)
@@ -14011,6 +14015,7 @@ pub(crate) fn record_label_param_subst(
     ctx: &TypeContext,
     lbl_res: TypeExprRef,
     record_ty: TypeExprRef,
+    never_expands: impl FnOnce(&Path) -> bool,
 ) -> Option<LabelParamSubst> {
     let lbl_res = ctx.repr(lbl_res);
     let record_ty = ctx.repr(record_ty);
@@ -14031,7 +14036,7 @@ pub(crate) fn record_label_param_subst(
         _ => return None,
     };
 
-    let memo = params.is_empty().then(|| MemoOfRecord {
+    let memo = (params.is_empty() && !never_expands(&path)).then(|| MemoOfRecord {
         path,
         read: Default::default(),
     });
@@ -17116,8 +17121,8 @@ mod tests {
                 expand(named(format!("s{i}")), other);
             }
             let steps = crate::tc::steps::scope(|| {
-                let subst =
-                    record_label_param_subst(&ctx, label, record_ty).expect("no entry of `r`");
+                let subst = record_label_param_subst(&ctx, label, record_ty, |_| false)
+                    .expect("no entry of `r`");
                 for i in 0..10_000 {
                     expand(named(format!("t{i}")), other);
                     if i % 10 == 9 {
