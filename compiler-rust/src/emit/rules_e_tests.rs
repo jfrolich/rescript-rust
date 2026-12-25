@@ -28,6 +28,10 @@ use std::cell::Cell;
 #[path = "rules_logic_tests.rs"]
 mod logic;
 
+/// The rules on statements, over the same values.
+#[path = "rules_s_tests.rs"]
+mod statements;
+
 /// An expression, described once. Variable `i` is named `v<i>`.
 #[derive(Clone, Debug)]
 enum T {

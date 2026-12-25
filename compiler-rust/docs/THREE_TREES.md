@@ -2874,7 +2874,7 @@ interface, revisited".)
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g (the rules done, see "T6g: the rules on operands") | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h (done, see "T6h: the logical rules") | J-E5, J-E6, J-E7, J-E9, J-E10, J-M1 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
-| T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
+| T6i (done, see "T6i: the rules on statements") | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
 | T6k to T6q | The interface, one group of files a slice: (k) the handle types and `prim.rs`, `prim_cmp.rs`, `prim_block.rs`; (l) `cond.rs`, `switch.rs`; (m) `ffi_args.rs`, `external.rs`, `args.rs`, `call.rs`; (n) `jsx.rs`, `variant.rs`, `untagged.rs`, `record.rs`, `konst.rs`; (o) `loops.rs`, `tail.rs`, `rec.rs`, `try_.rs`, `exit.rs`, `label.rs`, `assign.rs`, `import.rs`, `expr.rs`; (p) `out.rs`, `mod.rs`, `unit.rs`; (q) `export.rs`, `close.rs`, `scope.rs` | `bir/j/`, the files named | T6k first, then any order | each other, phases A and B | 600 each |
 | T6r | The interface for `names.rs` (the replay behind the statement interface of "(g)" point 2) and `globals.rs` (the decision in the replay's walk) | `bir/lower/names.rs`, `globals.rs` | T6q | phases A and B | 600 |
@@ -8995,6 +8995,32 @@ ends in.
 5. *`x && (l && x)` keeps the location of its right operand*, OCaml's
    `{e2 with ...}` (`js_exp_make.ml:1277`, `:1298`). The rule in use dropped it
    and is mended.
+
+#### T6i: the rules on statements
+
+`emit/rules_s.rs`: J-S1 (`exp_rule`), J-S2 (`block_rule`), J-S3 (`if_rule`,
+`if_head`), J-S4 (`switch_rule`), J-S5 (`unnest_rule`) and J-M14 (`effect_rule`,
+`effect_value`).
+
+1. *J-S3 has a head that reads the ends of a branch and a tail that reads all of
+   it.* The head is generic over where the branches are (`Runs`): lists in flight
+   here, runs of the statement stack in the lowering. The branch behind a guard is
+   given back where it was. Its statements are looked at once, for empty blocks.
+2. *An `if` that joins the one around it moves the statements of its branches
+   again*, so `n` ifs that join around two lists of `m` statements cost `n * m`.
+   OCaml compares the lists at each of them too.
+3. *Statements are equal as in OCaml's `eq_statement`*
+   (`js_analyzer.ml:309`): a declaration, a loop, an `if`, a `throw` and a
+   `continue` are unequal to themselves. Labels are compared by id; two loops have
+   two ids.
+4. *An `if` whose first branch is empty joins as OCaml's does*
+   (`js_stmt_make.ml:324`). The rule in use keeps it apart. No difference in
+   output: J-S3 turns such an `if` over, so none is ever given to it.
+5. *`Builder::switch` does not normalise; the lowering calls `switch_rule`*, which
+   takes the clauses as an iterator it can read twice.
+6. *A unit pair gives its location to the store in it* (`effect_value`), as the
+   rule in use does. Nothing can give a sequence a location yet
+   (`Builder::locate` refuses it); source maps in the builder decide on it.
 
 #### T6: forms where OCaml's program does not run
 

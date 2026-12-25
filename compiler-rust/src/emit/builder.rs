@@ -262,6 +262,11 @@ impl List {
     pub(super) fn after(self, base: u32) -> List {
         List { start: self.start + base, len: self.len }
     }
+    /// Its first `len` statements. O(1).
+    pub(super) fn first(self, len: usize) -> List {
+        assert!(len <= self.len(), "{len} statements of a list of {}", self.len);
+        List { start: self.start, len: len as u32 }
+    }
     /// Its slots in `pool`. O(1).
     pub(super) fn of<T>(self, pool: &[T]) -> &[T] {
         &pool[self.start as usize..][..self.len as usize]
@@ -1329,6 +1334,14 @@ impl<'a> Builder<'a> {
     pub fn take(&mut self, list: List, index: usize) -> S<'a> {
         assert!(index < list.len(), "statement {index} of a list of {}", list.len());
         self.pool[list.start as usize + index].take().expect("a statement taken twice")
+    }
+
+    /// Put `statement` where statement `index` of `list` was taken. O(1).
+    /// Panics when it was not.
+    pub(super) fn put(&mut self, list: List, index: usize, statement: S<'a>) {
+        assert!(index < list.len(), "statement {index} of a list of {}", list.len());
+        let old = self.pool[list.start as usize + index].replace(statement);
+        assert!(old.is_none(), "a statement put where one is");
     }
 
     /// The statements of `list` as the body of a program or a function,
