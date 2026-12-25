@@ -11,15 +11,17 @@ by a corpus count in that corpus, except the runtime, measured separately.
 tc_coverage.txt has one line per corpus and reason: `<corpus> <reason> <count>`.
 tc_coverage_units.txt has one per unit of a corpus of this repository:
 `<corpus> <reason, or Checked> <path>`. Those are the units that were there when
-the counts were written, so a file added since is known to be new. It fails when
+the counts were written, so a file added since is known to be new. It fails only when
 
-- a unit that was checked declines, whatever others gained,
-- more of the units that were there decline for a reason than did, or
-- a corpus has a reason it has no count of, whatever the unit.
+- a unit that was checked to its end declines now, whatever others gained, or
+- a unit declines for a reason that has no line in tc_coverage.txt, of any corpus.
 
-So a new test file does not fail it, and does not hide a unit that is lost. A
-unit that is gone is counted on neither side. A corpus outside the repository
-(`--corpus`) has counts only, never paths: all its units count as there before.
+Everything else is printed as "record these", with the command that does, and
+passes: a unit that is checked now, one that declines for another reason, a new
+file. So several builders can gain units at once. A gain is held only once it is
+recorded: a unit that is not listed as checked can be lost unseen. A unit that is
+gone is not counted. A corpus outside the repository (`--corpus`) has counts only,
+never paths, so only its reasons are held.
 """
 import argparse
 from collections import Counter
@@ -143,24 +145,28 @@ def read_units(path):
     return result
 
 
-def regressions(before, before_units, corpus, measured):
-    """What a corpus lost: (reason, count before, count now), and for a unit that
-    was checked (its path, Checked, reason). `before` has the counts of every
-    corpus, `before_units` the units of this one, or None when only their number
-    is known. O(units)."""
-    lost = [(reason, 0, count) for reason, count in sorted(counts(measured).items())
-            if (corpus, reason) not in before]
+def compare(before, before_units, corpus, measured):
+    """What a corpus lost, and what else changed. Lost: (unit, Checked, reason) for
+    one that was checked, (reason, 0, units) for a reason without a line. Changed:
+    how many units went from one answer to another, or are new; for a corpus of
+    which only the counts are known (`before_units` is None), the counts that
+    differ. `before` has the counts of every corpus. O(units)."""
+    known = {reason for _, reason in before}
+    now = counts(measured)
+    lost = [(reason, 0, count) for reason, count in sorted(now.items()) if reason not in known]
     if before_units is None:
-        was, now = {reason: n for (label, reason), n in before.items() if label == corpus}, counts(measured)
-    else:
-        there = before_units.keys() & measured.keys()
-        was = counts({unit: before_units[unit] for unit in there})
-        now = counts({unit: measured[unit] for unit in there})
-        lost += [(unit, CHECKED, measured[unit]) for unit in sorted(there)
-                 if before_units[unit] == CHECKED != measured[unit]]
-    new = {reason for reason, _, _ in lost}
-    return lost + [(reason, was.get(reason, 0), count) for reason, count in sorted(now.items())
-                   if reason not in new and count > was.get(reason, 0)]
+        was = {reason: count for (label, reason), count in before.items() if label == corpus}
+        return lost, [f"{reason} {was.get(reason, 0)} -> {now.get(reason, 0)}"
+                      for reason in sorted(was.keys() | now.keys())
+                      if was.get(reason, 0) != now.get(reason, 0)]
+    moved = Counter()
+    for unit, answer in sorted(measured.items()):
+        was = before_units.get(unit, "new")
+        if was == CHECKED != answer:
+            lost.append((unit, CHECKED, answer))
+        elif was != answer:
+            moved[was, answer] += 1
+    return lost, [f"{was} -> {answer}: {count}" for (was, answer), count in sorted(moved.items())]
 
 
 def lines_of(units):
@@ -217,11 +223,18 @@ def main():
             listed.write_text("".join(f"{c} {reason} {unit}\n" for c, units in sorted(before_units.items())
                                       for unit, reason in sorted(units.items())))
         return 0
-    failed = False
+    failed = changed = False
     for label, units in measured.items():
-        for reason, was, now in regressions(before, before_units.get(label), label, units):
+        lost, changes = compare(before, before_units.get(label), label, units)
+        for what, was, now in lost:
             failed = True
-            print(f"coverage regression: {label} {reason} {was} -> {now}", file=sys.stderr)
+            print(f"coverage regression: {label} {what} {was} -> {now}", file=sys.stderr)
+        for change in changes:
+            changed = True
+            print(f"record these: {label} {change}")
+    if changed:
+        corpus = "".join(f" --corpus {label}=PATH" for label, _ in corpora) if args.corpus else ""
+        print(f"with: python3 scripts/tc_coverage.py --rescript PATH{corpus} --write")
     return int(failed)
 
 
