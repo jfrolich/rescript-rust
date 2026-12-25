@@ -11,14 +11,13 @@ use crate::js_ir::arena::{
     Block, Expr, ExprKind, FunInfo, IdentId, IdentList, JsArena, JsDepsProgram as DepsProgram,
     JsProgram as Program, Stmt, StmtKind, StmtList, StringClauseInfo, VarDecl,
 };
-use crate::js_ir::build::stmt as S;
+use crate::js_ir::build::{expression_has_no_side_effects, stmt as S};
 use crate::js_ir::op::UsedStats;
 use crate::js_ir::walk::{
     Mapper, Visitor, each_child, map_expression_children, map_statement_children, walk_block,
 };
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::js_expr_no_side_effects;
 use super::js_pass_external_shadow::var_may_change;
 
 fn is_lexical_binding_kind(property: LetKind) -> bool {
@@ -475,7 +474,7 @@ impl Visitor for UseCounts {
     fn visit_declaration(&mut self, a: &JsArena, decl: &VarDecl) {
         self.decls.insert(
             decl.ident,
-            decl.value.is_some_and(|v| js_expr_no_side_effects(a, v)),
+            decl.value.is_some_and(|v| expression_has_no_side_effects(a, v)),
         );
     }
 }

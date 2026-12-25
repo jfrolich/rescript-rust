@@ -949,73 +949,6 @@ fn rows_allocates_what_the_calls_of_today_allocate() {
 }
 
 #[test]
-fn a_guard_is_taken_apart_and_rebuilt_over_its_blocks() {
-    // `if (x) { ...; jump }` followed by other statements becomes
-    // `{ if (x) { ...; jump } else { the others } }`, as
-    // `cond.rs::merge_tail_guard` writes it today.
-    for guard in [&[St::Return][..], &[St::Call, St::Throw], &[St::Break]] {
-        for rest in SHAPES {
-            same(
-                |r, u| {
-                    let (yes, no) = (run(r, u, guard), run(r, u, &[]));
-                    let test = r.var(&mut u.b, u.x);
-                    let statement = r.if_plain(&mut u.b, test, yes, no);
-                    assert_eq!(r.stmt_kind(&u.b, &statement), Kind::If);
-                    assert!(!r.is_empty_block(&u.b, &statement));
-                    let last = match guard[guard.len() - 1] {
-                        St::Return => Kind::Return,
-                        St::Throw => Kind::Throw,
-                        St::Break => Kind::Break,
-                        St::Continue => Kind::Continue,
-                        St::Call => Kind::Exp,
-                        St::Empty => Kind::Block,
-                    };
-                    assert_eq!(r.branch_last_kind(&u.b, &statement, false), Some(last));
-                    assert_eq!(r.branch_last_kind(&u.b, &statement, true), None);
-                    let before = r.steps();
-                    let (test, then_, else_) = r.take_if(&mut u.b, statement);
-                    assert_eq!(r.steps() - before, 1);
-                    let empty = else_.expect("built with an else");
-                    assert!(r.is_empty_block(&u.b, &empty));
-                    r.release_stmt(&mut u.b, empty);
-                    let rest = run(r, u, rest);
-                    let else_ = r.block_of(&mut u.b, rest);
-                    let statement = r.if_blocks(&mut u.b, test, then_, else_);
-                    let one = r.list(&mut u.b, 1, std::iter::once(statement));
-                    done(r.block_of(&mut u.b, one));
-                },
-                |u| {
-                    let (yes, no) = (run_today(u, guard), run_today(u, &[]));
-                    let condition = var(&mut u.b, u.x);
-                    let then_ = u.b.block_from_list(yes);
-                    let else_ = u.b.block_from_list(no);
-                    let statement = u.b.new_node(View::SIf { condition, then_, else_: Some(else_) }, 0);
-                    u.b.detach(condition);
-                    u.b.detach(then_);
-                    u.b.release(statement);
-                    let rest = run_today(u, rest);
-                    let else_ = u.b.block_from_list(rest);
-                    let statement = u.b.new_node(View::SIf { condition, then_, else_: Some(else_) }, 0);
-                    built(u.b.new_node(View::SBlock { statements: &[statement] }, 0));
-                },
-            );
-        }
-    }
-}
-
-#[test]
-fn an_if_without_an_else_has_no_last_statement_there() {
-    let mut u = unit();
-    let r = Rows::default();
-    let condition = var(&mut u.b, u.x);
-    let body = run_today(&mut u, &[St::Call, St::Return]);
-    let then_ = u.b.block_from_list(body);
-    let statement = Rows::stmt_from_node(u.b.new_node(View::SIf { condition, then_, else_: None }, 0));
-    assert_eq!(r.branch_last_kind(&u.b, &statement, true), None);
-    assert_eq!(r.branch_last_kind(&u.b, &statement, false), Some(Kind::Return));
-}
-
-#[test]
 fn releasing_a_statement_costs_one_step_per_node() {
     let steps = |size: usize| {
         let mut u = unit();
@@ -1470,28 +1403,33 @@ fn a_statement_is_effect_free_when_everything_below_it_is() {
     // The statements that never are, and an expression statement by its value.
     for (st, free) in [(St::Call, false), (St::Return, true), (St::Break, false), (St::Throw, false)] {
         let statement = statement(&mut r, &mut u, st);
-        assert_eq!(r.effect_free(&u.b, &statement), free, "{st:?}");
+        assert_eq!(r.effect_free(&u.b, &statement, |_, _| false), free, "{st:?}");
     }
     let x = r.var(&mut u.b, u.x);
     let declaration = r.declare(&mut u.b, LetKind::Strict, u.t, Some(x));
-    assert!(!r.effect_free(&u.b, &declaration));
+    assert!(!r.effect_free(&u.b, &declaration, |_, _| false));
+    // Not one that is gone, at any depth.
+    let gone = u.t;
+    assert!(r.effect_free(&u.b, &declaration, |_, var| var == gone));
+    let other = u.x;
+    assert!(!r.effect_free(&u.b, &declaration, |_, var| var == other));
     let debugger = r.debugger(&mut u.b);
-    assert!(!r.effect_free(&u.b, &debugger));
+    assert!(!r.effect_free(&u.b, &debugger, |_, _| false));
     // A compound statement is read until its first effect.
     for shape in SHAPES {
         let list = run(&mut r, &mut u, shape);
         let block = r.block_of(&mut u.b, list);
         let free = shape.iter().all(|st| matches!(st, St::Return));
-        assert_eq!(r.effect_free(&u.b, &block), free, "{shape:?}");
+        assert_eq!(r.effect_free(&u.b, &block, |_, _| false), free, "{shape:?}");
         let (yes, no) = (run(&mut r, &mut u, shape), run(&mut r, &mut u, &[]));
         let test = r.var(&mut u.b, u.x);
         let conditional = r.if_plain(&mut u.b, test, yes, no);
-        assert_eq!(r.effect_free(&u.b, &conditional), free, "if {shape:?}");
+        assert_eq!(r.effect_free(&u.b, &conditional, |_, _| false), free, "if {shape:?}");
         // The test of an `if` is read too.
         let (yes, no) = (run(&mut r, &mut u, &[]), run(&mut r, &mut u, &[]));
         let test = value(&mut r, &mut u, Value::Call);
         let conditional = r.if_plain(&mut u.b, test, yes, no);
-        assert!(!r.effect_free(&u.b, &conditional));
+        assert!(!r.effect_free(&u.b, &conditional, |_, _| false));
     }
     // One step per node read, linear in a nest that has no effect; a nest
     // whose outermost statement list starts with an effect is read no
@@ -1502,7 +1440,7 @@ fn a_statement_is_effect_free_when_everything_below_it_is() {
         let innermost = statement(&mut r, &mut u, if effect { St::Call } else { St::Return });
         let nest = quiet_nest(&mut r, &mut u, depth, innermost);
         let before = r.steps();
-        assert_eq!(r.effect_free(&u.b, &nest), !effect);
+        assert_eq!(r.effect_free(&u.b, &nest, |_, _| false), !effect);
         r.steps() - before
     };
     let (one, two, ten) = (steps(1_000, false), steps(2_000, false), steps(10_000, false));

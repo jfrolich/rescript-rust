@@ -490,8 +490,8 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p test_backend_coverage_test.py
           python3 scripts/test_backend_coverage.py
-      # Units the rewritten type checker declines, per corpus and reason:
-      # a count may fall, never rise.
+      # A unit the rewritten type checker checks may not decline again. Units it
+      # gains are printed, to be recorded.
       - name: Check checker coverage ratchet
         run: |
           python3 scripts/test_tc_coverage.py
@@ -587,12 +587,24 @@ jobs:
         run: |
           node tests/build_tests/js_set_of_literal/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_set_of_literal/input.js
+      # The OCaml compiler writes a reference to a variable of another function
+      # here, so the program is run as well.
+      - name: Run a function the output holds twice
+        run: |
+          node tests/build_tests/copied_function_blocks/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/copied_function_blocks/input.js
       # JavaScript that needs parentheses the OCaml compiler leaves out has no
       # reference output, so it is run, as both printers write it.
       - name: Run JavaScript the OCaml compiler writes without parentheses
         run: |
           node tests/build_tests/js_operand_parentheses/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_operand_parentheses/input.js
+      # The parity fixtures compare the imports as text; here the effects of the
+      # imported modules run, as both printers write them.
+      - name: Run the effects of modules imported statically and dynamically
+        run: |
+          node tests/build_tests/dynamic_import_effects/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/dynamic_import_effects/input.js
 
   # A dependency served from the prebuilt snapshot must give the JavaScript,
   # diagnostics and stored records that compiling it from source gives.

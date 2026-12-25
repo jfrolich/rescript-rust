@@ -679,24 +679,10 @@ pub(crate) fn lookup_type_decl_for_path<'a>(
         return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
-    // Try direct env lookup. For qualified paths, only accept exact
-    // identity matches (`Path.same`) to mirror OCaml's stamp-based lookup.
-    // Name-only equality can pick declarations from different scopes.
-    let exact_env_decl = match path.view() {
-        PathView::Pident(id) => env.find_type_by_ident(id),
-        _ => env.lookup_type(path),
-    };
-    if let Ok(decl) = exact_env_decl {
-        let exact_lookup = match path.view() {
-            PathView::Pident(_) => true,
-            _ => decl
-                .type_path
-                .as_ref()
-                .is_some_and(|decl_path| decl_path.same(path)),
-        };
-        if exact_lookup {
-            return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
-        }
+    if let PathView::Pident(id) = path.view()
+        && let Ok(decl) = env.find_type_by_ident(id)
+    {
+        return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
     // OCaml compiler/ml/ctype.ml:759-762 asks `Env.find_type` for
@@ -3315,8 +3301,7 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
                                 );
                                 Some(sig.clone())
                             }
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_cmi_shared(
                                     ctx, load_paths, alias_path, visiting,
                                 )
@@ -3382,8 +3367,7 @@ fn resolve_module_signature_through_persistent_env_shared(
                     if id.name() == module_name {
                         resolved = match &md.md_type {
                             ModuleType::MtySignature(sig) => Some(sig.clone()),
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_persistent_env_shared(
                                     ctx, alias_path, visiting,
                                 )
@@ -4091,9 +4075,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.find_module_same(id)
-                    .or_else(|_| env.find_module(id.name_atom()))
-                    .ok()
+                env.find_module_same(id).ok()
             };
             module_decl.and_then(|md| match &md.md_type {
                 super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),
@@ -4159,6 +4141,42 @@ fn lookup_raw_module_sig_type(
         SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl.clone())),
         _ => None,
     })
+}
+
+/// `prefixed`, a component's declaration whose manifest names the component
+/// itself, with the manifest of `raw`, the same declaration in the signature
+/// of its module.
+///
+/// `module N = F(Arg)` declares `c<'a> = F(Arg).c<'a>` (compiler/ml/mtype.ml:54-71),
+/// and placing the items of `N` at their paths turns that manifest into
+/// `N.c<'a>`. OCaml prefixes the names the signature binds in the whole
+/// declaration with one substitution and leaves the path `F(Arg).c` alone
+/// (compiler/ml/env.ml:1530-1552). So only the constructor of the manifest
+/// comes from `raw`: the names in the rest of `raw` are those its signature
+/// binds, which mean nothing outside it.
+///
+/// Cost: one copy of the declaration and one type node, for each path once per
+/// module scope (`resolve_type_item_through_env`).
+fn with_source_manifest(
+    ctx: &TypeContext,
+    prefixed: &super::decl::TypeDeclaration,
+    raw: &super::decl::TypeDeclaration,
+) -> super::decl::TypeDeclaration {
+    let mut decl = prefixed.clone();
+    decl.type_private = raw.type_private;
+    decl.type_manifest = raw.type_manifest.map(|source| {
+        let source = ctx.get_desc(ctx.repr(source));
+        let own = prefixed
+            .type_manifest
+            .map(|own| ctx.get_desc(ctx.repr(own)));
+        match (&*source, own.as_deref()) {
+            (TypeDesc::Tconstr { path, .. }, Some(TypeDesc::Tconstr { args, .. })) => {
+                ctx.new_generic_constr(*path, ctx.type_list(args).to_vec())
+            }
+            _ => unreachable!("placing a declaration keeps the shape of its manifest"),
+        }
+    });
+    decl
 }
 
 /// Resolve a dotted type path to its declaration, memoized per module scope.
@@ -4274,7 +4292,14 @@ fn resolve_type_item_through_env_uncached<'a>(
             if let Some((raw_id, raw_decl)) =
                 lookup_raw_module_sig_type(ctx, env, raw_module_path, type_name)
             {
-                return Some((raw_id, super::decl::TypeDeclarationRef::Shared(raw_decl)));
+                return Some((
+                    raw_id,
+                    super::decl::TypeDeclarationRef::owned(with_source_manifest(
+                        ctx,
+                        &resolved_decl,
+                        &raw_decl,
+                    )),
+                ));
             }
         }
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
@@ -4488,7 +4513,8 @@ fn normalize_path_full_inner(
             env.path_starts_with_implicit_opened_component(path);
         if !force_module_lookup_side_effects
             && !path_starts_with_implicit_opened_component
-            && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+            && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+            && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
             && !alias_path.same(path)
         {
             // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
@@ -4577,7 +4603,8 @@ fn normalize_path_full_inner(
 
     if !force_module_lookup_side_effects
         && let PathView::Pdot(parent, module_name, _) = path.view()
-        && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+        && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+        && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
         && !alias_path.same(&path)
     {
         // OCaml compiler/ml/ctype.ml:1367-1372 falls back to
@@ -5050,89 +5077,24 @@ fn try_expand_head_with_mode(
             // hits to unrelated declarations.
             let mut forbid_fallback_manifest_expansion = false;
             let mut local_env_type_is_authoritative = false;
-            let exact_env_decl = match path.view() {
-                PathView::Pident(id) => {
-                    // OCaml compiler/ml/env.ml:800-813 uses
-                    // `IdTbl.find_same` for Pident paths, and ctype.ml:1367-1372
-                    // falls through to normalization only after that exact
-                    // expansion lookup fails. Do not let a same-name local type
-                    // suppress stamp-based expansion for imported aliases.
-                    env.find_type_by_ident(id)
-                }
-                _ => env.lookup_type(&path),
-            };
-            if let Ok(env_decl) = exact_env_decl {
-                let exact_lookup = match path.view() {
-                    PathView::Pident(_) => {
-                        // OCaml abbreviation expansion calls `Env.find_type`,
-                        // whose `Pident` case is exact `IdTbl.find_same`;
-                        // do not use Rust's broader recovery fallback here
-                        // (compiler/ml/env.ml:800-813,862,
-                        // compiler/ml/ctype.ml:1395-1439).
-                        true
-                    }
-                    PathView::Pdot(_, _, _) => {
-                        // OCaml `Env.find_type` resolves every qualified path
-                        // through `find_module_descr` and the parent component
-                        // table (compiler/ml/env.ml:781-813). Even an exact
-                        // declaration cached in Rust's flat Env must take that
-                        // route: a `Papply` parent forces the functor component
-                        // and result substitutions in env.ml:1595-1602 and
-                        // env.ml:1699-1710 before exposing the type.
-                        false
-                    }
-                    PathView::Papply(_, _) => false,
-                };
-                local_env_type_is_authoritative = matches!(path.view(), crate::types::path::PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0)
-                    && exact_lookup;
-                if exact_lookup {
-                    let self_manifest = env_decl.type_manifest.is_some_and(|manifest| {
-                        let manifest = ctx.repr(manifest);
-                        let manifest_desc = ctx.borrow_desc(manifest);
-                        matches!(
-                            &*manifest_desc,
-                            TypeDesc::Tconstr {
-                                path: manifest_path, ..
-                            } if manifest_path.same(&path)
-                        )
-                    });
-                    let alias_backed_parent = match path.view() {
-                        PathView::Pdot(parent, _, _) => {
-                            let mut persistent_env = in_process_module_resolution_env(ctx);
-                            // OCaml compiler/ml/env.ml:800-813 resolves type
-                            // expansions through `find_type_full`, whose
-                            // dotted case descends via env.ml:781-793
-                            // `find_module_descr` and `comp_components`.
-                            // Probe the alias from that component table instead
-                            // of forcing env.ml:865-882 `find_module`.
-                            crate::types::typecore::module_alias_target_for_path(
-                                parent,
-                                env,
-                                &mut persistent_env,
-                                ctx,
-                            )
-                            .is_some()
-                        }
-                        _ => false,
-                    };
-                    if self_manifest && alias_backed_parent {
-                    } else if let Some(manifest) = env_decl.type_manifest {
-                        if can_expand_decl_manifest(env_decl, manifest) {
-                            let params = &env_decl.type_params;
-                            if params.len() == args.len() {
-                                return expand_with_subst(params, manifest);
-                            } else {
-                                forbid_fallback_manifest_expansion = true;
-                            }
-                        } else {
-                            forbid_fallback_manifest_expansion = true;
-                        }
-                    } else {
-                        // Abstract type with no manifest found in env.
-                        // Don't fall through to stamp-based lookup — the env is
-                        // authoritative and this type should NOT be expanded.
-                        forbid_fallback_manifest_expansion = true;
-                    }
+            // OCaml compiler/ml/env.ml:800-813 uses `IdTbl.find_same` for
+            // Pident paths, and ctype.ml:1367-1372 falls through to
+            // normalization only after that exact expansion lookup fails. Do
+            // not let a same-name local type suppress stamp-based expansion
+            // for imported aliases. A qualified path goes through the
+            // components of its module (1b).
+            if let PathView::Pident(id) = path.view()
+                && let Ok(env_decl) = env.find_type_by_ident(id)
+            {
+                local_env_type_is_authoritative = !id.is_persistent() && id.stamp() != 0;
+                // An abstract type without a manifest is not expanded: the
+                // environment is authoritative.
+                forbid_fallback_manifest_expansion = true;
+                if let Some(manifest) = env_decl.type_manifest
+                    && can_expand_decl_manifest(env_decl, manifest)
+                    && env_decl.type_params.len() == args.len()
+                {
+                    return expand_with_subst(&env_decl.type_params, manifest);
                 }
             }
 
@@ -12582,9 +12544,7 @@ pub(crate) fn equal(
         univars: UnivarPairs::default(),
     };
     let snapshot = ctx.snapshot_type_state();
-    let equal =
-        equal_type_expr_lists_without_renaming(ctx, env, &mut state, left.into(), right.into())
-            .is_ok();
+    let equal = eqtype_list(ctx, env, &mut state, left.into(), right.into()).is_ok();
     ctx.restore_type_state(snapshot);
     equal
 }
@@ -12624,7 +12584,7 @@ fn eqtype_rename_vars(
     Ok(())
 }
 
-fn equal_type_exprs_without_renaming_rec(
+fn eqtype(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12714,14 +12674,14 @@ fn equal_type_exprs_without_renaming_rec(
                 .iter()
                 .zip(ctx.type_args(right_args).iter())
             {
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.typ, right.typ)?;
+                eqtype(ctx, env, type_pairs, left.typ, right.typ)?;
             }
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_ret, right_ret)
+            eqtype(ctx, env, type_pairs, left_ret, right_ret)
         }
         (TypeDesc::Ttuple(left_items), TypeDesc::Ttuple(right_items)) => {
             let left_items = *left_items;
             let right_items = *right_items;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12743,7 +12703,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if left_path.same(right_path) => {
             let left_args = *left_args;
             let right_args = *right_args;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12777,13 +12737,7 @@ fn equal_type_exprs_without_renaming_rec(
                 *right_args,
             );
             let (result, compared) = unify_package(ctx, env, left, right, |left, right| {
-                equal_type_expr_lists_without_renaming(
-                    ctx,
-                    env,
-                    type_pairs,
-                    left.into(),
-                    right.into(),
-                )
+                eqtype_list(ctx, env, type_pairs, left.into(), right.into())
             });
             if compared {
                 type_pairs.univars.forget();
@@ -12793,7 +12747,7 @@ fn equal_type_exprs_without_renaming_rec(
         (TypeDesc::Tvariant(left_row), TypeDesc::Tvariant(right_row)) => {
             let left_row = ctx.row_desc(left_row);
             let right_row = ctx.row_desc(right_row);
-            equal_rows_without_renaming(ctx, env, type_pairs, &left_row, &right_row)
+            eqtype_row(ctx, env, type_pairs, &left_row, &right_row)
         }
         (
             TypeDesc::Tobject {
@@ -12807,16 +12761,10 @@ fn equal_type_exprs_without_renaming_rec(
         ) => {
             let left_fields = *left_fields;
             let right_fields = *right_fields;
-            equal_object_fields_without_renaming(ctx, env, type_pairs, left_fields, right_fields)
+            eqtype_fields(ctx, env, type_pairs, left_fields, right_fields)
         }
         (TypeDesc::Tfield { .. }, TypeDesc::Tfield { .. }) => {
-            equal_object_fields_without_renaming(
-                ctx,
-                env,
-                type_pairs,
-                left_expanded,
-                right_expanded,
-            )
+            eqtype_fields(ctx, env, type_pairs, left_expanded, right_expanded)
         }
         (TypeDesc::Tnil, TypeDesc::Tnil) => Ok(()),
         (
@@ -12831,7 +12779,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if vars.is_empty() && right_vars.is_empty() => {
             let left_body = *left_body;
             let right_body = *right_body;
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body)
+            eqtype(ctx, env, type_pairs, left_body, right_body)
         }
         (
             TypeDesc::Tpoly {
@@ -12855,8 +12803,7 @@ fn equal_type_exprs_without_renaming_rec(
             ) else {
                 return Err(TypeError::Unify(vec![]));
             };
-            let result =
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body);
+            let result = eqtype(ctx, env, type_pairs, left_body, right_body);
             type_pairs.univars.leave(saved);
             result
         }
@@ -12872,7 +12819,7 @@ fn equal_type_exprs_without_renaming_rec(
     }
 }
 
-fn equal_type_expr_lists_without_renaming(
+fn eqtype_list(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12883,7 +12830,7 @@ fn equal_type_expr_lists_without_renaming(
         return Err(TypeError::Unify(vec![]));
     }
     for (left_item, right_item) in left.iter().zip(right.iter()) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_item, right_item)?;
+        eqtype(ctx, env, type_pairs, left_item, right_item)?;
     }
     Ok(())
 }
@@ -12896,7 +12843,7 @@ fn expand_head_rigid(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprR
     expanded
 }
 
-fn equal_rows_without_renaming(
+fn eqtype_row(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12911,13 +12858,7 @@ fn equal_rows_without_renaming(
         _ => None,
     };
     if let Some(expanded_right) = expanded_right {
-        return equal_rows_without_renaming(
-            ctx,
-            env,
-            type_pairs,
-            left,
-            &ctx.row_desc(expanded_right),
-        );
+        return eqtype_row(ctx, env, type_pairs, left, &ctx.row_desc(expanded_right));
     }
     let left = row_repr_ref(ctx, left);
     let right = row_repr_ref(ctx, right);
@@ -12935,15 +12876,15 @@ fn equal_rows_without_renaming(
     }
 
     if !btype::static_row(ctx, left) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.row_more, right.row_more)?;
+        eqtype(ctx, env, type_pairs, left.row_more, right.row_more)?;
     }
     for (_, left_field, right_field) in pairs {
-        equal_row_fields_without_renaming(ctx, env, type_pairs, left_field, right_field)?;
+        eqtype_row_field(ctx, env, type_pairs, left_field, right_field)?;
     }
     Ok(())
 }
 
-fn equal_row_fields_without_renaming(
+fn eqtype_row_field(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12956,7 +12897,7 @@ fn equal_row_fields_without_renaming(
         (RowField::Rpresent(None), RowField::Rpresent(None))
         | (RowField::Rabsent, RowField::Rabsent) => Ok(()),
         (RowField::Rpresent(Some(left_ty)), RowField::Rpresent(Some(right_ty))) => {
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, *left_ty, *right_ty)
+            eqtype(ctx, env, type_pairs, *left_ty, *right_ty)
         }
         (
             RowField::Reither {
@@ -12987,15 +12928,9 @@ fn equal_row_fields_without_renaming(
             && !left_types.is_empty()
             && !right_types.is_empty() =>
         {
-            equal_type_exprs_without_renaming_rec(
-                ctx,
-                env,
-                type_pairs,
-                left_types[0],
-                right_types[0],
-            )?;
+            eqtype(ctx, env, type_pairs, left_types[0], right_types[0])?;
             if left_types.len() == right_types.len() {
-                equal_type_expr_lists_without_renaming(
+                eqtype_list(
                     ctx,
                     env,
                     type_pairs,
@@ -13004,22 +12939,10 @@ fn equal_row_fields_without_renaming(
                 )
             } else {
                 for right_ty in right_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        left_types[0],
-                        *right_ty,
-                    )?;
+                    eqtype(ctx, env, type_pairs, left_types[0], *right_ty)?;
                 }
                 for left_ty in left_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        *left_ty,
-                        right_types[0],
-                    )?;
+                    eqtype(ctx, env, type_pairs, *left_ty, right_types[0])?;
                 }
                 Ok(())
             }
@@ -13028,7 +12951,7 @@ fn equal_row_fields_without_renaming(
     }
 }
 
-fn equal_object_fields_without_renaming(
+fn eqtype_fields(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -13047,11 +12970,11 @@ fn equal_object_fields_without_renaming(
     // ctype.ml:3287-3288.
     let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
     if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
-        return equal_object_fields_without_renaming(ctx, env, type_pairs, left, *fields);
+        return eqtype_fields(ctx, env, type_pairs, left, *fields);
     }
 
     let (pairs, missing_left, missing_right) = associate_fields(left_fields, right_fields);
-    equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_rest, right_rest)?;
+    eqtype(ctx, env, type_pairs, left_rest, right_rest)?;
     if !missing_left.is_empty() || !missing_right.is_empty() {
         return Err(TypeError::Unify(vec![]));
     }
@@ -13060,7 +12983,7 @@ fn equal_object_fields_without_renaming(
         if ctx.mutability_repr(f1.mutability) != ctx.mutability_repr(f2.mutability) {
             return Err(TypeError::Unify(vec![]));
         }
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, f1.typ, f2.typ)?;
+        eqtype(ctx, env, type_pairs, f1.typ, f2.typ)?;
     }
     Ok(())
 }
@@ -15950,12 +15873,7 @@ fn nondep_type_rec(
 
     let desc = ctx.get_desc(ty).into_desc();
     let new_desc = match &desc {
-        TypeDesc::Tconstr {
-            path,
-            args,
-            abbrev,
-
-        } => {
+        TypeDesc::Tconstr { path, args, .. } => {
             if path.is_free(mid) {
                 let normalized_path = env.normalize_path_prefix(ctx, path);
                 if normalized_path != *path && !normalized_path.is_free(mid) {
@@ -15974,59 +15892,11 @@ fn nondep_type_rec(
                     cache.insert(ty, result);
                     return Some(result);
                 }
-                // Expand the abbreviation — this is the key operation.
-                // OCaml: expand_abbrev env (newty2 ty.level ty.desc)
-                //
-                let expanded = {
-                    // Prefer direct env lookup for types through the functor
-                    // parameter. OCaml's expand_abbrev uses Env.find_type here;
-                    // using the generic abbreviation cache first can preserve a
-                    // stale self-manifest and fail to eliminate the dependency.
-                    let decl = env.lookup_type(path).ok()?;
-                    // `Env.find_type_expansion` (compiler/ml/env.ml:944-956):
-                    // a private abstract abbreviation without a constructor
-                    // row cannot be expanded, so the dependency stays.
-                    if decl.type_manifest.is_some_and(|body| {
-                        decl.type_private == PrivateFlag::Private
-                            && matches!(decl.type_kind, super::TypeKind::TypeAbstract)
-                            && !super::btype::has_constr_row(ctx, body)
-                    }) {
-                        return None;
-                    }
-                    if let Some(manifest) = decl.type_manifest {
-                        let params = &decl.type_params;
-                        if params.len() == args.len() {
-                            // Substitute params -> args in manifest
-                            let expanded = subst_with_memo(
-                                ctx,
-                                env,
-                                ty,
-                                proper_abbrevs(ctx, path, ctx.type_list(args), *abbrev),
-                                PrivateFlag::Public,
-                                AbbrevApplication {
-                                    params: params.into(),
-                                    body: manifest,
-                                    args: ctx.type_list(args),
-                                },
-                                Clash::Undo,
-                            );
-                            // `Cannot_expand | Unify _ -> raise Not_found`
-                            // (ctype.ml:4437).
-                            expanded.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                .or_else(|| {
-                    // Fall back to the general expand_head machinery for
-                    // aliases that are not directly represented in the local
-                    // module signature.
-                    let temp = ctx.new_generic_type(desc);
-                    try_expand_head(ctx, env, temp)
-                });
+                // `expand_abbrev env (newty2 ty.level ty.desc)`
+                // (compiler/ml/ctype.ml:4428-4437).
+                let copy = ctx.new_type(desc);
+                ctx.set_level(copy, ctx.get_level(ty));
+                let expanded = try_expand_head(ctx, env, copy);
                 match expanded {
                     Some(expanded) => {
                         let expanded = ctx.repr(expanded);

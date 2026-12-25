@@ -470,6 +470,21 @@ impl TypeTable {
         }
     }
 
+    /// `Variance.(mem May_weak)` of parameter `parameter` of the type
+    /// (compiler/ml/ctype.ml:649-658): true for a type whose declaration the
+    /// table does not have (`may_inv`). O(1): two bounds tests and two loads.
+    /// (R5b-1)
+    #[inline]
+    pub fn weak(&self, type_index: u32, parameter: u32) -> bool {
+        match self.variances.get(type_index as usize) {
+            Some(&start) if start != NONE => {
+                let bits = self.occurs[(start + parameter) as usize];
+                bits & super::decl_properties::MAY_WEAK != 0
+            }
+            _ => true,
+        }
+    }
+
     /// `Variance.get_upper v` (compiler/ml/types.ml:125) of parameter
     /// `parameter` of the type: `(co, cn)`, whether it may occur
     /// positively and whether it may occur negatively; `None` for a type
@@ -1568,8 +1583,11 @@ impl Checker {
                 // The occurrence test of `unify_var` (ctype.ml:2757) finds
                 // nothing in a new variable; but in an open group it expands
                 // a type that holds itself, which binds what that needs. Of
-                // uses nested n deep only the outermost is walked.
-                if open && !acyclic {
+                // uses nested n deep only the outermost is walked. After an
+                // earlier parameter was unified it is not new: that can have
+                // put it into the argument (`'p = option<'q>`, used as
+                // `s<'y, 'y>`).
+                if unified || (open && !acyclic) {
                     result = self.occur(param, argument);
                     if result.is_err() {
                         break;
@@ -2270,6 +2288,17 @@ impl Checker {
         }
     }
 
+    /// `abbrev := Mnil` of one constructor, whose memo is at list index `slot`
+    /// (`generalize_expansive`, compiler/ml/ctype.ml:654), and
+    /// [`Checker::cut_chain`] for it as a cleanup does. O(1). (R5b-1)
+    pub(super) fn forget_expansion(&mut self, slot: u32) {
+        let memo = &mut self.g.lists[slot as usize];
+        if memo.0 != NONE {
+            *memo = Ty(NONE);
+            self.cut_chain(slot);
+        }
+    }
+
     /// Lower every node reachable from `root` to at most `level`
     /// (`update_level`, compiler/ml/ctype.ml:584-640). When
     /// `types.scoped` is 0 this is `Graph::lower` plus one compare. Otherwise
@@ -2503,7 +2532,7 @@ impl Checker {
 
     /// O(1) amortized: push one node of a lowering walk on [`Checker::frames`].
     #[inline]
-    fn push_lowering(&mut self, ty: Ty) {
+    pub(super) fn push_lowering(&mut self, ty: Ty) {
         self.frames.push(Frame {
             left: ty,
             right: Ty(NONE),
@@ -2517,7 +2546,7 @@ impl Checker {
     /// an arrow's parameters, then its result). The memo of a constructor
     /// is not a child. An extended node (`TUPLE | EXTENDED`) keeps its
     /// children in its list slots, as a tuple does.
-    fn push_lowering_children(&mut self, node: Node) {
+    pub(super) fn push_lowering_children(&mut self, node: Node) {
         match node.tag() {
             ARROW => {
                 self.push_lowering(Ty(node.a));
@@ -3286,6 +3315,8 @@ type unused<'a> = Unused
         // by such an expansion (CHECKER_REWRITE 8.6, decisions 100, 109).
         assert_eq!(std::mem::size_of::<OwnMemo>(), 16);
         assert_eq!(std::mem::size_of::<Manifest>(), 24);
+        assert_eq!(std::mem::size_of::<Projected>(), 16);
+        assert_eq!(std::mem::size_of::<Projection>(), 16);
         assert_eq!(std::mem::size_of::<Newtype>(), 8);
         assert_eq!(std::mem::size_of::<SimpleMemo>(), 16);
         assert_eq!(std::mem::size_of::<ChainRow>(), 16);

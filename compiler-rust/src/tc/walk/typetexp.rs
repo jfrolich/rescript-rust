@@ -210,7 +210,8 @@ impl StrNames {
     /// The [`Name`] of a string of the unit's arena. One load when the
     /// string was asked for before; else one `NameTable::intern` (one
     /// hash of the text: no index joins a unit's arena and a worker's
-    /// table) and one store. The table grows to the string's index.
+    /// table) and one store. The table grows once a unit, to the arena's
+    /// strings: an identifier has a string of its own at each place it stands.
     /// (R5a-1)
     pub fn name(&mut self, arena: &ParseArena, names: &mut NameTable, text: StrIdx) -> Name {
         let at = text.raw() as usize;
@@ -221,7 +222,8 @@ impl StrNames {
         }
         let name = names.intern(arena.get_string(text));
         if at >= self.by_str.len() {
-            self.by_str.resize(at + 1, NONE);
+            let len = arena.string_count().max(at + 1);
+            self.by_str.resize(len, NONE);
         }
         self.by_str[at] = name.0;
         name
@@ -281,6 +283,9 @@ pub struct AnnotState {
     /// (compiler/ml/typetexp.ml:237), written with `option`: names are the
     /// worker's. (R5a-3)
     pub underscore: u32,
+    /// The [`Name`] of `option`, which the type of an optional field is found
+    /// by ([`Annot::transl_optional`]). (R5b-2)
+    pub option_name: u32,
     /// The declared parameters that are no distinct variables. Here and not
     /// in `decl::Decls`, whose functions hold it mutably while they call the
     /// annotation walk.
@@ -300,7 +305,7 @@ impl AnnotState {
     /// Forget the unit: the rows of its annotations, the two stacks, the
     /// declared parameters of its types (no predefined type has a row: all
     /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
-    /// `option` and `underscore` are the worker's. The pattern names every
+    /// `option`, `option_name` and `underscore` are the worker's. The pattern names every
     /// field. O(1) a pool plus [`TypeVars::reset`] and
     /// [`ForeignTypes::reset`]. (R5a-3)
     pub fn reset(&mut self) {
@@ -312,6 +317,7 @@ impl AnnotState {
             values,
             option: _,
             underscore: _,
+            option_name: _,
             declared,
             foreign,
             path,
@@ -488,21 +494,29 @@ impl Annot<'_> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
         let found = if let Longident::Lident(_) = lid {
             self.st.modules.clear();
-            match self.scopes.find(last) {
-                Some(found) => found,
-                None => {
-                    return Err(self.unbound(
-                        PathError {
-                            kind: PathErrorKind::Unbound,
-                            component: 0,
-                        },
-                        loc,
-                    ));
-                }
-            }
+            self.find_in_scope(last, loc)?
         } else {
-            self.find_path(lid, loc)?
+            self.find_path(Namespace::Type, lid, loc)?
         };
+        self.use_type(found, last, loc)
+    }
+
+    /// The type a name alone finds in scope. 1 step, plus the open layers.
+    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Stop> {
+        let unbound = PathError {
+            kind: PathErrorKind::Unbound,
+            component: 0,
+        };
+        match self.scopes.find(key) {
+            Some(found) => Ok(found),
+            None => Err(self.unbound(unbound, loc)),
+        }
+    }
+
+    /// The end of [`Annot::find_type`]: the uses of what was found for the
+    /// path whose last component is `last` and whose modules are
+    /// [`AnnotState::modules`], and its type index.
+    fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Stop> {
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
         self.scopes.use_found(found, last, loc);
@@ -557,12 +571,17 @@ impl Annot<'_> {
         }
     }
 
-    /// The type a path of two or more components names, its modules used at
+    /// The type or value a path of two or more components names, its modules used at
     /// `loc`; the answer has no layer (the open the path starts in is used
     /// with its first module). 1 step a component to spell the path into
     /// [`AnnotState::path`], then `Scopes::type_path` and
     /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
-    fn find_path(&mut self, lid: &Longident, loc: u32) -> Result<Found, Stop> {
+    pub(super) fn find_path(
+        &mut self,
+        ns: Namespace,
+        lid: &Longident,
+        loc: u32,
+    ) -> Result<Found, Stop> {
         self.st.path.clear();
         let mut rest = lid;
         loop {
@@ -575,7 +594,7 @@ impl Annot<'_> {
         }
         self.st.path.reverse();
         let AnnotState { path, modules, .. } = &mut *self.st;
-        match self.scopes.type_path(path, modules, self.units) {
+        match self.scopes.type_path(ns, path, modules, self.units) {
             Ok(found) => {
                 self.scopes
                     .use_modules(modules, &path[..path.len() - 1], loc);
@@ -674,14 +693,34 @@ impl Annot<'_> {
         result
     }
 
+    /// The label and the location `graph::Param` has for a label: the name
+    /// shifted left with the bit of an optional one, or [`NONE`]. One
+    /// `StrNames::name`.
+    pub fn label(&mut self, label: &ArgLabel) -> (u32, u32) {
+        let (label, optional) = match label {
+            ArgLabel::Nolabel => return (NONE, NONE),
+            ArgLabel::Labelled(label) => (label, 0),
+            ArgLabel::Optional(label) => (label, 1),
+        };
+        let name = self.st.strs.name(self.arena, &mut self.scopes.names, label.txt);
+        (name.0 << 1 | optional, label.loc.0)
+    }
+
     /// The arguments of `node` unified with an instance of the parameters of
     /// its type, for `Decls::settle_parameters`; undone, and `false`, when
-    /// they clash. The cost of [`Annot::unify_instances`]. (R5a-8)
+    /// they clash. The cost of [`Annot::fits`]; for arguments that are no
+    /// instance as they stand, of [`Annot::unify_instances`]. (R5a-8)
     pub fn settle(&mut self, node: Node) -> bool {
         let mark = self.st.values.len();
         let first = node.b as usize + 1;
         let arguments = first..first + node.arity() as usize;
         self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
+        let fits = self.fits(node.a, node.arity(), mark as u32);
+        self.st.values.truncate(mark + node.arity() as usize);
+        if fits {
+            self.st.values.truncate(mark);
+            return true;
+        }
         let start = self.st.declared.of[node.a as usize];
         let trace = self.c.trace.len();
         let token = self.c.g.speculate();
@@ -729,7 +768,7 @@ impl Annot<'_> {
                 if one && other != value {
                     // What the unification of the two leaves.
                     self.c.g.link(value, other);
-                    if self.c.lower(other, right.level).is_err() {
+                    if left.level > right.level && self.c.lower(other, right.level).is_err() {
                         return false;
                     }
                 }
@@ -801,6 +840,38 @@ impl Annot<'_> {
         Ok(ty)
     }
 
+    /// The type of an optional field `x?: styp` of a declaration
+    /// (compiler/ml/typedecl.ml:648-665, 1692): [`Annot::transl_simple_type`] of
+    /// `option<styp>`, written by the compiler with the NAME `option`. So the
+    /// type is the `option` in scope, which the program may have declared
+    /// itself: `type option<'a> = Mine('a)` makes the field a `Mine`, and
+    /// `type option = int` makes `x?: int` an error. No node of the tree is
+    /// made. `loc` is that of `styp` (`typ.ptyp_loc`).
+    ///
+    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`] and
+    /// one node.
+    pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let loc = self.arena.get_core_type(root).ptyp_loc.0;
+        let last = Key::new(Name(self.st.option_name), Namespace::Type);
+        self.st.modules.clear();
+        let found = self.find_in_scope(last, loc)?;
+        let (_, type_index) = self.use_type(found, last, loc)?;
+        // One argument is given. For a type of two parameters or more an `_`
+        // would stand for all, and a declaration refuses it (typetexp.ml:300).
+        if self.c.types.info(type_index).arity != 1 {
+            return Err(Stop::Error);
+        }
+        let ty = self.transl_type(root, Policy::Fixed)?;
+        let base = self.st.values.len();
+        self.st.values.push(ty);
+        let result = self.constructor(type_index, base);
+        self.st.values.truncate(base);
+        self.globalize(true)?;
+        result
+    }
+
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
     /// [`TypeVars::reset`] at the current level, `begin_def`,
     /// [`Annot::transl_simple_type`] without the fixed policy,
@@ -833,7 +904,8 @@ impl Annot<'_> {
     ///
     /// The parser writes nothing else there (264, `assert false`). A
     /// parameter whose attribute changes the warnings declines
-    /// (`WarningAttribute`, 266-270). The names a
+    /// (`WarningAttribute`, 266-270); only a ppx can write one, the grammar has
+    /// no attribute there. The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
     pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {
@@ -948,6 +1020,34 @@ fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] 
 }
 
 impl Annot<'_> {
+    /// The node of type `type_index` over the values from `base` on, its
+    /// arguments (compiler/ml/typetexp.ml:372-389). O(arguments), the lowering
+    /// of each, and [`Annot::unify_params`] for a type without `PLAIN_PARAMS`.
+    fn constructor(&mut self, type_index: u32, base: usize) -> Result<Ty, Stop> {
+        let level = self.c.g.level;
+        let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
+        if plain {
+            for at in base..self.st.values.len() {
+                let arg = self.st.values[at];
+                self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+            }
+        }
+        let count = (self.st.values.len() - base) as u32;
+        let b = self.c.g.lists.len() as u32;
+        self.c.g.lists.push(Ty(NONE));
+        self.c.g.lists.extend_from_slice(&self.st.values[base..]);
+        let constr = self.c.g.push(Node {
+            head: CONSTR | count << 8,
+            level,
+            a: type_index,
+            b,
+        });
+        if !plain {
+            self.unify_params(type_index, base as u32, constr)?;
+        }
+        Ok(constr)
+    }
+
     /// The loop of [`Annot::transl_type`]: the root entered, then while a
     /// frame is on the stack its next child entered or, when it has none
     /// left, the frame left and its node pushed in place of its
@@ -1252,27 +1352,7 @@ impl Annot<'_> {
             // is made and then `Annot::unify_params` runs (typetexp.ml:
             // 373-389).
             CoreTypeDesc::Ptyp_constr(_) => {
-                let type_index = frame.type_index;
-                let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
-                if plain {
-                    for at in base..self.st.values.len() {
-                        let arg = self.st.values[at];
-                        self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
-                    }
-                }
-                let b = self.c.g.lists.len() as u32;
-                self.c.g.lists.push(Ty(NONE));
-                self.c.g.lists.extend_from_slice(&self.st.values[base..]);
-                let constr = self.c.g.push(Node {
-                    head: CONSTR | count << 8,
-                    level,
-                    a: type_index,
-                    b,
-                });
-                if !plain {
-                    self.unify_params(type_index, base as u32, constr)?;
-                }
-                constr
+                self.constructor(frame.type_index, base)?
             }
             CoreTypeDesc::Ptyp_arrow(arrow) => {
                 let (first, _, _) = &**arrow;
@@ -1280,26 +1360,18 @@ impl Annot<'_> {
                 let b = self.c.g.params.len() as u32;
                 for (at, param) in params.iter().enumerate() {
                     let mut ty = self.st.values[base + at];
-                    let (label, loc) = match &param.lbl {
-                        ArgLabel::Nolabel => (NONE, NONE),
-                        ArgLabel::Labelled(label) => {
-                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
-                            (name.0 << 1, label.loc.0)
-                        }
-                        ArgLabel::Optional(label) => {
-                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
-                            let list = self.c.g.lists.len() as u32;
-                            self.c.g.lists.push(Ty(NONE));
-                            self.c.g.lists.push(ty);
-                            ty = self.c.g.push(Node {
-                                head: CONSTR | 1 << 8,
-                                level,
-                                a: self.st.option,
-                                b: list,
-                            });
-                            (name.0 << 1 | 1, label.loc.0)
-                        }
-                    };
+                    let (label, loc) = self.label(&param.lbl);
+                    if matches!(param.lbl, ArgLabel::Optional(_)) {
+                        let list = self.c.g.lists.len() as u32;
+                        self.c.g.lists.push(Ty(NONE));
+                        self.c.g.lists.push(ty);
+                        ty = self.c.g.push(Node {
+                            head: CONSTR | 1 << 8,
+                            level,
+                            a: self.st.option,
+                            b: list,
+                        });
+                    }
                     self.c.g.params.push(Param { ty, label, loc });
                 }
                 let result = self.st.values[base + params.len()];

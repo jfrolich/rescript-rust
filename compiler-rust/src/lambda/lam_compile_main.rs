@@ -15,8 +15,7 @@ use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
 use crate::lambda::lam_pass_alpha_conversion::alpha_conversion;
-use crate::lambda::lam_pass_collect::ExternalArityResolver;
-use crate::lambda::lam_pass_collect::{collect_info_with_external_arity, get_arity};
+use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, collect_info, get_arity};
 use crate::lambda::lam_pass_deep_flatten::deep_flatten;
 use crate::lambda::lam_pass_exits::simplify_exits;
 use crate::lambda::lam_pass_lets_dce::simplify_lets;
@@ -97,24 +96,23 @@ pub fn simplify_in_arena(
 
     // lam_compile_main.ml:148
     let lam = deep_flatten(a, lam, &id_gen);
-    // lam_compile_main.ml:154
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
     // lam_compile_main.ml:159
     let lam = simplify_exits(a, lam, &id_gen);
     // lam_compile_main.ml:161-167
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
     // lam_compile_main.ml:169-174
     let lam = deep_flatten(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
-    // lam_compile_main.ml:175-176
+    // lam_compile_main.ml:175-176. OCaml collects after `simplify_exits`
+    // only; this round is for `alpha_conversion` and asks for no module.
     let lam = deep_flatten(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Read, external_arity);
     // lam_compile_main.ml:180-188
     let lam = alpha_conversion(a, &mut meta, lam, external_arity);
     let lam = simplify_exits(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
     // The second `alpha_conversion` (lam_compile_main.ml:190) rewrote no
     // module of a 3,355-module application and is not run, as in the tree
@@ -129,7 +127,7 @@ pub fn simplify_in_arena(
     // Last, after every pass that can produce `if a then raise e else c`.
     let lam = lam_pass_guard_raises::guard_raises(a, lam);
     // lam_compile_main.ml:212, lam_coercion.ml:196
-    let lam = handle_exports(a, &mut meta, lam, flat_make_paths.is_empty());
+    let lam = handle_exports(a, &mut meta, lam, flat_make_paths.is_empty(), external_arity);
     let arena = std::mem::take(a);
     let mut simplified = Simplified { arena, lam, meta };
     add_flat_make_aliases(&mut simplified, flat_make_paths);
@@ -145,11 +143,17 @@ pub fn simplify_in_arena(
 /// `ends`: no flat `make` alias follows the program. OCaml has the aliases
 /// among the groups when it joins them (lam_compile_main.ml:372), so an
 /// expression before one is a statement of its own.
-fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam, ends: bool) -> Lam {
+fn handle_exports(
+    a: &mut LamArena,
+    meta: &mut LamStats,
+    lam: Lam,
+    ends: bool,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> Lam {
     let mut groups = Vec::new();
     let last = toplevel_groups(a, &mut groups, lam);
     remove_unreachable(a, &mut groups, last);
-    let mut result = bind_exports(a, meta, last);
+    let mut result = bind_exports(a, meta, last, external_arity);
     if ends && matches!(a.node(result), Node::Prim { .. }) {
         join_last_expressions(a, &mut groups);
     }
@@ -168,8 +172,9 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam, ends: bool) -
 /// that starts with an effect, and stays in it: `f(1); r.a` reads `a`. Makes one
 /// group of the expressions that end the program, back to the last one that is
 /// an application: it has an effect, so what is before it cannot change what
-/// stays. One step per group joined, none for a program that ends in an
-/// application.
+/// stays. The arena counts the joins: each statement keeps a counter of loop
+/// labels of its own (lam_compile_main.ml:53-63). One step per group joined,
+/// none for a program that ends in an application.
 fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
     while let [.., Group::Nop(before), Group::Nop(last)] = groups[..] {
         let first = match a.node(last) {
@@ -180,7 +185,7 @@ fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
             return;
         }
         groups.pop();
-        let joined = a.seq_raw(before, last);
+        let joined = a.join_statements(before, last);
         *groups.last_mut().expect("the group before") = Group::Nop(joined);
     }
 }
@@ -409,8 +414,14 @@ fn toplevel_groups(a: &LamArena, groups: &mut Vec<Group>, mut lam: Lam) -> Lam {
 }
 
 /// `Lam_coercion.handle_exports` on the trailing module-export block `lam`.
-/// O(exports); any other term is given back.
-fn bind_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
+/// O(exports), plus `get_arity` of each that is no variable; any other term is
+/// given back.
+fn bind_exports(
+    a: &mut LamArena,
+    meta: &mut LamStats,
+    lam: Lam,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> Lam {
     match a.node(lam) {
         Node::Prim { args, info }
             if matches!(
@@ -448,7 +459,8 @@ fn bind_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
                     // lam_coercion.ml:122-157
                     None => {
                         let new_id = export_id.rename(&meta.id_gen);
-                        let arity = get_arity(a, meta, arg);
+                        // Asked here, before anything is lowered.
+                        let arity = get_arity(a, &meta.ident_tbl, arg, Query::Ask, external_arity);
                         if !arity.first_arity_na() {
                             let lambda = matches!(a.node(arg), Node::Function { .. })
                                 .then_some((arg, RecFlag::NonRec));
@@ -740,7 +752,10 @@ fn append_aliases(a: &mut LamArena, lam: Lam, aliases: &[(Ident, Lam)]) -> Lam {
 
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
 /// (lam_stats_export.ml:32-49) over the final metadata.
-pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
+pub fn cmj_export_arities(
+    s: &Simplified,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> AHashMap<String, CmjExportArity> {
     let (a, meta) = (&s.arena, &s.meta);
     let mut bindings: Vec<(Ident, Lam)> = Vec::new();
     let mut lam = s.lam;
@@ -778,7 +793,9 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
                     .iter()
                     .map(|item| match item {
                         Element::Na => Arity::na(),
-                        Element::SimpleForm(lam) => get_arity(a, meta, *lam),
+                        Element::SimpleForm(lam) => {
+                            get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity)
+                        }
                     })
                     .collect();
                 arities.insert(name, CmjExportArity::Submodule(items));
@@ -795,7 +812,10 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
                 if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), args, _)) =
                     a.as_prim(value)
                 {
-                    let items = args.iter().map(|lam| get_arity(a, meta, *lam)).collect();
+                    let items = args
+                        .iter()
+                        .map(|lam| get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity))
+                        .collect();
                     arities.insert(name, CmjExportArity::Submodule(items));
                 }
             }
@@ -827,7 +847,7 @@ mod regression_tests {
     }
 
     fn run(input: Lambda, paths: &[FlatMakePath]) -> Simplified {
-        simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None, paths)
+        simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_: &_, _: &str| None, paths)
     }
     fn export_values(result: &Simplified) -> Vec<(Ident, Lambda)> {
         let mut groups = AHashMap::new();
@@ -1100,6 +1120,7 @@ mod regression_tests {
             let nodes = a.node_count();
             join_last_expressions(&mut a, &mut groups);
             assert_eq!((groups.len(), a.node_count() - nodes), (1, n - 1));
+            assert_eq!(a.joined_statements() as usize, n - 1);
         };
         std::thread::Builder::new()
             .stack_size(256 * 1024)

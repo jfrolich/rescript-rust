@@ -158,7 +158,7 @@ fn published_digest(unit: &crate::cmi::portable_types::PortablePersStruct) -> [u
 /// request costs stored-graph materialization (if needed) plus [`from_old`],
 /// and hashes the unit name/deprecation bytes. It allocates one cached Arc;
 /// ordinary old-checker registration and loading never request conversion.
-pub(crate) fn published_segment(
+pub fn published_segment(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
     ctx: &crate::types::context::TypeContext,
 ) -> Result<std::sync::Arc<Segment>, String> {
@@ -1246,7 +1246,9 @@ impl<'g> Convert<'g> {
     }
 
     /// O(exports · log exports): each signature's table sorted by name and
-    /// namespace, the latest of one name and namespace kept.
+    /// namespace, the latest of one name and namespace kept. Of constructors
+    /// and labels all are, the latest first (`add_to_tbl`,
+    /// compiler/ml/env.ml:1633-1635): the type picks among them.
     fn export_tables(&mut self) -> (Vec<ExportItem>, Vec<ChildTable>) {
         let mut exports = std::mem::take(&mut self.exports);
         exports.sort_unstable_by_key(|export| {
@@ -1257,7 +1259,11 @@ impl<'g> Convert<'g> {
                 std::cmp::Reverse(export.order),
             )
         });
-        exports.dedup_by_key(|export| (export.table, export.name, export.kind as u8));
+        exports.dedup_by(|export, kept| {
+            let member = matches!(export.kind, ExportKind::Constructor | ExportKind::Label);
+            let key = |export: &Export| (export.table, export.name, export.kind as u8);
+            !member && key(export) == key(kept)
+        });
         let mut children = vec![ChildTable::default(); self.rows.signatures.len()];
         let mut items = Vec::with_capacity(exports.len());
         for export in &exports {

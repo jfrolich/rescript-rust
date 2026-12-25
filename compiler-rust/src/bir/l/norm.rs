@@ -101,9 +101,8 @@ enum Folded {
 
 /// Rows N1 and N2: `LamArena::fold_prim`, same tests in the same order.
 fn fold(b: &Bir, p: &Primitive, args: &[&Constant]) -> Option<Folded> {
-    // The legacy fold parses the spelling with Rust's parser, not OCaml's.
     let float = |c: &Constant| match c {
-        Constant::Float(f) => b.text(f.spelling()).parse::<f64>().ok(),
+        Constant::Float(f) => crate::ocaml_float::float_of_string(b.text(f.spelling())),
         _ => None,
     };
     match *args {
@@ -327,13 +326,10 @@ fn bool_const(b: &Bir, node: NodeId) -> Option<bool> {
     }
 }
 
-/// `LamArena::has_boolean_type`: the primitive of a boolean-valued node.
-fn boolean_prim(b: &Bir, node: NodeId) -> Option<PrimId> {
-    let View::Prim { primitive, .. } = b.view(node) else {
-        return None;
-    };
+/// `LamArena::has_boolean_type`.
+fn is_boolean(primitive: &Primitive) -> bool {
     matches!(
-        b.primitive(primitive).primitive,
+        primitive,
         Primitive::Pnot
             | Primitive::Psequand
             | Primitive::Psequor
@@ -345,7 +341,52 @@ fn boolean_prim(b: &Bir, node: NodeId) -> Option<PrimId> {
             | Primitive::Pbigintcomp(_)
             | Primitive::Pstringcomp(_)
     )
-    .then_some(primitive)
+}
+
+/// The primitive of a boolean-valued node.
+fn boolean_prim(b: &Bir, node: NodeId) -> Option<PrimId> {
+    let View::Prim { primitive, .. } = b.view(node) else {
+        return None;
+    };
+    is_boolean(&b.primitive(primitive).primitive).then_some(primitive)
+}
+
+/// What `&&` or `||` is in a return continuation, where it is compiled as
+/// `If(l, r, false)` or `If(l, true, r)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InReturn {
+    /// That conditional.
+    Conditional,
+    /// One of its operands.
+    Operand(NodeId),
+    /// The value that skips the right operand.
+    Default,
+}
+
+/// `Lambda.sequand` and `Lambda.sequor` (lambda.ml:1238-1241) by the rows of
+/// `if_` that a constant operand reaches, N4 and N6, with nothing built: an
+/// operand that says nothing goes, `(a && b) && true` is `a && b`. No constant
+/// `assertfalse` is made, so N5 has nothing to do. Cost: O(1), and one step for
+/// each `Some` around a constant on the left. The nodes are read in `nodes`;
+/// `pools` has their constants and primitives.
+pub(crate) fn in_return(nodes: &Bir, pools: &Bir, and: bool, left: NodeId, right: NodeId) -> InReturn {
+    let l = nodes.view(left);
+    if let View::Const { value } = l {
+        return match eval_as_bool(pools, pools.constant(value)) {
+            Some(truth) if truth == and => InReturn::Operand(right),
+            Some(_) => InReturn::Default,
+            None => InReturn::Conditional,
+        };
+    }
+    match (l, nodes.view(right)) {
+        (View::Prim { primitive, .. }, View::Const { value })
+            if matches!(pools.constant(value), Constant::Bool(value) if *value == and)
+                && is_boolean(&pools.primitive(primitive).primitive) =>
+        {
+            InReturn::Operand(left)
+        }
+        _ => InReturn::Conditional,
+    }
 }
 
 /// Rows N4 to N7: `LamArena::if_`.
@@ -1154,12 +1195,23 @@ mod tests {
             }),
             &[(N1, 1)],
         );
-        for spelling in ["3.7", "-0.5", "1e40", "nan", "0x1p3", "1_0.0"] {
-            agrees(|a, smart| {
-                let f = a.const_(C::Float(spelling.to_owned()));
-                prim(a, smart, Primitive::Pintoffloat, &[f])
-            });
+        for spelling in ["3.7", "-0.5", "1e40", "0x1p3", "1_0.0"] {
+            only(
+                agrees(|a, smart| {
+                    let f = a.const_(C::Float(spelling.to_owned()));
+                    prim(a, smart, Primitive::Pintoffloat, &[f])
+                }),
+                &[(N1, 1)],
+            );
         }
+        // No number: OCaml's parser refuses it.
+        only(
+            agrees(|a, smart| {
+                let f = a.const_(C::Float("0b1.5".to_owned()));
+                prim(a, smart, Primitive::Pintoffloat, &[f])
+            }),
+            &[],
+        );
         // Not a fold: negating a variable.
         only(
             agrees(|a, smart| {

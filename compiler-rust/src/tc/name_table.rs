@@ -99,7 +99,10 @@ impl NameTable {
     fn find_hashed(&self, hash: u64, wanted: &[u8]) -> Option<Name> {
         self.table
             .find(hash, |&name| {
-                span_text(&self.bytes, self.spans[name as usize]).as_bytes() == wanted
+                // The bytes, without the test for character boundaries that a
+                // slice of a `str` makes.
+                let (start, len) = self.spans[name as usize];
+                self.bytes.as_bytes()[start as usize..(start + len) as usize] == *wanted
             })
             .map(|&name| Name(name))
     }

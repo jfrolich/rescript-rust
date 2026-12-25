@@ -10,11 +10,42 @@ pub(crate) mod steps;
 /// The driver logs the variant's name as `Debug` prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Declined {
+pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// A `let` or an expression that stands alone. (R5b)
+    /// An expression that stands alone, `let rec`, a default, a sequence, an
+    /// annotation in an expression. (R5b-1)
     Expression,
+    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
+    RecordRest,
+    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
+    Labels,
+    /// JSX, and a component. (R5b-3)
+    Jsx,
+    /// A match whose cases must be checked. (R5b-4)
+    Exhaustiveness,
+    /// A template, plain or tagged. (R5b-6)
+    Template,
+    /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
+    Dict,
+    /// `async` and `await`. (R5b-6)
+    Async,
+    /// `while`, `for`, `break`, `continue`. (R5b-6)
+    Loop,
+    /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
+    Raw,
+    /// `try`, `assert`, an exception pattern. (R5b-6)
+    Try,
+    /// A polymorphic variant, built or matched. (R6b)
+    VariantExpression,
+    /// An object, a member of one read or written. (R6b)
+    ObjectExpression,
+    /// `(e :> t)`. (R6b)
+    Coercion,
+    /// `(type t) => ..`. (R6c)
+    Newtype,
+    /// `module(M)`, built or matched. (R6d)
+    Pack,
     /// `module M = ..`. (R5b, functors R6d)
     Module,
     /// `module rec`. (R6d)
@@ -70,10 +101,11 @@ pub(crate) enum Declined {
     /// A published alias has more components waiting than
     /// `names::Scopes::module_shape` keeps.
     ModulePath,
+    /// The expansions of a declaration's parameters need more steps or more
+    /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
+    ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `x?: t`. (R6e)
-    OptionalField,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
@@ -88,7 +120,7 @@ pub(crate) enum Declined {
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
 /// 10.2, decision 1); nothing is kept for the error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     Declined(Declined),
     Error,
 }
@@ -168,7 +200,19 @@ pub(crate) mod decl_regular;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
-pub(crate) mod unit;
+// R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
+// allowance is for what a later slice reads first; the slice that owns a file
+// takes it off.
+#[allow(dead_code)]
+pub(crate) mod members;
+#[allow(dead_code)]
+pub(crate) mod pattern;
+#[allow(dead_code)]
+pub(crate) mod possible;
+#[allow(dead_code)]
+pub(crate) mod exhaust;
+mod generalize;
+pub mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -185,6 +229,18 @@ mod differential;
 mod owed_tests;
 #[cfg(test)]
 mod unit_tests;
+// The oracle of generated units with values, and the tests of the walk.
+#[cfg(test)]
+mod walk_oracle;
+#[cfg(test)]
+mod walk_tests;
+// The same for constructors, records, patterns and `switch`. (R5b-2)
+#[cfg(test)]
+mod member_oracle;
+#[cfg(test)]
+mod member_tests;
+#[cfg(test)]
+mod driver_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]

@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 
 use crate::ident::Ident;
+use crate::ocaml_float::float_of_string;
 use crate::parse_arena::{LidentIdx, LocIdx};
 use crate::parser::ast::ClosedFlag;
 use crate::types::MutableFlag;
@@ -191,6 +192,9 @@ pub(crate) enum Desc<'a> {
     },
     Array(Vec<P>),
     Or(P, P),
+    /// A dict pattern of a counter-example ([`Parmatch::import_owned`]). The
+    /// patterns of the cases have none: they are lowered to records first.
+    Dict,
 }
 
 #[derive(Debug, Clone)]
@@ -204,11 +208,33 @@ pub(crate) struct Node<'a> {
     pub src: Option<&'a Pattern>,
 }
 
+/// Only `Parmatch::do_match` meets a dict pattern: every other walk reads the
+/// patterns of the cases, which were lowered.
+fn dict_in_a_case() -> ! {
+    crate::misc::fatal_error("Parmatch.normalize_pat: dict pattern")
+}
+
 /// Pattern matrices (`pattern list list`).
 pub(crate) type Row = Vec<P>;
 
 /// Sub-pattern lists paired up for a comparison; small enough to stay inline.
 type PatArgs = smallvec::SmallVec<[P; 8]>;
+
+/// Where the sub-patterns of an imported pattern are looked up.
+pub(crate) trait PatSource<'a> {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern;
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx];
+}
+
+impl<'a> PatSource<'a> for &'a TypedArena {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern {
+        TypedArena::pattern(self, idx)
+    }
+
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx] {
+        TypedArena::pattern_list(self, list)
+    }
+}
 
 /// The arena and algorithms.
 pub(crate) struct Parmatch<'a, O: Oracle> {
@@ -220,6 +246,11 @@ pub(crate) struct Parmatch<'a, O: Oracle> {
     extra: P,
     zero: P,
 }
+
+/// `Parmatch.normalize_pat` has no answer (parmatch.ml:660-661): the pattern is
+/// a dict pattern, or an or-pattern under an alias.
+#[derive(Debug)]
+struct NoNormalForm;
 
 /// `Empty` (parmatch.ml:321): an empty or-pattern was requested.
 #[derive(Debug)]
@@ -251,6 +282,15 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             None,
         );
         pm
+    }
+
+    /// `satisfiable [[p]] [q]`, the last case of `le_pat` (parmatch.ml:1767):
+    /// whether `q` matches a value that `p` does not. The sub-patterns of
+    /// both are in `source`.
+    pub fn satisfiable_beside<S: PatSource<'a>>(&mut self, source: &S, p: &'a Pattern, q: &'a Pattern) -> bool {
+        let p = self.import_from(source, p);
+        let q = self.import_from(source, q);
+        self.satisfiable(&[vec![p]], &[q])
     }
 
     /// `irrefutable pat` (parmatch.ml:2260): `le_pat pat omega`.
@@ -317,23 +357,29 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     /// Import a typed-tree pattern.
     pub fn import(&mut self, pat: &'a Pattern) -> P {
         let ta = self.ta;
+        self.import_from(&ta, pat)
+    }
+
+    /// Import a pattern whose sub-patterns are in `ta`. Cost: one node per
+    /// pattern node.
+    fn import_from<S: PatSource<'a>>(&mut self, ta: &S, pat: &'a Pattern) -> P {
         let desc = match &pat.pat_desc {
             PatternDesc::Tpat_any => Desc::Any,
             PatternDesc::Tpat_var(_, _) => Desc::Var(VarKind::Source),
-            PatternDesc::Tpat_alias(inner, _, _) => Desc::Alias(self.import(ta.pattern(*inner))),
+            PatternDesc::Tpat_alias(inner, _, _) => Desc::Alias(self.import_from(ta, ta.pattern(*inner))),
             PatternDesc::Tpat_constant(c) => Desc::Constant(Cow::Borrowed(c)),
             PatternDesc::Tpat_interval(lo, hi) => Desc::Interval(lo.constant(), hi.constant()),
             PatternDesc::Tpat_tuple(items) => {
-                Desc::Tuple(ta.patterns(*items).map(|item| self.import(item)).collect())
+                Desc::Tuple(ta.pattern_list(*items).iter().map(|item| self.import_from(ta, ta.pattern(*item))).collect())
             }
             PatternDesc::Tpat_construct(lid, cstr, args) => Desc::Construct {
                 lid: Some(*lid),
                 cstr: std::sync::Arc::clone(cstr),
-                args: ta.patterns(*args).map(|arg| self.import(arg)).collect(),
+                args: ta.pattern_list(*args).iter().map(|arg| self.import_from(ta, ta.pattern(*arg))).collect(),
             },
             PatternDesc::Tpat_variant(label, arg, _) => Desc::Variant {
                 label: Cow::Borrowed(label.as_str()),
-                arg: arg.map(|arg| self.import(ta.pattern(arg))),
+                arg: arg.map(|arg| self.import_from(ta, ta.pattern(arg))),
             },
             PatternDesc::Tpat_record(fields, closed, rest) => Desc::Record {
                 fields: fields
@@ -341,7 +387,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     .map(|(lid, lbl, p, opt)| Field {
                         lid: Some(*lid),
                         lbl: Cow::Borrowed(lbl),
-                        pat: self.import(ta.pattern(*p)),
+                        pat: self.import_from(ta, ta.pattern(*p)),
                         opt: *opt,
                     })
                     .collect(),
@@ -349,13 +395,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 has_rest: rest.is_some(),
             },
             PatternDesc::Tpat_array(items) => {
-                Desc::Array(ta.patterns(*items).map(|item| self.import(item)).collect())
+                Desc::Array(ta.pattern_list(*items).iter().map(|item| self.import_from(ta, ta.pattern(*item))).collect())
             }
             // Callers lower dict patterns to records first (`Dict_pattern`).
             PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Parmatch.import: dict pattern"),
             PatternDesc::Tpat_or(left, right, _) => Desc::Or(
-                self.import(ta.pattern(*left)),
-                self.import(ta.pattern(*right)),
+                self.import_from(ta, ta.pattern(*left)),
+                self.import_from(ta, ta.pattern(*right)),
             ),
         };
         self.push(
@@ -649,17 +695,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
 
 /// `const_compare x y` (parmatch.ml:222-229).
 pub(crate) fn const_compare(x: &Constant, y: &Constant) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
     match (x, y) {
         (Constant::Float(f1), Constant::Float(f2)) => {
-            let (a, b) = (parse_ocaml_float(f1), parse_ocaml_float(f2));
-            // OCaml's polymorphic `compare` on floats: nan is equal to itself
-            // and smaller than any other float.
-            match (a.is_nan(), b.is_nan()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            match (float_of_string(f1), float_of_string(f2)) {
+                (Some(a), Some(b)) => a.partial_cmp(&b).expect("a float literal is not nan"),
+                // `0b1.5`: OCaml stops with `Failure "float_of_string"`.
+                // Here such a literal is its own value.
+                (a, b) => a.is_some().cmp(&b.is_some()).then_with(|| f1.cmp(f2)),
             }
         }
         (Constant::BigInt(s1, b1), Constant::BigInt(s2, b2)) => {
@@ -724,12 +766,6 @@ pub(crate) fn make_int_range(p: &Pattern, lo: i64, hi: i64) -> Pattern {
         PatternDesc::Tpat_interval(crate::types::typedtree::IntervalBound::from_constant(konst(lo)), crate::types::typedtree::IntervalBound::from_constant(konst(hi)))
     };
     q
-}
-
-/// OCaml `float_of_string` for the float literals kept in the typed tree.
-fn parse_ocaml_float(text: &str) -> f64 {
-    let cleaned: String = text.chars().filter(|c| *c != '_').collect();
-    cleaned.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// `Bigint_utils.compare` (compiler/ml/bigint_utils.ml:77-96).
@@ -955,6 +991,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 self.make_pat_like(desc, q)
             }
             Desc::Or(..) => crate::misc::fatal_error("Parmatch.normalize_pat"),
+            Desc::Dict => dict_in_a_case(),
         }
     }
 
@@ -1600,7 +1637,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                         .iter()
                         .filter_map(|(q, _)| match self.desc(*q) {
                             Desc::Constant(c) => match c.as_ref() {
-                                Constant::Float(f) => Some(parse_ocaml_float(f)),
+                                Constant::Float(f) => float_of_string(f),
                                 _ => None,
                             },
                             _ => None,
@@ -1666,6 +1703,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Any | Desc::Var(_) | Desc::Constant(_) | Desc::Interval(..) => true,
             Desc::Alias(p) => self.has_instance(p),
             Desc::Or(p1, p2) => self.has_instance(p1) || self.has_instance(p2),
+            Desc::Dict => dict_in_a_case(),
             Desc::Construct { args: ps, .. } | Desc::Tuple(ps) | Desc::Array(ps) => {
                 self.has_instances(&ps)
             }
@@ -1874,9 +1912,12 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 .exhaust_gadt_aux(count, ext, &extra, n.saturating_sub(1))
                 .map(|rows| rows.into_iter().map(|row| prepend(q0, &row)).collect());
         }
-        // `try_many_gadt try_non_omega constrs`: results appended in order.
-        let mut before: ExhaustResult = None;
-        for (p, pss) in &constrs {
+        // `try_many_gadt try_non_omega constrs` (parmatch.ml:1335-1337): OCaml
+        // evaluates `rappend (f x) (try_many_gadt f rest)` from the right, so
+        // the last constructor spends the count first. The results are
+        // appended in order.
+        let mut results = Vec::with_capacity(constrs.len());
+        for (p, pss) in constrs.iter().rev() {
             let r = if self.is_absent_pat(*p) {
                 None
             } else {
@@ -1888,8 +1929,9 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                             .collect()
                     })
             };
-            before = rappend(before, r);
+            results.push(r);
         }
+        let before = results.into_iter().rev().fold(None, rappend);
         if self.full_match(false, &constrs) && !self.should_extend(ext, &constrs) {
             return before;
         }
@@ -2470,8 +2512,6 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
 // ---------------------------------------------------------------------------
 
 impl<'a, O: Oracle> Parmatch<'a, O> {
-    /// Import an owned typed pattern (a counter-example), without a source
-    /// reference.
     /// Import a counter-example returned by [`Oracle::pred`], whose
     /// sub-patterns are in the oracle's scratch arena, without a source
     /// reference.
@@ -2506,8 +2546,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 has_rest: rest.is_some(),
             },
             PatternDesc::Tpat_array(items) => Desc::Array(self.import_scratch_list(*items)),
-            // Callers lower dict patterns to records first (`Dict_pattern`).
-            PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Parmatch.import: dict pattern"),
+            PatternDesc::Tpat_dict(_) => Desc::Dict,
             PatternDesc::Tpat_or(left, right, _) => {
                 Desc::Or(self.import_scratch(*left), self.import_scratch(*right))
             }
@@ -2547,6 +2586,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             None => self.oracle.none_type(),
         };
         let desc = match node.desc {
+            Desc::Dict => dict_in_a_case(),
             Desc::Any | Desc::Var(VarKind::Extra) => PatternDesc::Tpat_any,
             Desc::Var(VarKind::Source) => match node.src.map(|src| &src.pat_desc) {
                 Some(PatternDesc::Tpat_var(id, name)) => PatternDesc::Tpat_var(*id, name.clone()),
@@ -2642,17 +2682,25 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     }
 
     /// `do_match pss qs` (parmatch.ml:1835-1856).
-    fn do_match(&mut self, pss: Vec<(Row, LocIdx)>, qs: &[P]) -> Option<LocIdx> {
+    /// It reads `qs` to the end, also when no row is left, so a dict pattern
+    /// fails wherever it stands, but not behind the left side of an or-pattern
+    /// that matches.
+    fn do_match(
+        &mut self,
+        pss: Vec<(Row, LocIdx)>,
+        qs: &[P],
+    ) -> Result<Option<LocIdx>, NoNormalForm> {
         let Some((&q, qs_rest)) = qs.split_first() else {
-            return match pss.first() {
+            return Ok(match pss.first() {
                 Some((row, loc)) if row.is_empty() => Some(*loc),
                 _ => None,
-            };
+            });
         };
         match self.desc(q).clone() {
-            Desc::Or(q1, q2) => self
-                .do_match(pss.clone(), &prepend(q1, qs_rest))
-                .or_else(|| self.do_match(pss, &prepend(q2, qs_rest))),
+            Desc::Or(q1, q2) => match self.do_match(pss.clone(), &prepend(q1, qs_rest))? {
+                None => self.do_match(pss, &prepend(q2, qs_rest)),
+                found => Ok(found),
+            },
             Desc::Any => {
                 // do_filter_var: stops at the first empty row.
                 let mut filtered = Vec::new();
@@ -2665,6 +2713,13 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 self.do_match(filtered, qs_rest)
             }
             _ => {
+                let mut head = q;
+                while let Desc::Alias(inner) = self.desc(head) {
+                    head = *inner;
+                }
+                if matches!(self.desc(head), Desc::Dict | Desc::Or(..)) {
+                    return Err(NoNormalForm);
+                }
                 let q0 = self.normalize_pat(q);
                 let filtered = self.do_filter_one(q0, pss);
                 let mut row = self.simple_match_args(q0, q);
@@ -2702,10 +2757,14 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
     }
 
     /// `check_partial_all v casel` (parmatch.ml:1858-1862).
-    fn check_partial_all(&mut self, v: &Pattern, casel: &[CaseRef<'a>]) -> Option<LocIdx> {
+    fn check_partial_all(
+        &mut self,
+        v: &Pattern,
+        casel: &[CaseRef<'a>],
+    ) -> Result<Option<LocIdx>, NoNormalForm> {
         // initial_all raises NoGuard when no clause has a guard.
         if casel.iter().all(|case| !case.guarded) {
-            return None;
+            return Ok(None);
         }
         let pss: Vec<(Row, LocIdx)> = casel
             .iter()
@@ -2718,6 +2777,33 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             .collect();
         let v = self.import_owned(v);
         self.do_match(pss, &[v])
+    }
+
+    /// The text of the warning about the missing case `v`
+    /// (parmatch.ml:2110-2134).
+    fn partial_match_text(
+        &mut self,
+        v: &Pattern,
+        casel: &[CaseRef<'a>],
+        hint: Option<&str>,
+    ) -> Result<String, NoNormalForm> {
+        let mut text = String::from("| ");
+        text.push_str(&self.oracle.print_pattern(v));
+        if self.check_partial_all(v, casel)?.is_some() {
+            text.push_str("\n(However, some guarded clause may match this value.)");
+        }
+        if contains_extension(self.oracle.scratch(), v) {
+            text.push_str(
+                "\nMatching over values of extensible variant types (the *extension* above)\nmust include a wild card pattern in order to be exhaustive.",
+            );
+        }
+        if let Some(hint) = hint
+            && !hint.is_empty()
+        {
+            text.push_str("\n\n  ");
+            text.push_str(hint);
+        }
+        Ok(text)
     }
 
     /// `do_check_partial ?partial_match_warning_hint ~pred exhaust loc casel pss`
@@ -2747,22 +2833,10 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     .oracle
                     .is_active(&ParmatchWarning::PartialMatch(String::new()))
                 {
-                    let mut errmsg = String::from("| ");
-                    errmsg.push_str(&self.oracle.print_pattern(&v));
-                    if self.check_partial_all(&v, casel).is_some() {
-                        errmsg.push_str("\n(However, some guarded clause may match this value.)");
-                    }
-                    if contains_extension(self.oracle.scratch(), &v) {
-                        errmsg.push_str(
-                            "\nMatching over values of extensible variant types (the *extension* above)\nmust include a wild card pattern in order to be exhaustive.",
-                        );
-                    }
-                    if let Some(hint) = hint
-                        && !hint.is_empty()
-                    {
-                        errmsg.push_str("\n\n  ");
-                        errmsg.push_str(hint);
-                    }
+                    // `try .. with _ -> ""` (parmatch.ml:2109-2136). Of what it
+                    // catches only `check_partial_all` can fail: the printer
+                    // and `contains_extension` answer for every pattern.
+                    let errmsg = self.partial_match_text(&v, casel, hint).unwrap_or_default();
                     self.oracle.warn(loc, ParmatchWarning::PartialMatch(errmsg));
                 }
                 Partiality::Partial
@@ -2884,6 +2958,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Variant { arg, .. } => arg.iter().copied().collect(),
             Desc::Record { fields, .. } => fields.iter().map(|f| f.pat).collect(),
             Desc::Or(p1, p2) => vec![*p1, *p2],
+            Desc::Dict => dict_in_a_case(),
         }
     }
 
@@ -2964,6 +3039,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 Desc::Alias(p) => todo.push((*p, ty)),
                 Desc::Tuple(ps) | Desc::Array(ps) => todo.extend(ps.iter().map(|p| (*p, ty))),
                 Desc::Or(p1, p2) => todo.extend([(*p1, ty), (*p2, ty)]),
+                Desc::Dict => dict_in_a_case(),
                 Desc::Variant { arg, .. } => todo.extend(arg.iter().map(|p| (*p, ty))),
                 Desc::Construct { cstr, args, .. } => {
                     if cstr.cstr_generalized || cstr.cstr_args.len() != args.len() {
@@ -3645,7 +3721,7 @@ pub(crate) fn payload_liveness<'p>(ctx: &TypeContext, ta: &'p TypedArena, p: &'p
 }
 
 /// `Typedtree.iter_pattern_desc`'s children, in its order.
-fn pattern_children<'p>(ta: &'p TypedArena, p: &'p Pattern) -> Vec<&'p Pattern> {
+pub(crate) fn pattern_children<'p>(ta: &'p TypedArena, p: &'p Pattern) -> Vec<&'p Pattern> {
     match &p.pat_desc {
         PatternDesc::Tpat_alias(p, _, _) => vec![ta.pattern(*p)],
         PatternDesc::Tpat_tuple(ps) | PatternDesc::Tpat_array(ps) => ta.patterns(*ps).collect(),

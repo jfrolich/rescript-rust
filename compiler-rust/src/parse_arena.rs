@@ -89,7 +89,7 @@ const SYNTHETIC_LOCATION_BASE: u32 = 0x8000_0000;
 const SYNTHETIC_POSITION_BASE: u32 = 0x8000_0000;
 /// First index of expressions appended while the arena is shared
 /// ([`ParseArena::push_shared_expr`]).
-const SHARED_EXPRESSION_BASE: u32 = 0x8000_0000;
+pub(crate) const SHARED_EXPRESSION_BASE: u32 = 0x8000_0000;
 /// First index of core types appended while the arena is shared.
 const SHARED_CORE_TYPE_BASE: u32 = 0x8000_0000;
 /// First index of strings appended through a shared arena
@@ -2449,6 +2449,17 @@ impl ParseArena {
             .iter()
             .map(|idx| (*idx, self.get_string(*idx).to_string()))
             .collect()
+    }
+
+    /// O(1): how many expressions the parser made; every other one has an index
+    /// beyond them.
+    pub fn expression_count(&self) -> usize {
+        self.expressions.len()
+    }
+
+    /// O(1): the same for patterns.
+    pub fn pattern_count(&self) -> usize {
+        self.patterns.len()
     }
 
     /// Number of strings currently stored in the arena string table.

@@ -1,0 +1,1 @@
+- Answer whether a pattern covers another from the two patterns in the match compiler, and search a pattern matrix only for tags and for alternatives that cover it together.

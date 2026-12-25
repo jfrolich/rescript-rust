@@ -1,0 +1,1 @@
+- Accept a module whose type holds one signature twice, for example `module type of M` beside a functor over a module type of `M`, instead of reporting a signature mismatch.

@@ -413,9 +413,7 @@ pub(crate) fn find_type_decl<'a>(
     env: &'a Env,
     path: &Path,
 ) -> Option<crate::types::decl::TypeDeclarationRef<'a>> {
-    use crate::types::decl::TypeDeclarationRef;
     crate::types::ctype::lookup_type_decl_for_path(ctx, env, path)
-        .or_else(|| env.lookup_type(path).ok().map(TypeDeclarationRef::Borrowed))
 }
 
 pub(crate) fn has_untagged(attrs: &[Attribute]) -> bool {

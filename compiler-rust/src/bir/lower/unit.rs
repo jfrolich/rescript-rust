@@ -1,7 +1,7 @@
-//! N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+//! N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 use super::*;
 
-/// N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+/// N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 /// Consume top-level groups iteratively. No group in this slice creates loop
 /// labels; loop-bearing groups remain Unsupported before label allocation.
 /// Cost: `State::new` (O(N + V + F + G), stated there); the resolver and
@@ -13,7 +13,7 @@ use super::*;
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
 pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
-    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, mentioned } = options;
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, ident_tbl, mentioned } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
@@ -25,6 +25,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
     state.check_div_by_zero = check_div_by_zero;
     state.arena.js_scope.as_mut().expect("lowering scope").names.jsx_preserve = jsx_preserve;
     state.locations = locations;
+    state.ident_tbl = ident_tbl;
     let mut accumulated: Option<Out<_>> = None;
     loop {
         let view = state.source.view(node);
@@ -50,11 +51,13 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             (Cx::declare(kind, var), value, Some(body))
         } else if let View::Seq { first, second } = view {
             state.source_steps += 1;
+            state.enter_last_statements(first, second);
             (Cx::effect(), first, Some(second))
         } else {
             (Cx::value(), node, None)
         };
         state.next_loop_label = 0;
+        state.next_group = next.is_none().then_some(node);
         let probed = state.probe(cx, group)?;
         let mut out = state.realize(cx, probed);
         if next.is_some() {
@@ -76,7 +79,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
                     let value = out.value.take();
                     out = state.append_outputs(first, out, value);
                 }
-                state.register(mentioned.into_iter().flatten());
+                state.register_mentioned(mentioned);
                 return Ok(state.complete_unit(Probed::Out(out)));
             }
         }
@@ -91,7 +94,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             accumulated = Some(out);
             node = next;
         } else {
-            state.register(mentioned.into_iter().flatten());
+            state.register_mentioned(mentioned);
             return Ok(state.complete_unit(Probed::Out(out)));
         }
     }
@@ -122,21 +125,24 @@ mod tests {
     // so its stacks of open lists and held statements are allocated too,
     // the free lists once a unit has a function, and the splice's tables of
     // declarations and entries (11.4, "T4g: the splice"): two more each.
+    // T4f: the shake's statements and rows, two more; in a unit with a
+    // declaration that is no root also its tables of nodes and functions,
+    // their paths, its edges, its work and what it removes, once a unit.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 88);
+        assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 107);
+        assert_unit_allocation_count("switches", 116);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 88);
+        assert_unit_allocation_count("applications", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 160);
+        assert_unit_allocation_count("untagged", 168);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

@@ -34,6 +34,24 @@ pub use node::{Node, NodeFlags, Op, View};
 pub use pools::*;
 pub use vars::*;
 
+/// The number of a legacy static label in `Bir`: even for one of matching,
+/// which count up from one, odd for one of an exception arm, which count down
+/// from minus one. All start at the low end, so a copied catch finds a higher
+/// one free. O(1).
+pub(crate) fn label_in(label: i32) -> u32 {
+    (label.unsigned_abs() << 1).wrapping_sub(u32::from(label < 0))
+}
+/// The inverse of [`label_in`]. O(1).
+pub(crate) fn label_out(number: u32) -> i32 {
+    let half = (number >> 1) as i32;
+    if is_exception_label(number) { !half } else { half }
+}
+/// Whether the label is one of an exception arm: its handler is not inlined
+/// (compiler/core/lam_pass_exits.ml:164, 174). O(1).
+pub(crate) fn is_exception_label(number: u32) -> bool {
+    number & 1 == 1
+}
+
 /// One compilation unit. Parent links support local ancestor repair after edits.
 #[derive(Default)]
 pub struct Bir {
@@ -476,6 +494,13 @@ impl Bir {
             has_default: h.has_default,
             dispatch: &h.dispatch,
         }
+    }
+    /// A label no catch has yet, for a copy of the catch labelled `source`: an
+    /// exception arm's when that is one. O(1).
+    pub(crate) fn fresh_label(&self, source: u32) -> u32 {
+        let next = self.pools.next_label;
+        let next = next + ((next ^ u64::from(source)) & 1);
+        u32::try_from(next).expect("static label overflow")
     }
     /// Allocate a static catch header.
     pub fn catch_header(&mut self, label: u32, params: VarSpan) -> CatchId {

@@ -1666,7 +1666,19 @@ impl PersistentEnv {
             .flatten()
     }
 
+    /// The unit `name` as the build's registry has it. The unit being compiled
+    /// is not there under its own name: OCaml never looks for the current unit
+    /// (compiler/ml/env.ml:1094, 1134), and what the registry has of it is its
+    /// interface or, in a build that watches, what it was before.
+    /// [`Self::load_own_interface`] reads that entry.
     fn portable_cache_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
+        if self.is_compiling_module(name) {
+            return None;
+        }
+        self.registry_entry(name)
+    }
+
+    fn registry_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
         if self.outside_load_path(name) {
             return None;
         }
@@ -2051,6 +2063,42 @@ impl PersistentEnv {
             .collect()
     }
 
+    /// Load the interface of the unit being compiled, which its own code cannot
+    /// name ([`Self::portable_cache_entry`]), for the inclusion of the
+    /// implementation in it: from here on the unit is loaded. Nothing happens
+    /// when the registry has none.
+    pub(crate) fn load_own_interface(&mut self, name: &str, ctx: &TypeContext) {
+        if self.cache_lookup(name).flatten().is_none()
+            && let Some((key, portable)) = self.registry_entry(name)
+            && !self.view.overrides.hidden_modules.contains(&key)
+        {
+            let ps = self.load_registry_entry(key, portable, ctx);
+            self.record_import(&ps);
+        }
+    }
+
+    /// Internalize a unit of the registry into this compilation's cache.
+    fn load_registry_entry(
+        &mut self,
+        key: String,
+        portable: Arc<PortablePersStruct>,
+        ctx: &TypeContext,
+    ) -> Arc<PersStruct> {
+        ctx.poison_store_build_for("find_pers_struct:load");
+        let ps = portable_types::internalize_pers_struct(portable, ctx);
+        self.record_alias_rewrites(&key, &ps);
+        if should_register_lazy_raw_sig(&key, &self.view.alias_prefix_rewrites)
+            && !ctx.has_raw_module_sig(&key)
+        {
+            ctx.register_raw_module_sig(&key, ps.ps_sig.clone());
+        }
+        self.view_mut()
+            .prepared_cached_alias_rewrites
+            .insert(Name::new(&key));
+        self.cache_insert(key, Some(ps.clone()));
+        ps
+    }
+
     fn find_pers_struct_unrecorded(
         &mut self,
         name: &str,
@@ -2102,28 +2150,14 @@ impl PersistentEnv {
             if self.view.overrides.hidden_modules.contains(&portable_key) {
                 return None;
             }
-            ctx.poison_store_build_for("find_pers_struct:load");
-            let ps = portable_types::internalize_pers_struct(portable, ctx);
-            self.record_alias_rewrites(&portable_key, &ps);
-            if should_register_lazy_raw_sig(&portable_key, &self.view.alias_prefix_rewrites)
-                && !ctx.has_raw_module_sig(&portable_key)
-            {
-                ctx.register_raw_module_sig(&portable_key, ps.ps_sig.clone());
-            }
-            self.view_mut()
-                .prepared_cached_alias_rewrites
-                .insert(Name::new(&portable_key));
-            self.cache_insert(portable_key, Some(ps.clone()));
-            return Some(ps);
+            return Some(self.load_registry_entry(portable_key, portable, ctx));
         }
 
         // OCaml compiler/core/res_compmisc.ml:48-66 filters the current unit
         // from implicit opens, and compiler/ml/typemod.ml:1732-1788 only saves
         // an implementation's inferred signature after type-checking it. In
         // --in-process source fallback, do not recursively type-check the current
-        // implementation as if a persistent `.cmi` already existed; if an
-        // interface was published above, the portable-cache branch has already
-        // returned it.
+        // implementation as if a persistent `.cmi` already existed.
         if self
             .view
             .compiling_module
@@ -4449,7 +4483,7 @@ mod tests {
 
     #[test]
     fn signature_prefix_rewrites_share_targets_across_types_and_declarations() {
-        for by_name in [false, true] {
+        for by_ident in [false, true] {
             for shallow in [false, true] {
                 let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
                 let root = Arc::new(Path::pident(ctx.create_ident("Source")));
@@ -4482,16 +4516,16 @@ mod tests {
                         RecStatus::TrecNot,
                     ),
                 ];
-                match (by_name, shallow) {
+                match (by_ident, shallow) {
                     (true, true) => {
-                        rewrite_module_prefix_in_sig_shallow(&sig, "Source", &target, &ctx);
+                        rewrite_module_prefix_in_sig_shallow(&sig, root.head(), &target, &ctx);
                         rewrite_module_prefix_paths_in_sig_shallow(
-                            &mut sig, "Source", &target, &ctx,
+                            &mut sig, root.head(), &target, &ctx,
                         );
                     }
                     (true, false) => {
-                        rewrite_module_prefix_in_sig(&sig, "Source", &target, &ctx);
-                        rewrite_module_prefix_paths_in_sig(&mut sig, "Source", &target, &ctx);
+                        rewrite_module_prefix_in_sig(&sig, root.head(), &target, &ctx);
+                        rewrite_module_prefix_paths_in_sig(&mut sig, root.head(), &target, &ctx);
                     }
                     (false, true) => {
                         rewrite_sig_by_path_prefix(&sig, &root, &target, &ctx);
@@ -4527,6 +4561,19 @@ mod tests {
                 assert!(copied.same(&Path::pdot(*target, "unknown")));
             }
         }
+    }
+
+    /// Fails when the root is compared by name.
+    #[test]
+    fn a_prefix_rewrite_leaves_another_module_of_the_same_name() {
+        let ctx = TypeContext::new(Arc::new(crate::context::IdGenerator::new()));
+        let (inner, outer) = (ctx.create_ident("Al"), ctx.create_ident("Al"));
+        let target = Arc::new(Path::pident(ctx.create_ident("Target")));
+        let rewritten = |root| {
+            rewrite_path_prefix(&Path::pdot(Path::pident(root), "X"), &inner, &target, &ctx)
+        };
+        assert!(rewritten(inner).is_some_and(|path| path.same(&Path::pdot(*target, "X"))));
+        assert!(rewritten(outer).is_none());
     }
 
     #[test]
@@ -5295,7 +5342,7 @@ pub(crate) fn substitute_component_module_type_path(
         }
         _ => return None,
     };
-    if target.head().is_persistent() {
+    if target.has_persistent_head() {
         return Some(module_type.clone());
     }
     let mut module_type = module_type.clone();
@@ -5403,7 +5450,7 @@ impl ComponentSubst {
             }
             _ => return None,
         };
-        if target.head().is_persistent() {
+        if target.has_persistent_head() {
             return Some(module_type.clone());
         }
         let mut module_type = module_type.clone();
@@ -6684,7 +6731,7 @@ fn substitute_module_path(
 /// rewritten to use `Pdot(Pident("Belt"), "Array")` as the prefix.
 fn rewrite_type_expr_prefix(
     ty_ref: TypeExprRef,
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
     visited: &mut TypeVisitSet,
@@ -6697,7 +6744,7 @@ fn rewrite_type_expr_prefix(
 
     match &*desc {
         TypeDesc::Tconstr { path, args, .. } => {
-            let rewritten = rewrite_path_prefix(path, old_name, new_prefix, ctx);
+            let rewritten = rewrite_path_prefix(path, old_root, new_prefix, ctx);
             if let Some(new_path) = rewritten {
                 let mut new_desc = *desc;
                 if let TypeDesc::Tconstr { ref mut path, .. } = new_desc {
@@ -6706,43 +6753,43 @@ fn rewrite_type_expr_prefix(
                 ctx.set_desc(ty_ref, new_desc);
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_expr_prefix(arg, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(arg, old_root, new_prefix, ctx, visited);
             }
         }
         TypeDesc::Tarrow { args, ret } => {
             for arg in ctx.type_args(args).iter() {
-                rewrite_type_expr_prefix(arg.typ, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(arg.typ, old_root, new_prefix, ctx, visited);
             }
-            rewrite_type_expr_prefix(*ret, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*ret, old_root, new_prefix, ctx, visited);
         }
         TypeDesc::Ttuple(types) => {
             for t in ctx.type_list(types).iter() {
-                rewrite_type_expr_prefix(t, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(t, old_root, new_prefix, ctx, visited);
             }
         }
         TypeDesc::Tlink(t) => {
-            rewrite_type_expr_prefix(*t, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*t, old_root, new_prefix, ctx, visited);
         }
         TypeDesc::Tsubst(t) => {
-            rewrite_type_expr_prefix(*t, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*t, old_root, new_prefix, ctx, visited);
         }
         TypeDesc::Tpoly { body, vars } => {
-            rewrite_type_expr_prefix(*body, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*body, old_root, new_prefix, ctx, visited);
             for v in ctx.type_list(vars).iter() {
-                rewrite_type_expr_prefix(v, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(v, old_root, new_prefix, ctx, visited);
             }
         }
         TypeDesc::Tobject { fields, .. } => {
-            rewrite_type_expr_prefix(*fields, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*fields, old_root, new_prefix, ctx, visited);
         }
         TypeDesc::Tfield { typ, rest, .. } => {
-            rewrite_type_expr_prefix(*typ, old_name, new_prefix, ctx, visited);
-            rewrite_type_expr_prefix(*rest, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*typ, old_root, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(*rest, old_root, new_prefix, ctx, visited);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
             if let Some((path, _)) = &row.row_name
-                && let Some(new_path) = rewrite_path_prefix(path, old_name, new_prefix, ctx)
+                && let Some(new_path) = rewrite_path_prefix(path, old_root, new_prefix, ctx)
             {
                 let mut new_row = (*row).clone();
                 if let Some((ref mut path, _)) = new_row.row_name {
@@ -6753,18 +6800,18 @@ fn rewrite_type_expr_prefix(
             }
             if let Some((_, args)) = &row.row_name {
                 for &arg in args {
-                    rewrite_type_expr_prefix(arg, old_name, new_prefix, ctx, visited);
+                    rewrite_type_expr_prefix(arg, old_root, new_prefix, ctx, visited);
                 }
             }
-            rewrite_type_expr_prefix(row.row_more, old_name, new_prefix, ctx, visited);
+            rewrite_type_expr_prefix(row.row_more, old_root, new_prefix, ctx, visited);
             for field in &row.row_fields {
                 match &field.1 {
                     crate::types::type_expr::RowField::Rpresent(Some(t)) => {
-                        rewrite_type_expr_prefix(*t, old_name, new_prefix, ctx, visited);
+                        rewrite_type_expr_prefix(*t, old_root, new_prefix, ctx, visited);
                     }
                     crate::types::type_expr::RowField::Reither { types, .. } => {
                         for &t in types {
-                            rewrite_type_expr_prefix(t, old_name, new_prefix, ctx, visited);
+                            rewrite_type_expr_prefix(t, old_root, new_prefix, ctx, visited);
                         }
                     }
                     _ => {}
@@ -6772,7 +6819,7 @@ fn rewrite_type_expr_prefix(
             }
         }
         TypeDesc::Tpackage { path, args, .. } => {
-            if let Some(new_path) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+            if let Some(new_path) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                 let mut new_desc = *desc;
                 if let TypeDesc::Tpackage { ref mut path, .. } = new_desc {
                     *path = new_path;
@@ -6780,7 +6827,7 @@ fn rewrite_type_expr_prefix(
                 ctx.set_desc(ty_ref, new_desc);
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_expr_prefix(arg, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(arg, old_root, new_prefix, ctx, visited);
             }
         }
         TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {}
@@ -6789,18 +6836,21 @@ fn rewrite_type_expr_prefix(
 
 /// Rewrite a path's module prefix from an old name to a new path.
 /// Returns Some(new_path) if rewritten, None if unchanged.
+/// `path` with its root replaced by `new_prefix` when the root is the module
+/// `old_root`, compared by identity: a module of the same name further out is
+/// another one (`Subst.module_path`, compiler/ml/subst.ml).
 fn rewrite_path_prefix(
     path: &Path,
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) -> Option<Path> {
     match &path.view() {
-        PathView::Pident(id) if id.name() == old_name => Some(**new_prefix),
+        PathView::Pident(id) if id.same(old_root) => Some(**new_prefix),
         PathView::Pdot(inner, _, _) => {
             let prefix = match &inner.view() {
-                PathView::Pident(id) if id.name() == old_name => new_prefix.clone(),
-                _ => Arc::new(rewrite_path_prefix(inner, old_name, new_prefix, ctx)?),
+                PathView::Pident(id) if id.same(old_root) => new_prefix.clone(),
+                _ => Arc::new(rewrite_path_prefix(inner, old_root, new_prefix, ctx)?),
             };
             Some(ctx.copy_dotted_with_prefix(path, prefix))
         }
@@ -6810,28 +6860,28 @@ fn rewrite_path_prefix(
 
 fn rewrite_module_type_prefix_paths(
     module_type: &mut ModuleType,
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) {
     match module_type {
         ModuleType::MtyIdent(path) => {
-            if let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+            if let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                 *path = rewritten;
             }
         }
         ModuleType::MtyAlias(_, path) => {
             // A replaced `Pident` target is the shared replacement block.
-            if matches!(path.view(), PathView::Pident(id) if id.name() == old_name) {
+            if matches!(path.view(), PathView::Pident(id) if id.same(old_root)) {
                 *path = new_prefix.clone();
-            } else if let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+            } else if let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                 *path = Arc::new(rewritten);
             }
         }
         ModuleType::MtySignature(sig) => {
             rewrite_module_prefix_paths_in_sig(
                 crate::types::decl::signature_mut(sig),
-                old_name,
+                old_root,
                 new_prefix,
                 ctx,
             );
@@ -6840,18 +6890,18 @@ fn rewrite_module_type_prefix_paths(
             param_type, result, ..
         } => {
             if let Some(param_type) = param_type.as_mut() {
-                rewrite_module_type_prefix_paths(param_type, old_name, new_prefix, ctx);
+                rewrite_module_type_prefix_paths(param_type, old_root, new_prefix, ctx);
             }
-            rewrite_module_type_prefix_paths(result, old_name, new_prefix, ctx);
+            rewrite_module_type_prefix_paths(result, old_root, new_prefix, ctx);
         }
     }
 }
 
-/// Rewrite the declaration paths of `sig_items` rooted at unit `old_name`
+/// Rewrite the declaration paths of `sig_items` rooted at `old_root`
 /// to be rooted at `new_prefix` instead, in nested signatures too.
 pub fn rewrite_module_prefix_paths_in_sig(
     sig_items: &mut [SignatureItem],
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) {
@@ -6859,36 +6909,36 @@ pub fn rewrite_module_prefix_paths_in_sig(
         match item {
             SignatureItem::SigValue(_, desc) => {
                 if let Some(path) = desc.val_path.as_mut() {
-                    if let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+                    if let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                         *path = rewritten;
                     }
                 }
             }
             SignatureItem::SigType(_, decl, _) => {
                 if let Some(path) = std::sync::Arc::make_mut(decl).type_path.as_mut() {
-                    if let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+                    if let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                         *path = rewritten;
                     }
                 }
             }
             SignatureItem::SigTypext(_, ext, _) => {
                 if let Some(rewritten) =
-                    rewrite_path_prefix(&ext.ext_type_path, old_name, new_prefix, ctx)
+                    rewrite_path_prefix(&ext.ext_type_path, old_root, new_prefix, ctx)
                 {
                     ext.ext_type_path = rewritten;
                 }
             }
             SignatureItem::SigModule(_, md, _) => {
                 if let Some(path) = md.md_path.as_mut() {
-                    if let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx) {
+                    if let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx) {
                         *path = rewritten;
                     }
                 }
-                rewrite_module_type_prefix_paths(&mut md.md_type, old_name, new_prefix, ctx);
+                rewrite_module_type_prefix_paths(&mut md.md_type, old_root, new_prefix, ctx);
             }
             SignatureItem::SigModtype(_, mtd) => {
                 if let Some(module_type) = mtd.mtd_type.as_mut() {
-                    rewrite_module_type_prefix_paths(module_type, old_name, new_prefix, ctx);
+                    rewrite_module_type_prefix_paths(module_type, old_root, new_prefix, ctx);
                 }
             }
             SignatureItem::SigClass | SignatureItem::SigClassType => {}
@@ -6903,7 +6953,7 @@ pub fn rewrite_module_prefix_paths_in_sig(
 // the current signature level instead of descending into child modules.
 pub fn rewrite_module_prefix_paths_in_sig_shallow(
     sig_items: &mut [SignatureItem],
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) {
@@ -6911,21 +6961,21 @@ pub fn rewrite_module_prefix_paths_in_sig_shallow(
         match item {
             SignatureItem::SigValue(_, desc) => {
                 if let Some(path) = desc.val_path.as_mut()
-                    && let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx)
+                    && let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx)
                 {
                     *path = rewritten;
                 }
             }
             SignatureItem::SigType(_, decl, _) => {
                 if let Some(path) = std::sync::Arc::make_mut(decl).type_path.as_mut()
-                    && let Some(rewritten) = rewrite_path_prefix(path, old_name, new_prefix, ctx)
+                    && let Some(rewritten) = rewrite_path_prefix(path, old_root, new_prefix, ctx)
                 {
                     *path = rewritten;
                 }
             }
             SignatureItem::SigTypext(_, ext, _) => {
                 if let Some(rewritten) =
-                    rewrite_path_prefix(&ext.ext_type_path, old_name, new_prefix, ctx)
+                    rewrite_path_prefix(&ext.ext_type_path, old_root, new_prefix, ctx)
                 {
                     ext.ext_type_path = rewritten;
                 }
@@ -6944,15 +6994,15 @@ pub fn rewrite_module_prefix_paths_in_sig_shallow(
 /// Pdot(Pident("Belt_Array"), X) to Pdot(Pdot(Pident("Belt"), "Array"), X).
 pub fn rewrite_module_prefix_in_sig(
     sig_items: &[SignatureItem],
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) {
     let mut visited = visit_set();
-    rewrite_module_prefix_in_sig_with_visited(sig_items, old_name, new_prefix, ctx, &mut visited);
+    rewrite_module_prefix_in_sig_with_visited(sig_items, old_root, new_prefix, ctx, &mut visited);
 }
 
-/// Rewrite the paths rooted at unit `old_name` in the type expressions of
+/// Rewrite the paths rooted at `old_root` in the type expressions of
 /// `sig_items` to be rooted at `new_prefix`, for this signature level only.
 // OCaml compiler/ml/env.ml:1530-1578 applies prefix_idents substitution only to
 // the component table currently being built. Child module bodies are represented
@@ -6960,7 +7010,7 @@ pub fn rewrite_module_prefix_in_sig(
 // only when those component thunks are forced.
 pub fn rewrite_module_prefix_in_sig_shallow(
     sig_items: &[SignatureItem],
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
 ) {
@@ -6968,14 +7018,14 @@ pub fn rewrite_module_prefix_in_sig_shallow(
     for item in sig_items {
         match item {
             SignatureItem::SigValue(_id, desc) => {
-                rewrite_type_expr_prefix(desc.val_type, old_name, new_prefix, ctx, &mut visited);
+                rewrite_type_expr_prefix(desc.val_type, old_root, new_prefix, ctx, &mut visited);
             }
             SignatureItem::SigType(_id, decl, _) => {
                 for &param in &decl.type_params {
-                    rewrite_type_expr_prefix(param, old_name, new_prefix, ctx, &mut visited);
+                    rewrite_type_expr_prefix(param, old_root, new_prefix, ctx, &mut visited);
                 }
                 if let Some(manifest) = decl.type_manifest {
-                    rewrite_type_expr_prefix(manifest, old_name, new_prefix, ctx, &mut visited);
+                    rewrite_type_expr_prefix(manifest, old_root, new_prefix, ctx, &mut visited);
                 }
                 match &decl.type_kind {
                     TypeKind::TypeVariant(constrs, _) => {
@@ -6985,7 +7035,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
                                     for &arg in args {
                                         rewrite_type_expr_prefix(
                                             arg,
-                                            old_name,
+                                            old_root,
                                             new_prefix,
                                             ctx,
                                             &mut visited,
@@ -6996,7 +7046,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
                                     for lbl in labels {
                                         rewrite_type_expr_prefix(
                                             lbl.ld_type,
-                                            old_name,
+                                            old_root,
                                             new_prefix,
                                             ctx,
                                             &mut visited,
@@ -7007,7 +7057,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
                             if let Some(res) = cd.cd_res {
                                 rewrite_type_expr_prefix(
                                     res,
-                                    old_name,
+                                    old_root,
                                     new_prefix,
                                     ctx,
                                     &mut visited,
@@ -7019,7 +7069,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
                         for lbl in labels {
                             rewrite_type_expr_prefix(
                                 lbl.ld_type,
-                                old_name,
+                                old_root,
                                 new_prefix,
                                 ctx,
                                 &mut visited,
@@ -7031,19 +7081,19 @@ pub fn rewrite_module_prefix_in_sig_shallow(
             }
             SignatureItem::SigTypext(_id, ext, _) => {
                 for &param in &ext.ext_type_params {
-                    rewrite_type_expr_prefix(param, old_name, new_prefix, ctx, &mut visited);
+                    rewrite_type_expr_prefix(param, old_root, new_prefix, ctx, &mut visited);
                 }
                 match &ext.ext_args {
                     crate::types::decl::ConstructorArguments::CstrTuple(args) => {
                         for &arg in args {
-                            rewrite_type_expr_prefix(arg, old_name, new_prefix, ctx, &mut visited);
+                            rewrite_type_expr_prefix(arg, old_root, new_prefix, ctx, &mut visited);
                         }
                     }
                     crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
                         for lbl in labels {
                             rewrite_type_expr_prefix(
                                 lbl.ld_type,
-                                old_name,
+                                old_root,
                                 new_prefix,
                                 ctx,
                                 &mut visited,
@@ -7052,7 +7102,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
                     }
                 }
                 if let Some(ret) = ext.ext_ret_type {
-                    rewrite_type_expr_prefix(ret, old_name, new_prefix, ctx, &mut visited);
+                    rewrite_type_expr_prefix(ret, old_root, new_prefix, ctx, &mut visited);
                 }
             }
             SignatureItem::SigModule(_, _, _)
@@ -7065,7 +7115,7 @@ pub fn rewrite_module_prefix_in_sig_shallow(
 
 fn rewrite_module_type_prefix_in_module_type(
     module_type: &ModuleType,
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
     visited: &mut TypeVisitSet,
@@ -7073,24 +7123,24 @@ fn rewrite_module_type_prefix_in_module_type(
     match module_type {
         ModuleType::MtyIdent(_) | ModuleType::MtyAlias(_, _) => {}
         ModuleType::MtySignature(sig) => {
-            rewrite_module_prefix_in_sig_with_visited(sig, old_name, new_prefix, ctx, visited);
+            rewrite_module_prefix_in_sig_with_visited(sig, old_root, new_prefix, ctx, visited);
         }
         ModuleType::MtyFunctor {
             param_type, result, ..
         } => {
             if let Some(param_type) = param_type.as_ref() {
                 rewrite_module_type_prefix_in_module_type(
-                    param_type, old_name, new_prefix, ctx, visited,
+                    param_type, old_root, new_prefix, ctx, visited,
                 );
             }
-            rewrite_module_type_prefix_in_module_type(result, old_name, new_prefix, ctx, visited);
+            rewrite_module_type_prefix_in_module_type(result, old_root, new_prefix, ctx, visited);
         }
     }
 }
 
 fn rewrite_module_prefix_in_sig_with_visited(
     sig_items: &[SignatureItem],
-    old_name: &str,
+    old_root: &Ident,
     new_prefix: &Arc<Path>,
     ctx: &TypeContext,
     visited: &mut TypeVisitSet,
@@ -7098,14 +7148,14 @@ fn rewrite_module_prefix_in_sig_with_visited(
     for item in sig_items {
         match item {
             SignatureItem::SigValue(_id, desc) => {
-                rewrite_type_expr_prefix(desc.val_type, old_name, new_prefix, ctx, visited);
+                rewrite_type_expr_prefix(desc.val_type, old_root, new_prefix, ctx, visited);
             }
             SignatureItem::SigType(_id, decl, _) => {
                 for &param in &decl.type_params {
-                    rewrite_type_expr_prefix(param, old_name, new_prefix, ctx, visited);
+                    rewrite_type_expr_prefix(param, old_root, new_prefix, ctx, visited);
                 }
                 if let Some(manifest) = decl.type_manifest {
-                    rewrite_type_expr_prefix(manifest, old_name, new_prefix, ctx, visited);
+                    rewrite_type_expr_prefix(manifest, old_root, new_prefix, ctx, visited);
                 }
                 match &decl.type_kind {
                     TypeKind::TypeVariant(constrs, _) => {
@@ -7114,7 +7164,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                                 crate::types::decl::ConstructorArguments::CstrTuple(args) => {
                                     for &arg in args {
                                         rewrite_type_expr_prefix(
-                                            arg, old_name, new_prefix, ctx, visited,
+                                            arg, old_root, new_prefix, ctx, visited,
                                         );
                                     }
                                 }
@@ -7122,7 +7172,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                                     for lbl in labels {
                                         rewrite_type_expr_prefix(
                                             lbl.ld_type,
-                                            old_name,
+                                            old_root,
                                             new_prefix,
                                             ctx,
                                             visited,
@@ -7131,7 +7181,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                                 }
                             }
                             if let Some(res) = cd.cd_res {
-                                rewrite_type_expr_prefix(res, old_name, new_prefix, ctx, visited);
+                                rewrite_type_expr_prefix(res, old_root, new_prefix, ctx, visited);
                             }
                         }
                     }
@@ -7139,7 +7189,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                         for lbl in labels {
                             rewrite_type_expr_prefix(
                                 lbl.ld_type,
-                                old_name,
+                                old_root,
                                 new_prefix,
                                 ctx,
                                 visited,
@@ -7151,19 +7201,19 @@ fn rewrite_module_prefix_in_sig_with_visited(
             }
             SignatureItem::SigTypext(_id, ext, _) => {
                 for &param in &ext.ext_type_params {
-                    rewrite_type_expr_prefix(param, old_name, new_prefix, ctx, visited);
+                    rewrite_type_expr_prefix(param, old_root, new_prefix, ctx, visited);
                 }
                 match &ext.ext_args {
                     crate::types::decl::ConstructorArguments::CstrTuple(args) => {
                         for &arg in args {
-                            rewrite_type_expr_prefix(arg, old_name, new_prefix, ctx, visited);
+                            rewrite_type_expr_prefix(arg, old_root, new_prefix, ctx, visited);
                         }
                     }
                     crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
                         for lbl in labels {
                             rewrite_type_expr_prefix(
                                 lbl.ld_type,
-                                old_name,
+                                old_root,
                                 new_prefix,
                                 ctx,
                                 visited,
@@ -7172,7 +7222,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                     }
                 }
                 if let Some(ret) = ext.ext_ret_type {
-                    rewrite_type_expr_prefix(ret, old_name, new_prefix, ctx, visited);
+                    rewrite_type_expr_prefix(ret, old_root, new_prefix, ctx, visited);
                 }
             }
             SignatureItem::SigModule(_id, md, _) => {
@@ -7183,7 +7233,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                 // in rewrite_module_type_prefix_paths.
                 rewrite_module_type_prefix_in_module_type(
                     &md.md_type,
-                    old_name,
+                    old_root,
                     new_prefix,
                     ctx,
                     visited,
@@ -7193,7 +7243,7 @@ fn rewrite_module_prefix_in_sig_with_visited(
                 if let Some(module_type) = mtd.mtd_type.as_ref() {
                     rewrite_module_type_prefix_in_module_type(
                         module_type,
-                        old_name,
+                        old_root,
                         new_prefix,
                         ctx,
                         visited,
@@ -7973,13 +8023,7 @@ fn collect_alias_rewrites<S: AliasRewriteSink>(
 ) {
     for item in sig_items {
         if let SignatureItem::SigModule(id, md, _) = item {
-            if let ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) = &md.md_type {
-                let alias_path = md.md_type.ident_or_alias_path().unwrap();
-                // OCaml compiler/ml/env.ml:1517 scrapes aliases before
-                // env.ml:1530-1538 prefixes component identifiers. Rust can store
-                // that alias-shaped module as either MtyAlias or MtyIdent after CMI
-                // loading, so record both forms for flattened namespace units such
-                // as `Webapi__Fetch`.
+            if let ModuleType::MtyAlias(_, alias_path) = &md.md_type {
                 // Only the first mapping for a name is kept; skip building
                 // the key and path for names already mapped.
                 if let PathView::Pident(alias_id) = alias_path.view()

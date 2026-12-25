@@ -452,7 +452,7 @@ impl EnclosingModule {
 
     /// The path of `id` in the module that binds it. One probe a module out
     /// to it; the first probe of a module is one pass over its items.
-    fn place(&self, id: &Ident) -> Option<Path> {
+    pub(crate) fn place(&self, id: &Ident) -> Option<Path> {
         if id.stamp() <= crate::types::predef::PREDEF_STAMP_BARRIER {
             return None;
         }

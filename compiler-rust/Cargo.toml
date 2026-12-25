@@ -48,6 +48,7 @@ oxc_ast_visit = "=0.158.0"
 oxc_semantic = "=0.158.0"
 
 [dev-dependencies]
+mimalloc = { version = "0.1", default-features = false }
 allocation-counter = "0.8.1"
 js-reformat = { path = "../scripts/js-reformat" }
 rayon = "1.10"
@@ -87,4 +88,8 @@ debug = "line-tables-only"
 
 [[bench]]
 name = "tc_kernel"
+harness = false
+
+[[bench]]
+name = "tc_units"
 harness = false

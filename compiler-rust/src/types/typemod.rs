@@ -443,7 +443,11 @@ pub(crate) fn type_command_line_open(
     name: &str,
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
+    // `Env.lookup_module` asks the environment before it looks for a unit
+    // (compiler/ml/env.ml:1114-1136): a module of an earlier open, `Array` of
+    // the Stdlib too, comes before a unit of its name.
     if !name.contains('.')
+        && env.find_module(name).is_err()
         && let Some(pers) = tctx.persistent_env.as_mut()
         && pers.open_module(
             name,
@@ -3011,16 +3015,12 @@ pub(crate) fn find_type_decl_for_path(
     // Try resolving through module aliases visible in the local env.
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
-            if let Ok(module_desc) = env
-                .find_module_same(parent_id)
-                .or_else(|_| env.find_module(parent_id.name_atom()))
-            {
+            if let Ok(module_desc) = env.find_module_same(parent_id) {
                 use crate::types::decl::ModuleType;
                 use crate::types::decl::SignatureItem;
                 match &module_desc.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let alias_path = module_desc.md_type.ident_or_alias_path().unwrap();
-                        let resolved_path = Path::pdot(*alias_path, type_name.as_str());
+                    ModuleType::MtyAlias(_, alias_path) => {
+                        let resolved_path = Path::pdot(**alias_path, type_name.as_str());
                         if let Some(type_decl) =
                             crate::types::ctype::resolve_type_through_modules(ctx, &resolved_path)
                         {
@@ -7657,7 +7657,7 @@ fn lookup_module_alias_by_lid(
                     // `Env.find_module` returns it (compiler/ml/env.ml:
                     // components substitute their items' paths): an alias
                     // `module AliasSet = MakeSet` of `Src` is `Src.MakeSet`.
-                    let target = components.lookup_module_alias_target(submod_name, false, ctx)?;
+                    let target = components.lookup_module_alias_target(submod_name, ctx)?;
                     Some((alias_presence, target))
                 },
             )
@@ -8527,7 +8527,7 @@ fn cannot_scrape_alias_path_for_module_type<'a>(
     let DeclMty::MtyAlias(_, path) = mty else {
         return None;
     };
-    crate::types::typecore::alias_target_for_module_path(
+    crate::types::typecore::module_alias_target_for_path(
         path,
         env,
         &mut tctx.persistent_env,
@@ -8811,6 +8811,14 @@ fn mtype_collect_arg_paths(
 }
 
 /// `Mtype.remove_aliases env mty` (mtype.ml:330-358).
+///
+/// The result is a module type of its own: each item is at its own
+/// identifier, and only a manifest names the module it was read from. The
+/// inclusion check takes the path a declaration is at for that identifier
+/// (`register_paired_signature_substitution`), so an item left at `A.e` with
+/// the manifest `A.e` would be a new type `e = e`.
+///
+/// Cost: one pass over the items, and those of each alias expanded.
 fn mtype_remove_aliases(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -8860,6 +8868,7 @@ fn mtype_remove_aliases(
                         *id,
                         crate::types::decl::ModuleDeclaration {
                             md_type,
+                            md_path: Some(Path::pident(*id)),
                             ..md.clone()
                         },
                         *rs,
@@ -8871,6 +8880,14 @@ fn mtype_remove_aliases(
                 SignatureItem::SigModtype(..) => {
                     crate::types::includemod::add_sig_item_to_env(tctx.type_ctx, item, &mut env);
                     out.push(item.clone());
+                }
+                SignatureItem::SigType(id, decl, rs) => {
+                    let mut decl = decl.clone();
+                    let own = Path::pident(*id);
+                    if !decl.type_path.is_some_and(|path| path.same(&own)) {
+                        std::sync::Arc::make_mut(&mut decl).type_path = Some(own);
+                    }
+                    out.push(SignatureItem::SigType(*id, decl, *rs));
                 }
                 _ => out.push(item.clone()),
             }
@@ -11134,66 +11151,6 @@ fn lookup_module_type_from_unpack_expr<'a>(
     module_type_from_typed_unpack_expr(tctx, env, arena, &typed_expr)
 }
 
-fn remove_module_type_aliases_for_typeof(
-    mty: &crate::types::decl::ModuleType,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> crate::types::decl::ModuleType {
-    use crate::types::decl::ModuleType as DeclMty;
-    use crate::types::decl::SignatureItem as SigItem;
-
-    match mty {
-        DeclMty::MtySignature(sig) => {
-            let mut env = env.clone();
-            let mut out = Vec::with_capacity(sig.len());
-            for item in sig.iter() {
-                match item {
-                    SigItem::SigModule(id, md, rs) => {
-                        let child_mty = match &md.md_type {
-                            DeclMty::MtyAlias(_, _) => {
-                                match scrape_alias_module_type(&md.md_type, &env, pers_env, ctx) {
-                                    Some(scraped @ DeclMty::MtyAlias(_, _))
-                                    | Some(scraped @ DeclMty::MtyIdent(_)) => scraped,
-                                    Some(scraped) => remove_module_type_aliases_for_typeof(
-                                        &scraped, &env, pers_env, ctx,
-                                    ),
-                                    None => md.md_type.clone(),
-                                }
-                            }
-                            DeclMty::MtyIdent(_) => md.md_type.clone(),
-                            other => {
-                                remove_module_type_aliases_for_typeof(other, &env, pers_env, ctx)
-                            }
-                        };
-                        let md = crate::types::decl::ModuleDeclaration {
-                            md_type: child_mty.clone(),
-                            ..md.clone()
-                        };
-                        env.add_module(*id, md.clone());
-                        out.push(SigItem::SigModule(*id, md, *rs));
-                    }
-                    SigItem::SigModtype(id, mtd) => {
-                        env.add_modtype(*id, mtd.clone());
-                        out.push(item.clone());
-                    }
-                    _ => out.push(item.clone()),
-                }
-            }
-            DeclMty::MtySignature(std::sync::Arc::new(out))
-        }
-        DeclMty::MtyAlias(_, _) => match scrape_alias_module_type(mty, env, pers_env, ctx) {
-            Some(scraped @ DeclMty::MtyAlias(_, _)) | Some(scraped @ DeclMty::MtyIdent(_)) => {
-                scraped
-            }
-            Some(scraped) => remove_module_type_aliases_for_typeof(&scraped, env, pers_env, ctx),
-            None => mty.clone(),
-        },
-        DeclMty::MtyIdent(_) => mty.clone(),
-        _ => mty.clone(),
-    }
-}
-
 /// `Env.scrape_alias` (env.ml:865-882, mtype.ml:356-364) returns the module
 /// declaration's own signature, whose items refer to each other by their
 /// local idents; for a persistent unit that is the saved `ps_sig`
@@ -11458,7 +11415,7 @@ fn normalize_module_alias_path_inner(
 
     force_persistent_sigs_for_normalize_path(env, pers_env, ctx, &path);
     if let Some(alias_target) =
-        crate::types::typecore::alias_target_for_module_path(&path, env, pers_env, ctx)
+        crate::types::typecore::module_alias_target_for_path(&path, env, pers_env, ctx)
         && !alias_target.same(&path)
     {
         return normalize_module_alias_path_inner(
@@ -15191,9 +15148,22 @@ fn type_module_expr_with_alias_inner<'a>(
                             if generative {
                                 (**result).clone()
                             } else {
+                                // A stamp names one module: what was found
+                                // through the parameter while its functor was
+                                // checked is about the parameter's type, so
+                                // the argument is bound under a stamp of its
+                                // own.
+                                let argument = tctx.type_ctx.create_ident(param.name());
+                                let result =
+                                    crate::cmi::persistent_env::substitute_functor_result_module_path(
+                                        result,
+                                        param,
+                                        &Path::pident(argument),
+                                        tctx.type_ctx,
+                                    );
                                 let mut nondep_env = env.clone();
                                 nondep_env.add_module_arg(
-                                    *param,
+                                    argument,
                                     crate::types::decl::ModuleDeclaration {
                                         md_type: arg_mty.clone(),
                                         md_attributes: vec![],
@@ -15201,7 +15171,7 @@ fn type_module_expr_with_alias_inner<'a>(
                                         md_path: None,
                                     },
                                 );
-                                nondep_supertype(tctx.type_ctx, &nondep_env, param, result)
+                                nondep_supertype(tctx.type_ctx, &nondep_env, &argument, &result)
                                     .ok_or_else(|| TypeModError::CannotEliminateDependency {
                                         loc,
                                         mty: functor_mty.clone(),
@@ -15657,12 +15627,7 @@ fn module_type_of_typed_module_expr<'a>(
     mod_expr: &ParsedModuleExpr,
     typed_mod_type: &crate::types::decl::ModuleType,
 ) -> TypeModResult<crate::types::decl::ModuleType> {
-    let module_type = remove_module_type_aliases_for_typeof(
-        typed_mod_type,
-        env,
-        &mut tctx.persistent_env,
-        tctx.type_ctx,
-    );
+    let module_type = mtype_remove_aliases(tctx, env, typed_mod_type);
     if !closed_modtype(tctx.type_ctx, env, &module_type) {
         return Err(TypeModError::NonGeneralizableModule {
             loc: arena.to_location(mod_expr.pmod_loc),
@@ -16798,7 +16763,7 @@ fn transl_type_extension<'a>(
 
     // OCaml typedecl.ml transl_type_extension rejects incompatible
     // targets before translating any extension constructors.
-    let target_type_decl = Some(env.lookup_type(&path).ok().cloned().unwrap_or_else(|| (*found_decl).clone()));
+    let target_type_decl = Some((*found_decl).clone());
     if let Some(type_decl) = &target_type_decl {
         if !matches!(type_decl.type_kind, crate::types::TypeKind::TypeOpen) {
             return Err(TypeModError::NotExtensibleType { loc, path });
@@ -19632,13 +19597,23 @@ fn type_structure_item<'a>(
                     sig_items,
                     tctx.type_ctx,
                 );
+                // OCaml renames the identifiers the signature binds and leaves
+                // the other paths (typemod.ml:1664-1685). Strengthening gives
+                // `s` of the parameter's `I` the manifest `P.I.s`; read as an
+                // item of the include it would name itself.
                 let include_root_path = include_module_root_path(&tctx.typed, &typed_mod);
-                let include_alias_heads = include_module_alias_heads(
-                    &tctx.typed,
-                    &typed_mod,
-                    tctx.persistent_env.as_ref(),
-                    tctx.type_ctx,
-                );
+                let (include_root_path, include_alias_heads) = match include_root_path {
+                    Some(root) if env.is_functor_arg_path(&root) => (None, Vec::new()),
+                    root => {
+                        let heads = include_module_alias_heads(
+                            &tctx.typed,
+                            &typed_mod,
+                            tctx.persistent_env.as_ref(),
+                            tctx.type_ctx,
+                        );
+                        (root, heads)
+                    }
+                };
                 let local_include_types: HashMap<String, Ident> = sig
                     .iter()
                     .filter_map(|item| match item {
@@ -21352,6 +21327,47 @@ module M3: {
             // `'a` and the placeholder of the next link may be pointers.
             type_immediate: false,
             ..env.find_type("int").expect("predef int").clone()
+        }
+    }
+
+    /// `Ctype.equal` backtracks (ctype.ml:3357-3372). For `type c<'p> = 'x
+    /// constraint 'p = array<'x>` the expansion of `c<'v>` unifies `'v` with
+    /// `array<'x>`; `'v` is a variable again after the comparison, whatever
+    /// its answer. Fails when `equal` restores nothing.
+    #[test]
+    fn equal_leaves_the_argument_of_a_constrained_parameter() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let id = ctx.create_ident("c");
+        let body = ctx.new_generic_var(None);
+        let param = ctx.new_generic_constr(
+            Path::pident(crate::types::predef::ident_array()),
+            vec![body],
+        );
+        let decl = crate::types::decl::TypeDeclaration {
+            type_params: vec![param],
+            type_manifest: Some(body),
+            ..alias_decl(&ctx, &env, None)
+        };
+        env.store_type(&ctx, id, decl);
+        let int = || ctx.new_constr(Path::pident(crate::types::predef::ident_int()), vec![]);
+        for (rename, left) in [(false, true), (true, true), (true, false)] {
+            let argument = ctx.new_var(None);
+            let applied = ctx.new_constr(Path::pident(id), vec![argument]);
+            let (one, other) = if left {
+                (applied, int())
+            } else {
+                (int(), applied)
+            };
+            assert!(!crate::types::ctype::equal(
+                &ctx,
+                &env,
+                rename,
+                &[one],
+                &[other]
+            ));
+            assert_eq!(ctx.repr(argument), argument);
+            assert!(crate::types::btype::is_tvar(&ctx, argument));
         }
     }
 
