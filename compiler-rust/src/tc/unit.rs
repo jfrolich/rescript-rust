@@ -554,6 +554,7 @@ impl Worker {
                     });
                 }
                 Item::Values(bindings) => {
+                    self.w.rows.begin(unit.arena);
                     let Worker {
                         c,
                         scopes,
