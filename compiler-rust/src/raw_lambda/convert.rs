@@ -489,6 +489,11 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
+    /// `SparseFields::list` of a record type, by its labels' names in
+    /// JavaScript and whether they are optional, from 1 on; and of the types
+    /// that were looked up.
+    label_lists: HashMap<Vec<(String, bool)>, u32>,
+    label_list_numbers: HashMap<crate::types::decl::LabelArrayRef, u32>,
     /// `Translmod.implementation.flat_make_paths`, set by the driver from the
     /// final signature.
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -525,6 +530,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -558,6 +565,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -592,6 +601,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -1735,6 +1746,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
+    /// `builtins_table` (translcore.ml:251-394), and the `#` names of the
+    /// runtime. A `%` name it lacks, and that is no comparison or unified
+    /// operator, is an unknown primitive: OCaml has a string comparison, say,
+    /// only as what `%equal` becomes at that type.
     fn find_raw_primitive(&self, prim_name: &str) -> Option<Primitive> {
         match prim_name {
             "%makeref" => Some(Primitive::Pmakeblock(TagInfo::ref_tag(), Mutable::Mutable)),
@@ -1742,6 +1757,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 0,
                 crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("contents")),
             )),
+            "%field0" => Some(Primitive::Pfield(0, FieldDbgInfo::Tuple)),
+            "%field1" => Some(Primitive::Pfield(1, FieldDbgInfo::Tuple)),
             "%identity" | "%component_identity" => Some(Primitive::Pidentity),
             "%ignore" => Some(Primitive::Pignore),
             // Direct bigint primitives (used by Js.BigInt externals)
@@ -1795,7 +1812,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%mulfloat" => Some(Primitive::Pmulfloat),
             "%divfloat" => Some(Primitive::Pdivfloat),
             "%modfloat" => Some(Primitive::Pmodfloat),
-            "%powfloat" => Some(Primitive::Ppowfloat),
             // Type-specialized int comparison primitives
             "%eq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Eq)),
             "%noteq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Neq)),
@@ -1810,16 +1826,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%lefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Le)),
             "%gtfloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Gt)),
             "%gefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized string comparison primitives
-            "%eqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Eq)),
-            "%noteqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Neq)),
-            "%ltstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Lt)),
-            "%lestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Le)),
-            "%gtstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Gt)),
-            "%gestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized bool comparison primitives
-            "%eqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Eq)),
-            "%noteqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Neq)),
             // Order/min/max primitives
             "%intorder" => Some(Primitive::Pintorder),
             "%intmin" => Some(Primitive::Pintmin),
@@ -1864,18 +1870,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%unsafe_gt" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Gt)),
             "%unsafe_ge" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Ge)),
             "%is_nullable" => Some(Primitive::PisNullUndefined),
-            "%powint" => Some(Primitive::Ppowint),
-            // OCaml translcore.ml:377-387 maps these runtime externals to
-            // dedicated primitives before lambda conversion.
-            "%function_arity" => Some(Primitive::PfnArity),
-            "%curry_apply1" => Some(Primitive::PjsApply),
-            "%curry_apply2" => Some(Primitive::PjsApply),
-            "%curry_apply3" => Some(Primitive::PjsApply),
-            "%curry_apply4" => Some(Primitive::PjsApply),
-            "%curry_apply5" => Some(Primitive::PjsApply),
-            "%curry_apply6" => Some(Primitive::PjsApply),
-            "%curry_apply7" => Some(Primitive::PjsApply),
-            "%curry_apply8" => Some(Primitive::PjsApply),
             "%makemutablelist" => Some(Primitive::Pmakelist),
             // #-prefixed primitives (from OCaml's translcore.ml prim_table)
             "#typeof" => Some(Primitive::Ptypeof),
@@ -1883,24 +1877,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "#null_to_opt" => Some(Primitive::PnullToOpt),
             "#nullable_to_opt" => Some(Primitive::PnullUndefinedToOpt),
             "#makemutablelist" => Some(Primitive::Pmakelist),
-            _ => {
-                // %fieldN -> Pfield(N, Fld_tuple)
-                if let Some(n_str) = prim_name.strip_prefix("%field") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Pfield(n, FieldDbgInfo::Tuple));
-                    }
-                }
-                // %setfieldN -> Psetfield(N, ...)
-                if let Some(n_str) = prim_name.strip_prefix("%setfield") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Psetfield(
-                            n,
-                            crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("")),
-                        ));
-                    }
-                }
-                None
-            }
+            _ => None,
         }
     }
 
@@ -2731,6 +2708,27 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.record_of(env, loc, fields, base_lam, empty_repres, &mut TypedFields)
     }
 
+    /// `SparseFields::list` of the record type with the labels `labels`,
+    /// the array `lbl_all`. Cost: one lookup, and for the first literal of a
+    /// type one step per label.
+    fn label_list_number(
+        &mut self,
+        lbl_all: crate::types::decl::LabelArrayRef,
+        labels: &[LabelDescription],
+    ) -> u32 {
+        if let Some(&number) = self.label_list_numbers.get(&lbl_all) {
+            return number;
+        }
+        let names = labels
+            .iter()
+            .map(|lbl| (label_runtime_name(lbl), lbl.lbl_optional))
+            .collect();
+        let next = self.label_lists.len() as u32 + 1;
+        let number = *self.label_lists.entry(names).or_insert(next);
+        self.label_list_numbers.insert(lbl_all, number);
+        number
+    }
+
     /// [`Self::convert_record_raw`] over fields `how` lowers: those of a
     /// typed record expression, or those of a derived item's body.
     /// `base_lam` is the lowered record the literal extends.
@@ -2749,6 +2747,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ) -> RawLambda {
         let rb = self.b;
         let first_lbl = fields.first().map(|first| how.label(self, first));
+        let lbl_all = first_lbl.map(|first| first.lbl_all);
         // `all_labels` (translcore.ml:1020-1028): the `lbl_all` of the
         // written labels, none for `{}`.
         let all_labels = first_lbl
@@ -2797,6 +2796,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
+            // The number of the type's labels, for the block's `SparseFields`.
+            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list_number(lbl_all, all_labels));
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2809,9 +2810,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            let mut sparse = compact.then(|| SparseFields {
+            let mut sparse = label_list.map(|list| SparseFields {
                 count: all_labels.len(),
                 positions: Vec::with_capacity(slots),
+                list,
             });
             for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {

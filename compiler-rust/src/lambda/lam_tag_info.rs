@@ -90,6 +90,13 @@ pub struct SparseFields {
     pub count: usize,
     /// The position in the type of each element of the block, ascending.
     pub positions: Vec<u32>,
+    /// The number of the type's list of labels in the unit that built the
+    /// block: two types have one number exactly when their labels have the
+    /// same names, are optional alike and stand in the same order. OCaml's
+    /// block lists every label, so that is what makes two of its tags equal.
+    /// It has no meaning outside the unit and is not written to a file.
+    #[serde(skip)]
+    pub list: u32,
 }
 
 /// What a block holds for a field that a term names, see [`TagInfo::field_at`].
@@ -320,7 +327,7 @@ mod tests {
         let at = |tag: &TagInfo| [-1, 0, 1, 2, 3, 4, 5].map(|position| tag.field_at(FieldRef::at(position), 2));
         assert_eq!(at(&tag), [Missing, Written(0), Written(1), Missing, Missing, Missing, Missing]);
         let TagInfo::Record(record) = &mut tag else { unreachable!() };
-        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3] });
+        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3], list: 1 });
         assert_eq!(at(&tag), [Missing, NotWritten, Written(0), NotWritten, Written(1), NotWritten, Missing]);
         assert_eq!(tag.logical_field_count(), 5);
         assert_eq!([0, 1].map(|element| tag.position_of(element)), [1, 3]);
@@ -339,7 +346,7 @@ mod tests {
             assert_eq!(at(&tag, position, "a"), Missing);
         }
         let TagInfo::Record(record) = &mut tag else { unreachable!() };
-        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3] });
+        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3], list: 1 });
         for position in 0..5 {
             assert_eq!([at(&tag, position, "b"), at(&tag, position, "d")], [Written(0), Written(1)]);
             assert_eq!(at(&tag, position, "a"), NotWritten);

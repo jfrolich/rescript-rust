@@ -347,11 +347,10 @@ fn qualify_types(
     place: &mut impl FnMut(&Ident) -> Option<Path>,
 ) {
     let sites = TypePathRewriteSites {
-        package_path: true,
         row_name: true,
     };
     for_each_item_type(item, &mut |ty| {
-        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut |path| {
+        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut |path, _| {
             qualify(path, place)
         });
     });

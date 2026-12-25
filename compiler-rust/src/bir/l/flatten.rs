@@ -1050,7 +1050,7 @@ mod tests {
             let param = id("param", 1);
             let mut tag = TagInfo::record(vec![("b".into(), false), ("d".into(), false)], crate::parser::ast::MutableFlag::Immutable);
             let TagInfo::Record(record) = &mut tag else { unreachable!() };
-            record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3] });
+            record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3], list: 1 });
             let first = crate::bir::engine::testing::call(&mut a, "call", 20);
             let second = a.const_(C::int(7));
             let block = prim(&mut a, Primitive::Pmakeblock(tag, Mutable::Immutable), &[first, second]);

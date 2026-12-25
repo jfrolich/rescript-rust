@@ -71,7 +71,7 @@ const BOTH: &[(&str, Says)] = &[
         Checked,
     ),
     ("type tNN = | @foo A | @deprecated B(int)", Checked),
-    ("@deprecated type tNN = int", Scan(Declined::DeprecatedType)),
+    ("@deprecated type tNN = int", Checked),
     ("@notUndefined type tNN", Scan(Declined::RuntimeAnnotation)),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
@@ -245,17 +245,17 @@ fn a_declaration_declines_for_what_is_written_first() {
     let mut worker = Worker::new();
     for (text, reason) in [
         (
-            "@deprecated type t = private int".into(),
-            Declined::DeprecatedType,
+            "@tag(\"k\") @unboxed type t = A(int)".into(),
+            Declined::VariantRuntime,
         ),
         ("@foo type t = private int".into(), Declined::PrivateType),
         (
-            "@unboxed @deprecated type t = A(int)".into(),
+            "@unboxed @tag(\"k\") type t = A(int)".into(),
             Declined::Unboxed,
         ),
         (
             "@deprecated @unboxed type t = A(int)".into(),
-            Declined::DeprecatedType,
+            Declined::Unboxed,
         ),
         ("type t = int = private A".into(), Declined::Reexport),
         ("type t = private A | ...int".into(), Declined::PrivateType),
@@ -282,8 +282,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Arity,
         ),
         (
-            format!("@deprecated type t<{}>", many(65_536)),
-            Declined::DeprecatedType,
+            format!("@unboxed type t<{}>", many(65_536)),
+            Declined::Unboxed,
         ),
         (
             "type t = {\"o\": int}\ntype u = private int".into(),
@@ -305,13 +305,11 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// than for the same program without the attribute. What its frontend does with
 /// one is left out (warning 101 for `as`, `string` and others where they have
 /// no effect, the refused `ocaml.` names, `@deriving`, `@this`): it runs before
-/// the checker, and nothing of it is left for one to read.
+/// the checker, and nothing of it is left for one to read. `@deprecated` on a type
+/// is read where the type is used, and changes no verdict.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{
-        DeprecatedType, RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime,
-        WarningAttribute,
-    };
+    use Declined::{RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime, WarningAttribute};
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -372,8 +370,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 15] = [
-        ("deprecated", &[0, 1, 2, 3], Some(DeprecatedType)),
+    const READ: [(&str, &[usize], Option<Declined>); 14] = [
         (
             "warning",
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
