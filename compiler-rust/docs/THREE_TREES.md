@@ -8782,18 +8782,15 @@ first.** The builder has no row to give it, so generic tests cannot pass it.
   program: `shake_tests.rs`,
   `a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own`, which
   has `valFromOption` only.
-- One of two references qualified, and what each side marked; the forms a
-  `HAS_GLOBAL` descent meets that have no pair (an array, a computed key, a
-  template, a string append, `typeof`, `in`, a unary operator, an index, the bounds
-  of a range loop, the subject of a `for ... of`, the scrutinee of a `switch`).
-- The operand positions no flag test fills: object and index of an assignment to
-  an item, the nullish `bin` by operand, a `new` of two arguments, `copy_leaf`,
-  `copy_members`, the body of `function`, a `dot` with a key that is no identifier.
-- `size_of` of `Property`, `Pending` and the statement stack's entry; steps at 1,000
+- The marks of a `HAS_GLOBAL` descent compared with those of rows, form by form.
+  The builder's own are tested
+  (`of_the_globals_of_a_form_only_the_one_that_is_shadowed_is_qualified`).
+- `size_of` of the statement stack's entry; steps at 1,000
   and 10,000 for the column of owners; a warm unit that allocates nothing.
 - `JsStmt::declarations` on a block with a hole, on rows.
 
-Done since they were noted, and on no list any more: a substitution into a
+Done since they were noted, and on no list any more: the operand positions no flag
+test filled, `size_of` of `Property` and `Pending`; a substitution into a
 nullish pair (T6e), the copy of a function literal and the body of a released one
 (`emit/builder_copy.rs`), `Js::jsx_element` (`Builder::jsx`).
 
@@ -9434,6 +9431,16 @@ compiler from the source shown; `ext` and `later` are externals.
    ```rescript
    exception E({p?: int, q?: bool})
    let e = E({})
+   ```
+14. *A shift of two integer constants by a count outside 0 to 31.* JavaScript
+   takes the count modulo 32. OCaml folds such a shift to 0: `1 << 33` is 0 in
+   its text, and 2 when the program computes it. The compiler in use, the new side
+   and the builder write 2, the value the source means. A shift that is not folded,
+   and one by 0 to 31, has OCaml's text.
+
+   ```rescript
+   let a = 1 << 33
+   let b = 8 >> 33
    ```
 
 #### T6: accepted departures where OCaml's program runs
