@@ -661,19 +661,23 @@ pub(crate) struct QualifiedModuleComponentsCacheKey {
     // that path equality while still carrying positions in the selected access
     // path. `SamePathKey` compares and hashes with that equality directly.
     path: SamePathKey,
-    env_id: Option<ScopeId>,
+    /// The module bound to the path's head where it is looked up, for a head
+    /// that is no unit: OCaml reads the components from that module
+    /// (`find_module_descr`, compiler/ml/env.ml:781-793), and one identifier
+    /// can be bound to two modules (see `ModuleBindingId`).
+    head: Option<super::env_lazy::ModuleBindingId>,
 }
 
 impl QualifiedModuleComponentsCacheKey {
-    pub(crate) fn new(path: Path, env_id: Option<ScopeId>) -> Self {
+    pub(crate) fn new(path: Path, head: Option<super::env_lazy::ModuleBindingId>) -> Self {
         Self {
             path: SamePathKey(path),
-            env_id,
+            head,
         }
     }
 
     /// Whether the view for this key is the same in every compilation: a
-    /// path rooted at a persistent unit, not scoped to one environment.
+    /// path rooted at a persistent unit.
     pub(crate) fn is_worker_shareable(&self) -> bool {
         fn persistent_root(path: &Path) -> bool {
             match path.view() {
@@ -682,7 +686,7 @@ impl QualifiedModuleComponentsCacheKey {
                 PathView::Papply(_, _) => false,
             }
         }
-        self.env_id.is_none() && persistent_root(&self.path.0)
+        self.head.is_none() && persistent_root(&self.path.0)
     }
 }
 
@@ -811,7 +815,7 @@ type ResolvedTypeItem = (Ident, Arc<super::decl::TypeDeclaration>);
 
 /// Resolved signatures keyed by their spelling and optional module scope.
 type ResolvedModuleSignatures = hashbrown::HashMap<
-    (String, Option<ScopeId>),
+    (String, Option<super::env_lazy::ModuleBindingId>),
     (Path, Arc<super::decl::Signature>),
     crate::fast_hash::FastState,
 >;
@@ -957,7 +961,12 @@ pub struct TypeContext {
     /// worker store. Keyed by `StoredModuleComponents` id; reused for the rest
     /// of this compilation instead of being rebuilt on every lookup.
     local_stored_components:
-        RefCell<crate::fast_hash::AHashMap<u64, Rc<super::env_lazy::QualifiedModuleComponents>>>,
+        RefCell<
+            crate::fast_hash::AHashMap<
+                super::env_lazy::ModuleBindingId,
+                Rc<super::env_lazy::QualifiedModuleComponents>,
+            >,
+        >,
     /// OCaml-shaped mutation trail. Logging is dormant unless a snapshot lives.
     mutation_journal: RefCell<TypeMutationJournal>,
     mutation_logging: TrailLogging,
@@ -1338,10 +1347,10 @@ impl hashbrown::Equivalent<PdotExpansionKey> for PdotExpansionKeyRef<'_> {
 
 /// Borrowed signature key; hashing matches the owned tuple without allocating.
 #[derive(Hash)]
-struct ModuleSignatureKeyRef<'a>(&'a str, Option<ScopeId>);
+struct ModuleSignatureKeyRef<'a>(&'a str, Option<super::env_lazy::ModuleBindingId>);
 
-impl hashbrown::Equivalent<(String, Option<ScopeId>)> for ModuleSignatureKeyRef<'_> {
-    fn equivalent(&self, key: &(String, Option<ScopeId>)) -> bool {
+impl hashbrown::Equivalent<(String, Option<super::env_lazy::ModuleBindingId>)> for ModuleSignatureKeyRef<'_> {
+    fn equivalent(&self, key: &(String, Option<super::env_lazy::ModuleBindingId>)) -> bool {
         self.0 == key.0 && self.1 == key.1
     }
 }
@@ -1907,10 +1916,10 @@ impl TypeContext {
     }
 
     /// Cache a resolved module signature.
-    pub fn register_resolved_module_sig(
+    pub(crate) fn register_resolved_module_sig(
         &self,
         path: &str,
-        scope: Option<ScopeId>,
+        scope: Option<super::env_lazy::ModuleBindingId>,
         access_path: Path,
         sig: Arc<super::decl::Signature>,
     ) {
@@ -1921,10 +1930,10 @@ impl TypeContext {
     }
 
     /// Look up a cached resolved module signature.
-    pub fn find_resolved_module_sig(
+    pub(crate) fn find_resolved_module_sig(
         &self,
         path: &str,
-        scope: Option<ScopeId>,
+        scope: Option<super::env_lazy::ModuleBindingId>,
     ) -> Option<(Path, Arc<super::decl::Signature>)> {
         self.poison_store_build_for("read:find_resolved_module_sig");
         self.resolved_module_sig_cache
@@ -2213,16 +2222,14 @@ impl TypeContext {
     /// qualified components contain `Exn` as a `MtyAlias`. If so, returns the
     /// alias target (e.g., `Pident("Stdlib_Exn")`).
     ///
-    /// Used by `matching.rs` to resolve persistent module aliases without
-    /// access to the full `PersistentEnv`.
-    pub fn find_module_alias_in_components(
+    /// `key` is the parent's. One probe.
+    pub(crate) fn find_module_alias_in_components(
         &self,
-        parent_path: &Path,
+        key: &QualifiedModuleComponentsCacheKey,
         module_name: &str,
     ) -> Option<Arc<Path>> {
         self.poison_store_build_for("read:find_module_alias_in_components");
-        let key = QualifiedModuleComponentsCacheKey::new(*parent_path, None);
-        self.with_qualified_module_components(&key, |components| {
+        self.with_qualified_module_components(key, |components| {
             // env.ml:865-882 `find_module ~alias:true` follows `Mty_alias`
             // only: a module declared with a module type name (`N: S`) is
             // not an alias of `S`.
@@ -5339,14 +5346,14 @@ impl TypeContext {
 
     pub(crate) fn local_stored_components(
         &self,
-        id: u64,
+        id: super::env_lazy::ModuleBindingId,
     ) -> Option<Rc<super::env_lazy::QualifiedModuleComponents>> {
         self.local_stored_components.borrow().get(&id).cloned()
     }
 
     pub(crate) fn set_local_stored_components(
         &self,
-        id: u64,
+        id: super::env_lazy::ModuleBindingId,
         components: Rc<super::env_lazy::QualifiedModuleComponents>,
     ) {
         self.local_stored_components
@@ -6150,25 +6157,28 @@ mod tests {
     }
 
     #[test]
-    fn module_signature_cache_separates_scope_keys() {
+    fn module_signature_cache_separates_the_modules_of_one_identifier() {
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        let env = Env::empty();
-        let mut other = env.clone();
-        other.add_gadt_instance_level(&ctx, 1);
-        let path = Path::pident(Ident::create_persistent("M"));
+        let id = Ident::create_local("M");
+        let path = Path::pident(id);
         let signature = Arc::new(Vec::new());
-        ctx.register_resolved_module_sig("M", Some(env.scope_id()), path, signature.clone());
+        let decl = || crate::types::decl::ModuleDeclaration {
+            md_type: crate::types::decl::ModuleType::MtySignature(signature.clone()),
+            md_attributes: vec![],
+            md_loc: super::super::DeclLoc::none(),
+            md_path: None,
+        };
+        let mut env = Env::empty();
+        env.add_module(id, decl());
+        let mut other = env.clone();
+        other.add_module(id, decl());
+        ctx.register_resolved_module_sig("M", env.module_binding(&id), path, signature.clone());
         assert!(ctx.find_resolved_module_sig("M", None).is_none());
-        assert!(
-            ctx.find_resolved_module_sig("M", Some(other.scope_id()))
-                .is_none()
-        );
+        assert!(ctx.find_resolved_module_sig("M", other.module_binding(&id)).is_none());
         let (_, found) = ctx
-            .find_resolved_module_sig("M", Some(env.clone().scope_id()))
+            .find_resolved_module_sig("M", env.clone().module_binding(&id))
             .unwrap();
         assert!(Arc::ptr_eq(&found, &signature));
-        ctx.register_resolved_module_sig("M", None, path, signature);
-        assert!(ctx.find_resolved_module_sig("M", None).is_some());
     }
 
     #[test]
