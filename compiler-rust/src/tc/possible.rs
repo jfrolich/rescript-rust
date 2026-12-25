@@ -12,9 +12,10 @@ use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD,
     VARIANT, predefined_index, variable,
 };
+use super::exhaust::matrix::SOME_OTHER_TAG;
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, constant_index,
+    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, TAGGED, constant_index,
     constructor,
 };
 use super::scope::WarningKind;
@@ -449,6 +450,8 @@ impl<'a> Walker<'a> {
             at.typed = done.before;
         }
         let row = Pat {
+            // Its row is a new one, which no tag is taken from (1651-1654).
+            flags: row.flags & !TAGGED,
             first: if len + rest == 0 { NONE } else { start as u32 },
             ty,
             ..row
@@ -595,7 +598,33 @@ impl<'a> Walker<'a> {
                 self.or_again(goal, first, at);
                 Ok(Outcome::On)
             }
-            PatKind::Variant => Err(Stop::Declined(Declined::VariantExpression)),
+            PatKind::Variant => {
+                let mut payload = match len {
+                    0 => Ty(NONE),
+                    _ => variable(&mut self.annot.c.g),
+                };
+                let indexes = &mut self.w.pats.indexes;
+                // `Parmatch.some_other_tag` is of every row (1645).
+                if row.a == SOME_OTHER_TAG {
+                } else if let Some(known) = self.annot.c.known_tag(indexes, (row.a, payload), ty) {
+                    payload = known;
+                } else {
+                    let tag = self.annot.c.matched_tag_row(row.a, payload);
+                    if self.annot.c.unify(tag, ty).is_err() {
+                        return Ok(Outcome::Fail);
+                    }
+                }
+                at.goal = self.w.possible.goal(Goal {
+                    step: Step::Row,
+                    next: at.goal,
+                    ..goal
+                });
+                if len != 0 {
+                    let part = self.w.pats.lists[first];
+                    self.type_next(part, payload, below, at);
+                }
+                Ok(Outcome::On)
+            }
             PatKind::Dict => {
                 // 1677-1692. The keys differ: those of a counterexample are the
                 // labels of the match.

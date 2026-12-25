@@ -660,6 +660,8 @@ impl<'a> Walker<'a> {
                 ExpressionDesc::Pexp_match(_)
                 | ExpressionDesc::Pexp_ifthenelse(_)
                 | ExpressionDesc::Pexp_ternary(_)
+                | ExpressionDesc::Pexp_object_get(_)
+                | ExpressionDesc::Pexp_object_set(_)
                 | ExpressionDesc::Pexp_field(..)
                 | ExpressionDesc::Pexp_try(_)
                 | ExpressionDesc::Pexp_dict(_)
@@ -754,6 +756,7 @@ impl<'a> Walker<'a> {
         match &arena.get_expanded_expr(node).pexp_desc {
             ExpressionDesc::Pexp_braces(braces) => part(braces.expr, Context::SAME),
             ExpressionDesc::Pexp_constraint(parts) => part(parts.0, Context::SAME),
+            ExpressionDesc::Pexp_coerce(parts) => part(parts.0, Context::SAME),
             ExpressionDesc::Pexp_constant(_) => {}
             ExpressionDesc::Pexp_ident(_) => {
                 let resolved = Resolved(self.w.rows.expr(node).resolved);
@@ -805,6 +808,22 @@ impl<'a> Walker<'a> {
                 for &argument in arena.expr_list(arguments.txt) {
                     part(argument, Context::GUARD);
                 }
+            }
+            ExpressionDesc::Pexp_variant(tag) => {
+                for &argument in arena.expr_list(tag.1.txt) {
+                    part(argument, Context::GUARD);
+                }
+            }
+            // 313-317: a value in an object literal counts as inspected.
+            ExpressionDesc::Pexp_object_literal(fields) => {
+                for field in fields.iter() {
+                    part(field.1, Context::INSPECT);
+                }
+            }
+            ExpressionDesc::Pexp_object_get(get) => part(get.0, Context::INSPECT),
+            ExpressionDesc::Pexp_object_set(set) => {
+                part(set.0, Context::INSPECT);
+                part(set.2, Context::INSPECT);
             }
             // A spread whose every field is written too is dropped
             // (compiler/ml/typecore.ml:3172-3177).

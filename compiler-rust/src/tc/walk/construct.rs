@@ -18,8 +18,8 @@ const LIST: u32 = predefined_index("list");
 /// The slots of a frame before those of its parts: the flags of the answer so
 /// far; the member of a constructor; the node's type, or [`NONE`] when it is
 /// made of those of its parts; the type of the tuple nobody wrote around the
-/// parts, or [`NONE`].
-const PARTS: usize = 4;
+/// parts, or [`NONE`]; for a polymorphic variant its tag, a `Name`.
+pub(super) const PARTS: usize = 4;
 
 impl<'a> Walker<'a> {
     /// `Pexp_tuple` (compiler/ml/typecore.ml:2940-2959). Cost:
@@ -200,24 +200,27 @@ impl<'a> Walker<'a> {
     /// The next part of the innermost frame, or its answer when there is none
     /// left. O(1); the last time O(parts) for a tuple of which no type was
     /// expected, no step.
-    fn next_expression(&mut self) -> Result<Flow, Stop> {
+    pub(super) fn next_expression(&mut self) -> Result<Flow, Stop> {
         let arena = self.annot.arena;
         let frame = *self.w.frames.last().expect("a frame is open");
         let (base, state) = (frame.base as usize, frame.state as usize);
         let slots = base + PARTS;
         let count = self.w.values.len() - slots;
         if state < count {
+            // `C((a, b))` of a constructor with two arguments has the parts of the tuple.
+            let argument = |written: &[ExprIdx]| match written {
+                [one] if count > 1 => match &arena.get_expanded_expr(*one).pexp_desc {
+                    ExpressionDesc::Pexp_tuple(parts) => arena.expr_list(*parts)[state],
+                    _ => unreachable!("the arguments were counted"),
+                },
+                written => written[state],
+            };
             let part = match &arena.get_expanded_expr(frame.node).pexp_desc {
                 ExpressionDesc::Pexp_tuple(parts) | ExpressionDesc::Pexp_array(parts) => {
                     arena.expr_list(*parts)[state]
                 }
-                ExpressionDesc::Pexp_construct(_, parts) => match arena.expr_list(parts.txt) {
-                    [one] if count > 1 => match &arena.get_expanded_expr(*one).pexp_desc {
-                        ExpressionDesc::Pexp_tuple(parts) => arena.expr_list(*parts)[state],
-                        _ => unreachable!("the arguments were counted"),
-                    },
-                    written => written[state],
-                },
+                ExpressionDesc::Pexp_construct(_, parts) => argument(arena.expr_list(parts.txt)),
+                ExpressionDesc::Pexp_variant(tag) => argument(arena.expr_list(tag.1.txt)),
                 ExpressionDesc::Pexp_dict(entries) => match &entries[state] {
                     DictEntry::Pdict_entry(_, value) | DictEntry::Pdict_spread(value) => *value,
                 },
@@ -229,7 +232,7 @@ impl<'a> Walker<'a> {
             let ty = Ty(self.w.values[slots + state]);
             return Ok(self.child(part, frame.walk.expect(ty)));
         }
-        let &[flags, member, ty, _] = &self.w.values[base..slots] else {
+        let &[flags, member, ty, tag] = &self.w.values[base..slots] else {
             unreachable!("{PARTS} slots");
         };
         if member != NONE {
@@ -239,23 +242,29 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(ErrorKind::PrivateType, loc, NONE));
             }
         }
+        if ty == NONE
+            && let ExpressionDesc::Pexp_variant(_) = &arena.get_expanded_expr(frame.node).pexp_desc
+        {
+            return self.leave_variant(flags, tag);
+        }
         let ty = if ty == NONE {
-            let g = &mut self.annot.c.g;
-            let b = g.lists.len() as u32;
-            let parts = self.w.values[slots..].iter();
-            g.lists.extend(parts.map(|&part| Ty(part)));
-            let level = g.level;
-            g.push(Node {
-                head: TUPLE | (count as u32) << 8,
-                level,
-                a: NONE,
-                b,
-            })
+            self.tuple_of_parts(slots)
         } else {
             self.instance_of(Ty(ty))
         };
         self.pop_frame();
         Ok(self.done(frame.node, Typed { ty, flags }, member))
+    }
+
+    /// The tuple of the types in the slots from `slots` on. O(parts), no step.
+    pub(super) fn tuple_of_parts(&mut self, slots: usize) -> Ty {
+        let g = &mut self.annot.c.g;
+        let b = g.lists.len() as u32;
+        let parts = &self.w.values[slots..];
+        let head = TUPLE | (parts.len() as u32) << 8;
+        g.lists.extend(parts.iter().map(|&part| Ty(part)));
+        let level = g.level;
+        g.push(Node { head, level, a: NONE, b })
     }
 
     /// A part is typed. O(1).

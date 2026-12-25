@@ -2246,7 +2246,7 @@ fn opening_a_row_gives_each_reither_field_a_reference() {
     let (before, _, _) = read_row(&mut c, ty);
     let rows = rows_now(&c);
     let nodes = c.g.nodes.len();
-    let opened = c.open_row(ty);
+    let opened = *c.open_row(ty);
     assert_eq!(rows_now(&c), rows, "no row made or written");
     assert_eq!(c.g.nodes.len() - nodes, 3);
     assert_eq!(c.extras.holders.len(), 1);
@@ -2271,10 +2271,10 @@ fn opening_a_row_gives_each_reither_field_a_reference() {
     }
     assert_eq!((after[0].1.end, after[1].1.end, after[2].1.end), (end, slot(&c, 4), Ty(NONE)));
     let nodes = c.g.nodes.len();
-    assert_eq!(c.open_row(ty), opened);
+    assert_eq!(*c.open_row(ty), opened);
     let plain = variant_at(&mut c, 2, &[("C", Tag::Present(None))], more, true, NONE);
     let node = c.g.nodes[plain.0 as usize];
-    assert_eq!(c.open_row(plain), node);
+    assert_eq!(*c.open_row(plain), node);
     assert_eq!(c.g.nodes.len(), nodes + 1, "only the node this test pushed");
 }
 

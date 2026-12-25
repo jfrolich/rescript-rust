@@ -51,8 +51,6 @@ REASONS = [
     "RecordRest",
     "RepeatedField",
     "Jsx",
-    "VariantExpression",
-    "ObjectExpression",
     "Coercion",
     "Newtype",
     "Pack",

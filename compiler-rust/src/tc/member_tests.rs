@@ -28,7 +28,7 @@ use std::sync::Arc;
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
 #[derive(Clone, Debug, PartialEq)]
-enum Answer {
+pub(super) enum Answer {
     Values(String),
     Refused(Report),
     Declined(String),
@@ -52,9 +52,9 @@ impl Answer {
 }
 
 /// The two checkers over the library.
-struct Both {
+pub(super) struct Both {
     library: Library,
-    side: NewSide,
+    pub(super) side: NewSide,
 }
 
 fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
@@ -102,7 +102,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UnboundModule
         | ErrorKind::UnboundConstructor
         | ErrorKind::UnboundLabel => "unbound",
-        ErrorKind::LiteralOverflow | ErrorKind::UnknownLiteral => "literal",
+        ErrorKind::LiteralOverflow
+        | ErrorKind::UnknownLiteral
+        | ErrorKind::PolyvarLiteralOverflow => "literal",
         ErrorKind::MultiplyBoundVariable => "bound twice",
         ErrorKind::ExprTypeClash | ErrorKind::PatternTypeClash | ErrorKind::LabelMismatch => {
             "clash"
@@ -116,7 +118,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::LabelMultiplyDefined => "label twice",
         ErrorKind::DictKeyMultiplyDefined => "key twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
-        ErrorKind::LabelNotMutable => "mutable",
+        ErrorKind::LabelNotMutable | ErrorKind::ObjectFieldNotMutable => "mutable",
         ErrorKind::LabelsMissing => "missing",
         ErrorKind::EmptyRecordLiteral => "empty",
         ErrorKind::LessGeneral => "general",
@@ -137,6 +139,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
+        | ErrorKind::UndefinedMethod
+        | ErrorKind::TypeParamsNotSupported
+        | ErrorKind::RowTypeInSignature
         | ErrorKind::JsxUnboxedProps
         | ErrorKind::JsxWithoutMake
         | ErrorKind::BreakOutsideLoop
@@ -151,17 +156,19 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::TaggedTemplateNonTag => "other",
         ErrorKind::RebindWrongType => "rebind",
         ErrorKind::RepeatedExtension => "repeated",
+        ErrorKind::NotSubtype => "subtype",
+        ErrorKind::NotAVariantType => "no variant",
     }
 }
 
 impl Both {
-    fn new() -> Both {
+    pub(super) fn new() -> Both {
         let library = member_oracle::whole_library();
         let side = library.worker();
         Both { library, side }
     }
 
-    fn today(&self, text: &str, opens: &[String]) -> Answer {
+    pub(super) fn today(&self, text: &str, opens: &[String]) -> Answer {
         if parse(text).is_none() {
             return Answer::Unparsed;
         }
@@ -177,7 +184,7 @@ impl Both {
         }
     }
 
-    fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
+    pub(super) fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
         let Some((arena, structure)) = parse(text) else {
             return Answer::Unparsed;
         };
@@ -296,7 +303,7 @@ impl Both {
     /// Both answers when they differ. Which types are one node counts: what a type
     /// is called goes to the others of its node (`type il = list<int>`; `let g = (y:
     /// il) => f(y)` is `il => il` or `il => list<int>` by the nodes of `f`).
-    fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
+    pub(super) fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         (old != new).then_some((old, new))
     }

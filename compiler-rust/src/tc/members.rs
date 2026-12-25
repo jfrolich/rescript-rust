@@ -1047,9 +1047,6 @@ impl<'a> Walker<'a> {
     /// is `scope::PATTERN` or `scope::POSITIVE`; `expected` can be `Ty(NONE)`.
     /// `loc` is the node's, where a deprecated constructor is reported
     /// (1559, 4691).
-    ///
-    /// Without a known type the first candidate is taken;
-    /// the others are read when warning 41 is on.
     pub fn constructor(
         &mut self,
         lid: &Loc<LidentIdx>,
@@ -1057,32 +1054,67 @@ impl<'a> Walker<'a> {
         usage: u8,
         loc: u32,
     ) -> Result<u32, Stop> {
+        let known = self.known_variant(expected)?;
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        self.choose_constructor(name, table, known, usage, [lid.loc.0, loc])
+    }
+
+    /// [`Walker::constructor`] of a name alone, written nowhere: a constructor of
+    /// the pattern `...t` at `loc` (compiler/ml/typecore.ml:762-780). (R6b)
+    pub fn constructor_named(
+        &mut self,
+        name: Name,
+        expected: Ty,
+        usage: u8,
+        loc: u32,
+    ) -> Result<u32, Stop> {
+        let known = self.known_variant(expected)?;
+        self.annot.st.modules.clear();
+        self.choose_constructor(name, None, known, usage, [loc, loc])
+    }
+
+    /// `extract_concrete_variant` (424-428) of the type expected, which can be
+    /// `Ty(NONE)`.
+    fn known_variant(&mut self, expected: Ty) -> Result<Option<Concrete>, Stop> {
         let known = match expected.0 {
             NONE => None,
             _ => self.concrete(expected),
         };
-        // `extract_concrete_variant` (424-428).
-        let known = match known {
+        Ok(match known {
             Some(known) => match self.members_of(known.declaration).kind {
                 VARIANT | OPEN => Some(known),
                 _ => None,
             },
             None => None,
-        };
-        let path = self.annot.arena.get_longident(lid.txt);
-        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        })
+    }
+
+    /// The end of [`Walker::constructor`]: the constructor `name` of the module
+    /// `table`, written at the first place, of the node at the second.
+    ///
+    /// Without a known type the first candidate is taken;
+    /// the others are read when warning 41 is on.
+    fn choose_constructor(
+        &mut self,
+        name: Name,
+        table: Option<TableId>,
+        known: Option<Concrete>,
+        usage: u8,
+        [written, loc]: [u32; 2],
+    ) -> Result<u32, Stop> {
         let key = Key::new(name, Namespace::Constructor);
         let chosen = match known {
             Some(known) if self.members_of(known.declaration).kind == OPEN => {
-                self.of_open_type(key, table, known, lid.loc.0)?
+                self.of_open_type(key, table, known, written)?
             }
             Some(known) => {
-                let (owner, position) = self.of_type(key, table, known, lid.loc.0)?;
+                let (owner, position) = self.of_type(key, table, known, written)?;
                 self.chosen(owner, position, NONE)
             }
             None => {
                 let warns = self.annot.scopes.warning_sets.on(41);
-                self.first(key, table, lid.loc.0, warns)?
+                self.first(key, table, written, warns)?
             }
         };
         self.used_constructor(chosen, usage, loc)

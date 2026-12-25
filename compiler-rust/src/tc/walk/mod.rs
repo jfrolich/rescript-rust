@@ -20,6 +20,7 @@ use super::name_table::Name;
 use super::names::PathErrorKind;
 use super::pattern::Pats;
 use super::possible::Possible;
+use super::relate::Coercion;
 use super::scope::Binder;
 use super::template::Template;
 use super::unify::GADT_MEMBER;
@@ -39,19 +40,23 @@ mod apply;
 mod asynchronous;
 mod bind;
 mod cases;
+mod coerce;
 mod construct;
 mod exception;
 mod expr;
 mod loops;
+mod object;
 mod operators;
 mod raw;
 mod record;
 pub mod recursive;
 pub mod rows;
+pub mod rowtype;
 pub mod rules;
 mod small;
 pub mod typetexp;
 pub mod value;
+mod variant;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
 pub const RECORD_ALLOWED: u32 = 1;
@@ -168,7 +173,7 @@ pub enum FrameKind {
     Operator,
     Let,
     If,
-    /// A tuple, an array or a constructor.
+    /// A tuple, an array, a constructor or a polymorphic variant.
     Parts,
     Record,
     /// `e.l`.
@@ -188,6 +193,12 @@ pub enum FrameKind {
     LetException,
     Try,
     Await,
+    ObjectLiteral,
+    /// `e["l"]`.
+    ObjectGet,
+    /// `e["l"] = e`.
+    ObjectSet,
+    Coercion,
     /// `(e: t)`.
     Constraint,
 }
@@ -222,7 +233,7 @@ pub enum Flow {
 pub struct Scheme {
     /// Its type; generic parts are copied at each use.
     pub ty: Ty,
-    /// [`UNUSED`], [`COPIED`], or its template in
+    /// [`UNUSED`], [`COPIED`], [`ROWS`], or its template in
     /// [`WalkState::templates`] (decision 83).
     pub template: u32,
 }
@@ -231,6 +242,9 @@ pub struct Scheme {
 pub const UNUSED: u32 = NONE;
 /// [`Scheme::template`]: one use was copied; the next one captures.
 pub const COPIED: u32 = NONE - 1;
+/// [`Scheme::template`]: every use is a copy, for the type has a row a template
+/// does not tell apart ([`Checker::copies_rows`]).
+pub const ROWS: u32 = NONE - 2;
 
 /// Which error of a unit [`Error`] is: the constructor of `Typecore.error` or
 /// `Typemod.error`. A slice adds those its constructs raise.
@@ -327,6 +341,17 @@ pub enum ErrorKind {
     RebindWrongType,
     /// A second exception of one name among the items of a unit; `a`: the `Name`.
     RepeatedExtension,
+    // Polymorphic variants and objects. (R6b)
+    PolyvarLiteralOverflow,
+    /// `a`: the `Name`, as of the next.
+    UndefinedMethod,
+    ObjectFieldNotMutable,
+    NotSubtype,
+    /// `#...t` and `...t`.
+    NotAVariantType,
+    TypeParamsNotSupported,
+    /// A value has the `t#row` of a fixed type in its type. `a`: its binder.
+    RowTypeInSignature,
     /// `Jsx_unboxed_props`, at the element: its props are an unboxed record.
     JsxUnboxedProps,
     /// `Jsx_component_without_make`: the path of the element is a module without
@@ -427,6 +452,8 @@ pub struct WalkState {
     pub repeats: Repeats,
     /// Scratch of `Walker::possible`.
     pub possible: Possible,
+    /// Scratch of a coercion.
+    pub coercion: Coercion,
     /// `exhaust`'s tables; `None` while a match is checked and before the first.
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
@@ -468,6 +495,8 @@ impl WalkState {
             cases,
             variables,
             matching: _,
+            // `Checker::subtype` empties it.
+            coercion: _,
             exports,
             deprecated,
             arities,
@@ -585,6 +614,10 @@ impl<'a> Walker<'a> {
                 | FrameKind::LetException
                 | FrameKind::Try
                 | FrameKind::Await
+                | FrameKind::ObjectLiteral
+                | FrameKind::ObjectGet
+                | FrameKind::ObjectSet
+                | FrameKind::Coercion
                 | FrameKind::Constraint => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
@@ -781,11 +814,25 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_letexception(parts) => {
                 return self.enter_let_exception(node, &parts.0, parts.1, walk);
             }
-            ExpressionDesc::Pexp_variant(_) => Declined::VariantExpression,
-            ExpressionDesc::Pexp_object_get(_)
-            | ExpressionDesc::Pexp_object_set(_)
-            | ExpressionDesc::Pexp_object_literal(_) => Declined::ObjectExpression,
-            ExpressionDesc::Pexp_coerce(_) => Declined::Coercion,
+            ExpressionDesc::Pexp_variant(tag) => return self.enter_variant(node, tag, walk),
+            ExpressionDesc::Pexp_object_get(get) => {
+                self.push_frame(node, FrameKind::ObjectGet, walk);
+                return Ok(self.child(get.0, walk.infer()));
+            }
+            ExpressionDesc::Pexp_object_set(set) => {
+                self.push_frame(node, FrameKind::ObjectSet, walk);
+                return Ok(self.child(set.0, walk.infer()));
+            }
+            ExpressionDesc::Pexp_object_literal(fields) => {
+                return self.enter_object_literal(node, fields, walk);
+            }
+            ExpressionDesc::Pexp_coerce(coerce) => {
+                // The parser writes no source type.
+                let (source, None, target) = **coerce else {
+                    return Err(Stop::Declined(Declined::Coercion));
+                };
+                return self.enter_coercion(node, source, target, walk);
+            }
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(parts) if self.is_raw(&parts.0, parts.1, parts.2) => {
@@ -829,6 +876,10 @@ impl<'a> Walker<'a> {
             FrameKind::Tagged => self.resume_tagged(frame, child),
             FrameKind::Assert => self.resume_assert(child),
             FrameKind::LetException => Ok(self.resume_let_exception(child)),
+            FrameKind::ObjectLiteral => self.resume_object_literal(frame, child),
+            FrameKind::ObjectGet => self.resume_object_get(child),
+            FrameKind::ObjectSet => self.resume_object_set(frame, child),
+            FrameKind::Coercion => self.resume_coercion(child),
             FrameKind::Constraint => self.resume_constraint(child),
         }
     }
@@ -925,6 +976,7 @@ impl<'a> Walker<'a> {
             node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
                 ExpressionDesc::Pexp_braces(braces) => braces.expr,
                 ExpressionDesc::Pexp_constraint(parts) if annotations => parts.0,
+                ExpressionDesc::Pexp_coerce(parts) if annotations => parts.0,
                 _ => return node,
             };
         }
@@ -968,6 +1020,7 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typecore.ml:2676). A type that is not generic is itself. The
     /// first use of a generic one is a copy, 1 step a node; the second captures a
     /// template, and it and those after it are instances of that (decision 83).
+    /// So is every use of a type with a row of its own ([`ROWS`]).
     /// No template is captured while a speculation is open: such a use is a copy.
     /// After a member entered a set of GADT instances a use is always a copy:
     /// the copy of a member is a member (compiler/ml/ctype.ml:747-760).
@@ -980,6 +1033,7 @@ impl<'a> Walker<'a> {
         }
         let template = match template {
             _ if c.gadt & GADT_MEMBER != 0 => return c.copy(ty),
+            ROWS => return c.copy(ty),
             UNUSED => {
                 self.w.schemes[index as usize].template = COPIED;
                 return c.copy(ty);
@@ -989,6 +1043,10 @@ impl<'a> Walker<'a> {
             COPIED if c.g.speculation_depth != 0 => return c.copy(ty),
             COPIED => {
                 let captured = c.g.capture(ty);
+                if c.copies_rows(captured) {
+                    self.w.schemes[index as usize].template = ROWS;
+                    return c.copy(ty);
+                }
                 self.w.schemes[index as usize].template = self.w.templates.len() as u32;
                 self.w.templates.push(captured);
                 captured

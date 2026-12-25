@@ -9,7 +9,7 @@ mod patterns;
 use self::builder::Builder;
 use super::super::names::READ;
 use super::super::scope::{BinderKind, Scopes};
-use super::super::segment::Segment;
+use super::super::segment::{ExtraDescriptor, Segment};
 use super::super::unit::{Checked, Item, Items, Unit, exported};
 use super::members::external;
 use super::to_old::own_signature;
@@ -150,13 +150,19 @@ impl Tree for TypedSignature {
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
 /// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
-/// derived item not yet: its rows are in `WalkState::derived` (decision 231). Nor is one
-/// with an exception or another construct of R5b-6 (`Rows::unbridged`).
-/// `Checked::report`.
+/// derived item not yet: its rows are in `WalkState::derived` (decision 231). A unit with
+/// a polymorphic variant, an object, a coercion, a pattern `...t`, an exception or another
+/// construct of R5b-6 (`Rows::unbridged`) is not either: [`tree`] has no form for them yet.
+/// `Checked::report`, and one comparison a descriptor of the unit's types.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    checked.w.derived.bindings.is_empty()
-        && checked.extensions.is_empty()
+    let plain = |extra: &ExtraDescriptor| {
+        matches!(extra, ExtraDescriptor::Poly | ExtraDescriptor::Univar(_))
+    };
+    !checked.w.rows.formless
         && !checked.w.rows.unbridged
+        && checked.extensions.is_empty()
+        && checked.c.extras.descriptors.iter().all(plain)
+        && checked.w.derived.bindings.is_empty()
         && checked
             .report(unit)
             .is_ok_and(|warnings| warnings.is_empty())
