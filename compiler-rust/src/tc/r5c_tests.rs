@@ -347,7 +347,8 @@ fn a_conversion_is_linear() {
         format!("let f = x0 => {{\n{lets}x{n}\n}}")
     };
     let foreign = |n| lines(n, |at| format!("let x{at} = Dep.M.A({at})\n"));
-    let shapes: [(&str, u64, &dyn Fn(usize) -> String); 3] = [
+    type Make<'a> = &'a dyn Fn(usize) -> String;
+    let shapes: [(&str, u64, Make<'_>); 3] = [
         ("parameters", 6, &wide),
         ("depth", 6, &deep),
         ("types of another unit", 8, &foreign),
