@@ -1909,9 +1909,17 @@ fn a_deprecated_item_warns_at_each_use() {
         list: vec![("Old", segment)],
         asked: 0,
     };
-    let local = bind(&mut s, "v", Namespace::Value, 0);
-    s.binders.used[local.0 as usize] |= DEPRECATED;
+    // A deprecated `let` does not warn inside its own structure.
+    let quiet = bind(&mut s, "v", Namespace::Value, 0);
+    s.binders.used[quiet.0 as usize] |= DEPRECATED;
     let v = key(&mut s, "v", Namespace::Value);
+    let found = s.find(v).unwrap();
+    s.use_found(found, v, 9);
+    assert!(s.warnings.is_empty());
+    // An `external` does.
+    let local = s.binders.push(v, 0, 0, BinderKind::External);
+    s.bind(local);
+    s.binders.used[local.0 as usize] |= DEPRECATED;
     let found = s.find(v).unwrap();
     s.use_found(found, v, 10);
     s.use_found(found, v, 11);
