@@ -796,7 +796,7 @@ fn js_pass_pipeline_preserves_dict_has_in_operator_through_typeof() {
         side_effect: None,
     });
     let assignable = Default::default();
-    let deps = apply_js_tailcall_inline_pass(deps, &assignable);
+    let deps = apply_js_tailcall_inline_pass(deps, &assignable, &Default::default());
     let deps = apply_js_flatten_and_mark_dead_pass(deps, &assignable, false);
     let deps = apply_js_shake_pass(apply_external_shadow_pass(deps));
     let rendered = print_deps_program(&deps, None);

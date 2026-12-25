@@ -1,0 +1,19 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/not_undefined_undefined_tag_in_signature.res[0m:[2m1:36-78[0m
+
+  [1;31m1[0m [2m│[0m module M: {@notUndefined type u} = [1;31m{type u = | @as(undefined) A(int) | B[0m
+    [2m│[0m [1;31m(int)}[0m
+  2 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/not_undefined_undefined_tag_in_signature.res[0m:[2m1:37-77[0m):
+    type u = @as(undefined) A(int) | B(int)
+  
+  Expected declaration ([36m/.../fixtures/not_undefined_undefined_tag_in_signature.res[0m:[2m1:26-31[0m):
+    @notUndefined type u
+  
+  Their runtime representations differ:
+    Actual declaration: can hold undefined
+    Expected declaration: @notUndefined
