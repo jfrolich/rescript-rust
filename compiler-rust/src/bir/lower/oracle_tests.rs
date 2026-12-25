@@ -1784,7 +1784,7 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
     let out = state.realize(cx, probed);
     let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
     let list = crate::bir::j::rows::Rows::list_id(state.statements.take_list(&mut state.js, &mut state.arena, run));
-    let lowered = state.finish(list, out.finished, Default::default());
+    let lowered = state.finish(list, out.finished);
     lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     let bridge_j::Exported { mut program, qualified } = bridge_j::export_lowered(&lowered.program).unwrap();
     if order.first() == Some(&2) {
@@ -2078,7 +2078,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     let mut program = LambdaCompiler::bir_unit_program(
         exported.program.arena,
         exported.program.block,
-        lowered.exports.clone(),
+        lowered.exported_idents(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
     // The pass runs on qualified references, as in check mode.
