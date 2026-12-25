@@ -703,17 +703,16 @@ impl Annot<'_> {
 
     /// O(slots): an extended node at the current level.
     fn extended(&mut self, extra: ExtraDescriptor, slots: &[Ty]) -> Ty {
-        let a = self.c.extras.descriptors.len() as u32;
-        self.c.extras.descriptors.push(extra);
-        let b = self.c.g.lists.len() as u32;
-        self.c.g.lists.extend_from_slice(slots);
         let level = self.c.g.level;
-        self.c.g.push(Node {
-            head: TUPLE | EXTENDED | (slots.len() as u32) << 8,
-            level,
-            a,
-            b,
-        })
+        self.c.extended(level, extra, slots)
+    }
+
+    /// The name of a tag or a field whose text an expression or a pattern has,
+    /// with a text for the kernel. One hash of the text.
+    pub(super) fn part_name(&mut self, text: &str) -> Name {
+        let name = self.scopes.names.intern(text);
+        self.c.extras.names.add(name.0, text);
+        name
     }
 
     /// `Btype.proxy` (compiler/ml/btype.ml:182-195): the node a name given to a

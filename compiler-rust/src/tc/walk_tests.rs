@@ -343,8 +343,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => while c { 1 }", Declined::Loop),
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
-        ("let a = #a", Declined::VariantExpression),
-        ("let a = {\"a\": 1}", Declined::ObjectExpression),
+        ("let a = x => switch x { | #a => 1 }", Declined::VariantExpression),
         ("let a = x => (x :> int)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {open M; x}", Declined::Open),
@@ -358,7 +357,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
         ("let a = x => {x; x}", Declined::Expression),
-        ("let a = x => if x { #a } else { 2 }", Declined::VariantExpression),
+        ("let a = x => if x { (1 :> int) } else { 2. }", Declined::Coercion),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
@@ -415,7 +414,7 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
-fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
     let steps_at = |n: usize| {
         let text = make(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));

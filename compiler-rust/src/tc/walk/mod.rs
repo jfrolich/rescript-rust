@@ -34,10 +34,12 @@ mod bind;
 mod cases;
 mod construct;
 mod expr;
+mod object;
 mod record;
 pub mod rows;
 pub mod rowtype;
 pub mod typetexp;
+mod variant;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
 pub const RECORD_ALLOWED: u32 = 1;
@@ -117,7 +119,7 @@ pub enum FrameKind {
     Apply,
     Let,
     If,
-    /// A tuple, an array or a constructor.
+    /// A tuple, an array, a constructor or a polymorphic variant.
     Parts,
     Record,
     /// `e.l`.
@@ -125,6 +127,11 @@ pub enum FrameKind {
     /// `e.l = e`.
     SetField,
     Switch,
+    ObjectLiteral,
+    /// `e["l"]`.
+    ObjectGet,
+    /// `e["l"] = e`.
+    ObjectSet,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -223,6 +230,11 @@ pub enum ErrorKind {
     PrivateType,
     RecordSyntaxOnDict,
     FieldAccessOnDict,
+    // Polymorphic variants and objects. (R6b)
+    PolyvarLiteralOverflow,
+    /// `a`: the `Name`, as of the next.
+    UndefinedMethod,
+    ObjectFieldNotMutable,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -381,7 +393,10 @@ impl<'a> Walker<'a> {
                 | FrameKind::If
                 | FrameKind::Parts
                 | FrameKind::Field
-                | FrameKind::Switch => {}
+                | FrameKind::Switch
+                | FrameKind::ObjectLiteral
+                | FrameKind::ObjectGet
+                | FrameKind::ObjectSet => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -526,10 +541,18 @@ impl<'a> Walker<'a> {
             | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
             ExpressionDesc::Pexp_try(_) | ExpressionDesc::Pexp_assert(_) => Declined::Try,
             ExpressionDesc::Pexp_letexception(_) => Declined::Exception,
-            ExpressionDesc::Pexp_variant(_) => Declined::VariantExpression,
-            ExpressionDesc::Pexp_object_get(_)
-            | ExpressionDesc::Pexp_object_set(_)
-            | ExpressionDesc::Pexp_object_literal(_) => Declined::ObjectExpression,
+            ExpressionDesc::Pexp_variant(tag) => return self.enter_variant(node, tag, walk),
+            ExpressionDesc::Pexp_object_get(get) => {
+                self.push_frame(node, FrameKind::ObjectGet, walk);
+                return Ok(self.child(get.0, walk.infer()));
+            }
+            ExpressionDesc::Pexp_object_set(set) => {
+                self.push_frame(node, FrameKind::ObjectSet, walk);
+                return Ok(self.child(set.0, walk.infer()));
+            }
+            ExpressionDesc::Pexp_object_literal(fields) => {
+                return self.enter_object_literal(node, fields, walk);
+            }
             ExpressionDesc::Pexp_coerce(_) => Declined::Coercion,
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
@@ -560,6 +583,9 @@ impl<'a> Walker<'a> {
             FrameKind::Field => self.resume_field(child),
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
+            FrameKind::ObjectLiteral => self.resume_object_literal(frame, child),
+            FrameKind::ObjectGet => self.resume_object_get(child),
+            FrameKind::ObjectSet => self.resume_object_set(frame, child),
         }
     }
 

@@ -38,7 +38,7 @@ fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
 }
 
 /// A location as a report writes it.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     let from = start.cnum - start.bol + 1;
     let to = end.cnum - end.bol;
@@ -56,7 +56,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UnboundModule
         | ErrorKind::UnboundConstructor
         | ErrorKind::UnboundLabel => "unbound",
-        ErrorKind::LiteralOverflow | ErrorKind::UnknownLiteral => "literal",
+        ErrorKind::LiteralOverflow
+        | ErrorKind::UnknownLiteral
+        | ErrorKind::PolyvarLiteralOverflow => "literal",
         ErrorKind::MultiplyBoundVariable => "bound twice",
         ErrorKind::ExprTypeClash | ErrorKind::PatternTypeClash | ErrorKind::LabelMismatch => {
             "clash"
@@ -69,7 +71,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::FieldNotOptional => "optional",
         ErrorKind::LabelMultiplyDefined => "label twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
-        ErrorKind::LabelNotMutable => "mutable",
+        ErrorKind::LabelNotMutable | ErrorKind::ObjectFieldNotMutable => "mutable",
         ErrorKind::LabelsMissing => "missing",
         ErrorKind::EmptyRecordLiteral => "empty",
         ErrorKind::LessGeneral => "general",
@@ -80,7 +82,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyNonFunction
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
-        | ErrorKind::JsNameClash => "other",
+        | ErrorKind::JsNameClash
+        | ErrorKind::UndefinedMethod => "other",
     }
 }
 

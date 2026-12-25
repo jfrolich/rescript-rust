@@ -18,7 +18,8 @@ const TAKEN: u32 = NONE - 1;
 
 type Args<'a> = &'a [(ArgLabel, ExprIdx)];
 
-/// Scratch of [`Walker::match_arguments`], used within one call of it.
+/// Scratch of [`Walker::match_arguments`], used within one call of it, and
+/// `labels` of an object literal while its names are read.
 #[derive(Default)]
 pub struct Matching {
     /// By [`super::Name`]: the call that last had an argument of the label, and
@@ -30,6 +31,29 @@ pub struct Matching {
     pending: Vec<u32>,
     /// The parameters a partial application leaves.
     omitted: Vec<Param>,
+}
+
+impl Matching {
+    /// The number of a new call: no label has an argument in it. O(1); once in
+    /// 2^32 calls O(names).
+    pub(super) fn begin(&mut self) -> u32 {
+        if self.calls == u32::MAX {
+            self.labels.fill([0; 2]);
+            self.calls = 0;
+        }
+        self.calls += 1;
+        self.calls
+    }
+
+    /// The place `name` had in `call`, if any; its place is `at` from now on.
+    /// Amortized O(1).
+    pub(super) fn place(&mut self, call: u32, name: usize, at: u32) -> Option<u32> {
+        if name >= self.labels.len() {
+            self.labels.resize(name + 1, [0; 2]);
+        }
+        let [of, before] = std::mem::replace(&mut self.labels[name], [call, at]);
+        (of == call).then_some(before)
+    }
 }
 
 impl<'a> Walker<'a> {
@@ -297,12 +321,7 @@ impl<'a> Walker<'a> {
     fn arguments_by_label(&mut self, args: Args<'a>) -> u32 {
         self.w.matching.pending.clear();
         self.w.matching.pending.resize(args.len(), NONE);
-        if self.w.matching.calls == u32::MAX {
-            self.w.matching.labels.fill([0; 2]);
-            self.w.matching.calls = 0;
-        }
-        self.w.matching.calls += 1;
-        let call = self.w.matching.calls;
+        let call = self.w.matching.begin();
         for (at, (label, _)) in args.iter().enumerate().rev() {
             if label.is_nolabel() {
                 continue;
@@ -310,15 +329,9 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::super::steps::tick();
             let name = (self.annot.label(label).0 >> 1) as usize;
-            let Matching { labels, pending, .. } = &mut self.w.matching;
-            if name >= labels.len() {
-                labels.resize(name + 1, [0; 2]);
+            if let Some(next) = self.w.matching.place(call, name, at as u32) {
+                self.w.matching.pending[at] = next;
             }
-            let first = &mut labels[name];
-            if first[0] == call {
-                pending[at] = first[1];
-            }
-            *first = [call, at as u32];
         }
         call
     }

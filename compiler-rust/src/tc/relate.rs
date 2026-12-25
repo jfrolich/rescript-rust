@@ -2249,7 +2249,7 @@ impl Checker {
     /// representative that ends the field list `fields`, through fields
     /// and objects. O(fields), one step a node; no write but path
     /// compression. (R3j)
-    fn object_row(&mut self, fields: Ty) -> Ty {
+    pub(super) fn object_row(&mut self, fields: Ty) -> Ty {
         let mut at = self.g.repr(fields);
         loop {
             let node = self.g.nodes[at.0 as usize];

@@ -645,6 +645,22 @@ pub struct FieldRepr {
     pub kind: RowFieldKind,
 }
 
+/// What [`Checker::object_field`] is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// Why an object has not the field [`Checker::object_field`] was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoField {
+    /// It has none of the name and cannot get one, or it is no object.
+    Missing,
+    /// `Owrite_not_mutable`.
+    NotSettable,
+}
+
 /// Where a type stands in a variant ([`Checker::each_row_type`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowSlot {
@@ -904,6 +920,117 @@ impl Checker {
         let names = &self.extras.names;
         out[start..].sort_unstable_by(|f, g| names.text(f.name).cmp(names.text(g.name)));
         at
+    }
+
+    /// O(slots): an extended node.
+    pub fn extended(&mut self, level: u32, extra: ExtraDescriptor, slots: &[Ty]) -> Ty {
+        let a = self.extras.descriptors.len() as u32;
+        self.extras.descriptors.push(extra);
+        let b = self.g.lists.len() as u32;
+        self.g.lists.extend_from_slice(slots);
+        self.g.push(Node {
+            head: TUPLE | EXTENDED | (slots.len() as u32) << 8,
+            level,
+            a,
+            b,
+        })
+    }
+
+    /// `[> #name(payload)]` at the current level, `payload` being `Ty(NONE)`
+    /// for a constant tag: the type of a tag nothing was expected of
+    /// (compiler/ml/typecore.ml:3001-3012). O(1), two nodes.
+    pub fn tag_row(&mut self, name: u32, payload: Ty) -> Ty {
+        let level = self.g.level;
+        let more = super::decl::variable(&mut self.g);
+        let types = Range { start: 0, len: u32::from(payload.0 != NONE) };
+        let start = self.extras.row_fields.len() as u32;
+        self.extras.row_fields.push(RowFieldRow {
+            name,
+            types,
+            link: NONE,
+            kind: RowFieldKind::Present,
+        });
+        let row = self.extras.variants.len() as u32;
+        self.extras.variants.push(VariantRow {
+            fields: Range { start, len: 1 },
+            more: types.len,
+            name: NONE,
+            name_arguments: Range { start: types.len + 1, len: 0 },
+            closed: false,
+            fixed: false,
+        });
+        let row = ExtraDescriptor::Variant(row);
+        match payload.0 {
+            NONE => self.extended(level, row, &[more]),
+            _ => self.extended(level, row, &[payload, more]),
+        }
+    }
+
+    /// `filter_method` and `filter_object_field_for_write` (compiler/ml/
+    /// ctype.ml:2803-2895): the type of the field `name` of `object`, a `Poly`.
+    /// A variable becomes an object and a row that ends in one gains the
+    /// field, both at the variable's level; a field that is new has a `Poly`
+    /// without variables, which OCaml's callers unify with its new variable
+    /// (`object_field_use_type`, typecore.ml:2555-2558). A write makes a field
+    /// settable, only when the row ends in a variable.
+    ///
+    /// One head expansion and 1 step a field up to `name`; a write of a field
+    /// that is not settable reads the rest of the row too.
+    pub fn object_field(&mut self, object: Ty, name: u32, access: Access) -> Result<Ty, NoField> {
+        let head = self.expand_head(object, ExpandMode::Safe).unwrap_or(object);
+        let head = self.g.repr(head);
+        let node = self.g.nodes[head.0 as usize];
+        let mut rest = if node.tag() == VAR {
+            // `newobj` at this level, then `update_level`.
+            let level = node.level.min(self.g.level);
+            let fields = self.variable_at(level);
+            let object = self.extended(level, ExtraDescriptor::Object, &[fields]);
+            self.g.link(head, object);
+            fields
+        } else if self.field_descriptor(node) == ExtraDescriptor::Object {
+            self.g.lists[node.b as usize]
+        } else {
+            return Err(NoField::Missing);
+        };
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let at = self.g.repr(rest);
+            let node = self.g.nodes[at.0 as usize];
+            match self.field_descriptor(node) {
+                ExtraDescriptor::Field { name: found, mutability } if found == name => {
+                    let ty = self.g.lists[node.b as usize];
+                    let cell = cell_repr(&self.g, Ty(mutability));
+                    if access == Access::Write && !cell_mutable(&self.g, cell) {
+                        let end = self.object_row(at);
+                        if self.g.nodes[end.0 as usize].tag() != VAR {
+                            return Err(NoField::NotSettable);
+                        }
+                        self.promote(cell);
+                    }
+                    return Ok(ty);
+                }
+                ExtraDescriptor::Field { .. } => rest = self.g.lists[node.b as usize + 1],
+                _ if node.tag() == VAR => {
+                    let body = self.variable_at(node.level);
+                    let ty = self.extended(node.level, ExtraDescriptor::Poly, &[body]);
+                    let more = self.variable_at(node.level);
+                    let cell = self.g.push(cell_node(access == Access::Write));
+                    let field = ExtraDescriptor::Field { name, mutability: cell.0 };
+                    let field = self.extended(node.level, field, &[ty, more]);
+                    self.g.link(at, field);
+                    return Ok(ty);
+                }
+                _ => return Err(NoField::Missing),
+            }
+        }
+    }
+
+    /// `newvar2 level`. O(1).
+    fn variable_at(&mut self, level: u32) -> Ty {
+        let ty = super::decl::variable(&mut self.g);
+        self.g.nodes[ty.0 as usize].level = level;
+        ty
     }
 
     /// O(1): the descriptor row of an extended node, or `Nil` for a node

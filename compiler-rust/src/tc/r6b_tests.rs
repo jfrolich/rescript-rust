@@ -1,11 +1,17 @@
 //! Tests of slice R6b (CHECKER_REWRITE.md, "R6b as designed"): annotations of
-//! polymorphic variants and objects as the types of declarations. The verdicts
+//! polymorphic variants and objects as the types of declarations, and tags and
+//! objects as expressions. The verdicts
 //! are those of an OCaml built from `compiler/`; the types are today's
 //! checker's, whose text has the order of the tags and fields, what is settable
 //! and closed, the row's name and which nodes are shared.
 
 use super::decl_oracle::*;
+use super::member_tests::place;
 use super::r5a3_tests::linear;
+use super::steps;
+use super::walk::ErrorKind;
+use super::walk_oracle::{WAYS, Ways, new_values, old_values};
+use super::walk_tests::linear as walk_linear;
 
 /// Whether OCaml accepts each.
 const PROGRAMS: &[(&str, bool)] = &[
@@ -217,4 +223,195 @@ fn annotations_are_linear() {
     );
     linear("variants inside", |n| format!("type t = {}int{}", "[#a(".repeat(n), ")]".repeat(n)), true, 60);
     linear("objects inside", |n| format!("type t = {}int{}", "{\"a\": ".repeat(n), "}".repeat(n)), true, 60);
+}
+
+/// Tags, literals, reads and writes as expressions: `None` when OCaml accepts
+/// the unit, else its error and the place.
+const EXPRESSIONS: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Constant tag.
+    ("let a = #a", None),
+    // Tag argument.
+    ("let a = #a(1)", None),
+    // Tag arguments.
+    ("let a = #a(1, \"\")", None),
+    // Tag tuple.
+    ("let a = #a((1, \"\"))", None),
+    // Number.
+    ("let a = #12", None),
+    // Number too large.
+    ("let a = #2147483648", Some((ErrorKind::PolyvarLiteralOverflow, "1:9-19"))),
+    // Tag at static.
+    ("type s = [#a | #b(int) | #c(int, string)]\ntype t = {s: s}\nlet a = {s: #a}\nlet b = {s: #b(1)}\nlet c = {s: #c(1, \"\")}", None),
+    // Tag clash.
+    ("type s = [#a | #b(int)]\ntype t = {s: s}\nlet b = {s: #b(\"\")}", Some((ErrorKind::ExprTypeClash, "3:16-17"))),
+    // Tag missing.
+    ("type s = [#a | #b(int)]\ntype t = {s: s}\nlet b = {s: #c}", Some((ErrorKind::ExprTypeClash, "3:13-14"))),
+    // Tag no argument.
+    ("type s = [#a | #b(int)]\ntype t = {s: s}\nlet b = {s: #b}", Some((ErrorKind::ExprTypeClash, "3:13-14"))),
+    // Tag an argument.
+    ("type s = [#a | #b(int)]\ntype t = {s: s}\nlet b = {s: #a(1)}", Some((ErrorKind::ExprTypeClash, "3:13-17"))),
+    // Tag count.
+    ("type s = [#a | #b(int)]\ntype t = {s: s}\nlet b = {s: #b(1, 2)}", Some((ErrorKind::ExprTypeClash, "3:15-20"))),
+    // Expected record goes to payload.
+    ("type a = {y: int}\ntype t = {k: [#k(a)]}\ntype b = {y: string}\nlet f = {k: #k({y: 1})}", None),
+    // Two tags of if.
+    ("let f = c => if c { #a } else { #b(1) }", None),
+    // Clash of if.
+    ("let f = c => if c { #a(1) } else { #a(\"\") }", Some((ErrorKind::ExprTypeClash, "1:39-40"))),
+    // Nested.
+    ("let f = x => #a(#b(x), #a)", None),
+    // Parameterized variant.
+    ("type v<'a> = [#some('a) | #none]\ntype t<'a> = {v: v<'a>}\nlet f = x => {v: #some(x)}\nlet g = {v: #none}", None),
+    // Function generalizes.
+    ("let f = _ => #a\nlet g = (f(1), f(\"\"))", None),
+    // Bare tag.
+    ("let f = {let r = #a(x => x); r}", None),
+    // Literal.
+    ("let a = {\"a\": 1, \"b\": \"\"}", None),
+    // Literal same name.
+    ("let a = {\"a\": 1, \"b\": 2, \"a\": 3}", None),
+    // Literal same name three.
+    ("let a = {\"a\": 1, \"a\": 2, \"b\": 2, \"a\": 3}", None),
+    // Literal same name clash.
+    ("let a = {\"a\": 1, \"a\": \"\"}", Some((ErrorKind::ExprTypeClash, "1:23-24"))),
+    // Literal inside.
+    ("let a = {\"a\": {\"b\": 1, \"a\": 2}, \"b\": {\"a\": \"\"}, \"a\": {\"b\": 3, \"a\": 4}}", None),
+    // Literal below later.
+    ("let f = x => {\"a\": x, \"b\": {\"a\": 1}, \"a\": 2}", None),
+    // Literal in object type.
+    ("type t = {o: {\"x\": int, \"y\": string}}\nlet a = {o: {\"y\": \"\", \"x\": 1}}", None),
+    // Literal missing.
+    ("type t = {o: {\"x\": int, \"y\": string}}\nlet a = {o: {\"x\": 1}}", Some((ErrorKind::ExprTypeClash, "2:13-20"))),
+    // Literal more.
+    ("type t = {o: {\"x\": int}}\nlet a = {o: {\"x\": 1, \"y\": 1}}", Some((ErrorKind::ExprTypeClash, "2:13-28"))),
+    // Literal settable.
+    ("type s = {@set \"x\": int}\ntype t = {o: s}\nlet a = {o: {\"x\": 1}}", Some((ErrorKind::ExprTypeClash, "3:13-20"))),
+    // Literal tells nothing.
+    ("type a = {y: int}\ntype t = {o: {\"p\": a}}\ntype b = {y: string}\nlet f = {o: {\"p\": {y: 1}}}", Some((ErrorKind::ExprTypeClash, "4:23"))),
+    // Literal weak.
+    ("let a = {\"f\": x => x}", Some((ErrorKind::NonGeneralizable, "1:5"))),
+    // Literal function used.
+    ("let g = () => {let o = {\"f\": x => x}; (o[\"f\"](1), o[\"f\"](\"\"))}", Some((ErrorKind::ExprTypeClash, "1:58-59"))),
+    // Read.
+    ("type t = {o: {\"x\": int}}\nlet f = r => r.o[\"x\"]", None),
+    // Read missing.
+    ("type t = {o: {\"x\": int}}\nlet f = r => r.o[\"y\"]", Some((ErrorKind::UndefinedMethod, "2:14-16"))),
+    // Read opens.
+    ("let f = o => o[\"x\"]", None),
+    // Read twice.
+    ("let f = o => (o[\"x\"], o[\"y\"], o[\"x\"])", None),
+    // Read of no object.
+    ("let f = 1[\"x\"]", Some((ErrorKind::UndefinedMethod, "1:9"))),
+    // Read polymorphic.
+    ("type t = {o: {\"f\": 'a. 'a => 'a}}\nlet f = r => (r.o[\"f\"](1), r.o[\"f\"](\"\"))", None),
+    // Read inside.
+    ("let f = o => o[\"a\"][\"b\"][\"c\"]", None),
+    // Read through abbreviation.
+    ("type o = {\"x\": int}\ntype p = o\ntype t = {o: p}\nlet f = r => r.o[\"x\"]", None),
+    // Read outer variable.
+    ("let f = o => {let g = () => o[\"x\"]; (g(), g(), o[\"y\"])}", None),
+    // Recursive read.
+    ("let f = o => o[\"f\"](o)", None),
+    // Write.
+    ("type s = {@set \"x\": int}\ntype t = {o: s}\nlet f = r => r.o[\"x\"] = 1", None),
+    // Write not settable.
+    ("type t = {o: {\"x\": int}}\nlet f = r => r.o[\"x\"] = 1", Some((ErrorKind::ObjectFieldNotMutable, "2:14-25"))),
+    // Write missing.
+    ("type s = {@set \"x\": int}\ntype t = {o: s}\nlet f = r => r.o[\"y\"] = 1", Some((ErrorKind::UndefinedMethod, "3:14-16"))),
+    // Write opens.
+    ("let f = o => o[\"x\"] = 1", None),
+    // Write after read.
+    ("let f = o => (o[\"x\"], o[\"x\"] = 1)", None),
+    // Write clash.
+    ("type s = {@set \"x\": int}\ntype t = {o: s}\nlet f = r => r.o[\"x\"] = \"\"", Some((ErrorKind::ExprTypeClash, "3:25-26"))),
+    // Write polymorphic.
+    ("type s = {@set \"f\": 'a. 'a => 'a}\ntype t = {o: s}\nlet f = r => r.o[\"f\"] = x => x", None),
+    // Write less general.
+    ("type s = {@set \"f\": 'a. 'a => 'a}\ntype t = {o: s}\nlet f = (r, y) => r.o[\"f\"] = x => {let z = [x, y]; x}", Some((ErrorKind::LessGeneral, "3:30-53"))),
+    // Write of polymorphic clash.
+    ("type s = {@set \"f\": 'a. 'a => 'a}\ntype t = {o: s}\nlet f = r => r.o[\"f\"] = x => \"\"", Some((ErrorKind::LessGeneral, "3:25-31"))),
+    // Write polymorphic expansive.
+    ("type s = {@set \"f\": 'a. array<'a>}\ntype t = {o: s}\nlet f = r => r.o[\"f\"] = []", Some((ErrorKind::LessGeneral, "3:25-26"))),
+    // Write of no object.
+    ("let f = 1[\"x\"] = 2", Some((ErrorKind::UndefinedMethod, "1:9"))),
+    // Write unit.
+    ("let f = o => [o[\"x\"] = 1, ()]", None),
+    // Write to a literal.
+    ("let f = {\"x\": 1}[\"x\"] = 2", Some((ErrorKind::ObjectFieldNotMutable, "1:9-25"))),
+    // Literal weak in tag.
+    ("let f = #a({\"f\": x => x})", Some((ErrorKind::NonGeneralizable, "1:5"))),
+];
+
+/// OCaml's verdict, error and place, and today's types, with and without a
+/// variable for each type nothing is known of.
+#[test]
+fn expressions_have_ocamls_verdict_and_todays_types() {
+    let mut worker = NewSide::new();
+    for &(text, error) in EXPRESSIONS {
+        let today = old_values(text);
+        for ways in WAYS {
+            worker.worker.w.error = None;
+            let new = new_values(&mut worker, text, ways);
+            assert_eq!(new, today, "{text}");
+            let (arena, _) = parsed(text);
+            let found = worker.worker.w.error.take();
+            let found = found.map(|error| (error.kind, place(&arena, error.loc)));
+            let expected = error.map(|(kind, place)| (kind, place.to_string()));
+            assert_eq!(found, expected, "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), error.is_none(), "{text}");
+        }
+    }
+}
+
+/// Uses of the last tag and field of a type of n, n times, cost n * n: the
+/// search of a row, as OCaml's list (CHECKER_REWRITE.md, "Finding a tag"). The
+/// constant is what this holds.
+#[test]
+fn a_search_is_one_step_a_part() {
+    let steps_at = |n: usize, make: &dyn Fn(usize) -> String| {
+        let text = make(n);
+        let mut worker = NewSide::new();
+        steps::scope(|| {
+            let verdict = new_values(&mut worker, &text, Ways::default());
+            assert!(matches!(verdict, Verdict::Accepted(_)), "{verdict:?}");
+        })
+    };
+    let list = |n: usize, item: &dyn Fn(usize) -> String, by: &str| {
+        (0..n).map(item).collect::<Vec<_>>().join(by)
+    };
+    let tags = |n: usize| {
+        let tags = list(n, &|at| format!("#t{at}"), " | ");
+        let uses = list(n, &|at| format!("let v{at} = {{s: #t{}}}", n - 1), "\n");
+        format!("type s = [{tags}]\ntype t = {{s: s}}\n{uses}")
+    };
+    let fields = |n: usize| {
+        let fields = list(n, &|at| format!("\"f{at}\": int"), ", ");
+        let uses = list(n, &|_| format!("r.o[\"f{}\"]", n - 1), ", ");
+        format!("type o = {{{fields}}}\ntype t = {{o: o}}\nlet f = r => [{uses}]")
+    };
+    for (shape, make) in [("tags", &tags as &dyn Fn(usize) -> String), ("fields", &fields)] {
+        let (small, large) = (steps_at(100, make), steps_at(1_000, make));
+        println!("{shape}: {small} steps at 100, {large} at 1,000");
+        assert!(large <= 2 * 1_000 * 1_000 + 300 * 1_000, "{shape}: {large}");
+    }
+}
+
+/// The loops of the walk over literals and nesting.
+#[test]
+fn expressions_are_linear() {
+    let list = |n: usize, item: &dyn Fn(usize) -> String, by: &str| {
+        (0..n).map(item).collect::<Vec<_>>().join(by)
+    };
+    let one = |_: usize| "\"a\": 1".to_string();
+    walk_linear("a literal", |n| format!("let a = {{{}}}", list(n, &|at| format!("\"f{at}\": 1"), ", ")), 60);
+    walk_linear("one name again", |n| format!("let a = {{{}}}", list(n, &one, ", ")), 60);
+    walk_linear("literals inside", |n| format!("let a = {}1{}", "{\"a\": ".repeat(n), "}".repeat(n)), 60);
+    walk_linear("tags inside", |n| format!("let a = {}1{}", "#a(".repeat(n), ")".repeat(n)), 60);
+    walk_linear("arguments", |n| format!("let a = #a({})", list(n, &|_| "1".into(), ", ")), 60);
+    walk_linear("reads inside", |n| format!("let f = o => o{}", "[\"a\"]".repeat(n)), 60);
+    walk_linear(
+        "one read again",
+        |n| format!("let f = o => [{}]", list(n, &|_| "o[\"a\"]".into(), ", ")),
+        60,
+    );
 }
