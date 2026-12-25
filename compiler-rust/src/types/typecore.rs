@@ -5471,12 +5471,31 @@ fn unify_pattern_types(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The heads [`unify_head_only`] built.
+    pub(crate) static HEADS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
 /// constructor is the constructor's type, whatever the arguments. The
 /// unification that adds equations would make an abstract type equal to it.
 ///
-/// Cost: a type node and a variable per parameter, and the unification of two
-/// types whose heads agree.
+/// Nothing is built for an expected type that has the constructor's head
+/// already and is not above the current level. Unified with new variables as
+/// arguments it would keep its shape, and what else a unification does is
+/// nothing there:
+/// - `update_level` (ctype.ml:2284-2285, 631-639) lowers what is above the
+///   level of the other side. The new head and its variables are at the current
+///   one, and an argument is never above the type that has it.
+/// - `enforce_constraints` (typecore.ml:1290) gives the new variables the
+///   structure of the declaration's constraints. The expected type got it when
+///   it was made (typetexp.ml:386-389), and so did the constructor's result,
+///   which is unified with it next (typecore.ml:1596-1598).
+///
+/// Cost: two node reads. For another expected type (a variable, an
+/// abbreviation, an abstract or local type) a type node and a variable per
+/// parameter, and a unification.
 fn unify_head_only(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5488,6 +5507,14 @@ fn unify_head_only(
     let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
         unreachable!("the result of a constructor is a type constructor");
     };
+    let expected = ctx.repr(expected_ty);
+    if ctx.get_level(expected) <= ctx.current_level()
+        && matches!(&*ctx.borrow_desc(expected), TypeDesc::Tconstr { path: head, .. } if head.same(&path))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    HEADS_BUILT.set(HEADS_BUILT.get() + 1);
     let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
     let head = ctx.new_constr(path, args);
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
