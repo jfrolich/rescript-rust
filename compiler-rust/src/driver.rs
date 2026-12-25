@@ -9934,6 +9934,7 @@ fn render_oxc_source_map(
     options: &CompilerOptions,
     output_path: Option<&FsPath>,
     lam_locs: std::sync::Arc<crate::lambda::LamLocTable>,
+    raw_audit: Option<&mut Vec<crate::emit::RawSegment>>,
 ) -> Result<(String, Option<String>), crate::emit::Unsupported> {
     let source_path = options.source_filename.as_deref().map(FsPath::new);
     let source_map_target = output_path.map(FsPath::to_path_buf).or_else(|| {
@@ -9952,6 +9953,7 @@ fn render_oxc_source_map(
             sources_content: options.source_map_sources_content,
             source_root: &options.source_map_root, locations: lam_locs,
         },
+        raw_audit,
     )
 }
 
@@ -9988,6 +9990,7 @@ fn render_js_program(
                 options,
                 output_path,
                 lam_locs.clone(),
+                raw_audit.as_mut(),
             )
         } else {
             crate::emit::emit_audited(
