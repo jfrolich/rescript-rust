@@ -13032,6 +13032,29 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
     }
 
+    /// CHECKER_DEPARTURES K-2. `W2` with one count and `W` with another had one
+    /// name in the example of a missing case, and the match was taken for
+    /// complete. The matches in front move the count, so every distance between
+    /// the two constructors comes by.
+    #[test]
+    fn a_missing_constructor_is_not_taken_for_another() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        for (first, last) in [("W: g<string>", "W2: g<int>"), ("W2: g<int>", "W: g<string>")] {
+            for between in [0, 8, 9, 10, 18, 19, 20, 21, 29] {
+                let mut source = format!("type rec g<_> = | S: g<int> | {first}");
+                for n in 0..between {
+                    source.push_str(&format!(" | F{}: g<string>", char::from(b'A' + n / 26).to_string() + &char::from(b'a' + n % 26).to_string()));
+                }
+                source.push_str(&format!(" | {last}\n"));
+                for n in 0..12 {
+                    source.push_str(&format!("let f{n} = (x: g<int>) => switch x {{ | S => 0 }}\n"));
+                }
+                let js = super::compile_source_to_js_with_options(&source, "Clash.res", &options).expect("compiles");
+                assert_eq!(js.matches("Match_failure").count(), 12, "{first}, {between} between, {last}: {js}");
+            }
+        }
+    }
+
     /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
     /// (`Matching.comp_exit`), so no fixture can hold them.
     #[test]

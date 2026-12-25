@@ -29287,7 +29287,7 @@ fn push_parsed_pattern(
 }
 
 /// `Conv.conv` (parmatch.ml:1961-2001): the counter-example as a parsetree
-/// pattern whose constructors and labels are the fresh `#$name<n>` entries of
+/// pattern whose constructors and labels are the fresh `#$<n>:name` entries of
 /// `generated_pattern_constructors`/`generated_pattern_labels`.
 fn conv_counter_example(
     tctx: &mut TypeCheckContext<'_>,
@@ -29308,12 +29308,15 @@ fn conv_counter_example(
     }
 
     impl Conv<'_> {
-        /// `Conv.fresh` (parmatch.ml:1943-1946): `#$<name><counter>`, as a
-        /// name for the generated table and as an identifier in the arena.
+        /// `Conv.fresh` (parmatch.ml:1953-1958), as a name for the generated
+        /// table and as an identifier in the arena. The counter stands first
+        /// and ends at the colon, so no two are equal whatever the names are.
+        /// OCaml writes it behind the name, where `W` with 21 is `W2` with 1
+        /// (CHECKER_DEPARTURES K-2).
         fn fresh(&mut self, name: &str) -> (crate::name::Name, LidentIdx) {
             let current = self.counter;
             self.counter += 1;
-            let text = format!("#${name}{current}");
+            let text = format!("#${current}:{name}");
             let id = crate::name::Name::new(&text);
             (id, self.arena.push_typecheck_lident(text))
         }
