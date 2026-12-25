@@ -231,7 +231,9 @@ impl<'a> DependencyCollector<'a> {
 
     /// Visit the bindings of a `let` and bring the modules their patterns
     /// unpack into scope: for the values too only when it is recursive
-    /// (`add_bindings`, depend.ml:352-356).
+    /// (`add_bindings`, depend.ml:352-356). A type in a pattern never means a
+    /// module that another pattern of the group unpacks, so all patterns come
+    /// first; OCaml binds after each and misses the unit.
     fn add_bindings(&mut self, recursive: bool, bindings: &'a [ValueBinding]) {
         let mut unpacked = Vec::new();
         for binding in bindings {
@@ -1477,7 +1479,8 @@ let y = Type.typeof
     /// The whole list of each program. A unit that is missing in it is compiled
     /// too late, and one too many can close a cycle. OCaml has the same list but
     /// where its own is given: it does not know the modules of a constraint and
-    /// of a recursive module, and passes over a local exception.
+    /// of a recursive module, passes over a local exception, and lets a pattern
+    /// of a group hide a unit from the next one.
     #[test]
     #[rustfmt::skip]
     fn a_local_module_is_no_dependency_where_it_is_in_scope() {
@@ -1541,6 +1544,18 @@ and B: {let x: int} = {let x = A.x}"#, ""),
             (r#"module rec A: {module C: {let x: int}} = {module C = {let x = 1}}
 open A
 let x = C.x"#, ""),
+            // The substitution takes `A` out of the module.
+            (r#"module M: {module A: {}
+module B: {}} with module A := C = {}
+open M
+let x = A.x
+let y = B.x"#, "A B C"),
+            // OCaml has no list.
+            (r#"let f = (a, b) => {
+  let module(P: S) = a
+  and z: P.t = b
+  (P.y, z)
+}"#, "P"),
             (r#"module type S = {
   module A: {type t}
   let x: A.t
