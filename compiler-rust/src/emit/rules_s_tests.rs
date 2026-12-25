@@ -743,6 +743,115 @@ fn generated_statements_agree_with_the_rules_in_use() {
     assert!(decided > 1_000, "{decided}");
 }
 
+/// Before the seal the node of a block holds no statement: its list is
+/// elsewhere (`Builder::nested`). No rule takes such a block for an empty one.
+/// Each test gives one rule a block of two calls, a block with that block in it
+/// and an empty one, and finds both calls or none.
+mod a_block_that_is_not_sealed_is_no_empty_one {
+    use super::*;
+
+    /// How many calls `rule` leaves of each block, and of the other operands.
+    fn calls(rule: impl for<'a> Fn(&mut Builder<'a>, &mut Pool, List) -> List) -> [usize; 3] {
+        let full = Q::Block(vec![run(1), run(2)]);
+        [full.clone(), Q::Block(vec![full]), Q::Block(vec![])].map(|block| {
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let list = new_list(&[block], &mut b, &mut pool, false);
+            let node = &b.statement_at(list, 0).stmt;
+            assert!(matches!(node, Statement::BlockStatement(node) if node.body.is_empty()), "the node holds none");
+            let list = rule(&mut b, &mut pool, list);
+            let text = new_text(&mut b, &mut pool, list);
+            text.matches("v1()").count() + text.matches("v2()").count()
+        })
+    }
+    fn one<'a>(b: &mut Builder<'a>, statement: S<'a>) -> List {
+        let mark = b.stage_mark();
+        b.stage(statement);
+        b.list(mark)
+    }
+
+    #[test]
+    fn js2_a_block() {
+        let found = calls(|b, _, list| {
+            let statement = b.block_rule(list);
+            one(b, statement)
+        });
+        assert_eq!(found, [2, 2, 0]);
+    }
+
+    #[test]
+    fn js5_a_list_that_is_unnested() {
+        assert_eq!(calls(|b, _, list| b.unnest_rule(list)), [2, 2, 0]);
+    }
+
+    #[test]
+    fn js3_a_branch() {
+        for (first, other) in [(true, vec![]), (false, vec![]), (true, vec![run(3)]), (false, vec![run(3), run(4)])] {
+            let found = calls(|b, pool, list| {
+                let (test, other) = (b.reference(5, 0), new_list(&other, b, pool, false));
+                let (yes, no) = if first { (list, other) } else { (other, list) };
+                let statement = b.if_rule(test, yes, no, pool);
+                one(b, statement)
+            });
+            assert_eq!(found, [2, 2, 0], "{first} {other:?}");
+        }
+    }
+
+    /// The branches of an inner `if` are compared by their lists: a block that is
+    /// full is not equal to an empty one, nor to another.
+    #[test]
+    fn js3_a_branch_that_is_compared() {
+        let found = calls(|b, pool, list| {
+            let (inner, outer) = (b.reference(5, 0), b.reference(6, 0));
+            // A second statement, so that `J-S3` keeps the block.
+            let mark = b.stage_mark();
+            let block = b.take(list, 0);
+            b.stage(block);
+            let call = new(&run(3), b, pool, false);
+            b.stage(call);
+            let (yes, no) = (b.list(mark), new_list(&[run(4), run(4)], b, pool, false));
+            let nested = b.if_rule(inner, yes, no, pool);
+            let (nested, other) = (one(b, nested), new_list(&[Q::Block(vec![run(7)]), run(3)], b, pool, false));
+            let statement = b.if_rule(outer, nested, other, pool);
+            one(b, statement)
+        });
+        assert_eq!(found, [2, 2, 0]);
+    }
+
+    #[test]
+    fn js4_the_clause_of_a_literal() {
+        let found = calls(|b, pool, list| {
+            let clause = b.block(list);
+            let (value, clauses) = (b.int(0), one(b, clause));
+            let cases = [Option::Some(0)].into_iter().map(|key| Case { test: key.map(Scalar::Int), breaks: true });
+            let statement = b.switch_rule(value, cases, clauses, 0, false, pool);
+            one(b, statement)
+        });
+        assert_eq!(found, [2, 2, 0]);
+    }
+
+    /// J-S1 and J-M14 read a value and no block; what is behind one stays.
+    #[test]
+    fn js1_jm14_a_block_behind_an_effect() {
+        for has_effect in [false, true] {
+            let found = calls(|b, pool, list| {
+                let value = built(&if has_effect { effect() } else { Int(1) }, b, pool);
+                let first = b.exp_rule(value, pool);
+                let value = built(&if has_effect { effect() } else { Int(1) }, b, pool);
+                let second = b.effect_rule(value, pool);
+                assert_eq!(second.is_some(), has_effect);
+                let mark = b.stage_mark();
+                b.stage(first);
+                second.into_iter().for_each(|second| b.stage(second));
+                let block = b.take(list, 0);
+                b.stage(block);
+                b.list(mark)
+            });
+            assert_eq!(found, [2, 2, 0]);
+        }
+    }
+}
+
 /// The branch behind a guard is not moved, nor read but for its empty blocks.
 #[test]
 fn a_guard_leaves_the_other_branch_where_it_is() {
@@ -759,6 +868,84 @@ fn a_guard_leaves_the_other_branch_where_it_is() {
     // One step a statement: it is looked at for an empty block.
     assert_eq!(large - small, 9_000);
     assert!(small < 1_010, "{small}");
+}
+
+/// The purity of a value into which a substitution puts an operand is out of
+/// date ([`Builder::substitute`]). It is written again before J-S3 and J-M14 read
+/// it: else they drop an effect, or keep a value that has none.
+#[test]
+fn a_purity_is_written_again_before_an_effect_is_dropped() {
+    // The operation, what comes later, and whether it is pure then.
+    for (op, later, pure) in [(BinOp::Plus, effect(), false), (BinOp::Div, Int(2), true)] {
+        for is_test in [false, true] {
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let value = built(&bin(op, v(1), v(LATER)), &mut b, &mut pool);
+            assert_ne!(value.row.has(flag::PURE), pure, "out of date after the substitution");
+            let mut statement = b.exp(value);
+            assert_eq!(b.substitute(&mut statement, LATER, 1, |b| built(&later, b, &mut pool)), 1);
+            let mut value = b.take_value(statement);
+            // What the substitution of the lowering has to do.
+            let Expression::BinaryExpression(node) = &value.expr else { panic!("an operation") };
+            value.row = Builder::bin_row(op, b.row(&node.left), b.row(&node.right));
+            b.rows[value.expr.node_id().index()] = value.row;
+            let left = if is_test {
+                let statement = b.if_rule(value, List::EMPTY, List::EMPTY, &mut pool);
+                statement.row.kind == Kind::Exp
+            } else {
+                b.effect_rule(value, &mut pool).is_some()
+            };
+            assert_eq!(left, !pure, "{op:?} {later:?}");
+        }
+    }
+}
+
+/// `n` ifs that join around 1,000 statements read those once: the steps grow
+/// with `n` and not with `n` times 1,000. On either side, with and without an
+/// `else` that is compared, and with a guard at the innermost.
+#[test]
+fn ifs_that_join_around_a_long_branch_read_it_once() {
+    const LONG: usize = 1_000;
+    let long = |guard: bool| {
+        let mut list = vec![run(1); LONG];
+        list.extend(guard.then(|| Q::Return(Int(1))));
+        list
+    };
+    let forms: [(&str, Vec<Q>, Vec<Q>, bool); 5] = [
+        ("no else", long(false), vec![], true),
+        ("an else", long(false), vec![run(6), run(7)], true),
+        ("a guard", long(true), vec![], true),
+        ("to the right", vec![run(6), run(7)], long(false), false),
+        ("a test turned", vec![], long(false), true),
+    ];
+    for (name, yes, no, left) in forms {
+        let steps = [10, 100, 1_000].map(|n: u32| {
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            // What each level has of its own: the short branch, or none.
+            let own = [&yes, &no].into_iter().find(|list| list.len() < 3).expect("a short branch");
+            let (test, [then, otherwise]) = (b.reference(3, 0), [&yes, &no].map(|list| new_list(list, &mut b, &mut pool, false)));
+            let from = b.steps;
+            let mut statement = b.if_rule(test, then, otherwise, &mut pool);
+            for at in 0..n {
+                let own = new_list(own, &mut b, &mut pool, false);
+                let mark = b.stage_mark();
+                b.stage(statement);
+                let (inner, test) = (b.list(mark), b.reference(4 + at % 20, 0));
+                let (then, otherwise) = if left { (inner, own) } else { (own, inner) };
+                statement = b.if_rule(test, then, otherwise, &mut pool);
+            }
+            let steps = b.steps - from;
+            assert_eq!(statement.row.kind, Kind::If, "{name}");
+            // One `if` is left, with the long branch in it.
+            let lists = [0, 1].map(|index| b.take_body(&mut statement, index).len());
+            assert!(lists.iter().any(|len| *len >= LONG), "{name}: {lists:?}");
+            steps
+        });
+        eprintln!("JOIN {name}: {steps:?}");
+        assert!(steps[0] < 10 * 280 + 6 * LONG as u64, "{name}: {steps:?}");
+        assert!(steps[2] < 1_000 * 280 + 6 * LONG as u64, "{name}: {steps:?}");
+    }
 }
 
 /// Steps of each rule on `n` parts, linear but where it says so; on a small
