@@ -15,14 +15,6 @@ use crate::bir::{NodeId, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::js_ir::op::UsedStats;
 
-#[cfg(test)]
-thread_local! {
-    /// [`Shake::check_found`] does not run on this thread. It walks with the
-    /// stack the walks after it use, and what it grows they need not allocate: a
-    /// test that counts the allocations of a whole unit turns it off.
-    pub(crate) static UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// No variable, no edge.
 const NONE: u32 = u32::MAX;
 
@@ -327,9 +319,7 @@ impl<B: JsStmt> Shake<B> {
         }
         // After the walk, whose allocations a test counts; not its own.
         #[cfg(test)]
-        if !UNCHECKED.get() {
-            allocation_counter::opt_out(|| self.check_found(js, a));
-        }
+        allocation_counter::opt_out(|| self.check_found(js, a));
         #[cfg(all(debug_assertions, not(test)))]
         self.check_found(js, a);
         self.loop_variables(a);
