@@ -108,7 +108,7 @@ pub(super) fn todays_reports_with(
         .collect()
 }
 
-const OLD: &str = "\
+pub(super) const OLD: &str = "\
 @deprecated(\"t gone\") type t = int
 @deprecated type p<'a> = array<'a>
 type v = A | @deprecated(\"c gone\") B(int) | @deprecated({migrate: 1}) C | @deprecated({reason: \"r\", migrate: 1}) D
@@ -145,7 +145,7 @@ module Dr = {
 ";
 
 /// The programs, and how many warnings each has.
-const PROGRAMS: &[(&str, usize)] = &[
+pub(super) const PROGRAMS: &[(&str, usize)] = &[
     ("let a = Old.v", 1),
     ("let a = v", 1),
     ("let a = moved", 1),

@@ -1,7 +1,7 @@
 //! Identifiers, constants and functions (CHECKER_REWRITE.md 10.22).
 
 use super::super::decl::{predefined_index, variable};
-use super::super::exhaust::Case;
+use super::super::exhaust::{Case, Partial};
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
@@ -573,14 +573,16 @@ impl<'a> Walker<'a> {
 
     /// The checks of the parameters that are no variables, each a match of one
     /// case (4205-4240), after the body. One with a default is the variable of its
-    /// option. `types` is the slot of the first one's type. 1 step a parameter and
+    /// option. `types` is the slot of the first one's type. The first of those that can
+    /// fail in `Rows::partial`, or [`NONE`]. 1 step a parameter and
     /// [`Walker::check_cases`].
     fn check_parameters(
         &mut self,
         node: ExprIdx,
         params: &[FunParam],
         types: usize,
-    ) -> Result<(), Stop> {
+    ) -> Result<u32, Stop> {
+        let mut partial = NONE;
         for (at, param) in params.iter().enumerate() {
             let pat = self.w.rows.pats[param.p_pat.0 as usize].pat;
             if param.p_default.is_some() || self.matches_all(pat) {
@@ -593,9 +595,12 @@ impl<'a> Walker<'a> {
                 loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
-            self.check_cases(node, ty, first..first + 1, true)?;
+            if self.check_cases(node, ty, first..first + 1, true)? == Partial::Partial {
+                partial = partial.min(self.w.rows.partial.len() as u32);
+                self.w.rows.partial.push(param.p_pat);
+            }
         }
-        Ok(())
+        Ok(partial)
     }
 
     /// A default is typed: the end of its `let`, and its pattern is in scope for the
@@ -620,13 +625,13 @@ impl<'a> Walker<'a> {
             return self.parameters(fun, &params, frame.state as usize);
         }
         self.leave_scope();
-        self.check_parameters(frame.node, &params, types)?;
+        let partial = self.check_parameters(frame.node, &params, types)?;
         let ty = match self.w.values[base] {
             NONE => self.arrow(&params, types, child.ty),
             arrow => Ty(arrow),
         };
         self.pop_frame();
         let flags = NONEXPANSIVE;
-        Ok(self.done(frame.node, Typed { ty, flags }, NONE))
+        Ok(self.done(frame.node, Typed { ty, flags }, partial))
     }
 }
