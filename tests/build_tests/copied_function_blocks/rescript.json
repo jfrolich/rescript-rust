@@ -1,0 +1,9 @@
+{
+  "name": "copied_function_blocks",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

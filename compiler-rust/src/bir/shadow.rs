@@ -1003,7 +1003,7 @@ pub(crate) enum LowerFailure {
     Error(anyhow::Error),
 }
 
-/// Captures the same program points on both sides of the shared legacy tail.
+/// The final programs of the two backends.
 pub(crate) enum LowerCheck {
     Failed(LowerFailure),
     Supported(Box<LowerPair>),
@@ -1011,8 +1011,9 @@ pub(crate) enum LowerCheck {
 
 pub(crate) struct LowerPair {
     pub stats: super::lower::SwitchStats,
-    pub before: [crate::js_ir::arena::JsDepsProgram; 2],
-    pub after: [crate::js_ir::arena::JsDepsProgram; 2],
+    /// The program that is printed: of the backend in use, and of the new
+    /// lowering, which no pass has touched.
+    pub programs: [crate::js_ir::arena::JsDepsProgram; 2],
     /// The modules asked for, each once, in order.
     pub asked: [Vec<crate::js_ir::ModuleId>; 2],
     pub locations: Option<std::sync::Arc<crate::lambda::LamLocTable>>,
@@ -1026,8 +1027,7 @@ pub(crate) struct NameInput {
     pub idents: Vec<crate::ident::Ident>,
     pub modules: Vec<crate::ident::Ident>,
     pub free: crate::emit::FreeLists,
-    /// The program's imports as the replay named them: the module list of
-    /// the lowering's program.
+    /// The module list of the lowering's program (`lower::State::modules`).
     pub imports: Vec<crate::js_ir::ModuleId>,
 }
 
@@ -1040,9 +1040,8 @@ pub(crate) struct LowerCandidate {
     /// original identifiers whose names they reserve.
     pub exports: Vec<crate::ident::Ident>,
     pub reservations: Vec<crate::ident::Ident>,
-    pub registered_modules: Vec<crate::js_ir::ModuleId>,
-    /// How many of them, from the first, something asked for.
-    pub asked_modules: usize,
+    /// The modules something asked for (`lower::Lowered::asked_modules`).
+    pub asked_modules: Vec<crate::js_ir::ModuleId>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1157,13 +1156,15 @@ pub(crate) fn prepare_lower(
         .expect("check mode keeps the unsealed unit")
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("lower export before the seal: {error}")))?;
     let bir = &lowered.program.arena;
+    let modules_of = |list: &[super::ImportId]| -> Vec<_> { list.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect() };
+    let asked_modules = modules_of(&lowered.asked_modules);
     let names = NameInput {
         idents: (0..bir.vars.len())
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
         free: super::lower::names::free_lists(bir, &lowered.program.idents),
-        imports: lowered.name_imports.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect(),
+        imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },
     };
@@ -1175,8 +1176,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.coerced.exports,
         reservations: lowered.coerced.reservations,
-        asked_modules: lowered.asked_modules,
-        registered_modules: lowered.registered_modules,
+        asked_modules,
         stats,
         names,
     })
@@ -1193,32 +1193,31 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
         }
         LowerCheck::Supported(pair) => {
-            let LowerPair { before, after, asked, locations, stats } = *pair;
+            let LowerPair { programs: pair, asked, locations, stats } = *pair;
             compare_modules(unit, "modules asked for", &asked[0], &asked[1])?;
-            compare_modules(unit, "imports", &after[0].modules, &after[1].modules)?;
-            for (text, pair) in [("lower", before), ("lower+passes", after)] {
-                let print = |p| {
-                    crate::js_ir::print_deps_program_with_directives_and_options(
-                        p,
-                        None,
-                        &[],
-                        false,
-                        jsx_preserve,
-                        false,
-                    )
-                };
-                compare_lower_text(unit, text, &print(&pair[0]), &print(&pair[1]))?;
-                if let Some(locations) = &locations {
-                    let mapped = |p| crate::js_ir::print_deps_program_with_source_map(
-                        p, None, &[], false, jsx_preserve, false,
-                        std::path::Path::new("lower.js"), std::path::Path::new(unit),
-                        crate::js_ir::source_map::SourceMapMode::Hidden, false, "", locations.clone()
-                    );
-                    let (left_text, left_map) = mapped(&pair[0]);
-                    let (right_text, right_map) = mapped(&pair[1]);
-                    compare_lower_text(unit, text, &left_text, &right_text)?;
-                    compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
-                }
+            compare_modules(unit, "imports", &pair[0].modules, &pair[1].modules)?;
+            let text = "lower";
+            let print = |p| {
+                crate::js_ir::print_deps_program_with_directives_and_options(
+                    p,
+                    None,
+                    &[],
+                    false,
+                    jsx_preserve,
+                    false,
+                )
+            };
+            compare_lower_text(unit, text, &print(&pair[0]), &print(&pair[1]))?;
+            if let Some(locations) = &locations {
+                let mapped = |p| crate::js_ir::print_deps_program_with_source_map(
+                    p, None, &[], false, jsx_preserve, false,
+                    std::path::Path::new("lower.js"), std::path::Path::new(unit),
+                    crate::js_ir::source_map::SourceMapMode::Hidden, false, "", locations.clone()
+                );
+                let (left_text, left_map) = mapped(&pair[0]);
+                let (right_text, right_map) = mapped(&pair[1]);
+                compare_lower_text(unit, text, &left_text, &right_text)?;
+                compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
             }
             write_report(unit, "lower", None, None, None, false, Some(stats))
         }
@@ -1287,7 +1286,7 @@ mod lower_tests {
     use super::*;
     #[test]
     fn both_text_mismatches_are_errors_with_first_line() {
-        for text in ["lower", "lower+passes"] {
+        for text in ["lower", "lower mappings"] {
             let error = compare_lower_text("Example.res", text, "same\nold\n", "same\nnew\n")
                 .unwrap_err()
                 .to_string();
@@ -1296,7 +1295,7 @@ mod lower_tests {
         assert!(compare_lower_text("Example.res", "lower", "same\n", "same").is_err());
     }
     #[test]
-    fn supported_gate_checks_both_program_points() {
+    fn the_supported_gate_compares_the_programs() {
         use crate::js_ir::arena::{JsArena, JsDepsProgram, JsProgram, StmtKind};
         let empty = JsDepsProgram {
             program: JsProgram::new_in(vec![], vec![], JsArena::new()),
@@ -1305,18 +1304,9 @@ mod lower_tests {
         let mut changed = empty.clone();
         let statement = changed.program.arena.stmt(StmtKind::Debugger);
         changed.program.block.push(statement);
-        for after_changed in [false, true] {
-            let same = [empty.clone(), empty.clone()];
-            let different = [empty.clone(), changed.clone()];
-            let check = if after_changed {
-                LowerCheck::Supported(Box::new(LowerPair { before: same, after: different, asked: Default::default(), locations: None, stats: Default::default() }))
-            } else {
-                LowerCheck::Supported(Box::new(LowerPair { before: different, after: same, asked: Default::default(), locations: None, stats: Default::default() }))
-            };
-            let text = if after_changed { "lower+passes" } else { "lower" };
-            let error = check_lower(check, "Gate.res", false).unwrap_err().to_string();
-            assert!(error.contains(&format!("Gate.res: {text} mismatch at line")));
-        }
+        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), locations: None, stats: Default::default() };
+        let error = check_lower(LowerCheck::Supported(Box::new(pair)), "Gate.res", false).unwrap_err().to_string();
+        assert!(error.contains("Gate.res: lower mismatch at line"));
     }
     #[test]
     fn a_difference_in_the_modules_is_an_error() {

@@ -76,9 +76,12 @@ pub(crate) struct Globals {
     /// References that print as `globalThis.name`.
     pub(crate) qualified: usize,
     /// The spellings of the referenced variables that are JavaScript names
-    /// (`js_ir::arena::is_raw_js_name`), written by step 1: the raw names
-    /// of the naming replay (`names::Program::raw`). May repeat a name.
+    /// (`js_ir::arena::is_raw_js_name`), of those with a reference left after
+    /// the shake: the raw names of the naming replay (`names::Program::raw`).
+    /// May repeat a name.
     pub(crate) raw: Vec<Name>,
+    /// The variables step 1 found with such a spelling.
+    raw_variables: Vec<VarId>,
 }
 
 /// `is_js_global` of the legacy pass. Cost: O(1).
@@ -87,6 +90,14 @@ pub(super) fn is_js_global(ident: &Ident) -> bool {
 }
 
 impl Globals {
+    /// Write `raw`, when no reference is released any more: after the shake.
+    /// Cost: one read per variable with such a spelling, one push per name.
+    pub(crate) fn raw_names(&mut self, bir: &Bir, uses: &[super::scope::Uses], idents: &[Ident]) {
+        self.raw.clear();
+        let left = self.raw_variables.iter().filter(|var| uses[var.index()].remaining > 0);
+        self.raw.extend(left.map(|var| idents[bir.vars.j_origin[var.index()].index()].name_atom()));
+    }
+
     /// The row of `name`, added when new. Cost: one lookup.
     fn row(&mut self, name: Name) -> u32 {
         let next = self.rows.len() as u32;
@@ -216,7 +227,7 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
     globals.names.clear();
     globals.rows.clear();
     globals.links.clear();
-    globals.raw.clear();
+    globals.raw_variables.clear();
     globals.of_var.clear();
     globals.covering.clear();
     globals.opened.clear();
@@ -229,8 +240,8 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
             continue;
         }
         let Some(ident) = ident(bir, var) else { continue };
-        if crate::js_ir::arena::is_raw_js_name(&ident) && scope.uses[var].remaining > 0 {
-            globals.raw.push(ident.name_atom());
+        if crate::js_ir::arena::is_raw_js_name(&ident) {
+            globals.raw_variables.push(VarId(var as u32));
         }
         if is_js_global(&ident) {
             // What the descent gives as a reference to a global is a
