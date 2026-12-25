@@ -1156,14 +1156,14 @@ fn a_function_that_is_a_statement_stands_in_parentheses() {
                 function(b, 1..2, fun::METHOD, body)
             };
             [when.over(b, method, |b, value| {
-                let value = if some { b.optional(value, true) } else { value };
+                let value = if some { b.optional(value, None) } else { value };
                 b.exp(value)
             })]
         });
     }
     prints("() => v1();", |b, when| {
         [when.over(b, arrow, |b, value| {
-            let some = b.optional(value, true);
+            let some = b.optional(value, None);
             b.exp(some)
         })]
     });
@@ -1561,7 +1561,7 @@ fn chains_and_sequences_are_flat() {
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
                 let value = b.bin(BinOp::Bor, l, r);
-                b.optional(value, true)
+                b.optional(value, None)
             },
             |b, inner| {
                 let one = call(b, 1);
@@ -1707,7 +1707,7 @@ fn an_element_stands_in_an_element() {
                 element(b, one)
             };
             let returned = when.over(&mut b, inner, |b, inner| {
-                let inner = if some { b.optional(inner, true) } else { inner };
+                let inner = if some { b.optional(inner, None) } else { inner };
                 let value = element(b, inner);
                 b.return_(value)
             });

@@ -686,144 +686,14 @@ fn parser_private_to_type_private(
     }
 }
 
-/// A payload expression that `Ast_payload.semantic_string_of_expression`
-/// reads (compiler/ml/ast_payload.ml:39-51) other than a bare string
-/// constant: braces around a string, or a backquoted string without
-/// interpolation.
-fn semantic_string_payload(
-    arena: &ParseArena,
-    ctx: &crate::types::context::TypeContext,
-    expr: &crate::parser::ast::Expression,
-) -> Option<crate::types::decl::SemanticStringPayload> {
-    let mut braces = 0;
-    let mut inner = expr;
-    while let crate::parser::ast::ExpressionDesc::Pexp_braces(b) = &inner.pexp_desc {
-        braces += 1;
-        inner = arena.get_expanded_expr(b.expr);
-    }
-    let template = matches!(
-        inner.pexp_desc,
-        crate::parser::ast::ExpressionDesc::Pexp_template(_)
-    );
-    if braces == 0 && !template {
-        return None;
-    }
-    // The parser rejects an invalid escape, but a PPX's template reaches
-    // here undecoded; readers raise on it.
-    let semantic = match crate::ast_payload::semantic_string_of_expression(arena, inner) {
-        Ok(semantic) => Ok(semantic?),
-        Err(error) => Err(ctx.intern_ast_loc(arena, error.loc)),
-    };
-    Some(crate::types::decl::SemanticStringPayload {
-        semantic,
-        braces,
-        template,
-    })
-}
-
 fn parser_attr_to_decl_attr(
     arena: &ParseArena,
     ctx: &crate::types::context::TypeContext,
     attr: &ParsedAttribute,
 ) -> crate::types::decl::Attribute {
-    let (name, payload) = attr;
-    let attr_name = arena.get_string(name.txt);
-    let attr_payload = match payload {
-        ParsedPayload::PStr(items) => {
-            if attr_name == "deprecated"
-                && let Some(payload) = parser_deprecated_payload_to_decl_payload(arena, ctx, items)
-            {
-                let loc = ctx.intern_ast_loc(arena, name.loc);
-                return crate::types::decl::Attribute {
-                    attr_name: crate::types::asttypes::Located {
-                        txt: attr_name.to_string(),
-                        loc,
-                    },
-                    attr_payload: payload,
-                    attr_loc: loc,
-                };
-            }
-            // OCaml's Lambda.find_name: extract string from @as("name") payloads.
-            // PStr with a single Pstr_eval(Pexp_constant(String(value, _)), _) → Str(value)
-            if let [item] = items.as_slice() {
-                if let crate::parser::ast::StructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc
-                {
-                    let (expr_idx, _attrs) = eval_box.as_ref();
-                    let expr = arena.get_expanded_expr(*expr_idx);
-                    if let Some(payload) = semantic_string_payload(arena, ctx, expr) {
-                        crate::types::decl::AttributePayload::SemanticString(Box::new(payload))
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_constant(c) =
-                        &expr.pexp_desc
-                    {
-                        match c {
-                            crate::parser::ast::Constant::String(value) => {
-                                crate::types::decl::AttributePayload::Str(
-                                    value.semantic(arena).to_string(),
-                                )
-                            }
-                            crate::parser::ast::Constant::Integer(value, suffix) => match suffix {
-                                Some('n') => crate::types::decl::AttributePayload::BigInt(
-                                    arena.get_string(*value).to_string(),
-                                ),
-                                Some(_) => crate::types::decl::AttributePayload::Structure(vec![]),
-                                None => crate::types::decl::AttributePayload::IntLiteral(
-                                    arena.get_string(*value).to_string(),
-                                ),
-                            },
-                            crate::parser::ast::Constant::Float(value, _) => {
-                                crate::types::decl::AttributePayload::Float(
-                                    arena.get_string(*value).to_string(),
-                                )
-                            }
-                            _ => crate::types::decl::AttributePayload::Structure(vec![]),
-                        }
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_ident(lid) =
-                        &expr.pexp_desc
-                    {
-                        // @as(undefined), @as(null) — identifier payloads
-                        let name = arena.lident_last(lid.txt);
-                        match name {
-                            "true" => crate::types::decl::AttributePayload::Bool(true),
-                            "false" => crate::types::decl::AttributePayload::Bool(false),
-                            _ => crate::types::decl::AttributePayload::Ident(name.to_string()),
-                        }
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_tuple(elements) =
-                        &expr.pexp_desc
-                        && let Some(strings) = arena
-                            .expr_list(*elements)
-                            .iter()
-                            .map(|element| match &arena.get_expanded_expr(*element).pexp_desc {
-                                crate::parser::ast::ExpressionDesc::Pexp_constant(
-                                    crate::parser::ast::Constant::String(value),
-                                ) => Some(value.semantic(arena).to_string()),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>()
-                    {
-                        crate::types::decl::AttributePayload::StrTuple(strings)
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_construct(lid, args) =
-                        &expr.pexp_desc
-                        && args.txt.is_empty()
-                    {
-                        match arena.lident_last(lid.txt) {
-                            "true" => crate::types::decl::AttributePayload::Bool(true),
-                            "false" => crate::types::decl::AttributePayload::Bool(false),
-                            _ => crate::types::decl::AttributePayload::Structure(vec![]),
-                        }
-                    } else {
-                        crate::types::decl::AttributePayload::Structure(vec![])
-                    }
-                } else {
-                    crate::types::decl::AttributePayload::Structure(vec![])
-                }
-            } else {
-                crate::types::decl::AttributePayload::Structure(vec![])
-            }
-        }
-        ParsedPayload::PSig(_) => crate::types::decl::AttributePayload::Structure(vec![]),
-        ParsedPayload::PTyp(_) => crate::types::decl::AttributePayload::Ident("<core_type>".into()),
-        ParsedPayload::PPat(_) => crate::types::decl::AttributePayload::Ident("<pattern>".into()),
-    };
+    let attr_payload =
+        crate::attribute_payload::read(arena, attr, |loc| ctx.intern_ast_loc(arena, loc));
+    let (name, _) = attr;
     let loc = ctx.intern_ast_loc(arena, name.loc);
     crate::types::decl::Attribute {
         attr_name: crate::types::asttypes::Located {
@@ -1068,79 +938,6 @@ pub(crate) fn deprecated_of_sig(
         }
     }
     Ok(None)
-}
-
-fn parser_deprecated_payload_to_decl_payload(
-    arena: &ParseArena,
-    ctx: &crate::types::context::TypeContext,
-    items: &[ParsedStructureItem],
-) -> Option<crate::types::decl::AttributePayload> {
-    let [item] = items else {
-        return None;
-    };
-    let ParsedStructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc else {
-        return None;
-    };
-    let (expr_idx, _attrs) = eval_box.as_ref();
-    // builtin_attributes.ml: `Ast_payload.unwrap_payload_expression payload`.
-    let expr = crate::ast_payload::unwrap_braces(arena, arena.get_expanded_expr(*expr_idx));
-
-    // The plain `string_of_payload` form (builtin_attributes.ml
-    // `string_of_payload`); `Deprecated` is kept for the record form. A
-    // template that does not decode is left to the general payload, a
-    // `SemanticString` keeping the location its readers raise at.
-    match crate::ast_payload::semantic_string_of_expression(arena, expr) {
-        Ok(Some(reason)) => return Some(crate::types::decl::AttributePayload::Str(reason)),
-        Ok(None) => {}
-        Err(_) => return None,
-    }
-    match &expr.pexp_desc {
-        crate::parser::ast::ExpressionDesc::Pexp_constant(_) => None,
-        crate::parser::ast::ExpressionDesc::Pexp_record(record) => {
-            let fields = arena.expr_field_list(record.0);
-            let mut reason = Ok(None);
-            let mut can_be_automigrated = false;
-            let mut migrate = None;
-            let mut migrate_in_pipe_chain = None;
-            // builtin_attributes.ml:82-124 `deprecated_of_attrs_with_migrate`
-            // keeps the template expressions for `Cmt_utils.deprecated_used`.
-            let marshal_template = |expr_idx| {
-                let mut writer = crate::binary_ast::MarshalWriter::new();
-                writer.set_arena(arena);
-                crate::binary_ast::Marshal::marshal(arena.get_expanded_expr(expr_idx), &mut writer);
-                writer.fragment()
-            };
-            for field in fields {
-                // builtin_attributes.ml:75-96 match `Lident` field names.
-                let is_field = |name| arena.is_lident(field.lid.txt, name);
-                if is_field("reason") && matches!(reason, Ok(None)) {
-                    // builtin_attributes.ml:72-78: the first `reason` field
-                    // that is a string; reading one raises on a template
-                    // with an invalid escape.
-                    let field_expr = arena.get_expanded_expr(field.expr);
-                    reason = crate::ast_payload::semantic_string_of_expression(arena, field_expr)
-                        .map_err(|error| ctx.intern_ast_loc(arena, error.loc));
-                } else if is_field("migrate") {
-                    can_be_automigrated = true;
-                    if migrate.is_none() {
-                        migrate = Some(marshal_template(field.expr));
-                    }
-                } else if is_field("migrateInPipeChain") {
-                    can_be_automigrated = true;
-                    if migrate_in_pipe_chain.is_none() {
-                        migrate_in_pipe_chain = Some(marshal_template(field.expr));
-                    }
-                }
-            }
-            Some(crate::types::decl::AttributePayload::Deprecated {
-                reason,
-                can_be_automigrated,
-                migrate,
-                migrate_in_pipe_chain,
-            })
-        }
-        _ => None,
-    }
 }
 
 fn decl_attrs_mark_immediate(attrs: &[crate::types::decl::Attribute]) -> bool {
@@ -8811,6 +8608,14 @@ fn mtype_collect_arg_paths(
 }
 
 /// `Mtype.remove_aliases env mty` (mtype.ml:330-358).
+///
+/// The result is a module type of its own: each item is at its own
+/// identifier, and only a manifest names the module it was read from. The
+/// inclusion check takes the path a declaration is at for that identifier
+/// (`register_paired_signature_substitution`), so an item left at `A.e` with
+/// the manifest `A.e` would be a new type `e = e`.
+///
+/// Cost: one pass over the items, and those of each alias expanded.
 fn mtype_remove_aliases(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -8860,6 +8665,7 @@ fn mtype_remove_aliases(
                         *id,
                         crate::types::decl::ModuleDeclaration {
                             md_type,
+                            md_path: Some(Path::pident(*id)),
                             ..md.clone()
                         },
                         *rs,
@@ -8871,6 +8677,14 @@ fn mtype_remove_aliases(
                 SignatureItem::SigModtype(..) => {
                     crate::types::includemod::add_sig_item_to_env(tctx.type_ctx, item, &mut env);
                     out.push(item.clone());
+                }
+                SignatureItem::SigType(id, decl, rs) => {
+                    let mut decl = decl.clone();
+                    let own = Path::pident(*id);
+                    if !decl.type_path.is_some_and(|path| path.same(&own)) {
+                        std::sync::Arc::make_mut(&mut decl).type_path = Some(own);
+                    }
+                    out.push(SignatureItem::SigType(*id, decl, *rs));
                 }
                 _ => out.push(item.clone()),
             }
@@ -11132,66 +10946,6 @@ fn lookup_module_type_from_unpack_expr<'a>(
 ) -> Option<crate::types::decl::ModuleType> {
     let typed_expr = type_expression(tctx, env, expr).ok()?;
     module_type_from_typed_unpack_expr(tctx, env, arena, &typed_expr)
-}
-
-fn remove_module_type_aliases_for_typeof(
-    mty: &crate::types::decl::ModuleType,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> crate::types::decl::ModuleType {
-    use crate::types::decl::ModuleType as DeclMty;
-    use crate::types::decl::SignatureItem as SigItem;
-
-    match mty {
-        DeclMty::MtySignature(sig) => {
-            let mut env = env.clone();
-            let mut out = Vec::with_capacity(sig.len());
-            for item in sig.iter() {
-                match item {
-                    SigItem::SigModule(id, md, rs) => {
-                        let child_mty = match &md.md_type {
-                            DeclMty::MtyAlias(_, _) => {
-                                match scrape_alias_module_type(&md.md_type, &env, pers_env, ctx) {
-                                    Some(scraped @ DeclMty::MtyAlias(_, _))
-                                    | Some(scraped @ DeclMty::MtyIdent(_)) => scraped,
-                                    Some(scraped) => remove_module_type_aliases_for_typeof(
-                                        &scraped, &env, pers_env, ctx,
-                                    ),
-                                    None => md.md_type.clone(),
-                                }
-                            }
-                            DeclMty::MtyIdent(_) => md.md_type.clone(),
-                            other => {
-                                remove_module_type_aliases_for_typeof(other, &env, pers_env, ctx)
-                            }
-                        };
-                        let md = crate::types::decl::ModuleDeclaration {
-                            md_type: child_mty.clone(),
-                            ..md.clone()
-                        };
-                        env.add_module(*id, md.clone());
-                        out.push(SigItem::SigModule(*id, md, *rs));
-                    }
-                    SigItem::SigModtype(id, mtd) => {
-                        env.add_modtype(*id, mtd.clone());
-                        out.push(item.clone());
-                    }
-                    _ => out.push(item.clone()),
-                }
-            }
-            DeclMty::MtySignature(std::sync::Arc::new(out))
-        }
-        DeclMty::MtyAlias(_, _) => match scrape_alias_module_type(mty, env, pers_env, ctx) {
-            Some(scraped @ DeclMty::MtyAlias(_, _)) | Some(scraped @ DeclMty::MtyIdent(_)) => {
-                scraped
-            }
-            Some(scraped) => remove_module_type_aliases_for_typeof(&scraped, env, pers_env, ctx),
-            None => mty.clone(),
-        },
-        DeclMty::MtyIdent(_) => mty.clone(),
-        _ => mty.clone(),
-    }
 }
 
 /// `Env.scrape_alias` (env.ml:865-882, mtype.ml:356-364) returns the module
@@ -15670,12 +15424,7 @@ fn module_type_of_typed_module_expr<'a>(
     mod_expr: &ParsedModuleExpr,
     typed_mod_type: &crate::types::decl::ModuleType,
 ) -> TypeModResult<crate::types::decl::ModuleType> {
-    let module_type = remove_module_type_aliases_for_typeof(
-        typed_mod_type,
-        env,
-        &mut tctx.persistent_env,
-        tctx.type_ctx,
-    );
+    let module_type = mtype_remove_aliases(tctx, env, typed_mod_type);
     if !closed_modtype(tctx.type_ctx, env, &module_type) {
         return Err(TypeModError::NonGeneralizableModule {
             loc: arena.to_location(mod_expr.pmod_loc),

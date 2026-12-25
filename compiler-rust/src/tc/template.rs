@@ -437,7 +437,9 @@ impl Graph {
     /// O(generic nodes + edges + representative links), one node step per
     /// captured node and one per list/parameter slot. One queue, no recursion.
     /// Captures the scheme's generic structure by value; callers must capture
-    /// again after changing it or generalizing an external reference. Also
+    /// again after changing it or generalizing an external reference. While a
+    /// speculation is open the scheme has no external reference: what is
+    /// resolved here would outlive the undoing. Also
     /// initializes rows for nodes made since the last copy/capture; each row
     /// is initialized at most once per unit, so their total cost is linear
     /// in nodes made, not the number of template instances.
@@ -445,6 +447,7 @@ impl Graph {
         self.forward.resize(self.nodes.len(), Forward::default());
         let root = self.repr(root);
         if self.nodes[root.0 as usize].level != GENERIC {
+            debug_assert_eq!(self.speculation_depth, 0, "an external may be undone");
             return Template {
                 nodes: root.0,
                 node_len: 0,
@@ -510,6 +513,10 @@ impl Graph {
             }
             self.template_nodes[target as usize] = node;
         }
+        debug_assert!(
+            self.speculation_depth == 0 || self.template_externals.len() as u32 == externals,
+            "an external may be undone"
+        );
         let pools = self.template_pools.len() as u32;
         self.template_pools.push(TemplatePools {
             lists,
