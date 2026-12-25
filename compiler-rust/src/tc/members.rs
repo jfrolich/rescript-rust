@@ -8,7 +8,7 @@ use super::decl::{
     OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
-use super::foreign::Named;
+use super::foreign::{ForeignException, Named};
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};

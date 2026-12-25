@@ -781,11 +781,11 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
 pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
-    linear_over(&[], shape, make, per_element);
+    linear_among(&[], shape, make, per_element);
 }
 
 /// [`linear`] for a unit that names the units of `list`.
-pub(super) fn linear_over(
+pub(super) fn linear_among(
     list: &[(String, Arc<Segment>)],
     shape: &str,
     make: impl Fn(usize) -> String,

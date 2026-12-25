@@ -508,7 +508,9 @@ impl Maker {
                 (name, From::Unit, exception_arguments(text, From::Unit))
             }
             1 | 2 if own != 0 => {
-                let (name, text, _) = EXCEPTIONS[self.own_exceptions[self.pick(own)]];
+                let picked = self.pick(own);
+                let at = self.own_exceptions[picked];
+                let (name, text, _) = EXCEPTIONS[at];
                 (name, From::Unit, exception_arguments(text, From::Unit))
             }
             by => {

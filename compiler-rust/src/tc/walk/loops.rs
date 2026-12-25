@@ -97,7 +97,7 @@ impl<'a> Walker<'a> {
             }
             1 => {
                 let int = self.nullary(INT);
-                self.index(open.node, index, int)?;
+                self.loop_index(open.node, index, int)?;
                 Ok(self.statement(body, open.walk.in_loop()))
             }
             _ => self.leave_loop(open, body, child),
@@ -125,7 +125,7 @@ impl<'a> Walker<'a> {
         if open.state == 0 {
             self.w.frames[frame].state = 1;
             let element = self.element_of(collection, child.ty, awaits)?;
-            self.index(open.node, index, element)?;
+            self.loop_index(open.node, index, element)?;
             return Ok(self.statement(body, open.walk.in_loop()));
         }
         self.leave_loop(open, body, child)
@@ -168,7 +168,7 @@ impl<'a> Walker<'a> {
     ///
     /// Cost: [`Walker::pattern`] of one node, and 2 steps for a name: bound and
     /// taken back.
-    fn index(&mut self, node: ExprIdx, index: PatIdx, ty: Ty) -> Result<(), Stop> {
+    fn loop_index(&mut self, node: ExprIdx, index: PatIdx, ty: Ty) -> Result<(), Stop> {
         let pattern = self.annot.arena.get_pat(index);
         if !matches!(
             pattern.ppat_desc,

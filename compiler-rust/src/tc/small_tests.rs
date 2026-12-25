@@ -9,7 +9,8 @@ use super::unit::Worker;
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
 use super::walk_oracle::{WAYS, new_values, new_values_of, old_values, values_of};
-use super::walk_tests::{linear, linear_over};
+use super::walk_tests::{linear, linear_among};
+use super::{Declined, Stop};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 
@@ -1195,13 +1196,13 @@ fn a_promise_needs_the_unit_of_the_runtime() {
 fn promises_are_linear() {
     let library = promise_unit();
     let list = &library.segments;
-    linear_over(
+    linear_among(
         list,
         "`await` one after the other",
         |n| format!("let f = async p => {{ {} 1 }}", "await p; ".repeat(n)),
         60,
     );
-    linear_over(
+    linear_among(
         list,
         "`await` of `await`",
         |n| {
@@ -1213,7 +1214,7 @@ fn promises_are_linear() {
         },
         40,
     );
-    linear_over(
+    linear_among(
         list,
         "nested `async` functions",
         |n| format!("let f = {}1", "async () => ".repeat(n)),
