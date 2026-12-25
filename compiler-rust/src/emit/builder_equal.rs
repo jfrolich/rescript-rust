@@ -15,9 +15,9 @@
 //!   clause: the unit is refused before (`emit/walk.rs`, `emit/build.rs`);
 //! - the kind of an imported module and whether its import is dynamic: an
 //!   identifier has one kind, and a dynamic import is a call.
-use super::builder::{Builder, Kind, flag, num, recycle};
-use super::builder_copy::{Node, bound, each_list, rest_pattern, statements, unlabelled};
-use super::builder_program::{ends_case, fun, is_same_import};
+use super::builder::{Builder, Kind, blocks_of, flag, num, recycle};
+use super::builder_copy::{Node, bound, rest_pattern, unlabelled};
+use super::builder_program::{fun, is_same_import};
 use super::builder_seal::Unit;
 use super::builder_shape::is_row;
 use oxc_ast::ast::*;
@@ -67,7 +67,7 @@ impl<'a> Builder<'a> {
                     self.is_like(left, right, unit) && self.pair_operands(left, right, &mut work)
                 }
                 (Node::Statement(left), Node::Statement(right)) => {
-                    self.is_like_statement(left, right, unit) && pair_parts([left, right].map(Node::Statement), &mut work)
+                    self.is_like_statement(left, right, unit) && self.pair_parts([left, right].map(Node::Statement), &mut work)
                 }
                 _ => false,
             };
@@ -89,7 +89,7 @@ impl<'a> Builder<'a> {
                 work.extend(pairs.flat_map(|(left, right)| [left, right]));
                 left.len() == right.len()
             }
-            _ => pair_parts([left, right].map(Node::Expression), work),
+            _ => self.pair_parts([left, right].map(Node::Expression), work),
         }
     }
 
@@ -179,18 +179,14 @@ impl<'a> Builder<'a> {
             };
             label.map(|label| unit.label(label.node_id.get().index() as u32))
         });
-        let lens = |statement, lens: &mut [usize; 3]| {
-            let mut at = 0;
-            each_list(statement, |list| {
-                lens[at] = statements(list).count();
-                at += 1;
-            });
-        };
+        let lens = |statement| blocks_of(statement).map(|at| self.nested_at(at).len());
         labels == others
+            && lens(left).eq(lens(right))
             && match (unlabelled(left), unlabelled(right)) {
                 (Statement::SwitchStatement(left), Statement::SwitchStatement(right)) => {
                     let mut cases = left.cases.iter().zip(&right.cases);
-                    let ends = |case: &SwitchCase<'a>| case.consequent.last().is_some_and(ends_case);
+                    // Before the seal a clause holds its `break` alone.
+                    let ends = |case: &SwitchCase<'a>| !case.consequent.is_empty();
                     left.cases.len() == right.cases.len()
                         && cases.all(|(left, right)| {
                             let test = match (&left.test, &right.test) {
@@ -198,35 +194,30 @@ impl<'a> Builder<'a> {
                                 (left, right) => left.is_none() && right.is_none(),
                             };
                             test && ends(left) == ends(right)
-                                && statements(&left.consequent).count() == statements(&right.consequent).count()
                         })
                         && unit.is_one(Shared::Clauses, l.payload, r.payload)
                 }
                 (one, other) => {
-                    let (mut some, mut others) = ([0; 3], [0; 3]);
-                    lens(one, &mut some);
-                    lens(other, &mut others);
-                    some == others
-                        && l.payload == r.payload
+                    l.payload == r.payload
                         && counts(one) == counts(other)
                         && (l.kind != Kind::Rest || is_one_rest(left, right))
                 }
             }
     }
-}
 
-/// Push the parts of two nodes, pair by pair. Whether they are as many.
-fn pair_parts<'s, 'a>([left, right]: [Node<'s, 'a>; 2], work: &mut Vec<Node<'s, 'a>>) -> bool {
-    let from = work.len();
-    Builder::each_part(left, |part| work.extend([part, part]));
-    let mut at = from + 1;
-    Builder::each_part(right, |part| {
-        if let Some(slot) = work.get_mut(at) {
-            *slot = part;
-        }
-        at += 2;
-    });
-    at == work.len() + 1
+    /// Push the parts of two nodes, pair by pair. Whether they are as many.
+    fn pair_parts<'s>(&'s self, [left, right]: [Node<'s, 'a>; 2], work: &mut Vec<Node<'s, 'a>>) -> bool {
+        let from = work.len();
+        self.parts(left, |part| work.extend([part, part]));
+        let mut at = from + 1;
+        self.parts(right, |part| {
+            if let Some(slot) = work.get_mut(at) {
+                *slot = part;
+            }
+            at += 2;
+        });
+        at == work.len() + 1
+    }
 }
 
 /// Whether two literals, names, or keys of a member read are one. The object
