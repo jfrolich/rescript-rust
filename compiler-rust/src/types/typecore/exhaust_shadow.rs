@@ -41,7 +41,12 @@ pub(crate) fn switch(on: bool) {
 /// The differences since the last call are those of unit `name`.
 pub(crate) fn name_differences(name: &str) {
     COUNTS.with_borrow_mut(|counts| {
-        for text in counts.different.iter_mut().rev().take_while(|text| !text.starts_with("in ")) {
+        for text in counts
+            .different
+            .iter_mut()
+            .rev()
+            .take_while(|text| !text.starts_with("in "))
+        {
             *text = format!("in {name}, {text}");
         }
     });
@@ -91,7 +96,12 @@ pub(super) struct Shadow<'t, 'c> {
 }
 
 impl<'t, 'c> Shadow<'t, 'c> {
-    fn new(tctx: &'t mut TypeCheckContext<'c>, env: &'t Env, level: i32, expected: TypeExprRef) -> Self {
+    fn new(
+        tctx: &'t mut TypeCheckContext<'c>,
+        env: &'t Env,
+        level: i32,
+        expected: TypeExprRef,
+    ) -> Self {
         let mut shadow = Shadow {
             tctx,
             env,
@@ -136,11 +146,18 @@ impl<'t, 'c> Shadow<'t, 'c> {
             ConstructorKind::Extension(_) => unreachable!("an ordinary constructor"),
         });
         let runtime = runtime.collect();
-        self.owners.push(Owner { path, constructors: all.into_iter().map(Arc::new).collect(), runtime });
+        self.owners.push(Owner {
+            path,
+            constructors: all.into_iter().map(Arc::new).collect(),
+            runtime,
+        });
         self.owners.len() as u32 - 1
     }
 
-    fn owner_of_layout(&self, reference: crate::types::variant_runtime::ConstructorReference) -> Option<u32> {
+    fn owner_of_layout(
+        &self,
+        reference: crate::types::variant_runtime::ConstructorReference,
+    ) -> Option<u32> {
         let owner = self.owners.iter().position(|owner| {
             owner.constructors.iter().any(|cd| {
                 matches!(&cd.cstr_kind, ConstructorKind::Ordinary(other) if other.variant == reference.variant)
@@ -149,11 +166,17 @@ impl<'t, 'c> Shadow<'t, 'c> {
         owner.map(|owner| owner as u32)
     }
 
-    fn constructor_member(&mut self, cd: &Arc<ConstructorDescription>, ty: TypeExprRef, env: EnvRef) -> u32 {
+    fn constructor_member(
+        &mut self,
+        cd: &Arc<ConstructorDescription>,
+        ty: TypeExprRef,
+        env: EnvRef,
+    ) -> u32 {
         let (owner, position) = match &cd.cstr_kind {
             // Typed again, its types are undone; its layout is not.
             ConstructorKind::Ordinary(reference)
-                if self.again && let Some(owner) = self.owner_of_layout(*reference) =>
+                if self.again
+                    && let Some(owner) = self.owner_of_layout(*reference) =>
             {
                 (owner, reference.position as u32)
             }
@@ -161,17 +184,25 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 let env = pm_pattern_env(self.tctx.type_ctx, env);
                 let owner = self.owner(if self.again { cd.cstr_res } else { ty }, &env);
                 let names = &self.owners[owner as usize].constructors;
-                let position = names.iter().position(|other| other.cstr_name == cd.cstr_name);
+                let position = names
+                    .iter()
+                    .position(|other| other.cstr_name == cd.cstr_name);
                 (owner, position.expect("a constructor of its type") as u32)
             }
             ConstructorKind::Extension(path) => {
                 let same = self.constructors.iter().find(|other| {
                     matches!(&other.0.cstr_kind, ConstructorKind::Extension(other) if other.same(path))
                 });
-                (NONE - 1, same.map_or(self.constructors.len() as u32, |same| same.2))
+                (
+                    NONE - 1,
+                    same.map_or(self.constructors.len() as u32, |same| same.2),
+                )
             }
         };
-        let known = self.constructors.iter().position(|other| other.1 == owner && other.2 == position);
+        let known = self
+            .constructors
+            .iter()
+            .position(|other| other.1 == owner && other.2 == position);
         known.unwrap_or_else(|| {
             self.constructors.push((Arc::clone(cd), owner, position));
             self.constructors.len() - 1
@@ -180,7 +211,9 @@ impl<'t, 'c> Shadow<'t, 'c> {
 
     fn label_member(&mut self, label: &Arc<LabelDescription>) -> u32 {
         let known = self.labels.iter().position(|other| {
-            other.lbl_pos == label.lbl_pos && other.lbl_name == label.lbl_name && other.lbl_all == label.lbl_all
+            other.lbl_pos == label.lbl_pos
+                && other.lbl_name == label.lbl_name
+                && other.lbl_all == label.lbl_all
         });
         known.unwrap_or_else(|| {
             self.labels.push(Arc::clone(label));
@@ -221,18 +254,30 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 let inner = self.pattern(ta, ta.pattern(*inner));
                 (kind, a, first) = (PatKind::Alias, self.binder(*ident), inner);
             }
-            PatternDesc::Tpat_constant(constant) => (kind, a) = (PatKind::Constant, self.constant(constant)),
+            PatternDesc::Tpat_constant(constant) => {
+                (kind, a) = (PatKind::Constant, self.constant(constant))
+            }
             PatternDesc::Tpat_interval(lo, hi) => {
                 a = self.constant(&lo.constant());
                 (kind, first) = (PatKind::Interval, self.constant(&hi.constant()));
             }
             PatternDesc::Tpat_tuple(parts) | PatternDesc::Tpat_array(parts) => {
-                kind = if matches!(pat.pat_desc, PatternDesc::Tpat_tuple(_)) { PatKind::Tuple } else { PatKind::Array };
-                let parts: Vec<u32> = ta.patterns(*parts).map(|part| self.pattern(ta, part)).collect();
+                kind = if matches!(pat.pat_desc, PatternDesc::Tpat_tuple(_)) {
+                    PatKind::Tuple
+                } else {
+                    PatKind::Array
+                };
+                let parts: Vec<u32> = ta
+                    .patterns(*parts)
+                    .map(|part| self.pattern(ta, part))
+                    .collect();
                 (len, first) = (parts.len(), self.list(&parts));
             }
             PatternDesc::Tpat_construct(lid, cd, parts) => {
-                let parts: Vec<u32> = ta.patterns(*parts).map(|part| self.pattern(ta, part)).collect();
+                let parts: Vec<u32> = ta
+                    .patterns(*parts)
+                    .map(|part| self.pattern(ta, part))
+                    .collect();
                 (kind, len, first) = (PatKind::Construct, parts.len(), self.list(&parts));
                 a = self.constructor_member(cd, pat.pat_type, pat.pat_env);
                 if matches!(cd.cstr_kind, ConstructorKind::Extension(_)) {
@@ -243,13 +288,19 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 }
             }
             PatternDesc::Tpat_variant(name, part, _) => {
-                let parts: Vec<u32> = part.iter().map(|part| self.pattern(ta, ta.pattern(*part))).collect();
+                let parts: Vec<u32> = part
+                    .iter()
+                    .map(|part| self.pattern(ta, ta.pattern(*part)))
+                    .collect();
                 (kind, len, first) = (PatKind::Variant, parts.len(), self.list(&parts));
                 a = self.intern(name);
                 if !self.again {
                     let env = pm_pattern_env(self.tctx.type_ctx, pat.pat_env);
                     let row = pm_row_of(self.tctx.type_ctx, &env, pat.pat_type);
-                    absent = matches!(crate::types::btype::row_field(self.tctx.type_ctx, name, &row), RowField::Rabsent);
+                    absent = matches!(
+                        crate::types::btype::row_field(self.tctx.type_ctx, name, &row),
+                        RowField::Rabsent
+                    );
                 }
             }
             PatternDesc::Tpat_record(fields, _, rest) => {
@@ -269,12 +320,19 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 let mut words = Vec::new();
                 for entry in entries {
                     let part = self.pattern(ta, ta.pattern(entry.tdp_pattern));
-                    words.extend([self.intern(&entry.tdp_key.txt), u32::from(entry.tdp_optional), part]);
+                    words.extend([
+                        self.intern(&entry.tdp_key.txt),
+                        u32::from(entry.tdp_optional),
+                        part,
+                    ]);
                 }
                 (kind, len, first) = (PatKind::Dict, entries.len(), self.list(&words));
             }
             PatternDesc::Tpat_or(left, right, _) => {
-                let parts = [self.pattern(ta, ta.pattern(*left)), self.pattern(ta, ta.pattern(*right))];
+                let parts = [
+                    self.pattern(ta, ta.pattern(*left)),
+                    self.pattern(ta, ta.pattern(*right)),
+                ];
                 (kind, len, first) = (PatKind::Or, 2, self.list(&parts));
             }
         }
@@ -285,7 +343,17 @@ impl<'t, 'c> Shadow<'t, 'c> {
         let ty = Ty(self.types.len() as u32 - 1);
         self.absent.resize(self.pats.rows.len(), false);
         self.absent.push(absent);
-        self.pats.push(Pat { kind, flags, len: len as u16, a, first, ty }, pat.pat_loc.0)
+        self.pats.push(
+            Pat {
+                kind,
+                flags,
+                len: len as u16,
+                a,
+                first,
+                ty,
+            },
+            pat.pat_loc.0,
+        )
     }
 
     fn binder(&mut self, ident: Ident) -> u32 {
@@ -307,12 +375,23 @@ impl<'t, 'c> Shadow<'t, 'c> {
         };
         let loc = LocIdx(self.pats.locs[at as usize]);
         let (from, to, step) = self.pats.parts(row);
-        let parts: Vec<u32> = (from..to).step_by(step as usize).map(|at| self.pats.lists[at as usize]).collect();
-        let parts: Vec<_> = parts.into_iter().map(|part| {
-            let part = self.typed(out, part);
-            out.push_pattern(part)
-        }).collect();
-        let lid = |shadow: &Self| Located::new(shadow.tctx.arena.push_typecheck_lident("?temp?"), LocIdx::none());
+        let parts: Vec<u32> = (from..to)
+            .step_by(step as usize)
+            .map(|at| self.pats.lists[at as usize])
+            .collect();
+        let parts: Vec<_> = parts
+            .into_iter()
+            .map(|part| {
+                let part = self.typed(out, part);
+                out.push_pattern(part)
+            })
+            .collect();
+        let lid = |shadow: &Self| {
+            Located::new(
+                shadow.tctx.arena.push_typecheck_lident("?temp?"),
+                LocIdx::none(),
+            )
+        };
         let constant = |shadow: &Self, at: u32| match shadow.pats.constants[at as usize] {
             PatConstant::Int(value) => Constant::Int(i64::from(value)),
             PatConstant::Char(value) => Constant::Char(value),
@@ -333,7 +412,9 @@ impl<'t, 'c> Shadow<'t, 'c> {
             PatKind::Alias => return self.typed(out, row.first),
             PatKind::Constant => PatternDesc::Tpat_constant(constant(self, row.a)),
             PatKind::Interval => {
-                let bound = |shadow: &Self, at| crate::types::typedtree::IntervalBound::from_constant(constant(shadow, at));
+                let bound = |shadow: &Self, at| {
+                    crate::types::typedtree::IntervalBound::from_constant(constant(shadow, at))
+                };
                 PatternDesc::Tpat_interval(bound(self, row.a), bound(self, row.first))
             }
             PatKind::Tuple => PatternDesc::Tpat_tuple(out.push_pattern_list(&parts)),
@@ -344,7 +425,11 @@ impl<'t, 'c> Shadow<'t, 'c> {
             }
             PatKind::Variant => {
                 let name = self.tag_name(row.a).to_owned();
-                PatternDesc::Tpat_variant(name, parts.first().copied(), crate::types::typedtree::RowDescRef(0))
+                PatternDesc::Tpat_variant(
+                    name,
+                    parts.first().copied(),
+                    crate::types::typedtree::RowDescRef(0),
+                )
             }
             PatKind::Record => {
                 let fields = parts.iter().enumerate().map(|(field, part)| {
@@ -352,13 +437,20 @@ impl<'t, 'c> Shadow<'t, 'c> {
                     let label = Arc::clone(&self.labels[(word & !FIELD_OPTIONAL) as usize]);
                     (lid(self), label, *part, word & FIELD_OPTIONAL != 0)
                 });
-                PatternDesc::Tpat_record(fields.collect(), crate::parser::ast::ClosedFlag::Open, None)
+                PatternDesc::Tpat_record(
+                    fields.collect(),
+                    crate::parser::ast::ClosedFlag::Open,
+                    None,
+                )
             }
             PatKind::Dict => {
                 let entries = parts.iter().enumerate().map(|(entry, part)| {
                     let at = row.first as usize + 3 * entry;
                     crate::types::typedtree::DictPatternEntry {
-                        tdp_key: Located::new(self.texts[self.pats.lists[at] as usize].clone(), LocIdx::none()),
+                        tdp_key: Located::new(
+                            self.texts[self.pats.lists[at] as usize].clone(),
+                            LocIdx::none(),
+                        ),
                         tdp_pattern: *part,
                         tdp_optional: self.pats.lists[at + 1] != 0,
                     }
@@ -397,7 +489,11 @@ impl<'t, 'c> Shadow<'t, 'c> {
                 guard = self.list(&[used.len() as u32]);
                 self.list(&used);
             }
-            out.push(NewCase { pat, guard, loc: pattern.pat_loc.0 });
+            out.push(NewCase {
+                pat,
+                guard,
+                loc: pattern.pat_loc.0,
+            });
         }
         out
     }
@@ -431,14 +527,25 @@ impl Types for Shadow<'_, '_> {
         let row = pm_row_of(ctx, &env, ty);
         for (name, field) in row.row_fields.iter() {
             let number = self.intern(name.as_str());
-            let (constant, unmatched, absent) = match crate::types::btype::row_field_repr(ctx, field) {
-                RowField::Rabsent => (true, false, true),
-                RowField::Rpresent(ty) => (ty.is_none(), false, false),
-                RowField::Reither { constant, matched, .. } => (constant, !matched, false),
-            };
-            out.push(Tag { number, constant, unmatched, absent });
+            let (constant, unmatched, absent) =
+                match crate::types::btype::row_field_repr(ctx, field) {
+                    RowField::Rabsent => (true, false, true),
+                    RowField::Rpresent(ty) => (ty.is_none(), false, false),
+                    RowField::Reither {
+                        constant, matched, ..
+                    } => (constant, !matched, false),
+                };
+            out.push(Tag {
+                number,
+                constant,
+                unmatched,
+                absent,
+            });
         }
-        RowIs { closed: row.row_closed, fixed: crate::types::btype::row_fixed(ctx, &row) }
+        RowIs {
+            closed: row.row_closed,
+            fixed: crate::types::btype::row_fixed(ctx, &row),
+        }
     }
 
     fn close(&mut self, node: Node) {
@@ -470,7 +577,10 @@ impl Host for Shadow<'_, '_> {
         (owner, position)
     }
     fn member(&mut self, owner: u32, position: u32) -> u32 {
-        let known = self.constructors.iter().position(|other| other.1 == owner && other.2 == position);
+        let known = self
+            .constructors
+            .iter()
+            .position(|other| other.1 == owner && other.2 == position);
         known.unwrap_or_else(|| {
             let cd = Arc::clone(&self.owners[owner as usize].constructors[position as usize]);
             self.constructors.push((cd, owner, position));
@@ -479,7 +589,11 @@ impl Host for Shadow<'_, '_> {
     }
     fn label(&self, member: u32) -> (u32, u32) {
         let label = &self.labels[member as usize];
-        let all = self.tctx.type_ctx.label_all(label.lbl_all).expect("the labels of a type");
+        let all = self
+            .tctx
+            .type_ctx
+            .label_all(label.lbl_all)
+            .expect("the labels of a type");
         (label.lbl_pos as u32, all.len() as u32)
     }
     fn label_like(&mut self, member: u32, position: u32) -> u32 {
@@ -487,7 +601,11 @@ impl Host for Shadow<'_, '_> {
         if like.lbl_pos as u32 == position {
             return member;
         }
-        let all = self.tctx.type_ctx.label_all(like.lbl_all).expect("the labels of a type");
+        let all = self
+            .tctx
+            .type_ctx
+            .label_all(like.lbl_all)
+            .expect("the labels of a type");
         let label = Arc::new(all[position as usize].clone());
         self.label_member(&label)
     }
@@ -516,18 +634,31 @@ impl Host for Shadow<'_, '_> {
         self.absent[pat as usize]
     }
     fn is_untagged(&self, owner: u32) -> bool {
-        self.owners[owner as usize]
-            .runtime
-            .iter()
-            .any(|case| matches!(case, ConstructorCase::Block(crate::types::VariantBlock::Untagged { .. })))
+        self.owners[owner as usize].runtime.iter().any(|case| {
+            matches!(
+                case,
+                ConstructorCase::Block(crate::types::VariantBlock::Untagged { .. })
+            )
+        })
     }
     fn runtime(&self, owner: u32, position: u32) -> Runtime<'_> {
         use crate::types::predef;
-        let Owner { path, constructors, runtime } = &self.owners[owner as usize];
+        let Owner {
+            path,
+            constructors,
+            runtime,
+        } = &self.owners[owner as usize];
         if path.same(&predef::path_bool()) {
             return Runtime::Constant(Literal::Bool(position == 1));
         }
-        if [predef::path_unit(), predef::path_list(), predef::path_option()].iter().any(|other| path.same(other)) {
+        if [
+            predef::path_unit(),
+            predef::path_list(),
+            predef::path_option(),
+        ]
+        .iter()
+        .any(|other| path.same(other))
+        {
             return Runtime::Tagged;
         }
         match &runtime[position as usize] {
@@ -542,11 +673,13 @@ impl Host for Shadow<'_, '_> {
             }),
             ConstructorCase::Block(crate::types::VariantBlock::Untagged { block_type, .. }) => {
                 let ctx = self.tctx.type_ctx;
-                let bool = *block_type == BlockType::Boolean && {
-                    let argument = constructors[position as usize].cstr_args[0];
-                    let argument = ctx.repr(crate::types::ctype::expand_head(ctx, self.env, argument));
-                    matches!(&*ctx.get_desc(argument), TypeDesc::Tconstr { path, .. } if path.same(&predef::path_bool()))
-                };
+                let bool = *block_type == BlockType::Boolean
+                    && {
+                        let argument = constructors[position as usize].cstr_args[0];
+                        let argument =
+                            ctx.repr(crate::types::ctype::expand_head(ctx, self.env, argument));
+                        matches!(&*ctx.get_desc(argument), TypeDesc::Tconstr { path, .. } if path.same(&predef::path_bool()))
+                    };
                 Runtime::Untagged { bool }
             }
             ConstructorCase::Block(crate::types::VariantBlock::Tagged(_)) => Runtime::Tagged,
@@ -576,7 +709,12 @@ impl Host for Shadow<'_, '_> {
     fn warn(&mut self, loc: u32, found: Found) {
         self.found.push((LocIdx(loc), found));
     }
-    fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode) -> Result<Option<u32>, Stop> {
+    fn possible(
+        &mut self,
+        pat: u32,
+        explode: u32,
+        mode: PossibleMode,
+    ) -> Result<Option<u32>, Stop> {
         let mode = match mode {
             PossibleMode::Normal => PatternMode::Normal,
             PossibleMode::SplitOr => PatternMode::SplitOr,
@@ -584,10 +722,22 @@ impl Host for Shadow<'_, '_> {
         let mut out = std::mem::take(&mut self.tctx.typed);
         let typed = self.typed(&mut out, pat);
         self.tctx.typed = out;
-        let options = PatternOptions { mode, allow_existentials: true, level: self.level };
+        let options = PatternOptions {
+            mode,
+            allow_existentials: true,
+            level: self.level,
+        };
         let expected = self.expected;
         let loc = (mode == PatternMode::SplitOr).then(|| LocIdx(self.pats.locs[pat as usize]));
-        let again = partial_pred(self.tctx, self.env, options, explode as i32, expected, &typed, loc);
+        let again = partial_pred(
+            self.tctx,
+            self.env,
+            options,
+            explode as i32,
+            expected,
+            &typed,
+            loc,
+        );
         Ok(again.map(|again| {
             let ta = std::mem::take(&mut self.tctx.typed);
             self.again = true;
@@ -613,7 +763,12 @@ fn today() -> Vec<(LocIdx, Found)> {
         ParmatchWarning::UnreachableCase => Found::Unreachable,
         ParmatchWarning::AmbiguousPattern(names) => Found::Ambiguous(names),
     };
-    TODAY.with_borrow_mut(|today| today.drain(..).map(|(loc, warning)| (loc, new(warning))).collect())
+    TODAY.with_borrow_mut(|today| {
+        today
+            .drain(..)
+            .map(|(loc, warning)| (loc, new(warning)))
+            .collect()
+    })
 }
 
 fn compare<T: PartialEq + std::fmt::Debug>(what: &str, new: T, old: T) {
@@ -696,9 +851,18 @@ pub(super) fn unused(
     TODAY.take();
     let ta = std::mem::take(&mut tctx.typed);
     let mut shadow = Shadow::new(tctx, env, level, expected);
-    let new = shadow.cases(&ta, cases.iter().map(|case| {
-        (case.lhs, case.guarded, case.guard_idents.as_ref().map(|used| used.iter().copied().collect()))
-    }));
+    let new = shadow.cases(
+        &ta,
+        cases.iter().map(|case| {
+            (
+                case.lhs,
+                case.guarded,
+                case.guard_idents
+                    .as_ref()
+                    .map(|used| used.iter().copied().collect()),
+            )
+        }),
+    );
     CHECKS.with_borrow_mut(|checks| {
         checks.unused(&mut shadow, &new).expect("nothing declines");
         if ambiguous {

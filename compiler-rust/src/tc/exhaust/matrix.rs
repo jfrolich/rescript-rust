@@ -173,7 +173,10 @@ struct Found {
     first: u32,
     last: u32,
 }
-const NOTHING: Found = Found { first: NONE, last: NONE };
+const NOTHING: Found = Found {
+    first: NONE,
+    last: NONE,
+};
 
 /// Some equal patterns of an answer and those behind: 12 bytes.
 #[derive(Clone, Copy)]
@@ -323,9 +326,22 @@ struct Search {
 }
 #[derive(Clone, Copy)]
 enum SearchKind {
-    Ask { rows: (u32, u32), qs: Row },
-    Groups { column: Column, next: u32, qs: Row },
-    Pieces { column: Column, q: u32, cuts: (u32, u32), piece: u32, qs: Row },
+    Ask {
+        rows: (u32, u32),
+        qs: Row,
+    },
+    Groups {
+        column: Column,
+        next: u32,
+        qs: Row,
+    },
+    Pieces {
+        column: Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+        qs: Row,
+    },
 }
 
 /// What is done with the answers of the question above it.
@@ -338,17 +354,40 @@ struct Witness {
 #[derive(Clone, Copy)]
 enum WitnessKind {
     /// `satisfiables`: the second side is next.
-    Second { rows: (u32, u32), qs: Row },
+    Second {
+        rows: (u32, u32),
+        qs: Row,
+    },
     Join,
     /// A pattern goes in front.
     Front(u32),
     /// The same, then the groups are asked.
-    Wild { column: Column, qs: Row, other: u32 },
-    Groups { column: Column, qs: Row, next: u32 },
-    Pieces { column: Column, q: u32, cuts: (u32, u32), piece: u32, qs: Row },
+    Wild {
+        column: Column,
+        qs: Row,
+        other: u32,
+    },
+    Groups {
+        column: Column,
+        qs: Row,
+        next: u32,
+    },
+    Pieces {
+        column: Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+        qs: Row,
+    },
     /// `exhaust_gadt_aux`: group `next`, from the last to the first.
-    Specialized { column: Column, columns: u32, next: u32 },
-    Default { column: Column },
+    Specialized {
+        column: Column,
+        columns: u32,
+        next: u32,
+    },
+    Default {
+        column: Column,
+    },
 }
 /// A question of which the answers are rows.
 #[derive(Clone, Copy)]
@@ -398,11 +437,31 @@ struct UseFrame {
 #[derive(Clone, Copy)]
 enum UseKind {
     /// The or-pattern `next` of `qs.ors` was checked.
-    Elements { rows: (u32, u32), qs: UseRow, next: u32, sofar: Use },
+    Elements {
+        rows: (u32, u32),
+        qs: UseRow,
+        next: u32,
+        sofar: Use,
+    },
     /// `every_both`: the first side was asked.
-    First { rows: (u32, u32), qs: UseRow, or: u32 },
-    Second { first: Use, or: u32 },
-    Pieces { rows: (u32, u32), qs: UseRow, column: Column, q: u32, cuts: (u32, u32), piece: u32, sofar: Use },
+    First {
+        rows: (u32, u32),
+        qs: UseRow,
+        or: u32,
+    },
+    Second {
+        first: Use,
+        or: u32,
+    },
+    Pieces {
+        rows: (u32, u32),
+        qs: UseRow,
+        column: Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+        sofar: Use,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -487,7 +546,15 @@ impl Matrix {
         self.bound.clear();
         self.any_empty = false;
         self.cut(Mark::default());
-        self.nodes.push(Node { kind: Kind::Any, flags: 0, len: 0, place: 0, owner: NONE, first: 0, source: NONE });
+        self.nodes.push(Node {
+            kind: Kind::Any,
+            flags: 0,
+            len: 0,
+            place: 0,
+            owner: NONE,
+            first: 0,
+            source: NONE,
+        });
     }
 
     /// Find the nodes that no value matches; a parent comes before its parts.
@@ -500,7 +567,13 @@ impl Matrix {
         for at in (0..self.nodes.len()).rev() {
             #[cfg(test)]
             steps::tick();
-            let Node { kind, flags, len, first, .. } = self.nodes[at];
+            let Node {
+                kind,
+                flags,
+                len,
+                first,
+                ..
+            } = self.nodes[at];
             let words = if kind == Kind::Record { 2 } else { 1 };
             let mut empty = 0;
             for part in 0..len {
@@ -509,7 +582,13 @@ impl Matrix {
                 let part = self.lists[(first + words * part + words - 1) as usize];
                 empty += u32::from(self.nodes[part as usize].flags & EMPTY != 0);
             }
-            if flags & ABSENT != 0 || if kind == Kind::Or { empty == 2 } else { empty > 0 } {
+            if flags & ABSENT != 0
+                || if kind == Kind::Or {
+                    empty == 2
+                } else {
+                    empty > 0
+                }
+            {
                 self.nodes[at].flags |= EMPTY;
             }
         }
@@ -564,11 +643,23 @@ impl Matrix {
         let marked = row.len & MARKED;
         let len = row.len & !MARKED;
         debug_assert!(len > 0);
-        let head = if row.at == WILD { ANY } else { self.lists[row.at as usize] };
+        let head = if row.at == WILD {
+            ANY
+        } else {
+            self.lists[row.at as usize]
+        };
         let rest = if len > 1 {
-            Row { at: if row.at == WILD { WILD } else { row.at + 1 }, len: row.len - 1, next: row.next }
+            Row {
+                at: if row.at == WILD { WILD } else { row.at + 1 },
+                len: row.len - 1,
+                next: row.next,
+            }
         } else if row.next == NONE {
-            Row { at: WILD, len: marked, next: NONE }
+            Row {
+                at: WILD,
+                len: marked,
+                next: NONE,
+            }
         } else {
             let mut rest = self.cells[row.next as usize];
             rest.len |= marked;
@@ -588,7 +679,11 @@ impl Matrix {
             self.cells.push(rest);
             self.cells.len() as u32 - 1
         };
-        Row { at, len: len | rest.len & MARKED, next }
+        Row {
+            at,
+            len: len | rest.len & MARKED,
+            next,
+        }
     }
 
     /// A pattern in front of `rest`. O(1).
@@ -601,7 +696,14 @@ impl Matrix {
     }
 
     fn row_of(&mut self, node: u32) -> Row {
-        self.cons(node, Row { at: WILD, len: 0, next: NONE })
+        self.cons(
+            node,
+            Row {
+                at: WILD,
+                len: 0,
+                next: NONE,
+            },
+        )
     }
 
     /// How many patterns a head stands for in its matrix. O(1).
@@ -609,7 +711,9 @@ impl Matrix {
         let node = &self.nodes[head as usize];
         match node.kind {
             Kind::Any | Kind::Int | Kind::String | Kind::Float | Kind::BigInt => 0,
-            Kind::Tuple | Kind::Array | Kind::Construct | Kind::Extension | Kind::Variant => node.len,
+            Kind::Tuple | Kind::Array | Kind::Construct | Kind::Extension | Kind::Variant => {
+                node.len
+            }
             Kind::Record => labels.1 - labels.0,
             Kind::Or => unreachable!("an or-pattern is taken apart"),
         }
@@ -621,7 +725,9 @@ impl Matrix {
     /// ([`Matrix::place_labels`]).
     fn specialize(&mut self, head: u32, labels: (u32, u32), node: u32, rest: Row) -> Row {
         let arity = self.arity(head, labels);
-        let Node { kind, len, first, .. } = self.nodes[node as usize];
+        let Node {
+            kind, len, first, ..
+        } = self.nodes[node as usize];
         match kind {
             Kind::Any => self.prepend(WILD, arity, rest),
             Kind::Record => {
@@ -631,7 +737,8 @@ impl Matrix {
                     #[cfg(test)]
                     steps::tick();
                     let word = (first + 2 * field) as usize;
-                    let (generation, place) = self.label_at[(self.lists[word] & !OPTIONAL) as usize];
+                    let (generation, place) =
+                        self.label_at[(self.lists[word] & !OPTIONAL) as usize];
                     // `do_filter_one` (1907) looks at the labels of one side.
                     if generation == self.generation {
                         self.lists[(at + place) as usize] = self.lists[word + 1];
@@ -687,7 +794,9 @@ impl Matrix {
         let (p, q) = (&self.nodes[first as usize], &self.nodes[other as usize]);
         match (p.kind, q.kind) {
             (Kind::Any, _) | (_, Kind::Any) => true,
-            (Kind::Construct | Kind::Extension, Kind::Construct | Kind::Extension) => p.owner == q.owner,
+            (Kind::Construct | Kind::Extension, Kind::Construct | Kind::Extension) => {
+                p.owner == q.owner
+            }
             (Kind::Tuple, Kind::Tuple) => p.place == q.place,
             (Kind::Record, Kind::Record) => p.len == 0 || q.len == 0 || p.place == q.place,
             (p, q) => p == q,
@@ -696,10 +805,11 @@ impl Matrix {
 
     /// Whether the column takes a pattern apart, or as a wildcard.
     fn is_open(&self, node: Node) -> bool {
-        node.kind == Kind::Or || node.kind == Kind::Int && {
-            let (lo, hi) = self.ranges[node.place as usize];
-            lo < hi
-        }
+        node.kind == Kind::Or
+            || node.kind == Kind::Int && {
+                let (lo, hi) = self.ranges[node.place as usize];
+                lo < hi
+            }
     }
 
     /// `simplified_first_col`, `all_coherent` (187), `discr_pat` (668) and the
@@ -728,7 +838,9 @@ impl Matrix {
                 steps::tick();
                 let part = self.nodes[node as usize];
                 let entry = self.entries.len() as u32;
-                let before = if part.kind == Kind::Any || grouping == Grouping::Whole && self.is_open(part) {
+                let before = if part.kind == Kind::Any
+                    || grouping == Grouping::Whole && self.is_open(part)
+                {
                     std::mem::replace(&mut wild, entry)
                 } else if part.kind == Kind::Or {
                     let sides = part.first as usize;
@@ -745,9 +857,18 @@ impl Matrix {
                         head = node;
                         self.name_labels(node);
                     }
-                    if grouping != Grouping::No && coherent { self.group(node, entry, groups, grouping) } else { NONE }
+                    if grouping != Grouping::No && coherent {
+                        self.group(node, entry, groups, grouping)
+                    } else {
+                        NONE
+                    }
                 };
-                self.entries.push(Entry { node, before, row, rest });
+                self.entries.push(Entry {
+                    node,
+                    before,
+                    row,
+                    rest,
+                });
             }
         }
         // A new label goes in front of those before it (678).
@@ -770,12 +891,18 @@ impl Matrix {
         let place = part.place as usize;
         let known = match part.kind {
             Kind::Tuple | Kind::Record => (self.groups.len() as u32 > first).then_some(first),
-            Kind::Int if grouping == Grouping::Covered => (first..self.groups.len() as u32).find(|&group| {
-                #[cfg(test)]
-                steps::tick();
-                let head = self.groups[group as usize].head;
-                self.covers_head(node, head, self.ranges[self.nodes[head as usize].place as usize])
-            }),
+            Kind::Int if grouping == Grouping::Covered => {
+                (first..self.groups.len() as u32).find(|&group| {
+                    #[cfg(test)]
+                    steps::tick();
+                    let head = self.groups[group as usize].head;
+                    self.covers_head(
+                        node,
+                        head,
+                        self.ranges[self.nodes[head as usize].place as usize],
+                    )
+                })
+            }
             _ => {
                 if self.group_of.len() <= place {
                     self.group_of.resize(place + 1, (0, 0));
@@ -786,7 +913,10 @@ impl Matrix {
         };
         let Some(group) = known else {
             let group = self.groups.len() as u32;
-            self.groups.push(Group { head: node, last: entry });
+            self.groups.push(Group {
+                head: node,
+                last: entry,
+            });
             let by_place = match part.kind {
                 Kind::Tuple | Kind::Record => false,
                 Kind::Int => grouping != Grouping::Covered,
@@ -812,11 +942,19 @@ impl Matrix {
         self.place_labels(column.labels);
         let first = self.rows.len() as u32;
         let carries = !self.of_row.is_empty();
-        for (mut entry, mark) in [(if own { NONE } else { column.wild }, 0), (last, if marked { MARKED } else { 0 })] {
+        for (mut entry, mark) in [
+            (if own { NONE } else { column.wild }, 0),
+            (last, if marked { MARKED } else { 0 }),
+        ] {
             while entry != NONE {
                 #[cfg(test)]
                 steps::tick();
-                let Entry { node, before, row, mut rest } = self.entries[entry as usize];
+                let Entry {
+                    node,
+                    before,
+                    row,
+                    mut rest,
+                } = self.entries[entry as usize];
                 rest.len |= mark;
                 let specialized = self.specialize(head, column.labels, node, rest);
                 self.rows.push(specialized);
@@ -860,9 +998,13 @@ impl Matrix {
                 let (lo, hi) = self.ranges[p.place as usize];
                 lo <= bounds.0 && bounds.1 <= hi
             }
-            Kind::String | Kind::Float | Kind::BigInt | Kind::Array | Kind::Construct | Kind::Extension | Kind::Variant => {
-                p.place == q.place
-            }
+            Kind::String
+            | Kind::Float
+            | Kind::BigInt
+            | Kind::Array
+            | Kind::Construct
+            | Kind::Extension
+            | Kind::Variant => p.place == q.place,
             Kind::Or => unreachable!("an or-pattern is taken apart"),
         }
     }
@@ -927,8 +1069,16 @@ impl Matrix {
         }
         let (lo, hi) = self.ranges[node.place as usize];
         (
-            if piece == cuts.0 { lo } else { self.cuts[piece as usize - 1] },
-            if piece == cuts.1 { hi } else { self.cuts[piece as usize] - 1 },
+            if piece == cuts.0 {
+                lo
+            } else {
+                self.cuts[piece as usize - 1]
+            },
+            if piece == cuts.1 {
+                hi
+            } else {
+                self.cuts[piece as usize] - 1
+            },
         )
     }
 
@@ -945,7 +1095,9 @@ impl Matrix {
     }
 
     fn is_grouped(&self, place: u32) -> bool {
-        self.group_of.get(place as usize).is_some_and(|&(generation, _)| generation == self.generation)
+        self.group_of
+            .get(place as usize)
+            .is_some_and(|&(generation, _)| generation == self.generation)
     }
 
     /// `full_match` (915) of a column with groups. O(1); of tags one step a
@@ -967,7 +1119,12 @@ impl Matrix {
                         tag.absent || as_closed && tag.unmatched || self.is_grouped(tag.number)
                     })
             }
-            Kind::Extension | Kind::Int | Kind::String | Kind::Float | Kind::BigInt | Kind::Array => false,
+            Kind::Extension
+            | Kind::Int
+            | Kind::String
+            | Kind::Float
+            | Kind::BigInt
+            | Kind::Array => false,
             Kind::Any | Kind::Or => unreachable!("the head of a group"),
         }
     }
@@ -998,34 +1155,64 @@ impl Matrix {
     fn satisfiable(&mut self, types: &mut impl Types, rows: (u32, u32), qs: Row) -> bool {
         let base = self.searches.len();
         let start = self.mark();
-        self.searches.push(Search { mark: start, kind: SearchKind::Ask { rows, qs } });
+        self.searches.push(Search {
+            mark: start,
+            kind: SearchKind::Ask { rows, qs },
+        });
         let mut answer = false;
         while self.searches.len() > base && !answer {
             #[cfg(test)]
             steps::tick();
-            let Some(Search { mark, kind }) = self.searches.pop() else { break };
+            let Some(Search { mark, kind }) = self.searches.pop() else {
+                break;
+            };
             self.cut(mark);
             match kind {
                 SearchKind::Ask { rows, qs } => answer = self.search(types, rows, qs),
                 SearchKind::Groups { column, next, qs } => {
                     if next + 1 < column.groups.1 {
-                        self.searches.push(Search { mark, kind: SearchKind::Groups { column, next: next + 1, qs } });
+                        self.searches.push(Search {
+                            mark,
+                            kind: SearchKind::Groups {
+                                column,
+                                next: next + 1,
+                                qs,
+                            },
+                        });
                     }
                     let head = self.groups[next as usize].head;
                     if self.nodes[head as usize].flags & ABSENT == 0 {
                         let rows = self.group_rows(&column, next, false, false);
                         let qs = self.prepend(WILD, self.arity(head, column.labels), qs);
-                        self.searches.push(Search { mark: self.mark(), kind: SearchKind::Ask { rows, qs } });
+                        self.searches.push(Search {
+                            mark: self.mark(),
+                            kind: SearchKind::Ask { rows, qs },
+                        });
                     }
                 }
-                SearchKind::Pieces { column, q, cuts, piece, qs } => {
+                SearchKind::Pieces {
+                    column,
+                    q,
+                    cuts,
+                    piece,
+                    qs,
+                } => {
                     if piece < cuts.1 {
-                        let kind = SearchKind::Pieces { column, q, cuts, piece: piece + 1, qs };
+                        let kind = SearchKind::Pieces {
+                            column,
+                            q,
+                            cuts,
+                            piece: piece + 1,
+                            qs,
+                        };
                         self.searches.push(Search { mark, kind });
                     }
                     let rows = self.matching_rows(&column, q, self.piece(q, cuts, piece));
                     let qs = self.specialize(q, column.labels, q, qs);
-                    self.searches.push(Search { mark: self.mark(), kind: SearchKind::Ask { rows, qs } });
+                    self.searches.push(Search {
+                        mark: self.mark(),
+                        kind: SearchKind::Ask { rows, qs },
+                    });
                 }
             }
         }
@@ -1051,20 +1238,37 @@ impl Matrix {
                 let (left, right) = (self.lists[sides], self.lists[sides + 1]);
                 let (left, right) = (self.cons(left, rest), self.cons(right, rest));
                 let mark = self.mark();
-                self.searches.push(Search { mark, kind: SearchKind::Ask { rows, qs: right } });
-                self.searches.push(Search { mark, kind: SearchKind::Ask { rows, qs: left } });
+                self.searches.push(Search {
+                    mark,
+                    kind: SearchKind::Ask { rows, qs: right },
+                });
+                self.searches.push(Search {
+                    mark,
+                    kind: SearchKind::Ask { rows, qs: left },
+                });
             }
             Kind::Any => {
                 let column = self.column(ANY, rows, Grouping::Equal);
                 if !column.coherent {
                     return false;
                 }
-                let kind = if column.groups.0 < column.groups.1 && self.full(types, &column, false) {
-                    SearchKind::Groups { column, next: column.groups.0, qs: rest }
+                let kind = if column.groups.0 < column.groups.1 && self.full(types, &column, false)
+                {
+                    SearchKind::Groups {
+                        column,
+                        next: column.groups.0,
+                        qs: rest,
+                    }
                 } else {
-                    SearchKind::Ask { rows: self.default_rows(&column), qs: rest }
+                    SearchKind::Ask {
+                        rows: self.default_rows(&column),
+                        qs: rest,
+                    }
                 };
-                self.searches.push(Search { mark: self.mark(), kind });
+                self.searches.push(Search {
+                    mark: self.mark(),
+                    kind,
+                });
             }
             _ if node.flags & ABSENT != 0 => {}
             _ => {
@@ -1073,8 +1277,17 @@ impl Matrix {
                     return false;
                 }
                 let cuts = self.pieces(&column, q);
-                let kind = SearchKind::Pieces { column, q, cuts, piece: cuts.0, qs: rest };
-                self.searches.push(Search { mark: self.mark(), kind });
+                let kind = SearchKind::Pieces {
+                    column,
+                    q,
+                    cuts,
+                    piece: cuts.0,
+                    qs: rest,
+                };
+                self.searches.push(Search {
+                    mark: self.mark(),
+                    kind,
+                });
             }
         }
         false
@@ -1084,11 +1297,23 @@ impl Matrix {
 
     /// `make_int_range` (133). O(1).
     fn int_node(&mut self, like: u32, lo: i64, hi: i64) -> u32 {
-        let is_char = |value: i64| u32::try_from(value).is_ok_and(|value| char::from_u32(value).is_some());
+        let is_char =
+            |value: i64| u32::try_from(value).is_ok_and(|value| char::from_u32(value).is_some());
         let like = self.nodes[like as usize];
-        let flags = MADE | if is_char(lo) && is_char(hi) { like.flags & CHAR } else { 0 };
+        let flags = MADE
+            | if is_char(lo) && is_char(hi) {
+                like.flags & CHAR
+            } else {
+                0
+            };
         self.ranges.push((lo, hi));
-        self.node(Node { kind: Kind::Int, flags, len: 0, place: self.ranges.len() as u32 - 1, ..like })
+        self.node(Node {
+            kind: Kind::Int,
+            flags,
+            len: 0,
+            place: self.ranges.len() as u32 - 1,
+            ..like
+        })
     }
 
     /// `orify_many` (991): one or-pattern of `parts[from..]`, which are taken.
@@ -1102,7 +1327,15 @@ impl Matrix {
             let first = self.made.len() as u32;
             self.made.extend([left, all]);
             let source = self.nodes[left as usize].source;
-            all = self.node(Node { kind: Kind::Or, flags: MADE, len: 2, place: 0, owner: NONE, first, source });
+            all = self.node(Node {
+                kind: Kind::Or,
+                flags: MADE,
+                len: 2,
+                place: 0,
+                owner: NONE,
+                first,
+                source,
+            });
         }
         all
     }
@@ -1111,7 +1344,13 @@ impl Matrix {
     fn made_head(&mut self, like: Node, place: u32, len: u32) -> u32 {
         let first = self.made.len() as u32;
         self.made.resize((first + len) as usize, ANY);
-        self.node(Node { flags: MADE, len, place, first, ..like })
+        self.node(Node {
+            flags: MADE,
+            len,
+            place,
+            first,
+            ..like
+        })
     }
 
     /// `build_other_constrs` (1044): the constructors no group has, those
@@ -1144,7 +1383,12 @@ impl Matrix {
         let first = self.groups[column.groups.0 as usize].head;
         let like = self.nodes[first as usize];
         match like.kind {
-            Kind::Extension => self.node(Node { kind: Kind::Any, flags: OTHER_EXTENSION, len: 0, ..like }),
+            Kind::Extension => self.node(Node {
+                kind: Kind::Any,
+                flags: OTHER_EXTENSION,
+                len: 0,
+                ..like
+            }),
             Kind::Construct if like.owner == extended => ANY,
             Kind::Construct => self.other_constructors(types, column),
             Kind::Variant => {
@@ -1184,18 +1428,30 @@ impl Matrix {
         for group in column.groups.0..column.groups.1 {
             #[cfg(test)]
             steps::tick();
-            ranges.push(self.ranges[self.nodes[self.groups[group as usize].head as usize].place as usize]);
+            ranges.push(
+                self.ranges[self.nodes[self.groups[group as usize].head as usize].place as usize],
+            );
         }
         ranges.sort_unstable_by_key(|&(lo, _)| lo);
-        let up = ranges.iter().fold(0, |at, &(lo, hi)| if lo <= at && at <= hi { hi + 1 } else { at });
+        let up = ranges.iter().fold(
+            0,
+            |at, &(lo, hi)| if lo <= at && at <= hi { hi + 1 } else { at },
+        );
         if up <= i64::from(i32::MAX) {
             self.bounds = ranges;
             return self.int_node(first, up, up);
         }
         ranges.sort_unstable_by_key(|&(_, hi)| std::cmp::Reverse(hi));
-        let down = ranges.iter().fold(-1, |at, &(lo, hi)| if lo <= at && at <= hi { lo - 1 } else { at });
+        let down = ranges.iter().fold(
+            -1,
+            |at, &(lo, hi)| if lo <= at && at <= hi { lo - 1 } else { at },
+        );
         self.bounds = ranges;
-        if down < i64::from(i32::MIN) { ANY } else { self.int_node(first, down, down) }
+        if down < i64::from(i32::MIN) {
+            ANY
+        } else {
+            self.int_node(first, down, down)
+        }
     }
 
     /// The least number that is the measure of no group (`build_other_constant`,
@@ -1210,19 +1466,28 @@ impl Matrix {
             #[cfg(test)]
             steps::tick();
             let place = self.nodes[self.groups[group as usize].head as usize].place;
-            let measure = if kind == Kind::Array { place } else { self.measures[place as usize] };
+            let measure = if kind == Kind::Array {
+                place
+            } else {
+                self.measures[place as usize]
+            };
             if measure <= groups {
                 self.group_of[measure as usize].0 = self.generation;
             }
         }
-        (0..groups).find(|&at| !self.is_grouped(at)).unwrap_or(groups)
+        (0..groups)
+            .find(|&at| !self.is_grouped(at))
+            .unwrap_or(groups)
     }
 
     /// A list of one answer.
     fn one(&mut self, link: u32) -> Found {
         self.found.push((link, NONE));
         let at = self.found.len() as u32 - 1;
-        Found { first: at, last: at }
+        Found {
+            first: at,
+            last: at,
+        }
     }
 
     /// O(1).
@@ -1234,7 +1499,10 @@ impl Matrix {
             return left;
         }
         self.found[left.last as usize].1 = right.first;
-        Found { first: left.first, last: right.last }
+        Found {
+            first: left.first,
+            last: right.last,
+        }
     }
 
     /// `node` in front of an answer. O(1).
@@ -1243,7 +1511,10 @@ impl Matrix {
             return next;
         }
         let link = match self.links.get(next as usize) {
-            Some(link) if node == ANY && link.node == ANY => Link { count: link.count + count, ..*link },
+            Some(link) if node == ANY && link.node == ANY => Link {
+                count: link.count + count,
+                ..*link
+            },
             _ => Link { node, count, next },
         };
         self.links.push(link);
@@ -1283,20 +1554,31 @@ impl Matrix {
                 let some = count.min(arity - taken);
                 for part in taken..taken + some {
                     if like.kind == Kind::Record {
-                        self.fields.push((self.lists[(labels.0 + part) as usize], node));
+                        self.fields
+                            .push((self.lists[(labels.0 + part) as usize], node));
                     } else {
                         self.made.push(node);
                     }
                 }
                 taken += some;
-                link = if some == count { next } else { self.link(node, count - some, next) };
+                link = if some == count {
+                    next
+                } else {
+                    self.link(node, count - some, next)
+                };
             }
-            self.fields.sort_unstable_by_key(|field| field.0 & !OPTIONAL);
+            self.fields
+                .sort_unstable_by_key(|field| field.0 & !OPTIONAL);
             for field in 0..self.fields.len() {
                 let (label, node) = self.fields[field];
                 self.made.extend([label, node]);
             }
-            let node = self.node(Node { flags: like.flags & DICT | MADE, len: arity, first, ..like });
+            let node = self.node(Node {
+                flags: like.flags & DICT | MADE,
+                len: arity,
+                first,
+                ..like
+            });
             self.found[at as usize].0 = self.link(node, 1, link);
             at = next;
         }
@@ -1375,7 +1657,11 @@ impl Matrix {
     }
 
     fn wait(&mut self, found: Found, kind: WitnessKind) {
-        self.witnesses.push(Witness { mark: self.mark(), found, kind });
+        self.witnesses.push(Witness {
+            mark: self.mark(),
+            found,
+            kind,
+        });
     }
 
     /// `satisfiables` up to its first recursive call.
@@ -1423,13 +1709,28 @@ impl Matrix {
                 if grouped && self.full(types, &column, false) {
                     return self.useful_group(column, rest, column.groups.0, NOTHING);
                 }
-                if grouped && matches!(self.nodes[column.head as usize].kind, Kind::Construct | Kind::Extension) {
+                if grouped
+                    && matches!(
+                        self.nodes[column.head as usize].kind,
+                        Kind::Construct | Kind::Extension
+                    )
+                {
                     let other = self.other_constructors(types, &column);
-                    self.wait(NOTHING, WitnessKind::Wild { column, qs: rest, other });
+                    self.wait(
+                        NOTHING,
+                        WitnessKind::Wild {
+                            column,
+                            qs: rest,
+                            other,
+                        },
+                    );
                 } else {
                     self.wait(NOTHING, WitnessKind::Front(ANY));
                 }
-                Question::Useful { rows: self.default_rows(&column), qs: rest }
+                Question::Useful {
+                    rows: self.default_rows(&column),
+                    qs: rest,
+                }
             }
             _ if node.flags & ABSENT != 0 => Question::Done(NOTHING),
             _ => {
@@ -1457,18 +1758,41 @@ impl Matrix {
         Question::Done(found)
     }
 
-    fn useful_piece(&mut self, column: Column, q: u32, cuts: (u32, u32), piece: u32, qs: Row, found: Found) -> Question {
+    fn useful_piece(
+        &mut self,
+        column: Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+        qs: Row,
+        found: Found,
+    ) -> Question {
         if piece > cuts.1 {
             return Question::Done(found);
         }
-        self.wait(found, WitnessKind::Pieces { column, q, cuts, piece, qs });
+        self.wait(
+            found,
+            WitnessKind::Pieces {
+                column,
+                q,
+                cuts,
+                piece,
+                qs,
+            },
+        );
         let rows = self.matching_rows(&column, q, self.piece(q, cuts, piece));
         let qs = self.specialize(q, column.labels, q, qs);
         Question::Useful { rows, qs }
     }
 
     /// `exhaust_gadt_aux` (1347) up to its first recursive call.
-    fn ask_exhaust(&mut self, types: &mut impl Types, rows: (u32, u32), columns: u32, extended: u32) -> Question {
+    fn ask_exhaust(
+        &mut self,
+        types: &mut impl Types,
+        rows: (u32, u32),
+        columns: u32,
+        extended: u32,
+    ) -> Question {
         if rows.0 == rows.1 {
             let link = self.link(ANY, columns, NONE);
             return Question::Done(self.one(link));
@@ -1482,7 +1806,10 @@ impl Matrix {
         }
         if column.groups.0 == column.groups.1 {
             self.wait(NOTHING, WitnessKind::Front(ANY));
-            return Question::Exhaust { rows: self.default_rows(&column), columns: columns - 1 };
+            return Question::Exhaust {
+                rows: self.default_rows(&column),
+                columns: columns - 1,
+            };
         }
         self.exhaust_group(types, column, columns, column.groups.1, NOTHING, extended)
     }
@@ -1490,13 +1817,31 @@ impl Matrix {
     /// The groups before `end` are asked from the last to the first: OCaml
     /// evaluates `rappend (f x) (try_many_gadt f rest)` (1335) from the
     /// right, which decides what the limit leaves out. Then the default.
-    fn exhaust_group(&mut self, types: &mut impl Types, column: Column, columns: u32, end: u32, found: Found, extended: u32) -> Question {
+    fn exhaust_group(
+        &mut self,
+        types: &mut impl Types,
+        column: Column,
+        columns: u32,
+        end: u32,
+        found: Found,
+        extended: u32,
+    ) -> Question {
         for next in (column.groups.0..end).rev() {
             let head = self.groups[next as usize].head;
             if self.nodes[head as usize].flags & ABSENT == 0 {
-                self.wait(found, WitnessKind::Specialized { column, columns, next });
+                self.wait(
+                    found,
+                    WitnessKind::Specialized {
+                        column,
+                        columns,
+                        next,
+                    },
+                );
                 let rows = self.group_rows(&column, next, false, false);
-                return Question::Exhaust { rows, columns: self.arity(head, column.labels) + columns - 1 };
+                return Question::Exhaust {
+                    rows,
+                    columns: self.arity(head, column.labels) + columns - 1,
+                };
             }
         }
         // `should_extend` (954).
@@ -1506,7 +1851,10 @@ impl Matrix {
             return Question::Done(found);
         }
         self.wait(found, WitnessKind::Default { column });
-        Question::Exhaust { rows: self.default_rows(&column), columns: columns - 1 }
+        Question::Exhaust {
+            rows: self.default_rows(&column),
+            columns: columns - 1,
+        }
     }
 
     /// What waits on top goes on with its answers.
@@ -1532,7 +1880,13 @@ impl Matrix {
                 let found = self.join(found, answers);
                 self.useful_group(column, qs, next + 1, found)
             }
-            WitnessKind::Pieces { column, q, cuts, piece, qs } => {
+            WitnessKind::Pieces {
+                column,
+                q,
+                cuts,
+                piece,
+                qs,
+            } => {
                 let head = if cuts.0 < cuts.1 && answers != NOTHING {
                     let (lo, hi) = self.piece(q, cuts, piece);
                     self.int_node(q, lo, hi)
@@ -1543,7 +1897,11 @@ impl Matrix {
                 let found = self.join(found, answers);
                 self.useful_piece(column, q, cuts, piece + 1, qs, found)
             }
-            WitnessKind::Specialized { column, columns, next } => {
+            WitnessKind::Specialized {
+                column,
+                columns,
+                next,
+            } => {
                 self.set_args(self.groups[next as usize].head, column.labels, answers);
                 let found = self.join(answers, found);
                 self.exhaust_group(types, column, columns, next, found, extended)
@@ -1571,7 +1929,11 @@ impl Matrix {
     }
 
     fn press(&mut self, types: &mut impl Types, rows: (u32, u32), columns: u32, closing: bool) {
-        let mut asked = Some(Pressed { rows, columns, closing });
+        let mut asked = Some(Pressed {
+            rows,
+            columns,
+            closing,
+        });
         let mut answer = true;
         loop {
             #[cfg(test)]
@@ -1586,9 +1948,16 @@ impl Matrix {
                     Pressing::Groups => answer = true,
                 }
             }
-            let Some(mut frame) = self.pressures.pop() else { return };
+            let Some(mut frame) = self.pressures.pop() else {
+                return;
+            };
             self.cut(frame.mark);
-            let Pressure { column, columns, next, .. } = frame;
+            let Pressure {
+                column,
+                columns,
+                next,
+                ..
+            } = frame;
             let first = self.nodes[self.groups[column.groups.0 as usize].head as usize];
             if frame.then == Then::Close {
                 if !answer {
@@ -1602,8 +1971,13 @@ impl Matrix {
                 frame.next += 1;
                 self.pressures.push(frame);
                 let rows = self.group_rows(&column, next, false, frame.marked);
-                let columns = self.arity(self.groups[next as usize].head, column.labels) + columns - 1;
-                asked = Some(Pressed { rows, columns, closing: frame.closing });
+                let columns =
+                    self.arity(self.groups[next as usize].head, column.labels) + columns - 1;
+                asked = Some(Pressed {
+                    rows,
+                    columns,
+                    closing: frame.closing,
+                });
                 continue;
             }
             answer = frame.ok;
@@ -1612,13 +1986,25 @@ impl Matrix {
                 if !types.row(first, &mut self.tags).fixed {
                     frame.then = Then::Close;
                     self.pressures.push(frame);
-                    asked = Some(Pressed { rows: self.default_rows(&column), columns: columns - 1, closing: false });
+                    asked = Some(Pressed {
+                        rows: self.default_rows(&column),
+                        columns: columns - 1,
+                        closing: false,
+                    });
                 }
             }
         }
     }
 
-    fn ask_pressure(&mut self, types: &mut impl Types, Pressed { rows, columns, closing }: Pressed) -> Pressing {
+    fn ask_pressure(
+        &mut self,
+        types: &mut impl Types,
+        Pressed {
+            rows,
+            columns,
+            closing,
+        }: Pressed,
+    ) -> Pressing {
         if rows.0 == rows.1 {
             return Pressing::Is(false);
         }
@@ -1634,12 +2020,29 @@ impl Matrix {
         }
         let complete = column.groups.0 < column.groups.1 && self.full(types, &column, !closing);
         if column.groups.0 == column.groups.1 || !complete && !closing {
-            return Pressing::Ask(Pressed { rows: self.default_rows(&column), columns: columns - 1, closing });
+            return Pressing::Ask(Pressed {
+                rows: self.default_rows(&column),
+                columns: columns - 1,
+                closing,
+            });
         }
         let marked = !complete && !self.full(types, &column, true);
-        let then = if complete { Then::Nothing } else { Then::AskDefault };
+        let then = if complete {
+            Then::Nothing
+        } else {
+            Then::AskDefault
+        };
         let mark = self.mark();
-        self.pressures.push(Pressure { mark, column, columns, next: column.groups.0, closing, marked, ok: true, then });
+        self.pressures.push(Pressure {
+            mark,
+            column,
+            columns,
+            next: column.groups.0,
+            closing,
+            marked,
+            ok: true,
+            then,
+        });
         Pressing::Groups
     }
 
@@ -1654,10 +2057,21 @@ impl Matrix {
         let first = self.use_rows.len() as u32;
         for &row in rows {
             let active = self.row_of(row);
-            self.use_rows.push(UseRow { active, no_ors: NONE, ors: NONE });
+            self.use_rows.push(UseRow {
+                active,
+                no_ors: NONE,
+                ors: NONE,
+            });
         }
         let rows = (first, self.use_rows.len() as u32);
-        let mut asked = Some((rows, UseRow { active: self.row_of(case), no_ors: NONE, ors: NONE }));
+        let mut asked = Some((
+            rows,
+            UseRow {
+                active: self.row_of(case),
+                no_ors: NONE,
+                ors: NONE,
+            },
+        ));
         let mut answer = Use::Used;
         loop {
             #[cfg(test)]
@@ -1671,11 +2085,23 @@ impl Matrix {
                     }
                 }
             }
-            let Some(UseFrame { mark, use_rows, kind }) = self.uses.pop() else { break };
+            let Some(UseFrame {
+                mark,
+                use_rows,
+                kind,
+            }) = self.uses.pop()
+            else {
+                break;
+            };
             self.cut(mark);
             self.use_rows.truncate(use_rows as usize);
             match kind {
-                UseKind::Elements { rows, qs, next, sofar } => {
+                UseKind::Elements {
+                    rows,
+                    qs,
+                    next,
+                    sofar,
+                } => {
                     answer = self.together(sofar, answer);
                     if answer != Use::Unused && next > 0 {
                         asked = Some(self.element(rows, qs, next - 1, answer));
@@ -1684,19 +2110,34 @@ impl Matrix {
                 UseKind::First { rows, qs, or } => {
                     self.wait_use(UseKind::Second { first: answer, or });
                     let sides = self.sides(or);
-                    let right = UseRow { active: self.row_of(sides.1), ..qs };
+                    let right = UseRow {
+                        active: self.row_of(sides.1),
+                        ..qs
+                    };
                     if !self.relate(types, Relation::Compatible, sides.0, sides.1) {
                         asked = Some((rows, right));
                         continue;
                     }
                     let first = self.use_rows.len() as u32;
-                    let left = UseRow { active: self.row_of(sides.0), ..qs };
+                    let left = UseRow {
+                        active: self.row_of(sides.0),
+                        ..qs
+                    };
                     self.use_rows.push(left);
-                    self.use_rows.extend_from_within(rows.0 as usize..rows.1 as usize);
+                    self.use_rows
+                        .extend_from_within(rows.0 as usize..rows.1 as usize);
                     asked = Some(((first, self.use_rows.len() as u32), right));
                 }
                 UseKind::Second { first, or } => answer = self.both(first, answer, or),
-                UseKind::Pieces { rows, qs, column, q, cuts, piece, sofar } => {
+                UseKind::Pieces {
+                    rows,
+                    qs,
+                    column,
+                    q,
+                    cuts,
+                    piece,
+                    sofar,
+                } => {
                     let sofar = self.pieces_together(sofar, answer);
                     answer = sofar;
                     if piece < cuts.1 {
@@ -1711,7 +2152,11 @@ impl Matrix {
     }
 
     fn wait_use(&mut self, kind: UseKind) {
-        self.uses.push(UseFrame { mark: self.mark(), use_rows: self.use_rows.len() as u32, kind });
+        self.uses.push(UseFrame {
+            mark: self.mark(),
+            use_rows: self.use_rows.len() as u32,
+            kind,
+        });
     }
 
     /// `every_satisfiables` up to its first recursive call. The steps of the
@@ -1735,19 +2180,24 @@ impl Matrix {
             }
             let rows = (first, self.rows.len() as u32);
             let qs = self.vector(qs.no_ors);
-            return Asked::Is(if self.satisfiable(types, rows, qs) { Use::Used } else { Use::Unused });
+            return Asked::Is(if self.satisfiable(types, rows, qs) {
+                Use::Used
+            } else {
+                Use::Unused
+            });
         }
         let (q, rest) = self.pop(qs.active);
         let node = self.nodes[q as usize];
         let real = node.kind == Kind::Or && node.flags & GENERATED == 0;
         if node.kind == Kind::Any || node.kind == Kind::Or {
             // `remove`, `push_or` and `push_no_or`.
-            let drops = node.kind == Kind::Any && (rows.0..rows.1).all(|at| {
-                #[cfg(test)]
-                steps::tick();
-                let head = self.pop(self.use_rows[at as usize].active).0;
-                self.nodes[head as usize].kind == Kind::Any
-            });
+            let drops = node.kind == Kind::Any
+                && (rows.0..rows.1).all(|at| {
+                    #[cfg(test)]
+                    steps::tick();
+                    let head = self.pop(self.use_rows[at as usize].active).0;
+                    self.nodes[head as usize].kind == Kind::Any
+                });
             let first = self.use_rows.len() as u32;
             for at in rows.0..rows.1 {
                 #[cfg(test)]
@@ -1791,7 +2241,19 @@ impl Matrix {
         let list = if real { row.ors } else { row.no_ors };
         self.kept.push((head, list));
         let list = self.kept.len() as u32 - 1;
-        if real { UseRow { active, ors: list, ..row } } else { UseRow { active, no_ors: list, ..row } }
+        if real {
+            UseRow {
+                active,
+                ors: list,
+                ..row
+            }
+        } else {
+            UseRow {
+                active,
+                no_ors: list,
+                ..row
+            }
+        }
     }
 
     /// `make_vector` (1650): what was set aside, in the order it was. One
@@ -1806,14 +2268,33 @@ impl Matrix {
             list = next;
         }
         self.lists[at..].reverse();
-        self.prepend(at as u32, (self.lists.len() - at) as u32, Row { at: WILD, len: 0, next: NONE })
+        self.prepend(
+            at as u32,
+            (self.lists.len() - at) as u32,
+            Row {
+                at: WILD,
+                len: 0,
+                next: NONE,
+            },
+        )
     }
 
     /// `extract_elements` and `extract_columns` (1605, 1622) for or-pattern
     /// `element`, counted from the last set aside, and the first question of
     /// `every_both` (1724) about it. One step an or-pattern of every row.
-    fn element(&mut self, rows: (u32, u32), qs: UseRow, element: u32, sofar: Use) -> ((u32, u32), UseRow) {
-        self.wait_use(UseKind::Elements { rows, qs, next: element, sofar });
+    fn element(
+        &mut self,
+        rows: (u32, u32),
+        qs: UseRow,
+        element: u32,
+        sofar: Use,
+    ) -> ((u32, u32), UseRow) {
+        self.wait_use(UseKind::Elements {
+            rows,
+            qs,
+            next: element,
+            sofar,
+        });
         let first = self.use_rows.len() as u32;
         // `transpose` turns the rows round.
         for at in (rows.0..rows.1).rev() {
@@ -1825,7 +2306,13 @@ impl Matrix {
         let or = self.pop(qs.active).0;
         self.wait_use(UseKind::First { rows, qs, or });
         let left = self.sides(or).0;
-        (rows, UseRow { active: self.row_of(left), ..qs })
+        (
+            rows,
+            UseRow {
+                active: self.row_of(left),
+                ..qs
+            },
+        )
     }
 
     fn sides(&self, or: u32) -> (u32, u32) {
@@ -1850,26 +2337,57 @@ impl Matrix {
             self.kept.push((node, no_ors));
             no_ors = self.kept.len() as u32 - 1;
         }
-        UseRow { active: self.row_of(taken), no_ors, ors: NONE }
+        UseRow {
+            active: self.row_of(taken),
+            no_ors,
+            ors: NONE,
+        }
     }
 
     /// A piece of a range is asked about.
     #[allow(clippy::too_many_arguments)]
-    fn use_piece(&mut self, rows: (u32, u32), qs: UseRow, column: Column, q: u32, cuts: (u32, u32), piece: u32, sofar: Use) -> ((u32, u32), UseRow) {
-        self.wait_use(UseKind::Pieces { rows, qs, column, q, cuts, piece, sofar });
+    fn use_piece(
+        &mut self,
+        rows: (u32, u32),
+        qs: UseRow,
+        column: Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+        sofar: Use,
+    ) -> ((u32, u32), UseRow) {
+        self.wait_use(UseKind::Pieces {
+            rows,
+            qs,
+            column,
+            q,
+            cuts,
+            piece,
+            sofar,
+        });
         self.use_rows_of_piece(rows, qs, &column, q, cuts, piece)
     }
 
     /// `filter_one` (1572) on rows with columns set aside: `rows.0` is their
     /// first, `rows.1` the first row of the column. One step an entry.
-    fn use_rows_of_piece(&mut self, rows: (u32, u32), qs: UseRow, column: &Column, q: u32, cuts: (u32, u32), piece: u32) -> ((u32, u32), UseRow) {
+    fn use_rows_of_piece(
+        &mut self,
+        rows: (u32, u32),
+        qs: UseRow,
+        column: &Column,
+        q: u32,
+        cuts: (u32, u32),
+        piece: u32,
+    ) -> ((u32, u32), UseRow) {
         let bounds = self.piece(q, cuts, piece);
         self.place_labels(column.labels);
         let first = self.use_rows.len() as u32;
         for at in column.entries.0..column.entries.1 {
             #[cfg(test)]
             steps::tick();
-            let Entry { node, row, rest, .. } = self.entries[at as usize];
+            let Entry {
+                node, row, rest, ..
+            } = self.entries[at as usize];
             if self.covers_head(node, q, bounds) {
                 let active = self.specialize(q, column.labels, node, rest);
                 let row = self.use_rows[(rows.0 + row - rows.1) as usize];
@@ -1953,7 +2471,11 @@ impl Matrix {
                 Related::Is(value) => value,
                 Related::All | Related::Either => {
                     let all = matches!(related, Related::All);
-                    self.relations.push(Relating { first, next: first, all });
+                    self.relations.push(Relating {
+                        first,
+                        next: first,
+                        all,
+                    });
                     all
                 }
             };
@@ -1980,7 +2502,12 @@ impl Matrix {
     }
 
     /// What a pair comes down to: pairs on `pairs`, or an answer.
-    fn related(&mut self, types: &mut impl Types, relation: Relation, (p, q): (u32, u32)) -> Related {
+    fn related(
+        &mut self,
+        types: &mut impl Types,
+        relation: Relation,
+        (p, q): (u32, u32),
+    ) -> Related {
         let (left, right) = (self.nodes[p as usize], self.nodes[q as usize]);
         let covers = relation == Relation::Covers;
         if left.kind == Kind::Any || right.kind == Kind::Any && !covers {
@@ -1996,7 +2523,11 @@ impl Matrix {
             return Related::Is(!left);
         }
         if either {
-            let (or, swap) = if left.kind == Kind::Or { (left, false) } else { (right, true) };
+            let (or, swap) = if left.kind == Kind::Or {
+                (left, false)
+            } else {
+                (right, true)
+            };
             for side in 0..2 {
                 let side = self.lists[(or.first + side) as usize];
                 self.pairs.push(if swap { (p, side) } else { (side, q) });
@@ -2005,15 +2536,25 @@ impl Matrix {
         }
         match (left.kind, right.kind) {
             (Kind::Int, Kind::Int) => {
-                let ((lo1, hi1), (lo2, hi2)) = (self.ranges[left.place as usize], self.ranges[right.place as usize]);
-                Related::Is(if covers { lo1 <= lo2 && hi2 <= hi1 } else { lo1 <= hi2 && lo2 <= hi1 })
+                let ((lo1, hi1), (lo2, hi2)) = (
+                    self.ranges[left.place as usize],
+                    self.ranges[right.place as usize],
+                );
+                Related::Is(if covers {
+                    lo1 <= lo2 && hi2 <= hi1
+                } else {
+                    lo1 <= hi2 && lo2 <= hi1
+                })
             }
             (Kind::Record, Kind::Record) => {
                 // `records_args` (460): a label only one side has faces `_`.
                 let mut to = 0;
                 for at in 0..left.len {
-                    let label = |node: Node, at: u32| self.lists[(node.first + 2 * at) as usize] & !OPTIONAL;
-                    let pattern = |node: Node, at: u32| self.lists[(node.first + 2 * at) as usize + 1];
+                    let label = |node: Node, at: u32| {
+                        self.lists[(node.first + 2 * at) as usize] & !OPTIONAL
+                    };
+                    let pattern =
+                        |node: Node, at: u32| self.lists[(node.first + 2 * at) as usize + 1];
                     while to < right.len && label(right, to) < label(left, at) {
                         #[cfg(test)]
                         steps::tick();
@@ -2022,7 +2563,10 @@ impl Matrix {
                     #[cfg(test)]
                     steps::tick();
                     let same = to < right.len && label(right, to) == label(left, at);
-                    let pair = (pattern(left, at), if same { pattern(right, to) } else { ANY });
+                    let pair = (
+                        pattern(left, at),
+                        if same { pattern(right, to) } else { ANY },
+                    );
                     self.pairs.push(pair);
                 }
                 Related::All
@@ -2034,7 +2578,10 @@ impl Matrix {
                 for part in 0..left.len {
                     #[cfg(test)]
                     steps::tick();
-                    let pair = (self.lists[(left.first + part) as usize], self.lists[(right.first + part) as usize]);
+                    let pair = (
+                        self.lists[(left.first + part) as usize],
+                        self.lists[(right.first + part) as usize],
+                    );
                     self.pairs.push(pair);
                 }
                 Related::All
@@ -2088,14 +2635,32 @@ impl Matrix {
                 } else if groups == 1 && column.wild == NONE {
                     asked = Some((self.group_rows(&column, column.groups.0, true, false), up));
                 } else {
-                    let class = if column.wild == NONE { NONE } else { self.class_of_wild(&column, up) };
+                    let class = if column.wild == NONE {
+                        NONE
+                    } else {
+                        self.class_of_wild(&column, up)
+                    };
                     let up = if class == NONE { up } else { class };
-                    self.splits.push(Split { mark: self.mark(), column, next: column.groups.0, class, up });
+                    self.splits.push(Split {
+                        mark: self.mark(),
+                        column,
+                        next: column.groups.0,
+                        class,
+                        up,
+                    });
                 }
                 continue;
             }
-            let Some(split) = self.splits.last_mut() else { break };
-            let Split { mark, column, next, class, up } = *split;
+            let Some(split) = self.splits.last_mut() else {
+                break;
+            };
+            let Split {
+                mark,
+                column,
+                next,
+                class,
+                up,
+            } = *split;
             if next < column.groups.1 {
                 split.next += 1;
                 self.cut(mark);
@@ -2121,7 +2686,12 @@ impl Matrix {
             self.order.push(case);
         }
         let end = self.order.len() as u32;
-        self.classes.push(Class { up, first, own: end, end });
+        self.classes.push(Class {
+            up,
+            first,
+            own: end,
+            end,
+        });
     }
 
     /// The class of the cases with a wildcard in a column. One step each.
@@ -2132,13 +2702,20 @@ impl Matrix {
         while at != NONE {
             #[cfg(test)]
             steps::tick();
-            let Entry { before, row: case, .. } = self.entries[at as usize];
+            let Entry {
+                before, row: case, ..
+            } = self.entries[at as usize];
             self.class_of[case as usize] = class;
             self.order.push(case);
             at = before;
         }
         let end = self.order.len() as u32;
-        self.classes.push(Class { up, first, own: end, end });
+        self.classes.push(Class {
+            up,
+            first,
+            own: end,
+            end,
+        });
         class
     }
 
@@ -2177,7 +2754,11 @@ impl Matrix {
                 return None;
             }
             let Class { up, first, own, .. } = self.classes[candidates.up as usize];
-            *candidates = Candidates { at: first, end: own, up };
+            *candidates = Candidates {
+                at: first,
+                end: own,
+                up,
+            };
         }
         candidates.at += 1;
         Some(self.order[candidates.at as usize - 1])
@@ -2211,8 +2792,20 @@ impl Matrix {
                     #[cfg(test)]
                     steps::tick();
                     let (known, at) = self.rank[other as usize];
-                    let asks = known == stamp && if later { at > place as u32 } else { at < place as u32 };
-                    if asks && self.relate(types, Relation::Covers, cases[other as usize], cases[case as usize]) {
+                    let asks = known == stamp
+                        && if later {
+                            at > place as u32
+                        } else {
+                            at < place as u32
+                        };
+                    if asks
+                        && self.relate(
+                            types,
+                            Relation::Covers,
+                            cases[other as usize],
+                            cases[case as usize],
+                        )
+                    {
                         self.rank[case as usize].0 = 0;
                         break;
                     }
@@ -2225,9 +2818,19 @@ impl Matrix {
 
     /// The patterns that count of `initial_matrix` (1819): those of the cases
     /// that `counts` names and no other covers. The cases are classified.
-    pub fn minimal(&mut self, types: &mut impl Types, cases: &[u32], counts: impl Fn(usize) -> bool, out: &mut Vec<u32>) {
+    pub fn minimal(
+        &mut self,
+        types: &mut impl Types,
+        cases: &[u32],
+        counts: impl Fn(usize) -> bool,
+        out: &mut Vec<u32>,
+    ) {
         self.set.clear();
-        self.set.extend((0..cases.len()).filter(|&case| counts(case)).map(|case| case as u32));
+        self.set.extend(
+            (0..cases.len())
+                .filter(|&case| counts(case))
+                .map(|case| case as u32),
+        );
         self.minimize(types, cases);
         out.extend(self.set.iter().map(|&case| cases[case as usize]));
     }
@@ -2249,19 +2852,31 @@ impl Matrix {
             steps::tick();
             if (other as usize) < case
                 && counts(other as usize)
-                && self.relate(types, Relation::Compatible, cases[case], cases[other as usize])
+                && self.relate(
+                    types,
+                    Relation::Compatible,
+                    cases[case],
+                    cases[other as usize],
+                )
             {
                 self.set.push(other);
             }
         }
-        self.set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
+        self.set
+            .sort_unstable_by_key(|&other| std::cmp::Reverse(other));
         self.minimize(types, cases);
         out.extend(self.set.iter().map(|&case| cases[case as usize]));
     }
 
     /// `every_satisfiables` of a case against `rows`: nothing when it is of
     /// use; else what is not, in OCaml's order.
-    pub fn unused(&mut self, types: &mut impl Types, rows: &[u32], case: u32, out: &mut Vec<Verdict>) {
+    pub fn unused(
+        &mut self,
+        types: &mut impl Types,
+        rows: &[u32],
+        case: u32,
+        out: &mut Vec<Verdict>,
+    ) {
         match self.use_of(types, rows, case) {
             Use::Used => {}
             Use::Unused => out.push(Verdict::Unused),
@@ -2287,9 +2902,16 @@ impl Matrix {
         let rows = self.case_rows(cases);
         let qs = self.row_of(value);
         debug_assert!(self.searches.is_empty());
-        self.searches.push(Search { mark: self.mark(), kind: SearchKind::Ask { rows, qs } });
+        self.searches.push(Search {
+            mark: self.mark(),
+            kind: SearchKind::Ask { rows, qs },
+        });
         let mut answer = Some(false);
-        while let Some(Search { mark, kind: SearchKind::Ask { rows, qs } }) = self.searches.pop() {
+        while let Some(Search {
+            mark,
+            kind: SearchKind::Ask { rows, qs },
+        }) = self.searches.pop()
+        {
             #[cfg(test)]
             steps::tick();
             self.cut(mark);
@@ -2311,8 +2933,14 @@ impl Matrix {
                 let (left, right) = (self.lists[sides], self.lists[sides + 1]);
                 let (left, right) = (self.cons(left, rest), self.cons(right, rest));
                 let mark = self.mark();
-                self.searches.push(Search { mark, kind: SearchKind::Ask { rows, qs: right } });
-                self.searches.push(Search { mark, kind: SearchKind::Ask { rows, qs: left } });
+                self.searches.push(Search {
+                    mark,
+                    kind: SearchKind::Ask { rows, qs: right },
+                });
+                self.searches.push(Search {
+                    mark,
+                    kind: SearchKind::Ask { rows, qs: left },
+                });
                 continue;
             }
             let (rows, qs) = if node.kind == Kind::Any && node.flags & OTHER_EXTENSION == 0 {
@@ -2329,7 +2957,10 @@ impl Matrix {
                 let rows = self.matching_rows(&column, q, self.bounds_of(q));
                 (rows, self.specialize(q, column.labels, q, rest))
             };
-            self.searches.push(Search { mark: self.mark(), kind: SearchKind::Ask { rows, qs } });
+            self.searches.push(Search {
+                mark: self.mark(),
+                kind: SearchKind::Ask { rows, qs },
+            });
         }
         self.searches.clear();
         self.cut(start);
@@ -2338,7 +2969,11 @@ impl Matrix {
 
     fn bounds_of(&self, node: u32) -> (i64, i64) {
         let node = &self.nodes[node as usize];
-        if node.kind == Kind::Int { self.ranges[node.place as usize] } else { (0, 0) }
+        if node.kind == Kind::Int {
+            self.ranges[node.place as usize]
+        } else {
+            (0, 0)
+        }
     }
 
     // ----- Ambiguous variables -----
@@ -2394,7 +3029,8 @@ impl Matrix {
                     #[cfg(test)]
                     steps::tick();
                     let Entry { node, row, .. } = self.entries[at as usize];
-                    self.seen.push((self.masks[node as usize], self.of_row[row as usize]));
+                    self.seen
+                        .push((self.masks[node as usize], self.of_row[row as usize]));
                     self.entries[at as usize].row = self.seen.len() as u32 - 1;
                 }
                 if !column.coherent {
@@ -2402,11 +3038,17 @@ impl Matrix {
                 } else if column.groups.0 == column.groups.1 {
                     asked = Some(self.all_rows(&column));
                 } else {
-                    self.stables.push(Stable { mark: self.mark(), column, next: column.groups.0 });
+                    self.stables.push(Stable {
+                        mark: self.mark(),
+                        column,
+                        next: column.groups.0,
+                    });
                 }
                 continue;
             }
-            let Some(frame) = self.stables.last_mut() else { break };
+            let Some(frame) = self.stables.last_mut() else {
+                break;
+            };
             let Stable { mark, column, next } = *frame;
             if next == column.groups.1 {
                 self.stables.pop();

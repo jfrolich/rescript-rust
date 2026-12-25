@@ -4,12 +4,12 @@
 
 use super::matrix::*;
 use super::{Case, Partial};
-#[cfg(test)]
-use crate::tc::steps;
-use crate::tc::pattern::*;
 use crate::ocaml_float::float_of_string;
 use crate::parse_arena::LocIdx;
 use crate::tc::Stop;
+use crate::tc::pattern::*;
+#[cfg(test)]
+use crate::tc::steps;
 use crate::types::typecore::{hash_number_as_i32, is_valid_hash_number};
 use std::cmp::Ordering;
 
@@ -61,7 +61,9 @@ pub enum Literal<'a> {
 pub enum Runtime<'a> {
     Constant(Literal<'a>),
     /// Its argument itself. `bool`: that is the predefined `bool`.
-    Untagged { bool: bool },
+    Untagged {
+        bool: bool,
+    },
     Tagged,
 }
 
@@ -103,7 +105,8 @@ pub trait Host: Types {
     fn is_on(&self, warning: On) -> bool;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
-    fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode) -> Result<Option<u32>, Stop>;
+    fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode)
+    -> Result<Option<u32>, Stop>;
     /// `Pattern_printer.print_pattern` of a counterexample.
     fn print(&mut self, pat: u32) -> String;
 }
@@ -144,7 +147,10 @@ struct List {
     first: u32,
     last: u32,
 }
-const EMPTY_LIST: List = List { first: NONE, last: NONE };
+const EMPTY_LIST: List = List {
+    first: NONE,
+    last: NONE,
+};
 
 /// `payload_liveness` (2261).
 #[derive(Clone, Copy, Debug)]
@@ -158,10 +164,21 @@ enum Live {
 #[derive(Clone, Copy)]
 enum LiveFrame {
     /// The first side of an or-pattern was asked.
-    First { sides: u32, around: u32 },
-    Second { sides: u32, first: Live },
+    First {
+        or: u32,
+        around: u32,
+    },
+    Second {
+        or: u32,
+        first: Live,
+    },
     /// Parts, from the next one on, `step` words apart.
-    Parts { at: u32, end: u32, step: u32, sofar: List },
+    Parts {
+        at: u32,
+        end: u32,
+        step: u32,
+        sofar: List,
+    },
 }
 
 /// What is left of making a counterexample's rows.
@@ -209,15 +226,27 @@ pub struct Exhaust {
 impl Pats {
     /// How many children a pattern has. O(1).
     pub(crate) fn count(&self, pat: Pat) -> u32 {
-        if pat.len == LONG { self.lists[pat.first as usize - 1] } else { u32::from(pat.len) }
+        if pat.len == LONG {
+            self.lists[pat.first as usize - 1]
+        } else {
+            u32::from(pat.len)
+        }
     }
 
     /// The words of its children: from, to, how many apart, and which of them
     /// is the pattern. O(1).
     pub(crate) fn parts(&self, pat: Pat) -> (u32, u32, u32) {
         let step = match pat.kind {
-            PatKind::Any | PatKind::Var | PatKind::Alias | PatKind::Constant | PatKind::Interval => return (0, 0, 1),
-            PatKind::Tuple | PatKind::Construct | PatKind::Variant | PatKind::Array | PatKind::Or => 1,
+            PatKind::Any
+            | PatKind::Var
+            | PatKind::Alias
+            | PatKind::Constant
+            | PatKind::Interval => return (0, 0, 1),
+            PatKind::Tuple
+            | PatKind::Construct
+            | PatKind::Variant
+            | PatKind::Array
+            | PatKind::Or => 1,
             PatKind::Record => 2,
             PatKind::Dict => 3,
         };
@@ -242,9 +271,15 @@ fn compare_bigints(left: &str, right: &str) -> Ordering {
 /// `const_compare` (317) of two floats. OCaml stops at a literal like `0b1.5`,
 /// which `float_of_string` does not read; here it is its own value, as in
 /// `types::parmatch::const_compare`. O(characters) for such a one, else O(1).
-fn compare_floats(host: &impl Host, left: (Option<f64>, u32), right: (Option<f64>, u32)) -> Ordering {
+fn compare_floats(
+    host: &impl Host,
+    left: (Option<f64>, u32),
+    right: (Option<f64>, u32),
+) -> Ordering {
     match (left.0, right.0) {
-        (Some(left), Some(right)) => left.partial_cmp(&right).expect("a float literal is not nan"),
+        (Some(left), Some(right)) => left
+            .partial_cmp(&right)
+            .expect("a float literal is not nan"),
         (None, None) => host.text(left.1).cmp(host.text(right.1)),
         (left, right) => left.is_some().cmp(&right.is_some()),
     }
@@ -294,7 +329,11 @@ impl Exhaust {
         self.cases.clear();
         self.m.lists.resize(cases.len(), ANY);
         for (slot, case) in cases.iter().enumerate() {
-            self.todo.push(Todo { pat: case.pat, slot: slot as u32, variables: NONE });
+            self.todo.push(Todo {
+                pat: case.pat,
+                slot: slot as u32,
+                variables: NONE,
+            });
             let how = match how {
                 How::OverlapsAndValue if slot + 1 == cases.len() => How::Plain,
                 How::OverlapsAndValue => How::Overlaps,
@@ -316,7 +355,16 @@ impl Exhaust {
     }
 
     /// A pattern without its parts, which are left to do.
-    fn import_one(&mut self, host: &impl Host, Todo { pat, slot, mut variables }: Todo, how: How) {
+    fn import_one(
+        &mut self,
+        host: &impl Host,
+        Todo {
+            pat,
+            slot,
+            mut variables,
+        }: Todo,
+        how: How,
+    ) {
         let pats = host.pats();
         let row = pats.rows[pat as usize];
         let count = pats.count(row);
@@ -325,12 +373,24 @@ impl Exhaust {
             self.m.bound.push((row.a, variables));
             variables = self.m.bound.len() as u32 - 1;
         }
-        let mut node = Node { kind: Kind::Any, flags: 0, len: 0, place: 0, owner: NONE, first: 0, source: pat };
+        let mut node = Node {
+            kind: Kind::Any,
+            flags: 0,
+            len: 0,
+            place: 0,
+            owner: NONE,
+            first: 0,
+            source: pat,
+        };
         // Two words a field; one a part of any other.
         let mut words = 1;
         match row.kind {
             PatKind::Alias => {
-                self.todo.push(Todo { pat: row.first, slot, variables });
+                self.todo.push(Todo {
+                    pat: row.first,
+                    slot,
+                    variables,
+                });
                 return;
             }
             // The wildcard of a counterexample for an unknown constructor.
@@ -347,7 +407,11 @@ impl Exhaust {
                 }
                 PatConstant::Float(text) => {
                     node.kind = Kind::Float;
-                    self.floats.push((float_of_string(host.text(text)), text, self.m.nodes.len() as u32));
+                    self.floats.push((
+                        float_of_string(host.text(text)),
+                        text,
+                        self.m.nodes.len() as u32,
+                    ));
                 }
                 PatConstant::Bigint(text) => {
                     node.kind = Kind::BigInt;
@@ -358,7 +422,11 @@ impl Exhaust {
             PatKind::Tuple => (node.kind, node.place, node.len) = (Kind::Tuple, count, count),
             PatKind::Array => (node.kind, node.place, node.len) = (Kind::Array, count, count),
             PatKind::Construct => {
-                node.kind = if row.flags & EXTENSION == 0 { Kind::Construct } else { Kind::Extension };
+                node.kind = if row.flags & EXTENSION == 0 {
+                    Kind::Construct
+                } else {
+                    Kind::Extension
+                };
                 (node.owner, node.place) = host.constructor(row.a);
                 node.len = count;
                 if node.kind == Kind::Construct && host.is_untagged(node.owner) {
@@ -377,7 +445,9 @@ impl Exhaust {
             PatKind::Record => {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 if count > 0 {
-                    node.place = host.label(pats.lists[row.first as usize] & !FIELD_OPTIONAL).1;
+                    node.place = host
+                        .label(pats.lists[row.first as usize] & !FIELD_OPTIONAL)
+                        .1;
                 }
             }
             PatKind::Dict => {
@@ -395,7 +465,9 @@ impl Exhaust {
             }
         }
         node.first = self.m.lists.len() as u32;
-        self.m.lists.resize((node.first + words * node.len) as usize, ANY);
+        self.m
+            .lists
+            .resize((node.first + words * node.len) as usize, ANY);
         for field in 0..if words == 2 { count } else { 0 } {
             #[cfg(test)]
             steps::tick();
@@ -403,11 +475,20 @@ impl Exhaust {
             if row.kind == PatKind::Dict {
                 let entry = (row.first + 3 * field) as usize;
                 self.keys.push((pats.lists[entry], at));
-                self.m.lists[at as usize] = if pats.lists[entry + 1] == 0 { 0 } else { OPTIONAL };
+                self.m.lists[at as usize] = if pats.lists[entry + 1] == 0 {
+                    0
+                } else {
+                    OPTIONAL
+                };
             } else {
                 let member = pats.lists[(row.first + 2 * field) as usize];
                 let position = host.label(member & !FIELD_OPTIONAL).0;
-                self.m.lists[at as usize] = position | if member & FIELD_OPTIONAL == 0 { 0 } else { OPTIONAL };
+                self.m.lists[at as usize] = position
+                    | if member & FIELD_OPTIONAL == 0 {
+                        0
+                    } else {
+                        OPTIONAL
+                    };
             }
         }
         // The first part is done first.
@@ -452,19 +533,41 @@ impl Exhaust {
         let payload = (0..host.constructors(node.owner)).find(|&position| {
             #[cfg(test)]
             steps::tick();
-            matches!(host.runtime(node.owner, position), Runtime::Untagged { bool: true })
+            matches!(
+                host.runtime(node.owner, position),
+                Runtime::Untagged { bool: true }
+            )
         });
         let Some(payload) = payload else { return false };
         let first = self.m.lists.len() as u32;
         let at = self.m.nodes.len() as u32;
         self.m.lists.extend([at + 1, at + 2, at + 3]);
         self.m.lists[slot as usize] = at;
-        self.m.node(Node { kind: Kind::Or, len: 2, place: 0, owner: NONE, first, ..node });
+        self.m.node(Node {
+            kind: Kind::Or,
+            len: 2,
+            place: 0,
+            owner: NONE,
+            first,
+            ..node
+        });
         self.m.node(node);
         // The row is that of `node`, so a counterexample has these two made.
-        let node = Node { flags: node.flags | CHANGED, ..node };
-        self.m.node(Node { len: 1, place: payload, first: first + 2, ..node });
-        self.m.node(Node { place: u32::from(value), owner: host.bool_owner(), ..node });
+        let node = Node {
+            flags: node.flags | CHANGED,
+            ..node
+        };
+        self.m.node(Node {
+            len: 1,
+            place: payload,
+            first: first + 2,
+            ..node
+        });
+        self.m.node(Node {
+            place: u32::from(value),
+            owner: host.bool_owner(),
+            ..node
+        });
         true
     }
 
@@ -485,7 +588,8 @@ impl Exhaust {
             m.nodes[node as usize].place = m.ranges.len() as u32 - 1;
         }
         self.ints.clear();
-        self.strings.sort_by(|left, right| host.text(left.0).cmp(host.text(right.0)));
+        self.strings
+            .sort_by(|left, right| host.text(left.0).cmp(host.text(right.0)));
         for at in 0..self.strings.len() {
             tick();
             let (text, node) = self.strings[at];
@@ -493,25 +597,33 @@ impl Exhaust {
             if at == 0 || host.text(self.strings[at - 1].0) != text {
                 // The text holds a character a byte, and the parser has refused
                 // what is not UTF-8.
-                let length = crate::string_literal::utf16_length(text).expect("valid string literal");
+                let length =
+                    crate::string_literal::utf16_length(text).expect("valid string literal");
                 m.measures.push(length as u32);
             }
             m.nodes[node as usize].place = m.measures.len() as u32 - 1;
         }
         self.strings.clear();
-        self.floats.sort_by(|left, right| compare_floats(host, (left.0, left.1), (right.0, right.1)));
+        self.floats
+            .sort_by(|left, right| compare_floats(host, (left.0, left.1), (right.0, right.1)));
         let mut before = None;
         for &(value, text, node) in &self.floats {
             tick();
-            if before.is_none_or(|before| compare_floats(host, before, (value, text)) != Ordering::Equal) {
-                let whole = |value: &f64| *value >= 0.0 && *value < f64::from(u32::MAX) && value.fract() == 0.0;
-                m.measures.push(value.filter(whole).map_or(NONE, |value| value as u32));
+            if before
+                .is_none_or(|before| compare_floats(host, before, (value, text)) != Ordering::Equal)
+            {
+                let whole = |value: &f64| {
+                    *value >= 0.0 && *value < f64::from(u32::MAX) && value.fract() == 0.0
+                };
+                m.measures
+                    .push(value.filter(whole).map_or(NONE, |value| value as u32));
                 before = Some((value, text));
             }
             m.nodes[node as usize].place = m.measures.len() as u32 - 1;
         }
         self.floats.clear();
-        self.bigints.sort_by(|left, right| compare_bigints(host.text(left.0), host.text(right.0)));
+        self.bigints
+            .sort_by(|left, right| compare_bigints(host.text(left.0), host.text(right.0)));
         for at in 0..self.bigints.len() {
             tick();
             let (text, node) = self.bigints[at];
@@ -536,7 +648,8 @@ impl Exhaust {
         self.order.clear();
         self.order.extend(0..keys.len() as u32);
         let text = |entry: u32| host.text(keys[entry as usize].0);
-        self.order.sort_unstable_by(|&left, &right| text(left).cmp(text(right)).then(left.cmp(&right)));
+        self.order
+            .sort_unstable_by(|&left, &right| text(left).cmp(text(right)).then(left.cmp(&right)));
         // By entry: the first one with its key.
         let mut firsts = vec![0; keys.len()];
         let mut first = self.order[0];
@@ -566,7 +679,11 @@ impl Exhaust {
             }
             let range = node.first as usize..(node.first + 2 * node.len) as usize;
             fields.clear();
-            fields.extend(self.m.lists[range.clone()].chunks_exact(2).map(|field| (field[0], field[1])));
+            fields.extend(
+                self.m.lists[range.clone()]
+                    .chunks_exact(2)
+                    .map(|field| (field[0], field[1])),
+            );
             fields.sort_unstable_by_key(|field| field.0 & !OPTIONAL);
             for (to, field) in self.m.lists[range].chunks_exact_mut(2).zip(&fields) {
                 #[cfg(test)]
@@ -587,10 +704,17 @@ impl Exhaust {
             steps::tick();
             let (Export::Visit(at) | Export::Leave(at)) = export;
             let node = self.m.nodes[at as usize];
-            let parts = if node.flags & MADE != 0 { &self.m.made } else { &self.m.lists };
+            let parts = if node.flags & MADE != 0 {
+                &self.m.made
+            } else {
+                &self.m.lists
+            };
             let words = if node.kind == Kind::Record { 2 } else { 1 };
             if let Export::Visit(_) = export {
-                if node.flags & (MADE | CHANGED | OTHER_EXTENSION) == 0 && at != ANY && node.source != NONE {
+                if node.flags & (MADE | CHANGED | OTHER_EXTENSION) == 0
+                    && at != ANY
+                    && node.source != NONE
+                {
                     self.made.push(node.source);
                     continue;
                 }
@@ -598,21 +722,40 @@ impl Exhaust {
                 for part in (0..node.len).rev() {
                     #[cfg(test)]
                     steps::tick();
-                    self.export.push(Export::Visit(parts[(node.first + words * part + words - 1) as usize]));
+                    self.export.push(Export::Visit(
+                        parts[(node.first + words * part + words - 1) as usize],
+                    ));
                 }
                 continue;
             }
             let from = self.made.len() - node.len as usize;
             let source = host.pats().rows.get(node.source as usize).copied();
             let ty = source.map_or(crate::tc::graph::Ty(NONE), |source| source.ty);
-            let mut pat = Pat { kind: PatKind::Any, flags: 0, len: node.len.min(u32::from(LONG)) as u16, a: NONE, first: NONE, ty };
+            let mut pat = Pat {
+                kind: PatKind::Any,
+                flags: 0,
+                len: node.len.min(u32::from(LONG)) as u16,
+                a: NONE,
+                first: NONE,
+                ty,
+            };
             match node.kind {
-                Kind::Any => pat.flags = if node.flags & OTHER_EXTENSION != 0 { EXTENSION } else { 0 },
+                Kind::Any => {
+                    pat.flags = if node.flags & OTHER_EXTENSION != 0 {
+                        EXTENSION
+                    } else {
+                        0
+                    }
+                }
                 Kind::Int => {
                     let (lo, hi) = self.m.ranges[node.place as usize];
                     let constant = |value: i64| {
                         let value = value as i32;
-                        if node.flags & CHAR != 0 { PatConstant::Char(value) } else { PatConstant::Int(value) }
+                        if node.flags & CHAR != 0 {
+                            PatConstant::Char(value)
+                        } else {
+                            PatConstant::Int(value)
+                        }
                     };
                     let constants = &mut host.pats_mut().constants;
                     pat.kind = PatKind::Constant;
@@ -644,13 +787,20 @@ impl Exhaust {
                 Kind::Array => pat.kind = PatKind::Array,
                 Kind::Or => pat.kind = PatKind::Or,
                 Kind::Variant => (pat.kind, pat.a) = (PatKind::Variant, node.place),
-                Kind::Construct => (pat.kind, pat.a) = (PatKind::Construct, host.member(node.owner, node.place)),
+                Kind::Construct => {
+                    (pat.kind, pat.a) = (PatKind::Construct, host.member(node.owner, node.place))
+                }
                 Kind::Extension => {
                     let member = source.expect("a constructor of the match").a;
                     (pat.kind, pat.flags, pat.a) = (PatKind::Construct, EXTENSION, member);
                 }
                 Kind::Record if node.flags & DICT != 0 => pat.kind = PatKind::Dict,
-                Kind::Record => (pat.kind, pat.flags) = (PatKind::Record, source.expect("a record of the match").flags & REST),
+                Kind::Record => {
+                    (pat.kind, pat.flags) = (
+                        PatKind::Record,
+                        source.expect("a record of the match").flags & REST,
+                    )
+                }
             }
             if node.len > 0 {
                 if pat.len == LONG {
@@ -662,7 +812,11 @@ impl Exhaust {
                     steps::tick();
                     let child = self.made[from + part as usize];
                     if node.kind == Kind::Record {
-                        let label = if node.flags & MADE != 0 { &self.m.made } else { &self.m.lists }[(node.first + 2 * part) as usize];
+                        let label = if node.flags & MADE != 0 {
+                            &self.m.made
+                        } else {
+                            &self.m.lists
+                        }[(node.first + 2 * part) as usize];
                         let position = label & !OPTIONAL;
                         let optional = label & OPTIONAL != 0;
                         if node.flags & DICT != 0 {
@@ -672,7 +826,9 @@ impl Exhaust {
                             let source = source.expect("a record of the match");
                             let like = host.pats().lists[source.first as usize] & !FIELD_OPTIONAL;
                             let member = host.label_like(like, position);
-                            host.pats_mut().lists.push(member | if optional { FIELD_OPTIONAL } else { 0 });
+                            host.pats_mut()
+                                .lists
+                                .push(member | if optional { FIELD_OPTIONAL } else { 0 });
                         }
                     }
                     host.pats_mut().lists.push(child);
@@ -680,7 +836,8 @@ impl Exhaust {
                 if let Some(source) = source
                     && pat.flags & REST != 0
                 {
-                    let rest = host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
+                    let rest =
+                        host.pats().lists[(source.first + 2 * host.pats().count(source)) as usize];
                     host.pats_mut().lists.push(rest);
                 }
             }
@@ -702,11 +859,22 @@ impl Exhaust {
     ///
     /// The steps of the matrices; `Host::possible` once, when no case matches
     /// some value.
-    pub fn partial(&mut self, host: &mut impl Host, loc: u32, cases: &[Case], hint: Option<&str>) -> Result<Partial, Stop> {
+    pub fn partial(
+        &mut self,
+        host: &mut impl Host,
+        loc: u32,
+        cases: &[Case],
+        hint: Option<&str>,
+    ) -> Result<Partial, Stop> {
         self.import(host, cases, How::Overlaps);
         self.m.classify(&self.cases);
         self.rows.clear();
-        self.m.minimal(host, &self.cases, |case| cases[case].guard == NONE, &mut self.rows);
+        self.m.minimal(
+            host,
+            &self.cases,
+            |case| cases[case].guard == NONE,
+            &mut self.rows,
+        );
         if self.rows.is_empty() {
             if !cases.is_empty() && host.is_on(On::AllGuarded) {
                 host.warn(loc, Found::AllGuarded);
@@ -743,12 +911,22 @@ impl Exhaust {
 
     /// The message of warning 8 (2100-2130) with `value`, a counterexample as
     /// typed again.
-    fn partial_text(&mut self, host: &mut impl Host, value: u32, cases: &[Case], hint: Option<&str>) -> String {
+    fn partial_text(
+        &mut self,
+        host: &mut impl Host,
+        value: u32,
+        cases: &[Case],
+        hint: Option<&str>,
+    ) -> String {
         let mut text = format!("| {}", host.print(value));
         // `check_partial_all` (1957).
         if cases.iter().any(|case| case.guard != NONE) {
             let mut all = cases.to_vec();
-            all.push(Case { pat: value, guard: NONE, loc: NONE });
+            all.push(Case {
+                pat: value,
+                guard: NONE,
+                loc: NONE,
+            });
             self.import(host, &all, How::OverlapsAndValue);
             let value = self.cases.pop().expect("the value");
             match self.m.matches_value(&self.cases, value) {
@@ -758,7 +936,9 @@ impl Exhaust {
                 // there can stop: an or-pattern is split before (1932), and a
                 // record only meets a record (589).
                 None => return String::new(),
-                Some(true) => text.push_str("\n(However, some guarded clause may match this value.)"),
+                Some(true) => {
+                    text.push_str("\n(However, some guarded clause may match this value.)")
+                }
                 Some(false) => {}
             }
         }
@@ -793,7 +973,11 @@ impl Exhaust {
                 self.order.push(row.first);
             }
             let (from, to, step) = pats.parts(row);
-            self.order.extend((from..to).step_by(step as usize).map(|at| pats.lists[at as usize]));
+            self.order.extend(
+                (from..to)
+                    .step_by(step as usize)
+                    .map(|at| pats.lists[at as usize]),
+            );
         }
         false
     }
@@ -809,13 +993,23 @@ impl Exhaust {
             while let Some(node) = self.order.pop() {
                 #[cfg(test)]
                 steps::tick();
-                let Node { kind, len, first, owner, .. } = self.m.nodes[node as usize];
-                if kind == Kind::Construct && host.is_extendable(owner) && !self.owners.contains(&owner) {
+                let Node {
+                    kind,
+                    len,
+                    first,
+                    owner,
+                    ..
+                } = self.m.nodes[node as usize];
+                if kind == Kind::Construct
+                    && host.is_extendable(owner)
+                    && !self.owners.contains(&owner)
+                {
                     self.owners.push(owner);
                 }
                 let words = if kind == Kind::Record { 2 } else { 1 };
                 for part in (0..len).rev() {
-                    self.order.push(self.m.lists[(first + words * part + words - 1) as usize]);
+                    self.order
+                        .push(self.m.lists[(first + words * part + words - 1) as usize]);
                 }
             }
         }
@@ -864,16 +1058,24 @@ impl Exhaust {
     }
 
     /// One case of [`Exhaust::unused`]; `others`: a case before it counts.
-    fn unused_case(&mut self, host: &mut impl Host, cases: &[Case], case: usize, others: bool) -> Result<(), Stop> {
+    fn unused_case(
+        &mut self,
+        host: &mut impl Host,
+        cases: &[Case],
+        case: usize,
+        others: bool,
+    ) -> Result<(), Stop> {
         let node = self.cases[case];
         let loc = cases[case].loc;
         let dead = &self.dead;
         self.rows.clear();
         let counts = |case: usize| cases[case].guard == NONE && !dead[case];
-        self.m.minimal_before(host, &self.cases, case, counts, &mut self.rows);
+        self.m
+            .minimal_before(host, &self.cases, case, counts, &mut self.rows);
         self.verdicts.clear();
         self.m.unused(host, &self.rows, node, &mut self.verdicts);
-        if others && self.verdicts.first() != Some(&Verdict::Unused) && host.is_on(On::Unreachable) {
+        if others && self.verdicts.first() != Some(&Verdict::Unused) && host.is_on(On::Unreachable)
+        {
             // A dict pattern is no pattern `possible` types: such a case does
             // not count, and in this one it is `_` (2466-2480).
             let rows = self.rows.len();
@@ -917,7 +1119,9 @@ impl Exhaust {
                     let or = host.pats().rows[self.m.nodes[node as usize].source as usize];
                     let part = host.pats().lists[(or.first + side) as usize] as usize;
                     let loc = host.pats().locs[part];
-                    if host.pats().rows[part].flags & FROM_SPREAD == 0 && !self.reported.contains(&loc) {
+                    if host.pats().rows[part].flags & FROM_SPREAD == 0
+                        && !self.reported.contains(&loc)
+                    {
                         host.warn(loc, Found::UnusedPattern(String::new()));
                     }
                 }
@@ -933,12 +1137,20 @@ impl Exhaust {
         while let Some(node) = self.order.pop() {
             #[cfg(test)]
             steps::tick();
-            let Node { kind, flags, len, first, .. } = self.m.nodes[node as usize];
+            let Node {
+                kind,
+                flags,
+                len,
+                first,
+                ..
+            } = self.m.nodes[node as usize];
             if flags & DICT != 0 {
                 return true;
             }
             let words = if kind == Kind::Record { 2 } else { 1 };
-            self.order.extend((0..len).map(|part| self.m.lists[(first + words * part + words - 1) as usize]));
+            self.order.extend(
+                (0..len).map(|part| self.m.lists[(first + words * part + words - 1) as usize]),
+            );
         }
         false
     }
@@ -948,8 +1160,15 @@ impl Exhaust {
     fn opaque(&mut self, node: u32) -> u32 {
         let slot = self.m.lists.len() as u32;
         self.m.lists.push(ANY);
-        self.todo.push(Todo { pat: node, slot, variables: NONE });
-        while let Some(Todo { pat: node, slot, .. }) = self.todo.pop() {
+        self.todo.push(Todo {
+            pat: node,
+            slot,
+            variables: NONE,
+        });
+        while let Some(Todo {
+            pat: node, slot, ..
+        }) = self.todo.pop()
+        {
             #[cfg(test)]
             steps::tick();
             let mut copy = self.m.nodes[node as usize];
@@ -962,10 +1181,16 @@ impl Exhaust {
             }
             let words = if copy.kind == Kind::Record { 2 } else { 1 };
             let first = self.m.lists.len() as u32;
-            self.m.lists.extend_from_within(copy.first as usize..(copy.first + words * copy.len) as usize);
+            self.m
+                .lists
+                .extend_from_within(copy.first as usize..(copy.first + words * copy.len) as usize);
             for part in 0..copy.len {
                 let slot = first + words * part + words - 1;
-                self.todo.push(Todo { pat: self.m.lists[slot as usize], slot, variables: NONE });
+                self.todo.push(Todo {
+                    pat: self.m.lists[slot as usize],
+                    slot,
+                    variables: NONE,
+                });
                 self.m.lists[slot as usize] = ANY;
             }
             (copy.first, copy.flags) = (first, copy.flags | CHANGED);
@@ -982,7 +1207,7 @@ impl Exhaust {
     fn shadowed_payloads(&mut self, host: &mut impl Host, cases: &[Case]) {
         self.shadowed.clear();
         for (at, case) in cases.iter().enumerate() {
-            match self.liveness(host, case.pat) {
+            match self.liveness(host, self.cases[at]) {
                 Live::Never(list) => {
                     self.dead[at] = true;
                     let reason = self.shadowed_reason(host, list);
@@ -1006,7 +1231,8 @@ impl Exhaust {
     /// `payload_liveness` (2309) and `shadowed_argument_liveness` (2337), the
     /// constructors around the pattern being those of `around`. One step a
     /// pattern, and for a literal in an untagged constructor one a constructor
-    /// of the types around it.
+    /// of the types around it. Over the nodes: the entries of a dict are looked
+    /// at in the order of its keys in the match (`lower_cases`, 2374).
     fn liveness(&mut self, host: &impl Host, root: u32) -> Live {
         let pats = host.pats();
         let mut asked = Some((root, NONE));
@@ -1014,34 +1240,48 @@ impl Exhaust {
         loop {
             #[cfg(test)]
             steps::tick();
-            if let Some((pat, around)) = asked.take() {
-                let row = pats.rows[pat as usize];
-                if row.kind == PatKind::Or {
-                    self.live.push(LiveFrame::First { sides: row.first, around });
-                    asked = Some((pats.lists[row.first as usize], around));
+            if let Some((node, around)) = asked.take() {
+                let Node {
+                    kind,
+                    flags: _,
+                    len,
+                    place,
+                    owner,
+                    first,
+                    source,
+                } = self.m.nodes[node as usize];
+                if kind == Kind::Or {
+                    self.live.push(LiveFrame::First { or: node, around });
+                    asked = Some((self.m.lists[first as usize], around));
                     continue;
                 }
-                if row.kind == PatKind::Alias {
-                    asked = Some((row.first, around));
+                if kind == Kind::Construct
+                    && len == 1
+                    && let Runtime::Untagged { .. } = host.runtime(owner, place)
+                {
+                    self.around.push((owner, place, around));
+                    asked = Some((self.m.lists[first as usize], self.around.len() as u32 - 1));
                     continue;
-                }
-                if row.kind == PatKind::Construct && row.flags & EXTENSION == 0 && pats.count(row) == 1 {
-                    let (owner, position) = host.constructor(row.a);
-                    if let Runtime::Untagged { .. } = host.runtime(owner, position) {
-                        self.around.push((owner, position, around));
-                        asked = Some((pats.lists[row.first as usize], self.around.len() as u32 - 1));
-                        continue;
-                    }
                 }
                 if around != NONE
-                    && let Some(shadowed) = self.shadowing(host, row, around)
+                    && node != ANY
+                    && let Some(shadowed) = self.shadowing(host, pats.rows[source as usize], around)
                 {
                     self.shadowed.push(shadowed);
                     let at = self.shadowed.len() as u32 - 1;
-                    answer = Live::Never(List { first: at, last: at });
+                    answer = Live::Never(List {
+                        first: at,
+                        last: at,
+                    });
                 } else {
-                    let (at, end, step) = pats.parts(row);
-                    self.live.push(LiveFrame::Parts { at, end, step, sofar: EMPTY_LIST });
+                    let step = if kind == Kind::Record { 2 } else { 1 };
+                    let at = first + step - 1;
+                    self.live.push(LiveFrame::Parts {
+                        at,
+                        end: at + step * len,
+                        step,
+                        sofar: EMPTY_LIST,
+                    });
                     answer = Live::Matches(EMPTY_LIST);
                 }
             }
@@ -1050,29 +1290,52 @@ impl Exhaust {
                 return answer;
             };
             match frame {
-                LiveFrame::First { sides, around } => {
-                    self.live.push(LiveFrame::Second { sides, first: answer });
-                    asked = Some((pats.lists[sides as usize + 1], around));
+                LiveFrame::First { or, around } => {
+                    self.live.push(LiveFrame::Second { or, first: answer });
+                    let second = self.m.nodes[or as usize].first + 1;
+                    asked = Some((self.m.lists[second as usize], around));
                 }
-                LiveFrame::Second { sides, first } => {
+                LiveFrame::Second { or, first } => {
+                    // The sides as the source has them, with their aliases.
+                    let sides = pats.rows[self.m.nodes[or as usize].source as usize].first;
                     let side = |at: u32| pats.lists[(sides + at) as usize];
                     answer = match (first, answer) {
                         (Live::Never(left), Live::Never(right)) => {
                             let shadowed = &mut self.shadowed;
-                            Live::Never(join(left, right, |last, next| shadowed[last as usize].next = next))
+                            Live::Never(join(left, right, |last, next| {
+                                shadowed[last as usize].next = next
+                            }))
                         }
-                        (Live::Matches(left), Live::Never(why)) => Live::Matches(self.add_side(left, side(1), why, false)),
-                        (Live::Never(why), Live::Matches(right)) => Live::Matches(self.add_side(right, side(0), why, true)),
-                        (Live::Matches(left), Live::Matches(right)) => Live::Matches(self.join_sides(left, right)),
+                        (Live::Matches(left), Live::Never(why)) => {
+                            Live::Matches(self.add_side(left, side(1), why, false))
+                        }
+                        (Live::Never(why), Live::Matches(right)) => {
+                            Live::Matches(self.add_side(right, side(0), why, true))
+                        }
+                        (Live::Matches(left), Live::Matches(right)) => {
+                            Live::Matches(self.join_sides(left, right))
+                        }
                     };
                 }
-                LiveFrame::Parts { at, end, step, sofar } => {
-                    let Live::Matches(more) = answer else { continue };
+                LiveFrame::Parts {
+                    at,
+                    end,
+                    step,
+                    sofar,
+                } => {
+                    let Live::Matches(more) = answer else {
+                        continue;
+                    };
                     let sofar = self.join_sides(sofar, more);
                     answer = Live::Matches(sofar);
                     if at < end {
-                        self.live.push(LiveFrame::Parts { at: at + step, end, step, sofar });
-                        asked = Some((pats.lists[at as usize], NONE));
+                        self.live.push(LiveFrame::Parts {
+                            at: at + step,
+                            end,
+                            step,
+                            sofar,
+                        });
+                        asked = Some((self.m.lists[at as usize], NONE));
                     }
                 }
             }
@@ -1087,8 +1350,15 @@ impl Exhaust {
     fn add_side(&mut self, list: List, side: u32, why: List, front: bool) -> List {
         self.sides.push((side, why, NONE));
         let at = self.sides.len() as u32 - 1;
-        let one = List { first: at, last: at };
-        if front { self.join_sides(one, list) } else { self.join_sides(list, one) }
+        let one = List {
+            first: at,
+            last: at,
+        };
+        if front {
+            self.join_sides(one, list)
+        } else {
+            self.join_sides(list, one)
+        }
     }
 
     /// The literal case that has the value of `row`, of the outermost type
@@ -1104,7 +1374,12 @@ impl Exhaust {
                 matches!(host.runtime(owner, position), Runtime::Constant(literal) if same_value(value, literal))
             });
             if let Some(literal) = literal {
-                found = Some(Shadowed { payload, owner, literal, next: NONE });
+                found = Some(Shadowed {
+                    payload,
+                    owner,
+                    literal,
+                    next: NONE,
+                });
             }
             around = next;
         }
@@ -1117,9 +1392,16 @@ impl Exhaust {
         let mut all = Vec::new();
         let mut at = list.first;
         while at != NONE {
-            let Shadowed { payload, owner, literal, next } = self.shadowed[at as usize];
+            let Shadowed {
+                payload,
+                owner,
+                literal,
+                next,
+            } = self.shadowed[at as usize];
             let name = |position| host.constructor_at(owner, position);
-            let Runtime::Constant(value) = host.runtime(owner, literal) else { unreachable!("a literal case") };
+            let Runtime::Constant(value) = host.runtime(owner, literal) else {
+                unreachable!("a literal case")
+            };
             all.push((name(payload), value, name(literal)));
             at = next;
         }
@@ -1151,13 +1433,17 @@ impl Exhaust {
                 continue;
             }
             self.owners.clear();
-            self.owners.extend_from_slice(&pats.lists[from..from + count]);
+            self.owners
+                .extend_from_slice(&pats.lists[from..from + count]);
             self.owners.sort_unstable();
             self.import(host, std::slice::from_ref(case), How::Variables);
             let mut names = Vec::new();
             for asked in self.owners.chunks(64) {
                 let stable = self.m.stable(self.cases[0], asked);
-                let unstable = asked.iter().enumerate().filter(|&(at, _)| stable & 1 << at == 0);
+                let unstable = asked
+                    .iter()
+                    .enumerate()
+                    .filter(|&(at, _)| stable & 1 << at == 0);
                 names.extend(unstable.map(|(_, &binder)| host.binder_name(binder).to_owned()));
             }
             if !names.is_empty() {
@@ -1184,7 +1470,10 @@ fn join(left: List, right: List, link: impl FnOnce(u32, u32)) -> List {
         return left;
     }
     link(left.last, right.first);
-    List { first: left.first, last: right.last }
+    List {
+        first: left.first,
+        last: right.last,
+    }
 }
 
 /// `pattern_literal` (2275). O(1): what an untagged constructor holds is asked
@@ -1200,7 +1489,9 @@ fn pattern_literal(host: &impl Host, row: Pat) -> Option<Literal<'_>> {
         PatKind::Variant if row.len == 0 => {
             let name = host.tag_name(row.a);
             // As `Lambda.const_polyvar` has it: the number a name spells.
-            let number = is_valid_hash_number(name).then(|| hash_number_as_i32(name)).flatten();
+            let number = is_valid_hash_number(name)
+                .then(|| hash_number_as_i32(name))
+                .flatten();
             Some(number.map_or(Literal::String(name), Literal::Int))
         }
         PatKind::Construct if row.flags & EXTENSION == 0 && row.len == 0 => {

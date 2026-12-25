@@ -5,13 +5,14 @@
 use super::check::Host;
 use crate::parse_arena::{LocIdx, Located, ParseArena, PatIdx, PatList};
 use crate::parser::ast::{
-    Attributes, ClosedFlag, DictPatternEntry, Pattern, PatternDesc, PatternRecordField, RecordPatRest,
+    Attributes, ClosedFlag, DictPatternEntry, Pattern, PatternDesc, PatternRecordField,
+    RecordPatRest,
 };
 use crate::tc::pattern::*;
 #[cfg(test)]
 use crate::tc::steps;
-use crate::types::typedtree::Constant;
 use crate::types::typecore::untype_constant;
+use crate::types::typedtree::Constant;
 
 /// `optional_field_state` (28).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,11 @@ fn state_of(host: &impl Host, mut pat: u32) -> Field {
             return Field::Normal;
         }
         if is_named(host, pat, "None") == Some(None) {
-            return if inside { Field::PresentNone } else { Field::Missing };
+            return if inside {
+                Field::PresentNone
+            } else {
+                Field::Missing
+            };
         }
         match is_named(host, pat, "Some") {
             Some(Some(argument)) => pat = argument,
@@ -96,7 +101,9 @@ fn parts_of(host: &impl Host, pat: u32, out: &mut Vec<u32>) {
                 match field_state(host, pats.lists[at], part) {
                     Field::Missing => {}
                     Field::Normal => out.push(part),
-                    Field::PresentNone => out.push(is_named(host, part, "Some").flatten().expect("an argument")),
+                    Field::PresentNone => {
+                        out.push(is_named(host, part, "Some").flatten().expect("an argument"))
+                    }
                 }
             }
         }
@@ -108,7 +115,11 @@ fn parts_of(host: &impl Host, pat: u32, out: &mut Vec<u32>) {
 }
 
 fn field_state(host: &impl Host, member: u32, part: u32) -> Field {
-    if host.is_optional(member & !FIELD_OPTIONAL) { state_of(host, part) } else { Field::Normal }
+    if host.is_optional(member & !FIELD_OPTIONAL) {
+        state_of(host, part)
+    } else {
+        Field::Normal
+    }
 }
 
 /// The value of a dict entry and whether it is written with `?` (119); `None`
@@ -152,7 +163,8 @@ pub fn print(host: &impl Host, arena: &ParseArena, pat: u32) -> String {
     }
     let state = crate::parser::printer::PrinterState::init();
     let mut comments = crate::parser::comment_table::CommentTable::new();
-    crate::parser::printer::print_pattern(&state, arena.get_pat(done[0]), &mut comments, arena).to_string(80)
+    crate::parser::printer::print_pattern(&state, arena.get_pat(done[0]), &mut comments, arena)
+        .to_string(80)
 }
 
 fn push(arena: &ParseArena, desc: PatternDesc) -> PatIdx {
@@ -187,22 +199,31 @@ fn untype(host: &impl Host, arena: &ParseArena, pat: u32, parts: &[PatIdx]) -> P
         PatKind::Any | PatKind::Var => PatternDesc::Ppat_any,
         PatKind::Alias => unreachable!("its pattern is printed"),
         PatKind::Constant => PatternDesc::Ppat_constant(constant(host, arena, row.a)),
-        PatKind::Interval => {
-            PatternDesc::Ppat_interval(Box::new((constant(host, arena, row.a), constant(host, arena, row.first))))
-        }
+        PatKind::Interval => PatternDesc::Ppat_interval(Box::new((
+            constant(host, arena, row.a),
+            constant(host, arena, row.first),
+        ))),
         PatKind::Tuple => PatternDesc::Ppat_tuple(arena.push_shared_pat_list(parts)),
         PatKind::Array => PatternDesc::Ppat_array(arena.push_shared_pat_list(parts)),
         PatKind::Construct => {
-            let name = Located::new(arena.push_typecheck_lident(host.constructor_name(row.a)), none);
+            let name = Located::new(
+                arena.push_typecheck_lident(host.constructor_name(row.a)),
+                none,
+            );
             PatternDesc::Ppat_construct(name, arena.shared_pat_ctor_args(parts, none))
         }
         PatKind::Variant => {
             let name = host.tag_name(row.a).to_owned();
-            PatternDesc::Ppat_variant(Box::new((name.into(), arena.shared_pat_ctor_args(parts, none))))
+            PatternDesc::Ppat_variant(Box::new((
+                name.into(),
+                arena.shared_pat_ctor_args(parts, none),
+            )))
         }
         PatKind::Or => {
             let (&first, others) = parts.split_first().expect("two sides");
-            return others.iter().fold(first, |left, &right| push(arena, PatternDesc::Ppat_or(left, right)));
+            return others.iter().fold(first, |left, &right| {
+                push(arena, PatternDesc::Ppat_or(left, right))
+            });
         }
         PatKind::Record => {
             let mut parts = parts.iter().copied();
@@ -220,12 +241,18 @@ fn untype(host: &impl Host, arena: &ParseArena, pat: u32, parts: &[PatIdx]) -> P
                 }
                 let pat = if state == Field::Missing {
                     let name = Located::new(arena.push_typecheck_lident("None"), none);
-                    push(arena, PatternDesc::Ppat_construct(name, Located::new(PatList::EMPTY, none)))
+                    push(
+                        arena,
+                        PatternDesc::Ppat_construct(name, Located::new(PatList::EMPTY, none)),
+                    )
                 } else {
                     parts.next().expect("a part")
                 };
                 fields.push(PatternRecordField {
-                    lid: Located::new(arena.push_typecheck_lident(host.label_name(member & !FIELD_OPTIONAL)), none),
+                    lid: Located::new(
+                        arena.push_typecheck_lident(host.label_name(member & !FIELD_OPTIONAL)),
+                        none,
+                    ),
                     pat,
                     opt: state == Field::Missing || member & FIELD_OPTIONAL != 0,
                 });
@@ -234,11 +261,18 @@ fn untype(host: &impl Host, arena: &ParseArena, pat: u32, parts: &[PatIdx]) -> P
                 let binder = pats.lists[(row.first + 2 * count) as usize];
                 RecordPatRest {
                     rest_loc: none,
-                    rest_name: Located::new(arena.push_typecheck_string(host.binder_name(binder).to_owned()), none),
+                    rest_name: Located::new(
+                        arena.push_typecheck_string(host.binder_name(binder).to_owned()),
+                        none,
+                    ),
                     rest_type: None,
                 }
             });
-            PatternDesc::Ppat_record(Box::new((arena.push_shared_pat_field_list(&fields), closed, rest)))
+            PatternDesc::Ppat_record(Box::new((
+                arena.push_shared_pat_field_list(&fields),
+                closed,
+                rest,
+            )))
         }
         PatKind::Dict => {
             let mut parts = parts.iter().copied();
@@ -246,7 +280,9 @@ fn untype(host: &impl Host, arena: &ParseArena, pat: u32, parts: &[PatIdx]) -> P
             for at in (row.first..row.first + 3 * pats.count(row)).step_by(3) {
                 #[cfg(test)]
                 steps::tick();
-                let Some((_, optional)) = entry(host, pats.lists[at as usize + 2]) else { continue };
+                let Some((_, optional)) = entry(host, pats.lists[at as usize + 2]) else {
+                    continue;
+                };
                 let key = host.text(pats.lists[at as usize]).to_owned();
                 entries.push(DictPatternEntry {
                     pdp_key: Located::new(arena.push_typecheck_string(key), none),

@@ -74,7 +74,11 @@ fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
             ("D", vec![]),
             ("E{", vec![Bool, Int]),
         ],
-        "w" => vec![("P", vec![Named("v")]), ("Q", vec![]), ("R", vec![Named("w2")])],
+        "w" => vec![
+            ("P", vec![Named("v")]),
+            ("Q", vec![]),
+            ("R", vec![Named("w2")]),
+        ],
         "w2" => vec![("S", vec![]), ("T", vec![Named("w")])],
         "many" => vec![
             ("M0", vec![]),
@@ -85,10 +89,20 @@ fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
             ("M5", vec![]),
             ("M6", vec![Named("many")]),
         ],
-        "u" => vec![("Ua", vec![]), ("Uone", vec![]), ("Unull", vec![]), ("Us", vec![String]), ("Un", vec![Float])],
+        "u" => vec![
+            ("Ua", vec![]),
+            ("Uone", vec![]),
+            ("Unull", vec![]),
+            ("Us", vec![String]),
+            ("Un", vec![Float]),
+        ],
         "t" => vec![("Yes", vec![]), ("Ans", vec![Bool]), ("Text", vec![String])],
         "n" => vec![("Nb", vec![]), ("Nest", vec![Named("u")])],
-        "gi" => vec![("Gi", vec![Int]), ("Gt", vec![Named("gi"), Named("gb")]), ("Ga", vec![])],
+        "gi" => vec![
+            ("Gi", vec![Int]),
+            ("Gt", vec![Named("gi"), Named("gb")]),
+            ("Ga", vec![]),
+        ],
         "hi" => vec![("Hi", vec![Int])],
         "hb" => vec![("Hb", vec![Bool]), ("Hs", vec![String])],
         "gb" => vec![("Gb", vec![Bool]), ("Ga", vec![])],
@@ -121,9 +135,16 @@ impl Gen {
             2 => List(Box::new(self.ty(depth + 1))),
             3 => Array(Box::new(self.ty(depth + 1))),
             4 => Dict(Box::new(self.ty(depth + 1))),
-            5..=7 => Tuple((0..2 + self.random.below(2)).map(|_| self.ty(depth + 1)).collect()),
+            5..=7 => Tuple(
+                (0..2 + self.random.below(2))
+                    .map(|_| self.ty(depth + 1))
+                    .collect(),
+            ),
             8 if depth == 0 => OpenTags,
-            _ => Named(self.random.pick(&["v", "w", "many", "r", "num", "flag", "pair", "rv", "u", "t", "n", "e", "v", "gi", "gb", "hi", "hb"])),
+            _ => Named(self.random.pick(&[
+                "v", "w", "many", "r", "num", "flag", "pair", "rv", "u", "t", "n", "e", "v", "gi",
+                "gb", "hi", "hb",
+            ])),
         }
     }
 
@@ -133,7 +154,11 @@ impl Gen {
 
     /// A pattern of the type, that binds nothing but by an alias.
     fn pattern(&mut self, ty: &Type, depth: u32) -> String {
-        match if depth == 0 { 1 + self.random.below(20) } else { self.random.below(12) } {
+        match if depth == 0 {
+            1 + self.random.below(20)
+        } else {
+            self.random.below(12)
+        } {
             0 | 1 => return "_".to_string(),
             2 if depth < 5 => {
                 let bound = self.bound.len();
@@ -149,7 +174,11 @@ impl Gen {
                 self.names += 1;
                 let name = format!("x{}", self.names);
                 self.bound.push(name.clone());
-                return if inner == "_" { name } else { format!("({inner} as {name})") };
+                return if inner == "_" {
+                    name
+                } else {
+                    format!("({inner} as {name})")
+                };
             }
             _ => {}
         }
@@ -164,18 +193,70 @@ impl Gen {
             Type::Bool => self.random.pick(&["true", "false"]).to_string(),
             Type::Int => self
                 .random
-                .pick(&["0", "1", "2", "-1", "3", "1000", "1_000", "0x3e8", "0 .. 2", "1 .. 5", "-3 .. 1", "2147483647", "-2147483648"])
+                .pick(&[
+                    "0",
+                    "1",
+                    "2",
+                    "-1",
+                    "3",
+                    "1000",
+                    "1_000",
+                    "0x3e8",
+                    "0XF",
+                    "0o17",
+                    "0b1111",
+                    "0 .. 2",
+                    "1 .. 5",
+                    "-3 .. 1",
+                    "2147483647",
+                    "-2147483648",
+                ])
                 .to_string(),
-            Type::Char => self.random.pick(&["'a'", "'b'", "'\\x61'", "'a' .. 'c'", "'b' .. 'z'", "'\\x00'", "'\\u{61}'"]).to_string(),
+            Type::Char => self
+                .random
+                .pick(&[
+                    "'a'",
+                    "'b'",
+                    "'\\x61'",
+                    "'a' .. 'c'",
+                    "'b' .. 'z'",
+                    "'\\x00'",
+                    "'\\u{61}'",
+                    "'\\n'",
+                    "'\\x0A'",
+                ])
+                .to_string(),
             Type::String => self
                 .random
-                .pick(&[r#""""#, r#""a""#, r#""\x61""#, r#""\u0061""#, r#""\u{61}""#, r#""*""#, r#""b""#, "\"\u{1F600}\"", r#""\n""#, r#""\x0a""#, "\"\u{e9}\"", r#""\u00e9""#])
+                .pick(&[
+                    r#""""#,
+                    r#""a""#,
+                    r#""\x61""#,
+                    r#""\u0061""#,
+                    r#""\u{61}""#,
+                    r#""*""#,
+                    r#""b""#,
+                    "\"\u{1F600}\"",
+                    r#""\n""#,
+                    r#""\x0a""#,
+                    "\"\u{e9}\"",
+                    r#""\u00e9""#,
+                    "`a`",
+                ])
                 .to_string(),
             Type::Float => self
                 .random
-                .pick(&["0.0", "-0.0", "1.0", "1.", "1e0", "1e400", "1e500", "2.5", "2.50", "1_0.5", "10.5", "3.0", "0x10.0"])
-                .replace("0x10.0", "16.0"),
-            Type::Bigint => self.random.pick(&["0n", "-0n", "1n", "-1n", "10n", "1_0n", "010n", "22n", "333n"]).to_string(),
+                .pick(&[
+                    "0.0", "-0.0", "1.0", "1.", "1e0", "1e400", "1e500", "2.5", "2.50", "1_0.5",
+                    "10.5", "3.0", "0x10.0", "16.", "0x1p3", "8.0",
+                ])
+                .to_string(),
+            Type::Bigint => self
+                .random
+                .pick(&[
+                    "0n", "-0n", "1n", "-1n", "10n", "1_0n", "010n", "22n", "333n",
+                ])
+                .to_string(),
             Type::Unit => "()".to_string(),
             Type::Option(ty) => match self.random.below(3) {
                 0 => "None".to_string(),
@@ -191,7 +272,10 @@ impl Gen {
             }
             Type::Array(ty) => {
                 let count = self.random.below(4);
-                format!("[{}]", self.list(&vec![(**ty).clone(); count], depth).join(", "))
+                format!(
+                    "[{}]",
+                    self.list(&vec![(**ty).clone(); count], depth).join(", ")
+                )
             }
             Type::Dict(ty) => {
                 let mut parts = Vec::new();
@@ -199,7 +283,9 @@ impl Gen {
                     match self.random.below(5) {
                         0 => parts.push(format!("\"{key}\": {}", self.pattern(ty, depth + 1))),
                         1 => parts.push(format!("\"{key}\": ?None")),
-                        2 => parts.push(format!("\"{key}\": ?Some({})", self.pattern(ty, depth + 1))),
+                        2 => {
+                            parts.push(format!("\"{key}\": ?Some({})", self.pattern(ty, depth + 1)))
+                        }
                         _ => {}
                     }
                 }
@@ -211,14 +297,19 @@ impl Gen {
             Type::Tuple(types) => format!("({})", self.list(types, depth).join(", ")),
             Type::Named("num") => self.pattern(&Type::Int, depth),
             Type::Named("flag") => self.pattern(&Type::Bool, depth),
-            Type::Named("pair") => self.pattern(&Type::Tuple(vec![Type::Bool, Type::Named("v")]), depth),
+            Type::Named("pair") => {
+                self.pattern(&Type::Tuple(vec![Type::Bool, Type::Named("v")]), depth)
+            }
             Type::Named("r") => {
                 let mut fields = Vec::new();
                 if self.random.below(2) == 0 {
                     fields.push(format!("a: {}", self.pattern(&Type::Bool, depth + 1)));
                 }
                 if self.random.below(2) == 0 {
-                    fields.push(format!("b: {}", self.pattern(&Type::Option(Box::new(Type::Int)), depth + 1)));
+                    fields.push(format!(
+                        "b: {}",
+                        self.pattern(&Type::Option(Box::new(Type::Int)), depth + 1)
+                    ));
                 }
                 match self.random.below(4) {
                     0 => fields.push(format!("c: {}", self.pattern(&Type::Named("v"), depth + 1))),
@@ -226,14 +317,21 @@ impl Gen {
                     _ => {}
                 }
                 match self.random.below(5) {
-                    0 => fields.push(format!("d: {}", self.pattern(&Type::Option(Box::new(Type::Bool)), depth + 1))),
+                    0 => fields.push(format!(
+                        "d: {}",
+                        self.pattern(&Type::Option(Box::new(Type::Bool)), depth + 1)
+                    )),
                     1 => fields.push("d: ?None".to_string()),
                     _ => {}
                 }
                 if self.random.below(3) == 0 {
                     fields.reverse();
                 }
-                if fields.is_empty() { "{a: _}".to_string() } else { format!("{{{}}}", fields.join(", ")) }
+                if fields.is_empty() {
+                    "{a: _}".to_string()
+                } else {
+                    format!("{{{}}}", fields.join(", "))
+                }
             }
             Type::Named(name) => {
                 let all = constructors(name);
@@ -267,7 +365,10 @@ impl Gen {
             Type::Array(ty) => format!("[_, {}]", self.binding(ty, name)?),
             Type::Dict(ty) => format!("dict{{\"k\": {}}}", self.binding(ty, name)?),
             Type::Named("num") => self.binding(&Type::Int, name)?,
-            Type::Named("r") => format!("{{b: {}}}", self.binding(&Type::Option(Box::new(Type::Int)), name)?),
+            Type::Named("r") => format!(
+                "{{b: {}}}",
+                self.binding(&Type::Option(Box::new(Type::Int)), name)?
+            ),
             Type::Named("v" | "rv") => match self.random.below(2) {
                 0 => format!("C({name}, {})", self.pattern(&Type::String, 5)),
                 _ => format!("E({{x: {}, y: {name}}})", self.head(&Type::Bool, 5)),
@@ -276,7 +377,9 @@ impl Gen {
             Type::Tuple(types) => {
                 let start = self.random.below(types.len());
                 let at = (start..types.len()).chain(0..start);
-                let (at, bound) = at.into_iter().find_map(|at| Some((at, self.binding(&types[at], name)?)))?;
+                let (at, bound) = at
+                    .into_iter()
+                    .find_map(|at| Some((at, self.binding(&types[at], name)?)))?;
                 let mut parts = self.list(types, 4);
                 parts[at] = bound;
                 format!("({})", parts.join(", "))
@@ -298,7 +401,10 @@ impl Gen {
             Type::List(ty) => format!("list<{}>", Self::text(ty)),
             Type::Array(ty) => format!("array<{}>", Self::text(ty)),
             Type::Dict(ty) => format!("dict<{}>", Self::text(ty)),
-            Type::Tuple(types) => format!("({})", types.iter().map(Self::text).collect::<Vec<_>>().join(", ")),
+            Type::Tuple(types) => format!(
+                "({})",
+                types.iter().map(Self::text).collect::<Vec<_>>().join(", ")
+            ),
             Type::Named(name) => name.to_string(),
             Type::Tags => "[#a | #b(int) | #c | #1 | #d(bool)]".to_string(),
             Type::OpenTags => "_".to_string(),
@@ -310,8 +416,12 @@ impl Gen {
         let count = 1 + self.random.below(7);
         let guarded = self.random.below(20) == 0;
         // A dict in the counterexample and a guard: warning 8 without a text.
-        let dict = matches!(&ty, Type::Dict(_)) || matches!(&ty, Type::Tuple(types) if matches!(types[0], Type::Dict(_)));
-        let mut out = format!("let f{at} = (value: {}) =>\n  switch value {{\n", Self::text(&ty));
+        let dict = matches!(&ty, Type::Dict(_))
+            || matches!(&ty, Type::Tuple(types) if matches!(types[0], Type::Dict(_)));
+        let mut out = format!(
+            "let f{at} = (value: {}) =>\n  switch value {{\n",
+            Self::text(&ty)
+        );
         for _ in 0..count {
             self.bound.clear();
             let ambiguous = (self.random.below(5) == 0).then(|| {
@@ -328,7 +438,13 @@ impl Gen {
                     (self.pattern(&ty, 0), false)
                 }
             };
-            let guard = match self.random.below(if guarded { 1 } else if variable || dict { 2 } else { 6 }) {
+            let guard = match self.random.below(if guarded {
+                1
+            } else if variable || dict {
+                2
+            } else {
+                6
+            }) {
                 0 if variable => " if z > 1".to_string(),
                 0 if !self.bound.is_empty() => format!(" if Obj.magic({})", self.bound[0]),
                 0 => " if g()".to_string(),
@@ -345,8 +461,16 @@ impl Gen {
 
 /// Unit `seed`: `count` matches, over types of its own or of [`TYPES`].
 pub(super) fn unit(seed: u64, count: usize) -> String {
-    let mut generator = Gen { random: Random::new(seed), names: 0, bound: Vec::new() };
-    let types = if seed % 2 == 0 { "open ExhaustTypes\n" } else { TYPES };
+    let mut generator = Gen {
+        random: Random::new(seed),
+        names: 0,
+        bound: Vec::new(),
+    };
+    let types = if seed % 2 == 0 {
+        "open ExhaustTypes\n"
+    } else {
+        TYPES
+    };
     let mut out = format!("{types}@val external g: unit => bool = \"g\"\n");
     for at in 0..count {
         out += &generator.switch(at);

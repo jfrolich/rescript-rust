@@ -1,24 +1,48 @@
 //! The matrices alone: against every value of small types, and their steps.
 
-use crate::tc::steps;
 use super::matrix::*;
+use crate::tc::steps;
 /// The types: 0 = bool-like {C0, C1}; 1 = {A, B(t0), C(t0,t0)}; 2 = tuple (t1,t0); 3 = int 0..=5 tested by value; 4 = record {t0,t1,t0}
 struct T;
 impl Types for T {
-    fn constructors(&self, o: u32) -> u32 { if o == 0 { 2 } else { 3 } }
-    fn arity(&self, o: u32, p: u32) -> u32 { if o == 0 { 0 } else { p } }
-    fn row(&mut self, _: Node, _: &mut Vec<Tag>) -> RowIs { unreachable!() }
+    fn constructors(&self, o: u32) -> u32 {
+        if o == 0 { 2 } else { 3 }
+    }
+    fn arity(&self, o: u32, p: u32) -> u32 {
+        if o == 0 { 0 } else { p }
+    }
+    fn row(&mut self, _: Node, _: &mut Vec<Tag>) -> RowIs {
+        unreachable!()
+    }
     fn close(&mut self, _: Node) {}
 }
 #[derive(Clone, Debug, PartialEq)]
-enum V { C(u32, Vec<V>), T(Vec<V>), I(i64) }
+enum V {
+    C(u32, Vec<V>),
+    T(Vec<V>),
+    I(i64),
+}
 fn values(t: u32) -> Vec<V> {
     fn prod(ts: &[u32]) -> Vec<Vec<V>> {
-        ts.iter().fold(vec![vec![]], |acc, &t| acc.iter().flat_map(|a| values(t).into_iter().map(move |v| { let mut a = a.clone(); a.push(v); a })).collect())
+        ts.iter().fold(vec![vec![]], |acc, &t| {
+            acc.iter()
+                .flat_map(|a| {
+                    values(t).into_iter().map(move |v| {
+                        let mut a = a.clone();
+                        a.push(v);
+                        a
+                    })
+                })
+                .collect()
+        })
     }
     match t {
         0 => vec![V::C(0, vec![]), V::C(1, vec![])],
-        1 => [vec![], vec![0], vec![0, 0]].iter().enumerate().flat_map(|(i, ts)| prod(ts).into_iter().map(move |a| V::C(i as u32, a))).collect(),
+        1 => [vec![], vec![0], vec![0, 0]]
+            .iter()
+            .enumerate()
+            .flat_map(|(i, ts)| prod(ts).into_iter().map(move |a| V::C(i as u32, a)))
+            .collect(),
         2 => prod(&[1, 0]).into_iter().map(V::T).collect(),
         3 => (-1..7).map(V::I).collect(),
         4 => prod(&[0, 1, 0]).into_iter().map(V::T).collect(),
@@ -26,39 +50,117 @@ fn values(t: u32) -> Vec<V> {
     }
 }
 struct R(u64);
-impl R { fn n(&mut self, n: u32) -> u32 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 20) as u32 % n } }
+impl R {
+    fn n(&mut self, n: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) as u32 % n
+    }
+}
 fn node(m: &mut Matrix, kind: Kind, place: u32, owner: u32, parts: &[u32]) -> u32 {
     let first = m.lists.len() as u32;
     m.lists.extend(parts);
-    m.node(Node { kind, flags: 0, len: parts.len() as u32, place, owner, first, source: 0 })
+    m.node(Node {
+        kind,
+        flags: 0,
+        len: parts.len() as u32,
+        place,
+        owner,
+        first,
+        source: 0,
+    })
 }
 fn gen_pat(m: &mut Matrix, r: &mut R, t: u32, d: u32) -> u32 {
     let k = r.n(10);
-    if k < 3 { return ANY; }
-    if k < 5 && d < 3 { let a = gen_pat(m, r, t, d + 1); let b = gen_pat(m, r, t, d + 1); return node(m, Kind::Or, 0, NONE, &[a, b]); }
+    if k < 3 {
+        return ANY;
+    }
+    if k < 5 && d < 3 {
+        let a = gen_pat(m, r, t, d + 1);
+        let b = gen_pat(m, r, t, d + 1);
+        return node(m, Kind::Or, 0, NONE, &[a, b]);
+    }
     match t {
-        0 => { let p = r.n(2); node(m, Kind::Construct, p, 0, &[]) }
-        1 => { let p = r.n(3); let a: Vec<u32> = (0..p).map(|_| gen_pat(m, r, 0, d + 1)).collect(); node(m, Kind::Construct, p, 1, &a) }
-        2 => { let a = [gen_pat(m, r, 1, d + 1), gen_pat(m, r, 0, d + 1)]; node(m, Kind::Tuple, 2, NONE, &a) }
-        3 => { let lo = r.n(6) as i64; let hi = if r.n(2) == 0 { lo } else { lo + r.n((6 - lo) as u32) as i64 };
-            let place = m.ranges.iter().position(|&x| x == (lo, hi)).unwrap_or_else(|| { m.ranges.push((lo, hi)); m.ranges.len() - 1 });
-            node(m, Kind::Int, place as u32, NONE, &[]) }
-        4 => { let ts = [0, 1, 0]; let mut w = vec![]; for i in 0..3 { if r.n(3) > 0 { w.push(i); w.push(gen_pat(m, r, ts[i as usize], d + 1)); } }
-            let first = m.lists.len() as u32; m.lists.extend(&w); m.node(Node { kind: Kind::Record, flags: 0, len: w.len() as u32 / 2, place: 3, owner: NONE, first, source: 0 }) }
-        _ => { let a = [gen_pat(m, r, 2, d + 1), gen_pat(m, r, 3, d + 1)]; node(m, Kind::Tuple, 2, NONE, &a) }
+        0 => {
+            let p = r.n(2);
+            node(m, Kind::Construct, p, 0, &[])
+        }
+        1 => {
+            let p = r.n(3);
+            let a: Vec<u32> = (0..p).map(|_| gen_pat(m, r, 0, d + 1)).collect();
+            node(m, Kind::Construct, p, 1, &a)
+        }
+        2 => {
+            let a = [gen_pat(m, r, 1, d + 1), gen_pat(m, r, 0, d + 1)];
+            node(m, Kind::Tuple, 2, NONE, &a)
+        }
+        3 => {
+            let lo = r.n(6) as i64;
+            let hi = if r.n(2) == 0 {
+                lo
+            } else {
+                lo + r.n((6 - lo) as u32) as i64
+            };
+            let place = m
+                .ranges
+                .iter()
+                .position(|&x| x == (lo, hi))
+                .unwrap_or_else(|| {
+                    m.ranges.push((lo, hi));
+                    m.ranges.len() - 1
+                });
+            node(m, Kind::Int, place as u32, NONE, &[])
+        }
+        4 => {
+            let ts = [0, 1, 0];
+            let mut w = vec![];
+            for i in 0..3 {
+                if r.n(3) > 0 {
+                    w.push(i);
+                    w.push(gen_pat(m, r, ts[i as usize], d + 1));
+                }
+            }
+            let first = m.lists.len() as u32;
+            m.lists.extend(&w);
+            m.node(Node {
+                kind: Kind::Record,
+                flags: 0,
+                len: w.len() as u32 / 2,
+                place: 3,
+                owner: NONE,
+                first,
+                source: 0,
+            })
+        }
+        _ => {
+            let a = [gen_pat(m, r, 2, d + 1), gen_pat(m, r, 3, d + 1)];
+            node(m, Kind::Tuple, 2, NONE, &a)
+        }
     }
 }
 fn is(m: &Matrix, p: u32, v: &V) -> bool {
     let n = m.nodes[p as usize];
-    let pool = if n.flags & MADE != 0 { &m.made } else { &m.lists };
+    let pool = if n.flags & MADE != 0 {
+        &m.made
+    } else {
+        &m.lists
+    };
     let part = |i: u32| pool[(n.first + i) as usize];
     match (n.kind, v) {
         (Kind::Any, _) => true,
         (Kind::Or, _) => is(m, part(0), v) || is(m, part(1), v),
-        (Kind::Construct, V::C(p, a)) => n.place == *p && a.iter().enumerate().all(|(i, a)| is(m, part(i as u32), a)),
+        (Kind::Construct, V::C(p, a)) => {
+            n.place == *p && a.iter().enumerate().all(|(i, a)| is(m, part(i as u32), a))
+        }
         (Kind::Tuple, V::T(a)) => a.iter().enumerate().all(|(i, a)| is(m, part(i as u32), a)),
-        (Kind::Record, V::T(a)) => (0..n.len).all(|i| is(m, part(2 * i + 1), &a[(part(2 * i) & !OPTIONAL) as usize])),
-        (Kind::Int, V::I(i)) => { let (a, b) = m.ranges[n.place as usize]; a <= *i && *i <= b }
+        (Kind::Record, V::T(a)) => {
+            (0..n.len).all(|i| is(m, part(2 * i + 1), &a[(part(2 * i) & !OPTIONAL) as usize]))
+        }
+        (Kind::Int, V::I(i)) => {
+            let (a, b) = m.ranges[n.place as usize];
+            a <= *i && *i <= b
+        }
         _ => panic!("{n:?} {v:?}"),
     }
 }
@@ -78,7 +180,14 @@ fn answers_are_those_of_all_values() {
         let cases: Vec<u32> = (0..n).map(|_| gen_pat(&mut m, &mut r, t, 0)).collect();
         let guard: Vec<bool> = (0..n).map(|_| r.n(5) == 0).collect();
         let vs = &vals[t as usize];
-        let sets: Vec<u128> = cases.iter().map(|&c| vs.iter().enumerate().fold(0, |s, (i, v)| s | (is(&m, c, v) as u128) << i)).collect();
+        let sets: Vec<u128> = cases
+            .iter()
+            .map(|&c| {
+                vs.iter()
+                    .enumerate()
+                    .fold(0, |s, (i, v)| s | (is(&m, c, v) as u128) << i)
+            })
+            .collect();
         let all = (1u128 << vs.len()) - 1;
         m.classify(&cases);
         let cov = (0..n).filter(|&i| !guard[i]).fold(0, |s, i| s | sets[i]);
@@ -90,17 +199,30 @@ fn answers_are_those_of_all_values() {
         keep.retain(|&i| !l.iter().any(|&j| j > i && sets[i] & !sets[j] == 0));
         let k = keep.clone();
         let mut out = vec![];
-        for (x, &i) in k.iter().enumerate() { if !k[..x].iter().any(|&j| sets[i] & !sets[j] == 0) { out.push(cases[i]); } }
+        for (x, &i) in k.iter().enumerate() {
+            if !k[..x].iter().any(|&j| sets[i] & !sets[j] == 0) {
+                out.push(cases[i]);
+            }
+        }
         assert_eq!(rows, out, "round {round}: mins, type {t}");
         if !rows.is_empty() {
             let found = m.exhaust(&mut T, &rows, NONE);
             assert_eq!(found.is_none(), cov == all, "round {round}: exhaust");
             if let Some(f) = found {
                 stat[0] += 1;
-                let got = vs.iter().enumerate().fold(0, |s, (i, v)| s | (is(&m, f, v) as u128) << i);
-                assert_eq!(got & cov, 0, "round {round}: a value that is matched, type {t}");
+                let got = vs
+                    .iter()
+                    .enumerate()
+                    .fold(0, |s, (i, v)| s | (is(&m, f, v) as u128) << i);
+                assert_eq!(
+                    got & cov,
+                    0,
+                    "round {round}: a value that is matched, type {t}"
+                );
                 assert_ne!(got, 0);
-                if t != 3 && t != 5 { assert_eq!(got, all & !cov, "round {round}: all values left, type {t}"); }
+                if t != 3 && t != 5 {
+                    assert_eq!(got, all & !cov, "round {round}: all values left, type {t}");
+                }
             }
         }
         for q in 0..n {
@@ -110,23 +232,55 @@ fn answers_are_those_of_all_values() {
             let used = sets[q] & !before != 0;
             let mut v = vec![];
             m.unused(&mut T, &rows, cases[q], &mut v);
-            assert_eq!(v.contains(&Verdict::Unused), !used, "round {round} case {q}: used");
-            for x in &v { if let Verdict::UnusedPart(or, side) = x { stat[2] += 1; assert!(m.nodes[*or as usize].kind == Kind::Or && *side < 2); } }
+            assert_eq!(
+                v.contains(&Verdict::Unused),
+                !used,
+                "round {round} case {q}: used"
+            );
+            for x in &v {
+                if let Verdict::UnusedPart(or, side) = x {
+                    stat[2] += 1;
+                    assert!(m.nodes[*or as usize].kind == Kind::Or && *side < 2);
+                }
+            }
             let whole = m.left_of(&mut T, &rows, cases[q]);
             assert_eq!(whole.is_some(), used);
-            if let Some(w) = whole { if !rows.is_empty() {
-                stat[3] += 1;
-                let got = vs.iter().enumerate().fold(0, |s, (i, v)| s | (is(&m, w, v) as u128) << i);
-                assert_eq!(got & sets[q], got, "outside the case"); if t != 3 && t != 5 { assert_eq!(got, sets[q] & !before, "round {round} case {q}: what is left, type {t}"); } else { assert_ne!(got & !before, 0); }
-            } } else { stat[1] += 1; }
+            if let Some(w) = whole {
+                if !rows.is_empty() {
+                    stat[3] += 1;
+                    let got = vs
+                        .iter()
+                        .enumerate()
+                        .fold(0, |s, (i, v)| s | (is(&m, w, v) as u128) << i);
+                    assert_eq!(got & sets[q], got, "outside the case");
+                    if t != 3 && t != 5 {
+                        assert_eq!(
+                            got,
+                            sets[q] & !before,
+                            "round {round} case {q}: what is left, type {t}"
+                        );
+                    } else {
+                        assert_ne!(got & !before, 0);
+                    }
+                }
+            } else {
+                stat[1] += 1;
+            }
             // a value of the case itself
             let g = m.matches_value(&cases[..q], cases[q]).unwrap();
             let some = (0..q).any(|i| sets[i] & sets[q] != 0);
-            if g && !some { panic!("round {round}: matches_value"); }
-            if t != 3 && t != 5 { assert_eq!(g, some, "round {round}: matches_value"); }
+            if g && !some {
+                panic!("round {round}: matches_value");
+            }
+            if t != 3 && t != 5 {
+                assert_eq!(g, some, "round {round}: matches_value");
+            }
         }
     }
-    assert!(stat[0] > 2_000 && stat[1] > 20_000 && stat[2] > 5_000, "{stat:?}");
+    assert!(
+        stat[0] > 2_000 && stat[1] > 20_000 && stat[2] > 5_000,
+        "{stat:?}"
+    );
 }
 
 struct Wide(u32);
@@ -180,8 +334,14 @@ fn constructor(m: &mut Matrix, place: u32, parts: &[u32]) -> u32 {
 
 #[test]
 fn cases_that_differ_are_not_compared() {
-    linear("constructors", 60, |m, size| (0..size).map(|at| constructor(m, at, &[])).collect());
-    linear("literals", 60, |m, size| (0..size).map(|at| node(m, Kind::String, at, NONE, &[])).collect());
+    linear("constructors", 60, |m, size| {
+        (0..size).map(|at| constructor(m, at, &[])).collect()
+    });
+    linear("literals", 60, |m, size| {
+        (0..size)
+            .map(|at| node(m, Kind::String, at, NONE, &[]))
+            .collect()
+    });
     // `(A, 1), (A, 2), ..`: they differ in the second part.
     linear("one first head", 80, |m, size| {
         let first = constructor(m, 0, &[]);
@@ -203,7 +363,9 @@ fn cases_that_differ_are_not_compared() {
     });
     // A last `_` is compared with each.
     linear("wildcard last", 90, |m, size| {
-        let mut cases: Vec<u32> = (0..size).map(|at| node(m, Kind::String, at, NONE, &[])).collect();
+        let mut cases: Vec<u32> = (0..size)
+            .map(|at| node(m, Kind::String, at, NONE, &[]))
+            .collect();
         cases.push(ANY);
         cases
     });
@@ -214,20 +376,24 @@ fn size_and_depth_cost_a_step_each() {
     // Two cases that differ at the bottom, or in the last part: all of both
     // is looked at.
     linear("nested", 120, |m, size| {
-        [0, 1].map(|bottom| {
-            let mut inner = constructor(m, bottom, &[]);
-            for _ in 0..size {
-                inner = node(m, Kind::Construct, 1, 1, &[inner]);
-            }
-            inner
-        }).to_vec()
+        [0, 1]
+            .map(|bottom| {
+                let mut inner = constructor(m, bottom, &[]);
+                for _ in 0..size {
+                    inner = node(m, Kind::Construct, 1, 1, &[inner]);
+                }
+                inner
+            })
+            .to_vec()
     });
     linear("tuple", 120, |m, size| {
-        [0, 1].map(|last| {
-            let mut parts = vec![constructor(m, 0, &[]); size as usize];
-            parts[size as usize - 1] = constructor(m, last, &[]);
-            node(m, Kind::Tuple, size, NONE, &parts)
-        }).to_vec()
+        [0, 1]
+            .map(|last| {
+                let mut parts = vec![constructor(m, 0, &[]); size as usize];
+                parts[size as usize - 1] = constructor(m, last, &[]);
+                node(m, Kind::Tuple, size, NONE, &parts)
+            })
+            .to_vec()
     });
 }
 
