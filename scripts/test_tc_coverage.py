@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+import tc_coverage
 from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing, kept, outputs,
                          read_counts, read_units)
 
@@ -120,14 +124,69 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(self.compare({**self.UNITS, "new": "Try"}, known=False),
                          ([("Try", 0, 1)], ["Try 0 -> 1"]))
 
-    def test_a_removed_reason_does_not_stop_the_new_counts(self):
+    def test_a_removed_reason_is_left_out_and_named(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "listed"
             for read, last, kept in ((read_counts, "2", {("test", "Open"): 2}),
                                      (read_units, "a.res", {"test": {"a.res": "Open"}})):
                 path.write_text(f"test Open {last}\ntest Removed {last}\n")
-                self.assertRaises(ValueError, read, path)
-                self.assertEqual(read(path, writing=True), kept)
+                stale = set()
+                self.assertEqual(read(path, stale), kept)
+                self.assertEqual(stale, {"Removed"})
+                path.write_text(f"test Open {last}\ntest Open {last}\n")
+                self.assertRaisesRegex(ValueError, "invalid .*: test Open", read, path, set())
+
+    # A project has one unit, compiled by the new checker; the OCaml build writes `$OCAML`.
+    COMPILER = """#!/bin/sh
+for project; do :; done
+case "$1" in
+  -vv) echo ours > "$project/A.mjs"
+       echo "debug: tc-checked $project/A.res"; echo "debug: tc-compiled $project/A.res" ;;
+  build-reference) echo "$OCAML" > "$project/A.mjs" ;;
+esac
+"""
+
+    def run_main(self, ocaml, units, *flags):
+        """The exit code and the output of the script on a repository of three projects,
+        whose list of units is `units`."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for project in ("packages/@rescript/runtime", "packages/@rescript/belt", "tests/tests"):
+                (root / project).mkdir(parents=True)
+                (root / project / "A.res").write_text("let a = 1\n")
+                (root / project / "rescript.json").write_text(
+                    '{"package-specs": {"module": "esmodule", "suffix": ".mjs", "in-source": true}}')
+            (root / "compiler-rust").mkdir()
+            (root / "compiler-rust/tc_coverage.txt").write_text("")
+            listed = root / "compiler-rust/tc_coverage_units.txt"
+            listed.write_text(units)
+            compiler = root / "rescript"
+            compiler.write_text(self.COMPILER)
+            compiler.chmod(0o755)
+            output = io.StringIO()
+            with mock.patch.object(tc_coverage, "ROOT", root), \
+                    mock.patch.dict("os.environ", OCAML=ocaml), \
+                    mock.patch("sys.argv", ["", "--rescript", str(compiler), "--bsc", str(compiler), *flags]), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = tc_coverage.main()
+            return code, output.getvalue(), listed.read_text()
+
+    UNIT = "tests/tests Compiled tests/tests/A.res\nruntime Compiled packages/@rescript/runtime/A.res\n"
+
+    def test_a_stale_baseline_is_told_after_the_comparison(self):
+        stale = self.UNIT + "tests/tests Removed tests/tests/B.res\n"
+        code, output, _ = self.run_main("ours", self.UNIT)
+        self.assertEqual((code, "stale" in output), (0, False), output)
+        code, output, _ = self.run_main("ours", stale)
+        self.assertEqual(code, 1, output)
+        self.assertIn("JavaScript of 2 files compared with OCaml's, 0 differ", output)
+        self.assertRegex(output.splitlines()[-1], "^stale coverage baseline: .*: Removed;")
+        code, output, _ = self.run_main("another", stale)
+        self.assertEqual(code, 1, output)
+        self.assertIn("not the JavaScript of OCaml: tests/tests/A.mjs", output)
+        self.assertRegex(output.splitlines()[-1], "^stale coverage baseline")
+        code, output, listed = self.run_main("ours", stale, "--write")
+        self.assertEqual((code, "Removed" in listed), (0, False), output)
 
 
 if __name__ == "__main__":

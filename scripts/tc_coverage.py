@@ -22,6 +22,8 @@ the counts were written, so a file added since is known to be new. It fails only
 - with `--bsc`, the JavaScript of a compiled unit is not that of the OCaml compiler.
   Without `--bsc` this is not looked at, which is said. The default is the
   reference executable of the parity scripts, when it is there.
+- a line of the two files names a reason the checker no longer has. This is said
+  last, after the rest is compared as if the line were not there.
 
 Everything else is printed as "record these", with the command that does, and
 passes: a unit that is checked now, one that declines for another reason, a new
@@ -147,31 +149,33 @@ def counts(units):
     return Counter(reason for reason in units.values() if reason not in (CHECKED, COMPILED))
 
 
-def read_counts(path, writing=False):
-    """The counts by corpus and reason. A reason the checker no longer has is an
-    error, but not when `writing` the new counts: its line is what they replace."""
+def read_counts(path, stale):
+    """The counts by corpus and reason. A reason the checker no longer has is added to
+    `stale`, and its line left out."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, count = line.split()
-        if writing and reason not in REASONS:
+        if reason not in REASONS:
+            stale.add(reason)
             continue
-        if (corpus, reason) in result or reason not in REASONS or int(count) < 1:
-            raise ValueError("invalid coverage baseline")
+        if (corpus, reason) in result or int(count) < 1:
+            raise ValueError(f"invalid coverage baseline: {line}")
         result[corpus, reason] = int(count)
     return result
 
 
-def read_units(path, writing=False):
-    """The units that were there, by corpus: path to answer; `writing` as in
+def read_units(path, stale):
+    """The units that were there, by corpus: path to answer; `stale` as in
     `read_counts`."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, unit = line.split(" ", 2)
-        if writing and reason not in (*REASONS, CHECKED, COMPILED):
+        if reason not in (*REASONS, CHECKED, COMPILED):
+            stale.add(reason)
             continue
         units = result.setdefault(corpus, {})
-        if unit in units or reason not in (*REASONS, CHECKED, COMPILED):
-            raise ValueError("invalid list of units")
+        if unit in units:
+            raise ValueError(f"invalid list of units: {line}")
         units[unit] = reason
     return result
 
@@ -269,10 +273,15 @@ def main():
             units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
                      for unit, reason in units.items()}
         measured[label] = units
-    before = read_counts(args.file, args.write) if args.file.exists() else {}
     listed = args.file.with_name(args.file.stem + "_units.txt")
-    before_units = read_units(listed, args.write) if listed.exists() else {}
+
+    def recorded(stale):
+        return (read_counts(args.file, stale) if args.file.exists() else {},
+                read_units(listed, stale) if listed.exists() else {})
+
     if args.write:
+        # A line of a reason that is gone is what the new counts replace.
+        before, before_units = recorded(set())
         # Updating one corpus preserves the others, including an unavailable private corpus.
         before = {key: n for key, n in before.items() if key[0] not in measured}
         before.update({(label, reason): n for label, units in measured.items()
@@ -301,6 +310,9 @@ def main():
               f"{len(different)} differ")
     else:
         print("The JavaScript was not compared with OCaml's: no --bsc")
+    # Not before: a baseline that cannot be read hides nothing of the comparison above.
+    stale = set()
+    before, before_units = recorded(stale)
     for label, units in measured.items():
         lost, changes = compare(before, before_units.get(label), label, units)
         for what, was, now in lost:
@@ -312,6 +324,10 @@ def main():
     if changed:
         corpus = "".join(f" --corpus {label}=PATH" for label, _ in corpora) if args.corpus else ""
         print(f"with: python3 scripts/tc_coverage.py --rescript PATH{corpus} --write")
+    if stale:
+        failed = True
+        print(f"stale coverage baseline: {args.file.name} or {listed.name} names reasons the "
+              f"checker no longer has: {', '.join(sorted(stale))}; write it again", file=sys.stderr)
     return int(failed)
 
 
