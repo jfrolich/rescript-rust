@@ -15007,6 +15007,76 @@ An idea for the tuning pass of the core, not measured: `Binders::push` writes si
 its own test for room and its own length; one reservation for all six, or a row of the fields that are written
 together, does it once.
 
+*On units of the application* (25 December, commit 295cbfc12b). An optimized build runs both checkers over
+the application and counts the retired instructions of the thread round each stage, on units
+already read once. Each figure is the least of three runs of five rounds, less what the counter
+itself costs. The new checker checks 1,043 units to their end, with the runtime; all have today's verdict
+and today's published signature. 985 of them are the application's with its dependencies:
+25,981 lines, 4.19% of its lines. They are the simple units, and nothing here is extrapolated
+to the others.
+
+Instructions a line, weighted by lines. *Today* is contexts, check, and what waits for the end of the
+unit; *new* is check, end of the unit, and warnings.
+
+| Lines of the unit | units | lines | today | of it contexts | today, publication | new | new, publication | new / today | median unit, new | median ratio | 90th |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all | 985 | 25,981 | 48,812 | 4,256 | 2,079 | 11,944 | 1,569 | 0.245 | 14,540 | 0.217 | 0.294 |
+| 1 to 9 | 384 | 1,582 | 150,592 | 27,243 | 8,444 | 39,879 | 7,256 | 0.265 | 46,930 | 0.279 | 0.304 |
+| 10 to 49 | 520 | 11,930 | 60,140 | 4,892 | 2,450 | 14,156 | 1,869 | 0.235 | 12,048 | 0.215 | 0.280 |
+| 50 to 99 | 59 | 3,991 | 41,144 | 1,666 | 1,751 | 10,284 | 1,101 | 0.250 | 7,212 | 0.244 | 0.283 |
+| 100 to 299 | 16 | 2,881 | 32,484 | 606 | 1,444 | 8,097 | 828 | 0.249 | 6,768 | 0.246 | 0.263 |
+| 300 and more | 6 | 5,597 | 9,769 | 128 | 50 | 2,496 | 40 | 0.255 | 2,476 | 0.263 | 0.272 |
+
+- *First use*, in neither column: today 2,724; new 1,800. The bridge converts the signatures of the
+  units read (2,387) and makes today's environment to find them (1,976, at every check).
+- *With everything a build pays once*: today 53,615; new 15,313, and 4,364 for the bridge. The
+  typed tree the bridge makes for the lowering is not in it; the next paragraph has it.
+- *Derived items* are 19% of the lines and 51% of the new checker's instructions: 345 units with
+  them take 32,429 a line (today 116,101), the 640 others 7,162 (today 33,104).
+- The average hides the mix. Six long units with little in them are 22% of the lines. Without them
+  the others take about 14,500 a line.
+- The budget of these parts in 7.1 is 11,300 a line of the whole application. These units have another mix, so
+  7.1 keeps its figures.
+- Today's publication was counted once a unit and not repeated: it is less exact than the rest.
+
+*With the road to JavaScript* (commit 6eaeb5364f, the same units). Everything a build pays once: today
+53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
+environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
+13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
+
+*What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
+the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
+
+| | plain | weighted |
+|---|---:|---:|
+| a unit | 106,000 | 81,000 |
+| a plan | 27,000 | 16,000 |
+| a field | 81,000 | 91,000 |
+| a constructor | 47,000 | 25,000 |
+
+A field of a record has 13.2 value obligations, 5.3 of `Ok`, `Error`, `Some` and `Object`, 6.0 of labels
+and 1.9 of types. A further use of a value costs about 3,500: lookup 950, instance 370, skeleton 360,
+unification 1,700. Its first use in a unit costs 4,200 to 5,200 more, the translation of its type. One of those
+constructors costs 3,220. Of 17,141 value obligations 5,368 are a distinct value at a distinct skeleton.
+
+*Shares of time* (a sampled profile, no instruction counts; the reads of the bridge left out; about 4,500
+samples each, so half a point either way for the larger ones):
+
+| Part | without derived items | with |
+|---|---:|---:|
+| names, lookups | 24.1% | 29.8% |
+| declarations, annotations, members | 16.3% | 10.8% |
+| the walk; the loop over plans | 14.0% | 12.6% |
+| patterns, exhaustiveness | 12.6% | 2.7% |
+| types and values of other units | 7.0% | 7.0% |
+| unification | 6.2% | 17.7% |
+| instances, copies | 5.2% | 7.9% |
+| levels | 3.8% | 2.5% |
+| expansion | 3.2% | 1.7% |
+
+The largest functions without derived items are `Scopes::search` (6.3%), `Walker::resume` (3.9%) and
+`Walker::expression` (3.6%). 7.1 gives names 570 of 11,300, 5%.
+
 *Decided on these figures.*
 
 - One string a text in the parser's arena is a candidate for after R8c, not before. It
