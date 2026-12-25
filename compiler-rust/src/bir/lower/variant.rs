@@ -206,7 +206,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             let range = if block { n..total } else { 0..n };
             let full = if block { block_full } else { const_full };
-            let fallback = if full { None } else { default };
+            // Each side that is not saturated compiles the default action
+            // (compiler/core/lam_compile.ml:886-891). A variable is bound
+            // once, so the second is a copy when it binds one.
+            let fallback = match default {
+                Some(default) if block && !full && !const_full && self.binds(default) => {
+                    Some(self.copy_source(default))
+                }
+                default => default.filter(|_| !full),
+            };
             let actions = self.source.lists.slice_append(operands, range.start, range.len(), fallback);
             let side_header = self.arena.switch_record(crate::bir::SwitchRecord {
                 keys: crate::bir::KeySpan { start: imported.keys.start + range.start as u32, len: range.len() as u32 },
@@ -484,7 +492,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(value) = plan.value.take() {
             self.js.release(&mut self.arena, value);
         }
-        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(plan.start.start);
         }
         let value = match cx.cont {

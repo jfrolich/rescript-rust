@@ -720,10 +720,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// A copy made by `copy` with the reused vector of the binders it
     /// freshens, which are then named (`name_fresh`) and the vector given
-    /// back; counts one copied output. Cost: what `copy` costs, plus
+    /// back; counts one copy. Cost: what `copy` costs, plus
     /// `name_fresh`'s O(fresh binders); allocates nothing once the vector
     /// has its capacity.
-    fn copy_named<R>(&mut self, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
+    pub(super) fn copy_named<R>(&mut self, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
         self.untagged_storage.copied_outputs += 1;
         let mut vars = std::mem::take(&mut self.untagged_storage.copied_vars);
         let copied = copy(self, &mut vars);
@@ -1183,7 +1183,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         assert_eq!(p.pc, p.program.len as usize);
         assert_eq!(p.outputs.len as usize, 1);
         self.js.release(&mut self.arena, p.scrutinee.unwrap());
-        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(p.start.start);
         }
         let value = match cx.cont {
