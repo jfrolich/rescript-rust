@@ -1005,18 +1005,6 @@ fn scan_child_component_from_signature(
     (found, scanned_items)
 }
 
-/// `path` with its head identifier replaced by the path `head`. Cost: one
-/// step per component of `path`.
-fn replace_path_head(path: &Path, head: Path) -> Path {
-    match path.view() {
-        PathView::Pident(_) => head,
-        PathView::Pdot(parent, name, pos) => {
-            Path::pdot_pos(replace_path_head(parent, head), *name, *pos)
-        }
-        PathView::Papply(functor, arg) => Path::papply(replace_path_head(functor, head), *arg),
-    }
-}
-
 impl QualifiedModuleComponents {
     pub(crate) fn new(
         access_path: Path,
@@ -1172,33 +1160,26 @@ impl QualifiedModuleComponents {
                     // at this path (`O.R`, compiler/ml/env.ml:1369-1410,
                     // 1519) before env.ml:1504 scrapes the alias. Bare, `R` would
                     // name whatever identifier of the compiling unit has its
-                    // stamp. Cost: one name probe of the index per alias
-                    // of a module that is not a unit.
-                    let head = alias_source.head();
-                    let sibling = if head.is_persistent() {
-                        None
-                    } else {
-                        index.module(head.name())
-                    };
-                    let alias_source = match sibling {
-                        Some((sibling, sibling_pos))
-                            if matches!(
+                    // stamp, and so it is for the functor and the argument of
+                    // an application (`module J = F(Arg).I`). Cost: one name
+                    // probe of the index per identifier of the target that is
+                    // not a unit.
+                    let alias_source =
+                        crate::cmi::enclosing_names::qualify(alias_source, &mut |id| {
+                            if id.is_persistent() {
+                                return None;
+                            }
+                            let (sibling, pos) = index.module(id.name())?;
+                            matches!(
                                 &signature[sibling],
                                 SignatureItem::SigModule(sibling_id, _, _)
-                                    if sibling_id.same(head) && sibling_id.equal(head)
-                            ) =>
-                        {
-                            replace_path_head(
-                                alias_source,
-                                ctx.dotted_from_ident(
-                                    shared_access_path.clone(),
-                                    *head,
-                                    sibling_pos as i32,
-                                ),
+                                    if sibling_id.same(id) && sibling_id.equal(id)
                             )
-                        }
-                        _ => *alias_source,
-                    };
+                            .then(|| {
+                                ctx.dotted_from_ident(shared_access_path.clone(), *id, pos as i32)
+                            })
+                        })
+                        .unwrap_or(*alias_source);
                     let component_path =
                         ctx.dotted_from_ident(shared_access_path.clone(), *id, runtime_pos as i32);
                     // OCaml compiler/ml/env.ml:1517 `scrape_alias` follows

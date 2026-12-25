@@ -26162,20 +26162,16 @@ fn with_resolved_child_module_components<R>(
     // through env.ml:865-882 before the aliased component table is built.
     if let Some((runtime_pos, stored)) = parent_components.lookup_child_components(child_name, ctx)
     {
-        let access_path = if parent_components.access_path().head().is_persistent()
-            || parent_components.access_path().head().stamp() == 0
-        {
-            Path::pdot(
-                *parent_components.access_path(),
-                child_name.to_string(),
-            )
-        } else {
-            Path::pdot_pos(
-                *parent_components.access_path(),
-                child_name.to_string(),
-                runtime_pos as i32,
-            )
-        };
+        let access_path =
+            if path_non_apply_root_is_persistent_or_global(parent_components.access_path()) {
+                Path::pdot(*parent_components.access_path(), child_name.to_string())
+            } else {
+                Path::pdot_pos(
+                    *parent_components.access_path(),
+                    child_name.to_string(),
+                    runtime_pos as i32,
+                )
+            };
         let pos = step_pos(&access_path);
         ctx.register_resolved_child_module_path(
             parent_components.access_path(),
@@ -26865,6 +26861,11 @@ fn build_module_components_from_parent_path(
     .flatten()
 }
 
+/// The components of a functor application, `components_of_functor_appl`
+/// (compiler/ml/env.ml:1899-1910).
+///
+/// Cost: one copy of the result's signature an argument; the caller keeps the
+/// components by path.
 fn build_functor_application_components(
     module_path: &Path,
     env: &Env,
@@ -26872,11 +26873,17 @@ fn build_functor_application_components(
     ctx: &crate::types::context::TypeContext,
     cache_mode: ComponentLookupApi,
 ) -> Option<crate::types::env_lazy::QualifiedModuleComponents> {
-    let PathView::Papply(functor_path, arg_path) = module_path.view() else {
-        return None;
-    };
+    // `F(A)(B)` is applied from the inside: the components of `F(A)` are those
+    // of a functor again (`find_module_descr`, compiler/ml/env.ml:781-793).
+    let mut arguments = Vec::new();
+    let mut functor_path = module_path;
+    while let PathView::Papply(functor, argument) = functor_path.view() {
+        arguments.push(argument);
+        functor_path = functor;
+    }
+    let arg_path = arguments.pop()?;
 
-    let applied_mty = match functor_path.view() {
+    let mut applied_mty = match functor_path.view() {
         PathView::Pident(_) => {
             let stored = env.local_module_components_shared(functor_path)?;
             stored.instantiate_functor_result_for_application(arg_path, ctx)?
@@ -26903,8 +26910,23 @@ fn build_functor_application_components(
             .flatten()?;
             stored.instantiate_functor_result_for_application(arg_path, ctx)?
         }
-        PathView::Papply(_, _) => return None,
+        PathView::Papply(_, _) => unreachable!("every application was taken off"),
     };
+    let mut applied_path = Path::papply(*functor_path, *arg_path);
+    while let Some(arg_path) = arguments.pop() {
+        let functor = crate::types::env_lazy::StoredModuleComponents::new(
+            env.clone(),
+            applied_path,
+            crate::types::decl::ModuleDeclaration {
+                md_type: applied_mty,
+                md_attributes: vec![],
+                md_loc: crate::types::DeclLoc::none(),
+                md_path: None,
+            },
+        );
+        applied_mty = functor.instantiate_functor_result_for_application(arg_path, ctx)?;
+        applied_path = Path::papply(applied_path, *arg_path);
+    }
 
     let (raw_sig, resolved_name) = match &applied_mty {
         crate::types::decl::ModuleType::MtySignature(sig) => ((**sig).clone(), None),
@@ -27710,7 +27732,7 @@ fn qualify_resolved_signature_for_access_path_inner(
         (
             crate::types::decl::ModuleType::MtyAlias(_, _),
             PathView::Pdot(parent, _, _),
-        ) if parent.head().is_persistent()
+        ) if parent.has_persistent_head()
     );
     if let crate::types::decl::ModuleType::MtyAlias(_, target) = mty
         && !target.same(access_path)
@@ -28235,11 +28257,7 @@ fn build_module_signature_for_path(
         return resolved;
     }
 
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        return None;
-    }
-
-    let head = module_path.head();
+    let head = module_path.head_opt()?;
     if !head.is_persistent() && head.stamp() != 0 {
         return None;
     }
