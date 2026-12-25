@@ -859,7 +859,7 @@ impl ForeignTypes {
         // A private type whose row ends in its `t#row` expands like a public one
         // (`has_constr_row`, compiler/ml/env.ml:1038-1042). (R6b)
         if info.flags & PRIVATE != 0
-            && let Some(end) = c.row_end(body)
+            && let Some(end) = c.row_rest(body)
             && let end = c.g.nodes[end.0 as usize]
             && end.tag() == CONSTR
         {
@@ -1118,13 +1118,13 @@ impl ForeignTypes {
         c: &mut Checker,
         scopes: &mut Scopes,
         source: &mut dyn UnitSource,
-        row: ForeignType,
+        origin: Origin,
         published: VariantRow,
         node: Node,
     ) -> Result<u32, Declined> {
         let start = c.extras.row_fields.len() as u32;
         let fields = published.fields;
-        let segment = &*scopes.units[row.unit as usize].segment;
+        let segment = &*scopes.units[origin.unit as usize].segment;
         let mut link = node.arity();
         for at in fields.start..fields.start + fields.len {
             #[cfg(test)]
@@ -1141,7 +1141,7 @@ impl ForeignTypes {
         }
         let name = match published.name {
             NONE => NONE,
-            path => self.named_in(c, scopes, source, row, path)?,
+            path => self.named_in(c, scopes, source, origin, path)?,
         };
         c.extras.variants.push(VariantRow {
             fields: Range { start, len: fields.len },

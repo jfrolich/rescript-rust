@@ -16,7 +16,7 @@ use super::pattern::{
     FROM_SPREAD, Pat, PatFlow, PatKind, TAGGED, TYPE_SPREAD, constructor, is_var,
 };
 use super::rows::{
-    FieldRepr, RES_ABSENT, RES_PRESENT, either_flags, each_field_types, field_repr, ref_node,
+    FieldRepr, RES_ABSENT, RES_PRESENT, either_flags, field_repr, ref_node,
 };
 use super::scope::{WarningKind, PATTERN};
 use super::segment::{

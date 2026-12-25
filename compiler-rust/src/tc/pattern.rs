@@ -211,7 +211,7 @@ pub struct Pats {
     again: bool,
     frames: Vec<PatFrame>,
     /// Scratch of [`Walker::as_type`]: patterns to look at, and in order.
-    work: Vec<u32>,
+    pub work: Vec<u32>,
     order: Vec<u32>,
 }
 

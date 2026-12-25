@@ -709,7 +709,7 @@ impl Annot<'_> {
 
     /// The name of a tag or a field whose text an expression or a pattern has,
     /// with a text for the kernel. One hash of the text.
-    pub(super) fn part_name(&mut self, text: &str) -> Name {
+    pub(in super::super) fn part_name(&mut self, text: &str) -> Name {
         let name = self.scopes.names.intern(text);
         self.c.extras.names.add(name.0, text);
         name

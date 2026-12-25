@@ -16,7 +16,7 @@ use super::decl::{
     PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
-use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
 use super::scope::{Key, UnitSource};

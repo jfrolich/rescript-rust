@@ -928,7 +928,7 @@ impl Decls {
         let head = c.expand_head(row.manifest, ExpandMode::Safe).map_err(|_clash| Stop::Error)?;
         let head = c.g.repr(head);
         let node = c.g.nodes[head.0 as usize];
-        let end = c.row_end(head).ok_or(Stop::Error)?;
+        let end = c.row_rest(head).ok_or(Stop::Error)?;
         if c.is_variant(node) {
             let mut settled = true;
             let read = c.read_row(node, |_, field| {
