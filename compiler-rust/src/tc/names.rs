@@ -21,7 +21,7 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
     MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
     Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
     WarningKind,
@@ -880,6 +880,12 @@ impl Scopes {
         self.armed.push(row | ARMED_MATCH);
     }
 
+    /// O(1): the same for an argument of `ignore`, row `row` of
+    /// `WalkState::ignored`.
+    pub fn arm_ignored(&mut self, row: u32) {
+        self.armed.push(row | ARMED_IGNORED);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -1154,7 +1160,8 @@ impl Scopes {
     }
 
     /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
-    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    /// checks a match ([`ARMED_MATCH`]) and an argument of `ignore`
+    /// ([`ARMED_IGNORED`]) itself. 1 step.
     pub fn finish_entry(&mut self, entry: u32) {
         #[cfg(test)]
         super::steps::tick();
@@ -1168,7 +1175,7 @@ impl Scopes {
                 b: 0,
             })
         } else {
-            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+            debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
             // A constructor is used by any of its three usages
             // (`constructor_usages`, compiler/ml/env.ml:38-47); every
             // other binder has only `USED`.

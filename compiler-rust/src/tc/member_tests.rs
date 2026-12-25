@@ -38,7 +38,7 @@ fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
 }
 
 /// A location as a report writes it.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     let from = start.cnum - start.bol + 1;
     let to = end.cnum - end.bol;
@@ -80,7 +80,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyNonFunction
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
-        | ErrorKind::JsNameClash => "other",
+        | ErrorKind::JsNameClash
+        | ErrorKind::JsxUnboxedProps
+        | ErrorKind::JsxWithoutMake => "other",
     }
 }
 

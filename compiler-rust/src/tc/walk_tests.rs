@@ -1,6 +1,7 @@
 //! Tests of the walk over expressions (CHECKER_REWRITE.md 10.22).
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::member_tests::place as place_of;
 use super::name_table::Name;
 use super::r5a2b_tests::text_at;
 use super::scope::WarningKind;
@@ -8,15 +9,29 @@ use super::unit::Worker;
 use super::walk::ErrorKind;
 use super::walk::rules::OPERATORS;
 use super::walk_oracle::{
-    Around, LIBRARY, WAYS, Ways, generate, new_values, new_values_opening, old_values,
+    Around, KINDS, LIBRARY, WAYS, Ways, generate, new_values, new_values_opening, old_values,
     old_values_in, shrink, source,
 };
 use super::{Declined, Stop, steps};
 
+fn library_of(around: Around) -> Library {
+    match around {
+        Around::Operators => Library::new(&[
+            ("Pervasives", &pervasives()),
+            ("Kinds", KINDS),
+            (
+                "Primitive_promise",
+                "type promise<'a> = P('a)\nexternal unsafe_async: 'a => promise<'a> = \"%identity\"",
+            ),
+        ]),
+        Around::Nothing | Around::Library | Around::Opened => Library::new(&LIBRARY),
+    }
+}
+
 /// Seeds `seeds` alike by today's checker and by the new one, driven in every
 /// way: how many both accept and both refuse.
 fn agree(seeds: std::ops::Range<u64>, around: Around) -> (u32, u32) {
-    let library = Library::new(&LIBRARY);
+    let library = library_of(around);
     let opens = around.opens();
     let old = |text: &str| old_values_in(&library.registry, &opens, text);
     let new = |side: &mut NewSide, text: &str, ways| new_values_opening(side, &opens, text, ways);
@@ -64,6 +79,14 @@ fn generated_units_over_a_library_agree() {
         let (accepted, refused) = agree(0..4_000, around);
         assert!(accepted >= 400 && refused >= 400, "{accepted} {refused}");
     }
+}
+
+/// The same with the operators over every type they take, its abbreviations, and
+/// operands they do not take.
+#[test]
+fn generated_units_of_operators_agree() {
+    let (accepted, refused) = agree(0..6_000, Around::Operators);
+    assert!(accepted >= 600 && refused >= 400, "{accepted} {refused}");
 }
 
 /// Paths written for a rule, with OCaml's verdict, over [`LIBRARY`].
@@ -179,12 +202,12 @@ fn pervasives() -> String {
     text
 }
 
-/// A call whose callee has a rule of its own declines: by its declared type
+/// A call whose callee has a rule of its own goes by it: by its declared type
 /// each of the first texts would be accepted, and OCaml refuses it. The same
 /// value is an ordinary function as an argument, under a new name, through an
 /// alias of its module, and so is another value of its name.
 #[test]
-fn a_callee_with_a_rule_of_its_own_declines() {
+fn a_callee_goes_by_its_rule() {
     let pervasives = pervasives();
     let library = Library::new(&[
         ("Pervasives", &pervasives),
@@ -207,16 +230,12 @@ fn a_callee_with_a_rule_of_its_own_declines() {
         let new = new_values_opening(side, &opens, text, Ways::default());
         (new, old_values_in(&library.registry, &opens, text))
     };
-    let declined = Verdict::Declined(Declined::CalleeRule);
+    let refused = (Verdict::Rejected, Verdict::Rejected);
     for (at, name) in OPERATORS.iter().enumerate() {
         let args = if at < 3 { "[1]" } else { "[1], [2]" };
         for path in [format!("\\\"{name}\""), format!("Pervasives.\\\"{name}\"")] {
             let text = format!("let a = {path}({args})");
-            assert_eq!(
-                answers(&mut side, &text),
-                (declined.clone(), Verdict::Rejected),
-                "{text}"
-            );
+            assert_eq!(answers(&mut side, &text), refused, "{text}");
         }
     }
     for text in [
@@ -227,11 +246,7 @@ fn a_callee_with_a_rule_of_its_own_declines() {
         "let a = \\\"+\"([1], [2], ...)",
         "let a = {{Pervasives.\\\"-\"}}([1], [2])",
     ] {
-        assert_eq!(
-            answers(&mut side, text),
-            (declined.clone(), Verdict::Rejected),
-            "{text}"
-        );
+        assert_eq!(answers(&mut side, text), refused, "{text}");
     }
     for text in [
         "let a = (x, y) => x + y",
@@ -241,12 +256,6 @@ fn a_callee_with_a_rule_of_its_own_declines() {
         "let a = x => Other.drop(x)",
         "let a = Other.same(x => x)",
         "let a = Primitive_promise.unsafe_async(1)",
-    ] {
-        let (new, old) = answers(&mut side, text);
-        assert_eq!(new, declined, "{text}");
-        assert!(matches!(old, Verdict::Accepted(_)), "{text}");
-    }
-    for text in [
         "let a = Other.P.\\\"+\"([1], [2])",
         "let a = Other.\\\"+\"([1], 2)",
         "let a = Other.plus([1], [2])",
@@ -264,6 +273,238 @@ fn a_callee_with_a_rule_of_its_own_declines() {
         let (new, old) = answers(&mut side, text);
         assert_eq!(new, old, "{text}");
         assert!(matches!(new, Verdict::Accepted(_)), "{text}");
+    }
+}
+
+/// Texts over `Pervasives` and [`KINDS`], and what the worker found.
+fn over_operators<T>(text: &str, read: impl Fn(&mut Worker, Result<(), Stop>) -> T) -> T {
+    thread_local! {
+        static LIBRARY: Library = library_of(Around::Operators);
+    }
+    LIBRARY.with(|library| {
+        let mut side = library.worker();
+        let (arena, structure) = parsed(text);
+        let opens = Around::Operators.opens();
+        let mut unit = unit_of(&arena, &structure);
+        unit.opens.modules = &opens;
+        let answer = side.worker.walk(&unit, &mut side.units);
+        read(&mut side.worker, answer)
+    })
+}
+
+/// The kind of the first error of a call by a rule, and the text of its place, as
+/// OCaml has them.
+#[test]
+fn the_errors_of_a_rule_have_ocamls_place() {
+    use ErrorKind::*;
+    let before = "type t = A | B\ntype r = {a: int}\ntype m = {mutable b: int}\n";
+    for (body, kind, place) in [
+        ("1 + 2.0", ExprTypeClash, "2.0"),
+        ("2.0 + 1", ExprTypeClash, "1"),
+        ("'a' - \"b\"", ExprTypeClash, "\"b\""),
+        ("\"a\" - 1", ExprTypeClash, "\"a\""),
+        ("true + false", ExprTypeClash, "true"),
+        ("2.0 << 1.0", ExprTypeClash, "2.0"),
+        ("1n >>> 2n", ExprTypeClash, "1n"),
+        ("Some(1) + None", ExprTypeClash, "Some(1)"),
+        ("1 + {a: 1}", ExprTypeClash, "{a: 1}"),
+        ("A + 1", ExprTypeClash, "A"),
+        ("1 + (x => x)", ExprTypeClash, "x => x"),
+        ("1 + (1, 2)", ExprTypeClash, "(1, 2)"),
+        // Typed again with the type expected: the end of a block, a branch.
+        ("1 + {let y = 2; \"s\"}", ExprTypeClash, "\"s\""),
+        ("1 + {let y = 1; x => y}", ExprTypeClash, "x => y"),
+        ("1 + (true ? \"a\" : \"b\")", ExprTypeClash, "\"a\""),
+        ("(true ? \"a\" : \"b\") - 1", ExprTypeClash, "\"a\""),
+        ("1.5 + {let y = 1; {y}}", ExprTypeClash, "y"),
+        ("1 + (2 + {let _ = 1; \"a\"})", ExprTypeClash, "\"a\""),
+        ("1.0 + (1 + (2 + 3))", ExprTypeClash, "1 + (2 + 3"),
+        // An operand of `-x` is not.
+        ("-{let y = 1; \"a\"}", ExprTypeClash, "let y = 1; \"a\""),
+        ("-(true ? \"a\" : \"b\")", ExprTypeClash, "true ? \"a\" : \"b\""),
+        ("(f, y) => {let _ = f(~a=?y, 1); let _ = 1 + f(1); 1.5 + f(2)}", ExprTypeClash, "f(2)"),
+        ("(f, y) => {let _ = f(~a=1, 1); 1 + f(1, ...)}", ExprTypeClash, "f(1, ...)"),
+        ("x => 1.5 + x.a", ExprTypeClash, "x.a"),
+        ("x => 1.5 + (x.a = 2)", LabelNotMutable, "x.a = 2"),
+        ("x => 1.5 + (x.b = 2)", ExprTypeClash, "x.b = 2"),
+        ("(a, b, c, d) => a + b + c + d + 1.0", ExprTypeClash, "1.0"),
+        ("1 + {let r = 2; r(1)}", ApplyNonFunction, "r"),
+        ("Kinds.real + 1", ExprTypeClash, "1"),
+        ("1 + Kinds.far", ExprTypeClash, "Kinds.far"),
+        ("1 + ignore(1)", ExprTypeClash, "ignore(1)"),
+        ("missing1 + missing2", UnboundValue, "missing1"),
+        // The promise expected says what its argument is (2816).
+        (
+            "c => c ? Primitive_promise.unsafe_async(1) : Primitive_promise.unsafe_async({let x = \"\"; x})",
+            ExprTypeClash,
+            "x",
+        ),
+        // The left operand is typed first, also when the right one decides.
+        ("(1)(2) + (\"\")(2)", ApplyNonFunction, "1"),
+    ] {
+        let text = format!("{before}let h = {body}");
+        over_operators(&text, |worker, answer| {
+            assert_eq!(answer, Err(Stop::Error), "{body}");
+            let error = worker.w.error.expect("a named error");
+            let (arena, _) = parsed(&text);
+            let found = text_at(&arena, &text, error.loc);
+            assert_eq!((error.kind, found), (kind, place), "{body}");
+        });
+    }
+}
+
+/// What the operators give, over types bound before and after them.
+#[test]
+fn an_operator_gives_the_type_of_an_operand() {
+    for (body, ty) in [
+        ("1 + 2", "int"),
+        ("'a' + 'b'", ""),
+        ("1.5 * 2.5", "float"),
+        ("\"a\" + \"b\"", "string"),
+        ("1n >> 2n", "bigint"),
+        ("Kinds.real + 1.0", "float"),
+        ("1.0 + Kinds.far", "float"),
+        ("-Kinds.big", "bigint"),
+        ("\\\"+\"(1.0, 2.0, ...)", "float"),
+        ("1.5 + (1.5 + (1.5 + 1.5))", "float"),
+        // Bound while the right operand is typed: a departure (N-2).
+        ("{let f = (g, x) => x + g(x * 2.0); f(y => y, 1.0)}", "float"),
+        ("{let f = (g, x) => x + g(Kinds.of_far(x)); f(y => y, 1.0)}", "float"),
+    ] {
+        let text = format!("let h = {body}");
+        over_operators(&text, |worker, answer| {
+            if ty.is_empty() {
+                return;
+            }
+            assert_eq!(answer, Ok(()), "{body}");
+            let scheme = worker.w.schemes[worker.scopes.binders.payload[worker.w.exports[0].0 as usize] as usize];
+            let ty_found = worker.c.g.repr(scheme.ty);
+            let node = worker.c.g.nodes[ty_found.0 as usize];
+            let index = super::decl::predefined_index(ty);
+            assert_eq!((node.tag(), node.a), (super::graph::CONSTR, index), "{body}");
+        });
+    }
+}
+
+/// Warning 5 (compiler/ml/typecore.ml:2277, 4494-4507), and what an operand warns
+/// of, once.
+#[test]
+fn a_rule_warns() {
+    use WarningKind::*;
+    for (body, warnings) in [
+        ("x => {let _ = ignore(x); x(1)}", vec![PartialApplication]),
+        ("x => {let _ = 1 + {let _ = ignore(x); 1}; x(1)}", vec![PartialApplication]),
+        ("x => {let _ = Kinds.drop({x}); x(1)}", vec![PartialApplication]),
+        ("x => {let _ = ignore(x); x + 1}", vec![]),
+        ("x => ignore(x)", vec![]),
+        ("ignore(x => x)", vec![]),
+        ("ignore(x => x, ...)", vec![PartialApplication]),
+        ("x => ignore(x, ...)", vec![]),
+        // With a second parameter it is no `ignore` (2493).
+        ("x => {let _ = Kinds.drop_too(x); x(1)}", vec![]),
+        ("Kinds.drop_both(x => x, ...)", vec![]),
+    ] {
+        over_operators(&format!("let h = {body}"), |worker, answer| {
+            assert_eq!(answer, Ok(()), "{body}");
+            let found: Vec<_> = worker.scopes.warnings.iter().map(|row| row.kind).collect();
+            assert_eq!(found, warnings, "{body}");
+        });
+    }
+}
+
+/// `%component_identity` and `%raise` leave a type general, `%ignore` and an
+/// operator run (compiler/ml/typecore.ml:2068, 2119).
+#[test]
+fn a_rule_says_what_is_generalized() {
+    for (item, accepted) in [
+        ("let g = Kinds.keep(x => x)\nlet a = g(1)\nlet b = g(\"\")", true),
+        ("let g = Kinds.keep(Kinds.same(x => x))\nlet a = g(1)\nlet b = g(\"\")", false),
+        ("let g = Kinds.same(x => x)\nlet a = g(1)\nlet b = g(\"\")", false),
+        ("let f = (e, c) => {let g = c ? throw(e) : x => x; (g(1), g(\"\"))}", true),
+        ("let f = (e, c) => {let g = c ? throw(Kinds.same(e)) : x => x; (g(1), g(\"\"))}", false),
+        ("let p = (1 + 1, x => x)\nlet q = p", false),
+        ("let p = (\\\"+\"(1, 1, ...), x => x)\nlet q = p", true),
+        ("let p = (\\\"+\"(Kinds.same(1), 1, ...), x => x)\nlet q = p", false),
+        ("let p = (\\\"+\"(1, Kinds.same(1), ...), x => x)\nlet q = p", false),
+    ] {
+        over_operators(item, |_, answer| assert_eq!(answer.is_ok(), accepted, "{item}"));
+    }
+}
+
+/// A JSX element as the transform writes it, with OCaml's error and place.
+#[test]
+fn a_jsx_element_has_its_errors() {
+    use ErrorKind::*;
+    let react = "type element = int\ntype component<'props> = 'props => element\n\
+         external component: component<'p> => component<'p> = \"%component_identity\"\n\
+         let jsx = (c: component<'p>, p: 'p): element => c(p)\n\
+         let jsxKeyed = (c: component<'p>, p: 'p, ~key: option<string>=?, _: unit): element => {let _ = key; c(p)}\n\
+         let null = 1";
+    let parts = "module A = {let x = 1}\nmodule B = {type props = {a: int}\nlet make = (_: props) => 1}\n\
+         module C = {@unboxed type props = {a: int}\nlet make = (_: props) => 1}\nlet x = 1";
+    let library = Library::new(&[("React", react), ("Parts", parts)]);
+    for (body, expected) in [
+        ("<Parts.B a=1 />", None),
+        ("<Parts.B key=\"k\" a=1 />", None),
+        ("<Parts.B a=\"\" />", Some(ExprTypeClash)),
+        ("<Parts.A />", Some(JsxWithoutMake)),
+        ("<Parts.A key=\"k\" />", Some(JsxWithoutMake)),
+        ("<Parts.D />", Some(UnboundModule)),
+        ("<Parts.C a=1 />", Some(JsxUnboxedProps)),
+        ("React.jsx(Parts.A.make, {a: 1})", Some(UnboundValue)),
+        ("React.jsx(Parts.C.make, {a: 1})", None),
+    ] {
+        let text = format!("let h = {body}");
+        let (mut arena, structure) = parsed(&text);
+        let structure =
+            crate::parser::jsx_ppx::transform_structure_result(structure, 4, "react", &mut arena).expect(body);
+        let mut side = library.worker();
+        let answer = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+        let found = side.worker.w.error.map(|error| error.kind);
+        assert_eq!((answer.err(), found), (expected.map(|_| Stop::Error), expected), "{body}");
+    }
+}
+
+/// Operators nested to the right, to the left, and through what an operand can be:
+/// each operand is typed once.
+#[test]
+fn nested_operators_are_linear() {
+    let library = pervasives();
+    let steps_at = |n: usize, before: &str, open: &str, end: &str, close: &str| {
+        let text = format!("let a = {before}{}{end}{}", open.repeat(n), close.repeat(n));
+        let library = library.clone();
+        on_a_deep_stack(move || {
+            let library = Library::new(&[("Pervasives", &library)]);
+            let mut side = library.worker();
+            let (arena, structure) = parsed(&text);
+            let opens = ["Pervasives".to_string()];
+            let mut unit = unit_of(&arena, &structure);
+            unit.opens.modules = &opens;
+            let mut answer = Ok(());
+            let steps = steps::scope(|| answer = side.worker.walk(&unit, &mut side.units));
+            (steps, answer)
+        })
+    };
+    let fails = Err(Stop::Error);
+    for (shape, before, open, end, close, expected) in [
+        ("to the right", "", "1.5 + (", "1.5", ")", Ok(())),
+        ("to the left", "", "(", "1.5", ") + 1.5", Ok(())),
+        ("both variables", "(x, y) => ", "x + (", "y", ")", Ok(())),
+        ("unary", "x => ", "-(", "x", ")", Ok(())),
+        ("through calls", "f => ", "1 + f(", "1", ")", Ok(())),
+        ("through functions", "f => ", "1 + f(x => x + ", "1", ")", Ok(())),
+        ("through blocks", "", "1 + {let x = 1; ", "x", "}", Ok(())),
+        ("through branches", "c => ", "1 + (c ? 1 : ", "1", ")", Ok(())),
+        ("an error at the end", "", "1 + (", "\"\"", ")", fails.clone()),
+        ("an error at the start", "1.5 + ", "(1 + ", "1", ")", fails.clone()),
+        ("an error in blocks", "", "1 + {let x = 1; ", "\"\"", "}", fails.clone()),
+    ] {
+        let (small, answer) = steps_at(1_000, before, open, end, close);
+        assert_eq!(answer, expected, "{shape}");
+        let (large, answer) = steps_at(10_000, before, open, end, close);
+        assert_eq!(answer, expected, "{shape}");
+        println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+        assert!(large <= 11 * small && large <= 900_000, "{shape}: {small}, {large}");
     }
 }
 
@@ -347,8 +588,9 @@ fn write_units_for_ocaml() {
     let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
     let count: u64 = std::env::var("TC_COUNT").map_or(20_000, |count| count.parse().unwrap());
     let directory = std::path::Path::new(&directory);
-    let library = Library::new(&LIBRARY);
-    for (name, text) in LIBRARY {
+    let operators = std::env::var("TC_OPERATORS").is_ok();
+    let library = library_of(if operators { Around::Operators } else { Around::Library });
+    for (name, text) in LIBRARY.into_iter().chain([("Kinds", KINDS)]) {
         std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
     }
     let mut side = library.worker();
@@ -356,16 +598,22 @@ fn write_units_for_ocaml() {
     for seed in 0..count {
         // The script compiles those of a number that is 2 more than one of 3
         // with `OPENS`.
-        let around = [Around::Nothing, Around::Library, Around::Opened][seed as usize % 3];
+        let around = match operators {
+            true => Around::Operators,
+            false => [Around::Nothing, Around::Library, Around::Opened][seed as usize % 3],
+        };
         let text = source(&generate(seed, around));
         std::fs::write(directory.join(format!("U{seed}.res")), &text).unwrap();
+        side.worker.w.error = None;
         let answer = new_values_opening(&mut side, &around.opens(), &text, Ways::default());
         let word = match answer {
             Verdict::Accepted(_) => "accepted",
             Verdict::Rejected => "refused",
             Verdict::Declined(_) => "declined",
         };
-        verdicts += &format!("U{seed} {word}\n");
+        let place = side.worker.w.error.filter(|_| word == "refused");
+        let place = place.map_or(String::new(), |error| place_of(&parsed(&text).0, error.loc));
+        verdicts += &format!("U{seed} {word} {place}\n");
     }
     std::fs::write(directory.join("verdicts.txt"), verdicts).unwrap();
 }

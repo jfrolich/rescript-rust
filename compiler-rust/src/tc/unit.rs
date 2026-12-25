@@ -8,15 +8,18 @@
 //! No reason has both as its judge: 10.19 has the table.
 
 use super::decl::Decls;
-use super::expand::TypeTable;
+use super::expand::{ExpandMode, TypeTable};
 use super::foreign;
-use super::graph::{Graph, NONE};
+use super::graph::{ARROW, Graph, NONE};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
-use super::scope::{Binder, Found, Key, Namespace, Resolved, Scopes, UnitSource};
+use super::scope::{
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, Found, Key, Namespace, Resolved, Scopes,
+    UnitSource, Warning, WarningKind,
+};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
-use super::walk::{Error, ErrorKind, WalkState, Walker};
+use super::walk::{Error, ErrorKind, Ignored, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -574,7 +577,41 @@ impl Worker {
             }
         }
         self.c.set_env(self.scopes.environment);
-        self.check_values()
+        self.check_values()?;
+        self.check_ignored();
+        Ok(())
+    }
+
+    /// `check_application_result` (compiler/ml/typecore.ml:2277-2282) of the
+    /// arguments of `ignore` whose type was a variable: warning 5 for each that is
+    /// a function now. One that a speculation took back is not armed any more.
+    /// Nothing without such an argument, else 1 step an entry of
+    /// `Scopes::armed`.
+    ///
+    /// The other delayed checks are not run yet. They belong in this loop, whose
+    /// order is that of the warnings.
+    fn check_ignored(&mut self) {
+        if self.w.ignored.is_empty() {
+            return;
+        }
+        for at in 0..self.scopes.armed.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let entry = self.scopes.armed[at];
+            if entry & (ARMED_OPEN | ARMED_MATCH | ARMED_IGNORED) != ARMED_IGNORED {
+                continue;
+            }
+            let Ignored { ty, loc } = self.w.ignored[(entry & !ARMED_IGNORED) as usize];
+            let head = self.c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
+            if self.c.g.nodes[head.0 as usize].tag() == ARROW {
+                self.scopes.warnings.push(Warning {
+                    kind: WarningKind::PartialApplication,
+                    loc,
+                    a: 0,
+                    b: 0,
+                });
+            }
+        }
     }
 
     /// Value `at` of `WalkState::exports` when the unit exports it: no later

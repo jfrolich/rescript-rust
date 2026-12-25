@@ -66,8 +66,9 @@ pub enum Declined {
     /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
     /// (R5a-9)
     IntrinsicExternal,
-    /// A call of a value whose own rule is not built: a unified operator, and
-    /// `%raise`, `%ignore`, `%component_identity`. (R5b-3)
+    /// An operand of a unified operator that has no base type by itself and has
+    /// one when it is expected: not known to happen
+    /// (`Walker::resume_operator`).
     CalleeRule,
     /// `let x: t` of an interface. (R5a-9)
     ValueDeclaration,

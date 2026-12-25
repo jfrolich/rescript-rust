@@ -20,6 +20,30 @@ pub const OPERATORS: [&str; 16] = [
     "~+", "~-", "~~~", "+", "-", "*", "/", "%", "mod", "**", "<<", ">>", ">>>", "|||", "^^^", "&&&",
 ];
 pub const UNARY: u8 = 3;
+/// [`takes`]: the operator takes a `float`, a `bigint`, a `string`.
+pub const FLOAT: u8 = 1;
+pub const BIGINT: u8 = 2;
+pub const STRING: u8 = 4;
+/// By operator, the types it takes besides `int` (`specialization`,
+/// compiler/ml/unified_ops.ml:73-275).
+const TAKES: [u8; OPERATORS.len()] = [
+    FLOAT | BIGINT,          // ~+
+    FLOAT | BIGINT,          // ~-
+    BIGINT,                  // ~~~
+    FLOAT | BIGINT | STRING, // +
+    FLOAT | BIGINT,          // -
+    FLOAT | BIGINT,          // *
+    FLOAT | BIGINT,          // /
+    FLOAT | BIGINT,          // %
+    FLOAT | BIGINT,          // mod
+    FLOAT | BIGINT,          // **
+    BIGINT,                  // <<
+    BIGINT,                  // >>
+    0,                       // >>>
+    BIGINT,                  // |||
+    BIGINT,                  // ^^^
+    BIGINT,                  // &&&
+];
 /// `%raise`: a call is not expansive when its argument is not
 /// (compiler/ml/typecore.ml:2119-2130).
 pub const RAISE: u8 = 17;
@@ -67,6 +91,18 @@ pub fn rule_of(scopes: &Scopes, unit: u32, value: u32, name: Name, own_path: boo
         "Primitive_promise" if name == "unsafe_async" => UNSAFE_ASYNC,
         _ => 0,
     }
+}
+
+/// Whether `rule` is that of an operator. O(1).
+#[inline]
+pub fn is_operator(rule: u8) -> bool {
+    (1..=OPERATORS.len() as u8).contains(&rule)
+}
+
+/// The types the operator `rule` takes besides `int`. O(1).
+#[inline]
+pub fn takes(rule: u8) -> u8 {
+    TAKES[rule as usize - 1]
 }
 
 /// `rule` as bits of `Typed::flags`.
