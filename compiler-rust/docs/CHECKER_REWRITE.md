@@ -10806,7 +10806,7 @@ trunk and the OCaml compiler as witness, or by the OCaml source.
   first (`TycompTbl.find_all`, env.ml:202-213, and `lookup_all_simple`,
   env.ml:1028-1045); the choice among them by the expected type is
   `disambiguate` (compiler/ml/typecore.ml:976-1070). **R4's part**:
-  `Scopes::candidates` (and `candidates_in` for `M.A`), in that order,
+  `Scopes::next_candidate`, in that order,
   with the layer each came through. **Not R4's**: choosing by the expected
   type, reading a label or a constructor straight from the expected
   type's declaration when it is not in scope at all, and the warnings of
