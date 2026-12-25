@@ -1173,7 +1173,8 @@ impl Scopes {
             // (`constructor_usages`, compiler/ml/env.ml:38-47); every
             // other binder has only `USED`.
             let used = self.binders.used[entry as usize];
-            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
+            let unused = used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0;
+            (unused && !self.unused_by_name(entry)).then_some(Warning {
                 kind: WarningKind::Unused,
                 loc: self.binders.loc[entry as usize],
                 a: entry,
@@ -1181,6 +1182,22 @@ impl Scopes {
             })
         };
         self.warnings.extend(warning);
+    }
+
+    /// O(1): a variable whose name starts with `_` or `#` may be unused
+    /// (compiler/ml/env.ml:1782, typecore.ml:5045).
+    fn unused_by_name(&self, binder: u32) -> bool {
+        let at = binder as usize;
+        matches!(
+            self.binders.kind[at],
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias
+        ) && matches!(
+            self.names
+                .text(Key(self.binders.key[at]).name())
+                .as_bytes()
+                .first(),
+            None | Some(b'_' | b'#')
+        )
     }
 
     // ----- R4g: reads of other units -----
