@@ -1,0 +1,1 @@
+- Rust compiler: return nothing from a function with a default argument whose result type is an abbreviation of `unit` declared in the same file. It returned the value of the last call.
