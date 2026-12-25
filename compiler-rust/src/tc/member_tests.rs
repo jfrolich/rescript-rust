@@ -643,6 +643,18 @@ let v = {h: ?None}",
 let v = o => o.h",
             "accepted",
         ),
+        // What is matched is an application: only what its type gives away is
+        // general (2868).
+        (
+            "let mk = _ => list{}
+let f = () => switch mk(1) { | x => (list{1, ...x}, list{\"\", ...x}) }",
+            "accepted",
+        ),
+        (
+            "let mk = _ => []
+let f = () => switch mk(1) { | x => ([1, x], [\"\"]) }",
+            "2:42",
+        ),
         // The type of a variable from what a parameter is stays one type (4783-4872).
         (
             "let f = x => {let g = () => switch x { | (a, _) => a }; ([g(), 1], [g(), 2])}",
@@ -1292,6 +1304,17 @@ type s = {i: 'b. (p<a>, t<array<'b>>)}
 let mk = _ => list{}
 let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
             "41 9:43, 41 9:43",
+        ),
+        // An annotation is a value from outside too: the outer record gives `'k`.
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: ((y: 'k), {f: mk((z: 'k) => z.x)}, mk(1))}",
+            "41 7:48, 41 7:48",
         ),
     ] {
         let (arena, structure) = parse(text).expect("a program");
@@ -1983,6 +2006,15 @@ fn a_nest_is_not_typed_twice_a_level() {
     println!("beside a parameter: {steps} steps at 15");
     assert_eq!(answer, Ok(()));
     assert!(steps < 20_000, "{steps}");
+    // Nor one level down, where the use is counted: it is the outer attempt's.
+    let below = |depth| {
+        let nest = nest(depth, "1");
+        format!("{NEST}let v = y => {{f: mk({{f: mk((y, {nest}))}})}}")
+    };
+    let (steps, answer) = steps_of(&below(15));
+    println!("below a parameter: {steps} steps at 15");
+    assert_eq!(answer, Ok(()));
+    assert!(steps < 40_000, "{steps}");
     // What uses the parameter is typed again: five deep it is, fifteen declines.
     let outer = |depth| format!("{NEST}let v = y => {}", nest(depth, "y"));
     assert_eq!(steps_of(&outer(5)).1, Ok(()));
