@@ -7,7 +7,7 @@
 use super::graph::{GENERIC, Graph, NONE, Node, TUPLE, Ty};
 use super::publish::publish;
 use super::segment::*;
-use super::template::RELATIVE;
+use super::template::{Child, RELATIVE, child};
 use crate::attribute_payload::AttributePayload;
 use crate::binary_ast::marshal::MarshalFragment;
 use crate::fast_hash::FastState;
@@ -542,10 +542,9 @@ fn resolve_roots(segment: &Segment, schemes: &[Range], count: usize) -> Box<[Sch
             assert!(template.node_len != 0 && root.b == 0 && root.arity() == scheme.len);
             for (k, slot) in target.iter_mut().enumerate() {
                 let reference = segment.template_lists[lists + k];
-                let ty = if reference.0 & RELATIVE != 0 {
-                    reference
-                } else {
-                    segment.template_externals[reference.0 as usize]
+                let ty = match child(reference) {
+                    Child::Own(_) => reference,
+                    Child::Shared(row) => row.node(&segment.template_externals),
                 };
                 *slot = SchemeRoot {
                     template: template_index,
