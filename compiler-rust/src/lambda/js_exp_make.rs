@@ -504,7 +504,7 @@ pub(crate) fn int32_bor(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
 
 pub(crate) fn int32_lsr(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
     if let (Some(lhs), Some(rhs)) = (int_literal(j, left), int_literal(j, right)) {
-        return int_expr(((lhs as u32) >> (rhs as u32)) as i32, j);
+        return int_expr((lhs as u32).wrapping_shr(rhs as u32) as i32, j);
     }
     if bin_parts(j, left, BinOp::Lsr).is_some() && is_zero_int(j, right) {
         return left;

@@ -1232,11 +1232,11 @@ pub fn jm7_int32_lsl(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         je4_bin(b, BinOp::Lsl, left, right)
     }
 }
-/// J-M8, E:596 int32_lsr. Literal shifts have the legacy valid-count domain.
+/// J-M8, E:596 int32_lsr. A count is taken modulo 32, as JavaScript does.
 pub fn jm8_int32_lsr(b: &mut Bir, mut left: NodeId, right: NodeId) -> NodeId {
     loop {
         if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-            let value = ((l as u32) >> (r as u32)) as i32;
+            let value = (l as u32).wrapping_shr(r as u32) as i32;
             p::retain(b, &[left, right], &[]);
             return p::int(b, value);
         }
