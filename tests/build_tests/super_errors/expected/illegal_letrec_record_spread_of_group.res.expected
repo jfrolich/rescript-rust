@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_letrec_record_spread_of_group.res[0m:[2m3:13-28[0m
+
+  1 [2m│[0m type two = {one: unit => int, other: int}
+  2 [2m│[0m 
+  [1;31m3[0m [2m│[0m let rec x = [1;31m{...y, other: 1}[0m
+  4 [2m│[0m and y = {one: () => 1, other: 2}
+  5 [2m│[0m 
+
+  This kind of expression is not allowed as right-hand side of `let rec`

@@ -480,6 +480,7 @@ impl Worker {
             generation: 0,
             publisher: Publisher::default(),
         };
+        worker.w.reset();
         worker.scopes.enter();
         let Worker {
             c,
