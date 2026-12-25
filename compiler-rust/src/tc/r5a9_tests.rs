@@ -15,7 +15,7 @@ use super::expand::MEMO_PRIVATE;
 use super::graph::CONSTR;
 use super::r5a2b_tests::{LIBRARY, generate_named, text_at};
 use super::scope::WarningKind;
-use super::segment::{ExportKind, Segment};
+use super::segment::{ExportKind, RowFieldRow, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
 use super::{Stop, member_oracle, steps};
@@ -400,6 +400,18 @@ const PROGRAMS: &[&str] = &[
     // A type that names itself (CHECKER_REWRITE 10.12, A6).
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
+    // Rows and objects: a declaration keeps the order of its annotation, a value
+    // has names in order (R6b).
+    "type t = [#zebra | #a(int) | #\"b c\"(int, string) | #\"1\"]\nexternal v: [#zebra | #a(int) | #m] = \"%v\"",
+    "type o = {\"zebra\": int, \"a\": string, @set \"m\": float}\nexternal v: {\"z\": int, @set \"a\": o} = \"%v\"",
+    "type b = [< #a | #b(int) | #c > #a #b #c]\ntype rec t = {\"x\": t, \"y\": [#n(t)]}",
+    "type s = [#a | #b(int)]\ntype t = [s | #c]\ntype o = {\"a\": int}\ntype p = {...o, \"c\": s}",
+    "type t = {\"f\": 'a. 'a => 'a, \"g\": 'a. ([> #a] as 'a) => int}",
+    "external f: ([< #b | #a(int) > #b] as 'a) => 'a = \"%f\"\nexternal g: ({..\"x\": int} as 'a) => 'a = \"%g\"",
+    "type p = private [> #b | #a(int)]\ntype q<'a> = private {..\"x\": 'a}\ntype u = (p, q<int>)",
+    "type rec p = private [> #a(q)] and q = {f: p}\ntype after = q",
+    "let a = #b(1)\nlet o = {\"z\": 1, \"a\": #x}\nlet f = x => (x[\"b\"], x[\"a\"])\nlet g = c => c ? #z : #a(1)",
+    "type t = [#a | #b]\nlet f = (x: t) => (x :> [#a | #b | #c])\nlet g = x => (x :> t)",
 ];
 
 #[test]
@@ -420,6 +432,34 @@ fn written_programs_publish_todays_text() {
     }
     println!("{compared} of {} programs compared", PROGRAMS.len());
     assert!(compared >= PROGRAMS.len() - 2, "{compared}");
+}
+
+/// The type of a value is published as `Ctype.normalize_type`
+/// (compiler/ml/ctype.ml:4318-4377) leaves it: its tags by name, and of the types a
+/// tag that may be absent has each one once. The canonical text puts both in order
+/// itself, so that it does not tell.
+#[test]
+fn the_tags_of_a_value_are_published_in_order() {
+    let mut side = NewSide::new();
+    for (text, conjuncts) in [
+        ("let f = x => switch x { | #zebra => 1 | #b => 2 | #a(_) => 3 | #mm => 4 | #k => 5 | #y => 6 }", 1),
+        ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: int = z; x}", 1),
+        ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: string = z; x}", 2),
+    ] {
+        let segment = published(&mut side, text).unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
+        assert!(!segment.signature.variants.is_empty(), "{text}");
+        for row in &segment.signature.variants {
+            let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+            let fields = &segment.signature.row_fields[fields];
+            let name = |field: &RowFieldRow| {
+                let range = segment.signature.strings[field.name as usize];
+                &segment.signature.bytes[range.start as usize..(range.start + range.len) as usize]
+            };
+            assert!(fields.is_sorted_by(|left, right| name(left) < name(right)), "{text}");
+            let most = fields.iter().map(|field| field.types.len).max();
+            assert_eq!(most, Some(conjuncts), "{text}");
+        }
+    }
 }
 
 /// The use of a deprecated value, type or module is a warning, and changes nothing

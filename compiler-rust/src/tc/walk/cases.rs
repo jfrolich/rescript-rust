@@ -6,6 +6,7 @@ use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
 use super::super::pattern::{constructor, is_var};
 use super::super::scope::{BinderKind, USED};
+use super::super::tag_pattern::Taken;
 use super::super::unify::Checker;
 use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, PatIdx};
@@ -115,7 +116,9 @@ impl<'a> Walker<'a> {
 
     /// `type_cases` up to the bodies (4783-4872): every pattern against an instance
     /// of the type matched, then all against each other, then against one more
-    /// instance; then the types of all rows are generalized.
+    /// instance; then the types of all rows are generalized. Patterns that name
+    /// a tag can take a copy of the type (`Walker::type_to_take`), and settle their tags
+    /// before that last instance (`Walker::close_tags`).
     ///
     /// The instances of a type that is not generic are the type itself, and then
     /// the last two steps have nothing to do. OCaml's `unify_var` with a new
@@ -125,8 +128,10 @@ impl<'a> Walker<'a> {
     /// instance when the type is generic, each quadratic in the DEPTH of the type
     /// (`Checker::occur` once a pair, as in OCaml); the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
+        let (matched, taken) = self.type_to_take(cases.iter().map(|case| case.pc_lhs), matched);
         let generic = self.node_of(matched).level == GENERIC;
         let propagate = generic || !self.one_variable(cases);
+        let tags = self.w.pats.tags.len() as u32;
         if propagate {
             self.annot.c.g.begin_def();
         }
@@ -134,10 +139,14 @@ impl<'a> Walker<'a> {
         self.w.values.push(variables);
         let rows = self.w.pats.rows.len();
         let first = self.w.cases.len();
+        let one = match generic && cases.len() > 1 {
+            true => self.take_once(cases.iter().map(|case| case.pc_lhs), matched, taken),
+            false => None,
+        };
         for case in cases {
             #[cfg(test)]
             super::super::steps::tick();
-            let expected = self.instance_of(matched);
+            let expected = one.unwrap_or_else(|| self.take(matched, taken));
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(case.pc_lhs, expected, BinderKind::Variable)?;
@@ -157,12 +166,18 @@ impl<'a> Walker<'a> {
         let one = type_of(self.w, 0);
         for (at, case) in cases.iter().enumerate().skip(1) {
             let ty = type_of(self.w, at);
-            if ty != one {
+            // A variable that the first pattern bound is one with its type.
+            let g = &mut self.annot.c.g;
+            if g.repr(ty) != g.repr(one) && !self.annot.c.unify_uses(ty, one) {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }
+        let end = self.w.pats.tags.len() as u32;
+        self.close_tags(first as u32..(first + cases.len()) as u32, tags..end)?;
+        self.keep_tags(self.w.cases[first].pat, tags, (matched, taken));
         let forced = self.annot.force();
         self.annotated(forced)?;
+        // The copy is generic, so that this is 4871's `erase_either` too.
         if generic {
             let instance = self.instance_of(matched);
             self.unify_pat(cases[0].pc_lhs, one, instance)?;
@@ -199,10 +214,15 @@ impl<'a> Walker<'a> {
                 return Ok(());
             }
         }
+        let (ty, taken) = self.type_to_take(std::iter::once(pattern), ty);
+        let generic = generic || taken == Taken::Opened;
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
-        let expected = self.instance_of(ty);
+        let tags = self.w.pats.tags.len() as u32;
+        let expected = self.take(ty, taken);
         let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        self.close_tags_of(pat, tags..self.w.pats.tags.len() as u32)?;
+        self.keep_tags(pat, tags, (ty, taken));
         let forced = self.annot.force();
         self.annotated(forced)?;
         if generic {
@@ -211,6 +231,23 @@ impl<'a> Walker<'a> {
             self.unify_pat(pattern, own, instance)?;
         }
         self.leave_patterns(rows);
+        Ok(())
+    }
+
+    /// [`Walker::close_tags`] for the one pattern `pat`, whose tags are
+    /// `tags`.
+    pub(super) fn close_tags_of(&mut self, pat: u32, tags: Range<u32>) -> Result<(), Stop> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let first = self.w.cases.len() as u32;
+        self.w.cases.push(Case {
+            pat,
+            guard: NONE,
+            loc: self.w.pats.locs[pat as usize],
+        });
+        self.close_tags(first..first + 1, tags)?;
+        self.w.cases.pop();
         Ok(())
     }
 
@@ -302,6 +339,7 @@ impl<'a> Walker<'a> {
             return Ok(Partial::Total);
         }
         self.annot.c.g.begin_def();
+        let ty = self.checked_type(self.w.cases[cases.start as usize].pat, ty);
         let ty = kept_type(self.annot.c, ty);
         let loc = self.location(node);
         let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;
