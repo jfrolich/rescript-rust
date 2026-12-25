@@ -637,6 +637,31 @@ fn application_width_and_nested_calls_have_linear_step_counts() {
     }
 }
 
+/// `f(null)(null)..`: the arity of each callee is asked for, and the one inside it
+/// was found before. Without that the steps grow with the square of the depth.
+#[test]
+fn the_arity_of_a_callee_that_is_a_call_is_found_once() {
+    use crate::lambda::{ApInfo, LamLoc};
+    for calls in [1_000, 10_000] {
+        let mut source = LamArena::new();
+        let mut root = source.var(Ident::new("f", 1, IdentFlags::NONE));
+        for _ in 0..calls {
+            let arg = source.const_(C::JsNull);
+            root = source.apply_raw(root, &[arg], ApInfo { loc: LamLoc::NONE });
+        }
+        let input = bridge::import_lambda(&source, root).unwrap();
+        let root = input.root;
+        let mut state = State::new(input);
+        let steps = crate::tc::steps::scope(|| {
+            let probed = state.probe(Cx::value(), root).unwrap();
+            state.complete(Cx::value(), probed);
+        });
+        // Every callee but the first is a call: itself, and what it leaves of its own
+        // callee, which the first of them reads.
+        assert!((calls..=4 * calls).contains(&steps), "{calls} calls, {steps} steps");
+    }
+}
+
 #[test]
 fn method_receiver_is_held_without_detaching_method() {
     use crate::lambda::{ApInfo, LamLoc, lam_primitive::Primitive};
@@ -965,10 +990,9 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// The text of `program` after the passes `order` of the backend in use, by
 /// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
 /// dead, as check mode does before it compares (`before`); 8 makes a dead
-/// record rest the statement of its value, as pass 3 does where it maps one:
-/// it does not map the function literals among the arguments of a call it
-/// inlines; 9, after pass 4, spells every read of a field of such a rest
-/// `undeclared`; 10 is pass 5 in a unit that preserves JSX.
+/// declaration with an effect the statement of its value, as pass 3 does where
+/// it maps one: it does not map the function literals among the arguments of a
+/// call it inlines; 10 is pass 5 in a unit that preserves JSX.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -986,49 +1010,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 program
             }
             8 => {
-                struct DeadRests;
-                impl crate::js_ir::walk::Mapper for DeadRests {
-                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
-                        if let StmtKind::Variable(v) = j.sk(statement)
-                            && j.var(v).ident_info.used_stats == crate::js_ir::op::UsedStats::DeadNonPure
-                            && let Some(value) = j.var(v).value
-                            && matches!(j.ek(value), crate::js_ir::arena::ExprKind::RecordRest(..))
-                        {
-                            return j.rekind_stmt(statement, StmtKind::Exp(value));
-                        }
-                        crate::js_ir::walk::map_statement_children(self, j, statement)
-                    }
-                }
-                let block = std::mem::take(&mut program.program.block);
-                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut DeadRests, &mut program.program.arena, &block);
-                program
-            }
-            9 => {
-                #[derive(Default)]
-                struct FieldsOfDeadRests(ahash::AHashSet<Ident>);
-                impl crate::js_ir::walk::Mapper for FieldsOfDeadRests {
-                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
-                        use crate::js_ir::op::UsedStats::{DeadNonPure, DeadPure};
-                        if let StmtKind::Variable(v) = j.sk(statement)
-                            && matches!(j.var(v).ident_info.used_stats, DeadNonPure | DeadPure)
-                            && let Some(value) = j.var(v).value
-                            && let crate::js_ir::arena::ExprKind::RecordRest(fields, _) = j.ek(value)
-                        {
-                            self.0.extend(j.rest(fields).iter().filter_map(|field| field.ident));
-                        }
-                        crate::js_ir::walk::map_statement_children(self, j, statement)
-                    }
-                    fn expression(&mut self, j: &mut crate::js_ir::arena::JsArena, e: crate::js_ir::arena::Expr) -> crate::js_ir::arena::Expr {
-                        if let crate::js_ir::arena::ExprKind::Var(id) = j.ek(e)
-                            && self.0.contains(&j.ident(id))
-                        {
-                            return crate::js_ir::build::exp::var(Ident::create_persistent("undeclared"), j);
-                        }
-                        crate::js_ir::walk::map_expression_children(self, j, e)
-                    }
-                }
-                let block = std::mem::take(&mut program.program.block);
-                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut FieldsOfDeadRests::default(), &mut program.program.arena, &block);
+                crate::lambda::js_pass_tailcall_inline::state_dead_effects(&mut program.program);
                 program
             }
             _ => unreachable!("pass number"),
@@ -2032,7 +2014,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         .collect();
     let modules: Vec<Ident> = bir.pools.j_modules.iter().map(|module| module.id).collect();
     let free = names::free_lists(&crate::bir::j::rows::Rows::default(), bir, &lowered.program.idents);
-    let exported = bridge_j::export_lowered(&lowered.program).expect("lowered program exports").program;
+    let bridge_j::Exported { program: exported, qualified } = bridge_j::export_lowered(&lowered.program).expect("lowered program exports");
     let mut program = LambdaCompiler::bir_coerced_program(
         exported.program.arena,
         exported.program.block,
@@ -2040,6 +2022,8 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         lowered.coerced.reservations.clone(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
+    // The pass runs on qualified references, as in check mode.
+    bridge_j::qualify(&mut program, &qualified);
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {

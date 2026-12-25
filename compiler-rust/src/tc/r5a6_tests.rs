@@ -22,11 +22,10 @@ fn generated_rings_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1152,
+            accepted: 1162,
             refused: 1338,
-            tied: 10,
             mutual: 863,
-            mutual_accepted: 719,
+            mutual_accepted: 720,
             ..Tally::default()
         }
     );
@@ -41,11 +40,10 @@ fn generated_hidden_rings_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 2030,
+            accepted: 2049,
             refused: 451,
-            tied: 19,
             mutual: 917,
-            mutual_accepted: 824,
+            mutual_accepted: 825,
             ..Tally::default()
         }
     );
@@ -56,25 +54,23 @@ fn generated_hidden_rings_agree_with_todays_checker() {
 #[test]
 fn a_parameter_passed_through_an_abbreviation_is_that_parameter() {
     let mut side = NewSide::new();
-    let (mut accepted, mut refused, mut tied) = (0, 0, 0);
+    let (mut accepted, mut refused) = (0, 0);
     for hidden in [false, true] {
         for seed in 0..2500 {
             let [wrapped, plain] = generate_wrapped_ring(seed, hidden);
             if wrapped == plain {
                 continue;
             }
-            let judges = !tied_member(&plain);
             let (text, plain) = (source(&wrapped), source(&plain));
             match (side.judge(&text), old_judge(&plain)) {
                 (Verdict::Accepted(_), Verdict::Accepted(_)) => accepted += 1,
                 (Verdict::Rejected, Verdict::Rejected) => refused += 1,
-                (Verdict::Accepted(_), Verdict::Rejected) if !judges => tied += 1,
                 (new, old) => panic!("{text}new: {new:?}\ntoday, unwrapped: {old:?}"),
             }
         }
     }
-    println!("wrapped: accepted {accepted} refused {refused} tied {tied}");
-    assert_eq!((accepted, refused, tied), (1297, 770, 2));
+    println!("wrapped: accepted {accepted} refused {refused}");
+    assert_eq!((accepted, refused), (1299, 770));
 }
 
 // ---------------------------------------------------------------------------
@@ -405,17 +401,9 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
 ];
 
-/// Today's checker calls `un<s, t>` a cycle (CHECKER_DEPARTURES, G), and it
-/// unifies no stub (`r5a3_tests`), which the last two need.
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type un<'a, 'b> = ('a as 'b)\ntype s = int\ntype rec t = un<s, t>",
-    "type r<'a, 'b> = {x: ('a as 'b)}\ntype s = int\ntype rec t = {y: r<u, s>} and u = s",
-    "type r<'a, 'b> = {x: ('a as 'b)}\ntype g<'a> = int\ntype rec t = g<r<t, int>>",
-];
-
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS);
 }
 
 // ---------------------------------------------------------------------------

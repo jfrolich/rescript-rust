@@ -1852,41 +1852,17 @@ impl QualifiedModuleComponents {
             SignatureItem::SigModule(id, md, _) => (*id, md.clone()),
             _ => return None,
         };
-        if let Some((raw_id, raw_md, raw_parent_sig, raw_parent_path)) =
-            self_alias_raw_parent_module_item(&self.access_path, name, runtime_pos, &md, ctx)
-        {
-            // OCaml compiler/ml/env.ml:1568 stores component module
-            // declarations as `EnvLazy.create (sub, md)`, where `md` is the
-            // raw parent signature item from env.ml:1530-1578. A strengthened
-            // persistent child can appear here as a self alias, but forcing the
-            // thunk must still apply compiler/ml/subst.ml:352-400 to the raw
-            // child signature and consume those child binder stamps.
-            let (raw_id, md) = force_component_module_declaration_thunk(
-                self.access_path.as_ref(),
-                name,
-                self.access_path.as_ref(),
-                &raw_parent_sig,
-                raw_id,
-                raw_md,
-                ctx,
-            );
-            self.tables
-                .qualified_modules
-                .borrow_mut()
-                .insert(name.to_string(), (raw_id, md.clone()));
-            // OCaml compiler/ml/env.ml:1568 stores one lazy module-declaration
-            // thunk for the raw component item, and env.ml:1517-1519 can reach
-            // that same thunk through a strengthened alias path after
-            // env.ml:1435-1449 `scrape_alias`. Rust has separate component
-            // views for paths such as `Webapi.Fetch` and `Webapi__Fetch`; cache
-            // the forced declaration under the raw parent too so a later direct
-            // raw lookup observes the already-forced OCaml thunk instead of
-            // running compiler/ml/subst.ml:351-400 a second time.
-            if !raw_parent_path.same(self.access_path.as_ref()) {
-                ctx.register_qualified_module_decl(&raw_parent_path, name, raw_id, md.clone());
-            }
-            return Some((runtime_pos, raw_id, md));
-        }
+        // A child of an alias is declared as an alias of the target's child
+        // (`Mtype.strengthen_decl`, compiler/ml/mtype.ml:93-97), never of
+        // itself.
+        debug_assert!(
+            !module_decl_is_self_alias_for_access_path(
+                &md,
+                &submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md)
+            ),
+            "{name} of {} is declared as an alias of itself",
+            self.access_path.name()
+        );
         // OCaml compiler/ml/env.ml:1568 stores component modules as
         // EnvLazy thunks, and forcing them through env.ml:475 applies
         // `Subst.modtype sub md.md_type`. For `Mty_signature`, that reaches
@@ -1978,101 +1954,6 @@ pub(crate) fn force_component_module_declaration_thunk(
     let md = Arc::new(md);
     ctx.register_qualified_module_decl(cache_parent_path, child_name, id, md.clone());
     (id, md)
-}
-
-fn push_path_unique(candidates: &mut Vec<Path>, candidate: Path) {
-    if !candidates.iter().any(|existing| existing.same(&candidate)) {
-        candidates.push(candidate);
-    }
-}
-
-fn raw_sig_candidate_paths_for_access_path(
-    access_path: &Path,
-    ctx: &super::context::TypeContext,
-) -> Vec<Path> {
-    let Ok((head, _components)) = access_path.flatten() else {
-        return Vec::new();
-    };
-    if !(head.is_persistent() || head.stamp() == 0) {
-        return Vec::new();
-    }
-
-    let mut candidates = Vec::new();
-    // OCaml compiler/ml/env.ml:1517 scrapes the alias target before
-    // env.ml:1530 `prefix_idents`; env.ml:1567-1578 then stores child
-    // declaration/component thunks from that raw signature item. Rust records
-    // the same alias-source-to-selected-component relation when building the
-    // component table, so raw backing signatures come from the captured alias
-    // declaration rather than flattened path spelling.
-    for alias_source in ctx.alias_sources_for_component_path(access_path) {
-        push_path_unique(&mut candidates, alias_source);
-    }
-    push_path_unique(&mut candidates, Path::pident(*head));
-    candidates
-}
-
-fn self_alias_raw_parent_module_item(
-    access_path: &Path,
-    module_name: &str,
-    runtime_pos: usize,
-    md: &ModuleDeclaration,
-    ctx: &super::context::TypeContext,
-) -> Option<(Ident, ModuleDeclaration, Signature, Path)> {
-    let selected_path = submodule_lookup_path(access_path, module_name, runtime_pos, md);
-    let is_self_alias = matches!(
-        &md.md_type,
-        super::decl::ModuleType::MtyAlias(_, target)
-            if target.same(&selected_path)
-                || alias_target_matches_raw_parent_child(target, access_path, module_name, ctx)
-    );
-    if !is_self_alias {
-        return None;
-    }
-
-    raw_sig_candidate_paths_for_access_path(access_path, ctx)
-        .into_iter()
-        .filter_map(|raw_parent_path| {
-            let PathView::Pident(id) = raw_parent_path.view() else {
-                return None;
-            };
-            if !(id.is_persistent() || id.stamp() == 0) {
-                return None;
-            }
-            let raw_parent_sig = ctx.find_raw_module_sig(id.name())?;
-            Some((raw_parent_sig, raw_parent_path))
-        })
-        .find_map(|(raw_parent_sig, raw_parent_path)| {
-            raw_parent_sig.iter().find_map(|item| match item {
-                SignatureItem::SigModule(id, raw_md, _) if id.name() == module_name => Some((
-                    *id,
-                    raw_md.clone(),
-                    (*raw_parent_sig).clone(),
-                    raw_parent_path,
-                )),
-                _ => None,
-            })
-        })
-}
-
-fn alias_target_matches_raw_parent_child(
-    target: &Path,
-    access_path: &Path,
-    module_name: &str,
-    ctx: &super::context::TypeContext,
-) -> bool {
-    if target.last() != module_name {
-        return false;
-    }
-    let Some(parent) = target.parent() else {
-        return false;
-    };
-    if parent.same(access_path) {
-        return true;
-    }
-
-    raw_sig_candidate_paths_for_access_path(access_path, ctx)
-        .into_iter()
-        .any(|candidate| parent.same(&candidate))
 }
 
 fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &Path) -> bool {

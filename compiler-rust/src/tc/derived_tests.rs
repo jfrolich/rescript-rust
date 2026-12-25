@@ -4,6 +4,7 @@
 use super::decl_oracle::{
     Library, NewSide, Rng, Verdict, old_options, todays_answer_with, unit_of, without_positions,
 };
+use super::report_tests::{RAISED, reports_of, todays_reports_with};
 use super::unit::{Opens, Unit};
 use super::walk_oracle::{Ways, new_values_of, values_of};
 use super::{Stop, steps};
@@ -26,6 +27,20 @@ fn options(opens: &[String], plans: bool) -> CompilerOptions {
         ..old_options()
     }
 }
+
+/// Codecs of another unit, after `RECORD_LIBRARY`: of an alias of the JSON type, of an
+/// alias that is none, and deprecated ones.
+const OWNER: &str = "open Lib
+type j = JSON.t
+let j_encodeJson = (v: j): JSON.t => v
+let j_decode = (v: JSON.t): Spice.result<j> => Ok(v)
+type n = int
+let n_encodeJson = Spice.intToJson
+let n_decode = Spice.intFromJson
+type old = int
+@deprecated(\"encoder gone\") let old_encodeJson = Spice.intToJson
+@deprecated(\"decoder gone\") let old_decode = Spice.intFromJson
+";
 
 /// `text` after the front end.
 fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
@@ -121,7 +136,7 @@ fn an_application_of_a_constructor_has_the_types_of_its_general_form() {
 
 #[test]
 fn a_record_and_a_variant_have_the_types_of_their_general_form() {
-    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let around = Around::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
     let mut side = around.library.worker();
     for text in [
         "@spice type t = {x: int}",
@@ -132,7 +147,10 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
         "@spice type a = {x: int}\n@spice.encode type b = {x: int, y: string}",
         "@spice type t = A | B(int) | C(string, array<int>)",
         "@spice type a = A(int)\n@spice type b = A(string) | B(a)",
-        "@spice type rows = array<JSON.t>",
+        "@spice type t = {a: JSON.t, b: array<int>}",
+        "@spice type j = JSON.t",
+        "@spice type rows = array<Owner.n>",
+        "@spice type t = {a: Owner.n, b: option<Owner.j>}",
     ] {
         around.agrees(&mut side, text);
     }
@@ -148,7 +166,7 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
         ("Lib", LIBRARY),
         ("Curried", &format!("open Lib\n{curried}")),
     ]);
-    let records = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let records = Around::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
     let mut cases = vec![(&curried, "@spice.encode type t = array<A.t>")];
     cases.extend(FAILING.map(|text| (&plain, text)));
     cases.extend(
@@ -156,17 +174,15 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
             "type mine = Ok(int) | Bad\n@spice type r = {a: int}",
             "@spice type t = {@spice.default(\"x\") b: int}",
             "type plain = {p: int}\n@spice type t = {a: plain}",
-            "@spice type j = JSON.t\n@spice type rows = array<j>",
+            "@spice type rows = array<Owner.j>",
+            "@spice type rows = option<array<Owner.j>>",
         ]
         .map(|text| (&records, text)),
     );
     for (around, text) in cases {
         let mut side = around.library.worker();
         let (answer, items) = around.new_checker(&mut side, text, true);
-        if items == 0 {
-            println!("no plan: {text}");
-            continue;
-        }
+        assert!(items > 0, "{text}: no plan");
         assert_eq!(answer, Err(Stop::General), "{text}");
         let after = "@spice.decode type t = array<string>";
         let expected = around
@@ -180,7 +196,41 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
     }
 }
 
-/// A type a codec exists for, or, one time in forty, one without.
+/// Something deprecated that only an obligation uses is reported as in the general
+/// form.
+#[test]
+fn an_obligation_reports_what_is_deprecated() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
+    let mut side = around.library.worker();
+    let options = CompilerOptions {
+        warning_specs: vec![RAISED.to_string()],
+        ..options(&around.opens, false)
+    };
+    for text in [
+        "@spice type t = array<Owner.old>",
+        "@spice type t = {a: Owner.old, b: option<old>}",
+        "@spice.decode type t = A(old) | B",
+    ] {
+        let (arena, structure) = front(text, true);
+        assert!(arena.plans().item_count() > 0, "{text}: no plan");
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let new = reports_of(&mut side, &unit, text);
+        assert!(!new.is_empty(), "{text}");
+        assert_eq!(
+            new,
+            todays_reports_with(&around.library, &options, text),
+            "{text}"
+        );
+    }
+}
+
+/// A type a codec exists for, or now and then one without.
 fn some_type(random: &mut Rng, known: &[String], depth: u32) -> String {
     let count = if depth == 0 { 6 } else { 10 };
     match random.below(count) {

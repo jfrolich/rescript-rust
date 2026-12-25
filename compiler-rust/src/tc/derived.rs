@@ -251,9 +251,9 @@ impl<'a> Walker<'a> {
     /// compiler/ml/typecore.ml:5138-5145). None has a place, and so none has an
     /// unused warning (`check_usage`, compiler/ml/env.ml:1774).
     ///
-    /// The attributes of a binding are `@warning`s, and are not read: a unit that uses
-    /// something deprecated declines, and no other warning has the set of its place
-    /// yet. (R5b-5 opens them as a set)
+    /// The attribute of a binding is the derive's `@warning("-32")` and is not read: a
+    /// binding of an item is not armed for that warning, and an obligation raises
+    /// others only.
     ///
     /// `Stop::General` when an obligation does not hold, whatever error its lookup
     /// left in `WalkState::error`; `Stop::Declined` when one needs what is not
@@ -638,7 +638,7 @@ impl<'a> Walker<'a> {
             return Err(Stop::General);
         };
         let key = Key::new(self.name(*text), namespace);
-        if self.decls.uses.warn_ambiguous {
+        if self.annot.scopes.warning_sets.on(41) {
             let scopes = &*self.annot.scopes;
             let mut candidates = scopes.candidates_of(None, key);
             if scopes.next_candidate(&mut candidates).is_some()

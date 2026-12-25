@@ -589,17 +589,20 @@ impl fmt::Display for Warning {
 /// Warning configuration.
 ///
 /// Controls which warnings are active and which are treated as errors.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarningConfig {
-    /// Which warnings are active (indexed by warning number).
-    active: [bool; MAX_WARNING_NUMBER],
-    /// Which warnings are errors (indexed by warning number).
-    errors: [bool; MAX_WARNING_NUMBER],
+    /// Which warnings are active: bit `n` is warning `n`.
+    active: u128,
+    /// Which warnings are errors: bit `n` is warning `n`.
+    errors: u128,
     /// Whether warnings are disabled globally.
     disabled: bool,
 }
 
 const MAX_WARNING_NUMBER: usize = 113;
+
+/// The bit of every warning.
+const ALL_BITS: u128 = (1 << MAX_WARNING_NUMBER) - 1;
 
 impl Default for WarningConfig {
     fn default() -> Self {
@@ -608,20 +611,40 @@ impl Default for WarningConfig {
 }
 
 impl WarningConfig {
-    /// Create a new warning configuration with defaults.
-    pub fn new() -> Self {
-        let mut config = Self {
-            active: [true; MAX_WARNING_NUMBER],
-            errors: [false; MAX_WARNING_NUMBER],
+    /// The warnings of a compile without settings: `defaults_w` and
+    /// `defaults_warn_error` (compiler/ext/bsc_warnings.ml:46-48),
+    /// `+a-4-9-20-41-102` and `-a+5+101+109`. The settings of the command line
+    /// and of attributes are applied to it. O(1).
+    pub const fn new() -> Self {
+        Self {
+            active: ALL_BITS & !numbers(&[4, 9, 20, 41, 102]),
+            errors: numbers(&[5, 101, 109]),
             disabled: false,
-        };
-        // Match OCaml compiler/ext/bsc_warnings.ml:46-48. ReScript starts
-        // from `+a-4-9-20-41-102` and warning-as-error `-a+5+101+109`;
-        // later -w/-warn-error flags are layered on top by
-        // Warnings.parse_options in compiler/ext/warnings.ml.
-        config.parse("+a-4-9-20-41-102").ok();
-        config.parse_as_error("-a+5+101+109").ok();
-        config
+        }
+    }
+
+    /// Every warning on, none an error.
+    pub const fn everything() -> Self {
+        Self::all_but(&[])
+    }
+
+    /// Every warning on but those in `off`, none an error.
+    pub const fn all_but(off: &[u8]) -> Self {
+        Self {
+            active: ALL_BITS & !numbers(off),
+            errors: 0,
+            disabled: false,
+        }
+    }
+
+    /// O(1): whether warning `number` is active.
+    pub const fn is_on(&self, number: u8) -> bool {
+        !self.disabled && has(self.active, number as usize)
+    }
+
+    /// O(1): whether warning `number` is an error when it is raised.
+    pub const fn is_error_number(&self, number: u8) -> bool {
+        !self.disabled && has(self.errors, number as usize)
     }
 
     /// Disable all warnings.
@@ -634,8 +657,7 @@ impl WarningConfig {
         if self.disabled {
             return false;
         }
-        let n = warning.number() as usize;
-        n < self.active.len() && self.active[n]
+        has(self.active, warning.number() as usize)
     }
 
     /// Check if a warning is an error.
@@ -643,8 +665,7 @@ impl WarningConfig {
         if self.disabled {
             return false;
         }
-        let n = warning.number() as usize;
-        n < self.errors.len() && self.errors[n]
+        has(self.errors, warning.number() as usize)
     }
 
     /// OCaml `Warnings.parse_options false` (compiler/ext/warnings.ml:250-254):
@@ -671,17 +692,39 @@ impl WarningConfig {
     }
 }
 
+/// The bits of the warnings in `list`.
+const fn numbers(list: &[u8]) -> u128 {
+    let mut set = 0;
+    let mut at = 0;
+    while at < list.len() {
+        set |= 1 << list[at];
+        at += 1;
+    }
+    set
+}
+
+/// The bits of the warnings `first..=last`, without those beyond the last
+/// warning. O(1).
+const fn span(first: usize, last: usize) -> u128 {
+    if first > last || first > LAST_WARNING_NUMBER {
+        return 0;
+    }
+    let beyond = LAST_WARNING_NUMBER.saturating_sub(last);
+    (ALL_BITS >> beyond) & (u128::MAX << first)
+}
+
+/// O(1): bit `n` of `set`; no warning beyond the last is in one.
+const fn has(set: u128, n: usize) -> bool {
+    n < MAX_WARNING_NUMBER && (set >> n) & 1 != 0
+}
+
 /// OCaml `Warnings.last_warning_number` (compiler/ext/warnings.ml:134).
 const LAST_WARNING_NUMBER: usize = MAX_WARNING_NUMBER - 1;
 
 /// OCaml `Warnings.parse_opt` (compiler/ext/warnings.ml:192-248). `flags` is
-/// `error` when `errflag` is set and `active` otherwise.
-fn parse_opt(
-    error: &mut [bool],
-    active: &mut [bool],
-    errflag: bool,
-    s: &[u8],
-) -> Result<(), String> {
+/// `error` when `errflag` is set and `active` otherwise. A letter or a range is
+/// one operation on each set: O(bytes of `s`), whatever it names.
+fn parse_opt(error: &mut u128, active: &mut u128, errflag: bool, s: &[u8]) -> Result<(), String> {
     #[derive(Clone, Copy)]
     enum Action {
         Set,
@@ -689,18 +732,14 @@ fn parse_opt(
         SetAll,
     }
     let ill_formed = || Err("Ill-formed list of warnings".to_string());
-    let mut apply = |action: Action, n: usize| {
-        if n >= active.len() {
-            return;
-        }
+    let mut apply = |action: Action, set: u128| {
+        let flags = if errflag { &mut *error } else { &mut *active };
         match action {
-            Action::Set if errflag => error[n] = true,
-            Action::Set => active[n] = true,
-            Action::Clear if errflag => error[n] = false,
-            Action::Clear => active[n] = false,
+            Action::Set => *flags |= set,
+            Action::Clear => *flags &= !set,
             Action::SetAll => {
-                active[n] = true;
-                error[n] = true;
+                *active |= set;
+                *error |= set;
             }
         }
     };
@@ -716,16 +755,12 @@ fn parse_opt(
     while i < s.len() {
         let action = match s[i] {
             c @ b'A'..=b'Z' => {
-                for &n in letter_warnings(c.to_ascii_lowercase() as char) {
-                    apply(Action::Set, n);
-                }
+                apply(Action::Set, letter_warnings(c));
                 i += 1;
                 continue;
             }
             c @ b'a'..=b'z' => {
-                for &n in letter_warnings(c as char) {
-                    apply(Action::Clear, n);
-                }
+                apply(Action::Clear, letter_warnings(c));
                 i += 1;
                 continue;
             }
@@ -751,17 +786,11 @@ fn parse_opt(
                 } else {
                     (next, n1)
                 };
-                let mut n = n1;
-                while n <= n2.min(LAST_WARNING_NUMBER) {
-                    apply(action, n);
-                    n += 1;
-                }
+                apply(action, span(n1, n2));
                 i = next;
             }
             c @ (b'A'..=b'Z' | b'a'..=b'z') => {
-                for &n in letter_warnings(c.to_ascii_lowercase() as char) {
-                    apply(action, n);
-                }
+                apply(action, letter_warnings(c));
                 i += 1;
             }
             _ => return ill_formed(),
@@ -770,37 +799,22 @@ fn parse_opt(
     Ok(())
 }
 
-/// Warning numbers 1..=LAST_WARNING_NUMBER, for the letter `a`.
-const ALL_WARNINGS: [usize; LAST_WARNING_NUMBER] = {
-    let mut all = [0; LAST_WARNING_NUMBER];
-    let mut i = 0;
-    while i < LAST_WARNING_NUMBER {
-        all[i] = i + 1;
-        i += 1;
-    }
-    all
-};
-
-/// Get warning numbers for a letter abbreviation.
-fn letter_warnings(letter: char) -> &'static [usize] {
-    match letter {
-        'a' => &ALL_WARNINGS,
-        'c' => &[],
-        'd' => &[3],
-        'e' => &[4],
-        'f' => &[5],
-        'k' => &[32, 33, 34, 35, 37, 38, 39],
-        'l' => &[],
-        'm' => &[],
-        'p' => &[8],
-        'r' => &[9],
-        's' => &[],
-        'u' => &[11, 12],
-        'v' => &[],
-        'x' => &[20, 21, 22, 23, 30],
-        'y' => &[26],
-        'z' => &[27],
-        _ => &[],
+/// The warnings of a letter, of either case (`letter`,
+/// compiler/ext/warnings.ml). O(1).
+const fn letter_warnings(letter: u8) -> u128 {
+    match letter.to_ascii_lowercase() {
+        b'a' => const { span(1, LAST_WARNING_NUMBER) },
+        b'd' => const { numbers(&[3]) },
+        b'e' => const { numbers(&[4]) },
+        b'f' => const { numbers(&[5]) },
+        b'k' => const { numbers(&[32, 33, 34, 35, 37, 38, 39]) },
+        b'p' => const { numbers(&[8]) },
+        b'r' => const { numbers(&[9]) },
+        b'u' => const { numbers(&[11, 12]) },
+        b'x' => const { numbers(&[20, 21, 22, 23, 30]) },
+        b'y' => const { numbers(&[26]) },
+        b'z' => const { numbers(&[27]) },
+        _ => 0,
     }
 }
 
@@ -833,10 +847,10 @@ mod tests {
         let mut config = WarningConfig::new();
         config.parse("+1-2@3").unwrap();
 
-        assert!(config.active[1]);
-        assert!(!config.active[2]);
-        assert!(config.active[3]);
-        assert!(config.errors[3]);
+        assert!(has(config.active, 1));
+        assert!(!has(config.active, 2));
+        assert!(has(config.active, 3));
+        assert!(has(config.errors, 3));
     }
 
     #[test]
@@ -845,18 +859,18 @@ mod tests {
         config.parse("-26").unwrap();
         config.parse_as_error("+26").unwrap();
 
-        assert!(!config.active[26]);
-        assert!(config.errors[26]);
+        assert!(!has(config.active, 26));
+        assert!(has(config.errors, 26));
 
         config.parse_as_error("-26").unwrap();
 
-        assert!(!config.active[26]);
-        assert!(!config.errors[26]);
+        assert!(!has(config.active, 26));
+        assert!(!has(config.errors, 26));
 
         config.parse_as_error("@26").unwrap();
 
-        assert!(config.active[26]);
-        assert!(config.errors[26]);
+        assert!(has(config.active, 26));
+        assert!(has(config.errors, 26));
     }
 
     #[test]
@@ -864,6 +878,207 @@ mod tests {
         let mut config = WarningConfig::new();
         config.parse("-1..10").unwrap();
 
-        assert!(config.active[1..=10].iter().all(|active| !active));
+        assert!((1..=10).all(|n| !has(config.active, n)));
+    }
+
+    /// `defaults_w` and `defaults_warn_error` of compiler/ext/bsc_warnings.ml:46-48.
+    #[test]
+    fn the_default_is_that_of_its_texts() {
+        let mut config = WarningConfig::everything();
+        config.parse("+a-4-9-20-41-102").unwrap();
+        config.parse_as_error("-a+5+101+109").unwrap();
+        assert_eq!(WarningConfig::new(), config);
+    }
+
+    /// `Warnings.letter` (compiler/ext/warnings.ml).
+    fn letter_by_number(letter: u8) -> Vec<usize> {
+        match letter.to_ascii_lowercase() {
+            b'a' => (1..=112).collect(),
+            b'd' => vec![3],
+            b'e' => vec![4],
+            b'f' => vec![5],
+            b'k' => vec![32, 33, 34, 35, 37, 38, 39],
+            b'p' => vec![8],
+            b'r' => vec![9],
+            b'u' => vec![11, 12],
+            b'x' => vec![20, 21, 22, 23, 30],
+            b'y' => vec![26],
+            b'z' => vec![27],
+            _ => vec![],
+        }
+    }
+
+    /// `parse_opt` as OCaml has it: warning after warning. `None` for a list that
+    /// is ill formed. What it returns is `(active, errors)`.
+    fn by_number(from: &WarningConfig, errflag: bool, s: &[u8]) -> Option<(u128, u128)> {
+        let (mut active, mut errors) = (from.active, from.errors);
+        let mut apply = |modifier: u8, n: usize| {
+            if n > 112 {
+                return;
+            }
+            let flags = if errflag { &mut errors } else { &mut active };
+            match modifier {
+                b'+' => *flags |= 1 << n,
+                b'-' => *flags &= !(1 << n),
+                _ => {
+                    active |= 1 << n;
+                    errors |= 1 << n;
+                }
+            }
+        };
+        let number = |mut i: usize| {
+            let mut n = 0usize;
+            while i < s.len() && s[i].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((s[i] - b'0') as usize);
+                i += 1;
+            }
+            (i, n)
+        };
+        let mut i = 0;
+        while i < s.len() {
+            let modifier = s[i];
+            if modifier.is_ascii_alphabetic() {
+                let sign = if modifier.is_ascii_uppercase() {
+                    b'+'
+                } else {
+                    b'-'
+                };
+                for n in letter_by_number(modifier) {
+                    apply(sign, n);
+                }
+                i += 1;
+                continue;
+            }
+            if !matches!(modifier, b'+' | b'-' | b'@') {
+                return None;
+            }
+            i += 1;
+            let c = *s.get(i)?;
+            if c.is_ascii_alphabetic() {
+                for n in letter_by_number(c) {
+                    apply(modifier, n);
+                }
+                i += 1;
+            } else if c.is_ascii_digit() {
+                let (next, first) = number(i);
+                let mut last = first;
+                i = next;
+                if next + 2 < s.len() && &s[next..next + 2] == b".." {
+                    (i, last) = number(next + 2);
+                    if last < first {
+                        return None;
+                    }
+                }
+                for n in first..=last.min(112) {
+                    apply(modifier, n);
+                }
+            } else {
+                return None;
+            }
+        }
+        Some((active, errors))
+    }
+
+    /// Apply `list` to `config` in both ways, and give whether it is well formed.
+    fn agrees(config: &mut WarningConfig, errflag: bool, list: &str) -> bool {
+        let before = config.clone();
+        let expected = by_number(config, errflag, list.as_bytes());
+        let said = config.parse_options(errflag, list);
+        assert_eq!(said.is_ok(), expected.is_some(), "{list}");
+        let (active, errors) = expected.unwrap_or((before.active, before.errors));
+        assert_eq!((config.active, config.errors), (active, errors), "{list}");
+        expected.is_some()
+    }
+
+    #[test]
+    fn a_list_is_applied_as_warning_after_warning() {
+        let mut lists: Vec<(String, bool)> = Vec::new();
+        for letter in (b'a'..=b'z').chain(b'A'..=b'Z').map(char::from) {
+            lists.push((letter.to_string(), true));
+            lists.extend(["+", "-", "@"].map(|sign| (format!("{sign}{letter}"), true)));
+        }
+        for n in 0..=130 {
+            lists.extend(["+", "-", "@"].map(|sign| (format!("{sign}{n}"), true)));
+            lists.push((format!("+{n}..{}", n + 7), true));
+            lists.push((format!("@{n}..{n}"), true));
+            lists.push((format!("-{}..{n}", n + 1), false));
+        }
+        for (list, well_formed) in [
+            ("", true),
+            ("+1..200-5..9", true),
+            ("-0..112", true),
+            ("-1..60+30..90@50..70-65", true),
+            ("+111..113", true),
+            ("+113..200", true),
+            ("+99999999999999999999999", true),
+            ("-3..99999999999999999999999", true),
+            ("+0..x", true),
+            ("+1..x", false),
+            ("+1..", false),
+            ("+1.", false),
+            ("+1.5", false),
+            ("+9..3", false),
+            ("+", false),
+            ("+1-", false),
+            ("+ 1", false),
+            ("1", false),
+            ("+1,2", false),
+            ("+a-b!", false),
+            ("+\u{e9}", false),
+        ] {
+            lists.push((list.to_string(), well_formed));
+        }
+        for (list, well_formed) in &lists {
+            for errflag in [false, true] {
+                for mut config in [
+                    WarningConfig::new(),
+                    WarningConfig::everything(),
+                    WarningConfig {
+                        active: 0,
+                        errors: ALL_BITS,
+                        disabled: false,
+                    },
+                ] {
+                    assert_eq!(agrees(&mut config, errflag, list), *well_formed, "{list}");
+                }
+            }
+        }
+    }
+
+    /// 10,000 random lists, each applied to what the ones before it left.
+    #[test]
+    fn random_lists_are_applied_as_warning_after_warning() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut config = WarningConfig::new();
+        let mut well_formed = 0;
+        for _ in 0..10_000 {
+            let mut list = String::new();
+            for _ in 0..below(6) {
+                if below(5) != 0 {
+                    list.push(['+', '-', '@'][below(3) as usize]);
+                }
+                match below(8) {
+                    0..3 => list += &below(130).to_string(),
+                    3..6 => {
+                        let first = below(120);
+                        list +=
+                            &format!("{first}..{}", (first + below(60)).saturating_sub(below(8)));
+                    }
+                    6 => list.push(char::from(b'a' + below(26) as u8)),
+                    _ => list.push(char::from(b'A' + below(26) as u8)),
+                }
+            }
+            if below(40) == 0 {
+                list.push(['.', '+', ' ', '!'][below(4) as usize]);
+            }
+            well_formed += u32::from(agrees(&mut config, below(2) == 0, &list));
+        }
+        assert!((3_000..9_000).contains(&well_formed), "{well_formed}");
     }
 }

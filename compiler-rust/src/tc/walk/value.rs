@@ -6,7 +6,8 @@ use super::super::Stop;
 use super::super::decl::bind_declaration;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace};
+use super::super::report::read_deprecation;
+use super::super::scope::{BinderKind, Key, Namespace};
 use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker, rules};
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
@@ -69,13 +70,7 @@ impl<'a> Walker<'a> {
         let scopes = &mut *self.annot.scopes;
         let key = Key::new(name, Namespace::Value);
         let binder = scopes.binders.push(key, scheme, loc, kind);
-        if value
-            .pval_attributes
-            .iter()
-            .any(|(name, _)| arena.get_string(name.txt) == "deprecated")
-        {
-            scopes.binders.used[binder.0 as usize] |= DEPRECATED;
-        }
+        read_deprecation(arena, scopes, binder, &value.pval_attributes)?;
         bind_declaration(arena, scopes, binder);
         self.w.exports.push(binder);
         self.set_environment();

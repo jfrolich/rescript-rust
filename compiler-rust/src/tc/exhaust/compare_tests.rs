@@ -2,9 +2,10 @@
 //! `typecore::exhaust_shadow` fills from its typed patterns, and against
 //! OCaml.
 
-use super::check::{Found, OnSet};
+use super::check::Found;
 use super::{Case, Partial, check_partial, generate};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::diagnostics::WarningConfig;
 use crate::driver::{
     CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
 };
@@ -613,8 +614,10 @@ fn rest() {
 /// The warnings of the matches of `text`, in order.
 fn of_the_walk(side: &mut NewSide, text: &str) -> Vec<(LocIdx, Says)> {
     let (arena, structure) = parsed(text);
-    let unit = unit_of(&arena, &structure);
-    side.worker.w.match_warnings = OnSet(u8::MAX);
+    let unit = crate::tc::unit::Unit {
+        warnings: &WarningConfig::all_but(&[41]),
+        ..unit_of(&arena, &structure)
+    };
     let walked = side.worker.walk(&unit, &mut side.units);
     assert_eq!(walked, Ok(()), "{text}");
     let worker = &side.worker;

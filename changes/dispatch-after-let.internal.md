@@ -1,0 +1,1 @@
+- The new lowering opens a dispatch that is one block after any statement, as the compiler does.

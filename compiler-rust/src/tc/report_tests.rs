@@ -1,0 +1,229 @@
+//! Warnings of whole units, with their places and texts, against today's checker
+//! (R5b-5).
+
+use super::Declined;
+use super::decl_oracle::{Library, NewSide, parsed, unit_of};
+use super::report::report;
+use super::scope::WarningKind;
+use super::unit::{Opens, Unit};
+use crate::diagnostics::WarningConfig;
+use crate::driver::{CompilerOptions, compile_source_in_process};
+use crate::parse_arena::{LocIdx, ParseArena};
+
+/// The warnings whose rows `Worker::check_unit` makes. Those of unused items
+/// come at the end of a unit, which is not built.
+pub(super) const RAISED: &str = "-a+3+8+9+11+12+20+23+28+30+39+43+44+45+52+56+57+111";
+
+/// `line:first-last` as both compilers print it.
+fn place(arena: &ParseArena, loc: u32) -> String {
+    let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
+    let (first, last) = (start.cnum - start.bol + 1, end.cnum - end.bol);
+    match (start.line == end.line, first == last) {
+        (true, true) => format!("{}:{first}", start.line),
+        (true, false) => format!("{}:{first}-{last}", start.line),
+        (false, _) => format!("{}:{first}-{}:{last}", start.line, end.line),
+    }
+}
+
+/// The lines of a message that say something, without what is before and after
+/// them.
+fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let lines = lines.map(str::trim).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> {
+    let (arena, structure) = parsed(text);
+    let unit = Unit {
+        opens: Opens {
+            nopervasives: true,
+            modules: opens,
+        },
+        ..unit_of(&arena, &structure)
+    };
+    reports_of(side, &unit, text)
+}
+
+/// The warnings of a unit the new checker accepts.
+pub(super) fn reports_of(side: &mut NewSide, unit: &Unit<'_>, text: &str) -> Vec<String> {
+    let NewSide { worker, units, .. } = side;
+    let checked = worker
+        .check_unit(unit, units)
+        .unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
+    let reports = checked.report(unit).expect(text);
+    reports
+        .iter()
+        .map(|report| {
+            let message = report.warning.message();
+            format!("{} {}", place(unit.arena, report.loc), said(message.lines()))
+        })
+        .collect()
+}
+
+fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String> {
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        open_modules: opens.to_vec(),
+        warning_specs: vec![RAISED.to_string()],
+        ..Default::default()
+    };
+    todays_reports_with(library, &options, text)
+}
+
+/// The warnings of a unit today's checker accepts with the options given.
+pub(super) fn todays_reports_with(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+) -> Vec<String> {
+    let registry = &library.registry;
+    let compiled =
+        compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+    let mut plain = String::new();
+    let mut parts = compiled.warnings.split('\u{1b}');
+    plain.push_str(parts.next().unwrap());
+    for part in parts {
+        plain.push_str(part.split_once('m').unwrap().1);
+    }
+    plain
+        .split("Warning number")
+        .skip(1)
+        .map(|report| {
+            let (_, report) = report.split_once("Case.res:").unwrap();
+            let (place, message) = report.split_once('\n').unwrap();
+            let message = message.lines().filter(|line| !line.contains(['│', '┆']));
+            format!("{place} {}", said(message))
+        })
+        .collect()
+}
+
+const OLD: &str = "\
+@deprecated(\"t gone\") type t = int
+@deprecated type p<'a> = array<'a>
+type v = A | @deprecated(\"c gone\") B(int) | @deprecated({migrate: 1}) C | @deprecated({reason: \"r\", migrate: 1}) D
+type fine = t
+type r = {x: int, y: int, z: int}
+type hidden = private {mutable w: int}
+@deprecated(\"v gone\") let v = 1
+@deprecated({reason: \"moved\", migrate: 1}) let moved = 1
+@deprecated({migrate: 1}) let quiet = 1
+@deprecated(\"two
+lines\") let two = 1
+@deprecated external e: int => int = \"%a\"
+let w = 1
+external hide: hidden = \"%b\"
+module Sub = {
+  @deprecated(\"s gone\") type s = int
+  @deprecated(\"u gone\") let u = 1
+  let w = \"\"
+}
+module Other = Sub
+@deprecated(\"m
+gone\")
+module Dm = {
+  let u = 1
+  module In = {
+    let k = 1
+  }
+}
+@deprecated({reason: \"no text\", migrate: 1})
+module Dr = {
+  let u = 1
+}
+";
+
+/// The programs, and how many warnings each has.
+const PROGRAMS: &[(&str, usize)] = &[
+    ("let a = Old.v", 1),
+    ("let a = v", 1),
+    ("let a = moved", 1),
+    ("let a = Old.quiet", 0),
+    ("let a = Old.two", 1),
+    ("let a = Old.e(1)", 1),
+    ("let a = Old.Dm.u", 1),
+    ("let a = Dm.In.k", 1),
+    ("let a = Old.Dr.u", 1),
+    ("let a = Sub.u", 1),
+    ("let a = Old.Other.u", 1),
+    ("let a = Other.u", 1),
+    ("let f = x => (x, Old.v, Dm.u)", 2),
+    ("type a = Old.t", 1),
+    ("type a = (Old.p<Old.t>, t)", 3),
+    ("type a = fine\ntype b = array<Sub.s>\ntype c = Other.s", 2),
+    (
+        "type a = {x: Old.t, y: option<t>}\ntype b = K(t) | L(Old.t)",
+        4,
+    ),
+    ("let a = Old.B(1)", 1),
+    ("let a = (Old.C, D)", 1),
+    ("let f = (x: Old.v) => switch x { | B(_) => 1 | _ => 3 }", 1),
+    ("let f = (x: t) => x", 1),
+    (
+        "@deprecated external own: int => int = \"%a\"\nlet a = own(1)\nlet b = own(2)",
+        2,
+    ),
+    (
+        "@deprecated(\"mine\") type t = int\ntype u = t\nlet f = (x: t) => x",
+        2,
+    ),
+    ("@deprecated(\"mine\") type rec t = A(t) and u = t", 2),
+    ("@deprecated({migrate: 1}) type t = int\ntype u = t", 0),
+    (
+        "type t = | @deprecated(\"k\") K | @deprecated({migrate: 1}) L\nlet a = (K, L)",
+        1,
+    ),
+    ("type rec a = {x: t, y: int} and b = {y: t}\ntype c = t", 4),
+    ("type rec a = K(int) | L and b = L | K", 2),
+    ("let f = r => { let {x} = (r: Old.r); x }", 1),
+    (
+        "type q = {a: int, b?: int, c: int}\nlet f = ({b: ?b, c}: q) => (b, c)",
+        1,
+    ),
+    ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
+    ("let f = () => {hide.w = 1}", 1),
+    ("let rec f = x => x\nlet rec g = x => g(x)", 1),
+    // A partial match is told at once, a case that is not needed at the end.
+    (
+        "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",
+        6,
+    ),
+    (
+        "type s = P | Q\nlet g = (x: s) => switch x { | P => 1 | P => 2 | Q => 3 | Q => 4 }\nlet f = (x: t) => switch x { | 1 => 1 | 1 => 2 | _ => 3 }",
+        4,
+    ),
+];
+
+/// Every text and place is today's, in its order.
+#[test]
+fn the_warnings_of_a_unit_are_todays() {
+    let library = Library::new(&[("Old", OLD)]);
+    let opens = ["Old".to_string()];
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for &(text, count) in PROGRAMS {
+        let old = todays_reports(&library, &opens, text);
+        let new = new_reports(&mut side, &opens, text);
+        if new != old || new.len() != count {
+            wrong.push(format!("{text}\n  today {old:#?}\n  new   {new:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Warning 41 prints types, which no part of the new checker does yet.
+#[test]
+fn a_warning_without_a_text_declines() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let (arena, structure) = parsed("type a = K");
+    let unit = unit_of(&arena, &structure);
+    let NewSide { worker, units, .. } = &mut side;
+    worker.check_unit(&unit, units).expect("accepted");
+    assert_eq!(report(worker, &unit), Ok(Vec::new()));
+    let sets = &mut worker.scopes.warning_sets;
+    sets.start(WarningConfig::everything());
+    worker.scopes.warn(WarningKind::AmbiguousName, 0, 0, 0);
+    assert_eq!(report(worker, &unit), Err(Declined::WarningAttribute));
+}
