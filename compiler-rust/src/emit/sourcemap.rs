@@ -46,6 +46,9 @@ pub(super) struct Spans {
     locations: Arc<LamLocTable>,
     rows: RefCell<Vec<LamLoc>>,
     joined: RefCell<Joined>,
+    /// Which synthetic rows have their token: `oxc_codegen` maps the `{` of a
+    /// `switch` with the span of its keyword again.
+    given: RefCell<Vec<bool>>,
     default_source: PathBuf,
     columns: RefCell<HashMap<StrIdx, Option<Vec<usize>>>>,
     #[cfg(test)]
@@ -57,6 +60,7 @@ impl Spans {
             locations,
             rows: RefCell::new(Vec::new()),
             joined: RefCell::default(),
+            given: RefCell::default(),
             default_source: default_source.into(),
             columns: RefCell::new(HashMap::new()),
             #[cfg(test)]
@@ -123,7 +127,8 @@ impl Spans {
     pub fn source_text(&self) -> String {
         "  \n".repeat(self.rows.borrow().len() + self.joined.borrow().ends.len())
     }
-    /// The mappings of a token at the generated position. O(its nodes).
+    /// The mappings of the first token of a span, at its generated position.
+    /// O(its nodes).
     pub fn add_token(
         &self,
         builder: &mut SourceMapBuilder,
@@ -138,11 +143,18 @@ impl Spans {
             return;
         }
         let rows = self.rows.borrow();
+        let mut given = self.given.borrow_mut();
+        if given.is_empty() {
+            // `source_text` ends in a line of its own.
+            given.resize(rows.len() + self.joined.borrow().ends.len() + 1, false);
+        }
+        if std::mem::replace(&mut given[line as usize], true) {
+            return;
+        }
         let Some(index) = (line as usize).checked_sub(rows.len()) else {
             return self.add_mark(builder, rows[line as usize], generated_line, generated_column);
         };
         let joined = self.joined.borrow();
-        // `source_text` ends in a line of its own.
         let Some(&end) = joined.ends.get(index) else { return };
         let start = index.checked_sub(1).map_or(0, |before| joined.ends[before]);
         for &(handle, columns) in &joined.marks[start as usize..end as usize] {

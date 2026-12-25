@@ -266,9 +266,17 @@ impl<'a> Builder<'a> {
                 Stands::Loop => list.extend([stmt, Statement::new_empty_statement(SPAN, &self.ast)]),
                 Stands::Spliced => {
                     let Statement::BlockStatement(node) = stmt else { unreachable!("a block statement") };
+                    let span = node.span;
                     let list = self.take_nested(block_at(&Statement::BlockStatement(node), 0).expect("the list of a block"));
                     // The last is popped first.
                     spliced.extend((0..list.len()).rev().map(|index| self.take(list, index).stmt));
+                    // The first begins where the block does (js_dump.ml:1227),
+                    // and the outer position stays.
+                    if span != SPAN
+                        && let Some(first) = spliced.last_mut().filter(|_| !list.is_empty())
+                    {
+                        *first.span_mut() = span;
+                    }
                 }
             }
             next = match spliced.pop() {

@@ -59,11 +59,12 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
         return Err(format!("{:?}", parsed.diagnostics[0]));
     }
     let all: Vec<_> = parsed.tokens.iter().map(|token| (token.start() as usize, &code[token.start() as usize..token.end() as usize])).filter(|(_, text)| !text.is_empty()).collect();
-    // `{x}` for `{x: x}`: the colon and the second name do not count.
+    // `{x}` for `{x: x}`, but not `c ? x : x`: the colon and the second name do not count.
     let name = |text: &str| text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
     let short = |at: usize| {
-        at > 0
+        at > 1
             && at + 1 < all.len()
+            && matches!(all[at - 2].1, "{" | ",")
             && all[at].1 == ":"
             && all[at - 1].1 == all[at + 1].1
             && name(all[at + 1].1)
