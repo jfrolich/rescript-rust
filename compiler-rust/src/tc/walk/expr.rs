@@ -5,7 +5,7 @@ use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::pattern::{is_var, literal};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace, ResolvedKind, USED};
+use super::super::scope::{DEPRECATED, Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};

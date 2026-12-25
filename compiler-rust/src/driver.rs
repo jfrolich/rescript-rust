@@ -10553,6 +10553,8 @@ where
     let mut attempt = CheckAttempt { mode: unit.mode, derived_plans: unit.derived_plans };
     // Owned here once made, so every later attempt borrows it.
     let mut general: Option<GeneralSyntax<S>> = None;
+    // Where the attempt before stopped numbering its location scopes.
+    let mut resume_scopes = None;
     loop {
         let syntax = match &general {
             Some(general) => UnitSyntax {
@@ -10565,6 +10567,9 @@ where
         crate::perf_counters::record_check_attempt();
         let type_ctx = fresh_type_context();
         type_ctx.set_location_namespace(&options.location_identity(filename));
+        if let Some(next) = resume_scopes {
+            type_ctx.resume_location_scopes(next);
+        }
         type_ctx.defer_attempt_counters();
         // The environment setup and type checking of this attempt, binding
         // `$tctx` and `$typed`. A macro rather than a closure, so that a build
@@ -10605,6 +10610,7 @@ where
                 Ok(syntax) => general = Some(syntax),
                 Err(error) => return (type_ctx, Err(error)),
             }
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             attempt = next;
             continue;
@@ -10615,6 +10621,7 @@ where
             // Dropped in dependency order before constructing the next attempt.
             drop(typed);
             drop(tctx);
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             crate::perf_counters::record_explain_rerun();
             attempt = attempt.after(AttemptRetry::Explain).expect("a Success attempt can be explained");
@@ -10647,6 +10654,7 @@ where
             && (output.is_err() || type_ctx.unexplained_unify_failure())
         {
             drop(output);
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             crate::perf_counters::record_explain_rerun();
             attempt = attempt.after(AttemptRetry::Explain).expect("a Success attempt can be explained");

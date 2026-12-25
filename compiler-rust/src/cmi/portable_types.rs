@@ -3411,6 +3411,29 @@ mod identity_tests {
         assert_eq!(first, allocate("Unit.res"));
     }
 
+    /// The first attempt loads one interface before it asks for the scope of
+    /// its syntax, the second loads two: the second interface is given the
+    /// syntax's scope when the second attempt numbers from the start.
+    #[test]
+    fn a_retry_gives_no_interface_the_scope_its_syntax_kept() {
+        let arena = crate::parse_arena::ParseArena::new();
+        let attempt = |resume: Option<u32>, before: usize| {
+            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+            ctx.set_location_namespace("Unit.res");
+            if let Some(next) = resume {
+                ctx.resume_location_scopes(next);
+            }
+            let loaded: Vec<_> = (0..before).map(|_| ctx.fresh_location_scope()).collect();
+            let syntax = arena.declaration_location_scope(|| ctx.fresh_location_scope());
+            (loaded, syntax, ctx.next_location_scope())
+        };
+        let (_, syntax, next) = attempt(None, 1);
+        let (loaded, kept, _) = attempt(Some(next), 2);
+        assert_eq!(kept, syntax);
+        assert!(!loaded.contains(&syntax));
+        assert!(attempt(None, 2).0.contains(&syntax), "the numbering this guards against");
+    }
+
     #[test]
     fn shared_hash_walk_is_linear_in_chains_and_shared_children() {
         use super::super::graph_hash::GraphWalk;

@@ -146,6 +146,11 @@ pub const PATTERN: u8 = 4;
 pub const PRIVATIZE: u8 = 8;
 /// `Binders::used` bit: the declaration carries `@deprecated`.
 pub const DEPRECATED: u8 = 16;
+/// `Binders::used` bits of an external: a call of it is not expansive when no
+/// argument is (`%component_identity`), and when its one argument, without a
+/// label, is not (`%raise`; compiler/ml/typecore.ml:2068, 2119-2129).
+pub const PASSES: u8 = 32;
+pub const RAISES: u8 = 64;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -441,6 +446,9 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 43, raised by the walk at an argument given with `?` to a
+    /// parameter that is not optional; `a` is its label.
+    NonoptionalLabel,
     // Raised by the walk at constructors, records and their patterns. (R5b-2)
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,

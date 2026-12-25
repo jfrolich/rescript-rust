@@ -6,7 +6,7 @@ use super::super::Stop;
 use super::super::decl::bind_declaration;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace};
+use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace, PASSES, RAISES};
 use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker};
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
@@ -44,9 +44,16 @@ impl<'a> Walker<'a> {
         let ty = self.annot.transl_type_scheme(value.pval_type)?;
         let arena = self.annot.arena;
         let mut kind = BinderKind::Let;
+        let mut bits = 0;
         if let Some(PrimitiveRepr::PrimName(primitive)) = &value.pval_prim {
             kind = BinderKind::External;
-            let first = arena.get_string(*primitive).as_bytes().first();
+            let primitive = arena.get_string(*primitive);
+            bits = match primitive {
+                "%component_identity" => PASSES,
+                "%raise" => RAISES,
+                _ => 0,
+            };
+            let first = primitive.as_bytes().first();
             let arity = arity(self.annot.c, ty)?;
             if arity.is_none() && !matches!(first, Some(b'%' | b'#')) {
                 return Err(Stop::Error);
@@ -67,8 +74,9 @@ impl<'a> Walker<'a> {
             .iter()
             .any(|(name, _)| arena.get_string(name.txt) == "deprecated")
         {
-            scopes.binders.used[binder.0 as usize] |= DEPRECATED;
+            bits |= DEPRECATED;
         }
+        scopes.binders.used[binder.0 as usize] |= bits;
         bind_declaration(arena, scopes, binder);
         self.w.exports.push(binder);
         self.set_environment();
