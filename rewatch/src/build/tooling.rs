@@ -746,7 +746,6 @@ fn doc_check(
         /* show_progress */ false,
         /* only_incremental */ false,
         plain_output,
-        super::CompilerInfoWrite::WithRecord,
     )
     .map_err(|err| anyhow!("{err}"))?;
     Ok(build_state)
@@ -851,7 +850,6 @@ pub fn reanalyze(cwd: &Path, args: &[String], plain_output: bool, color: bool) -
         /* show_progress */ false,
         /* only_incremental */ false,
         plain_output,
-        super::CompilerInfoWrite::WithRecord,
     )
     .map_err(|err| failed(&err))?;
     let report = analysis.report().map_err(|err| anyhow!(err));

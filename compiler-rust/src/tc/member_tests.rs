@@ -5,7 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
-use super::scope::{ARMED_MATCH, ARMED_OPEN, Warning, WarningKind};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
@@ -964,6 +964,36 @@ let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
         side.worker.reset();
         assert_eq!(rows, expected, "{text}");
     }
+}
+
+/// The variables nobody uses, in the order armed: not one that says so by its name.
+#[test]
+fn a_variable_may_say_that_it_is_unused() {
+    let text = "let f = (_a, b) => switch 1 { | _c as d => {let _e = 1; let g = 2; 3} }";
+    let mut side = Library::new(&[]).worker();
+    let (arena, structure) = parse(text).expect("a program");
+    let answer = side
+        .worker
+        .walk(&unit_of(&arena, &structure), &mut side.units);
+    assert_eq!(answer, Ok(()));
+    let scopes = &mut side.worker.scopes;
+    for entry in scopes.armed.clone() {
+        if entry & (ARMED_OPEN | ARMED_MATCH) == 0 {
+            scopes.finish_entry(entry);
+        }
+    }
+    let unused = scopes
+        .warnings
+        .iter()
+        .filter(|row| row.kind == WarningKind::Unused)
+        .map(|row| {
+            scopes
+                .names
+                .text(Key(scopes.binders.key[row.a as usize]).name())
+        })
+        // What the unit exports is used by that, which its end marks (R5b-5).
+        .filter(|&name| name != "f");
+    assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
 }
 
 /// Every seed alike by today's checker and by the new one: the verdict, the
