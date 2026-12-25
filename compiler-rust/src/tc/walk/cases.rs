@@ -202,8 +202,17 @@ impl<'a> Walker<'a> {
         if cases.is_empty() {
             return Ok(self.finally());
         }
-        let exn = self.nullary(EXN);
+        let exn = self.exn();
         self.start_run(cases, exn)
+    }
+
+    /// What a handler is matched against: a generic `exn` (`Predef.type_exn ()`, 2897
+    /// and 2912), so that each use of a variable bound to all of it has a type of its
+    /// own. One node.
+    fn exn(&mut self) -> Ty {
+        let ty = self.nullary(EXN);
+        self.annot.c.g.nodes[ty.0 as usize].level = GENERIC;
+        ty
     }
 
     /// The `finally` of the innermost frame, a `try`, or its answer: outside of
@@ -479,7 +488,7 @@ impl<'a> Walker<'a> {
             self.w.cases[end as usize].pat = self.w.cases.len() as u32;
             self.w.frames.last_mut().expect("a frame is open").state = SPLIT | SECOND;
             self.w.values[base + FLAGS] = 0;
-            let exn = self.nullary(EXN);
+            let exn = self.exn();
             return self.start_run(cases, exn);
         }
         Ok(if handlers {
