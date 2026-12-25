@@ -153,7 +153,7 @@ impl Scopes {
     /// compares the signature of a unit with itself (compiler/ml/
     /// typemod.ml:1860; includemod.ml:61, 70, 403; includecore.ml:639, 716): a
     /// constructor and an exception as built. What an alias stands for is not
-    /// looked into. Called at the end of the unit, before [`Scopes::finish`]; a
+    /// looked into. Called at the end of the unit, before what was armed is asked; a
     /// value that a later one replaced is no member and stays unused, and so does
     /// what is `%%private`.
     ///

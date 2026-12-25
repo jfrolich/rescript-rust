@@ -509,9 +509,9 @@ pub enum WarningKind {
     /// when the walk found that the two result types differ.
     OpenShadows,
     /// Warnings 26, 27, 32, 34, 37, 60 by the binder's kind, raised by
-    /// `Scopes::finish`.
+    /// `exhaust::check_delayed`.
     Unused,
-    /// Warning 33, raised by `Scopes::finish`.
+    /// Warning 33, raised by `exhaust::check_delayed`.
     UnusedOpen,
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
