@@ -7,10 +7,13 @@
 //! A slice adds its constructs to [`E`] and to [`expression`].
 
 use super::Stop;
-use super::decl_oracle::{NewSide, Nodes, Rng, Verdict, old_judge, parsed, unit_of};
+use super::decl_oracle::{
+    NewSide, Nodes, Rng, Verdict, parsed, todays_answer_opened, unit_of, without_positions,
+};
 use super::graph::Ty;
 use super::scope::Key;
-use super::unit::Unit;
+use super::unit::{Opens, Unit};
+use crate::cmi::persistent_env::ModuleRegistry;
 use std::fmt::Write;
 
 /// An expression of a generated unit. `x<i>` are the names of values.
@@ -29,6 +32,131 @@ pub(crate) enum E {
     If(bool, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
+    /// A value of another unit, as written: a row of [`OUTSIDE`].
+    Outside(&'static str),
+}
+
+/// The other units of a generated unit, in the order to compile them. `Vals`
+/// has each way a published type is made of nodes: closed and generic, with
+/// types of its own, of a module in it, abbreviations, a type shared with
+/// another item because that item gave it (`later`). `Via` names them through
+/// aliases, and publishes types that do.
+pub(crate) const LIBRARY: [(&str, &str); 2] = [
+    (
+        "Vals",
+        "type num = int\ntype shape = A | B(int)\ntype box<'a> = {it: 'a}\n\
+         type cell<'a> = {mutable at: 'a}\ntype opt<'a> = Nil | One('a)\n\
+         type pair<'a, 'b> = ('a, 'b)\ntype both<'a> = pair<'a, box<'a>>\n\
+         let num: num = 2\nlet yes = true\nlet shape = A\nlet unit = ()\n\
+         let same = x => x\nlet pick = (c, x, y) => c ? x : y\n\
+         let app = (f, x) => f(x)\nlet put = x => {it: x}\nlet take = b => b.it\n\
+         let pair: ('a, 'b) => pair<'a, 'b> = (x, y) => (x, y)\n\
+         let both: 'a => both<'a> = x => (x, {it: x})\n\
+         let first: pair<'a, 'b> => 'a = ((x, _)) => x\n\
+         let later = {at: Nil}\nlet given = later.at = One(shape)\n\
+         let nested = x => put(put(x))\n\
+         module Sub = {\n  type t = string\n  type s<'a> = array<('a, t)>\n\
+         \x20 let text: t = \"s\"\n  let many: 'a => s<'a> = x => [(x, text)]\n\
+         \x20 let shape = B(1)\n  let is = (s: shape) => {let _ = s; yes}\n\
+         \x20 module Deep = {\n    type d<'a> = D('a, t)\n    let make = x => D(x, text)\n  }\n}\n",
+    ),
+    (
+        "Via",
+        "module V = Vals\nmodule S = Vals.Sub\nmodule Deep = S.Deep\n\
+         let num = V.num\nlet put: 'a => V.box<'a> = V.put\n\
+         let many = x => S.many(V.put(x))\nlet deep = Deep.make\n",
+    ),
+];
+
+/// The paths to them that a generated unit uses, and how many arguments each
+/// takes. The last ones name nothing.
+const OUTSIDE: [(&str, Option<usize>); 35] = [
+    ("Vals.num", None),
+    ("Vals.yes", None),
+    ("Vals.shape", None),
+    ("Vals.unit", None),
+    ("Vals.same", Some(1)),
+    ("Vals.pick", Some(3)),
+    ("Vals.app", Some(2)),
+    ("Vals.put", Some(1)),
+    ("Vals.take", Some(1)),
+    ("Vals.pair", Some(2)),
+    ("Vals.both", Some(1)),
+    ("Vals.first", Some(1)),
+    ("Vals.later", None),
+    ("Vals.nested", Some(1)),
+    ("Vals.Sub.text", None),
+    ("Vals.Sub.many", Some(1)),
+    ("Vals.Sub.shape", None),
+    ("Vals.Sub.is", Some(1)),
+    ("Vals.Sub.Deep.make", Some(1)),
+    ("Via.num", None),
+    ("Via.put", Some(1)),
+    ("Via.many", Some(1)),
+    ("Via.deep", Some(1)),
+    ("Via.V.yes", None),
+    ("Via.V.put", Some(1)),
+    ("Via.V.take", Some(1)),
+    ("Via.V.both", Some(1)),
+    ("Via.V.first", Some(1)),
+    ("Via.V.later", None),
+    ("Via.V.Sub.many", Some(1)),
+    ("Via.S.many", Some(1)),
+    ("Via.S.is", Some(1)),
+    ("Via.S.Deep.make", Some(1)),
+    ("Via.Deep.make", Some(1)),
+    ("Vals.Sub.missing", None),
+];
+
+/// Those a unit names that is compiled with `-open Vals -open Via`: `num`,
+/// `put` and `many` are `Via`'s.
+const OPENED: [(&str, Option<usize>); 16] = [
+    ("num", None),
+    ("put", Some(1)),
+    ("many", Some(1)),
+    ("deep", Some(1)),
+    ("yes", None),
+    ("same", Some(1)),
+    ("take", Some(1)),
+    ("pick", Some(3)),
+    ("later", None),
+    ("nested", Some(1)),
+    ("Sub.many", Some(1)),
+    ("V.put", Some(1)),
+    ("V.take", Some(1)),
+    ("S.text", None),
+    ("Deep.make", Some(1)),
+    ("Vals.put", Some(1)),
+];
+
+/// What a generated unit can name besides its own values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Around {
+    Nothing,
+    /// The units of [`LIBRARY`].
+    Library,
+    /// The same, compiled with [`OPENS`].
+    Opened,
+}
+
+/// The modules a unit [`Around::Opened`] is compiled with an `-open` of.
+pub(crate) const OPENS: [&str; 2] = ["Vals", "Via"];
+
+impl Around {
+    fn values(self) -> &'static [(&'static str, Option<usize>)] {
+        match self {
+            Around::Nothing => &[],
+            Around::Library => &OUTSIDE,
+            Around::Opened => &OPENED,
+        }
+    }
+
+    pub fn opens(self) -> Vec<String> {
+        match self {
+            Around::Opened => OPENS.map(str::to_string).to_vec(),
+            Around::Nothing | Around::Library => Vec::new(),
+        }
+    }
 }
 
 /// The label of an argument.
@@ -49,9 +177,26 @@ pub(crate) enum Item {
     Type(&'static str),
 }
 
-/// What the generator knows of a name in scope: the labels of its parameters.
-/// Those of a parameter are what its first call says.
-type Known = Vec<(u8, Option<Vec<L>>)>;
+/// What the generator knows of each name in scope, the labels of its parameters
+/// (those of a parameter are what its first call says), and the values around the
+/// unit.
+struct Known {
+    rows: Vec<(u8, Option<Vec<L>>)>,
+    outside: &'static [(&'static str, Option<usize>)],
+}
+
+impl std::ops::Deref for Known {
+    type Target = Vec<(u8, Option<Vec<L>>)>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for Known {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
 
 const NAMES: u64 = 8;
 
@@ -75,6 +220,10 @@ fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
         E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1.clone(),
         E::Let(_, below) | E::Braces(below) => arity(below, known),
         E::If(_, parts) => arity(&parts[1], known),
+        E::Outside(path) => {
+            let count = known.outside.iter().find(|row| row.0 == *path)?.1?;
+            Some(vec![L::Plain; count])
+        }
         E::Constant(_) | E::Call(..) | E::When(_) => None,
     }
 }
@@ -85,6 +234,10 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     } else {
         rng.below(19)
     };
+    let outside = known.outside;
+    if !outside.is_empty() && kind <= 4 && rng.below(3) == 0 {
+        return E::Outside(outside[rng.below(outside.len() as u64) as usize].0);
+    }
     match kind {
         0 => E::Constant(["1", "\"s\"", "2.5", "'c'", "3n"][rng.below(5) as usize]),
         1..=4 if known.is_empty() || rng.below(100) == 0 => E::Name(rng.below(NAMES) as u8),
@@ -125,6 +278,10 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
         _ => {
             let functions: Vec<_> = known.iter().filter(|row| row.1.is_some()).collect();
             let callee = match functions.len() as u64 {
+                _ if !outside.is_empty() && rng.below(2) == 0 => {
+                    let functions: Vec<_> = outside.iter().filter(|row| row.1.is_some()).collect();
+                    E::Outside(functions[rng.below(functions.len() as u64) as usize].0)
+                }
                 0 => expression(rng, known, depth - 1),
                 _ if rng.below(4) == 0 => expression(rng, known, depth - 1),
                 count => E::Name(functions[rng.below(count) as usize].0),
@@ -281,11 +438,14 @@ fn enter(known: &mut Known, bindings: &[(Option<u8>, E)]) {
 }
 
 /// The unit of a seed: 1 to 8 items.
-pub(crate) fn generate(seed: u64) -> Vec<Item> {
+pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     // Unifications without an instance between them come first: half of the
     // units start with a function to apply.
-    let mut known = Known::new();
+    let mut known = Known {
+        rows: Vec::new(),
+        outside: around.values(),
+    };
     let mut items = Vec::new();
     if rng.below(2) == 0 {
         let identity = E::Function(vec![Some(1)], Box::new(E::Name(1)));
@@ -331,7 +491,7 @@ fn write_bindings(out: &mut String, bindings: &[(Option<u8>, E)]) {
 
 fn write_expression(out: &mut String, e: &E) {
     match e {
-        E::Constant(text) => out.push_str(text),
+        E::Constant(text) | E::Outside(text) => out.push_str(text),
         E::Name(name) => write_pattern(out, Some(*name)),
         E::Let(bindings, below) => {
             out.push('{');
@@ -420,7 +580,7 @@ fn smaller(e: &E) -> Vec<E> {
         out
     };
     match e {
-        E::Constant(_) | E::Name(_) => {}
+        E::Constant(_) | E::Name(_) | E::Outside(_) => {}
         E::Braces(inner) => out.extend(boxed(inner, &E::Braces)),
         E::If(form, parts) => {
             out.extend(parts.iter().cloned());
@@ -553,8 +713,25 @@ pub(crate) const WAYS: [Ways; 4] = [
 /// The new checker on a text: the types of its values, a line each and
 /// sorted, as today's canonical signature writes them.
 pub(crate) fn new_values(side: &mut NewSide, text: &str, ways: Ways) -> Verdict {
+    new_values_opening(side, &[], text, ways)
+}
+
+/// [`new_values`] of a unit compiled with an `-open` of each of `opens`.
+pub(crate) fn new_values_opening(
+    side: &mut NewSide,
+    opens: &[String],
+    text: &str,
+    ways: Ways,
+) -> Verdict {
     let (arena, structure) = parsed(text);
-    new_values_of(side, &unit_of(&arena, &structure), ways)
+    let unit = Unit {
+        opens: Opens {
+            nopervasives: true,
+            modules: opens,
+        },
+        ..unit_of(&arena, &structure)
+    };
+    new_values_of(side, &unit, ways)
 }
 
 /// The same of a unit, which the worker has forgotten afterwards but for
@@ -594,9 +771,15 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
 
 /// The same from today's checker.
 pub(crate) fn old_values(text: &str) -> Verdict {
-    match old_judge(text) {
-        Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
-        other => other,
+    old_values_in(&ModuleRegistry::new(), &[], text)
+}
+
+/// [`old_values`] of a unit that can name the units of `registry`, compiled
+/// with an `-open` of each of `opens`.
+pub(crate) fn old_values_in(registry: &ModuleRegistry, opens: &[String], text: &str) -> Verdict {
+    match todays_answer_opened(registry, opens, text) {
+        Ok(signature) => Verdict::Accepted(values_of(&without_positions(&signature))),
+        Err(_) => Verdict::Rejected,
     }
 }
 
